@@ -13,9 +13,9 @@ This script:
      - the allocation is sized for the reinterpreted struct
        (`call ptr @__wosy_core_alloc(i64 8, i64 4)`);
      - the `*?u8` -> `*?Block` -> `*?u8` roundtrip lowers as pure
-       same-width value flow: the cast results land in the bound
-       `viewed` / `back` slots with plain `store i32` lines and no
-       conversion instruction (`bitcast` is absent);
+       pointer value flow: the cast results land in the bound
+       `viewed` / `back` slots with plain `store ptr` lines and no
+       conversion instruction (no pointer-to-integer round trip or bitcast);
      - the roundtripped pointer is read with raw `load i8` lines that
        carry no guard;
      - the bound checked-view writes (`*w0`, `*w4`) keep their null
@@ -65,16 +65,16 @@ def main():
         body = bodies[0]
     if "call ptr @__wosy_core_alloc(i64 8, i64 4)" not in body:
         failures.append("missing 8-byte Block allocation site")
-    if "ptr %viewed" not in body:
+    if not re.search(r"(?m)^  (%storage\d+) = load ptr, ptr %storage,.*\n  store ptr \1, ptr (%assignment_value\d+),.*\n  (%assignment_value\d+) = load ptr, ptr \2,.*\n  store ptr \3, ptr %viewed,", body):
         failures.append("missing pass-through store into the struct view")
-    if "ptr %back" not in body:
+    if not re.search(r"(?m)^  (%viewed\d+) = load ptr, ptr %viewed,.*\n  store ptr \1, ptr (%assignment_value\d+),.*\n  (%assignment_value\d+) = load ptr, ptr \2,.*\n  store ptr \3, ptr %back,", body):
         failures.append("missing pass-through store into the roundtripped view")
     if "load i8" not in body:
         failures.append("missing raw byte reads through the roundtripped view")
     if "deref_null" not in body:
         failures.append("missing null guards on the bound checked-view writes")
-    if "bitcast" in body:
-        failures.append("unexpected bitcast conversion in project function")
+    if re.search(r"\b(?:bitcast|inttoptr|ptrtoint)\b", body):
+        failures.append("unexpected pointer conversion in project function")
     if failures:
         for failure in failures:
             print(f"check-partition: {failure}")
@@ -87,7 +87,7 @@ def main():
     print(
         "check-partition: Block alloc present, viewed/back pass-through "
         "stores present, raw loads present, checked-write guards present, "
-        "no bitcast"
+        "no pointer conversion"
     )
     return 0
 

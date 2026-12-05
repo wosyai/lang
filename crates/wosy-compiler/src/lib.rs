@@ -32,7 +32,10 @@ pub use scalar::{
 
 mod llvm;
 
-pub const COMPILER_IDENTITY: &str = concat!("wosy-compiler-", env!("CARGO_PKG_VERSION"));
+// The package version alone cannot distinguish an artifact built with the
+// legacy integer-address ABI from one built with the LLVM pointer ABI.
+pub const COMPILER_IDENTITY: &str =
+    concat!("wosy-compiler-", env!("CARGO_PKG_VERSION"), "+llvm-ptr-abi1");
 
 pub fn core_runtime(backend: &str, output: &str) -> Result<&'static str, String> {
     match (backend, output) {

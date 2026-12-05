@@ -56,7 +56,7 @@ pub(super) fn pointer_integer_type<'ctx>(
 pub(super) fn basic_type<'ctx>(
     context: &'ctx Context,
     ty: &ScalarType,
-    target_layout: ScalarTargetLayout,
+    _target_layout: ScalarTargetLayout,
 ) -> Result<BasicTypeEnum<'ctx>, String> {
     match ty {
         ScalarType::Bool => Ok(context.bool_type().into()),
@@ -67,7 +67,7 @@ pub(super) fn basic_type<'ctx>(
         ScalarType::F64 => Ok(context.f64_type().into()),
         ScalarType::ArtifactId => Ok(context.ptr_type(AddressSpace::default()).into()),
         ScalarType::RawPointer(_) | ScalarType::CheckedReference { .. } => {
-            Ok(pointer_integer_type(context, target_layout).into())
+            Ok(context.ptr_type(AddressSpace::default()).into())
         }
         ScalarType::Struct(_) | ScalarType::Array { .. } | ScalarType::RuntimeArray { .. } => {
             Ok(context.ptr_type(AddressSpace::default()).into())
@@ -433,20 +433,13 @@ pub(super) fn place_pointer<'ctx, 'module>(
                 )?,
                 None => emit_expression(context, state, pointer)?,
             })?
-            .into_int_value();
+            .into_pointer_value();
             pointer_target_type(state, pointer, project)
                 .ok_or_else(|| "unknown LLVM dereference target type".to_owned())?;
             if dereference_requires_null_guard(state, pointer, project) {
                 emit_checked_dereference_guard(context, state, pointer_value)?;
             }
-            state
-                .builder
-                .build_int_to_ptr(
-                    pointer_value,
-                    context.ptr_type(AddressSpace::default()),
-                    "deref",
-                )
-                .map_err(builder_error)
+            Ok(pointer_value)
         }
         crate::ScalarPlace::Field { base, field, .. } => {
             let base = place_pointer(context, state, base, project)?;
@@ -868,14 +861,7 @@ pub(super) fn emit_utf8_literal<'ctx, 'module>(
         .and_then(|result| result.offset)
         .ok_or_else(|| "std.utf8 data field has no valid offset".to_owned())?;
     let data = byte_layout_field_pointer(context, state, destination, data_offset, "data")?;
-    let address = state
-        .builder
-        .build_ptr_to_int(
-            literal.as_pointer_value(),
-            pointer_integer_type(context, state.target_layout),
-            "utf8_address",
-        )
-        .map_err(builder_error)?;
+    let address = literal.as_pointer_value();
     state
         .builder
         .build_store(data, address)

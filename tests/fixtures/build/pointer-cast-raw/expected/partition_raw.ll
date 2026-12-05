@@ -1,9 +1,10 @@
 ; ModuleID = 'src/main.w'
 source_filename = "src/main.w"
+target datalayout = "e-p:32:32-i64:64-i128:128"
 
-declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f66645f72656164(i32, i32, i32, i32) #2
-declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__66645f7772697465(i32, i32, i32, i32) #3
-declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f706f6c6c5f6f6e656f6666(i32, i32, i32, i32) #4
+declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f66645f72656164(i32, ptr, i32, ptr) #2
+declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__66645f7772697465(i32, ptr, i32, ptr) #3
+declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f706f6c6c5f6f6e656f6666(ptr, ptr, i32, ptr) #4
 declare void @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f70726f635f65786974(i32) #5
 
 attributes #2 = { "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="fd_read" }
@@ -16,32 +17,31 @@ attributes #5 = { "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-nam
 
 define void @wosy_fn__706f696e7465722d636173742d726177__7372632f6d61696e2e77__66666637306432326135346365616161303661656666326632666637636634316635633333636234663761653938643433353161363033373136343463386663__72756e() {
 entry:
-  %utf8_literal34 = alloca [16 x i8], align 8
-  %aggregate_destination30 = alloca [16 x i8], align 8
+  %utf8_literal30 = alloca [16 x i8], align 8
+  %aggregate_destination26 = alloca [16 x i8], align 8
   %utf8_literal = alloca [16 x i8], align 8
   %aggregate_destination = alloca [16 x i8], align 8
   %fifth = alloca i8, align 1
   %first = alloca i8, align 1
-  %back = alloca i32, align 4
-  %assignment_value19 = alloca i32, align 4
-  %viewed = alloca i32, align 4
-  %assignment_value16 = alloca i32, align 4
+  %back = alloca ptr, align 4
+  %assignment_value18 = alloca ptr, align 4
+  %viewed = alloca ptr, align 4
+  %assignment_value15 = alloca ptr, align 4
   %assignment_value8 = alloca i8, align 1
-  %w4 = alloca i32, align 4
-  %at4 = alloca i32, align 4
-  %assignment_value5 = alloca i32, align 4
+  %w4 = alloca ptr, align 4
+  %at4 = alloca ptr, align 4
+  %assignment_value5 = alloca ptr, align 4
   %assignment_value = alloca i8, align 1
-  %w0 = alloca i32, align 4
-  %storage = alloca i32, align 4
+  %w0 = alloca ptr, align 4
+  %storage = alloca ptr, align 4
   %allocation = call ptr @__wosy_core_alloc(i64 8, i64 4)
-  %allocation_address = ptrtoint ptr %allocation to i32
-  store i32 %allocation_address, ptr %storage, align 4
-  %storage1 = load i32, ptr %storage, align 4
-  store i32 %storage1, ptr %w0, align 4
+  store ptr %allocation, ptr %storage, align 4
+  %storage1 = load ptr, ptr %storage, align 4
+  store ptr %storage1, ptr %w0, align 4
   store i8 7, ptr %assignment_value, align 1
   %assignment_value2 = load i8, ptr %assignment_value, align 1
-  %w03 = load i32, ptr %w0, align 4
-  %deref_is_null = icmp eq i32 %w03, 0
+  %w03 = load ptr, ptr %w0, align 4
+  %deref_is_null = icmp eq ptr %w03, null
   br i1 %deref_is_null, label %deref_null_panic, label %deref_null_continue
 
 deref_null_panic:                                 ; preds = %entry
@@ -49,21 +49,18 @@ deref_null_panic:                                 ; preds = %entry
   unreachable
 
 deref_null_continue:                              ; preds = %entry
-  %deref = inttoptr i32 %w03 to ptr
-  store i8 %assignment_value2, ptr %deref, align 1
-  %storage4 = load i32, ptr %storage, align 4
-  %offset_base = inttoptr i32 %storage4 to ptr
-  %offset = getelementptr inbounds i8, ptr %offset_base, i64 4
-  %offset_address = ptrtoint ptr %offset to i32
-  store i32 %offset_address, ptr %assignment_value5, align 4
-  %assignment_value6 = load i32, ptr %assignment_value5, align 4
-  store i32 %assignment_value6, ptr %at4, align 4
-  %at47 = load i32, ptr %at4, align 4
-  store i32 %at47, ptr %w4, align 4
+  store i8 %assignment_value2, ptr %w03, align 1
+  %storage4 = load ptr, ptr %storage, align 4
+  %offset = getelementptr inbounds i8, ptr %storage4, i64 4
+  store ptr %offset, ptr %assignment_value5, align 4
+  %assignment_value6 = load ptr, ptr %assignment_value5, align 4
+  store ptr %assignment_value6, ptr %at4, align 4
+  %at47 = load ptr, ptr %at4, align 4
+  store ptr %at47, ptr %w4, align 4
   store i8 42, ptr %assignment_value8, align 1
   %assignment_value9 = load i8, ptr %assignment_value8, align 1
-  %w410 = load i32, ptr %w4, align 4
-  %deref_is_null11 = icmp eq i32 %w410, 0
+  %w410 = load ptr, ptr %w4, align 4
+  %deref_is_null11 = icmp eq ptr %w410, null
   br i1 %deref_is_null11, label %deref_null_panic12, label %deref_null_continue13
 
 deref_null_panic12:                               ; preds = %deref_null_continue
@@ -71,58 +68,52 @@ deref_null_panic12:                               ; preds = %deref_null_continue
   unreachable
 
 deref_null_continue13:                            ; preds = %deref_null_continue
-  %deref14 = inttoptr i32 %w410 to ptr
-  store i8 %assignment_value9, ptr %deref14, align 1
-  %storage15 = load i32, ptr %storage, align 4
-  store i32 %storage15, ptr %assignment_value16, align 4
-  %assignment_value17 = load i32, ptr %assignment_value16, align 4
-  store i32 %assignment_value17, ptr %viewed, align 4
-  %viewed18 = load i32, ptr %viewed, align 4
-  store i32 %viewed18, ptr %assignment_value19, align 4
-  %assignment_value20 = load i32, ptr %assignment_value19, align 4
-  store i32 %assignment_value20, ptr %back, align 4
-  %back21 = load i32, ptr %back, align 4
-  %load_base = inttoptr i32 %back21 to ptr
-  %load = load i8, ptr %load_base, align 1
+  store i8 %assignment_value9, ptr %w410, align 1
+  %storage14 = load ptr, ptr %storage, align 4
+  store ptr %storage14, ptr %assignment_value15, align 4
+  %assignment_value16 = load ptr, ptr %assignment_value15, align 4
+  store ptr %assignment_value16, ptr %viewed, align 4
+  %viewed17 = load ptr, ptr %viewed, align 4
+  store ptr %viewed17, ptr %assignment_value18, align 4
+  %assignment_value19 = load ptr, ptr %assignment_value18, align 4
+  store ptr %assignment_value19, ptr %back, align 4
+  %back20 = load ptr, ptr %back, align 4
+  %load = load i8, ptr %back20, align 1
   store i8 %load, ptr %first, align 1
-  %back22 = load i32, ptr %back, align 4
-  %offset_base23 = inttoptr i32 %back22 to ptr
-  %offset24 = getelementptr inbounds i8, ptr %offset_base23, i64 4
-  %offset_address25 = ptrtoint ptr %offset24 to i32
-  %load_base26 = inttoptr i32 %offset_address25 to ptr
-  %load27 = load i8, ptr %load_base26, align 1
-  store i8 %load27, ptr %fifth, align 1
-  %first28 = load i8, ptr %first, align 1
-  %aggregate_original_base = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f3337__(i8 %first28, ptr %aggregate_destination)
+  %back21 = load ptr, ptr %back, align 4
+  %offset22 = getelementptr inbounds i8, ptr %back21, i64 4
+  %load23 = load i8, ptr %offset22, align 1
+  store i8 %load23, ptr %fifth, align 1
+  %first24 = load i8, ptr %first, align 1
+  %aggregate_original_base = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f3337__(i8 %first24, ptr %aggregate_destination)
   %aggregate_input_call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %aggregate_destination, ptr %aggregate_original_base)
   %data = getelementptr inbounds i8, ptr %utf8_literal, i8 0
-  store i32 ptrtoint (ptr @wosy_utf8_literal_0 to i32), ptr %data, align 4
+  store ptr @wosy_utf8_literal_0, ptr %data, align 4
   %length = getelementptr inbounds i8, ptr %utf8_literal, i8 8
-  store i64 1, ptr %length, align 4
-  %aggregate_input_call29 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal, ptr null)
-  %fifth31 = load i8, ptr %fifth, align 1
-  %aggregate_original_base32 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f3337__(i8 %fifth31, ptr %aggregate_destination30)
-  %aggregate_input_call33 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %aggregate_destination30, ptr %aggregate_original_base32)
-  %data35 = getelementptr inbounds i8, ptr %utf8_literal34, i8 0
-  store i32 ptrtoint (ptr @wosy_utf8_literal_1 to i32), ptr %data35, align 4
-  %length36 = getelementptr inbounds i8, ptr %utf8_literal34, i8 8
-  store i64 1, ptr %length36, align 4
-  %aggregate_input_call37 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal34, ptr null)
-  %storage38 = load i32, ptr %storage, align 4
-  %free_pointer = inttoptr i32 %storage38 to ptr
-  call void @__wosy_core_free(ptr %free_pointer)
+  store i64 1, ptr %length, align 8
+  %aggregate_input_call25 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal, ptr null)
+  %fifth27 = load i8, ptr %fifth, align 1
+  %aggregate_original_base28 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f3337__(i8 %fifth27, ptr %aggregate_destination26)
+  %aggregate_input_call29 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %aggregate_destination26, ptr %aggregate_original_base28)
+  %data31 = getelementptr inbounds i8, ptr %utf8_literal30, i8 0
+  store ptr @wosy_utf8_literal_1, ptr %data31, align 4
+  %length32 = getelementptr inbounds i8, ptr %utf8_literal30, i8 8
+  store i64 1, ptr %length32, align 8
+  %aggregate_input_call33 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal30, ptr null)
+  %storage34 = load ptr, ptr %storage, align 4
+  call void @__wosy_core_free(ptr %storage34)
   ret void
 }
 
 define internal { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %text, ptr %0) #0 {
 entry:
-  %assignment_value48 = alloca i1, align 1
-  %assignment_value42 = alloca i64, align 8
-  %assignment_value40 = alloca i1, align 1
-  %assignment_value38 = alloca i64, align 8
-  %assignment_value36 = alloca i1, align 1
-  %assignment_value30 = alloca i64, align 8
-  %assignment_value20 = alloca i32, align 4
+  %assignment_value47 = alloca i1, align 1
+  %assignment_value41 = alloca i64, align 8
+  %assignment_value39 = alloca i1, align 1
+  %assignment_value37 = alloca i64, align 8
+  %assignment_value35 = alloca i1, align 1
+  %assignment_value29 = alloca i64, align 8
+  %assignment_value19 = alloca i32, align 4
   %assignment_value = alloca i32, align 4
   %count = alloca i32, align 4
   %result = alloca i32, align 4
@@ -138,25 +129,25 @@ entry:
   %reported = alloca i64, align 8
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  store i64 0, ptr %reported, align 4
-  store i64 0, ptr %zero, align 4
+  store i64 0, ptr %reported, align 8
+  store i64 0, ptr %zero, align 8
   %length = getelementptr inbounds i8, ptr %text1, i8 8
-  %place = load i64, ptr %length, align 4
-  %zero2 = load i64, ptr %zero, align 4
+  %place = load i64, ptr %length, align 8
+  %zero2 = load i64, ptr %zero, align 8
   %eq = icmp eq i64 %place, %zero2
   store i1 %eq, ptr %complete, align 1
   store i32 -1, ptr %maximum_u32, align 4
   %maximum_u323 = load i32, ptr %maximum_u32, align 4
   %int_extend = zext i32 %maximum_u323 to i64
-  store i64 %int_extend, ptr %maximum, align 4
+  store i64 %int_extend, ptr %maximum, align 8
   store i32 0, ptr %success, align 4
   %data = getelementptr inbounds i8, ptr %text1, i8 0
-  %place4 = load i32, ptr %data, align 4
+  %place4 = load ptr, ptr %data, align 4
   %length5 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place6 = load i64, ptr %length5, align 4
+  %place6 = load i64, ptr %length5, align 8
   %int_trunc = trunc i64 %place6 to i32
   %data7 = getelementptr inbounds i8, ptr %struct_literal, i8 0
-  store i32 %place4, ptr %data7, align 4
+  store ptr %place4, ptr %data7, align 4
   %length8 = getelementptr inbounds i8, ptr %struct_literal, i8 4
   store i32 %int_trunc, ptr %length8, align 4
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %iovec, ptr align 1 %struct_literal, i32 8, i1 false)
@@ -166,15 +157,15 @@ entry:
   store i32 0, ptr %result, align 4
   store i32 0, ptr %count, align 4
   %length10 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place11 = load i64, ptr %length10, align 4
-  %zero12 = load i64, ptr %zero, align 4
+  %place11 = load i64, ptr %length10, align 8
+  %zero12 = load i64, ptr %zero, align 8
   %ne = icmp ne i64 %place11, %zero12
   br i1 %ne, label %short_circuit.rhs, label %short_circuit.merge
 
 short_circuit.rhs:                                ; preds = %entry
   %length13 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place14 = load i64, ptr %length13, align 4
-  %maximum15 = load i64, ptr %maximum, align 4
+  %place14 = load i64, ptr %length13, align 8
+  %maximum15 = load i64, ptr %maximum, align 8
   %le = icmp ule i64 %place14, %maximum15
   br label %short_circuit.merge
 
@@ -183,68 +174,66 @@ short_circuit.merge:                              ; preds = %short_circuit.rhs, 
   br i1 %short_circuit, label %if.then, label %if.else
 
 if.then:                                          ; preds = %short_circuit.merge
-  %address = ptrtoint ptr %iovec to i32
-  %address16 = ptrtoint ptr %byte_count to i32
-  %call = call i32 @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__66645f77726974655f6f6e6365(i32 1, i32 %address, i32 %address16)
+  %call = call i32 @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__66645f77726974655f6f6e6365(i32 1, ptr %iovec, ptr %byte_count)
   store i32 %call, ptr %assignment_value, align 4
-  %assignment_value17 = load i32, ptr %assignment_value, align 4
-  store i32 %assignment_value17, ptr %result, align 4
-  %value18 = getelementptr inbounds i8, ptr %byte_count, i8 0
-  %place19 = load i32, ptr %value18, align 4
-  store i32 %place19, ptr %assignment_value20, align 4
-  %assignment_value21 = load i32, ptr %assignment_value20, align 4
-  store i32 %assignment_value21, ptr %count, align 4
-  %result22 = load i32, ptr %result, align 4
-  %success23 = load i32, ptr %success, align 4
-  %eq24 = icmp eq i32 %result22, %success23
-  br i1 %eq24, label %if.then25, label %if.else26
+  %assignment_value16 = load i32, ptr %assignment_value, align 4
+  store i32 %assignment_value16, ptr %result, align 4
+  %value17 = getelementptr inbounds i8, ptr %byte_count, i8 0
+  %place18 = load i32, ptr %value17, align 4
+  store i32 %place18, ptr %assignment_value19, align 4
+  %assignment_value20 = load i32, ptr %assignment_value19, align 4
+  store i32 %assignment_value20, ptr %count, align 4
+  %result21 = load i32, ptr %result, align 4
+  %success22 = load i32, ptr %success, align 4
+  %eq23 = icmp eq i32 %result21, %success22
+  br i1 %eq23, label %if.then24, label %if.else25
 
 if.else:                                          ; preds = %short_circuit.merge
-  store i64 0, ptr %assignment_value42, align 4
-  %assignment_value43 = load i64, ptr %assignment_value42, align 4
-  store i64 %assignment_value43, ptr %reported, align 4
-  %length44 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place45 = load i64, ptr %length44, align 4
-  %zero46 = load i64, ptr %zero, align 4
-  %eq47 = icmp eq i64 %place45, %zero46
-  store i1 %eq47, ptr %assignment_value48, align 1
-  %assignment_value49 = load i1, ptr %assignment_value48, align 1
-  store i1 %assignment_value49, ptr %complete, align 1
+  store i64 0, ptr %assignment_value41, align 8
+  %assignment_value42 = load i64, ptr %assignment_value41, align 8
+  store i64 %assignment_value42, ptr %reported, align 8
+  %length43 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place44 = load i64, ptr %length43, align 8
+  %zero45 = load i64, ptr %zero, align 8
+  %eq46 = icmp eq i64 %place44, %zero45
+  store i1 %eq46, ptr %assignment_value47, align 1
+  %assignment_value48 = load i1, ptr %assignment_value47, align 1
+  store i1 %assignment_value48, ptr %complete, align 1
   br label %if.merge
 
-if.merge:                                         ; preds = %if.else, %if.merge27
-  %reported50 = load i64, ptr %reported, align 4
-  %complete51 = load i1, ptr %complete, align 1
-  %output = insertvalue { i64, i1 } zeroinitializer, i64 %reported50, 0
-  %output52 = insertvalue { i64, i1 } %output, i1 %complete51, 1
+if.merge:                                         ; preds = %if.else, %if.merge26
+  %reported49 = load i64, ptr %reported, align 8
+  %complete50 = load i1, ptr %complete, align 1
+  %output = insertvalue { i64, i1 } zeroinitializer, i64 %reported49, 0
+  %output51 = insertvalue { i64, i1 } %output, i1 %complete50, 1
   %aggregate_formal_owned = icmp ne ptr %0, null
   br i1 %aggregate_formal_owned, label %aggregate.formal.release, label %aggregate.formal.end
 
-if.then25:                                        ; preds = %if.then
-  %count28 = load i32, ptr %count, align 4
-  %int_extend29 = zext i32 %count28 to i64
-  store i64 %int_extend29, ptr %assignment_value30, align 4
-  %assignment_value31 = load i64, ptr %assignment_value30, align 4
-  store i64 %assignment_value31, ptr %reported, align 4
-  %reported32 = load i64, ptr %reported, align 4
-  %length33 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place34 = load i64, ptr %length33, align 4
-  %eq35 = icmp eq i64 %reported32, %place34
-  store i1 %eq35, ptr %assignment_value36, align 1
-  %assignment_value37 = load i1, ptr %assignment_value36, align 1
-  store i1 %assignment_value37, ptr %complete, align 1
-  br label %if.merge27
+if.then24:                                        ; preds = %if.then
+  %count27 = load i32, ptr %count, align 4
+  %int_extend28 = zext i32 %count27 to i64
+  store i64 %int_extend28, ptr %assignment_value29, align 8
+  %assignment_value30 = load i64, ptr %assignment_value29, align 8
+  store i64 %assignment_value30, ptr %reported, align 8
+  %reported31 = load i64, ptr %reported, align 8
+  %length32 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place33 = load i64, ptr %length32, align 8
+  %eq34 = icmp eq i64 %reported31, %place33
+  store i1 %eq34, ptr %assignment_value35, align 1
+  %assignment_value36 = load i1, ptr %assignment_value35, align 1
+  store i1 %assignment_value36, ptr %complete, align 1
+  br label %if.merge26
 
-if.else26:                                        ; preds = %if.then
-  store i64 0, ptr %assignment_value38, align 4
-  %assignment_value39 = load i64, ptr %assignment_value38, align 4
-  store i64 %assignment_value39, ptr %reported, align 4
-  store i1 false, ptr %assignment_value40, align 1
-  %assignment_value41 = load i1, ptr %assignment_value40, align 1
-  store i1 %assignment_value41, ptr %complete, align 1
-  br label %if.merge27
+if.else25:                                        ; preds = %if.then
+  store i64 0, ptr %assignment_value37, align 8
+  %assignment_value38 = load i64, ptr %assignment_value37, align 8
+  store i64 %assignment_value38, ptr %reported, align 8
+  store i1 false, ptr %assignment_value39, align 1
+  %assignment_value40 = load i1, ptr %assignment_value39, align 1
+  store i1 %assignment_value40, ptr %complete, align 1
+  br label %if.merge26
 
-if.merge27:                                       ; preds = %if.else26, %if.then25
+if.merge26:                                       ; preds = %if.else25, %if.then24
   br label %if.merge
 
 aggregate.formal.release:                         ; preds = %if.merge
@@ -252,18 +241,18 @@ aggregate.formal.release:                         ; preds = %if.merge
   br label %aggregate.formal.end
 
 aggregate.formal.end:                             ; preds = %aggregate.formal.release, %if.merge
-  ret { i64, i1 } %output52
+  ret { i64, i1 } %output51
 }
 
 define { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__657072696e74(ptr %text) #0 {
 entry:
-  %assignment_value48 = alloca i1, align 1
-  %assignment_value42 = alloca i64, align 8
-  %assignment_value40 = alloca i1, align 1
-  %assignment_value38 = alloca i64, align 8
-  %assignment_value36 = alloca i1, align 1
-  %assignment_value30 = alloca i64, align 8
-  %assignment_value20 = alloca i32, align 4
+  %assignment_value47 = alloca i1, align 1
+  %assignment_value41 = alloca i64, align 8
+  %assignment_value39 = alloca i1, align 1
+  %assignment_value37 = alloca i64, align 8
+  %assignment_value35 = alloca i1, align 1
+  %assignment_value29 = alloca i64, align 8
+  %assignment_value19 = alloca i32, align 4
   %assignment_value = alloca i32, align 4
   %count = alloca i32, align 4
   %result = alloca i32, align 4
@@ -279,25 +268,25 @@ entry:
   %reported = alloca i64, align 8
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  store i64 0, ptr %reported, align 4
-  store i64 0, ptr %zero, align 4
+  store i64 0, ptr %reported, align 8
+  store i64 0, ptr %zero, align 8
   %length = getelementptr inbounds i8, ptr %text1, i8 8
-  %place = load i64, ptr %length, align 4
-  %zero2 = load i64, ptr %zero, align 4
+  %place = load i64, ptr %length, align 8
+  %zero2 = load i64, ptr %zero, align 8
   %eq = icmp eq i64 %place, %zero2
   store i1 %eq, ptr %complete, align 1
   store i32 -1, ptr %maximum_u32, align 4
   %maximum_u323 = load i32, ptr %maximum_u32, align 4
   %int_extend = zext i32 %maximum_u323 to i64
-  store i64 %int_extend, ptr %maximum, align 4
+  store i64 %int_extend, ptr %maximum, align 8
   store i32 0, ptr %success, align 4
   %data = getelementptr inbounds i8, ptr %text1, i8 0
-  %place4 = load i32, ptr %data, align 4
+  %place4 = load ptr, ptr %data, align 4
   %length5 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place6 = load i64, ptr %length5, align 4
+  %place6 = load i64, ptr %length5, align 8
   %int_trunc = trunc i64 %place6 to i32
   %data7 = getelementptr inbounds i8, ptr %struct_literal, i8 0
-  store i32 %place4, ptr %data7, align 4
+  store ptr %place4, ptr %data7, align 4
   %length8 = getelementptr inbounds i8, ptr %struct_literal, i8 4
   store i32 %int_trunc, ptr %length8, align 4
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %iovec, ptr align 1 %struct_literal, i32 8, i1 false)
@@ -307,15 +296,15 @@ entry:
   store i32 0, ptr %result, align 4
   store i32 0, ptr %count, align 4
   %length10 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place11 = load i64, ptr %length10, align 4
-  %zero12 = load i64, ptr %zero, align 4
+  %place11 = load i64, ptr %length10, align 8
+  %zero12 = load i64, ptr %zero, align 8
   %ne = icmp ne i64 %place11, %zero12
   br i1 %ne, label %short_circuit.rhs, label %short_circuit.merge
 
 short_circuit.rhs:                                ; preds = %entry
   %length13 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place14 = load i64, ptr %length13, align 4
-  %maximum15 = load i64, ptr %maximum, align 4
+  %place14 = load i64, ptr %length13, align 8
+  %maximum15 = load i64, ptr %maximum, align 8
   %le = icmp ule i64 %place14, %maximum15
   br label %short_circuit.merge
 
@@ -324,79 +313,77 @@ short_circuit.merge:                              ; preds = %short_circuit.rhs, 
   br i1 %short_circuit, label %if.then, label %if.else
 
 if.then:                                          ; preds = %short_circuit.merge
-  %address = ptrtoint ptr %iovec to i32
-  %address16 = ptrtoint ptr %byte_count to i32
-  %call = call i32 @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__66645f77726974655f6f6e6365(i32 2, i32 %address, i32 %address16)
+  %call = call i32 @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__66645f77726974655f6f6e6365(i32 2, ptr %iovec, ptr %byte_count)
   store i32 %call, ptr %assignment_value, align 4
-  %assignment_value17 = load i32, ptr %assignment_value, align 4
-  store i32 %assignment_value17, ptr %result, align 4
-  %value18 = getelementptr inbounds i8, ptr %byte_count, i8 0
-  %place19 = load i32, ptr %value18, align 4
-  store i32 %place19, ptr %assignment_value20, align 4
-  %assignment_value21 = load i32, ptr %assignment_value20, align 4
-  store i32 %assignment_value21, ptr %count, align 4
-  %result22 = load i32, ptr %result, align 4
-  %success23 = load i32, ptr %success, align 4
-  %eq24 = icmp eq i32 %result22, %success23
-  br i1 %eq24, label %if.then25, label %if.else26
+  %assignment_value16 = load i32, ptr %assignment_value, align 4
+  store i32 %assignment_value16, ptr %result, align 4
+  %value17 = getelementptr inbounds i8, ptr %byte_count, i8 0
+  %place18 = load i32, ptr %value17, align 4
+  store i32 %place18, ptr %assignment_value19, align 4
+  %assignment_value20 = load i32, ptr %assignment_value19, align 4
+  store i32 %assignment_value20, ptr %count, align 4
+  %result21 = load i32, ptr %result, align 4
+  %success22 = load i32, ptr %success, align 4
+  %eq23 = icmp eq i32 %result21, %success22
+  br i1 %eq23, label %if.then24, label %if.else25
 
 if.else:                                          ; preds = %short_circuit.merge
-  store i64 0, ptr %assignment_value42, align 4
-  %assignment_value43 = load i64, ptr %assignment_value42, align 4
-  store i64 %assignment_value43, ptr %reported, align 4
-  %length44 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place45 = load i64, ptr %length44, align 4
-  %zero46 = load i64, ptr %zero, align 4
-  %eq47 = icmp eq i64 %place45, %zero46
-  store i1 %eq47, ptr %assignment_value48, align 1
-  %assignment_value49 = load i1, ptr %assignment_value48, align 1
-  store i1 %assignment_value49, ptr %complete, align 1
+  store i64 0, ptr %assignment_value41, align 8
+  %assignment_value42 = load i64, ptr %assignment_value41, align 8
+  store i64 %assignment_value42, ptr %reported, align 8
+  %length43 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place44 = load i64, ptr %length43, align 8
+  %zero45 = load i64, ptr %zero, align 8
+  %eq46 = icmp eq i64 %place44, %zero45
+  store i1 %eq46, ptr %assignment_value47, align 1
+  %assignment_value48 = load i1, ptr %assignment_value47, align 1
+  store i1 %assignment_value48, ptr %complete, align 1
   br label %if.merge
 
-if.merge:                                         ; preds = %if.else, %if.merge27
-  %reported50 = load i64, ptr %reported, align 4
-  %complete51 = load i1, ptr %complete, align 1
-  %output = insertvalue { i64, i1 } zeroinitializer, i64 %reported50, 0
-  %output52 = insertvalue { i64, i1 } %output, i1 %complete51, 1
-  ret { i64, i1 } %output52
+if.merge:                                         ; preds = %if.else, %if.merge26
+  %reported49 = load i64, ptr %reported, align 8
+  %complete50 = load i1, ptr %complete, align 1
+  %output = insertvalue { i64, i1 } zeroinitializer, i64 %reported49, 0
+  %output51 = insertvalue { i64, i1 } %output, i1 %complete50, 1
+  ret { i64, i1 } %output51
 
-if.then25:                                        ; preds = %if.then
-  %count28 = load i32, ptr %count, align 4
-  %int_extend29 = zext i32 %count28 to i64
-  store i64 %int_extend29, ptr %assignment_value30, align 4
-  %assignment_value31 = load i64, ptr %assignment_value30, align 4
-  store i64 %assignment_value31, ptr %reported, align 4
-  %reported32 = load i64, ptr %reported, align 4
-  %length33 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place34 = load i64, ptr %length33, align 4
-  %eq35 = icmp eq i64 %reported32, %place34
-  store i1 %eq35, ptr %assignment_value36, align 1
-  %assignment_value37 = load i1, ptr %assignment_value36, align 1
-  store i1 %assignment_value37, ptr %complete, align 1
-  br label %if.merge27
+if.then24:                                        ; preds = %if.then
+  %count27 = load i32, ptr %count, align 4
+  %int_extend28 = zext i32 %count27 to i64
+  store i64 %int_extend28, ptr %assignment_value29, align 8
+  %assignment_value30 = load i64, ptr %assignment_value29, align 8
+  store i64 %assignment_value30, ptr %reported, align 8
+  %reported31 = load i64, ptr %reported, align 8
+  %length32 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place33 = load i64, ptr %length32, align 8
+  %eq34 = icmp eq i64 %reported31, %place33
+  store i1 %eq34, ptr %assignment_value35, align 1
+  %assignment_value36 = load i1, ptr %assignment_value35, align 1
+  store i1 %assignment_value36, ptr %complete, align 1
+  br label %if.merge26
 
-if.else26:                                        ; preds = %if.then
-  store i64 0, ptr %assignment_value38, align 4
-  %assignment_value39 = load i64, ptr %assignment_value38, align 4
-  store i64 %assignment_value39, ptr %reported, align 4
-  store i1 false, ptr %assignment_value40, align 1
-  %assignment_value41 = load i1, ptr %assignment_value40, align 1
-  store i1 %assignment_value41, ptr %complete, align 1
-  br label %if.merge27
+if.else25:                                        ; preds = %if.then
+  store i64 0, ptr %assignment_value37, align 8
+  %assignment_value38 = load i64, ptr %assignment_value37, align 8
+  store i64 %assignment_value38, ptr %reported, align 8
+  store i1 false, ptr %assignment_value39, align 1
+  %assignment_value40 = load i1, ptr %assignment_value39, align 1
+  store i1 %assignment_value40, ptr %complete, align 1
+  br label %if.merge26
 
-if.merge27:                                       ; preds = %if.else26, %if.then25
+if.merge26:                                       ; preds = %if.else25, %if.then24
   br label %if.merge
 }
 
-define { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f696e746f(i32 %destination, i64 %capacity) {
+define { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f696e746f(ptr %destination, i64 %capacity) {
 entry:
-  %destination1 = alloca i32, align 4
-  store i32 %destination, ptr %destination1, align 4
+  %destination1 = alloca ptr, align 4
+  store ptr %destination, ptr %destination1, align 4
   %capacity2 = alloca i64, align 8
-  store i64 %capacity, ptr %capacity2, align 4
-  %destination3 = load i32, ptr %destination1, align 4
-  %capacity4 = load i64, ptr %capacity2, align 4
-  %call = call { i64, i1 } @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__726561645f696e746f(i32 %destination3, i64 %capacity4)
+  store i64 %capacity, ptr %capacity2, align 8
+  %destination3 = load ptr, ptr %destination1, align 4
+  %capacity4 = load i64, ptr %capacity2, align 8
+  %call = call { i64, i1 } @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__726561645f696e746f(ptr %destination3, i64 %capacity4)
   ret { i64, i1 } %call
 }
 
@@ -412,8 +399,8 @@ entry:
 define void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__736c6565705f6e73(i64 %nanoseconds) {
 entry:
   %nanoseconds1 = alloca i64, align 8
-  store i64 %nanoseconds, ptr %nanoseconds1, align 4
-  %nanoseconds2 = load i64, ptr %nanoseconds1, align 4
+  store i64 %nanoseconds, ptr %nanoseconds1, align 8
+  %nanoseconds2 = load i64, ptr %nanoseconds1, align 8
   call void @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__736c6565705f6e73(i64 %nanoseconds2)
   ret void
 }
@@ -452,13 +439,13 @@ if.merge:                                         ; preds = %if.else, %if.then
 define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f63617061636974795f737461747573(i64 %length, i64 %maximum, i32 %status) {
 entry:
   %length1 = alloca i64, align 8
-  store i64 %length, ptr %length1, align 4
+  store i64 %length, ptr %length1, align 8
   %maximum2 = alloca i64, align 8
-  store i64 %maximum, ptr %maximum2, align 4
+  store i64 %maximum, ptr %maximum2, align 8
   %status3 = alloca i32, align 4
   store i32 %status, ptr %status3, align 4
-  %length4 = load i64, ptr %length1, align 4
-  %maximum5 = load i64, ptr %maximum2, align 4
+  %length4 = load i64, ptr %length1, align 8
+  %maximum5 = load i64, ptr %maximum2, align 8
   %ge = icmp uge i64 %length4, %maximum5
   br i1 %ge, label %if.then, label %if.else
 
@@ -502,20 +489,20 @@ entry:
   %continuation_minimum = alloca i8, align 1
   %one = alloca i64, align 8
   %zero = alloca i64, align 8
-  %bytes1 = alloca ptr, align 8
-  store ptr %bytes, ptr %bytes1, align 8
+  %bytes1 = alloca ptr, align 4
+  store ptr %bytes, ptr %bytes1, align 4
   %index2 = alloca i64, align 8
-  store i64 %index, ptr %index2, align 4
+  store i64 %index, ptr %index2, align 8
   %result3 = alloca i32, align 4
   store i32 %result, ptr %result3, align 4
   %remaining4 = alloca i64, align 8
-  store i64 %remaining, ptr %remaining4, align 4
+  store i64 %remaining, ptr %remaining4, align 8
   %next_minimum5 = alloca i8, align 1
   store i8 %next_minimum, ptr %next_minimum5, align 1
   %next_maximum6 = alloca i8, align 1
   store i8 %next_maximum, ptr %next_maximum6, align 1
-  store i64 0, ptr %zero, align 4
-  store i64 1, ptr %one, align 4
+  store i64 0, ptr %zero, align 8
+  store i64 1, ptr %one, align 8
   store i8 -128, ptr %continuation_minimum, align 1
   store i8 -65, ptr %continuation_maximum, align 1
   store i8 -62, ptr %two_byte_minimum, align 1
@@ -526,13 +513,13 @@ entry:
   store i8 -19, ptr %ed, align 1
   store i8 -16, ptr %f0, align 1
   store i8 -12, ptr %f4, align 1
-  %bytes7 = load ptr, ptr %bytes1, align 8
-  %index8 = load i64, ptr %index2, align 4
+  %bytes7 = load ptr, ptr %bytes1, align 4
+  %index8 = load i64, ptr %index2, align 8
   %array_element = getelementptr inbounds i8, ptr %bytes7, i64 %index8
   %place = load i8, ptr %array_element, align 1
   store i8 %place, ptr %byte, align 1
-  %remaining9 = load i64, ptr %remaining4, align 4
-  %zero10 = load i64, ptr %zero, align 4
+  %remaining9 = load i64, ptr %remaining4, align 8
+  %zero10 = load i64, ptr %zero, align 8
   %ne = icmp ne i64 %remaining9, %zero10
   br i1 %ne, label %if.then, label %if.else
 
@@ -549,8 +536,8 @@ if.else:                                          ; preds = %entry
   br i1 %ge, label %short_circuit.rhs30, label %short_circuit.merge31
 
 if.merge:                                         ; preds = %if.merge110, %if.merge16
-  %bytes113 = load ptr, ptr %bytes1, align 8
-  %remaining114 = load i64, ptr %remaining4, align 4
+  %bytes113 = load ptr, ptr %bytes1, align 4
+  %remaining114 = load i64, ptr %remaining4, align 8
   %next_minimum115 = load i8, ptr %next_minimum5, align 1
   %next_maximum116 = load i8, ptr %next_maximum6, align 1
   %result117 = load i32, ptr %result3, align 4
@@ -578,12 +565,12 @@ if.then15:                                        ; preds = %short_circuit.merge
   br label %if.merge16
 
 if.merge16:                                       ; preds = %if.then15, %short_circuit.merge
-  %remaining18 = load i64, ptr %remaining4, align 4
-  %one19 = load i64, ptr %one, align 4
+  %remaining18 = load i64, ptr %remaining4, align 8
+  %one19 = load i64, ptr %one, align 8
   %sub = sub i64 %remaining18, %one19
-  store i64 %sub, ptr %assignment_value20, align 4
-  %assignment_value21 = load i64, ptr %assignment_value20, align 4
-  store i64 %assignment_value21, ptr %remaining4, align 4
+  store i64 %sub, ptr %assignment_value20, align 8
+  %assignment_value21 = load i64, ptr %assignment_value20, align 8
+  store i64 %assignment_value21, ptr %remaining4, align 8
   %continuation_minimum22 = load i8, ptr %continuation_minimum, align 1
   store i8 %continuation_minimum22, ptr %assignment_value23, align 1
   %assignment_value24 = load i8, ptr %assignment_value23, align 1
@@ -627,10 +614,10 @@ short_circuit.merge44:                            ; preds = %short_circuit.rhs43
   br i1 %short_circuit48, label %if.then49, label %if.merge50
 
 if.then49:                                        ; preds = %short_circuit.merge44
-  %one51 = load i64, ptr %one, align 4
-  store i64 %one51, ptr %assignment_value52, align 4
-  %assignment_value53 = load i64, ptr %assignment_value52, align 4
-  store i64 %assignment_value53, ptr %remaining4, align 4
+  %one51 = load i64, ptr %one, align 8
+  store i64 %one51, ptr %assignment_value52, align 8
+  %assignment_value53 = load i64, ptr %assignment_value52, align 8
+  store i64 %assignment_value53, ptr %remaining4, align 8
   br label %if.merge50
 
 if.merge50:                                       ; preds = %if.then49, %short_circuit.merge44
@@ -650,9 +637,9 @@ short_circuit.merge58:                            ; preds = %short_circuit.rhs57
   br i1 %short_circuit62, label %if.then63, label %if.merge64
 
 if.then63:                                        ; preds = %short_circuit.merge58
-  store i64 2, ptr %assignment_value65, align 4
-  %assignment_value66 = load i64, ptr %assignment_value65, align 4
-  store i64 %assignment_value66, ptr %remaining4, align 4
+  store i64 2, ptr %assignment_value65, align 8
+  %assignment_value66 = load i64, ptr %assignment_value65, align 8
+  store i64 %assignment_value66, ptr %remaining4, align 8
   %byte67 = load i8, ptr %byte, align 1
   %e068 = load i8, ptr %e0, align 1
   %eq = icmp eq i8 %byte67, %e068
@@ -696,9 +683,9 @@ short_circuit.merge84:                            ; preds = %short_circuit.rhs83
   br i1 %short_circuit87, label %if.then88, label %if.merge89
 
 if.then88:                                        ; preds = %short_circuit.merge84
-  store i64 3, ptr %assignment_value90, align 4
-  %assignment_value91 = load i64, ptr %assignment_value90, align 4
-  store i64 %assignment_value91, ptr %remaining4, align 4
+  store i64 3, ptr %assignment_value90, align 8
+  %assignment_value91 = load i64, ptr %assignment_value90, align 8
+  store i64 %assignment_value91, ptr %remaining4, align 8
   %byte92 = load i8, ptr %byte, align 1
   %f093 = load i8, ptr %f0, align 1
   %eq94 = icmp eq i8 %byte92, %f093
@@ -747,54 +734,54 @@ entry:
   %assignment_value79 = alloca i8, align 1
   %assignment_value76 = alloca i8, align 1
   %assignment_value73 = alloca i64, align 8
-  %assignment_value70 = alloca ptr, align 8
+  %assignment_value70 = alloca ptr, align 4
   %assignment_value59 = alloca i32, align 4
   %assignment_value56 = alloca i8, align 1
   %assignment_value53 = alloca i8, align 1
   %assignment_value50 = alloca i64, align 8
-  %assignment_value47 = alloca ptr, align 8
+  %assignment_value47 = alloca ptr, align 4
   %middle = alloca i64, align 8
   %two = alloca i64, align 8
   %assignment_value33 = alloca i32, align 4
   %assignment_value30 = alloca i8, align 1
   %assignment_value27 = alloca i8, align 1
   %assignment_value24 = alloca i64, align 8
-  %assignment_value = alloca ptr, align 8
+  %assignment_value = alloca ptr, align 4
   %count = alloca i64, align 8
   %one = alloca i64, align 8
-  %bytes1 = alloca ptr, align 8
-  store ptr %bytes, ptr %bytes1, align 8
+  %bytes1 = alloca ptr, align 4
+  store ptr %bytes, ptr %bytes1, align 4
   %low2 = alloca i64, align 8
-  store i64 %low, ptr %low2, align 4
+  store i64 %low, ptr %low2, align 8
   %high3 = alloca i64, align 8
-  store i64 %high, ptr %high3, align 4
+  store i64 %high, ptr %high3, align 8
   %remaining4 = alloca i64, align 8
-  store i64 %remaining, ptr %remaining4, align 4
+  store i64 %remaining, ptr %remaining4, align 8
   %minimum5 = alloca i8, align 1
   store i8 %minimum, ptr %minimum5, align 1
   %maximum6 = alloca i8, align 1
   store i8 %maximum, ptr %maximum6, align 1
   %status7 = alloca i32, align 4
   store i32 %status, ptr %status7, align 4
-  store i64 1, ptr %one, align 4
-  %low8 = load i64, ptr %low2, align 4
-  %high9 = load i64, ptr %high3, align 4
+  store i64 1, ptr %one, align 8
+  %low8 = load i64, ptr %low2, align 8
+  %high9 = load i64, ptr %high3, align 8
   %lt = icmp ult i64 %low8, %high9
   br i1 %lt, label %if.then, label %if.merge
 
 if.then:                                          ; preds = %entry
-  %high10 = load i64, ptr %high3, align 4
-  %low11 = load i64, ptr %low2, align 4
+  %high10 = load i64, ptr %high3, align 8
+  %low11 = load i64, ptr %low2, align 8
   %sub = sub i64 %high10, %low11
-  store i64 %sub, ptr %count, align 4
-  %count12 = load i64, ptr %count, align 4
-  %one13 = load i64, ptr %one, align 4
+  store i64 %sub, ptr %count, align 8
+  %count12 = load i64, ptr %count, align 8
+  %one13 = load i64, ptr %one, align 8
   %eq = icmp eq i64 %count12, %one13
   br i1 %eq, label %if.then14, label %if.else
 
 if.merge:                                         ; preds = %if.merge15, %entry
-  %bytes84 = load ptr, ptr %bytes1, align 8
-  %remaining85 = load i64, ptr %remaining4, align 4
+  %bytes84 = load ptr, ptr %bytes1, align 4
+  %remaining85 = load i64, ptr %remaining4, align 8
   %minimum86 = load i8, ptr %minimum5, align 1
   %maximum87 = load i8, ptr %maximum6, align 1
   %status88 = load i32, ptr %status7, align 4
@@ -806,19 +793,19 @@ if.merge:                                         ; preds = %if.merge15, %entry
   ret { ptr, i64, i8, i8, i32 } %output93
 
 if.then14:                                        ; preds = %if.then
-  %bytes16 = load ptr, ptr %bytes1, align 8
-  %low17 = load i64, ptr %low2, align 4
+  %bytes16 = load ptr, ptr %bytes1, align 4
+  %low17 = load i64, ptr %low2, align 8
   %status18 = load i32, ptr %status7, align 4
-  %remaining19 = load i64, ptr %remaining4, align 4
+  %remaining19 = load i64, ptr %remaining4, align 8
   %minimum20 = load i8, ptr %minimum5, align 1
   %maximum21 = load i8, ptr %maximum6, align 1
   %call = call { ptr, i64, i8, i8, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f757466385f73746570(ptr %bytes16, i64 %low17, i32 %status18, i64 %remaining19, i8 %minimum20, i8 %maximum21)
   %output = extractvalue { ptr, i64, i8, i8, i32 } %call, 0
-  store ptr %output, ptr %assignment_value, align 8
-  %assignment_value22 = load ptr, ptr %assignment_value, align 8
+  store ptr %output, ptr %assignment_value, align 4
+  %assignment_value22 = load ptr, ptr %assignment_value, align 4
   %output23 = extractvalue { ptr, i64, i8, i8, i32 } %call, 1
-  store i64 %output23, ptr %assignment_value24, align 4
-  %assignment_value25 = load i64, ptr %assignment_value24, align 4
+  store i64 %output23, ptr %assignment_value24, align 8
+  %assignment_value25 = load i64, ptr %assignment_value24, align 8
   %output26 = extractvalue { ptr, i64, i8, i8, i32 } %call, 2
   store i8 %output26, ptr %assignment_value27, align 1
   %assignment_value28 = load i8, ptr %assignment_value27, align 1
@@ -828,35 +815,35 @@ if.then14:                                        ; preds = %if.then
   %output32 = extractvalue { ptr, i64, i8, i8, i32 } %call, 4
   store i32 %output32, ptr %assignment_value33, align 4
   %assignment_value34 = load i32, ptr %assignment_value33, align 4
-  store ptr %assignment_value22, ptr %bytes1, align 8
-  store i64 %assignment_value25, ptr %remaining4, align 4
+  store ptr %assignment_value22, ptr %bytes1, align 4
+  store i64 %assignment_value25, ptr %remaining4, align 8
   store i8 %assignment_value28, ptr %minimum5, align 1
   store i8 %assignment_value31, ptr %maximum6, align 1
   store i32 %assignment_value34, ptr %status7, align 4
   br label %if.merge15
 
 if.else:                                          ; preds = %if.then
-  store i64 2, ptr %two, align 4
-  %low35 = load i64, ptr %low2, align 4
-  %count36 = load i64, ptr %count, align 4
-  %two37 = load i64, ptr %two, align 4
+  store i64 2, ptr %two, align 8
+  %low35 = load i64, ptr %low2, align 8
+  %count36 = load i64, ptr %count, align 8
+  %two37 = load i64, ptr %two, align 8
   %div = udiv i64 %count36, %two37
   %add = add i64 %low35, %div
-  store i64 %add, ptr %middle, align 4
-  %bytes38 = load ptr, ptr %bytes1, align 8
-  %low39 = load i64, ptr %low2, align 4
-  %middle40 = load i64, ptr %middle, align 4
-  %remaining41 = load i64, ptr %remaining4, align 4
+  store i64 %add, ptr %middle, align 8
+  %bytes38 = load ptr, ptr %bytes1, align 4
+  %low39 = load i64, ptr %low2, align 8
+  %middle40 = load i64, ptr %middle, align 8
+  %remaining41 = load i64, ptr %remaining4, align 8
   %minimum42 = load i8, ptr %minimum5, align 1
   %maximum43 = load i8, ptr %maximum6, align 1
   %status44 = load i32, ptr %status7, align 4
   %call45 = call { ptr, i64, i8, i8, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f757466385f72616e6765(ptr %bytes38, i64 %low39, i64 %middle40, i64 %remaining41, i8 %minimum42, i8 %maximum43, i32 %status44)
   %output46 = extractvalue { ptr, i64, i8, i8, i32 } %call45, 0
-  store ptr %output46, ptr %assignment_value47, align 8
-  %assignment_value48 = load ptr, ptr %assignment_value47, align 8
+  store ptr %output46, ptr %assignment_value47, align 4
+  %assignment_value48 = load ptr, ptr %assignment_value47, align 4
   %output49 = extractvalue { ptr, i64, i8, i8, i32 } %call45, 1
-  store i64 %output49, ptr %assignment_value50, align 4
-  %assignment_value51 = load i64, ptr %assignment_value50, align 4
+  store i64 %output49, ptr %assignment_value50, align 8
+  %assignment_value51 = load i64, ptr %assignment_value50, align 8
   %output52 = extractvalue { ptr, i64, i8, i8, i32 } %call45, 2
   store i8 %output52, ptr %assignment_value53, align 1
   %assignment_value54 = load i8, ptr %assignment_value53, align 1
@@ -866,25 +853,25 @@ if.else:                                          ; preds = %if.then
   %output58 = extractvalue { ptr, i64, i8, i8, i32 } %call45, 4
   store i32 %output58, ptr %assignment_value59, align 4
   %assignment_value60 = load i32, ptr %assignment_value59, align 4
-  store ptr %assignment_value48, ptr %bytes1, align 8
-  store i64 %assignment_value51, ptr %remaining4, align 4
+  store ptr %assignment_value48, ptr %bytes1, align 4
+  store i64 %assignment_value51, ptr %remaining4, align 8
   store i8 %assignment_value54, ptr %minimum5, align 1
   store i8 %assignment_value57, ptr %maximum6, align 1
   store i32 %assignment_value60, ptr %status7, align 4
-  %bytes61 = load ptr, ptr %bytes1, align 8
-  %middle62 = load i64, ptr %middle, align 4
-  %high63 = load i64, ptr %high3, align 4
-  %remaining64 = load i64, ptr %remaining4, align 4
+  %bytes61 = load ptr, ptr %bytes1, align 4
+  %middle62 = load i64, ptr %middle, align 8
+  %high63 = load i64, ptr %high3, align 8
+  %remaining64 = load i64, ptr %remaining4, align 8
   %minimum65 = load i8, ptr %minimum5, align 1
   %maximum66 = load i8, ptr %maximum6, align 1
   %status67 = load i32, ptr %status7, align 4
   %call68 = call { ptr, i64, i8, i8, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f757466385f72616e6765(ptr %bytes61, i64 %middle62, i64 %high63, i64 %remaining64, i8 %minimum65, i8 %maximum66, i32 %status67)
   %output69 = extractvalue { ptr, i64, i8, i8, i32 } %call68, 0
-  store ptr %output69, ptr %assignment_value70, align 8
-  %assignment_value71 = load ptr, ptr %assignment_value70, align 8
+  store ptr %output69, ptr %assignment_value70, align 4
+  %assignment_value71 = load ptr, ptr %assignment_value70, align 4
   %output72 = extractvalue { ptr, i64, i8, i8, i32 } %call68, 1
-  store i64 %output72, ptr %assignment_value73, align 4
-  %assignment_value74 = load i64, ptr %assignment_value73, align 4
+  store i64 %output72, ptr %assignment_value73, align 8
+  %assignment_value74 = load i64, ptr %assignment_value73, align 8
   %output75 = extractvalue { ptr, i64, i8, i8, i32 } %call68, 2
   store i8 %output75, ptr %assignment_value76, align 1
   %assignment_value77 = load i8, ptr %assignment_value76, align 1
@@ -894,8 +881,8 @@ if.else:                                          ; preds = %if.then
   %output81 = extractvalue { ptr, i64, i8, i8, i32 } %call68, 4
   store i32 %output81, ptr %assignment_value82, align 4
   %assignment_value83 = load i32, ptr %assignment_value82, align 4
-  store ptr %assignment_value71, ptr %bytes1, align 8
-  store i64 %assignment_value74, ptr %remaining4, align 4
+  store ptr %assignment_value71, ptr %bytes1, align 4
+  store i64 %assignment_value74, ptr %remaining4, align 8
   store i8 %assignment_value77, ptr %minimum5, align 1
   store i8 %assignment_value80, ptr %maximum6, align 1
   store i32 %assignment_value83, ptr %status7, align 4
@@ -905,7 +892,7 @@ if.merge15:                                       ; preds = %if.else, %if.then14
   br label %if.merge
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f73746570(i32 %view) {
+define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f73746570(ptr %view) {
 entry:
   %assignment_value7 = alloca i1, align 1
   %assignment_value = alloca i64, align 8
@@ -913,15 +900,15 @@ entry:
   %count = alloca i64, align 8
   %one = alloca i64, align 8
   %zero = alloca i64, align 8
-  %view1 = alloca i32, align 4
-  store i32 %view, ptr %view1, align 4
-  store i64 0, ptr %zero, align 4
-  store i64 1, ptr %one, align 4
-  %zero2 = load i64, ptr %zero, align 4
-  store i64 %zero2, ptr %count, align 4
+  %view1 = alloca ptr, align 4
+  store ptr %view, ptr %view1, align 4
+  store i64 0, ptr %zero, align 8
+  store i64 1, ptr %one, align 8
+  %zero2 = load i64, ptr %zero, align 8
+  store i64 %zero2, ptr %count, align 8
   store i1 false, ptr %complete, align 1
-  %view3 = load i32, ptr %view1, align 4
-  %deref_is_null = icmp eq i32 %view3, 0
+  %view3 = load ptr, ptr %view1, align 4
+  %deref_is_null = icmp eq ptr %view3, null
   br i1 %deref_is_null, label %deref_null_panic, label %deref_null_continue
 
 deref_null_panic:                                 ; preds = %entry
@@ -929,17 +916,15 @@ deref_null_panic:                                 ; preds = %entry
   unreachable
 
 deref_null_continue:                              ; preds = %entry
-  %deref = inttoptr i32 %view3 to ptr
-  %address = ptrtoint ptr %deref to i32
-  %one4 = load i64, ptr %one, align 4
-  %call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f696e746f(i32 %address, i64 %one4)
+  %one4 = load i64, ptr %one, align 8
+  %call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f696e746f(ptr %view3, i64 %one4)
   %output = extractvalue { i64, i1 } %call, 0
-  store i64 %output, ptr %assignment_value, align 4
-  %assignment_value5 = load i64, ptr %assignment_value, align 4
+  store i64 %output, ptr %assignment_value, align 8
+  %assignment_value5 = load i64, ptr %assignment_value, align 8
   %output6 = extractvalue { i64, i1 } %call, 1
   store i1 %output6, ptr %assignment_value7, align 1
   %assignment_value8 = load i1, ptr %assignment_value7, align 1
-  store i64 %assignment_value5, ptr %count, align 4
+  store i64 %assignment_value5, ptr %count, align 8
   store i1 %assignment_value8, ptr %complete, align 1
   %complete9 = load i1, ptr %complete, align 1
   %not = xor i1 %complete9, true
@@ -949,25 +934,25 @@ if.then:                                          ; preds = %deref_null_continue
   br label %if.merge
 
 if.else:                                          ; preds = %deref_null_continue
-  %count10 = load i64, ptr %count, align 4
-  %zero11 = load i64, ptr %zero, align 4
+  %count10 = load i64, ptr %count, align 8
+  %zero11 = load i64, ptr %zero, align 8
   %eq = icmp eq i64 %count10, %zero11
   br i1 %eq, label %if.then12, label %if.else13
 
 if.merge:                                         ; preds = %if.merge14, %if.then
-  %if25 = phi i32 [ 2, %if.then ], [ %if24, %if.merge14 ]
-  ret i32 %if25
+  %if24 = phi i32 [ 2, %if.then ], [ %if23, %if.merge14 ]
+  ret i32 %if24
 
 if.then12:                                        ; preds = %if.else
   br label %if.merge14
 
 if.else13:                                        ; preds = %if.else
-  %view15 = load i32, ptr %view1, align 4
-  %deref_is_null16 = icmp eq i32 %view15, 0
+  %view15 = load ptr, ptr %view1, align 4
+  %deref_is_null16 = icmp eq ptr %view15, null
   br i1 %deref_is_null16, label %deref_null_panic17, label %deref_null_continue18
 
-if.merge14:                                       ; preds = %if.merge23, %if.then12
-  %if24 = phi i32 [ 1, %if.then12 ], [ %if, %if.merge23 ]
+if.merge14:                                       ; preds = %if.merge22, %if.then12
+  %if23 = phi i32 [ 1, %if.then12 ], [ %if, %if.merge22 ]
   br label %if.merge
 
 deref_null_panic17:                               ; preds = %if.else13
@@ -975,26 +960,25 @@ deref_null_panic17:                               ; preds = %if.else13
   unreachable
 
 deref_null_continue18:                            ; preds = %if.else13
-  %deref19 = inttoptr i32 %view15 to ptr
-  %place = load i8, ptr %deref19, align 1
-  %eq20 = icmp eq i8 %place, 10
-  br i1 %eq20, label %if.then21, label %if.else22
+  %place = load i8, ptr %view15, align 1
+  %eq19 = icmp eq i8 %place, 10
+  br i1 %eq19, label %if.then20, label %if.else21
 
-if.then21:                                        ; preds = %deref_null_continue18
-  br label %if.merge23
+if.then20:                                        ; preds = %deref_null_continue18
+  br label %if.merge22
 
-if.else22:                                        ; preds = %deref_null_continue18
-  br label %if.merge23
+if.else21:                                        ; preds = %deref_null_continue18
+  br label %if.merge22
 
-if.merge23:                                       ; preds = %if.else22, %if.then21
-  %if = phi i32 [ 1, %if.then21 ], [ 0, %if.else22 ]
+if.merge22:                                       ; preds = %if.else21, %if.then20
+  %if = phi i32 [ 1, %if.then20 ], [ 0, %if.else21 ]
   br label %if.merge14
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f636f6e74696e7565(i32 %view, i32 %outcome) {
+define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f636f6e74696e7565(ptr %view, i32 %outcome) {
 entry:
-  %view1 = alloca i32, align 4
-  store i32 %view, ptr %view1, align 4
+  %view1 = alloca ptr, align 4
+  store ptr %view, ptr %view1, align 4
   %outcome2 = alloca i32, align 4
   store i32 %outcome, ptr %outcome2, align 4
   br label %self_tail.header
@@ -1005,10 +989,10 @@ self_tail.header:                                 ; preds = %self_tail.then, %en
   br i1 %eq, label %self_tail.then, label %self_tail.else
 
 self_tail.then:                                   ; preds = %self_tail.header
-  %view4 = load i32, ptr %view1, align 4
-  %view5 = load i32, ptr %view1, align 4
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f73746570(i32 %view5)
-  store i32 %view4, ptr %view1, align 4
+  %view4 = load ptr, ptr %view1, align 4
+  %view5 = load ptr, ptr %view1, align 4
+  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f73746570(ptr %view5)
+  store ptr %view4, ptr %view1, align 4
   store i32 %call, ptr %outcome2, align 4
   br label %self_tail.header
 
@@ -1019,15 +1003,15 @@ self_tail.else:                                   ; preds = %self_tail.header
 
 define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f7a65726f5f6361706163697479(i8 %first) #0 {
 entry:
-  %assignment_value60 = alloca i32, align 4
+  %assignment_value58 = alloca i32, align 4
   %outcome = alloca i32, align 4
   %first_outcome = alloca i32, align 4
-  %assignment_value46 = alloca i1, align 1
-  %assignment_value44 = alloca i32, align 4
-  %assignment_value25 = alloca i1, align 1
-  %assignment_value17 = alloca i1, align 1
-  %assignment_value15 = alloca i32, align 4
-  %assignment_value10 = alloca i1, align 1
+  %assignment_value44 = alloca i1, align 1
+  %assignment_value42 = alloca i32, align 4
+  %assignment_value24 = alloca i1, align 1
+  %assignment_value16 = alloca i1, align 1
+  %assignment_value14 = alloca i32, align 4
+  %assignment_value9 = alloca i1, align 1
   %assignment_value = alloca i64, align 8
   %complete = alloca i1, align 1
   %count = alloca i64, align 8
@@ -1035,7 +1019,7 @@ entry:
   %zero = alloca i64, align 8
   %discard = alloca i1, align 1
   %status = alloca i32, align 4
-  %view = alloca i32, align 4
+  %view = alloca ptr, align 4
   %scratch = alloca [1 x i8], align 1
   %array_literal = alloca [1 x i8], align 1
   %first1 = alloca i8, align 1
@@ -1044,8 +1028,7 @@ entry:
   store i8 0, ptr %array_element, align 1
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %scratch, ptr align 1 %array_literal, i32 1, i1 false)
   %array_element2 = getelementptr inbounds [1 x i8], ptr %scratch, i32 0, i32 0
-  %address = ptrtoint ptr %array_element2 to i32
-  store i32 %address, ptr %view, align 4
+  store ptr %array_element2, ptr %view, align 4
   store i32 4, ptr %status, align 4
   store i1 true, ptr %discard, align 1
   %first3 = load i8, ptr %first1, align 1
@@ -1053,152 +1036,149 @@ entry:
   br i1 %eq, label %if.then, label %if.merge
 
 if.then:                                          ; preds = %entry
-  store i64 0, ptr %zero, align 4
-  store i64 1, ptr %one, align 4
-  %zero4 = load i64, ptr %zero, align 4
-  store i64 %zero4, ptr %count, align 4
+  store i64 0, ptr %zero, align 8
+  store i64 1, ptr %one, align 8
+  %zero4 = load i64, ptr %zero, align 8
+  store i64 %zero4, ptr %count, align 8
   store i1 false, ptr %complete, align 1
-  %view5 = load i32, ptr %view, align 4
-  %deref_is_null = icmp eq i32 %view5, 0
+  %view5 = load ptr, ptr %view, align 4
+  %deref_is_null = icmp eq ptr %view5, null
   br i1 %deref_is_null, label %deref_null_panic, label %deref_null_continue
 
-if.merge:                                         ; preds = %if.merge43, %entry
-  %discard48 = load i1, ptr %discard, align 1
-  br i1 %discard48, label %if.then49, label %if.merge50
+if.merge:                                         ; preds = %if.merge41, %entry
+  %discard46 = load i1, ptr %discard, align 1
+  br i1 %discard46, label %if.then47, label %if.merge48
 
 deref_null_panic:                                 ; preds = %if.then
   call void @__wosy_core_system_panic()
   unreachable
 
 deref_null_continue:                              ; preds = %if.then
-  %deref = inttoptr i32 %view5 to ptr
-  %address6 = ptrtoint ptr %deref to i32
-  %one7 = load i64, ptr %one, align 4
-  %call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f696e746f(i32 %address6, i64 %one7)
+  %one6 = load i64, ptr %one, align 8
+  %call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f696e746f(ptr %view5, i64 %one6)
   %output = extractvalue { i64, i1 } %call, 0
-  store i64 %output, ptr %assignment_value, align 4
-  %assignment_value8 = load i64, ptr %assignment_value, align 4
-  %output9 = extractvalue { i64, i1 } %call, 1
-  store i1 %output9, ptr %assignment_value10, align 1
-  %assignment_value11 = load i1, ptr %assignment_value10, align 1
-  store i64 %assignment_value8, ptr %count, align 4
-  store i1 %assignment_value11, ptr %complete, align 1
-  %complete12 = load i1, ptr %complete, align 1
-  %not = xor i1 %complete12, true
-  br i1 %not, label %if.then13, label %if.merge14
+  store i64 %output, ptr %assignment_value, align 8
+  %assignment_value7 = load i64, ptr %assignment_value, align 8
+  %output8 = extractvalue { i64, i1 } %call, 1
+  store i1 %output8, ptr %assignment_value9, align 1
+  %assignment_value10 = load i1, ptr %assignment_value9, align 1
+  store i64 %assignment_value7, ptr %count, align 8
+  store i1 %assignment_value10, ptr %complete, align 1
+  %complete11 = load i1, ptr %complete, align 1
+  %not = xor i1 %complete11, true
+  br i1 %not, label %if.then12, label %if.merge13
 
-if.then13:                                        ; preds = %deref_null_continue
-  store i32 2, ptr %assignment_value15, align 4
-  %assignment_value16 = load i32, ptr %assignment_value15, align 4
-  store i32 %assignment_value16, ptr %status, align 4
-  store i1 false, ptr %assignment_value17, align 1
-  %assignment_value18 = load i1, ptr %assignment_value17, align 1
-  store i1 %assignment_value18, ptr %discard, align 1
-  br label %if.merge14
+if.then12:                                        ; preds = %deref_null_continue
+  store i32 2, ptr %assignment_value14, align 4
+  %assignment_value15 = load i32, ptr %assignment_value14, align 4
+  store i32 %assignment_value15, ptr %status, align 4
+  store i1 false, ptr %assignment_value16, align 1
+  %assignment_value17 = load i1, ptr %assignment_value16, align 1
+  store i1 %assignment_value17, ptr %discard, align 1
+  br label %if.merge13
 
-if.merge14:                                       ; preds = %if.then13, %deref_null_continue
-  %complete19 = load i1, ptr %complete, align 1
-  br i1 %complete19, label %short_circuit.rhs, label %short_circuit.merge
+if.merge13:                                       ; preds = %if.then12, %deref_null_continue
+  %complete18 = load i1, ptr %complete, align 1
+  br i1 %complete18, label %short_circuit.rhs, label %short_circuit.merge
 
-short_circuit.rhs:                                ; preds = %if.merge14
-  %count20 = load i64, ptr %count, align 4
-  %zero21 = load i64, ptr %zero, align 4
-  %eq22 = icmp eq i64 %count20, %zero21
+short_circuit.rhs:                                ; preds = %if.merge13
+  %count19 = load i64, ptr %count, align 8
+  %zero20 = load i64, ptr %zero, align 8
+  %eq21 = icmp eq i64 %count19, %zero20
   br label %short_circuit.merge
 
-short_circuit.merge:                              ; preds = %short_circuit.rhs, %if.merge14
-  %short_circuit = phi i1 [ false, %if.merge14 ], [ %eq22, %short_circuit.rhs ]
-  br i1 %short_circuit, label %if.then23, label %if.merge24
+short_circuit.merge:                              ; preds = %short_circuit.rhs, %if.merge13
+  %short_circuit = phi i1 [ false, %if.merge13 ], [ %eq21, %short_circuit.rhs ]
+  br i1 %short_circuit, label %if.then22, label %if.merge23
 
-if.then23:                                        ; preds = %short_circuit.merge
-  store i1 false, ptr %assignment_value25, align 1
-  %assignment_value26 = load i1, ptr %assignment_value25, align 1
-  store i1 %assignment_value26, ptr %discard, align 1
-  br label %if.merge24
+if.then22:                                        ; preds = %short_circuit.merge
+  store i1 false, ptr %assignment_value24, align 1
+  %assignment_value25 = load i1, ptr %assignment_value24, align 1
+  store i1 %assignment_value25, ptr %discard, align 1
+  br label %if.merge23
 
-if.merge24:                                       ; preds = %if.then23, %short_circuit.merge
-  %complete27 = load i1, ptr %complete, align 1
-  br i1 %complete27, label %short_circuit.rhs28, label %short_circuit.merge29
+if.merge23:                                       ; preds = %if.then22, %short_circuit.merge
+  %complete26 = load i1, ptr %complete, align 1
+  br i1 %complete26, label %short_circuit.rhs27, label %short_circuit.merge28
 
-short_circuit.rhs28:                              ; preds = %if.merge24
-  %count30 = load i64, ptr %count, align 4
-  %zero31 = load i64, ptr %zero, align 4
-  %ne = icmp ne i64 %count30, %zero31
-  br label %short_circuit.merge29
+short_circuit.rhs27:                              ; preds = %if.merge23
+  %count29 = load i64, ptr %count, align 8
+  %zero30 = load i64, ptr %zero, align 8
+  %ne = icmp ne i64 %count29, %zero30
+  br label %short_circuit.merge28
 
-short_circuit.merge29:                            ; preds = %short_circuit.rhs28, %if.merge24
-  %short_circuit32 = phi i1 [ false, %if.merge24 ], [ %ne, %short_circuit.rhs28 ]
-  br i1 %short_circuit32, label %short_circuit.rhs33, label %short_circuit.merge34
+short_circuit.merge28:                            ; preds = %short_circuit.rhs27, %if.merge23
+  %short_circuit31 = phi i1 [ false, %if.merge23 ], [ %ne, %short_circuit.rhs27 ]
+  br i1 %short_circuit31, label %short_circuit.rhs32, label %short_circuit.merge33
 
-short_circuit.rhs33:                              ; preds = %short_circuit.merge29
-  %view35 = load i32, ptr %view, align 4
-  %deref_is_null36 = icmp eq i32 %view35, 0
-  br i1 %deref_is_null36, label %deref_null_panic37, label %deref_null_continue38
+short_circuit.rhs32:                              ; preds = %short_circuit.merge28
+  %view34 = load ptr, ptr %view, align 4
+  %deref_is_null35 = icmp eq ptr %view34, null
+  br i1 %deref_is_null35, label %deref_null_panic36, label %deref_null_continue37
 
-short_circuit.merge34:                            ; preds = %deref_null_continue38, %short_circuit.merge29
-  %short_circuit41 = phi i1 [ false, %short_circuit.merge29 ], [ %eq40, %deref_null_continue38 ]
-  br i1 %short_circuit41, label %if.then42, label %if.merge43
+short_circuit.merge33:                            ; preds = %deref_null_continue37, %short_circuit.merge28
+  %short_circuit39 = phi i1 [ false, %short_circuit.merge28 ], [ %eq38, %deref_null_continue37 ]
+  br i1 %short_circuit39, label %if.then40, label %if.merge41
 
-deref_null_panic37:                               ; preds = %short_circuit.rhs33
+deref_null_panic36:                               ; preds = %short_circuit.rhs32
   call void @__wosy_core_system_panic()
   unreachable
 
-deref_null_continue38:                            ; preds = %short_circuit.rhs33
-  %deref39 = inttoptr i32 %view35 to ptr
-  %place = load i8, ptr %deref39, align 1
-  %eq40 = icmp eq i8 %place, 10
-  br label %short_circuit.merge34
+deref_null_continue37:                            ; preds = %short_circuit.rhs32
+  %place = load i8, ptr %view34, align 1
+  %eq38 = icmp eq i8 %place, 10
+  br label %short_circuit.merge33
 
-if.then42:                                        ; preds = %short_circuit.merge34
-  store i32 0, ptr %assignment_value44, align 4
-  %assignment_value45 = load i32, ptr %assignment_value44, align 4
-  store i32 %assignment_value45, ptr %status, align 4
-  store i1 false, ptr %assignment_value46, align 1
-  %assignment_value47 = load i1, ptr %assignment_value46, align 1
-  store i1 %assignment_value47, ptr %discard, align 1
-  br label %if.merge43
+if.then40:                                        ; preds = %short_circuit.merge33
+  store i32 0, ptr %assignment_value42, align 4
+  %assignment_value43 = load i32, ptr %assignment_value42, align 4
+  store i32 %assignment_value43, ptr %status, align 4
+  store i1 false, ptr %assignment_value44, align 1
+  %assignment_value45 = load i1, ptr %assignment_value44, align 1
+  store i1 %assignment_value45, ptr %discard, align 1
+  br label %if.merge41
 
-if.merge43:                                       ; preds = %if.then42, %short_circuit.merge34
+if.merge41:                                       ; preds = %if.then40, %short_circuit.merge33
   br label %if.merge
 
-if.then49:                                        ; preds = %if.merge
-  %view51 = load i32, ptr %view, align 4
-  %call52 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f73746570(i32 %view51)
-  store i32 %call52, ptr %first_outcome, align 4
-  %view53 = load i32, ptr %view, align 4
-  %first_outcome54 = load i32, ptr %first_outcome, align 4
-  %call55 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f636f6e74696e7565(i32 %view53, i32 %first_outcome54)
-  store i32 %call55, ptr %outcome, align 4
-  %outcome56 = load i32, ptr %outcome, align 4
-  %eq57 = icmp eq i32 %outcome56, 2
-  br i1 %eq57, label %if.then58, label %if.merge59
+if.then47:                                        ; preds = %if.merge
+  %view49 = load ptr, ptr %view, align 4
+  %call50 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f73746570(ptr %view49)
+  store i32 %call50, ptr %first_outcome, align 4
+  %view51 = load ptr, ptr %view, align 4
+  %first_outcome52 = load i32, ptr %first_outcome, align 4
+  %call53 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f636f6e74696e7565(ptr %view51, i32 %first_outcome52)
+  store i32 %call53, ptr %outcome, align 4
+  %outcome54 = load i32, ptr %outcome, align 4
+  %eq55 = icmp eq i32 %outcome54, 2
+  br i1 %eq55, label %if.then56, label %if.merge57
 
-if.merge50:                                       ; preds = %if.merge59, %if.merge
-  %status62 = load i32, ptr %status, align 4
-  ret i32 %status62
+if.merge48:                                       ; preds = %if.merge57, %if.merge
+  %status60 = load i32, ptr %status, align 4
+  ret i32 %status60
 
-if.then58:                                        ; preds = %if.then49
-  store i32 2, ptr %assignment_value60, align 4
-  %assignment_value61 = load i32, ptr %assignment_value60, align 4
-  store i32 %assignment_value61, ptr %status, align 4
-  br label %if.merge59
+if.then56:                                        ; preds = %if.then47
+  store i32 2, ptr %assignment_value58, align 4
+  %assignment_value59 = load i32, ptr %assignment_value58, align 4
+  store i32 %assignment_value59, ptr %status, align 4
+  br label %if.merge57
 
-if.merge59:                                       ; preds = %if.then58, %if.then49
-  br label %if.merge50
+if.merge57:                                       ; preds = %if.then56, %if.then47
+  br label %if.merge48
 }
 
-define { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f63617465645f73746570(ptr %bytes, i32 %view, i64 %max_bytes, i64 %length, i1 %pending_cr, i1 %reading, i32 %status) {
+define { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f63617465645f73746570(ptr %bytes, ptr %view, i64 %max_bytes, i64 %length, i1 %pending_cr, i1 %reading, i32 %status) {
 entry:
-  %assignment_value99 = alloca i1, align 1
-  %assignment_value93 = alloca i64, align 8
-  %assignment_value85 = alloca i8, align 1
-  %assignment_value77 = alloca i32, align 4
-  %assignment_value67 = alloca i1, align 1
-  %assignment_value62 = alloca i64, align 8
-  %assignment_value56 = alloca i8, align 1
-  %assignment_value49 = alloca i32, align 4
-  %assignment_value40 = alloca i1, align 1
-  %assignment_value38 = alloca i1, align 1
+  %assignment_value98 = alloca i1, align 1
+  %assignment_value92 = alloca i64, align 8
+  %assignment_value84 = alloca i8, align 1
+  %assignment_value76 = alloca i32, align 4
+  %assignment_value66 = alloca i1, align 1
+  %assignment_value61 = alloca i64, align 8
+  %assignment_value55 = alloca i8, align 1
+  %assignment_value48 = alloca i32, align 4
+  %assignment_value39 = alloca i1, align 1
+  %assignment_value37 = alloca i1, align 1
   %byte = alloca i8, align 1
   %assignment_value25 = alloca i1, align 1
   %assignment_value18 = alloca i1, align 1
@@ -1211,29 +1191,29 @@ entry:
   %lf = alloca i8, align 1
   %one = alloca i64, align 8
   %zero = alloca i64, align 8
-  %bytes1 = alloca ptr, align 8
-  store ptr %bytes, ptr %bytes1, align 8
-  %view2 = alloca i32, align 4
-  store i32 %view, ptr %view2, align 4
+  %bytes1 = alloca ptr, align 4
+  store ptr %bytes, ptr %bytes1, align 4
+  %view2 = alloca ptr, align 4
+  store ptr %view, ptr %view2, align 4
   %max_bytes3 = alloca i64, align 8
-  store i64 %max_bytes, ptr %max_bytes3, align 4
+  store i64 %max_bytes, ptr %max_bytes3, align 8
   %length4 = alloca i64, align 8
-  store i64 %length, ptr %length4, align 4
+  store i64 %length, ptr %length4, align 8
   %pending_cr5 = alloca i1, align 1
   store i1 %pending_cr, ptr %pending_cr5, align 1
   %reading6 = alloca i1, align 1
   store i1 %reading, ptr %reading6, align 1
   %status7 = alloca i32, align 4
   store i32 %status, ptr %status7, align 4
-  store i64 0, ptr %zero, align 4
-  store i64 1, ptr %one, align 4
+  store i64 0, ptr %zero, align 8
+  store i64 1, ptr %one, align 8
   store i8 10, ptr %lf, align 1
   store i8 13, ptr %cr, align 1
-  %zero8 = load i64, ptr %zero, align 4
-  store i64 %zero8, ptr %count, align 4
+  %zero8 = load i64, ptr %zero, align 8
+  store i64 %zero8, ptr %count, align 8
   store i1 false, ptr %complete, align 1
-  %view9 = load i32, ptr %view2, align 4
-  %deref_is_null = icmp eq i32 %view9, 0
+  %view9 = load ptr, ptr %view2, align 4
+  %deref_is_null = icmp eq ptr %view9, null
   br i1 %deref_is_null, label %deref_null_panic, label %deref_null_continue
 
 deref_null_panic:                                 ; preds = %entry
@@ -1241,17 +1221,15 @@ deref_null_panic:                                 ; preds = %entry
   unreachable
 
 deref_null_continue:                              ; preds = %entry
-  %deref = inttoptr i32 %view9 to ptr
-  %address = ptrtoint ptr %deref to i32
-  %one10 = load i64, ptr %one, align 4
-  %call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f696e746f(i32 %address, i64 %one10)
+  %one10 = load i64, ptr %one, align 8
+  %call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f696e746f(ptr %view9, i64 %one10)
   %output = extractvalue { i64, i1 } %call, 0
-  store i64 %output, ptr %assignment_value, align 4
-  %assignment_value11 = load i64, ptr %assignment_value, align 4
+  store i64 %output, ptr %assignment_value, align 8
+  %assignment_value11 = load i64, ptr %assignment_value, align 8
   %output12 = extractvalue { i64, i1 } %call, 1
   store i1 %output12, ptr %assignment_value13, align 1
   %assignment_value14 = load i1, ptr %assignment_value13, align 1
-  store i64 %assignment_value11, ptr %count, align 4
+  store i64 %assignment_value11, ptr %count, align 8
   store i1 %assignment_value14, ptr %complete, align 1
   %complete15 = load i1, ptr %complete, align 1
   %not = xor i1 %complete15, true
@@ -1267,15 +1245,15 @@ if.then:                                          ; preds = %deref_null_continue
   br label %if.merge
 
 if.else:                                          ; preds = %deref_null_continue
-  %count20 = load i64, ptr %count, align 4
-  %zero21 = load i64, ptr %zero, align 4
+  %count20 = load i64, ptr %count, align 8
+  %zero21 = load i64, ptr %zero, align 8
   %eq = icmp eq i64 %count20, %zero21
   br i1 %eq, label %if.then22, label %if.else23
 
 if.merge:                                         ; preds = %if.merge24, %if.then
-  %status95 = load i32, ptr %status7, align 4
-  %eq96 = icmp eq i32 %status95, 4
-  br i1 %eq96, label %if.then97, label %if.merge98
+  %status94 = load i32, ptr %status7, align 4
+  %eq95 = icmp eq i32 %status94, 4
+  br i1 %eq95, label %if.then96, label %if.merge97
 
 if.then22:                                        ; preds = %if.else
   store i1 false, ptr %assignment_value25, align 1
@@ -1284,11 +1262,11 @@ if.then22:                                        ; preds = %if.else
   br label %if.merge24
 
 if.else23:                                        ; preds = %if.else
-  %view27 = load i32, ptr %view2, align 4
-  %deref_is_null28 = icmp eq i32 %view27, 0
+  %view27 = load ptr, ptr %view2, align 4
+  %deref_is_null28 = icmp eq ptr %view27, null
   br i1 %deref_is_null28, label %deref_null_panic29, label %deref_null_continue30
 
-if.merge24:                                       ; preds = %if.merge37, %if.then22
+if.merge24:                                       ; preds = %if.merge36, %if.then22
   br label %if.merge
 
 deref_null_panic29:                               ; preds = %if.else23
@@ -1296,169 +1274,168 @@ deref_null_panic29:                               ; preds = %if.else23
   unreachable
 
 deref_null_continue30:                            ; preds = %if.else23
-  %deref31 = inttoptr i32 %view27 to ptr
-  %place = load i8, ptr %deref31, align 1
+  %place = load i8, ptr %view27, align 1
   store i8 %place, ptr %byte, align 1
-  %byte32 = load i8, ptr %byte, align 1
-  %lf33 = load i8, ptr %lf, align 1
-  %eq34 = icmp eq i8 %byte32, %lf33
-  br i1 %eq34, label %if.then35, label %if.else36
+  %byte31 = load i8, ptr %byte, align 1
+  %lf32 = load i8, ptr %lf, align 1
+  %eq33 = icmp eq i8 %byte31, %lf32
+  br i1 %eq33, label %if.then34, label %if.else35
 
-if.then35:                                        ; preds = %deref_null_continue30
-  store i1 false, ptr %assignment_value38, align 1
-  %assignment_value39 = load i1, ptr %assignment_value38, align 1
-  store i1 %assignment_value39, ptr %pending_cr5, align 1
-  store i1 false, ptr %assignment_value40, align 1
-  %assignment_value41 = load i1, ptr %assignment_value40, align 1
-  store i1 %assignment_value41, ptr %reading6, align 1
-  br label %if.merge37
+if.then34:                                        ; preds = %deref_null_continue30
+  store i1 false, ptr %assignment_value37, align 1
+  %assignment_value38 = load i1, ptr %assignment_value37, align 1
+  store i1 %assignment_value38, ptr %pending_cr5, align 1
+  store i1 false, ptr %assignment_value39, align 1
+  %assignment_value40 = load i1, ptr %assignment_value39, align 1
+  store i1 %assignment_value40, ptr %reading6, align 1
+  br label %if.merge36
 
-if.else36:                                        ; preds = %deref_null_continue30
-  %pending_cr42 = load i1, ptr %pending_cr5, align 1
-  br i1 %pending_cr42, label %if.then43, label %if.merge44
+if.else35:                                        ; preds = %deref_null_continue30
+  %pending_cr41 = load i1, ptr %pending_cr5, align 1
+  br i1 %pending_cr41, label %if.then42, label %if.merge43
 
-if.merge37:                                       ; preds = %if.merge72, %if.then35
+if.merge36:                                       ; preds = %if.merge71, %if.then34
   br label %if.merge24
 
-if.then43:                                        ; preds = %if.else36
-  %length45 = load i64, ptr %length4, align 4
-  %max_bytes46 = load i64, ptr %max_bytes3, align 4
-  %status47 = load i32, ptr %status7, align 4
-  %call48 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f63617061636974795f737461747573(i64 %length45, i64 %max_bytes46, i32 %status47)
-  store i32 %call48, ptr %assignment_value49, align 4
-  %assignment_value50 = load i32, ptr %assignment_value49, align 4
-  store i32 %assignment_value50, ptr %status7, align 4
-  %length51 = load i64, ptr %length4, align 4
-  %max_bytes52 = load i64, ptr %max_bytes3, align 4
-  %lt = icmp ult i64 %length51, %max_bytes52
-  br i1 %lt, label %if.then53, label %if.merge54
+if.then42:                                        ; preds = %if.else35
+  %length44 = load i64, ptr %length4, align 8
+  %max_bytes45 = load i64, ptr %max_bytes3, align 8
+  %status46 = load i32, ptr %status7, align 4
+  %call47 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f63617061636974795f737461747573(i64 %length44, i64 %max_bytes45, i32 %status46)
+  store i32 %call47, ptr %assignment_value48, align 4
+  %assignment_value49 = load i32, ptr %assignment_value48, align 4
+  store i32 %assignment_value49, ptr %status7, align 4
+  %length50 = load i64, ptr %length4, align 8
+  %max_bytes51 = load i64, ptr %max_bytes3, align 8
+  %lt = icmp ult i64 %length50, %max_bytes51
+  br i1 %lt, label %if.then52, label %if.merge53
 
-if.merge44:                                       ; preds = %if.merge54, %if.else36
-  %byte64 = load i8, ptr %byte, align 1
-  %cr65 = load i8, ptr %cr, align 1
-  %eq66 = icmp eq i8 %byte64, %cr65
-  store i1 %eq66, ptr %assignment_value67, align 1
-  %assignment_value68 = load i1, ptr %assignment_value67, align 1
-  store i1 %assignment_value68, ptr %pending_cr5, align 1
-  %pending_cr69 = load i1, ptr %pending_cr5, align 1
-  %not70 = xor i1 %pending_cr69, true
-  br i1 %not70, label %if.then71, label %if.merge72
+if.merge43:                                       ; preds = %if.merge53, %if.else35
+  %byte63 = load i8, ptr %byte, align 1
+  %cr64 = load i8, ptr %cr, align 1
+  %eq65 = icmp eq i8 %byte63, %cr64
+  store i1 %eq65, ptr %assignment_value66, align 1
+  %assignment_value67 = load i1, ptr %assignment_value66, align 1
+  store i1 %assignment_value67, ptr %pending_cr5, align 1
+  %pending_cr68 = load i1, ptr %pending_cr5, align 1
+  %not69 = xor i1 %pending_cr68, true
+  br i1 %not69, label %if.then70, label %if.merge71
 
-if.then53:                                        ; preds = %if.then43
-  %cr55 = load i8, ptr %cr, align 1
-  store i8 %cr55, ptr %assignment_value56, align 1
-  %assignment_value57 = load i8, ptr %assignment_value56, align 1
-  %bytes58 = load ptr, ptr %bytes1, align 8
-  %length59 = load i64, ptr %length4, align 4
-  %array_element = getelementptr inbounds i8, ptr %bytes58, i64 %length59
-  store i8 %assignment_value57, ptr %array_element, align 1
-  %length60 = load i64, ptr %length4, align 4
-  %one61 = load i64, ptr %one, align 4
-  %add = add i64 %length60, %one61
-  store i64 %add, ptr %assignment_value62, align 4
-  %assignment_value63 = load i64, ptr %assignment_value62, align 4
-  store i64 %assignment_value63, ptr %length4, align 4
-  br label %if.merge54
+if.then52:                                        ; preds = %if.then42
+  %cr54 = load i8, ptr %cr, align 1
+  store i8 %cr54, ptr %assignment_value55, align 1
+  %assignment_value56 = load i8, ptr %assignment_value55, align 1
+  %bytes57 = load ptr, ptr %bytes1, align 4
+  %length58 = load i64, ptr %length4, align 8
+  %array_element = getelementptr inbounds i8, ptr %bytes57, i64 %length58
+  store i8 %assignment_value56, ptr %array_element, align 1
+  %length59 = load i64, ptr %length4, align 8
+  %one60 = load i64, ptr %one, align 8
+  %add = add i64 %length59, %one60
+  store i64 %add, ptr %assignment_value61, align 8
+  %assignment_value62 = load i64, ptr %assignment_value61, align 8
+  store i64 %assignment_value62, ptr %length4, align 8
+  br label %if.merge53
 
-if.merge54:                                       ; preds = %if.then53, %if.then43
-  br label %if.merge44
+if.merge53:                                       ; preds = %if.then52, %if.then42
+  br label %if.merge43
 
-if.then71:                                        ; preds = %if.merge44
-  %length73 = load i64, ptr %length4, align 4
-  %max_bytes74 = load i64, ptr %max_bytes3, align 4
-  %status75 = load i32, ptr %status7, align 4
-  %call76 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f63617061636974795f737461747573(i64 %length73, i64 %max_bytes74, i32 %status75)
-  store i32 %call76, ptr %assignment_value77, align 4
-  %assignment_value78 = load i32, ptr %assignment_value77, align 4
-  store i32 %assignment_value78, ptr %status7, align 4
-  %length79 = load i64, ptr %length4, align 4
-  %max_bytes80 = load i64, ptr %max_bytes3, align 4
-  %lt81 = icmp ult i64 %length79, %max_bytes80
-  br i1 %lt81, label %if.then82, label %if.merge83
+if.then70:                                        ; preds = %if.merge43
+  %length72 = load i64, ptr %length4, align 8
+  %max_bytes73 = load i64, ptr %max_bytes3, align 8
+  %status74 = load i32, ptr %status7, align 4
+  %call75 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f63617061636974795f737461747573(i64 %length72, i64 %max_bytes73, i32 %status74)
+  store i32 %call75, ptr %assignment_value76, align 4
+  %assignment_value77 = load i32, ptr %assignment_value76, align 4
+  store i32 %assignment_value77, ptr %status7, align 4
+  %length78 = load i64, ptr %length4, align 8
+  %max_bytes79 = load i64, ptr %max_bytes3, align 8
+  %lt80 = icmp ult i64 %length78, %max_bytes79
+  br i1 %lt80, label %if.then81, label %if.merge82
 
-if.merge72:                                       ; preds = %if.merge83, %if.merge44
-  br label %if.merge37
+if.merge71:                                       ; preds = %if.merge82, %if.merge43
+  br label %if.merge36
 
-if.then82:                                        ; preds = %if.then71
-  %byte84 = load i8, ptr %byte, align 1
-  store i8 %byte84, ptr %assignment_value85, align 1
-  %assignment_value86 = load i8, ptr %assignment_value85, align 1
-  %bytes87 = load ptr, ptr %bytes1, align 8
-  %length88 = load i64, ptr %length4, align 4
-  %array_element89 = getelementptr inbounds i8, ptr %bytes87, i64 %length88
-  store i8 %assignment_value86, ptr %array_element89, align 1
-  %length90 = load i64, ptr %length4, align 4
-  %one91 = load i64, ptr %one, align 4
-  %add92 = add i64 %length90, %one91
-  store i64 %add92, ptr %assignment_value93, align 4
-  %assignment_value94 = load i64, ptr %assignment_value93, align 4
-  store i64 %assignment_value94, ptr %length4, align 4
-  br label %if.merge83
+if.then81:                                        ; preds = %if.then70
+  %byte83 = load i8, ptr %byte, align 1
+  store i8 %byte83, ptr %assignment_value84, align 1
+  %assignment_value85 = load i8, ptr %assignment_value84, align 1
+  %bytes86 = load ptr, ptr %bytes1, align 4
+  %length87 = load i64, ptr %length4, align 8
+  %array_element88 = getelementptr inbounds i8, ptr %bytes86, i64 %length87
+  store i8 %assignment_value85, ptr %array_element88, align 1
+  %length89 = load i64, ptr %length4, align 8
+  %one90 = load i64, ptr %one, align 8
+  %add91 = add i64 %length89, %one90
+  store i64 %add91, ptr %assignment_value92, align 8
+  %assignment_value93 = load i64, ptr %assignment_value92, align 8
+  store i64 %assignment_value93, ptr %length4, align 8
+  br label %if.merge82
 
-if.merge83:                                       ; preds = %if.then82, %if.then71
-  br label %if.merge72
+if.merge82:                                       ; preds = %if.then81, %if.then70
+  br label %if.merge71
 
-if.then97:                                        ; preds = %if.merge
-  store i1 false, ptr %assignment_value99, align 1
-  %assignment_value100 = load i1, ptr %assignment_value99, align 1
-  store i1 %assignment_value100, ptr %reading6, align 1
-  br label %if.merge98
+if.then96:                                        ; preds = %if.merge
+  store i1 false, ptr %assignment_value98, align 1
+  %assignment_value99 = load i1, ptr %assignment_value98, align 1
+  store i1 %assignment_value99, ptr %reading6, align 1
+  br label %if.merge97
 
-if.merge98:                                       ; preds = %if.then97, %if.merge
-  %bytes101 = load ptr, ptr %bytes1, align 8
-  %length102 = load i64, ptr %length4, align 4
-  %pending_cr103 = load i1, ptr %pending_cr5, align 1
-  %reading104 = load i1, ptr %reading6, align 1
-  %status105 = load i32, ptr %status7, align 4
-  %output106 = insertvalue { ptr, i64, i1, i1, i32 } zeroinitializer, ptr %bytes101, 0
-  %output107 = insertvalue { ptr, i64, i1, i1, i32 } %output106, i64 %length102, 1
-  %output108 = insertvalue { ptr, i64, i1, i1, i32 } %output107, i1 %pending_cr103, 2
-  %output109 = insertvalue { ptr, i64, i1, i1, i32 } %output108, i1 %reading104, 3
-  %output110 = insertvalue { ptr, i64, i1, i1, i32 } %output109, i32 %status105, 4
-  ret { ptr, i64, i1, i1, i32 } %output110
+if.merge97:                                       ; preds = %if.then96, %if.merge
+  %bytes100 = load ptr, ptr %bytes1, align 4
+  %length101 = load i64, ptr %length4, align 8
+  %pending_cr102 = load i1, ptr %pending_cr5, align 1
+  %reading103 = load i1, ptr %reading6, align 1
+  %status104 = load i32, ptr %status7, align 4
+  %output105 = insertvalue { ptr, i64, i1, i1, i32 } zeroinitializer, ptr %bytes100, 0
+  %output106 = insertvalue { ptr, i64, i1, i1, i32 } %output105, i64 %length101, 1
+  %output107 = insertvalue { ptr, i64, i1, i1, i32 } %output106, i1 %pending_cr102, 2
+  %output108 = insertvalue { ptr, i64, i1, i1, i32 } %output107, i1 %reading103, 3
+  %output109 = insertvalue { ptr, i64, i1, i1, i32 } %output108, i32 %status104, 4
+  ret { ptr, i64, i1, i1, i32 } %output109
 }
 
-define { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f63617465645f72616e6765(ptr %bytes, i32 %view, i64 %max_bytes, i64 %budget, i64 %length, i1 %pending_cr, i1 %reading, i32 %status) {
+define { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f63617465645f72616e6765(ptr %bytes, ptr %view, i64 %max_bytes, i64 %budget, i64 %length, i1 %pending_cr, i1 %reading, i32 %status) {
 entry:
   %assignment_value88 = alloca i32, align 4
   %assignment_value85 = alloca i1, align 1
   %assignment_value82 = alloca i1, align 1
   %assignment_value79 = alloca i64, align 8
-  %assignment_value76 = alloca ptr, align 8
+  %assignment_value76 = alloca ptr, align 4
   %assignment_value60 = alloca i32, align 4
   %assignment_value57 = alloca i1, align 1
   %assignment_value54 = alloca i1, align 1
   %assignment_value51 = alloca i64, align 8
-  %assignment_value48 = alloca ptr, align 8
+  %assignment_value48 = alloca ptr, align 4
   %left = alloca i64, align 8
   %two = alloca i64, align 8
   %assignment_value34 = alloca i32, align 4
   %assignment_value31 = alloca i1, align 1
   %assignment_value28 = alloca i1, align 1
   %assignment_value25 = alloca i64, align 8
-  %assignment_value = alloca ptr, align 8
+  %assignment_value = alloca ptr, align 4
   %one = alloca i64, align 8
   %zero = alloca i64, align 8
-  %bytes1 = alloca ptr, align 8
-  store ptr %bytes, ptr %bytes1, align 8
-  %view2 = alloca i32, align 4
-  store i32 %view, ptr %view2, align 4
+  %bytes1 = alloca ptr, align 4
+  store ptr %bytes, ptr %bytes1, align 4
+  %view2 = alloca ptr, align 4
+  store ptr %view, ptr %view2, align 4
   %max_bytes3 = alloca i64, align 8
-  store i64 %max_bytes, ptr %max_bytes3, align 4
+  store i64 %max_bytes, ptr %max_bytes3, align 8
   %budget4 = alloca i64, align 8
-  store i64 %budget, ptr %budget4, align 4
+  store i64 %budget, ptr %budget4, align 8
   %length5 = alloca i64, align 8
-  store i64 %length, ptr %length5, align 4
+  store i64 %length, ptr %length5, align 8
   %pending_cr6 = alloca i1, align 1
   store i1 %pending_cr, ptr %pending_cr6, align 1
   %reading7 = alloca i1, align 1
   store i1 %reading, ptr %reading7, align 1
   %status8 = alloca i32, align 4
   store i32 %status, ptr %status8, align 4
-  store i64 0, ptr %zero, align 4
-  store i64 1, ptr %one, align 4
-  %budget9 = load i64, ptr %budget4, align 4
-  %zero10 = load i64, ptr %zero, align 4
+  store i64 0, ptr %zero, align 8
+  store i64 1, ptr %one, align 8
+  %budget9 = load i64, ptr %budget4, align 8
+  %zero10 = load i64, ptr %zero, align 8
   %ne = icmp ne i64 %budget9, %zero10
   br i1 %ne, label %short_circuit.rhs, label %short_circuit.merge
 
@@ -1471,14 +1448,14 @@ short_circuit.merge:                              ; preds = %short_circuit.rhs, 
   br i1 %short_circuit, label %if.then, label %if.merge
 
 if.then:                                          ; preds = %short_circuit.merge
-  %budget12 = load i64, ptr %budget4, align 4
-  %one13 = load i64, ptr %one, align 4
+  %budget12 = load i64, ptr %budget4, align 8
+  %one13 = load i64, ptr %one, align 8
   %eq = icmp eq i64 %budget12, %one13
   br i1 %eq, label %if.then14, label %if.else
 
 if.merge:                                         ; preds = %if.merge15, %short_circuit.merge
-  %bytes90 = load ptr, ptr %bytes1, align 8
-  %length91 = load i64, ptr %length5, align 4
+  %bytes90 = load ptr, ptr %bytes1, align 4
+  %length91 = load i64, ptr %length5, align 8
   %pending_cr92 = load i1, ptr %pending_cr6, align 1
   %reading93 = load i1, ptr %reading7, align 1
   %status94 = load i32, ptr %status8, align 4
@@ -1490,20 +1467,20 @@ if.merge:                                         ; preds = %if.merge15, %short_
   ret { ptr, i64, i1, i1, i32 } %output99
 
 if.then14:                                        ; preds = %if.then
-  %bytes16 = load ptr, ptr %bytes1, align 8
-  %view17 = load i32, ptr %view2, align 4
-  %max_bytes18 = load i64, ptr %max_bytes3, align 4
-  %length19 = load i64, ptr %length5, align 4
+  %bytes16 = load ptr, ptr %bytes1, align 4
+  %view17 = load ptr, ptr %view2, align 4
+  %max_bytes18 = load i64, ptr %max_bytes3, align 8
+  %length19 = load i64, ptr %length5, align 8
   %pending_cr20 = load i1, ptr %pending_cr6, align 1
   %reading21 = load i1, ptr %reading7, align 1
   %status22 = load i32, ptr %status8, align 4
-  %call = call { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f63617465645f73746570(ptr %bytes16, i32 %view17, i64 %max_bytes18, i64 %length19, i1 %pending_cr20, i1 %reading21, i32 %status22)
+  %call = call { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f63617465645f73746570(ptr %bytes16, ptr %view17, i64 %max_bytes18, i64 %length19, i1 %pending_cr20, i1 %reading21, i32 %status22)
   %output = extractvalue { ptr, i64, i1, i1, i32 } %call, 0
-  store ptr %output, ptr %assignment_value, align 8
-  %assignment_value23 = load ptr, ptr %assignment_value, align 8
+  store ptr %output, ptr %assignment_value, align 4
+  %assignment_value23 = load ptr, ptr %assignment_value, align 4
   %output24 = extractvalue { ptr, i64, i1, i1, i32 } %call, 1
-  store i64 %output24, ptr %assignment_value25, align 4
-  %assignment_value26 = load i64, ptr %assignment_value25, align 4
+  store i64 %output24, ptr %assignment_value25, align 8
+  %assignment_value26 = load i64, ptr %assignment_value25, align 8
   %output27 = extractvalue { ptr, i64, i1, i1, i32 } %call, 2
   store i1 %output27, ptr %assignment_value28, align 1
   %assignment_value29 = load i1, ptr %assignment_value28, align 1
@@ -1513,34 +1490,34 @@ if.then14:                                        ; preds = %if.then
   %output33 = extractvalue { ptr, i64, i1, i1, i32 } %call, 4
   store i32 %output33, ptr %assignment_value34, align 4
   %assignment_value35 = load i32, ptr %assignment_value34, align 4
-  store ptr %assignment_value23, ptr %bytes1, align 8
-  store i64 %assignment_value26, ptr %length5, align 4
+  store ptr %assignment_value23, ptr %bytes1, align 4
+  store i64 %assignment_value26, ptr %length5, align 8
   store i1 %assignment_value29, ptr %pending_cr6, align 1
   store i1 %assignment_value32, ptr %reading7, align 1
   store i32 %assignment_value35, ptr %status8, align 4
   br label %if.merge15
 
 if.else:                                          ; preds = %if.then
-  store i64 2, ptr %two, align 4
-  %budget36 = load i64, ptr %budget4, align 4
-  %two37 = load i64, ptr %two, align 4
+  store i64 2, ptr %two, align 8
+  %budget36 = load i64, ptr %budget4, align 8
+  %two37 = load i64, ptr %two, align 8
   %div = udiv i64 %budget36, %two37
-  store i64 %div, ptr %left, align 4
-  %bytes38 = load ptr, ptr %bytes1, align 8
-  %view39 = load i32, ptr %view2, align 4
-  %max_bytes40 = load i64, ptr %max_bytes3, align 4
-  %left41 = load i64, ptr %left, align 4
-  %length42 = load i64, ptr %length5, align 4
+  store i64 %div, ptr %left, align 8
+  %bytes38 = load ptr, ptr %bytes1, align 4
+  %view39 = load ptr, ptr %view2, align 4
+  %max_bytes40 = load i64, ptr %max_bytes3, align 8
+  %left41 = load i64, ptr %left, align 8
+  %length42 = load i64, ptr %length5, align 8
   %pending_cr43 = load i1, ptr %pending_cr6, align 1
   %reading44 = load i1, ptr %reading7, align 1
   %status45 = load i32, ptr %status8, align 4
-  %call46 = call { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f63617465645f72616e6765(ptr %bytes38, i32 %view39, i64 %max_bytes40, i64 %left41, i64 %length42, i1 %pending_cr43, i1 %reading44, i32 %status45)
+  %call46 = call { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f63617465645f72616e6765(ptr %bytes38, ptr %view39, i64 %max_bytes40, i64 %left41, i64 %length42, i1 %pending_cr43, i1 %reading44, i32 %status45)
   %output47 = extractvalue { ptr, i64, i1, i1, i32 } %call46, 0
-  store ptr %output47, ptr %assignment_value48, align 8
-  %assignment_value49 = load ptr, ptr %assignment_value48, align 8
+  store ptr %output47, ptr %assignment_value48, align 4
+  %assignment_value49 = load ptr, ptr %assignment_value48, align 4
   %output50 = extractvalue { ptr, i64, i1, i1, i32 } %call46, 1
-  store i64 %output50, ptr %assignment_value51, align 4
-  %assignment_value52 = load i64, ptr %assignment_value51, align 4
+  store i64 %output50, ptr %assignment_value51, align 8
+  %assignment_value52 = load i64, ptr %assignment_value51, align 8
   %output53 = extractvalue { ptr, i64, i1, i1, i32 } %call46, 2
   store i1 %output53, ptr %assignment_value54, align 1
   %assignment_value55 = load i1, ptr %assignment_value54, align 1
@@ -1550,8 +1527,8 @@ if.else:                                          ; preds = %if.then
   %output59 = extractvalue { ptr, i64, i1, i1, i32 } %call46, 4
   store i32 %output59, ptr %assignment_value60, align 4
   %assignment_value61 = load i32, ptr %assignment_value60, align 4
-  store ptr %assignment_value49, ptr %bytes1, align 8
-  store i64 %assignment_value52, ptr %length5, align 4
+  store ptr %assignment_value49, ptr %bytes1, align 4
+  store i64 %assignment_value52, ptr %length5, align 8
   store i1 %assignment_value55, ptr %pending_cr6, align 1
   store i1 %assignment_value58, ptr %reading7, align 1
   store i32 %assignment_value61, ptr %status8, align 4
@@ -1562,23 +1539,23 @@ if.merge15:                                       ; preds = %if.merge64, %if.the
   br label %if.merge
 
 if.then63:                                        ; preds = %if.else
-  %bytes65 = load ptr, ptr %bytes1, align 8
-  %view66 = load i32, ptr %view2, align 4
-  %max_bytes67 = load i64, ptr %max_bytes3, align 4
-  %budget68 = load i64, ptr %budget4, align 4
-  %left69 = load i64, ptr %left, align 4
+  %bytes65 = load ptr, ptr %bytes1, align 4
+  %view66 = load ptr, ptr %view2, align 4
+  %max_bytes67 = load i64, ptr %max_bytes3, align 8
+  %budget68 = load i64, ptr %budget4, align 8
+  %left69 = load i64, ptr %left, align 8
   %sub = sub i64 %budget68, %left69
-  %length70 = load i64, ptr %length5, align 4
+  %length70 = load i64, ptr %length5, align 8
   %pending_cr71 = load i1, ptr %pending_cr6, align 1
   %reading72 = load i1, ptr %reading7, align 1
   %status73 = load i32, ptr %status8, align 4
-  %call74 = call { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f63617465645f72616e6765(ptr %bytes65, i32 %view66, i64 %max_bytes67, i64 %sub, i64 %length70, i1 %pending_cr71, i1 %reading72, i32 %status73)
+  %call74 = call { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f63617465645f72616e6765(ptr %bytes65, ptr %view66, i64 %max_bytes67, i64 %sub, i64 %length70, i1 %pending_cr71, i1 %reading72, i32 %status73)
   %output75 = extractvalue { ptr, i64, i1, i1, i32 } %call74, 0
-  store ptr %output75, ptr %assignment_value76, align 8
-  %assignment_value77 = load ptr, ptr %assignment_value76, align 8
+  store ptr %output75, ptr %assignment_value76, align 4
+  %assignment_value77 = load ptr, ptr %assignment_value76, align 4
   %output78 = extractvalue { ptr, i64, i1, i1, i32 } %call74, 1
-  store i64 %output78, ptr %assignment_value79, align 4
-  %assignment_value80 = load i64, ptr %assignment_value79, align 4
+  store i64 %output78, ptr %assignment_value79, align 8
+  %assignment_value80 = load i64, ptr %assignment_value79, align 8
   %output81 = extractvalue { ptr, i64, i1, i1, i32 } %call74, 2
   store i1 %output81, ptr %assignment_value82, align 1
   %assignment_value83 = load i1, ptr %assignment_value82, align 1
@@ -1588,8 +1565,8 @@ if.then63:                                        ; preds = %if.else
   %output87 = extractvalue { ptr, i64, i1, i1, i32 } %call74, 4
   store i32 %output87, ptr %assignment_value88, align 4
   %assignment_value89 = load i32, ptr %assignment_value88, align 4
-  store ptr %assignment_value77, ptr %bytes1, align 8
-  store i64 %assignment_value80, ptr %length5, align 4
+  store ptr %assignment_value77, ptr %bytes1, align 4
+  store i64 %assignment_value80, ptr %length5, align 8
   store i1 %assignment_value83, ptr %pending_cr6, align 1
   store i1 %assignment_value86, ptr %reading7, align 1
   store i32 %assignment_value89, ptr %status8, align 4
@@ -1599,18 +1576,18 @@ if.merge64:                                       ; preds = %if.then63, %if.else
   br label %if.merge15
 }
 
-define { i32, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f6361746564(i64 %max_bytes, i8 %first, i1 %pending_cr) #0 {
+define { ptr, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f6361746564(i64 %max_bytes, i8 %first, i1 %pending_cr) #0 {
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
-  %assignment_value126 = alloca i32, align 4
-  %data = alloca i32, align 4
+  %assignment_value125 = alloca ptr, align 4
+  %data = alloca ptr, align 4
   %assignment_value111 = alloca i32, align 4
   %assignment_value105 = alloca i32, align 4
   %assignment_value102 = alloca i8, align 1
   %assignment_value99 = alloca i8, align 1
   %assignment_value96 = alloca i64, align 8
-  %assignment_value93 = alloca ptr, align 8
+  %assignment_value93 = alloca ptr, align 4
   %maximum = alloca i8, align 1
   %minimum = alloca i8, align 1
   %remaining = alloca i64, align 8
@@ -1624,8 +1601,8 @@ entry:
   %assignment_value35 = alloca i1, align 1
   %assignment_value32 = alloca i1, align 1
   %assignment_value29 = alloca i64, align 8
-  %assignment_value26 = alloca ptr, align 8
-  %view = alloca i32, align 4
+  %assignment_value26 = alloca ptr, align 4
+  %view = alloca ptr, align 4
   %two = alloca i64, align 8
   %assignment_value13 = alloca i64, align 8
   %assignment_value = alloca i8, align 1
@@ -1634,23 +1611,23 @@ entry:
   %length = alloca i64, align 8
   %bytes_live = alloca i1, align 1
   %bytes_length = alloca i64, align 8
-  %bytes_backing = alloca ptr, align 8
+  %bytes_backing = alloca ptr, align 4
   %scratch = alloca [1 x i8], align 1
   %array_literal = alloca [1 x i8], align 1
   %one = alloca i64, align 8
   %zero = alloca i64, align 8
   %max_bytes1 = alloca i64, align 8
-  store i64 %max_bytes, ptr %max_bytes1, align 4
+  store i64 %max_bytes, ptr %max_bytes1, align 8
   %first2 = alloca i8, align 1
   store i8 %first, ptr %first2, align 1
   %pending_cr3 = alloca i1, align 1
   store i1 %pending_cr, ptr %pending_cr3, align 1
-  store i64 0, ptr %zero, align 4
-  store i64 1, ptr %one, align 4
+  store i64 0, ptr %zero, align 8
+  store i64 1, ptr %one, align 8
   %array_element = getelementptr inbounds [1 x i8], ptr %array_literal, i32 0, i32 0
   store i8 0, ptr %array_element, align 1
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %scratch, ptr align 1 %array_literal, i32 1, i1 false)
-  %max_bytes4 = load i64, ptr %max_bytes1, align 4
+  %max_bytes4 = load i64, ptr %max_bytes1, align 8
   %allocation = call ptr @__wosy_core_alloc(i64 %max_bytes4, i64 1)
   %allocation_failed = icmp eq ptr %allocation, null
   br i1 %allocation_failed, label %allocation_panic, label %allocation_continue
@@ -1660,11 +1637,11 @@ allocation_panic:                                 ; preds = %entry
   unreachable
 
 allocation_continue:                              ; preds = %entry
-  store ptr %allocation, ptr %bytes_backing, align 8
-  store i64 %max_bytes4, ptr %bytes_length, align 4
+  store ptr %allocation, ptr %bytes_backing, align 4
+  store i64 %max_bytes4, ptr %bytes_length, align 8
   store i1 true, ptr %bytes_live, align 1
-  %zero5 = load i64, ptr %zero, align 4
-  store i64 %zero5, ptr %length, align 4
+  %zero5 = load i64, ptr %zero, align 8
+  store i64 %zero5, ptr %length, align 8
   store i1 true, ptr %reading, align 1
   store i32 0, ptr %status, align 4
   %pending_cr6 = load i1, ptr %pending_cr3, align 1
@@ -1675,40 +1652,39 @@ if.then:                                          ; preds = %allocation_continue
   %first7 = load i8, ptr %first2, align 1
   store i8 %first7, ptr %assignment_value, align 1
   %assignment_value8 = load i8, ptr %assignment_value, align 1
-  %bytes = load ptr, ptr %bytes_backing, align 8
-  %length9 = load i64, ptr %length, align 4
+  %bytes = load ptr, ptr %bytes_backing, align 4
+  %length9 = load i64, ptr %length, align 8
   %array_element10 = getelementptr inbounds i8, ptr %bytes, i64 %length9
   store i8 %assignment_value8, ptr %array_element10, align 1
-  %length11 = load i64, ptr %length, align 4
-  %one12 = load i64, ptr %one, align 4
+  %length11 = load i64, ptr %length, align 8
+  %one12 = load i64, ptr %one, align 8
   %add = add i64 %length11, %one12
-  store i64 %add, ptr %assignment_value13, align 4
-  %assignment_value14 = load i64, ptr %assignment_value13, align 4
-  store i64 %assignment_value14, ptr %length, align 4
+  store i64 %add, ptr %assignment_value13, align 8
+  %assignment_value14 = load i64, ptr %assignment_value13, align 8
+  store i64 %assignment_value14, ptr %length, align 8
   br label %if.merge
 
 if.merge:                                         ; preds = %if.then, %allocation_continue
-  store i64 2, ptr %two, align 4
+  store i64 2, ptr %two, align 8
   %array_element15 = getelementptr inbounds [1 x i8], ptr %scratch, i32 0, i32 0
-  %address = ptrtoint ptr %array_element15 to i32
-  store i32 %address, ptr %view, align 4
-  %bytes16 = load ptr, ptr %bytes_backing, align 8
-  %view17 = load i32, ptr %view, align 4
-  %max_bytes18 = load i64, ptr %max_bytes1, align 4
-  %max_bytes19 = load i64, ptr %max_bytes1, align 4
-  %two20 = load i64, ptr %two, align 4
+  store ptr %array_element15, ptr %view, align 4
+  %bytes16 = load ptr, ptr %bytes_backing, align 4
+  %view17 = load ptr, ptr %view, align 4
+  %max_bytes18 = load i64, ptr %max_bytes1, align 8
+  %max_bytes19 = load i64, ptr %max_bytes1, align 8
+  %two20 = load i64, ptr %two, align 8
   %add21 = add i64 %max_bytes19, %two20
-  %length22 = load i64, ptr %length, align 4
+  %length22 = load i64, ptr %length, align 8
   %pending_cr23 = load i1, ptr %pending_cr3, align 1
   %reading24 = load i1, ptr %reading, align 1
   %status25 = load i32, ptr %status, align 4
-  %call = call { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f63617465645f72616e6765(ptr %bytes16, i32 %view17, i64 %max_bytes18, i64 %add21, i64 %length22, i1 %pending_cr23, i1 %reading24, i32 %status25)
+  %call = call { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f63617465645f72616e6765(ptr %bytes16, ptr %view17, i64 %max_bytes18, i64 %add21, i64 %length22, i1 %pending_cr23, i1 %reading24, i32 %status25)
   %output = extractvalue { ptr, i64, i1, i1, i32 } %call, 0
-  store ptr %output, ptr %assignment_value26, align 8
-  %assignment_value27 = load ptr, ptr %assignment_value26, align 8
+  store ptr %output, ptr %assignment_value26, align 4
+  %assignment_value27 = load ptr, ptr %assignment_value26, align 4
   %output28 = extractvalue { ptr, i64, i1, i1, i32 } %call, 1
-  store i64 %output28, ptr %assignment_value29, align 4
-  %assignment_value30 = load i64, ptr %assignment_value29, align 4
+  store i64 %output28, ptr %assignment_value29, align 8
+  %assignment_value30 = load i64, ptr %assignment_value29, align 8
   %output31 = extractvalue { ptr, i64, i1, i1, i32 } %call, 2
   store i1 %output31, ptr %assignment_value32, align 1
   %assignment_value33 = load i1, ptr %assignment_value32, align 1
@@ -1718,8 +1694,8 @@ if.merge:                                         ; preds = %if.then, %allocatio
   %output37 = extractvalue { ptr, i64, i1, i1, i32 } %call, 4
   store i32 %output37, ptr %assignment_value38, align 4
   %assignment_value39 = load i32, ptr %assignment_value38, align 4
-  store ptr %assignment_value27, ptr %bytes_backing, align 8
-  store i64 %assignment_value30, ptr %length, align 4
+  store ptr %assignment_value27, ptr %bytes_backing, align 4
+  store i64 %assignment_value30, ptr %length, align 8
   store i1 %assignment_value33, ptr %pending_cr3, align 1
   store i1 %assignment_value36, ptr %reading, align 1
   store i32 %assignment_value39, ptr %status, align 4
@@ -1728,12 +1704,12 @@ if.merge:                                         ; preds = %if.then, %allocatio
   br i1 %eq, label %if.then41, label %if.merge42
 
 if.then41:                                        ; preds = %if.merge
-  %view43 = load i32, ptr %view, align 4
-  %call44 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f73746570(i32 %view43)
+  %view43 = load ptr, ptr %view, align 4
+  %call44 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f73746570(ptr %view43)
   store i32 %call44, ptr %first_outcome, align 4
-  %view45 = load i32, ptr %view, align 4
+  %view45 = load ptr, ptr %view, align 4
   %first_outcome46 = load i32, ptr %first_outcome, align 4
-  %call47 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f636f6e74696e7565(i32 %view45, i32 %first_outcome46)
+  %call47 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f636f6e74696e7565(ptr %view45, i32 %first_outcome46)
   store i32 %call47, ptr %outcome, align 4
   %outcome48 = load i32, ptr %outcome, align 4
   %eq49 = icmp eq i32 %outcome48, 2
@@ -1762,15 +1738,15 @@ short_circuit.merge:                              ; preds = %short_circuit.rhs, 
   br i1 %short_circuit, label %if.then57, label %if.merge58
 
 if.then57:                                        ; preds = %short_circuit.merge
-  %length59 = load i64, ptr %length, align 4
-  %max_bytes60 = load i64, ptr %max_bytes1, align 4
+  %length59 = load i64, ptr %length, align 8
+  %max_bytes60 = load i64, ptr %max_bytes1, align 8
   %status61 = load i32, ptr %status, align 4
   %call62 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f63617061636974795f737461747573(i64 %length59, i64 %max_bytes60, i32 %status61)
   store i32 %call62, ptr %assignment_value63, align 4
   %assignment_value64 = load i32, ptr %assignment_value63, align 4
   store i32 %assignment_value64, ptr %status, align 4
-  %length65 = load i64, ptr %length, align 4
-  %max_bytes66 = load i64, ptr %max_bytes1, align 4
+  %length65 = load i64, ptr %length, align 8
+  %max_bytes66 = load i64, ptr %max_bytes1, align 8
   %lt = icmp ult i64 %length65, %max_bytes66
   br i1 %lt, label %if.then67, label %if.merge68
 
@@ -1782,40 +1758,40 @@ if.merge58:                                       ; preds = %if.merge68, %short_
 if.then67:                                        ; preds = %if.then57
   store i8 13, ptr %assignment_value69, align 1
   %assignment_value70 = load i8, ptr %assignment_value69, align 1
-  %bytes71 = load ptr, ptr %bytes_backing, align 8
-  %length72 = load i64, ptr %length, align 4
+  %bytes71 = load ptr, ptr %bytes_backing, align 4
+  %length72 = load i64, ptr %length, align 8
   %array_element73 = getelementptr inbounds i8, ptr %bytes71, i64 %length72
   store i8 %assignment_value70, ptr %array_element73, align 1
-  %length74 = load i64, ptr %length, align 4
-  %one75 = load i64, ptr %one, align 4
+  %length74 = load i64, ptr %length, align 8
+  %one75 = load i64, ptr %one, align 8
   %add76 = add i64 %length74, %one75
-  store i64 %add76, ptr %assignment_value77, align 4
-  %assignment_value78 = load i64, ptr %assignment_value77, align 4
-  store i64 %assignment_value78, ptr %length, align 4
+  store i64 %add76, ptr %assignment_value77, align 8
+  %assignment_value78 = load i64, ptr %assignment_value77, align 8
+  store i64 %assignment_value78, ptr %length, align 8
   br label %if.merge68
 
 if.merge68:                                       ; preds = %if.then67, %if.then57
   br label %if.merge58
 
 if.then81:                                        ; preds = %if.merge58
-  %zero83 = load i64, ptr %zero, align 4
-  store i64 %zero83, ptr %remaining, align 4
+  %zero83 = load i64, ptr %zero, align 8
+  store i64 %zero83, ptr %remaining, align 8
   store i8 -128, ptr %minimum, align 1
   store i8 -65, ptr %maximum, align 1
-  %bytes84 = load ptr, ptr %bytes_backing, align 8
-  %zero85 = load i64, ptr %zero, align 4
-  %length86 = load i64, ptr %length, align 4
-  %remaining87 = load i64, ptr %remaining, align 4
+  %bytes84 = load ptr, ptr %bytes_backing, align 4
+  %zero85 = load i64, ptr %zero, align 8
+  %length86 = load i64, ptr %length, align 8
+  %remaining87 = load i64, ptr %remaining, align 8
   %minimum88 = load i8, ptr %minimum, align 1
   %maximum89 = load i8, ptr %maximum, align 1
   %status90 = load i32, ptr %status, align 4
   %call91 = call { ptr, i64, i8, i8, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f757466385f72616e6765(ptr %bytes84, i64 %zero85, i64 %length86, i64 %remaining87, i8 %minimum88, i8 %maximum89, i32 %status90)
   %output92 = extractvalue { ptr, i64, i8, i8, i32 } %call91, 0
-  store ptr %output92, ptr %assignment_value93, align 8
-  %assignment_value94 = load ptr, ptr %assignment_value93, align 8
+  store ptr %output92, ptr %assignment_value93, align 4
+  %assignment_value94 = load ptr, ptr %assignment_value93, align 4
   %output95 = extractvalue { ptr, i64, i8, i8, i32 } %call91, 1
-  store i64 %output95, ptr %assignment_value96, align 4
-  %assignment_value97 = load i64, ptr %assignment_value96, align 4
+  store i64 %output95, ptr %assignment_value96, align 8
+  %assignment_value97 = load i64, ptr %assignment_value96, align 8
   %output98 = extractvalue { ptr, i64, i8, i8, i32 } %call91, 2
   store i8 %output98, ptr %assignment_value99, align 1
   %assignment_value100 = load i8, ptr %assignment_value99, align 1
@@ -1825,13 +1801,13 @@ if.then81:                                        ; preds = %if.merge58
   %output104 = extractvalue { ptr, i64, i8, i8, i32 } %call91, 4
   store i32 %output104, ptr %assignment_value105, align 4
   %assignment_value106 = load i32, ptr %assignment_value105, align 4
-  store ptr %assignment_value94, ptr %bytes_backing, align 8
-  store i64 %assignment_value97, ptr %remaining, align 4
+  store ptr %assignment_value94, ptr %bytes_backing, align 4
+  store i64 %assignment_value97, ptr %remaining, align 8
   store i8 %assignment_value100, ptr %minimum, align 1
   store i8 %assignment_value103, ptr %maximum, align 1
   store i32 %assignment_value106, ptr %status, align 4
-  %remaining107 = load i64, ptr %remaining, align 4
-  %zero108 = load i64, ptr %zero, align 4
+  %remaining107 = load i64, ptr %remaining, align 8
+  %zero108 = load i64, ptr %zero, align 8
   %ne = icmp ne i64 %remaining107, %zero108
   br i1 %ne, label %if.then109, label %if.merge110
 
@@ -1850,53 +1826,50 @@ if.merge110:                                      ; preds = %if.then109, %if.the
   br label %if.merge82
 
 if.then115:                                       ; preds = %if.merge82
-  store i32 0, ptr %data, align 4
-  %length117 = load i64, ptr %length, align 4
-  %zero118 = load i64, ptr %zero, align 4
+  store ptr null, ptr %data, align 4
+  %length117 = load i64, ptr %length, align 8
+  %zero118 = load i64, ptr %zero, align 8
   %ne119 = icmp ne i64 %length117, %zero118
   br i1 %ne119, label %if.then120, label %if.else121
 
 if.else:                                          ; preds = %if.merge82
-  %status138 = load i32, ptr %status, align 4
-  %output139 = insertvalue { i32, i32 } zeroinitializer, i32 %status138, 1
+  %status135 = load i32, ptr %status, align 4
+  %output136 = insertvalue { ptr, i32 } zeroinitializer, i32 %status135, 1
   %allocation_live = load i1, ptr %bytes_live, align 1
   br i1 %allocation_live, label %release.live, label %release.next
 
 if.merge116:                                      ; preds = %release.next, %if.merge122
-  %if = phi { i32, i32 } [ %output137, %if.merge122 ], [ %output139, %release.next ]
-  %return_output = extractvalue { i32, i32 } %if, 0
-  %return_result_is_null = icmp eq i32 %return_output, 0
+  %if = phi { ptr, i32 } [ %output134, %if.merge122 ], [ %output136, %release.next ]
+  %return_output = extractvalue { ptr, i32 } %if, 0
+  %return_result_is_null = icmp eq ptr %return_output, null
   br i1 %return_result_is_null, label %return_result_null_0, label %return_result_copy_1
 
 if.then120:                                       ; preds = %if.then115
-  %bytes123 = load ptr, ptr %bytes_backing, align 8
+  %bytes123 = load ptr, ptr %bytes_backing, align 4
   %array_element124 = getelementptr inbounds i8, ptr %bytes123, i64 0
-  %address125 = ptrtoint ptr %array_element124 to i32
-  store i32 %address125, ptr %assignment_value126, align 4
-  %assignment_value127 = load i32, ptr %assignment_value126, align 4
-  store i32 %assignment_value127, ptr %data, align 4
+  store ptr %array_element124, ptr %assignment_value125, align 4
+  %assignment_value126 = load ptr, ptr %assignment_value125, align 4
+  store ptr %assignment_value126, ptr %data, align 4
   br label %if.merge122
 
 if.else121:                                       ; preds = %if.then115
-  %bytes128 = load ptr, ptr %bytes_backing, align 8
-  %address129 = ptrtoint ptr %bytes128 to i32
-  %checked_release_backing = load ptr, ptr %bytes_backing, align 8
+  %bytes127 = load ptr, ptr %bytes_backing, align 4
+  %checked_release_backing = load ptr, ptr %bytes_backing, align 4
   call void @__wosy_core_free(ptr %checked_release_backing)
   store i1 false, ptr %bytes_live, align 1
   br label %if.merge122
 
 if.merge122:                                      ; preds = %if.else121, %if.then120
-  %data130 = load i32, ptr %data, align 4
-  %length131 = load i64, ptr %length, align 4
-  %data132 = getelementptr inbounds i8, ptr %struct_literal, i8 0
-  store i32 %data130, ptr %data132, align 4
-  %length133 = getelementptr inbounds i8, ptr %struct_literal, i8 8
-  store i64 %length131, ptr %length133, align 4
+  %data128 = load ptr, ptr %data, align 4
+  %length129 = load i64, ptr %length, align 8
+  %data130 = getelementptr inbounds i8, ptr %struct_literal, i8 0
+  store ptr %data128, ptr %data130, align 4
+  %length131 = getelementptr inbounds i8, ptr %struct_literal, i8 8
+  store i64 %length129, ptr %length131, align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text, ptr align 1 %struct_literal, i32 16, i1 false)
-  %address134 = ptrtoint ptr %text to i32
-  %status135 = load i32, ptr %status, align 4
-  %output136 = insertvalue { i32, i32 } zeroinitializer, i32 %address134, 0
-  %output137 = insertvalue { i32, i32 } %output136, i32 %status135, 1
+  %status132 = load i32, ptr %status, align 4
+  %output133 = insertvalue { ptr, i32 } zeroinitializer, ptr %text, 0
+  %output134 = insertvalue { ptr, i32 } %output133, i32 %status132, 1
   br label %if.merge116
 
 release.live:                                     ; preds = %if.else
@@ -1911,34 +1884,32 @@ return_result_null_0:                             ; preds = %if.merge116
   br label %return_result_merge_2
 
 return_result_copy_1:                             ; preds = %if.merge116
-  %allocation141 = call ptr @__wosy_core_alloc(i64 16, i64 8)
-  %allocation_failed142 = icmp eq ptr %allocation141, null
-  br i1 %allocation_failed142, label %allocation_panic140, label %allocation_continue143
+  %allocation138 = call ptr @__wosy_core_alloc(i64 16, i64 8)
+  %allocation_failed139 = icmp eq ptr %allocation138, null
+  br i1 %allocation_failed139, label %allocation_panic137, label %allocation_continue140
 
-return_result_merge_2:                            ; preds = %allocation_continue143, %return_result_null_0
-  %return_result = phi i32 [ 0, %return_result_null_0 ], [ %return_result_address, %allocation_continue143 ]
-  %return_output144 = extractvalue { i32, i32 } %if, 1
-  %output145 = insertvalue { i32, i32 } zeroinitializer, i32 %return_result, 0
-  %output146 = insertvalue { i32, i32 } %output145, i32 %return_output144, 1
-  ret { i32, i32 } %output146
+return_result_merge_2:                            ; preds = %allocation_continue140, %return_result_null_0
+  %return_result = phi ptr [ null, %return_result_null_0 ], [ %allocation138, %allocation_continue140 ]
+  %return_output141 = extractvalue { ptr, i32 } %if, 1
+  %output142 = insertvalue { ptr, i32 } zeroinitializer, ptr %return_result, 0
+  %output143 = insertvalue { ptr, i32 } %output142, i32 %return_output141, 1
+  ret { ptr, i32 } %output143
 
-allocation_panic140:                              ; preds = %return_result_copy_1
+allocation_panic137:                              ; preds = %return_result_copy_1
   call void @__wosy_core_system_panic()
   unreachable
 
-allocation_continue143:                           ; preds = %return_result_copy_1
-  %return_result_source = inttoptr i32 %return_output to ptr
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 %allocation141, ptr align 1 %return_result_source, i32 16, i1 false)
-  %return_result_address = ptrtoint ptr %allocation141 to i32
+allocation_continue140:                           ; preds = %return_result_copy_1
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 %allocation138, ptr align 1 %return_output, i32 16, i1 false)
   br label %return_result_merge_2
 }
 
-define { i32, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f6c696e65(i64 %max_bytes, ptr %0) #0 {
+define { ptr, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f6c696e65(i64 %max_bytes, ptr %0) #0 {
 entry:
-  %status77 = alloca i32, align 4
-  %text = alloca i32, align 4
-  %empty51 = alloca [16 x i8], align 8
-  %struct_literal47 = alloca [16 x i8], align 8
+  %status73 = alloca i32, align 4
+  %text = alloca ptr, align 4
+  %empty50 = alloca [16 x i8], align 8
+  %struct_literal46 = alloca [16 x i8], align 8
   %status = alloca i32, align 4
   %empty = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
@@ -1954,15 +1925,15 @@ entry:
   %one = alloca i64, align 8
   %zero = alloca i64, align 8
   %max_bytes1 = alloca i64, align 8
-  store i64 %max_bytes, ptr %max_bytes1, align 4
-  store i64 0, ptr %zero, align 4
-  store i64 1, ptr %one, align 4
+  store i64 %max_bytes, ptr %max_bytes1, align 8
+  store i64 0, ptr %zero, align 8
+  store i64 1, ptr %one, align 8
   store i32 -1, ptr %maximum_u32_value, align 4
   %maximum_u32_value2 = load i32, ptr %maximum_u32_value, align 4
   %int_extend = zext i32 %maximum_u32_value2 to i64
-  store i64 %int_extend, ptr %maximum_u32, align 4
-  %max_bytes3 = load i64, ptr %max_bytes1, align 4
-  %maximum_u324 = load i64, ptr %maximum_u32, align 4
+  store i64 %int_extend, ptr %maximum_u32, align 8
+  %max_bytes3 = load i64, ptr %max_bytes1, align 8
+  %maximum_u324 = load i64, ptr %maximum_u32, align 8
   %gt = icmp ugt i64 %max_bytes3, %maximum_u324
   br i1 %gt, label %if.then, label %if.else
 
@@ -1973,43 +1944,42 @@ if.else:                                          ; preds = %entry
   %array_element = getelementptr inbounds [1 x i8], ptr %array_literal, i32 0, i32 0
   store i8 0, ptr %array_element, align 1
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %scratch, ptr align 1 %array_literal, i32 1, i1 false)
-  %zero5 = load i64, ptr %zero, align 4
-  store i64 %zero5, ptr %count, align 4
+  %zero5 = load i64, ptr %zero, align 8
+  store i64 %zero5, ptr %count, align 8
   store i1 false, ptr %complete, align 1
   %array_element6 = getelementptr inbounds [1 x i8], ptr %scratch, i32 0, i32 0
-  %address = ptrtoint ptr %array_element6 to i32
-  %one7 = load i64, ptr %one, align 4
-  %call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f696e746f(i32 %address, i64 %one7)
+  %one7 = load i64, ptr %one, align 8
+  %call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f696e746f(ptr %array_element6, i64 %one7)
   %output = extractvalue { i64, i1 } %call, 0
-  store i64 %output, ptr %assignment_value, align 4
-  %assignment_value8 = load i64, ptr %assignment_value, align 4
+  store i64 %output, ptr %assignment_value, align 8
+  %assignment_value8 = load i64, ptr %assignment_value, align 8
   %output9 = extractvalue { i64, i1 } %call, 1
   store i1 %output9, ptr %assignment_value10, align 1
   %assignment_value11 = load i1, ptr %assignment_value10, align 1
-  store i64 %assignment_value8, ptr %count, align 4
+  store i64 %assignment_value8, ptr %count, align 8
   store i1 %assignment_value11, ptr %complete, align 1
   %complete12 = load i1, ptr %complete, align 1
   %not = xor i1 %complete12, true
   br i1 %not, label %if.then13, label %if.else14
 
 if.merge:                                         ; preds = %if.merge15, %if.then
-  %return_owner_090 = phi i1 [ false, %if.then ], [ %return_owner_088, %if.merge15 ]
-  %if91 = phi { i32, i32 } [ { i32 0, i32 4 }, %if.then ], [ %if89, %if.merge15 ]
-  store i1 %return_owner_090, ptr %0, align 1
-  ret { i32, i32 } %if91
+  %return_owner_086 = phi i1 [ false, %if.then ], [ %return_owner_084, %if.merge15 ]
+  %if87 = phi { ptr, i32 } [ { ptr null, i32 4 }, %if.then ], [ %if85, %if.merge15 ]
+  store i1 %return_owner_086, ptr %0, align 1
+  ret { ptr, i32 } %if87
 
 if.then13:                                        ; preds = %if.else
   br label %if.merge15
 
 if.else14:                                        ; preds = %if.else
-  %count16 = load i64, ptr %count, align 4
-  %zero17 = load i64, ptr %zero, align 4
+  %count16 = load i64, ptr %count, align 8
+  %zero17 = load i64, ptr %zero, align 8
   %eq = icmp eq i64 %count16, %zero17
   br i1 %eq, label %if.then18, label %if.else19
 
 if.merge15:                                       ; preds = %if.merge20, %if.then13
-  %return_owner_088 = phi i1 [ false, %if.then13 ], [ %return_owner_086, %if.merge20 ]
-  %if89 = phi { i32, i32 } [ { i32 0, i32 2 }, %if.then13 ], [ %if87, %if.merge20 ]
+  %return_owner_084 = phi i1 [ false, %if.then13 ], [ %return_owner_082, %if.merge20 ]
+  %if85 = phi { ptr, i32 } [ { ptr null, i32 2 }, %if.then13 ], [ %if83, %if.merge20 ]
   br label %if.merge
 
 if.then18:                                        ; preds = %if.else14
@@ -2024,33 +1994,32 @@ if.else19:                                        ; preds = %if.else14
   br i1 %eq23, label %if.then24, label %if.else25
 
 if.merge20:                                       ; preds = %if.merge26, %if.then18
-  %return_owner_086 = phi i1 [ false, %if.then18 ], [ %return_owner_084, %if.merge26 ]
-  %if87 = phi { i32, i32 } [ { i32 0, i32 1 }, %if.then18 ], [ %if85, %if.merge26 ]
+  %return_owner_082 = phi i1 [ false, %if.then18 ], [ %return_owner_080, %if.merge26 ]
+  %if83 = phi { ptr, i32 } [ { ptr null, i32 1 }, %if.then18 ], [ %if81, %if.merge26 ]
   br label %if.merge15
 
 if.then24:                                        ; preds = %if.else19
-  %zero27 = load i64, ptr %zero, align 4
+  %zero27 = load i64, ptr %zero, align 8
   %data = getelementptr inbounds i8, ptr %struct_literal, i8 0
-  store i32 0, ptr %data, align 4
+  store ptr null, ptr %data, align 4
   %length = getelementptr inbounds i8, ptr %struct_literal, i8 8
-  store i64 %zero27, ptr %length, align 4
+  store i64 %zero27, ptr %length, align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %empty, ptr align 1 %struct_literal, i32 16, i1 false)
-  %address28 = ptrtoint ptr %empty to i32
-  %output29 = insertvalue { i32, i32 } zeroinitializer, i32 %address28, 0
-  %output30 = insertvalue { i32, i32 } %output29, i32 0, 1
-  %return_output = extractvalue { i32, i32 } %output30, 0
-  %return_result_is_null = icmp eq i32 %return_output, 0
+  %output28 = insertvalue { ptr, i32 } zeroinitializer, ptr %empty, 0
+  %output29 = insertvalue { ptr, i32 } %output28, i32 0, 1
+  %return_output = extractvalue { ptr, i32 } %output29, 0
+  %return_result_is_null = icmp eq ptr %return_output, null
   br i1 %return_result_is_null, label %return_result_null_0, label %return_result_copy_1
 
 if.else25:                                        ; preds = %if.else19
-  %max_bytes34 = load i64, ptr %max_bytes1, align 4
-  %zero35 = load i64, ptr %zero, align 4
-  %eq36 = icmp eq i64 %max_bytes34, %zero35
-  br i1 %eq36, label %if.then37, label %if.else38
+  %max_bytes33 = load i64, ptr %max_bytes1, align 8
+  %zero34 = load i64, ptr %zero, align 8
+  %eq35 = icmp eq i64 %max_bytes33, %zero34
+  br i1 %eq35, label %if.then36, label %if.else37
 
-if.merge26:                                       ; preds = %if.merge39, %return_result_merge_2
-  %return_owner_084 = phi i1 [ true, %return_result_merge_2 ], [ %return_owner_082, %if.merge39 ]
-  %if85 = phi { i32, i32 } [ %output33, %return_result_merge_2 ], [ %if83, %if.merge39 ]
+if.merge26:                                       ; preds = %if.merge38, %return_result_merge_2
+  %return_owner_080 = phi i1 [ true, %return_result_merge_2 ], [ %return_owner_078, %if.merge38 ]
+  %if81 = phi { ptr, i32 } [ %output32, %return_result_merge_2 ], [ %if79, %if.merge38 ]
   br label %if.merge20
 
 return_result_null_0:                             ; preds = %if.then24
@@ -2062,10 +2031,10 @@ return_result_copy_1:                             ; preds = %if.then24
   br i1 %allocation_failed, label %allocation_panic, label %allocation_continue
 
 return_result_merge_2:                            ; preds = %allocation_continue, %return_result_null_0
-  %return_result = phi i32 [ 0, %return_result_null_0 ], [ %return_result_address, %allocation_continue ]
-  %return_output31 = extractvalue { i32, i32 } %output30, 1
-  %output32 = insertvalue { i32, i32 } zeroinitializer, i32 %return_result, 0
-  %output33 = insertvalue { i32, i32 } %output32, i32 %return_output31, 1
+  %return_result = phi ptr [ null, %return_result_null_0 ], [ %allocation, %allocation_continue ]
+  %return_output30 = extractvalue { ptr, i32 } %output29, 1
+  %output31 = insertvalue { ptr, i32 } zeroinitializer, ptr %return_result, 0
+  %output32 = insertvalue { ptr, i32 } %output31, i32 %return_output30, 1
   br label %if.merge26
 
 allocation_panic:                                 ; preds = %return_result_copy_1
@@ -2073,88 +2042,83 @@ allocation_panic:                                 ; preds = %return_result_copy_
   unreachable
 
 allocation_continue:                              ; preds = %return_result_copy_1
-  %return_result_source = inttoptr i32 %return_output to ptr
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 %allocation, ptr align 1 %return_result_source, i32 16, i1 false)
-  %return_result_address = ptrtoint ptr %allocation to i32
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 %allocation, ptr align 1 %return_output, i32 16, i1 false)
   br label %return_result_merge_2
 
-if.then37:                                        ; preds = %if.else25
-  %first40 = load i8, ptr %first, align 1
-  %call41 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f7a65726f5f6361706163697479(i8 %first40)
-  store i32 %call41, ptr %status, align 4
-  %status42 = load i32, ptr %status, align 4
-  %eq43 = icmp eq i32 %status42, 0
-  br i1 %eq43, label %if.then44, label %if.else45
+if.then36:                                        ; preds = %if.else25
+  %first39 = load i8, ptr %first, align 1
+  %call40 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f7a65726f5f6361706163697479(i8 %first39)
+  store i32 %call40, ptr %status, align 4
+  %status41 = load i32, ptr %status, align 4
+  %eq42 = icmp eq i32 %status41, 0
+  br i1 %eq42, label %if.then43, label %if.else44
 
-if.else38:                                        ; preds = %if.else25
-  %max_bytes70 = load i64, ptr %max_bytes1, align 4
-  %first71 = load i8, ptr %first, align 1
-  %first72 = load i8, ptr %first, align 1
-  %eq73 = icmp eq i8 %first72, 13
-  %call74 = call { i32, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f6361746564(i64 %max_bytes70, i8 %first71, i1 %eq73)
-  %output75 = extractvalue { i32, i32 } %call74, 0
-  store i32 %output75, ptr %text, align 4
-  %output76 = extractvalue { i32, i32 } %call74, 1
-  store i32 %output76, ptr %status77, align 4
-  %text78 = load i32, ptr %text, align 4
-  %status79 = load i32, ptr %status77, align 4
-  %output80 = insertvalue { i32, i32 } zeroinitializer, i32 %text78, 0
-  %output81 = insertvalue { i32, i32 } %output80, i32 %status79, 1
-  br label %if.merge39
+if.else37:                                        ; preds = %if.else25
+  %max_bytes66 = load i64, ptr %max_bytes1, align 8
+  %first67 = load i8, ptr %first, align 1
+  %first68 = load i8, ptr %first, align 1
+  %eq69 = icmp eq i8 %first68, 13
+  %call70 = call { ptr, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f6361746564(i64 %max_bytes66, i8 %first67, i1 %eq69)
+  %output71 = extractvalue { ptr, i32 } %call70, 0
+  store ptr %output71, ptr %text, align 4
+  %output72 = extractvalue { ptr, i32 } %call70, 1
+  store i32 %output72, ptr %status73, align 4
+  %text74 = load ptr, ptr %text, align 4
+  %status75 = load i32, ptr %status73, align 4
+  %output76 = insertvalue { ptr, i32 } zeroinitializer, ptr %text74, 0
+  %output77 = insertvalue { ptr, i32 } %output76, i32 %status75, 1
+  br label %if.merge38
 
-if.merge39:                                       ; preds = %if.else38, %if.merge46
-  %return_owner_082 = phi i1 [ %return_owner_0, %if.merge46 ], [ true, %if.else38 ]
-  %if83 = phi { i32, i32 } [ %if, %if.merge46 ], [ %output81, %if.else38 ]
+if.merge38:                                       ; preds = %if.else37, %if.merge45
+  %return_owner_078 = phi i1 [ %return_owner_0, %if.merge45 ], [ true, %if.else37 ]
+  %if79 = phi { ptr, i32 } [ %if, %if.merge45 ], [ %output77, %if.else37 ]
   br label %if.merge26
 
-if.then44:                                        ; preds = %if.then37
-  %zero48 = load i64, ptr %zero, align 4
-  %data49 = getelementptr inbounds i8, ptr %struct_literal47, i8 0
-  store i32 0, ptr %data49, align 4
-  %length50 = getelementptr inbounds i8, ptr %struct_literal47, i8 8
-  store i64 %zero48, ptr %length50, align 4
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 %empty51, ptr align 1 %struct_literal47, i32 16, i1 false)
-  %address52 = ptrtoint ptr %empty51 to i32
-  %status53 = load i32, ptr %status, align 4
-  %output54 = insertvalue { i32, i32 } zeroinitializer, i32 %address52, 0
-  %output55 = insertvalue { i32, i32 } %output54, i32 %status53, 1
-  %return_output56 = extractvalue { i32, i32 } %output55, 0
-  %return_result_is_null57 = icmp eq i32 %return_output56, 0
-  br i1 %return_result_is_null57, label %return_result_null_3, label %return_result_copy_4
+if.then43:                                        ; preds = %if.then36
+  %zero47 = load i64, ptr %zero, align 8
+  %data48 = getelementptr inbounds i8, ptr %struct_literal46, i8 0
+  store ptr null, ptr %data48, align 4
+  %length49 = getelementptr inbounds i8, ptr %struct_literal46, i8 8
+  store i64 %zero47, ptr %length49, align 8
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 %empty50, ptr align 1 %struct_literal46, i32 16, i1 false)
+  %status51 = load i32, ptr %status, align 4
+  %output52 = insertvalue { ptr, i32 } zeroinitializer, ptr %empty50, 0
+  %output53 = insertvalue { ptr, i32 } %output52, i32 %status51, 1
+  %return_output54 = extractvalue { ptr, i32 } %output53, 0
+  %return_result_is_null55 = icmp eq ptr %return_output54, null
+  br i1 %return_result_is_null55, label %return_result_null_3, label %return_result_copy_4
 
-if.else45:                                        ; preds = %if.then37
-  %status68 = load i32, ptr %status, align 4
-  %output69 = insertvalue { i32, i32 } zeroinitializer, i32 %status68, 1
-  br label %if.merge46
+if.else44:                                        ; preds = %if.then36
+  %status64 = load i32, ptr %status, align 4
+  %output65 = insertvalue { ptr, i32 } zeroinitializer, i32 %status64, 1
+  br label %if.merge45
 
-if.merge46:                                       ; preds = %if.else45, %return_result_merge_5
-  %return_owner_0 = phi i1 [ true, %return_result_merge_5 ], [ false, %if.else45 ]
-  %if = phi { i32, i32 } [ %output67, %return_result_merge_5 ], [ %output69, %if.else45 ]
-  br label %if.merge39
+if.merge45:                                       ; preds = %if.else44, %return_result_merge_5
+  %return_owner_0 = phi i1 [ true, %return_result_merge_5 ], [ false, %if.else44 ]
+  %if = phi { ptr, i32 } [ %output63, %return_result_merge_5 ], [ %output65, %if.else44 ]
+  br label %if.merge38
 
-return_result_null_3:                             ; preds = %if.then44
+return_result_null_3:                             ; preds = %if.then43
   br label %return_result_merge_5
 
-return_result_copy_4:                             ; preds = %if.then44
-  %allocation59 = call ptr @__wosy_core_alloc(i64 16, i64 8)
-  %allocation_failed60 = icmp eq ptr %allocation59, null
-  br i1 %allocation_failed60, label %allocation_panic58, label %allocation_continue61
+return_result_copy_4:                             ; preds = %if.then43
+  %allocation57 = call ptr @__wosy_core_alloc(i64 16, i64 8)
+  %allocation_failed58 = icmp eq ptr %allocation57, null
+  br i1 %allocation_failed58, label %allocation_panic56, label %allocation_continue59
 
-return_result_merge_5:                            ; preds = %allocation_continue61, %return_result_null_3
-  %return_result64 = phi i32 [ 0, %return_result_null_3 ], [ %return_result_address63, %allocation_continue61 ]
-  %return_output65 = extractvalue { i32, i32 } %output55, 1
-  %output66 = insertvalue { i32, i32 } zeroinitializer, i32 %return_result64, 0
-  %output67 = insertvalue { i32, i32 } %output66, i32 %return_output65, 1
-  br label %if.merge46
+return_result_merge_5:                            ; preds = %allocation_continue59, %return_result_null_3
+  %return_result60 = phi ptr [ null, %return_result_null_3 ], [ %allocation57, %allocation_continue59 ]
+  %return_output61 = extractvalue { ptr, i32 } %output53, 1
+  %output62 = insertvalue { ptr, i32 } zeroinitializer, ptr %return_result60, 0
+  %output63 = insertvalue { ptr, i32 } %output62, i32 %return_output61, 1
+  br label %if.merge45
 
-allocation_panic58:                               ; preds = %return_result_copy_4
+allocation_panic56:                               ; preds = %return_result_copy_4
   call void @__wosy_core_system_panic()
   unreachable
 
-allocation_continue61:                            ; preds = %return_result_copy_4
-  %return_result_source62 = inttoptr i32 %return_output56 to ptr
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 %allocation59, ptr align 1 %return_result_source62, i32 16, i1 false)
-  %return_result_address63 = ptrtoint ptr %allocation59 to i32
+allocation_continue59:                            ; preds = %return_result_copy_4
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 %allocation57, ptr align 1 %return_output54, i32 16, i1 false)
   br label %return_result_merge_5
 }
 
@@ -2412,16 +2376,16 @@ if.merge25:                                       ; preds = %if.then24, %short_c
   ret i8 %radix28
 }
 
-define { i128, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f696e7465676572(i32 %data, i64 %start, i64 %lo, i64 %hi, i128 %radix, i128 %limit, i128 %remainder, i128 %result, i1 %valid, i1 %saw_digit, i1 %last_underscore) {
+define { i128, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f696e7465676572(ptr %data, i64 %start, i64 %lo, i64 %hi, i128 %radix, i128 %limit, i128 %remainder, i128 %result, i1 %valid, i1 %saw_digit, i1 %last_underscore) {
 entry:
   %assignment_value145 = alloca i1, align 1
   %assignment_value142 = alloca i1, align 1
   %assignment_value139 = alloca i1, align 1
-  %assignment_value136 = alloca i128, align 8
+  %assignment_value136 = alloca i128, align 16
   %assignment_value118 = alloca i1, align 1
   %assignment_value115 = alloca i1, align 1
   %assignment_value112 = alloca i1, align 1
-  %assignment_value109 = alloca i128, align 8
+  %assignment_value109 = alloca i128, align 16
   %mid = alloca i64, align 8
   %two = alloca i64, align 8
   %assignment_value91 = alloca i1, align 1
@@ -2430,42 +2394,42 @@ entry:
   %assignment_value74 = alloca i1, align 1
   %assignment_value63 = alloca i1, align 1
   %assignment_value61 = alloca i1, align 1
-  %assignment_value59 = alloca i128, align 8
+  %assignment_value59 = alloca i128, align 16
   %assignment_value54 = alloca i1, align 1
-  %digit_wide = alloca i128, align 8
+  %digit_wide = alloca i128, align 16
   %digit = alloca i8, align 1
   %underscore = alloca i1, align 1
   %assignment_value = alloca i8, align 1
   %byte = alloca i8, align 1
   %position = alloca i64, align 8
-  %wide_index = alloca i128, align 8
+  %wide_index = alloca i128, align 16
   %length = alloca i64, align 8
   %one = alloca i64, align 8
-  %data1 = alloca i32, align 4
-  store i32 %data, ptr %data1, align 4
+  %data1 = alloca ptr, align 4
+  store ptr %data, ptr %data1, align 4
   %start2 = alloca i64, align 8
-  store i64 %start, ptr %start2, align 4
+  store i64 %start, ptr %start2, align 8
   %lo3 = alloca i64, align 8
-  store i64 %lo, ptr %lo3, align 4
+  store i64 %lo, ptr %lo3, align 8
   %hi4 = alloca i64, align 8
-  store i64 %hi, ptr %hi4, align 4
-  %radix5 = alloca i128, align 8
-  store i128 %radix, ptr %radix5, align 4
-  %limit6 = alloca i128, align 8
-  store i128 %limit, ptr %limit6, align 4
-  %remainder7 = alloca i128, align 8
-  store i128 %remainder, ptr %remainder7, align 4
-  %result8 = alloca i128, align 8
-  store i128 %result, ptr %result8, align 4
+  store i64 %hi, ptr %hi4, align 8
+  %radix5 = alloca i128, align 16
+  store i128 %radix, ptr %radix5, align 16
+  %limit6 = alloca i128, align 16
+  store i128 %limit, ptr %limit6, align 16
+  %remainder7 = alloca i128, align 16
+  store i128 %remainder, ptr %remainder7, align 16
+  %result8 = alloca i128, align 16
+  store i128 %result, ptr %result8, align 16
   %valid9 = alloca i1, align 1
   store i1 %valid, ptr %valid9, align 1
   %saw_digit10 = alloca i1, align 1
   store i1 %saw_digit, ptr %saw_digit10, align 1
   %last_underscore11 = alloca i1, align 1
   store i1 %last_underscore, ptr %last_underscore11, align 1
-  store i64 1, ptr %one, align 4
-  %lo12 = load i64, ptr %lo3, align 4
-  %hi13 = load i64, ptr %hi4, align 4
+  store i64 1, ptr %one, align 8
+  %lo12 = load i64, ptr %lo3, align 8
+  %hi13 = load i64, ptr %hi4, align 8
   %lt = icmp ult i64 %lo12, %hi13
   br i1 %lt, label %short_circuit.rhs, label %short_circuit.merge
 
@@ -2478,17 +2442,17 @@ short_circuit.merge:                              ; preds = %short_circuit.rhs, 
   br i1 %short_circuit, label %if.then, label %if.merge
 
 if.then:                                          ; preds = %short_circuit.merge
-  %hi15 = load i64, ptr %hi4, align 4
-  %lo16 = load i64, ptr %lo3, align 4
+  %hi15 = load i64, ptr %hi4, align 8
+  %lo16 = load i64, ptr %lo3, align 8
   %sub = sub i64 %hi15, %lo16
-  store i64 %sub, ptr %length, align 4
-  %length17 = load i64, ptr %length, align 4
-  %one18 = load i64, ptr %one, align 4
+  store i64 %sub, ptr %length, align 8
+  %length17 = load i64, ptr %length, align 8
+  %one18 = load i64, ptr %one, align 8
   %eq = icmp eq i64 %length17, %one18
   br i1 %eq, label %if.then19, label %if.else
 
 if.merge:                                         ; preds = %if.merge20, %short_circuit.merge
-  %result147 = load i128, ptr %result8, align 4
+  %result147 = load i128, ptr %result8, align 16
   %valid148 = load i1, ptr %valid9, align 1
   %saw_digit149 = load i1, ptr %saw_digit10, align 1
   %last_underscore150 = load i1, ptr %last_underscore11, align 1
@@ -2499,20 +2463,17 @@ if.merge:                                         ; preds = %if.merge20, %short_
   ret { i128, i1, i1, i1 } %output154
 
 if.then19:                                        ; preds = %if.then
-  %lo21 = load i64, ptr %lo3, align 4
+  %lo21 = load i64, ptr %lo3, align 8
   %int_extend = zext i64 %lo21 to i128
-  store i128 %int_extend, ptr %wide_index, align 4
-  %wide_index22 = load i128, ptr %wide_index, align 4
+  store i128 %int_extend, ptr %wide_index, align 16
+  %wide_index22 = load i128, ptr %wide_index, align 16
   %int_trunc = trunc i128 %wide_index22 to i64
-  store i64 %int_trunc, ptr %position, align 4
+  store i64 %int_trunc, ptr %position, align 8
   store i8 0, ptr %byte, align 1
-  %data23 = load i32, ptr %data1, align 4
-  %position24 = load i64, ptr %position, align 4
-  %offset_base = inttoptr i32 %data23 to ptr
-  %offset = getelementptr inbounds i8, ptr %offset_base, i64 %position24
-  %offset_address = ptrtoint ptr %offset to i32
-  %load_base = inttoptr i32 %offset_address to ptr
-  %load = load i8, ptr %load_base, align 1
+  %data23 = load ptr, ptr %data1, align 4
+  %position24 = load i64, ptr %position, align 8
+  %offset = getelementptr inbounds i8, ptr %data23, i64 %position24
+  %load = load i8, ptr %offset, align 1
   store i8 %load, ptr %assignment_value, align 1
   %assignment_value25 = load i8, ptr %assignment_value, align 1
   store i8 %assignment_value25, ptr %byte, align 1
@@ -2524,35 +2485,35 @@ if.then19:                                        ; preds = %if.then
   store i8 %call28, ptr %digit, align 1
   %digit29 = load i8, ptr %digit, align 1
   %int_extend30 = zext i8 %digit29 to i128
-  store i128 %int_extend30, ptr %digit_wide, align 4
-  %digit_wide31 = load i128, ptr %digit_wide, align 4
-  %radix32 = load i128, ptr %radix5, align 4
+  store i128 %int_extend30, ptr %digit_wide, align 16
+  %digit_wide31 = load i128, ptr %digit_wide, align 16
+  %radix32 = load i128, ptr %radix5, align 16
   %lt33 = icmp ult i128 %digit_wide31, %radix32
   br i1 %lt33, label %if.then34, label %if.else35
 
 if.else:                                          ; preds = %if.then
-  store i64 2, ptr %two, align 4
-  %lo93 = load i64, ptr %lo3, align 4
-  %length94 = load i64, ptr %length, align 4
-  %two95 = load i64, ptr %two, align 4
+  store i64 2, ptr %two, align 8
+  %lo93 = load i64, ptr %lo3, align 8
+  %length94 = load i64, ptr %length, align 8
+  %two95 = load i64, ptr %two, align 8
   %div = udiv i64 %length94, %two95
   %add96 = add i64 %lo93, %div
-  store i64 %add96, ptr %mid, align 4
-  %data97 = load i32, ptr %data1, align 4
-  %start98 = load i64, ptr %start2, align 4
-  %lo99 = load i64, ptr %lo3, align 4
-  %mid100 = load i64, ptr %mid, align 4
-  %radix101 = load i128, ptr %radix5, align 4
-  %limit102 = load i128, ptr %limit6, align 4
-  %remainder103 = load i128, ptr %remainder7, align 4
-  %result104 = load i128, ptr %result8, align 4
+  store i64 %add96, ptr %mid, align 8
+  %data97 = load ptr, ptr %data1, align 4
+  %start98 = load i64, ptr %start2, align 8
+  %lo99 = load i64, ptr %lo3, align 8
+  %mid100 = load i64, ptr %mid, align 8
+  %radix101 = load i128, ptr %radix5, align 16
+  %limit102 = load i128, ptr %limit6, align 16
+  %remainder103 = load i128, ptr %remainder7, align 16
+  %result104 = load i128, ptr %result8, align 16
   %valid105 = load i1, ptr %valid9, align 1
   %saw_digit106 = load i1, ptr %saw_digit10, align 1
   %last_underscore107 = load i1, ptr %last_underscore11, align 1
-  %call108 = call { i128, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f696e7465676572(i32 %data97, i64 %start98, i64 %lo99, i64 %mid100, i128 %radix101, i128 %limit102, i128 %remainder103, i128 %result104, i1 %valid105, i1 %saw_digit106, i1 %last_underscore107)
+  %call108 = call { i128, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f696e7465676572(ptr %data97, i64 %start98, i64 %lo99, i64 %mid100, i128 %radix101, i128 %limit102, i128 %remainder103, i128 %result104, i1 %valid105, i1 %saw_digit106, i1 %last_underscore107)
   %output = extractvalue { i128, i1, i1, i1 } %call108, 0
-  store i128 %output, ptr %assignment_value109, align 4
-  %assignment_value110 = load i128, ptr %assignment_value109, align 4
+  store i128 %output, ptr %assignment_value109, align 16
+  %assignment_value110 = load i128, ptr %assignment_value109, align 16
   %output111 = extractvalue { i128, i1, i1, i1 } %call108, 1
   store i1 %output111, ptr %assignment_value112, align 1
   %assignment_value113 = load i1, ptr %assignment_value112, align 1
@@ -2562,7 +2523,7 @@ if.else:                                          ; preds = %if.then
   %output117 = extractvalue { i128, i1, i1, i1 } %call108, 3
   store i1 %output117, ptr %assignment_value118, align 1
   %assignment_value119 = load i1, ptr %assignment_value118, align 1
-  store i128 %assignment_value110, ptr %result8, align 4
+  store i128 %assignment_value110, ptr %result8, align 16
   store i1 %assignment_value113, ptr %valid9, align 1
   store i1 %assignment_value116, ptr %saw_digit10, align 1
   store i1 %assignment_value119, ptr %last_underscore11, align 1
@@ -2573,8 +2534,8 @@ if.merge20:                                       ; preds = %if.merge122, %if.me
   br label %if.merge
 
 if.then34:                                        ; preds = %if.then19
-  %result37 = load i128, ptr %result8, align 4
-  %limit38 = load i128, ptr %limit6, align 4
+  %result37 = load i128, ptr %result8, align 16
+  %limit38 = load i128, ptr %limit6, align 16
   %gt = icmp ugt i128 %result37, %limit38
   br i1 %gt, label %short_circuit.merge40, label %short_circuit.rhs39
 
@@ -2586,8 +2547,8 @@ if.merge36:                                       ; preds = %if.merge88, %if.mer
   br label %if.merge20
 
 short_circuit.rhs39:                              ; preds = %if.then34
-  %result41 = load i128, ptr %result8, align 4
-  %limit42 = load i128, ptr %limit6, align 4
+  %result41 = load i128, ptr %result8, align 16
+  %limit42 = load i128, ptr %limit6, align 16
   %eq43 = icmp eq i128 %result41, %limit42
   br i1 %eq43, label %short_circuit.rhs44, label %short_circuit.merge45
 
@@ -2596,8 +2557,8 @@ short_circuit.merge40:                            ; preds = %short_circuit.merge
   br i1 %short_circuit50, label %if.then51, label %if.else52
 
 short_circuit.rhs44:                              ; preds = %short_circuit.rhs39
-  %digit_wide46 = load i128, ptr %digit_wide, align 4
-  %remainder47 = load i128, ptr %remainder7, align 4
+  %digit_wide46 = load i128, ptr %digit_wide, align 16
+  %remainder47 = load i128, ptr %remainder7, align 16
   %gt48 = icmp ugt i128 %digit_wide46, %remainder47
   br label %short_circuit.merge45
 
@@ -2612,14 +2573,14 @@ if.then51:                                        ; preds = %short_circuit.merge
   br label %if.merge53
 
 if.else52:                                        ; preds = %short_circuit.merge40
-  %result56 = load i128, ptr %result8, align 4
-  %radix57 = load i128, ptr %radix5, align 4
+  %result56 = load i128, ptr %result8, align 16
+  %radix57 = load i128, ptr %radix5, align 16
   %mul = mul i128 %result56, %radix57
-  %digit_wide58 = load i128, ptr %digit_wide, align 4
+  %digit_wide58 = load i128, ptr %digit_wide, align 16
   %add = add i128 %mul, %digit_wide58
-  store i128 %add, ptr %assignment_value59, align 4
-  %assignment_value60 = load i128, ptr %assignment_value59, align 4
-  store i128 %assignment_value60, ptr %result8, align 4
+  store i128 %add, ptr %assignment_value59, align 16
+  %assignment_value60 = load i128, ptr %assignment_value59, align 16
+  store i128 %assignment_value60, ptr %result8, align 16
   br label %if.merge53
 
 if.merge53:                                       ; preds = %if.else52, %if.then51
@@ -2632,8 +2593,8 @@ if.merge53:                                       ; preds = %if.else52, %if.then
   br label %if.merge36
 
 short_circuit.rhs66:                              ; preds = %if.else35
-  %lo68 = load i64, ptr %lo3, align 4
-  %start69 = load i64, ptr %start2, align 4
+  %lo68 = load i64, ptr %lo3, align 8
+  %start69 = load i64, ptr %start2, align 8
   %eq70 = icmp eq i64 %lo68, %start69
   br label %short_circuit.merge67
 
@@ -2685,21 +2646,21 @@ if.merge88:                                       ; preds = %if.else87, %if.then
   br label %if.merge36
 
 if.then121:                                       ; preds = %if.else
-  %data123 = load i32, ptr %data1, align 4
-  %start124 = load i64, ptr %start2, align 4
-  %mid125 = load i64, ptr %mid, align 4
-  %hi126 = load i64, ptr %hi4, align 4
-  %radix127 = load i128, ptr %radix5, align 4
-  %limit128 = load i128, ptr %limit6, align 4
-  %remainder129 = load i128, ptr %remainder7, align 4
-  %result130 = load i128, ptr %result8, align 4
+  %data123 = load ptr, ptr %data1, align 4
+  %start124 = load i64, ptr %start2, align 8
+  %mid125 = load i64, ptr %mid, align 8
+  %hi126 = load i64, ptr %hi4, align 8
+  %radix127 = load i128, ptr %radix5, align 16
+  %limit128 = load i128, ptr %limit6, align 16
+  %remainder129 = load i128, ptr %remainder7, align 16
+  %result130 = load i128, ptr %result8, align 16
   %valid131 = load i1, ptr %valid9, align 1
   %saw_digit132 = load i1, ptr %saw_digit10, align 1
   %last_underscore133 = load i1, ptr %last_underscore11, align 1
-  %call134 = call { i128, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f696e7465676572(i32 %data123, i64 %start124, i64 %mid125, i64 %hi126, i128 %radix127, i128 %limit128, i128 %remainder129, i128 %result130, i1 %valid131, i1 %saw_digit132, i1 %last_underscore133)
+  %call134 = call { i128, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f696e7465676572(ptr %data123, i64 %start124, i64 %mid125, i64 %hi126, i128 %radix127, i128 %limit128, i128 %remainder129, i128 %result130, i1 %valid131, i1 %saw_digit132, i1 %last_underscore133)
   %output135 = extractvalue { i128, i1, i1, i1 } %call134, 0
-  store i128 %output135, ptr %assignment_value136, align 4
-  %assignment_value137 = load i128, ptr %assignment_value136, align 4
+  store i128 %output135, ptr %assignment_value136, align 16
+  %assignment_value137 = load i128, ptr %assignment_value136, align 16
   %output138 = extractvalue { i128, i1, i1, i1 } %call134, 1
   store i1 %output138, ptr %assignment_value139, align 1
   %assignment_value140 = load i1, ptr %assignment_value139, align 1
@@ -2709,7 +2670,7 @@ if.then121:                                       ; preds = %if.else
   %output144 = extractvalue { i128, i1, i1, i1 } %call134, 3
   store i1 %output144, ptr %assignment_value145, align 1
   %assignment_value146 = load i1, ptr %assignment_value145, align 1
-  store i128 %assignment_value137, ptr %result8, align 4
+  store i128 %assignment_value137, ptr %result8, align 16
   store i1 %assignment_value140, ptr %valid9, align 1
   store i1 %assignment_value143, ptr %saw_digit10, align 1
   store i1 %assignment_value146, ptr %last_underscore11, align 1
@@ -2719,63 +2680,63 @@ if.merge122:                                      ; preds = %if.then121, %if.els
   br label %if.merge20
 }
 
-define { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f75313238(i32 %data, i64 %start, i64 %end, i8 %radix) {
+define { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f75313238(ptr %data, i64 %start, i64 %end, i8 %radix) {
 entry:
   %assignment_value38 = alloca i1, align 1
   %assignment_value33 = alloca i1, align 1
   %assignment_value30 = alloca i1, align 1
   %assignment_value27 = alloca i1, align 1
   %assignment_value24 = alloca i1, align 1
-  %assignment_value = alloca i128, align 8
+  %assignment_value = alloca i128, align 16
   %last_underscore = alloca i1, align 1
   %saw_digit = alloca i1, align 1
   %valid = alloca i1, align 1
-  %result = alloca i128, align 8
-  %remainder = alloca i128, align 8
-  %limit = alloca i128, align 8
-  %radix_wide = alloca i128, align 8
-  %maximum = alloca i128, align 8
-  %data1 = alloca i32, align 4
-  store i32 %data, ptr %data1, align 4
+  %result = alloca i128, align 16
+  %remainder = alloca i128, align 16
+  %limit = alloca i128, align 16
+  %radix_wide = alloca i128, align 16
+  %maximum = alloca i128, align 16
+  %data1 = alloca ptr, align 4
+  store ptr %data, ptr %data1, align 4
   %start2 = alloca i64, align 8
-  store i64 %start, ptr %start2, align 4
+  store i64 %start, ptr %start2, align 8
   %end3 = alloca i64, align 8
-  store i64 %end, ptr %end3, align 4
+  store i64 %end, ptr %end3, align 8
   %radix4 = alloca i8, align 1
   store i8 %radix, ptr %radix4, align 1
-  store i128 -1, ptr %maximum, align 4
+  store i128 -1, ptr %maximum, align 16
   %radix5 = load i8, ptr %radix4, align 1
   %int_extend = zext i8 %radix5 to i128
-  store i128 %int_extend, ptr %radix_wide, align 4
-  %maximum6 = load i128, ptr %maximum, align 4
-  %radix_wide7 = load i128, ptr %radix_wide, align 4
+  store i128 %int_extend, ptr %radix_wide, align 16
+  %maximum6 = load i128, ptr %maximum, align 16
+  %radix_wide7 = load i128, ptr %radix_wide, align 16
   %div = udiv i128 %maximum6, %radix_wide7
-  store i128 %div, ptr %limit, align 4
-  %maximum8 = load i128, ptr %maximum, align 4
-  %limit9 = load i128, ptr %limit, align 4
-  %radix_wide10 = load i128, ptr %radix_wide, align 4
+  store i128 %div, ptr %limit, align 16
+  %maximum8 = load i128, ptr %maximum, align 16
+  %limit9 = load i128, ptr %limit, align 16
+  %radix_wide10 = load i128, ptr %radix_wide, align 16
   %mul = mul i128 %limit9, %radix_wide10
   %sub = sub i128 %maximum8, %mul
-  store i128 %sub, ptr %remainder, align 4
-  store i128 0, ptr %result, align 4
+  store i128 %sub, ptr %remainder, align 16
+  store i128 0, ptr %result, align 16
   store i1 true, ptr %valid, align 1
   store i1 false, ptr %saw_digit, align 1
   store i1 false, ptr %last_underscore, align 1
-  %data11 = load i32, ptr %data1, align 4
-  %start12 = load i64, ptr %start2, align 4
-  %start13 = load i64, ptr %start2, align 4
-  %end14 = load i64, ptr %end3, align 4
-  %radix_wide15 = load i128, ptr %radix_wide, align 4
-  %limit16 = load i128, ptr %limit, align 4
-  %remainder17 = load i128, ptr %remainder, align 4
-  %result18 = load i128, ptr %result, align 4
+  %data11 = load ptr, ptr %data1, align 4
+  %start12 = load i64, ptr %start2, align 8
+  %start13 = load i64, ptr %start2, align 8
+  %end14 = load i64, ptr %end3, align 8
+  %radix_wide15 = load i128, ptr %radix_wide, align 16
+  %limit16 = load i128, ptr %limit, align 16
+  %remainder17 = load i128, ptr %remainder, align 16
+  %result18 = load i128, ptr %result, align 16
   %valid19 = load i1, ptr %valid, align 1
   %saw_digit20 = load i1, ptr %saw_digit, align 1
   %last_underscore21 = load i1, ptr %last_underscore, align 1
-  %call = call { i128, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f696e7465676572(i32 %data11, i64 %start12, i64 %start13, i64 %end14, i128 %radix_wide15, i128 %limit16, i128 %remainder17, i128 %result18, i1 %valid19, i1 %saw_digit20, i1 %last_underscore21)
+  %call = call { i128, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f696e7465676572(ptr %data11, i64 %start12, i64 %start13, i64 %end14, i128 %radix_wide15, i128 %limit16, i128 %remainder17, i128 %result18, i1 %valid19, i1 %saw_digit20, i1 %last_underscore21)
   %output = extractvalue { i128, i1, i1, i1 } %call, 0
-  store i128 %output, ptr %assignment_value, align 4
-  %assignment_value22 = load i128, ptr %assignment_value, align 4
+  store i128 %output, ptr %assignment_value, align 16
+  %assignment_value22 = load i128, ptr %assignment_value, align 16
   %output23 = extractvalue { i128, i1, i1, i1 } %call, 1
   store i1 %output23, ptr %assignment_value24, align 1
   %assignment_value25 = load i1, ptr %assignment_value24, align 1
@@ -2785,7 +2746,7 @@ entry:
   %output29 = extractvalue { i128, i1, i1, i1 } %call, 3
   store i1 %output29, ptr %assignment_value30, align 1
   %assignment_value31 = load i1, ptr %assignment_value30, align 1
-  store i128 %assignment_value22, ptr %result, align 4
+  store i128 %assignment_value22, ptr %result, align 16
   store i1 %assignment_value25, ptr %valid, align 1
   store i1 %assignment_value28, ptr %saw_digit, align 1
   store i1 %assignment_value31, ptr %last_underscore, align 1
@@ -2810,70 +2771,70 @@ if.then36:                                        ; preds = %if.merge
   br label %if.merge37
 
 if.merge37:                                       ; preds = %if.then36, %if.merge
-  %result40 = load i128, ptr %result, align 4
+  %result40 = load i128, ptr %result, align 16
   %valid41 = load i1, ptr %valid, align 1
   %output42 = insertvalue { i128, i1 } zeroinitializer, i128 %result40, 0
   %output43 = insertvalue { i128, i1 } %output42, i1 %valid41, 1
   ret { i128, i1 } %output43
 }
 
-define { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f693132385f6e6567(i32 %data, i64 %start, i64 %end, i8 %radix) {
+define { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f693132385f6e6567(ptr %data, i64 %start, i64 %end, i8 %radix) {
 entry:
   %assignment_value38 = alloca i1, align 1
   %assignment_value33 = alloca i1, align 1
   %assignment_value30 = alloca i1, align 1
   %assignment_value27 = alloca i1, align 1
   %assignment_value24 = alloca i1, align 1
-  %assignment_value = alloca i128, align 8
+  %assignment_value = alloca i128, align 16
   %last_underscore = alloca i1, align 1
   %saw_digit = alloca i1, align 1
   %valid = alloca i1, align 1
-  %result = alloca i128, align 8
-  %remainder = alloca i128, align 8
-  %limit = alloca i128, align 8
-  %radix_wide = alloca i128, align 8
-  %maximum = alloca i128, align 8
-  %data1 = alloca i32, align 4
-  store i32 %data, ptr %data1, align 4
+  %result = alloca i128, align 16
+  %remainder = alloca i128, align 16
+  %limit = alloca i128, align 16
+  %radix_wide = alloca i128, align 16
+  %maximum = alloca i128, align 16
+  %data1 = alloca ptr, align 4
+  store ptr %data, ptr %data1, align 4
   %start2 = alloca i64, align 8
-  store i64 %start, ptr %start2, align 4
+  store i64 %start, ptr %start2, align 8
   %end3 = alloca i64, align 8
-  store i64 %end, ptr %end3, align 4
+  store i64 %end, ptr %end3, align 8
   %radix4 = alloca i8, align 1
   store i8 %radix, ptr %radix4, align 1
-  store i128 -170141183460469231731687303715884105728, ptr %maximum, align 4
+  store i128 -170141183460469231731687303715884105728, ptr %maximum, align 16
   %radix5 = load i8, ptr %radix4, align 1
   %int_extend = zext i8 %radix5 to i128
-  store i128 %int_extend, ptr %radix_wide, align 4
-  %maximum6 = load i128, ptr %maximum, align 4
-  %radix_wide7 = load i128, ptr %radix_wide, align 4
+  store i128 %int_extend, ptr %radix_wide, align 16
+  %maximum6 = load i128, ptr %maximum, align 16
+  %radix_wide7 = load i128, ptr %radix_wide, align 16
   %div = udiv i128 %maximum6, %radix_wide7
-  store i128 %div, ptr %limit, align 4
-  %maximum8 = load i128, ptr %maximum, align 4
-  %limit9 = load i128, ptr %limit, align 4
-  %radix_wide10 = load i128, ptr %radix_wide, align 4
+  store i128 %div, ptr %limit, align 16
+  %maximum8 = load i128, ptr %maximum, align 16
+  %limit9 = load i128, ptr %limit, align 16
+  %radix_wide10 = load i128, ptr %radix_wide, align 16
   %mul = mul i128 %limit9, %radix_wide10
   %sub = sub i128 %maximum8, %mul
-  store i128 %sub, ptr %remainder, align 4
-  store i128 0, ptr %result, align 4
+  store i128 %sub, ptr %remainder, align 16
+  store i128 0, ptr %result, align 16
   store i1 true, ptr %valid, align 1
   store i1 false, ptr %saw_digit, align 1
   store i1 false, ptr %last_underscore, align 1
-  %data11 = load i32, ptr %data1, align 4
-  %start12 = load i64, ptr %start2, align 4
-  %start13 = load i64, ptr %start2, align 4
-  %end14 = load i64, ptr %end3, align 4
-  %radix_wide15 = load i128, ptr %radix_wide, align 4
-  %limit16 = load i128, ptr %limit, align 4
-  %remainder17 = load i128, ptr %remainder, align 4
-  %result18 = load i128, ptr %result, align 4
+  %data11 = load ptr, ptr %data1, align 4
+  %start12 = load i64, ptr %start2, align 8
+  %start13 = load i64, ptr %start2, align 8
+  %end14 = load i64, ptr %end3, align 8
+  %radix_wide15 = load i128, ptr %radix_wide, align 16
+  %limit16 = load i128, ptr %limit, align 16
+  %remainder17 = load i128, ptr %remainder, align 16
+  %result18 = load i128, ptr %result, align 16
   %valid19 = load i1, ptr %valid, align 1
   %saw_digit20 = load i1, ptr %saw_digit, align 1
   %last_underscore21 = load i1, ptr %last_underscore, align 1
-  %call = call { i128, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f696e7465676572(i32 %data11, i64 %start12, i64 %start13, i64 %end14, i128 %radix_wide15, i128 %limit16, i128 %remainder17, i128 %result18, i1 %valid19, i1 %saw_digit20, i1 %last_underscore21)
+  %call = call { i128, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f696e7465676572(ptr %data11, i64 %start12, i64 %start13, i64 %end14, i128 %radix_wide15, i128 %limit16, i128 %remainder17, i128 %result18, i1 %valid19, i1 %saw_digit20, i1 %last_underscore21)
   %output = extractvalue { i128, i1, i1, i1 } %call, 0
-  store i128 %output, ptr %assignment_value, align 4
-  %assignment_value22 = load i128, ptr %assignment_value, align 4
+  store i128 %output, ptr %assignment_value, align 16
+  %assignment_value22 = load i128, ptr %assignment_value, align 16
   %output23 = extractvalue { i128, i1, i1, i1 } %call, 1
   store i1 %output23, ptr %assignment_value24, align 1
   %assignment_value25 = load i1, ptr %assignment_value24, align 1
@@ -2883,7 +2844,7 @@ entry:
   %output29 = extractvalue { i128, i1, i1, i1 } %call, 3
   store i1 %output29, ptr %assignment_value30, align 1
   %assignment_value31 = load i1, ptr %assignment_value30, align 1
-  store i128 %assignment_value22, ptr %result, align 4
+  store i128 %assignment_value22, ptr %result, align 16
   store i1 %assignment_value25, ptr %valid, align 1
   store i1 %assignment_value28, ptr %saw_digit, align 1
   store i1 %assignment_value31, ptr %last_underscore, align 1
@@ -2908,7 +2869,7 @@ if.then36:                                        ; preds = %if.merge
   br label %if.merge37
 
 if.merge37:                                       ; preds = %if.then36, %if.merge
-  %result40 = load i128, ptr %result, align 4
+  %result40 = load i128, ptr %result, align 16
   %valid41 = load i1, ptr %valid, align 1
   %output42 = insertvalue { i128, i1 } zeroinitializer, i128 %result40, 0
   %output43 = insertvalue { i128, i1 } %output42, i1 %valid41, 1
@@ -2917,76 +2878,76 @@ if.merge37:                                       ; preds = %if.then36, %if.merg
 
 define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f7538(i128 %value) {
 entry:
-  %limit = alloca i128, align 8
+  %limit = alloca i128, align 16
   %bound = alloca i8, align 1
-  %value1 = alloca i128, align 8
-  store i128 %value, ptr %value1, align 4
+  %value1 = alloca i128, align 16
+  store i128 %value, ptr %value1, align 16
   store i8 -1, ptr %bound, align 1
   %bound2 = load i8, ptr %bound, align 1
   %int_extend = zext i8 %bound2 to i128
-  store i128 %int_extend, ptr %limit, align 4
-  %value3 = load i128, ptr %value1, align 4
-  %limit4 = load i128, ptr %limit, align 4
+  store i128 %int_extend, ptr %limit, align 16
+  %value3 = load i128, ptr %value1, align 16
+  %limit4 = load i128, ptr %limit, align 16
   %le = icmp ule i128 %value3, %limit4
   ret i1 %le
 }
 
 define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f753136(i128 %value) {
 entry:
-  %limit = alloca i128, align 8
+  %limit = alloca i128, align 16
   %bound = alloca i16, align 2
-  %value1 = alloca i128, align 8
-  store i128 %value, ptr %value1, align 4
+  %value1 = alloca i128, align 16
+  store i128 %value, ptr %value1, align 16
   store i16 -1, ptr %bound, align 2
   %bound2 = load i16, ptr %bound, align 2
   %int_extend = zext i16 %bound2 to i128
-  store i128 %int_extend, ptr %limit, align 4
-  %value3 = load i128, ptr %value1, align 4
-  %limit4 = load i128, ptr %limit, align 4
+  store i128 %int_extend, ptr %limit, align 16
+  %value3 = load i128, ptr %value1, align 16
+  %limit4 = load i128, ptr %limit, align 16
   %le = icmp ule i128 %value3, %limit4
   ret i1 %le
 }
 
 define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f753332(i128 %value) {
 entry:
-  %limit = alloca i128, align 8
+  %limit = alloca i128, align 16
   %bound = alloca i32, align 4
-  %value1 = alloca i128, align 8
-  store i128 %value, ptr %value1, align 4
+  %value1 = alloca i128, align 16
+  store i128 %value, ptr %value1, align 16
   store i32 -1, ptr %bound, align 4
   %bound2 = load i32, ptr %bound, align 4
   %int_extend = zext i32 %bound2 to i128
-  store i128 %int_extend, ptr %limit, align 4
-  %value3 = load i128, ptr %value1, align 4
-  %limit4 = load i128, ptr %limit, align 4
+  store i128 %int_extend, ptr %limit, align 16
+  %value3 = load i128, ptr %value1, align 16
+  %limit4 = load i128, ptr %limit, align 16
   %le = icmp ule i128 %value3, %limit4
   ret i1 %le
 }
 
 define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f753634(i128 %value) {
 entry:
-  %limit = alloca i128, align 8
+  %limit = alloca i128, align 16
   %bound = alloca i64, align 8
-  %value1 = alloca i128, align 8
-  store i128 %value, ptr %value1, align 4
-  store i64 -1, ptr %bound, align 4
-  %bound2 = load i64, ptr %bound, align 4
+  %value1 = alloca i128, align 16
+  store i128 %value, ptr %value1, align 16
+  store i64 -1, ptr %bound, align 8
+  %bound2 = load i64, ptr %bound, align 8
   %int_extend = zext i64 %bound2 to i128
-  store i128 %int_extend, ptr %limit, align 4
-  %value3 = load i128, ptr %value1, align 4
-  %limit4 = load i128, ptr %limit, align 4
+  store i128 %int_extend, ptr %limit, align 16
+  %value3 = load i128, ptr %value1, align 16
+  %limit4 = load i128, ptr %limit, align 16
   %le = icmp ule i128 %value3, %limit4
   ret i1 %le
 }
 
 define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f75313238(i128 %value) {
 entry:
-  %zero = alloca i128, align 8
-  %value1 = alloca i128, align 8
-  store i128 %value, ptr %value1, align 4
-  store i128 0, ptr %zero, align 4
-  %value2 = load i128, ptr %value1, align 4
-  %zero3 = load i128, ptr %zero, align 4
+  %zero = alloca i128, align 16
+  %value1 = alloca i128, align 16
+  store i128 %value, ptr %value1, align 16
+  store i128 0, ptr %zero, align 16
+  %value2 = load i128, ptr %value1, align 16
+  %zero3 = load i128, ptr %zero, align 16
   %ge = icmp uge i128 %value2, %zero3
   ret i1 %ge
 }
@@ -2996,30 +2957,30 @@ entry:
   %assignment_value19 = alloca i1, align 1
   %assignment_value = alloca i1, align 1
   %fits = alloca i1, align 1
-  %negative_limit = alloca i128, align 8
-  %positive_limit = alloca i128, align 8
+  %negative_limit = alloca i128, align 16
+  %positive_limit = alloca i128, align 16
   %negative_bound = alloca i8, align 1
   %positive_bound = alloca i8, align 1
-  %magnitude1 = alloca i128, align 8
-  store i128 %magnitude, ptr %magnitude1, align 4
+  %magnitude1 = alloca i128, align 16
+  store i128 %magnitude, ptr %magnitude1, align 16
   %negative2 = alloca i1, align 1
   store i1 %negative, ptr %negative2, align 1
   store i8 127, ptr %positive_bound, align 1
   store i8 -128, ptr %negative_bound, align 1
   %positive_bound3 = load i8, ptr %positive_bound, align 1
   %int_extend = zext i8 %positive_bound3 to i128
-  store i128 %int_extend, ptr %positive_limit, align 4
+  store i128 %int_extend, ptr %positive_limit, align 16
   %negative_bound4 = load i8, ptr %negative_bound, align 1
   %int_extend5 = zext i8 %negative_bound4 to i128
-  store i128 %int_extend5, ptr %negative_limit, align 4
+  store i128 %int_extend5, ptr %negative_limit, align 16
   store i1 false, ptr %fits, align 1
   %negative6 = load i1, ptr %negative2, align 1
   %not = xor i1 %negative6, true
   br i1 %not, label %short_circuit.rhs, label %short_circuit.merge
 
 short_circuit.rhs:                                ; preds = %entry
-  %magnitude7 = load i128, ptr %magnitude1, align 4
-  %positive_limit8 = load i128, ptr %positive_limit, align 4
+  %magnitude7 = load i128, ptr %magnitude1, align 16
+  %positive_limit8 = load i128, ptr %positive_limit, align 16
   %le = icmp ule i128 %magnitude7, %positive_limit8
   br label %short_circuit.merge
 
@@ -3038,8 +2999,8 @@ if.merge:                                         ; preds = %if.then, %short_cir
   br i1 %negative10, label %short_circuit.rhs11, label %short_circuit.merge12
 
 short_circuit.rhs11:                              ; preds = %if.merge
-  %magnitude13 = load i128, ptr %magnitude1, align 4
-  %negative_limit14 = load i128, ptr %negative_limit, align 4
+  %magnitude13 = load i128, ptr %magnitude1, align 16
+  %negative_limit14 = load i128, ptr %negative_limit, align 16
   %le15 = icmp ule i128 %magnitude13, %negative_limit14
   br label %short_circuit.merge12
 
@@ -3063,30 +3024,30 @@ entry:
   %assignment_value19 = alloca i1, align 1
   %assignment_value = alloca i1, align 1
   %fits = alloca i1, align 1
-  %negative_limit = alloca i128, align 8
-  %positive_limit = alloca i128, align 8
+  %negative_limit = alloca i128, align 16
+  %positive_limit = alloca i128, align 16
   %negative_bound = alloca i16, align 2
   %positive_bound = alloca i16, align 2
-  %magnitude1 = alloca i128, align 8
-  store i128 %magnitude, ptr %magnitude1, align 4
+  %magnitude1 = alloca i128, align 16
+  store i128 %magnitude, ptr %magnitude1, align 16
   %negative2 = alloca i1, align 1
   store i1 %negative, ptr %negative2, align 1
   store i16 32767, ptr %positive_bound, align 2
   store i16 -32768, ptr %negative_bound, align 2
   %positive_bound3 = load i16, ptr %positive_bound, align 2
   %int_extend = zext i16 %positive_bound3 to i128
-  store i128 %int_extend, ptr %positive_limit, align 4
+  store i128 %int_extend, ptr %positive_limit, align 16
   %negative_bound4 = load i16, ptr %negative_bound, align 2
   %int_extend5 = zext i16 %negative_bound4 to i128
-  store i128 %int_extend5, ptr %negative_limit, align 4
+  store i128 %int_extend5, ptr %negative_limit, align 16
   store i1 false, ptr %fits, align 1
   %negative6 = load i1, ptr %negative2, align 1
   %not = xor i1 %negative6, true
   br i1 %not, label %short_circuit.rhs, label %short_circuit.merge
 
 short_circuit.rhs:                                ; preds = %entry
-  %magnitude7 = load i128, ptr %magnitude1, align 4
-  %positive_limit8 = load i128, ptr %positive_limit, align 4
+  %magnitude7 = load i128, ptr %magnitude1, align 16
+  %positive_limit8 = load i128, ptr %positive_limit, align 16
   %le = icmp ule i128 %magnitude7, %positive_limit8
   br label %short_circuit.merge
 
@@ -3105,8 +3066,8 @@ if.merge:                                         ; preds = %if.then, %short_cir
   br i1 %negative10, label %short_circuit.rhs11, label %short_circuit.merge12
 
 short_circuit.rhs11:                              ; preds = %if.merge
-  %magnitude13 = load i128, ptr %magnitude1, align 4
-  %negative_limit14 = load i128, ptr %negative_limit, align 4
+  %magnitude13 = load i128, ptr %magnitude1, align 16
+  %negative_limit14 = load i128, ptr %negative_limit, align 16
   %le15 = icmp ule i128 %magnitude13, %negative_limit14
   br label %short_circuit.merge12
 
@@ -3130,30 +3091,30 @@ entry:
   %assignment_value19 = alloca i1, align 1
   %assignment_value = alloca i1, align 1
   %fits = alloca i1, align 1
-  %negative_limit = alloca i128, align 8
-  %positive_limit = alloca i128, align 8
+  %negative_limit = alloca i128, align 16
+  %positive_limit = alloca i128, align 16
   %negative_bound = alloca i32, align 4
   %positive_bound = alloca i32, align 4
-  %magnitude1 = alloca i128, align 8
-  store i128 %magnitude, ptr %magnitude1, align 4
+  %magnitude1 = alloca i128, align 16
+  store i128 %magnitude, ptr %magnitude1, align 16
   %negative2 = alloca i1, align 1
   store i1 %negative, ptr %negative2, align 1
   store i32 2147483647, ptr %positive_bound, align 4
   store i32 -2147483648, ptr %negative_bound, align 4
   %positive_bound3 = load i32, ptr %positive_bound, align 4
   %int_extend = zext i32 %positive_bound3 to i128
-  store i128 %int_extend, ptr %positive_limit, align 4
+  store i128 %int_extend, ptr %positive_limit, align 16
   %negative_bound4 = load i32, ptr %negative_bound, align 4
   %int_extend5 = zext i32 %negative_bound4 to i128
-  store i128 %int_extend5, ptr %negative_limit, align 4
+  store i128 %int_extend5, ptr %negative_limit, align 16
   store i1 false, ptr %fits, align 1
   %negative6 = load i1, ptr %negative2, align 1
   %not = xor i1 %negative6, true
   br i1 %not, label %short_circuit.rhs, label %short_circuit.merge
 
 short_circuit.rhs:                                ; preds = %entry
-  %magnitude7 = load i128, ptr %magnitude1, align 4
-  %positive_limit8 = load i128, ptr %positive_limit, align 4
+  %magnitude7 = load i128, ptr %magnitude1, align 16
+  %positive_limit8 = load i128, ptr %positive_limit, align 16
   %le = icmp ule i128 %magnitude7, %positive_limit8
   br label %short_circuit.merge
 
@@ -3172,8 +3133,8 @@ if.merge:                                         ; preds = %if.then, %short_cir
   br i1 %negative10, label %short_circuit.rhs11, label %short_circuit.merge12
 
 short_circuit.rhs11:                              ; preds = %if.merge
-  %magnitude13 = load i128, ptr %magnitude1, align 4
-  %negative_limit14 = load i128, ptr %negative_limit, align 4
+  %magnitude13 = load i128, ptr %magnitude1, align 16
+  %negative_limit14 = load i128, ptr %negative_limit, align 16
   %le15 = icmp ule i128 %magnitude13, %negative_limit14
   br label %short_circuit.merge12
 
@@ -3197,30 +3158,30 @@ entry:
   %assignment_value19 = alloca i1, align 1
   %assignment_value = alloca i1, align 1
   %fits = alloca i1, align 1
-  %negative_limit = alloca i128, align 8
-  %positive_limit = alloca i128, align 8
+  %negative_limit = alloca i128, align 16
+  %positive_limit = alloca i128, align 16
   %negative_bound = alloca i64, align 8
   %positive_bound = alloca i64, align 8
-  %magnitude1 = alloca i128, align 8
-  store i128 %magnitude, ptr %magnitude1, align 4
+  %magnitude1 = alloca i128, align 16
+  store i128 %magnitude, ptr %magnitude1, align 16
   %negative2 = alloca i1, align 1
   store i1 %negative, ptr %negative2, align 1
-  store i64 9223372036854775807, ptr %positive_bound, align 4
-  store i64 -9223372036854775808, ptr %negative_bound, align 4
-  %positive_bound3 = load i64, ptr %positive_bound, align 4
+  store i64 9223372036854775807, ptr %positive_bound, align 8
+  store i64 -9223372036854775808, ptr %negative_bound, align 8
+  %positive_bound3 = load i64, ptr %positive_bound, align 8
   %int_extend = zext i64 %positive_bound3 to i128
-  store i128 %int_extend, ptr %positive_limit, align 4
-  %negative_bound4 = load i64, ptr %negative_bound, align 4
+  store i128 %int_extend, ptr %positive_limit, align 16
+  %negative_bound4 = load i64, ptr %negative_bound, align 8
   %int_extend5 = zext i64 %negative_bound4 to i128
-  store i128 %int_extend5, ptr %negative_limit, align 4
+  store i128 %int_extend5, ptr %negative_limit, align 16
   store i1 false, ptr %fits, align 1
   %negative6 = load i1, ptr %negative2, align 1
   %not = xor i1 %negative6, true
   br i1 %not, label %short_circuit.rhs, label %short_circuit.merge
 
 short_circuit.rhs:                                ; preds = %entry
-  %magnitude7 = load i128, ptr %magnitude1, align 4
-  %positive_limit8 = load i128, ptr %positive_limit, align 4
+  %magnitude7 = load i128, ptr %magnitude1, align 16
+  %positive_limit8 = load i128, ptr %positive_limit, align 16
   %le = icmp ule i128 %magnitude7, %positive_limit8
   br label %short_circuit.merge
 
@@ -3239,8 +3200,8 @@ if.merge:                                         ; preds = %if.then, %short_cir
   br i1 %negative10, label %short_circuit.rhs11, label %short_circuit.merge12
 
 short_circuit.rhs11:                              ; preds = %if.merge
-  %magnitude13 = load i128, ptr %magnitude1, align 4
-  %negative_limit14 = load i128, ptr %negative_limit, align 4
+  %magnitude13 = load i128, ptr %magnitude1, align 16
+  %negative_limit14 = load i128, ptr %negative_limit, align 16
   %le15 = icmp ule i128 %magnitude13, %negative_limit14
   br label %short_circuit.merge12
 
@@ -3264,22 +3225,22 @@ entry:
   %assignment_value16 = alloca i1, align 1
   %assignment_value = alloca i1, align 1
   %fits = alloca i1, align 1
-  %negative_limit = alloca i128, align 8
-  %positive_limit = alloca i128, align 8
-  %magnitude1 = alloca i128, align 8
-  store i128 %magnitude, ptr %magnitude1, align 4
+  %negative_limit = alloca i128, align 16
+  %positive_limit = alloca i128, align 16
+  %magnitude1 = alloca i128, align 16
+  store i128 %magnitude, ptr %magnitude1, align 16
   %negative2 = alloca i1, align 1
   store i1 %negative, ptr %negative2, align 1
-  store i128 170141183460469231731687303715884105727, ptr %positive_limit, align 4
-  store i128 -170141183460469231731687303715884105728, ptr %negative_limit, align 4
+  store i128 170141183460469231731687303715884105727, ptr %positive_limit, align 16
+  store i128 -170141183460469231731687303715884105728, ptr %negative_limit, align 16
   store i1 false, ptr %fits, align 1
   %negative3 = load i1, ptr %negative2, align 1
   %not = xor i1 %negative3, true
   br i1 %not, label %short_circuit.rhs, label %short_circuit.merge
 
 short_circuit.rhs:                                ; preds = %entry
-  %magnitude4 = load i128, ptr %magnitude1, align 4
-  %positive_limit5 = load i128, ptr %positive_limit, align 4
+  %magnitude4 = load i128, ptr %magnitude1, align 16
+  %positive_limit5 = load i128, ptr %positive_limit, align 16
   %le = icmp ule i128 %magnitude4, %positive_limit5
   br label %short_circuit.merge
 
@@ -3298,8 +3259,8 @@ if.merge:                                         ; preds = %if.then, %short_cir
   br i1 %negative7, label %short_circuit.rhs8, label %short_circuit.merge9
 
 short_circuit.rhs8:                               ; preds = %if.merge
-  %magnitude10 = load i128, ptr %magnitude1, align 4
-  %negative_limit11 = load i128, ptr %negative_limit, align 4
+  %magnitude10 = load i128, ptr %magnitude1, align 16
+  %negative_limit11 = load i128, ptr %negative_limit, align 16
   %le12 = icmp ule i128 %magnitude10, %negative_limit11
   br label %short_circuit.merge9
 
@@ -3318,26 +3279,26 @@ if.merge15:                                       ; preds = %if.then14, %short_c
   ret i1 %fits18
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f7538(ptr %text) #0 {
+define ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f7538(ptr %text) #0 {
 entry:
-  %assignment_value65 = alloca i32, align 4
-  %assignment_value63 = alloca i8, align 1
+  %assignment_value61 = alloca ptr, align 4
+  %assignment_value59 = alloca i8, align 1
   %fits = alloca i1, align 1
   %valid = alloca i1, align 1
-  %magnitude = alloca i128, align 8
-  %assignment_value42 = alloca i64, align 8
-  %assignment_value36 = alloca i8, align 1
+  %magnitude = alloca i128, align 16
+  %assignment_value38 = alloca i64, align 8
+  %assignment_value32 = alloca i8, align 1
   %detected = alloca i8, align 1
-  %assignment_value31 = alloca i8, align 1
+  %assignment_value27 = alloca i8, align 1
   %second = alloca i8, align 1
   %position_one = alloca i64, align 8
-  %wide_one = alloca i128, align 8
-  %assignment_value12 = alloca i8, align 1
+  %wide_one = alloca i128, align 16
+  %assignment_value11 = alloca i8, align 1
   %first = alloca i8, align 1
   %position_zero = alloca i64, align 8
-  %wide_zero = alloca i128, align 8
-  %assignment_value = alloca i32, align 4
-  %result = alloca i32, align 4
+  %wide_zero = alloca i128, align 16
+  %assignment_value = alloca ptr, align 4
+  %result = alloca ptr, align 4
   %out = alloca i8, align 1
   %start = alloca i64, align 8
   %radix = alloca i8, align 1
@@ -3346,146 +3307,139 @@ entry:
   %zero = alloca i64, align 8
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  store i64 0, ptr %zero, align 4
-  store i64 1, ptr %one, align 4
-  store i64 2, ptr %two, align 4
+  store i64 0, ptr %zero, align 8
+  store i64 1, ptr %one, align 8
+  store i64 2, ptr %two, align 8
   store i8 10, ptr %radix, align 1
-  %zero2 = load i64, ptr %zero, align 4
-  store i64 %zero2, ptr %start, align 4
+  %zero2 = load i64, ptr %zero, align 8
+  store i64 %zero2, ptr %start, align 8
   store i8 0, ptr %out, align 1
-  store i32 0, ptr %result, align 4
+  store ptr null, ptr %result, align 4
   %data = getelementptr inbounds i8, ptr %text1, i8 0
-  %place = load i32, ptr %data, align 4
-  %eq = icmp eq i32 %place, 0
-  br i1 %eq, label %short_circuit.merge, label %short_circuit.rhs
+  %place = load ptr, ptr %data, align 4
+  %pointer_cmp = icmp eq ptr %place, null
+  br i1 %pointer_cmp, label %short_circuit.merge, label %short_circuit.rhs
 
 short_circuit.rhs:                                ; preds = %entry
   %length = getelementptr inbounds i8, ptr %text1, i8 8
-  %place3 = load i64, ptr %length, align 4
-  %zero4 = load i64, ptr %zero, align 4
-  %eq5 = icmp eq i64 %place3, %zero4
+  %place3 = load i64, ptr %length, align 8
+  %zero4 = load i64, ptr %zero, align 8
+  %eq = icmp eq i64 %place3, %zero4
   br label %short_circuit.merge
 
 short_circuit.merge:                              ; preds = %short_circuit.rhs, %entry
-  %short_circuit = phi i1 [ true, %entry ], [ %eq5, %short_circuit.rhs ]
+  %short_circuit = phi i1 [ true, %entry ], [ %eq, %short_circuit.rhs ]
   br i1 %short_circuit, label %if.then, label %if.else
 
 if.then:                                          ; preds = %short_circuit.merge
-  store i32 0, ptr %assignment_value, align 4
-  %assignment_value6 = load i32, ptr %assignment_value, align 4
-  store i32 %assignment_value6, ptr %result, align 4
+  store ptr null, ptr %assignment_value, align 4
+  %assignment_value5 = load ptr, ptr %assignment_value, align 4
+  store ptr %assignment_value5, ptr %result, align 4
   br label %if.merge
 
 if.else:                                          ; preds = %short_circuit.merge
-  %zero7 = load i64, ptr %zero, align 4
-  %int_extend = zext i64 %zero7 to i128
-  store i128 %int_extend, ptr %wide_zero, align 4
-  %wide_zero8 = load i128, ptr %wide_zero, align 4
-  %int_trunc = trunc i128 %wide_zero8 to i64
-  store i64 %int_trunc, ptr %position_zero, align 4
+  %zero6 = load i64, ptr %zero, align 8
+  %int_extend = zext i64 %zero6 to i128
+  store i128 %int_extend, ptr %wide_zero, align 16
+  %wide_zero7 = load i128, ptr %wide_zero, align 16
+  %int_trunc = trunc i128 %wide_zero7 to i64
+  store i64 %int_trunc, ptr %position_zero, align 8
   store i8 0, ptr %first, align 1
-  %data9 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place10 = load i32, ptr %data9, align 4
-  %position_zero11 = load i64, ptr %position_zero, align 4
-  %offset_base = inttoptr i32 %place10 to ptr
-  %offset = getelementptr inbounds i8, ptr %offset_base, i64 %position_zero11
-  %offset_address = ptrtoint ptr %offset to i32
-  %load_base = inttoptr i32 %offset_address to ptr
-  %load = load i8, ptr %load_base, align 1
-  store i8 %load, ptr %assignment_value12, align 1
-  %assignment_value13 = load i8, ptr %assignment_value12, align 1
-  store i8 %assignment_value13, ptr %first, align 1
-  %length14 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place15 = load i64, ptr %length14, align 4
-  %two16 = load i64, ptr %two, align 4
-  %ge = icmp uge i64 %place15, %two16
-  br i1 %ge, label %if.then17, label %if.merge18
+  %data8 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place9 = load ptr, ptr %data8, align 4
+  %position_zero10 = load i64, ptr %position_zero, align 8
+  %offset = getelementptr inbounds i8, ptr %place9, i64 %position_zero10
+  %load = load i8, ptr %offset, align 1
+  store i8 %load, ptr %assignment_value11, align 1
+  %assignment_value12 = load i8, ptr %assignment_value11, align 1
+  store i8 %assignment_value12, ptr %first, align 1
+  %length13 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place14 = load i64, ptr %length13, align 8
+  %two15 = load i64, ptr %two, align 8
+  %ge = icmp uge i64 %place14, %two15
+  br i1 %ge, label %if.then16, label %if.merge17
 
-if.merge:                                         ; preds = %if.merge60, %if.then
-  %result67 = load i32, ptr %result, align 4
-  %return_result_is_null = icmp eq i32 %result67, 0
+if.merge:                                         ; preds = %if.merge56, %if.then
+  %result63 = load ptr, ptr %result, align 4
+  %return_result_is_null = icmp eq ptr %result63, null
   br i1 %return_result_is_null, label %return_result_null_0, label %return_result_copy_1
 
-if.then17:                                        ; preds = %if.else
-  %one19 = load i64, ptr %one, align 4
-  %int_extend20 = zext i64 %one19 to i128
-  store i128 %int_extend20, ptr %wide_one, align 4
-  %wide_one21 = load i128, ptr %wide_one, align 4
-  %int_trunc22 = trunc i128 %wide_one21 to i64
-  store i64 %int_trunc22, ptr %position_one, align 4
+if.then16:                                        ; preds = %if.else
+  %one18 = load i64, ptr %one, align 8
+  %int_extend19 = zext i64 %one18 to i128
+  store i128 %int_extend19, ptr %wide_one, align 16
+  %wide_one20 = load i128, ptr %wide_one, align 16
+  %int_trunc21 = trunc i128 %wide_one20 to i64
+  store i64 %int_trunc21, ptr %position_one, align 8
   store i8 0, ptr %second, align 1
-  %data23 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place24 = load i32, ptr %data23, align 4
-  %position_one25 = load i64, ptr %position_one, align 4
-  %offset_base26 = inttoptr i32 %place24 to ptr
-  %offset27 = getelementptr inbounds i8, ptr %offset_base26, i64 %position_one25
-  %offset_address28 = ptrtoint ptr %offset27 to i32
-  %load_base29 = inttoptr i32 %offset_address28 to ptr
-  %load30 = load i8, ptr %load_base29, align 1
-  store i8 %load30, ptr %assignment_value31, align 1
-  %assignment_value32 = load i8, ptr %assignment_value31, align 1
-  store i8 %assignment_value32, ptr %second, align 1
-  %first33 = load i8, ptr %first, align 1
-  %second34 = load i8, ptr %second, align 1
-  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %first33, i8 %second34)
+  %data22 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place23 = load ptr, ptr %data22, align 4
+  %position_one24 = load i64, ptr %position_one, align 8
+  %offset25 = getelementptr inbounds i8, ptr %place23, i64 %position_one24
+  %load26 = load i8, ptr %offset25, align 1
+  store i8 %load26, ptr %assignment_value27, align 1
+  %assignment_value28 = load i8, ptr %assignment_value27, align 1
+  store i8 %assignment_value28, ptr %second, align 1
+  %first29 = load i8, ptr %first, align 1
+  %second30 = load i8, ptr %second, align 1
+  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %first29, i8 %second30)
   store i8 %call, ptr %detected, align 1
-  %detected35 = load i8, ptr %detected, align 1
-  store i8 %detected35, ptr %assignment_value36, align 1
-  %assignment_value37 = load i8, ptr %assignment_value36, align 1
-  store i8 %assignment_value37, ptr %radix, align 1
-  %detected38 = load i8, ptr %detected, align 1
-  %ne = icmp ne i8 %detected38, 10
-  br i1 %ne, label %if.then39, label %if.merge40
+  %detected31 = load i8, ptr %detected, align 1
+  store i8 %detected31, ptr %assignment_value32, align 1
+  %assignment_value33 = load i8, ptr %assignment_value32, align 1
+  store i8 %assignment_value33, ptr %radix, align 1
+  %detected34 = load i8, ptr %detected, align 1
+  %ne = icmp ne i8 %detected34, 10
+  br i1 %ne, label %if.then35, label %if.merge36
 
-if.merge18:                                       ; preds = %if.merge40, %if.else
-  %data44 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place45 = load i32, ptr %data44, align 4
-  %start46 = load i64, ptr %start, align 4
-  %length47 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place48 = load i64, ptr %length47, align 4
-  %radix49 = load i8, ptr %radix, align 1
-  %call50 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f75313238(i32 %place45, i64 %start46, i64 %place48, i8 %radix49)
-  %output = extractvalue { i128, i1 } %call50, 0
-  store i128 %output, ptr %magnitude, align 4
-  %output51 = extractvalue { i128, i1 } %call50, 1
-  store i1 %output51, ptr %valid, align 1
-  %magnitude52 = load i128, ptr %magnitude, align 4
-  %call53 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f7538(i128 %magnitude52)
-  store i1 %call53, ptr %fits, align 1
-  %valid54 = load i1, ptr %valid, align 1
-  br i1 %valid54, label %short_circuit.rhs55, label %short_circuit.merge56
+if.merge17:                                       ; preds = %if.merge36, %if.else
+  %data40 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place41 = load ptr, ptr %data40, align 4
+  %start42 = load i64, ptr %start, align 8
+  %length43 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place44 = load i64, ptr %length43, align 8
+  %radix45 = load i8, ptr %radix, align 1
+  %call46 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f75313238(ptr %place41, i64 %start42, i64 %place44, i8 %radix45)
+  %output = extractvalue { i128, i1 } %call46, 0
+  store i128 %output, ptr %magnitude, align 16
+  %output47 = extractvalue { i128, i1 } %call46, 1
+  store i1 %output47, ptr %valid, align 1
+  %magnitude48 = load i128, ptr %magnitude, align 16
+  %call49 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f7538(i128 %magnitude48)
+  store i1 %call49, ptr %fits, align 1
+  %valid50 = load i1, ptr %valid, align 1
+  br i1 %valid50, label %short_circuit.rhs51, label %short_circuit.merge52
 
-if.then39:                                        ; preds = %if.then17
-  %two41 = load i64, ptr %two, align 4
-  store i64 %two41, ptr %assignment_value42, align 4
-  %assignment_value43 = load i64, ptr %assignment_value42, align 4
-  store i64 %assignment_value43, ptr %start, align 4
-  br label %if.merge40
+if.then35:                                        ; preds = %if.then16
+  %two37 = load i64, ptr %two, align 8
+  store i64 %two37, ptr %assignment_value38, align 8
+  %assignment_value39 = load i64, ptr %assignment_value38, align 8
+  store i64 %assignment_value39, ptr %start, align 8
+  br label %if.merge36
 
-if.merge40:                                       ; preds = %if.then39, %if.then17
-  br label %if.merge18
+if.merge36:                                       ; preds = %if.then35, %if.then16
+  br label %if.merge17
 
-short_circuit.rhs55:                              ; preds = %if.merge18
-  %fits57 = load i1, ptr %fits, align 1
-  br label %short_circuit.merge56
+short_circuit.rhs51:                              ; preds = %if.merge17
+  %fits53 = load i1, ptr %fits, align 1
+  br label %short_circuit.merge52
 
-short_circuit.merge56:                            ; preds = %short_circuit.rhs55, %if.merge18
-  %short_circuit58 = phi i1 [ false, %if.merge18 ], [ %fits57, %short_circuit.rhs55 ]
-  br i1 %short_circuit58, label %if.then59, label %if.merge60
+short_circuit.merge52:                            ; preds = %short_circuit.rhs51, %if.merge17
+  %short_circuit54 = phi i1 [ false, %if.merge17 ], [ %fits53, %short_circuit.rhs51 ]
+  br i1 %short_circuit54, label %if.then55, label %if.merge56
 
-if.then59:                                        ; preds = %short_circuit.merge56
-  %magnitude61 = load i128, ptr %magnitude, align 4
-  %int_trunc62 = trunc i128 %magnitude61 to i8
-  store i8 %int_trunc62, ptr %assignment_value63, align 1
-  %assignment_value64 = load i8, ptr %assignment_value63, align 1
-  store i8 %assignment_value64, ptr %out, align 1
-  %address = ptrtoint ptr %out to i32
-  store i32 %address, ptr %assignment_value65, align 4
-  %assignment_value66 = load i32, ptr %assignment_value65, align 4
-  store i32 %assignment_value66, ptr %result, align 4
-  br label %if.merge60
+if.then55:                                        ; preds = %short_circuit.merge52
+  %magnitude57 = load i128, ptr %magnitude, align 16
+  %int_trunc58 = trunc i128 %magnitude57 to i8
+  store i8 %int_trunc58, ptr %assignment_value59, align 1
+  %assignment_value60 = load i8, ptr %assignment_value59, align 1
+  store i8 %assignment_value60, ptr %out, align 1
+  store ptr %out, ptr %assignment_value61, align 4
+  %assignment_value62 = load ptr, ptr %assignment_value61, align 4
+  store ptr %assignment_value62, ptr %result, align 4
+  br label %if.merge56
 
-if.merge60:                                       ; preds = %if.then59, %short_circuit.merge56
+if.merge56:                                       ; preds = %if.then55, %short_circuit.merge52
   br label %if.merge
 
 return_result_null_0:                             ; preds = %if.merge
@@ -3497,41 +3451,39 @@ return_result_copy_1:                             ; preds = %if.merge
   br i1 %allocation_failed, label %allocation_panic, label %allocation_continue
 
 return_result_merge_2:                            ; preds = %allocation_continue, %return_result_null_0
-  %return_result = phi i32 [ 0, %return_result_null_0 ], [ %return_result_address, %allocation_continue ]
-  ret i32 %return_result
+  %return_result = phi ptr [ null, %return_result_null_0 ], [ %allocation, %allocation_continue ]
+  ret ptr %return_result
 
 allocation_panic:                                 ; preds = %return_result_copy_1
   call void @__wosy_core_system_panic()
   unreachable
 
 allocation_continue:                              ; preds = %return_result_copy_1
-  %return_result_source = inttoptr i32 %result67 to ptr
-  %return_result_value = load i8, ptr %return_result_source, align 1
+  %return_result_value = load i8, ptr %result63, align 1
   store i8 %return_result_value, ptr %allocation, align 1
-  %return_result_address = ptrtoint ptr %allocation to i32
   br label %return_result_merge_2
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f753136(ptr %text) #0 {
+define ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f753136(ptr %text) #0 {
 entry:
-  %assignment_value65 = alloca i32, align 4
-  %assignment_value63 = alloca i16, align 2
+  %assignment_value61 = alloca ptr, align 4
+  %assignment_value59 = alloca i16, align 2
   %fits = alloca i1, align 1
   %valid = alloca i1, align 1
-  %magnitude = alloca i128, align 8
-  %assignment_value42 = alloca i64, align 8
-  %assignment_value36 = alloca i8, align 1
+  %magnitude = alloca i128, align 16
+  %assignment_value38 = alloca i64, align 8
+  %assignment_value32 = alloca i8, align 1
   %detected = alloca i8, align 1
-  %assignment_value31 = alloca i8, align 1
+  %assignment_value27 = alloca i8, align 1
   %second = alloca i8, align 1
   %position_one = alloca i64, align 8
-  %wide_one = alloca i128, align 8
-  %assignment_value12 = alloca i8, align 1
+  %wide_one = alloca i128, align 16
+  %assignment_value11 = alloca i8, align 1
   %first = alloca i8, align 1
   %position_zero = alloca i64, align 8
-  %wide_zero = alloca i128, align 8
-  %assignment_value = alloca i32, align 4
-  %result = alloca i32, align 4
+  %wide_zero = alloca i128, align 16
+  %assignment_value = alloca ptr, align 4
+  %result = alloca ptr, align 4
   %out = alloca i16, align 2
   %start = alloca i64, align 8
   %radix = alloca i8, align 1
@@ -3540,146 +3492,139 @@ entry:
   %zero = alloca i64, align 8
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  store i64 0, ptr %zero, align 4
-  store i64 1, ptr %one, align 4
-  store i64 2, ptr %two, align 4
+  store i64 0, ptr %zero, align 8
+  store i64 1, ptr %one, align 8
+  store i64 2, ptr %two, align 8
   store i8 10, ptr %radix, align 1
-  %zero2 = load i64, ptr %zero, align 4
-  store i64 %zero2, ptr %start, align 4
+  %zero2 = load i64, ptr %zero, align 8
+  store i64 %zero2, ptr %start, align 8
   store i16 0, ptr %out, align 2
-  store i32 0, ptr %result, align 4
+  store ptr null, ptr %result, align 4
   %data = getelementptr inbounds i8, ptr %text1, i8 0
-  %place = load i32, ptr %data, align 4
-  %eq = icmp eq i32 %place, 0
-  br i1 %eq, label %short_circuit.merge, label %short_circuit.rhs
+  %place = load ptr, ptr %data, align 4
+  %pointer_cmp = icmp eq ptr %place, null
+  br i1 %pointer_cmp, label %short_circuit.merge, label %short_circuit.rhs
 
 short_circuit.rhs:                                ; preds = %entry
   %length = getelementptr inbounds i8, ptr %text1, i8 8
-  %place3 = load i64, ptr %length, align 4
-  %zero4 = load i64, ptr %zero, align 4
-  %eq5 = icmp eq i64 %place3, %zero4
+  %place3 = load i64, ptr %length, align 8
+  %zero4 = load i64, ptr %zero, align 8
+  %eq = icmp eq i64 %place3, %zero4
   br label %short_circuit.merge
 
 short_circuit.merge:                              ; preds = %short_circuit.rhs, %entry
-  %short_circuit = phi i1 [ true, %entry ], [ %eq5, %short_circuit.rhs ]
+  %short_circuit = phi i1 [ true, %entry ], [ %eq, %short_circuit.rhs ]
   br i1 %short_circuit, label %if.then, label %if.else
 
 if.then:                                          ; preds = %short_circuit.merge
-  store i32 0, ptr %assignment_value, align 4
-  %assignment_value6 = load i32, ptr %assignment_value, align 4
-  store i32 %assignment_value6, ptr %result, align 4
+  store ptr null, ptr %assignment_value, align 4
+  %assignment_value5 = load ptr, ptr %assignment_value, align 4
+  store ptr %assignment_value5, ptr %result, align 4
   br label %if.merge
 
 if.else:                                          ; preds = %short_circuit.merge
-  %zero7 = load i64, ptr %zero, align 4
-  %int_extend = zext i64 %zero7 to i128
-  store i128 %int_extend, ptr %wide_zero, align 4
-  %wide_zero8 = load i128, ptr %wide_zero, align 4
-  %int_trunc = trunc i128 %wide_zero8 to i64
-  store i64 %int_trunc, ptr %position_zero, align 4
+  %zero6 = load i64, ptr %zero, align 8
+  %int_extend = zext i64 %zero6 to i128
+  store i128 %int_extend, ptr %wide_zero, align 16
+  %wide_zero7 = load i128, ptr %wide_zero, align 16
+  %int_trunc = trunc i128 %wide_zero7 to i64
+  store i64 %int_trunc, ptr %position_zero, align 8
   store i8 0, ptr %first, align 1
-  %data9 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place10 = load i32, ptr %data9, align 4
-  %position_zero11 = load i64, ptr %position_zero, align 4
-  %offset_base = inttoptr i32 %place10 to ptr
-  %offset = getelementptr inbounds i8, ptr %offset_base, i64 %position_zero11
-  %offset_address = ptrtoint ptr %offset to i32
-  %load_base = inttoptr i32 %offset_address to ptr
-  %load = load i8, ptr %load_base, align 1
-  store i8 %load, ptr %assignment_value12, align 1
-  %assignment_value13 = load i8, ptr %assignment_value12, align 1
-  store i8 %assignment_value13, ptr %first, align 1
-  %length14 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place15 = load i64, ptr %length14, align 4
-  %two16 = load i64, ptr %two, align 4
-  %ge = icmp uge i64 %place15, %two16
-  br i1 %ge, label %if.then17, label %if.merge18
+  %data8 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place9 = load ptr, ptr %data8, align 4
+  %position_zero10 = load i64, ptr %position_zero, align 8
+  %offset = getelementptr inbounds i8, ptr %place9, i64 %position_zero10
+  %load = load i8, ptr %offset, align 1
+  store i8 %load, ptr %assignment_value11, align 1
+  %assignment_value12 = load i8, ptr %assignment_value11, align 1
+  store i8 %assignment_value12, ptr %first, align 1
+  %length13 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place14 = load i64, ptr %length13, align 8
+  %two15 = load i64, ptr %two, align 8
+  %ge = icmp uge i64 %place14, %two15
+  br i1 %ge, label %if.then16, label %if.merge17
 
-if.merge:                                         ; preds = %if.merge60, %if.then
-  %result67 = load i32, ptr %result, align 4
-  %return_result_is_null = icmp eq i32 %result67, 0
+if.merge:                                         ; preds = %if.merge56, %if.then
+  %result63 = load ptr, ptr %result, align 4
+  %return_result_is_null = icmp eq ptr %result63, null
   br i1 %return_result_is_null, label %return_result_null_0, label %return_result_copy_1
 
-if.then17:                                        ; preds = %if.else
-  %one19 = load i64, ptr %one, align 4
-  %int_extend20 = zext i64 %one19 to i128
-  store i128 %int_extend20, ptr %wide_one, align 4
-  %wide_one21 = load i128, ptr %wide_one, align 4
-  %int_trunc22 = trunc i128 %wide_one21 to i64
-  store i64 %int_trunc22, ptr %position_one, align 4
+if.then16:                                        ; preds = %if.else
+  %one18 = load i64, ptr %one, align 8
+  %int_extend19 = zext i64 %one18 to i128
+  store i128 %int_extend19, ptr %wide_one, align 16
+  %wide_one20 = load i128, ptr %wide_one, align 16
+  %int_trunc21 = trunc i128 %wide_one20 to i64
+  store i64 %int_trunc21, ptr %position_one, align 8
   store i8 0, ptr %second, align 1
-  %data23 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place24 = load i32, ptr %data23, align 4
-  %position_one25 = load i64, ptr %position_one, align 4
-  %offset_base26 = inttoptr i32 %place24 to ptr
-  %offset27 = getelementptr inbounds i8, ptr %offset_base26, i64 %position_one25
-  %offset_address28 = ptrtoint ptr %offset27 to i32
-  %load_base29 = inttoptr i32 %offset_address28 to ptr
-  %load30 = load i8, ptr %load_base29, align 1
-  store i8 %load30, ptr %assignment_value31, align 1
-  %assignment_value32 = load i8, ptr %assignment_value31, align 1
-  store i8 %assignment_value32, ptr %second, align 1
-  %first33 = load i8, ptr %first, align 1
-  %second34 = load i8, ptr %second, align 1
-  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %first33, i8 %second34)
+  %data22 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place23 = load ptr, ptr %data22, align 4
+  %position_one24 = load i64, ptr %position_one, align 8
+  %offset25 = getelementptr inbounds i8, ptr %place23, i64 %position_one24
+  %load26 = load i8, ptr %offset25, align 1
+  store i8 %load26, ptr %assignment_value27, align 1
+  %assignment_value28 = load i8, ptr %assignment_value27, align 1
+  store i8 %assignment_value28, ptr %second, align 1
+  %first29 = load i8, ptr %first, align 1
+  %second30 = load i8, ptr %second, align 1
+  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %first29, i8 %second30)
   store i8 %call, ptr %detected, align 1
-  %detected35 = load i8, ptr %detected, align 1
-  store i8 %detected35, ptr %assignment_value36, align 1
-  %assignment_value37 = load i8, ptr %assignment_value36, align 1
-  store i8 %assignment_value37, ptr %radix, align 1
-  %detected38 = load i8, ptr %detected, align 1
-  %ne = icmp ne i8 %detected38, 10
-  br i1 %ne, label %if.then39, label %if.merge40
+  %detected31 = load i8, ptr %detected, align 1
+  store i8 %detected31, ptr %assignment_value32, align 1
+  %assignment_value33 = load i8, ptr %assignment_value32, align 1
+  store i8 %assignment_value33, ptr %radix, align 1
+  %detected34 = load i8, ptr %detected, align 1
+  %ne = icmp ne i8 %detected34, 10
+  br i1 %ne, label %if.then35, label %if.merge36
 
-if.merge18:                                       ; preds = %if.merge40, %if.else
-  %data44 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place45 = load i32, ptr %data44, align 4
-  %start46 = load i64, ptr %start, align 4
-  %length47 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place48 = load i64, ptr %length47, align 4
-  %radix49 = load i8, ptr %radix, align 1
-  %call50 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f75313238(i32 %place45, i64 %start46, i64 %place48, i8 %radix49)
-  %output = extractvalue { i128, i1 } %call50, 0
-  store i128 %output, ptr %magnitude, align 4
-  %output51 = extractvalue { i128, i1 } %call50, 1
-  store i1 %output51, ptr %valid, align 1
-  %magnitude52 = load i128, ptr %magnitude, align 4
-  %call53 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f753136(i128 %magnitude52)
-  store i1 %call53, ptr %fits, align 1
-  %valid54 = load i1, ptr %valid, align 1
-  br i1 %valid54, label %short_circuit.rhs55, label %short_circuit.merge56
+if.merge17:                                       ; preds = %if.merge36, %if.else
+  %data40 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place41 = load ptr, ptr %data40, align 4
+  %start42 = load i64, ptr %start, align 8
+  %length43 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place44 = load i64, ptr %length43, align 8
+  %radix45 = load i8, ptr %radix, align 1
+  %call46 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f75313238(ptr %place41, i64 %start42, i64 %place44, i8 %radix45)
+  %output = extractvalue { i128, i1 } %call46, 0
+  store i128 %output, ptr %magnitude, align 16
+  %output47 = extractvalue { i128, i1 } %call46, 1
+  store i1 %output47, ptr %valid, align 1
+  %magnitude48 = load i128, ptr %magnitude, align 16
+  %call49 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f753136(i128 %magnitude48)
+  store i1 %call49, ptr %fits, align 1
+  %valid50 = load i1, ptr %valid, align 1
+  br i1 %valid50, label %short_circuit.rhs51, label %short_circuit.merge52
 
-if.then39:                                        ; preds = %if.then17
-  %two41 = load i64, ptr %two, align 4
-  store i64 %two41, ptr %assignment_value42, align 4
-  %assignment_value43 = load i64, ptr %assignment_value42, align 4
-  store i64 %assignment_value43, ptr %start, align 4
-  br label %if.merge40
+if.then35:                                        ; preds = %if.then16
+  %two37 = load i64, ptr %two, align 8
+  store i64 %two37, ptr %assignment_value38, align 8
+  %assignment_value39 = load i64, ptr %assignment_value38, align 8
+  store i64 %assignment_value39, ptr %start, align 8
+  br label %if.merge36
 
-if.merge40:                                       ; preds = %if.then39, %if.then17
-  br label %if.merge18
+if.merge36:                                       ; preds = %if.then35, %if.then16
+  br label %if.merge17
 
-short_circuit.rhs55:                              ; preds = %if.merge18
-  %fits57 = load i1, ptr %fits, align 1
-  br label %short_circuit.merge56
+short_circuit.rhs51:                              ; preds = %if.merge17
+  %fits53 = load i1, ptr %fits, align 1
+  br label %short_circuit.merge52
 
-short_circuit.merge56:                            ; preds = %short_circuit.rhs55, %if.merge18
-  %short_circuit58 = phi i1 [ false, %if.merge18 ], [ %fits57, %short_circuit.rhs55 ]
-  br i1 %short_circuit58, label %if.then59, label %if.merge60
+short_circuit.merge52:                            ; preds = %short_circuit.rhs51, %if.merge17
+  %short_circuit54 = phi i1 [ false, %if.merge17 ], [ %fits53, %short_circuit.rhs51 ]
+  br i1 %short_circuit54, label %if.then55, label %if.merge56
 
-if.then59:                                        ; preds = %short_circuit.merge56
-  %magnitude61 = load i128, ptr %magnitude, align 4
-  %int_trunc62 = trunc i128 %magnitude61 to i16
-  store i16 %int_trunc62, ptr %assignment_value63, align 2
-  %assignment_value64 = load i16, ptr %assignment_value63, align 2
-  store i16 %assignment_value64, ptr %out, align 2
-  %address = ptrtoint ptr %out to i32
-  store i32 %address, ptr %assignment_value65, align 4
-  %assignment_value66 = load i32, ptr %assignment_value65, align 4
-  store i32 %assignment_value66, ptr %result, align 4
-  br label %if.merge60
+if.then55:                                        ; preds = %short_circuit.merge52
+  %magnitude57 = load i128, ptr %magnitude, align 16
+  %int_trunc58 = trunc i128 %magnitude57 to i16
+  store i16 %int_trunc58, ptr %assignment_value59, align 2
+  %assignment_value60 = load i16, ptr %assignment_value59, align 2
+  store i16 %assignment_value60, ptr %out, align 2
+  store ptr %out, ptr %assignment_value61, align 4
+  %assignment_value62 = load ptr, ptr %assignment_value61, align 4
+  store ptr %assignment_value62, ptr %result, align 4
+  br label %if.merge56
 
-if.merge60:                                       ; preds = %if.then59, %short_circuit.merge56
+if.merge56:                                       ; preds = %if.then55, %short_circuit.merge52
   br label %if.merge
 
 return_result_null_0:                             ; preds = %if.merge
@@ -3691,41 +3636,39 @@ return_result_copy_1:                             ; preds = %if.merge
   br i1 %allocation_failed, label %allocation_panic, label %allocation_continue
 
 return_result_merge_2:                            ; preds = %allocation_continue, %return_result_null_0
-  %return_result = phi i32 [ 0, %return_result_null_0 ], [ %return_result_address, %allocation_continue ]
-  ret i32 %return_result
+  %return_result = phi ptr [ null, %return_result_null_0 ], [ %allocation, %allocation_continue ]
+  ret ptr %return_result
 
 allocation_panic:                                 ; preds = %return_result_copy_1
   call void @__wosy_core_system_panic()
   unreachable
 
 allocation_continue:                              ; preds = %return_result_copy_1
-  %return_result_source = inttoptr i32 %result67 to ptr
-  %return_result_value = load i16, ptr %return_result_source, align 2
+  %return_result_value = load i16, ptr %result63, align 2
   store i16 %return_result_value, ptr %allocation, align 2
-  %return_result_address = ptrtoint ptr %allocation to i32
   br label %return_result_merge_2
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f753332(ptr %text) #0 {
+define ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f753332(ptr %text) #0 {
 entry:
-  %assignment_value65 = alloca i32, align 4
-  %assignment_value63 = alloca i32, align 4
+  %assignment_value61 = alloca ptr, align 4
+  %assignment_value59 = alloca i32, align 4
   %fits = alloca i1, align 1
   %valid = alloca i1, align 1
-  %magnitude = alloca i128, align 8
-  %assignment_value42 = alloca i64, align 8
-  %assignment_value36 = alloca i8, align 1
+  %magnitude = alloca i128, align 16
+  %assignment_value38 = alloca i64, align 8
+  %assignment_value32 = alloca i8, align 1
   %detected = alloca i8, align 1
-  %assignment_value31 = alloca i8, align 1
+  %assignment_value27 = alloca i8, align 1
   %second = alloca i8, align 1
   %position_one = alloca i64, align 8
-  %wide_one = alloca i128, align 8
-  %assignment_value12 = alloca i8, align 1
+  %wide_one = alloca i128, align 16
+  %assignment_value11 = alloca i8, align 1
   %first = alloca i8, align 1
   %position_zero = alloca i64, align 8
-  %wide_zero = alloca i128, align 8
-  %assignment_value = alloca i32, align 4
-  %result = alloca i32, align 4
+  %wide_zero = alloca i128, align 16
+  %assignment_value = alloca ptr, align 4
+  %result = alloca ptr, align 4
   %out = alloca i32, align 4
   %start = alloca i64, align 8
   %radix = alloca i8, align 1
@@ -3734,146 +3677,139 @@ entry:
   %zero = alloca i64, align 8
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  store i64 0, ptr %zero, align 4
-  store i64 1, ptr %one, align 4
-  store i64 2, ptr %two, align 4
+  store i64 0, ptr %zero, align 8
+  store i64 1, ptr %one, align 8
+  store i64 2, ptr %two, align 8
   store i8 10, ptr %radix, align 1
-  %zero2 = load i64, ptr %zero, align 4
-  store i64 %zero2, ptr %start, align 4
+  %zero2 = load i64, ptr %zero, align 8
+  store i64 %zero2, ptr %start, align 8
   store i32 0, ptr %out, align 4
-  store i32 0, ptr %result, align 4
+  store ptr null, ptr %result, align 4
   %data = getelementptr inbounds i8, ptr %text1, i8 0
-  %place = load i32, ptr %data, align 4
-  %eq = icmp eq i32 %place, 0
-  br i1 %eq, label %short_circuit.merge, label %short_circuit.rhs
+  %place = load ptr, ptr %data, align 4
+  %pointer_cmp = icmp eq ptr %place, null
+  br i1 %pointer_cmp, label %short_circuit.merge, label %short_circuit.rhs
 
 short_circuit.rhs:                                ; preds = %entry
   %length = getelementptr inbounds i8, ptr %text1, i8 8
-  %place3 = load i64, ptr %length, align 4
-  %zero4 = load i64, ptr %zero, align 4
-  %eq5 = icmp eq i64 %place3, %zero4
+  %place3 = load i64, ptr %length, align 8
+  %zero4 = load i64, ptr %zero, align 8
+  %eq = icmp eq i64 %place3, %zero4
   br label %short_circuit.merge
 
 short_circuit.merge:                              ; preds = %short_circuit.rhs, %entry
-  %short_circuit = phi i1 [ true, %entry ], [ %eq5, %short_circuit.rhs ]
+  %short_circuit = phi i1 [ true, %entry ], [ %eq, %short_circuit.rhs ]
   br i1 %short_circuit, label %if.then, label %if.else
 
 if.then:                                          ; preds = %short_circuit.merge
-  store i32 0, ptr %assignment_value, align 4
-  %assignment_value6 = load i32, ptr %assignment_value, align 4
-  store i32 %assignment_value6, ptr %result, align 4
+  store ptr null, ptr %assignment_value, align 4
+  %assignment_value5 = load ptr, ptr %assignment_value, align 4
+  store ptr %assignment_value5, ptr %result, align 4
   br label %if.merge
 
 if.else:                                          ; preds = %short_circuit.merge
-  %zero7 = load i64, ptr %zero, align 4
-  %int_extend = zext i64 %zero7 to i128
-  store i128 %int_extend, ptr %wide_zero, align 4
-  %wide_zero8 = load i128, ptr %wide_zero, align 4
-  %int_trunc = trunc i128 %wide_zero8 to i64
-  store i64 %int_trunc, ptr %position_zero, align 4
+  %zero6 = load i64, ptr %zero, align 8
+  %int_extend = zext i64 %zero6 to i128
+  store i128 %int_extend, ptr %wide_zero, align 16
+  %wide_zero7 = load i128, ptr %wide_zero, align 16
+  %int_trunc = trunc i128 %wide_zero7 to i64
+  store i64 %int_trunc, ptr %position_zero, align 8
   store i8 0, ptr %first, align 1
-  %data9 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place10 = load i32, ptr %data9, align 4
-  %position_zero11 = load i64, ptr %position_zero, align 4
-  %offset_base = inttoptr i32 %place10 to ptr
-  %offset = getelementptr inbounds i8, ptr %offset_base, i64 %position_zero11
-  %offset_address = ptrtoint ptr %offset to i32
-  %load_base = inttoptr i32 %offset_address to ptr
-  %load = load i8, ptr %load_base, align 1
-  store i8 %load, ptr %assignment_value12, align 1
-  %assignment_value13 = load i8, ptr %assignment_value12, align 1
-  store i8 %assignment_value13, ptr %first, align 1
-  %length14 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place15 = load i64, ptr %length14, align 4
-  %two16 = load i64, ptr %two, align 4
-  %ge = icmp uge i64 %place15, %two16
-  br i1 %ge, label %if.then17, label %if.merge18
+  %data8 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place9 = load ptr, ptr %data8, align 4
+  %position_zero10 = load i64, ptr %position_zero, align 8
+  %offset = getelementptr inbounds i8, ptr %place9, i64 %position_zero10
+  %load = load i8, ptr %offset, align 1
+  store i8 %load, ptr %assignment_value11, align 1
+  %assignment_value12 = load i8, ptr %assignment_value11, align 1
+  store i8 %assignment_value12, ptr %first, align 1
+  %length13 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place14 = load i64, ptr %length13, align 8
+  %two15 = load i64, ptr %two, align 8
+  %ge = icmp uge i64 %place14, %two15
+  br i1 %ge, label %if.then16, label %if.merge17
 
-if.merge:                                         ; preds = %if.merge60, %if.then
-  %result67 = load i32, ptr %result, align 4
-  %return_result_is_null = icmp eq i32 %result67, 0
+if.merge:                                         ; preds = %if.merge56, %if.then
+  %result63 = load ptr, ptr %result, align 4
+  %return_result_is_null = icmp eq ptr %result63, null
   br i1 %return_result_is_null, label %return_result_null_0, label %return_result_copy_1
 
-if.then17:                                        ; preds = %if.else
-  %one19 = load i64, ptr %one, align 4
-  %int_extend20 = zext i64 %one19 to i128
-  store i128 %int_extend20, ptr %wide_one, align 4
-  %wide_one21 = load i128, ptr %wide_one, align 4
-  %int_trunc22 = trunc i128 %wide_one21 to i64
-  store i64 %int_trunc22, ptr %position_one, align 4
+if.then16:                                        ; preds = %if.else
+  %one18 = load i64, ptr %one, align 8
+  %int_extend19 = zext i64 %one18 to i128
+  store i128 %int_extend19, ptr %wide_one, align 16
+  %wide_one20 = load i128, ptr %wide_one, align 16
+  %int_trunc21 = trunc i128 %wide_one20 to i64
+  store i64 %int_trunc21, ptr %position_one, align 8
   store i8 0, ptr %second, align 1
-  %data23 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place24 = load i32, ptr %data23, align 4
-  %position_one25 = load i64, ptr %position_one, align 4
-  %offset_base26 = inttoptr i32 %place24 to ptr
-  %offset27 = getelementptr inbounds i8, ptr %offset_base26, i64 %position_one25
-  %offset_address28 = ptrtoint ptr %offset27 to i32
-  %load_base29 = inttoptr i32 %offset_address28 to ptr
-  %load30 = load i8, ptr %load_base29, align 1
-  store i8 %load30, ptr %assignment_value31, align 1
-  %assignment_value32 = load i8, ptr %assignment_value31, align 1
-  store i8 %assignment_value32, ptr %second, align 1
-  %first33 = load i8, ptr %first, align 1
-  %second34 = load i8, ptr %second, align 1
-  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %first33, i8 %second34)
+  %data22 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place23 = load ptr, ptr %data22, align 4
+  %position_one24 = load i64, ptr %position_one, align 8
+  %offset25 = getelementptr inbounds i8, ptr %place23, i64 %position_one24
+  %load26 = load i8, ptr %offset25, align 1
+  store i8 %load26, ptr %assignment_value27, align 1
+  %assignment_value28 = load i8, ptr %assignment_value27, align 1
+  store i8 %assignment_value28, ptr %second, align 1
+  %first29 = load i8, ptr %first, align 1
+  %second30 = load i8, ptr %second, align 1
+  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %first29, i8 %second30)
   store i8 %call, ptr %detected, align 1
-  %detected35 = load i8, ptr %detected, align 1
-  store i8 %detected35, ptr %assignment_value36, align 1
-  %assignment_value37 = load i8, ptr %assignment_value36, align 1
-  store i8 %assignment_value37, ptr %radix, align 1
-  %detected38 = load i8, ptr %detected, align 1
-  %ne = icmp ne i8 %detected38, 10
-  br i1 %ne, label %if.then39, label %if.merge40
+  %detected31 = load i8, ptr %detected, align 1
+  store i8 %detected31, ptr %assignment_value32, align 1
+  %assignment_value33 = load i8, ptr %assignment_value32, align 1
+  store i8 %assignment_value33, ptr %radix, align 1
+  %detected34 = load i8, ptr %detected, align 1
+  %ne = icmp ne i8 %detected34, 10
+  br i1 %ne, label %if.then35, label %if.merge36
 
-if.merge18:                                       ; preds = %if.merge40, %if.else
-  %data44 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place45 = load i32, ptr %data44, align 4
-  %start46 = load i64, ptr %start, align 4
-  %length47 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place48 = load i64, ptr %length47, align 4
-  %radix49 = load i8, ptr %radix, align 1
-  %call50 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f75313238(i32 %place45, i64 %start46, i64 %place48, i8 %radix49)
-  %output = extractvalue { i128, i1 } %call50, 0
-  store i128 %output, ptr %magnitude, align 4
-  %output51 = extractvalue { i128, i1 } %call50, 1
-  store i1 %output51, ptr %valid, align 1
-  %magnitude52 = load i128, ptr %magnitude, align 4
-  %call53 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f753332(i128 %magnitude52)
-  store i1 %call53, ptr %fits, align 1
-  %valid54 = load i1, ptr %valid, align 1
-  br i1 %valid54, label %short_circuit.rhs55, label %short_circuit.merge56
+if.merge17:                                       ; preds = %if.merge36, %if.else
+  %data40 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place41 = load ptr, ptr %data40, align 4
+  %start42 = load i64, ptr %start, align 8
+  %length43 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place44 = load i64, ptr %length43, align 8
+  %radix45 = load i8, ptr %radix, align 1
+  %call46 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f75313238(ptr %place41, i64 %start42, i64 %place44, i8 %radix45)
+  %output = extractvalue { i128, i1 } %call46, 0
+  store i128 %output, ptr %magnitude, align 16
+  %output47 = extractvalue { i128, i1 } %call46, 1
+  store i1 %output47, ptr %valid, align 1
+  %magnitude48 = load i128, ptr %magnitude, align 16
+  %call49 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f753332(i128 %magnitude48)
+  store i1 %call49, ptr %fits, align 1
+  %valid50 = load i1, ptr %valid, align 1
+  br i1 %valid50, label %short_circuit.rhs51, label %short_circuit.merge52
 
-if.then39:                                        ; preds = %if.then17
-  %two41 = load i64, ptr %two, align 4
-  store i64 %two41, ptr %assignment_value42, align 4
-  %assignment_value43 = load i64, ptr %assignment_value42, align 4
-  store i64 %assignment_value43, ptr %start, align 4
-  br label %if.merge40
+if.then35:                                        ; preds = %if.then16
+  %two37 = load i64, ptr %two, align 8
+  store i64 %two37, ptr %assignment_value38, align 8
+  %assignment_value39 = load i64, ptr %assignment_value38, align 8
+  store i64 %assignment_value39, ptr %start, align 8
+  br label %if.merge36
 
-if.merge40:                                       ; preds = %if.then39, %if.then17
-  br label %if.merge18
+if.merge36:                                       ; preds = %if.then35, %if.then16
+  br label %if.merge17
 
-short_circuit.rhs55:                              ; preds = %if.merge18
-  %fits57 = load i1, ptr %fits, align 1
-  br label %short_circuit.merge56
+short_circuit.rhs51:                              ; preds = %if.merge17
+  %fits53 = load i1, ptr %fits, align 1
+  br label %short_circuit.merge52
 
-short_circuit.merge56:                            ; preds = %short_circuit.rhs55, %if.merge18
-  %short_circuit58 = phi i1 [ false, %if.merge18 ], [ %fits57, %short_circuit.rhs55 ]
-  br i1 %short_circuit58, label %if.then59, label %if.merge60
+short_circuit.merge52:                            ; preds = %short_circuit.rhs51, %if.merge17
+  %short_circuit54 = phi i1 [ false, %if.merge17 ], [ %fits53, %short_circuit.rhs51 ]
+  br i1 %short_circuit54, label %if.then55, label %if.merge56
 
-if.then59:                                        ; preds = %short_circuit.merge56
-  %magnitude61 = load i128, ptr %magnitude, align 4
-  %int_trunc62 = trunc i128 %magnitude61 to i32
-  store i32 %int_trunc62, ptr %assignment_value63, align 4
-  %assignment_value64 = load i32, ptr %assignment_value63, align 4
-  store i32 %assignment_value64, ptr %out, align 4
-  %address = ptrtoint ptr %out to i32
-  store i32 %address, ptr %assignment_value65, align 4
-  %assignment_value66 = load i32, ptr %assignment_value65, align 4
-  store i32 %assignment_value66, ptr %result, align 4
-  br label %if.merge60
+if.then55:                                        ; preds = %short_circuit.merge52
+  %magnitude57 = load i128, ptr %magnitude, align 16
+  %int_trunc58 = trunc i128 %magnitude57 to i32
+  store i32 %int_trunc58, ptr %assignment_value59, align 4
+  %assignment_value60 = load i32, ptr %assignment_value59, align 4
+  store i32 %assignment_value60, ptr %out, align 4
+  store ptr %out, ptr %assignment_value61, align 4
+  %assignment_value62 = load ptr, ptr %assignment_value61, align 4
+  store ptr %assignment_value62, ptr %result, align 4
+  br label %if.merge56
 
-if.merge60:                                       ; preds = %if.then59, %short_circuit.merge56
+if.merge56:                                       ; preds = %if.then55, %short_circuit.merge52
   br label %if.merge
 
 return_result_null_0:                             ; preds = %if.merge
@@ -3885,441 +3821,421 @@ return_result_copy_1:                             ; preds = %if.merge
   br i1 %allocation_failed, label %allocation_panic, label %allocation_continue
 
 return_result_merge_2:                            ; preds = %allocation_continue, %return_result_null_0
-  %return_result = phi i32 [ 0, %return_result_null_0 ], [ %return_result_address, %allocation_continue ]
-  ret i32 %return_result
+  %return_result = phi ptr [ null, %return_result_null_0 ], [ %allocation, %allocation_continue ]
+  ret ptr %return_result
 
 allocation_panic:                                 ; preds = %return_result_copy_1
   call void @__wosy_core_system_panic()
   unreachable
 
 allocation_continue:                              ; preds = %return_result_copy_1
-  %return_result_source = inttoptr i32 %result67 to ptr
-  %return_result_value = load i32, ptr %return_result_source, align 4
+  %return_result_value = load i32, ptr %result63, align 4
   store i32 %return_result_value, ptr %allocation, align 4
-  %return_result_address = ptrtoint ptr %allocation to i32
   br label %return_result_merge_2
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f753634(ptr %text) #0 {
+define ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f753634(ptr %text) #0 {
 entry:
-  %assignment_value66 = alloca i32, align 4
-  %assignment_value64 = alloca i64, align 8
+  %assignment_value62 = alloca ptr, align 4
+  %assignment_value60 = alloca i64, align 8
   %fits = alloca i1, align 1
   %valid = alloca i1, align 1
-  %magnitude = alloca i128, align 8
-  %assignment_value43 = alloca i64, align 8
-  %assignment_value37 = alloca i8, align 1
+  %magnitude = alloca i128, align 16
+  %assignment_value39 = alloca i64, align 8
+  %assignment_value33 = alloca i8, align 1
   %detected = alloca i8, align 1
-  %assignment_value32 = alloca i8, align 1
+  %assignment_value28 = alloca i8, align 1
   %second = alloca i8, align 1
   %position_one = alloca i64, align 8
-  %wide_one = alloca i128, align 8
+  %wide_one = alloca i128, align 16
+  %assignment_value12 = alloca i8, align 1
+  %first = alloca i8, align 1
+  %position_zero = alloca i64, align 8
+  %wide_zero = alloca i128, align 16
+  %assignment_value = alloca ptr, align 4
+  %result = alloca ptr, align 4
+  %out = alloca i64, align 8
+  %start = alloca i64, align 8
+  %radix = alloca i8, align 1
+  %two = alloca i64, align 8
+  %one = alloca i64, align 8
+  %zero = alloca i64, align 8
+  %text1 = alloca [16 x i8], align 8
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
+  store i64 0, ptr %zero, align 8
+  store i64 1, ptr %one, align 8
+  store i64 2, ptr %two, align 8
+  store i8 10, ptr %radix, align 1
+  %zero2 = load i64, ptr %zero, align 8
+  store i64 %zero2, ptr %start, align 8
+  %zero3 = load i64, ptr %zero, align 8
+  store i64 %zero3, ptr %out, align 8
+  store ptr null, ptr %result, align 4
+  %data = getelementptr inbounds i8, ptr %text1, i8 0
+  %place = load ptr, ptr %data, align 4
+  %pointer_cmp = icmp eq ptr %place, null
+  br i1 %pointer_cmp, label %short_circuit.merge, label %short_circuit.rhs
+
+short_circuit.rhs:                                ; preds = %entry
+  %length = getelementptr inbounds i8, ptr %text1, i8 8
+  %place4 = load i64, ptr %length, align 8
+  %zero5 = load i64, ptr %zero, align 8
+  %eq = icmp eq i64 %place4, %zero5
+  br label %short_circuit.merge
+
+short_circuit.merge:                              ; preds = %short_circuit.rhs, %entry
+  %short_circuit = phi i1 [ true, %entry ], [ %eq, %short_circuit.rhs ]
+  br i1 %short_circuit, label %if.then, label %if.else
+
+if.then:                                          ; preds = %short_circuit.merge
+  store ptr null, ptr %assignment_value, align 4
+  %assignment_value6 = load ptr, ptr %assignment_value, align 4
+  store ptr %assignment_value6, ptr %result, align 4
+  br label %if.merge
+
+if.else:                                          ; preds = %short_circuit.merge
+  %zero7 = load i64, ptr %zero, align 8
+  %int_extend = zext i64 %zero7 to i128
+  store i128 %int_extend, ptr %wide_zero, align 16
+  %wide_zero8 = load i128, ptr %wide_zero, align 16
+  %int_trunc = trunc i128 %wide_zero8 to i64
+  store i64 %int_trunc, ptr %position_zero, align 8
+  store i8 0, ptr %first, align 1
+  %data9 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place10 = load ptr, ptr %data9, align 4
+  %position_zero11 = load i64, ptr %position_zero, align 8
+  %offset = getelementptr inbounds i8, ptr %place10, i64 %position_zero11
+  %load = load i8, ptr %offset, align 1
+  store i8 %load, ptr %assignment_value12, align 1
+  %assignment_value13 = load i8, ptr %assignment_value12, align 1
+  store i8 %assignment_value13, ptr %first, align 1
+  %length14 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place15 = load i64, ptr %length14, align 8
+  %two16 = load i64, ptr %two, align 8
+  %ge = icmp uge i64 %place15, %two16
+  br i1 %ge, label %if.then17, label %if.merge18
+
+if.merge:                                         ; preds = %if.merge57, %if.then
+  %result64 = load ptr, ptr %result, align 4
+  %return_result_is_null = icmp eq ptr %result64, null
+  br i1 %return_result_is_null, label %return_result_null_0, label %return_result_copy_1
+
+if.then17:                                        ; preds = %if.else
+  %one19 = load i64, ptr %one, align 8
+  %int_extend20 = zext i64 %one19 to i128
+  store i128 %int_extend20, ptr %wide_one, align 16
+  %wide_one21 = load i128, ptr %wide_one, align 16
+  %int_trunc22 = trunc i128 %wide_one21 to i64
+  store i64 %int_trunc22, ptr %position_one, align 8
+  store i8 0, ptr %second, align 1
+  %data23 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place24 = load ptr, ptr %data23, align 4
+  %position_one25 = load i64, ptr %position_one, align 8
+  %offset26 = getelementptr inbounds i8, ptr %place24, i64 %position_one25
+  %load27 = load i8, ptr %offset26, align 1
+  store i8 %load27, ptr %assignment_value28, align 1
+  %assignment_value29 = load i8, ptr %assignment_value28, align 1
+  store i8 %assignment_value29, ptr %second, align 1
+  %first30 = load i8, ptr %first, align 1
+  %second31 = load i8, ptr %second, align 1
+  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %first30, i8 %second31)
+  store i8 %call, ptr %detected, align 1
+  %detected32 = load i8, ptr %detected, align 1
+  store i8 %detected32, ptr %assignment_value33, align 1
+  %assignment_value34 = load i8, ptr %assignment_value33, align 1
+  store i8 %assignment_value34, ptr %radix, align 1
+  %detected35 = load i8, ptr %detected, align 1
+  %ne = icmp ne i8 %detected35, 10
+  br i1 %ne, label %if.then36, label %if.merge37
+
+if.merge18:                                       ; preds = %if.merge37, %if.else
+  %data41 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place42 = load ptr, ptr %data41, align 4
+  %start43 = load i64, ptr %start, align 8
+  %length44 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place45 = load i64, ptr %length44, align 8
+  %radix46 = load i8, ptr %radix, align 1
+  %call47 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f75313238(ptr %place42, i64 %start43, i64 %place45, i8 %radix46)
+  %output = extractvalue { i128, i1 } %call47, 0
+  store i128 %output, ptr %magnitude, align 16
+  %output48 = extractvalue { i128, i1 } %call47, 1
+  store i1 %output48, ptr %valid, align 1
+  %magnitude49 = load i128, ptr %magnitude, align 16
+  %call50 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f753634(i128 %magnitude49)
+  store i1 %call50, ptr %fits, align 1
+  %valid51 = load i1, ptr %valid, align 1
+  br i1 %valid51, label %short_circuit.rhs52, label %short_circuit.merge53
+
+if.then36:                                        ; preds = %if.then17
+  %two38 = load i64, ptr %two, align 8
+  store i64 %two38, ptr %assignment_value39, align 8
+  %assignment_value40 = load i64, ptr %assignment_value39, align 8
+  store i64 %assignment_value40, ptr %start, align 8
+  br label %if.merge37
+
+if.merge37:                                       ; preds = %if.then36, %if.then17
+  br label %if.merge18
+
+short_circuit.rhs52:                              ; preds = %if.merge18
+  %fits54 = load i1, ptr %fits, align 1
+  br label %short_circuit.merge53
+
+short_circuit.merge53:                            ; preds = %short_circuit.rhs52, %if.merge18
+  %short_circuit55 = phi i1 [ false, %if.merge18 ], [ %fits54, %short_circuit.rhs52 ]
+  br i1 %short_circuit55, label %if.then56, label %if.merge57
+
+if.then56:                                        ; preds = %short_circuit.merge53
+  %magnitude58 = load i128, ptr %magnitude, align 16
+  %int_trunc59 = trunc i128 %magnitude58 to i64
+  store i64 %int_trunc59, ptr %assignment_value60, align 8
+  %assignment_value61 = load i64, ptr %assignment_value60, align 8
+  store i64 %assignment_value61, ptr %out, align 8
+  store ptr %out, ptr %assignment_value62, align 4
+  %assignment_value63 = load ptr, ptr %assignment_value62, align 4
+  store ptr %assignment_value63, ptr %result, align 4
+  br label %if.merge57
+
+if.merge57:                                       ; preds = %if.then56, %short_circuit.merge53
+  br label %if.merge
+
+return_result_null_0:                             ; preds = %if.merge
+  br label %return_result_merge_2
+
+return_result_copy_1:                             ; preds = %if.merge
+  %allocation = call ptr @__wosy_core_alloc(i64 8, i64 8)
+  %allocation_failed = icmp eq ptr %allocation, null
+  br i1 %allocation_failed, label %allocation_panic, label %allocation_continue
+
+return_result_merge_2:                            ; preds = %allocation_continue, %return_result_null_0
+  %return_result = phi ptr [ null, %return_result_null_0 ], [ %allocation, %allocation_continue ]
+  ret ptr %return_result
+
+allocation_panic:                                 ; preds = %return_result_copy_1
+  call void @__wosy_core_system_panic()
+  unreachable
+
+allocation_continue:                              ; preds = %return_result_copy_1
+  %return_result_value = load i64, ptr %result64, align 8
+  store i64 %return_result_value, ptr %allocation, align 8
+  br label %return_result_merge_2
+}
+
+define ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f75313238(ptr %text) #0 {
+entry:
+  %assignment_value60 = alloca ptr, align 4
+  %assignment_value58 = alloca i128, align 16
+  %fits = alloca i1, align 1
+  %valid = alloca i1, align 1
+  %magnitude = alloca i128, align 16
+  %assignment_value38 = alloca i64, align 8
+  %assignment_value32 = alloca i8, align 1
+  %detected = alloca i8, align 1
+  %assignment_value27 = alloca i8, align 1
+  %second = alloca i8, align 1
+  %position_one = alloca i64, align 8
+  %wide_one = alloca i128, align 16
+  %assignment_value11 = alloca i8, align 1
+  %first = alloca i8, align 1
+  %position_zero = alloca i64, align 8
+  %wide_zero = alloca i128, align 16
+  %assignment_value = alloca ptr, align 4
+  %result = alloca ptr, align 4
+  %out = alloca i128, align 16
+  %start = alloca i64, align 8
+  %radix = alloca i8, align 1
+  %two = alloca i64, align 8
+  %one = alloca i64, align 8
+  %zero = alloca i64, align 8
+  %text1 = alloca [16 x i8], align 8
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
+  store i64 0, ptr %zero, align 8
+  store i64 1, ptr %one, align 8
+  store i64 2, ptr %two, align 8
+  store i8 10, ptr %radix, align 1
+  %zero2 = load i64, ptr %zero, align 8
+  store i64 %zero2, ptr %start, align 8
+  store i128 0, ptr %out, align 16
+  store ptr null, ptr %result, align 4
+  %data = getelementptr inbounds i8, ptr %text1, i8 0
+  %place = load ptr, ptr %data, align 4
+  %pointer_cmp = icmp eq ptr %place, null
+  br i1 %pointer_cmp, label %short_circuit.merge, label %short_circuit.rhs
+
+short_circuit.rhs:                                ; preds = %entry
+  %length = getelementptr inbounds i8, ptr %text1, i8 8
+  %place3 = load i64, ptr %length, align 8
+  %zero4 = load i64, ptr %zero, align 8
+  %eq = icmp eq i64 %place3, %zero4
+  br label %short_circuit.merge
+
+short_circuit.merge:                              ; preds = %short_circuit.rhs, %entry
+  %short_circuit = phi i1 [ true, %entry ], [ %eq, %short_circuit.rhs ]
+  br i1 %short_circuit, label %if.then, label %if.else
+
+if.then:                                          ; preds = %short_circuit.merge
+  store ptr null, ptr %assignment_value, align 4
+  %assignment_value5 = load ptr, ptr %assignment_value, align 4
+  store ptr %assignment_value5, ptr %result, align 4
+  br label %if.merge
+
+if.else:                                          ; preds = %short_circuit.merge
+  %zero6 = load i64, ptr %zero, align 8
+  %int_extend = zext i64 %zero6 to i128
+  store i128 %int_extend, ptr %wide_zero, align 16
+  %wide_zero7 = load i128, ptr %wide_zero, align 16
+  %int_trunc = trunc i128 %wide_zero7 to i64
+  store i64 %int_trunc, ptr %position_zero, align 8
+  store i8 0, ptr %first, align 1
+  %data8 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place9 = load ptr, ptr %data8, align 4
+  %position_zero10 = load i64, ptr %position_zero, align 8
+  %offset = getelementptr inbounds i8, ptr %place9, i64 %position_zero10
+  %load = load i8, ptr %offset, align 1
+  store i8 %load, ptr %assignment_value11, align 1
+  %assignment_value12 = load i8, ptr %assignment_value11, align 1
+  store i8 %assignment_value12, ptr %first, align 1
+  %length13 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place14 = load i64, ptr %length13, align 8
+  %two15 = load i64, ptr %two, align 8
+  %ge = icmp uge i64 %place14, %two15
+  br i1 %ge, label %if.then16, label %if.merge17
+
+if.merge:                                         ; preds = %if.merge56, %if.then
+  %result62 = load ptr, ptr %result, align 4
+  %return_result_is_null = icmp eq ptr %result62, null
+  br i1 %return_result_is_null, label %return_result_null_0, label %return_result_copy_1
+
+if.then16:                                        ; preds = %if.else
+  %one18 = load i64, ptr %one, align 8
+  %int_extend19 = zext i64 %one18 to i128
+  store i128 %int_extend19, ptr %wide_one, align 16
+  %wide_one20 = load i128, ptr %wide_one, align 16
+  %int_trunc21 = trunc i128 %wide_one20 to i64
+  store i64 %int_trunc21, ptr %position_one, align 8
+  store i8 0, ptr %second, align 1
+  %data22 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place23 = load ptr, ptr %data22, align 4
+  %position_one24 = load i64, ptr %position_one, align 8
+  %offset25 = getelementptr inbounds i8, ptr %place23, i64 %position_one24
+  %load26 = load i8, ptr %offset25, align 1
+  store i8 %load26, ptr %assignment_value27, align 1
+  %assignment_value28 = load i8, ptr %assignment_value27, align 1
+  store i8 %assignment_value28, ptr %second, align 1
+  %first29 = load i8, ptr %first, align 1
+  %second30 = load i8, ptr %second, align 1
+  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %first29, i8 %second30)
+  store i8 %call, ptr %detected, align 1
+  %detected31 = load i8, ptr %detected, align 1
+  store i8 %detected31, ptr %assignment_value32, align 1
+  %assignment_value33 = load i8, ptr %assignment_value32, align 1
+  store i8 %assignment_value33, ptr %radix, align 1
+  %detected34 = load i8, ptr %detected, align 1
+  %ne = icmp ne i8 %detected34, 10
+  br i1 %ne, label %if.then35, label %if.merge36
+
+if.merge17:                                       ; preds = %if.merge36, %if.else
+  %data40 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place41 = load ptr, ptr %data40, align 4
+  %start42 = load i64, ptr %start, align 8
+  %length43 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place44 = load i64, ptr %length43, align 8
+  %radix45 = load i8, ptr %radix, align 1
+  %call46 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f75313238(ptr %place41, i64 %start42, i64 %place44, i8 %radix45)
+  %output = extractvalue { i128, i1 } %call46, 0
+  store i128 %output, ptr %magnitude, align 16
+  %output47 = extractvalue { i128, i1 } %call46, 1
+  store i1 %output47, ptr %valid, align 1
+  %magnitude48 = load i128, ptr %magnitude, align 16
+  %call49 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f75313238(i128 %magnitude48)
+  store i1 %call49, ptr %fits, align 1
+  %valid50 = load i1, ptr %valid, align 1
+  br i1 %valid50, label %short_circuit.rhs51, label %short_circuit.merge52
+
+if.then35:                                        ; preds = %if.then16
+  %two37 = load i64, ptr %two, align 8
+  store i64 %two37, ptr %assignment_value38, align 8
+  %assignment_value39 = load i64, ptr %assignment_value38, align 8
+  store i64 %assignment_value39, ptr %start, align 8
+  br label %if.merge36
+
+if.merge36:                                       ; preds = %if.then35, %if.then16
+  br label %if.merge17
+
+short_circuit.rhs51:                              ; preds = %if.merge17
+  %fits53 = load i1, ptr %fits, align 1
+  br label %short_circuit.merge52
+
+short_circuit.merge52:                            ; preds = %short_circuit.rhs51, %if.merge17
+  %short_circuit54 = phi i1 [ false, %if.merge17 ], [ %fits53, %short_circuit.rhs51 ]
+  br i1 %short_circuit54, label %if.then55, label %if.merge56
+
+if.then55:                                        ; preds = %short_circuit.merge52
+  %magnitude57 = load i128, ptr %magnitude, align 16
+  store i128 %magnitude57, ptr %assignment_value58, align 16
+  %assignment_value59 = load i128, ptr %assignment_value58, align 16
+  store i128 %assignment_value59, ptr %out, align 16
+  store ptr %out, ptr %assignment_value60, align 4
+  %assignment_value61 = load ptr, ptr %assignment_value60, align 4
+  store ptr %assignment_value61, ptr %result, align 4
+  br label %if.merge56
+
+if.merge56:                                       ; preds = %if.then55, %short_circuit.merge52
+  br label %if.merge
+
+return_result_null_0:                             ; preds = %if.merge
+  br label %return_result_merge_2
+
+return_result_copy_1:                             ; preds = %if.merge
+  %allocation = call ptr @__wosy_core_alloc(i64 16, i64 16)
+  %allocation_failed = icmp eq ptr %allocation, null
+  br i1 %allocation_failed, label %allocation_panic, label %allocation_continue
+
+return_result_merge_2:                            ; preds = %allocation_continue, %return_result_null_0
+  %return_result = phi ptr [ null, %return_result_null_0 ], [ %allocation, %allocation_continue ]
+  ret ptr %return_result
+
+allocation_panic:                                 ; preds = %return_result_copy_1
+  call void @__wosy_core_system_panic()
+  unreachable
+
+allocation_continue:                              ; preds = %return_result_copy_1
+  %return_result_value = load i128, ptr %result62, align 16
+  store i128 %return_result_value, ptr %allocation, align 16
+  br label %return_result_merge_2
+}
+
+define ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f6938(ptr %text) #0 {
+entry:
+  %assignment_value101 = alloca ptr, align 4
+  %assignment_value99 = alloca i8, align 1
+  %assignment_value95 = alloca i8, align 1
+  %flipped = alloca i128, align 16
+  %fits = alloca i1, align 1
+  %valid = alloca i1, align 1
+  %magnitude = alloca i128, align 16
+  %assignment_value66 = alloca i64, align 8
+  %assignment_value58 = alloca i8, align 1
+  %detected = alloca i8, align 1
+  %assignment_value52 = alloca i8, align 1
+  %prefix_second = alloca i8, align 1
+  %assignment_value45 = alloca i8, align 1
+  %prefix_first = alloca i8, align 1
+  %position_next = alloca i64, align 8
+  %wide_next = alloca i128, align 16
+  %position_start = alloca i64, align 8
+  %wide_start = alloca i128, align 16
+  %next = alloca i64, align 8
+  %rest = alloca i64, align 8
+  %assignment_value21 = alloca i64, align 8
+  %assignment_value18 = alloca i1, align 1
   %assignment_value13 = alloca i8, align 1
   %first = alloca i8, align 1
   %position_zero = alloca i64, align 8
-  %wide_zero = alloca i128, align 8
-  %assignment_value = alloca i32, align 4
-  %result = alloca i32, align 4
-  %out = alloca i64, align 8
-  %start = alloca i64, align 8
-  %radix = alloca i8, align 1
-  %two = alloca i64, align 8
-  %one = alloca i64, align 8
-  %zero = alloca i64, align 8
-  %text1 = alloca [16 x i8], align 8
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  store i64 0, ptr %zero, align 4
-  store i64 1, ptr %one, align 4
-  store i64 2, ptr %two, align 4
-  store i8 10, ptr %radix, align 1
-  %zero2 = load i64, ptr %zero, align 4
-  store i64 %zero2, ptr %start, align 4
-  %zero3 = load i64, ptr %zero, align 4
-  store i64 %zero3, ptr %out, align 4
-  store i32 0, ptr %result, align 4
-  %data = getelementptr inbounds i8, ptr %text1, i8 0
-  %place = load i32, ptr %data, align 4
-  %eq = icmp eq i32 %place, 0
-  br i1 %eq, label %short_circuit.merge, label %short_circuit.rhs
-
-short_circuit.rhs:                                ; preds = %entry
-  %length = getelementptr inbounds i8, ptr %text1, i8 8
-  %place4 = load i64, ptr %length, align 4
-  %zero5 = load i64, ptr %zero, align 4
-  %eq6 = icmp eq i64 %place4, %zero5
-  br label %short_circuit.merge
-
-short_circuit.merge:                              ; preds = %short_circuit.rhs, %entry
-  %short_circuit = phi i1 [ true, %entry ], [ %eq6, %short_circuit.rhs ]
-  br i1 %short_circuit, label %if.then, label %if.else
-
-if.then:                                          ; preds = %short_circuit.merge
-  store i32 0, ptr %assignment_value, align 4
-  %assignment_value7 = load i32, ptr %assignment_value, align 4
-  store i32 %assignment_value7, ptr %result, align 4
-  br label %if.merge
-
-if.else:                                          ; preds = %short_circuit.merge
-  %zero8 = load i64, ptr %zero, align 4
-  %int_extend = zext i64 %zero8 to i128
-  store i128 %int_extend, ptr %wide_zero, align 4
-  %wide_zero9 = load i128, ptr %wide_zero, align 4
-  %int_trunc = trunc i128 %wide_zero9 to i64
-  store i64 %int_trunc, ptr %position_zero, align 4
-  store i8 0, ptr %first, align 1
-  %data10 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place11 = load i32, ptr %data10, align 4
-  %position_zero12 = load i64, ptr %position_zero, align 4
-  %offset_base = inttoptr i32 %place11 to ptr
-  %offset = getelementptr inbounds i8, ptr %offset_base, i64 %position_zero12
-  %offset_address = ptrtoint ptr %offset to i32
-  %load_base = inttoptr i32 %offset_address to ptr
-  %load = load i8, ptr %load_base, align 1
-  store i8 %load, ptr %assignment_value13, align 1
-  %assignment_value14 = load i8, ptr %assignment_value13, align 1
-  store i8 %assignment_value14, ptr %first, align 1
-  %length15 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place16 = load i64, ptr %length15, align 4
-  %two17 = load i64, ptr %two, align 4
-  %ge = icmp uge i64 %place16, %two17
-  br i1 %ge, label %if.then18, label %if.merge19
-
-if.merge:                                         ; preds = %if.merge61, %if.then
-  %result68 = load i32, ptr %result, align 4
-  %return_result_is_null = icmp eq i32 %result68, 0
-  br i1 %return_result_is_null, label %return_result_null_0, label %return_result_copy_1
-
-if.then18:                                        ; preds = %if.else
-  %one20 = load i64, ptr %one, align 4
-  %int_extend21 = zext i64 %one20 to i128
-  store i128 %int_extend21, ptr %wide_one, align 4
-  %wide_one22 = load i128, ptr %wide_one, align 4
-  %int_trunc23 = trunc i128 %wide_one22 to i64
-  store i64 %int_trunc23, ptr %position_one, align 4
-  store i8 0, ptr %second, align 1
-  %data24 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place25 = load i32, ptr %data24, align 4
-  %position_one26 = load i64, ptr %position_one, align 4
-  %offset_base27 = inttoptr i32 %place25 to ptr
-  %offset28 = getelementptr inbounds i8, ptr %offset_base27, i64 %position_one26
-  %offset_address29 = ptrtoint ptr %offset28 to i32
-  %load_base30 = inttoptr i32 %offset_address29 to ptr
-  %load31 = load i8, ptr %load_base30, align 1
-  store i8 %load31, ptr %assignment_value32, align 1
-  %assignment_value33 = load i8, ptr %assignment_value32, align 1
-  store i8 %assignment_value33, ptr %second, align 1
-  %first34 = load i8, ptr %first, align 1
-  %second35 = load i8, ptr %second, align 1
-  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %first34, i8 %second35)
-  store i8 %call, ptr %detected, align 1
-  %detected36 = load i8, ptr %detected, align 1
-  store i8 %detected36, ptr %assignment_value37, align 1
-  %assignment_value38 = load i8, ptr %assignment_value37, align 1
-  store i8 %assignment_value38, ptr %radix, align 1
-  %detected39 = load i8, ptr %detected, align 1
-  %ne = icmp ne i8 %detected39, 10
-  br i1 %ne, label %if.then40, label %if.merge41
-
-if.merge19:                                       ; preds = %if.merge41, %if.else
-  %data45 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place46 = load i32, ptr %data45, align 4
-  %start47 = load i64, ptr %start, align 4
-  %length48 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place49 = load i64, ptr %length48, align 4
-  %radix50 = load i8, ptr %radix, align 1
-  %call51 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f75313238(i32 %place46, i64 %start47, i64 %place49, i8 %radix50)
-  %output = extractvalue { i128, i1 } %call51, 0
-  store i128 %output, ptr %magnitude, align 4
-  %output52 = extractvalue { i128, i1 } %call51, 1
-  store i1 %output52, ptr %valid, align 1
-  %magnitude53 = load i128, ptr %magnitude, align 4
-  %call54 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f753634(i128 %magnitude53)
-  store i1 %call54, ptr %fits, align 1
-  %valid55 = load i1, ptr %valid, align 1
-  br i1 %valid55, label %short_circuit.rhs56, label %short_circuit.merge57
-
-if.then40:                                        ; preds = %if.then18
-  %two42 = load i64, ptr %two, align 4
-  store i64 %two42, ptr %assignment_value43, align 4
-  %assignment_value44 = load i64, ptr %assignment_value43, align 4
-  store i64 %assignment_value44, ptr %start, align 4
-  br label %if.merge41
-
-if.merge41:                                       ; preds = %if.then40, %if.then18
-  br label %if.merge19
-
-short_circuit.rhs56:                              ; preds = %if.merge19
-  %fits58 = load i1, ptr %fits, align 1
-  br label %short_circuit.merge57
-
-short_circuit.merge57:                            ; preds = %short_circuit.rhs56, %if.merge19
-  %short_circuit59 = phi i1 [ false, %if.merge19 ], [ %fits58, %short_circuit.rhs56 ]
-  br i1 %short_circuit59, label %if.then60, label %if.merge61
-
-if.then60:                                        ; preds = %short_circuit.merge57
-  %magnitude62 = load i128, ptr %magnitude, align 4
-  %int_trunc63 = trunc i128 %magnitude62 to i64
-  store i64 %int_trunc63, ptr %assignment_value64, align 4
-  %assignment_value65 = load i64, ptr %assignment_value64, align 4
-  store i64 %assignment_value65, ptr %out, align 4
-  %address = ptrtoint ptr %out to i32
-  store i32 %address, ptr %assignment_value66, align 4
-  %assignment_value67 = load i32, ptr %assignment_value66, align 4
-  store i32 %assignment_value67, ptr %result, align 4
-  br label %if.merge61
-
-if.merge61:                                       ; preds = %if.then60, %short_circuit.merge57
-  br label %if.merge
-
-return_result_null_0:                             ; preds = %if.merge
-  br label %return_result_merge_2
-
-return_result_copy_1:                             ; preds = %if.merge
-  %allocation = call ptr @__wosy_core_alloc(i64 8, i64 8)
-  %allocation_failed = icmp eq ptr %allocation, null
-  br i1 %allocation_failed, label %allocation_panic, label %allocation_continue
-
-return_result_merge_2:                            ; preds = %allocation_continue, %return_result_null_0
-  %return_result = phi i32 [ 0, %return_result_null_0 ], [ %return_result_address, %allocation_continue ]
-  ret i32 %return_result
-
-allocation_panic:                                 ; preds = %return_result_copy_1
-  call void @__wosy_core_system_panic()
-  unreachable
-
-allocation_continue:                              ; preds = %return_result_copy_1
-  %return_result_source = inttoptr i32 %result68 to ptr
-  %return_result_value = load i64, ptr %return_result_source, align 4
-  store i64 %return_result_value, ptr %allocation, align 4
-  %return_result_address = ptrtoint ptr %allocation to i32
-  br label %return_result_merge_2
-}
-
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f75313238(ptr %text) #0 {
-entry:
-  %assignment_value64 = alloca i32, align 4
-  %assignment_value62 = alloca i128, align 8
-  %fits = alloca i1, align 1
-  %valid = alloca i1, align 1
-  %magnitude = alloca i128, align 8
-  %assignment_value42 = alloca i64, align 8
-  %assignment_value36 = alloca i8, align 1
-  %detected = alloca i8, align 1
-  %assignment_value31 = alloca i8, align 1
-  %second = alloca i8, align 1
-  %position_one = alloca i64, align 8
-  %wide_one = alloca i128, align 8
-  %assignment_value12 = alloca i8, align 1
-  %first = alloca i8, align 1
-  %position_zero = alloca i64, align 8
-  %wide_zero = alloca i128, align 8
-  %assignment_value = alloca i32, align 4
-  %result = alloca i32, align 4
-  %out = alloca i128, align 8
-  %start = alloca i64, align 8
-  %radix = alloca i8, align 1
-  %two = alloca i64, align 8
-  %one = alloca i64, align 8
-  %zero = alloca i64, align 8
-  %text1 = alloca [16 x i8], align 8
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  store i64 0, ptr %zero, align 4
-  store i64 1, ptr %one, align 4
-  store i64 2, ptr %two, align 4
-  store i8 10, ptr %radix, align 1
-  %zero2 = load i64, ptr %zero, align 4
-  store i64 %zero2, ptr %start, align 4
-  store i128 0, ptr %out, align 4
-  store i32 0, ptr %result, align 4
-  %data = getelementptr inbounds i8, ptr %text1, i8 0
-  %place = load i32, ptr %data, align 4
-  %eq = icmp eq i32 %place, 0
-  br i1 %eq, label %short_circuit.merge, label %short_circuit.rhs
-
-short_circuit.rhs:                                ; preds = %entry
-  %length = getelementptr inbounds i8, ptr %text1, i8 8
-  %place3 = load i64, ptr %length, align 4
-  %zero4 = load i64, ptr %zero, align 4
-  %eq5 = icmp eq i64 %place3, %zero4
-  br label %short_circuit.merge
-
-short_circuit.merge:                              ; preds = %short_circuit.rhs, %entry
-  %short_circuit = phi i1 [ true, %entry ], [ %eq5, %short_circuit.rhs ]
-  br i1 %short_circuit, label %if.then, label %if.else
-
-if.then:                                          ; preds = %short_circuit.merge
-  store i32 0, ptr %assignment_value, align 4
-  %assignment_value6 = load i32, ptr %assignment_value, align 4
-  store i32 %assignment_value6, ptr %result, align 4
-  br label %if.merge
-
-if.else:                                          ; preds = %short_circuit.merge
-  %zero7 = load i64, ptr %zero, align 4
-  %int_extend = zext i64 %zero7 to i128
-  store i128 %int_extend, ptr %wide_zero, align 4
-  %wide_zero8 = load i128, ptr %wide_zero, align 4
-  %int_trunc = trunc i128 %wide_zero8 to i64
-  store i64 %int_trunc, ptr %position_zero, align 4
-  store i8 0, ptr %first, align 1
-  %data9 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place10 = load i32, ptr %data9, align 4
-  %position_zero11 = load i64, ptr %position_zero, align 4
-  %offset_base = inttoptr i32 %place10 to ptr
-  %offset = getelementptr inbounds i8, ptr %offset_base, i64 %position_zero11
-  %offset_address = ptrtoint ptr %offset to i32
-  %load_base = inttoptr i32 %offset_address to ptr
-  %load = load i8, ptr %load_base, align 1
-  store i8 %load, ptr %assignment_value12, align 1
-  %assignment_value13 = load i8, ptr %assignment_value12, align 1
-  store i8 %assignment_value13, ptr %first, align 1
-  %length14 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place15 = load i64, ptr %length14, align 4
-  %two16 = load i64, ptr %two, align 4
-  %ge = icmp uge i64 %place15, %two16
-  br i1 %ge, label %if.then17, label %if.merge18
-
-if.merge:                                         ; preds = %if.merge60, %if.then
-  %result66 = load i32, ptr %result, align 4
-  %return_result_is_null = icmp eq i32 %result66, 0
-  br i1 %return_result_is_null, label %return_result_null_0, label %return_result_copy_1
-
-if.then17:                                        ; preds = %if.else
-  %one19 = load i64, ptr %one, align 4
-  %int_extend20 = zext i64 %one19 to i128
-  store i128 %int_extend20, ptr %wide_one, align 4
-  %wide_one21 = load i128, ptr %wide_one, align 4
-  %int_trunc22 = trunc i128 %wide_one21 to i64
-  store i64 %int_trunc22, ptr %position_one, align 4
-  store i8 0, ptr %second, align 1
-  %data23 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place24 = load i32, ptr %data23, align 4
-  %position_one25 = load i64, ptr %position_one, align 4
-  %offset_base26 = inttoptr i32 %place24 to ptr
-  %offset27 = getelementptr inbounds i8, ptr %offset_base26, i64 %position_one25
-  %offset_address28 = ptrtoint ptr %offset27 to i32
-  %load_base29 = inttoptr i32 %offset_address28 to ptr
-  %load30 = load i8, ptr %load_base29, align 1
-  store i8 %load30, ptr %assignment_value31, align 1
-  %assignment_value32 = load i8, ptr %assignment_value31, align 1
-  store i8 %assignment_value32, ptr %second, align 1
-  %first33 = load i8, ptr %first, align 1
-  %second34 = load i8, ptr %second, align 1
-  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %first33, i8 %second34)
-  store i8 %call, ptr %detected, align 1
-  %detected35 = load i8, ptr %detected, align 1
-  store i8 %detected35, ptr %assignment_value36, align 1
-  %assignment_value37 = load i8, ptr %assignment_value36, align 1
-  store i8 %assignment_value37, ptr %radix, align 1
-  %detected38 = load i8, ptr %detected, align 1
-  %ne = icmp ne i8 %detected38, 10
-  br i1 %ne, label %if.then39, label %if.merge40
-
-if.merge18:                                       ; preds = %if.merge40, %if.else
-  %data44 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place45 = load i32, ptr %data44, align 4
-  %start46 = load i64, ptr %start, align 4
-  %length47 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place48 = load i64, ptr %length47, align 4
-  %radix49 = load i8, ptr %radix, align 1
-  %call50 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f75313238(i32 %place45, i64 %start46, i64 %place48, i8 %radix49)
-  %output = extractvalue { i128, i1 } %call50, 0
-  store i128 %output, ptr %magnitude, align 4
-  %output51 = extractvalue { i128, i1 } %call50, 1
-  store i1 %output51, ptr %valid, align 1
-  %magnitude52 = load i128, ptr %magnitude, align 4
-  %call53 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f75313238(i128 %magnitude52)
-  store i1 %call53, ptr %fits, align 1
-  %valid54 = load i1, ptr %valid, align 1
-  br i1 %valid54, label %short_circuit.rhs55, label %short_circuit.merge56
-
-if.then39:                                        ; preds = %if.then17
-  %two41 = load i64, ptr %two, align 4
-  store i64 %two41, ptr %assignment_value42, align 4
-  %assignment_value43 = load i64, ptr %assignment_value42, align 4
-  store i64 %assignment_value43, ptr %start, align 4
-  br label %if.merge40
-
-if.merge40:                                       ; preds = %if.then39, %if.then17
-  br label %if.merge18
-
-short_circuit.rhs55:                              ; preds = %if.merge18
-  %fits57 = load i1, ptr %fits, align 1
-  br label %short_circuit.merge56
-
-short_circuit.merge56:                            ; preds = %short_circuit.rhs55, %if.merge18
-  %short_circuit58 = phi i1 [ false, %if.merge18 ], [ %fits57, %short_circuit.rhs55 ]
-  br i1 %short_circuit58, label %if.then59, label %if.merge60
-
-if.then59:                                        ; preds = %short_circuit.merge56
-  %magnitude61 = load i128, ptr %magnitude, align 4
-  store i128 %magnitude61, ptr %assignment_value62, align 4
-  %assignment_value63 = load i128, ptr %assignment_value62, align 4
-  store i128 %assignment_value63, ptr %out, align 4
-  %address = ptrtoint ptr %out to i32
-  store i32 %address, ptr %assignment_value64, align 4
-  %assignment_value65 = load i32, ptr %assignment_value64, align 4
-  store i32 %assignment_value65, ptr %result, align 4
-  br label %if.merge60
-
-if.merge60:                                       ; preds = %if.then59, %short_circuit.merge56
-  br label %if.merge
-
-return_result_null_0:                             ; preds = %if.merge
-  br label %return_result_merge_2
-
-return_result_copy_1:                             ; preds = %if.merge
-  %allocation = call ptr @__wosy_core_alloc(i64 16, i64 16)
-  %allocation_failed = icmp eq ptr %allocation, null
-  br i1 %allocation_failed, label %allocation_panic, label %allocation_continue
-
-return_result_merge_2:                            ; preds = %allocation_continue, %return_result_null_0
-  %return_result = phi i32 [ 0, %return_result_null_0 ], [ %return_result_address, %allocation_continue ]
-  ret i32 %return_result
-
-allocation_panic:                                 ; preds = %return_result_copy_1
-  call void @__wosy_core_system_panic()
-  unreachable
-
-allocation_continue:                              ; preds = %return_result_copy_1
-  %return_result_source = inttoptr i32 %result66 to ptr
-  %return_result_value = load i128, ptr %return_result_source, align 4
-  store i128 %return_result_value, ptr %allocation, align 4
-  %return_result_address = ptrtoint ptr %allocation to i32
-  br label %return_result_merge_2
-}
-
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f6938(ptr %text) #0 {
-entry:
-  %assignment_value108 = alloca i32, align 4
-  %assignment_value106 = alloca i8, align 1
-  %assignment_value102 = alloca i8, align 1
-  %flipped = alloca i128, align 8
-  %fits = alloca i1, align 1
-  %valid = alloca i1, align 1
-  %magnitude = alloca i128, align 8
-  %assignment_value73 = alloca i64, align 8
-  %assignment_value65 = alloca i8, align 1
-  %detected = alloca i8, align 1
-  %assignment_value59 = alloca i8, align 1
-  %prefix_second = alloca i8, align 1
-  %assignment_value49 = alloca i8, align 1
-  %prefix_first = alloca i8, align 1
-  %position_next = alloca i64, align 8
-  %wide_next = alloca i128, align 8
-  %position_start = alloca i64, align 8
-  %wide_start = alloca i128, align 8
-  %next = alloca i64, align 8
-  %rest = alloca i64, align 8
-  %assignment_value22 = alloca i64, align 8
-  %assignment_value19 = alloca i1, align 1
-  %assignment_value14 = alloca i8, align 1
-  %first = alloca i8, align 1
-  %position_zero = alloca i64, align 8
-  %wide_zero = alloca i128, align 8
-  %assignment_value = alloca i32, align 4
-  %result = alloca i32, align 4
+  %wide_zero = alloca i128, align 16
+  %assignment_value = alloca ptr, align 4
+  %result = alloca ptr, align 4
   %out = alloca i8, align 1
-  %zero_wide = alloca i128, align 8
+  %zero_wide = alloca i128, align 16
   %negative = alloca i1, align 1
   %start = alloca i64, align 8
   %radix = alloca i8, align 1
@@ -4328,214 +4244,204 @@ entry:
   %zero = alloca i64, align 8
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  store i64 0, ptr %zero, align 4
-  store i64 1, ptr %one, align 4
-  store i64 2, ptr %two, align 4
+  store i64 0, ptr %zero, align 8
+  store i64 1, ptr %one, align 8
+  store i64 2, ptr %two, align 8
   store i8 10, ptr %radix, align 1
-  %zero2 = load i64, ptr %zero, align 4
-  store i64 %zero2, ptr %start, align 4
+  %zero2 = load i64, ptr %zero, align 8
+  store i64 %zero2, ptr %start, align 8
   store i1 false, ptr %negative, align 1
-  %zero3 = load i64, ptr %zero, align 4
+  %zero3 = load i64, ptr %zero, align 8
   %int_extend = zext i64 %zero3 to i128
-  store i128 %int_extend, ptr %zero_wide, align 4
+  store i128 %int_extend, ptr %zero_wide, align 16
   store i8 0, ptr %out, align 1
-  store i32 0, ptr %result, align 4
+  store ptr null, ptr %result, align 4
   %data = getelementptr inbounds i8, ptr %text1, i8 0
-  %place = load i32, ptr %data, align 4
-  %eq = icmp eq i32 %place, 0
-  br i1 %eq, label %short_circuit.merge, label %short_circuit.rhs
+  %place = load ptr, ptr %data, align 4
+  %pointer_cmp = icmp eq ptr %place, null
+  br i1 %pointer_cmp, label %short_circuit.merge, label %short_circuit.rhs
 
 short_circuit.rhs:                                ; preds = %entry
   %length = getelementptr inbounds i8, ptr %text1, i8 8
-  %place4 = load i64, ptr %length, align 4
-  %zero5 = load i64, ptr %zero, align 4
-  %eq6 = icmp eq i64 %place4, %zero5
+  %place4 = load i64, ptr %length, align 8
+  %zero5 = load i64, ptr %zero, align 8
+  %eq = icmp eq i64 %place4, %zero5
   br label %short_circuit.merge
 
 short_circuit.merge:                              ; preds = %short_circuit.rhs, %entry
-  %short_circuit = phi i1 [ true, %entry ], [ %eq6, %short_circuit.rhs ]
+  %short_circuit = phi i1 [ true, %entry ], [ %eq, %short_circuit.rhs ]
   br i1 %short_circuit, label %if.then, label %if.else
 
 if.then:                                          ; preds = %short_circuit.merge
-  store i32 0, ptr %assignment_value, align 4
-  %assignment_value7 = load i32, ptr %assignment_value, align 4
-  store i32 %assignment_value7, ptr %result, align 4
+  store ptr null, ptr %assignment_value, align 4
+  %assignment_value6 = load ptr, ptr %assignment_value, align 4
+  store ptr %assignment_value6, ptr %result, align 4
   br label %if.merge
 
 if.else:                                          ; preds = %short_circuit.merge
-  %zero8 = load i64, ptr %zero, align 4
-  %int_extend9 = zext i64 %zero8 to i128
-  store i128 %int_extend9, ptr %wide_zero, align 4
-  %wide_zero10 = load i128, ptr %wide_zero, align 4
-  %int_trunc = trunc i128 %wide_zero10 to i64
-  store i64 %int_trunc, ptr %position_zero, align 4
+  %zero7 = load i64, ptr %zero, align 8
+  %int_extend8 = zext i64 %zero7 to i128
+  store i128 %int_extend8, ptr %wide_zero, align 16
+  %wide_zero9 = load i128, ptr %wide_zero, align 16
+  %int_trunc = trunc i128 %wide_zero9 to i64
+  store i64 %int_trunc, ptr %position_zero, align 8
   store i8 0, ptr %first, align 1
-  %data11 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place12 = load i32, ptr %data11, align 4
-  %position_zero13 = load i64, ptr %position_zero, align 4
-  %offset_base = inttoptr i32 %place12 to ptr
-  %offset = getelementptr inbounds i8, ptr %offset_base, i64 %position_zero13
-  %offset_address = ptrtoint ptr %offset to i32
-  %load_base = inttoptr i32 %offset_address to ptr
-  %load = load i8, ptr %load_base, align 1
-  store i8 %load, ptr %assignment_value14, align 1
-  %assignment_value15 = load i8, ptr %assignment_value14, align 1
-  store i8 %assignment_value15, ptr %first, align 1
-  %first16 = load i8, ptr %first, align 1
-  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %first16)
-  br i1 %call, label %if.then17, label %if.merge18
+  %data10 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place11 = load ptr, ptr %data10, align 4
+  %position_zero12 = load i64, ptr %position_zero, align 8
+  %offset = getelementptr inbounds i8, ptr %place11, i64 %position_zero12
+  %load = load i8, ptr %offset, align 1
+  store i8 %load, ptr %assignment_value13, align 1
+  %assignment_value14 = load i8, ptr %assignment_value13, align 1
+  store i8 %assignment_value14, ptr %first, align 1
+  %first15 = load i8, ptr %first, align 1
+  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %first15)
+  br i1 %call, label %if.then16, label %if.merge17
 
-if.merge:                                         ; preds = %if.merge92, %if.then
-  %result110 = load i32, ptr %result, align 4
-  %return_result_is_null = icmp eq i32 %result110, 0
+if.merge:                                         ; preds = %if.merge85, %if.then
+  %result103 = load ptr, ptr %result, align 4
+  %return_result_is_null = icmp eq ptr %result103, null
   br i1 %return_result_is_null, label %return_result_null_0, label %return_result_copy_1
 
-if.then17:                                        ; preds = %if.else
-  store i1 true, ptr %assignment_value19, align 1
-  %assignment_value20 = load i1, ptr %assignment_value19, align 1
-  store i1 %assignment_value20, ptr %negative, align 1
-  %one21 = load i64, ptr %one, align 4
-  store i64 %one21, ptr %assignment_value22, align 4
-  %assignment_value23 = load i64, ptr %assignment_value22, align 4
-  store i64 %assignment_value23, ptr %start, align 4
-  br label %if.merge18
+if.then16:                                        ; preds = %if.else
+  store i1 true, ptr %assignment_value18, align 1
+  %assignment_value19 = load i1, ptr %assignment_value18, align 1
+  store i1 %assignment_value19, ptr %negative, align 1
+  %one20 = load i64, ptr %one, align 8
+  store i64 %one20, ptr %assignment_value21, align 8
+  %assignment_value22 = load i64, ptr %assignment_value21, align 8
+  store i64 %assignment_value22, ptr %start, align 8
+  br label %if.merge17
 
-if.merge18:                                       ; preds = %if.then17, %if.else
-  %length24 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place25 = load i64, ptr %length24, align 4
-  %start26 = load i64, ptr %start, align 4
-  %sub = sub i64 %place25, %start26
-  store i64 %sub, ptr %rest, align 4
-  %rest27 = load i64, ptr %rest, align 4
-  %two28 = load i64, ptr %two, align 4
-  %ge = icmp uge i64 %rest27, %two28
-  br i1 %ge, label %if.then29, label %if.merge30
+if.merge17:                                       ; preds = %if.then16, %if.else
+  %length23 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place24 = load i64, ptr %length23, align 8
+  %start25 = load i64, ptr %start, align 8
+  %sub = sub i64 %place24, %start25
+  store i64 %sub, ptr %rest, align 8
+  %rest26 = load i64, ptr %rest, align 8
+  %two27 = load i64, ptr %two, align 8
+  %ge = icmp uge i64 %rest26, %two27
+  br i1 %ge, label %if.then28, label %if.merge29
 
-if.then29:                                        ; preds = %if.merge18
-  %start31 = load i64, ptr %start, align 4
-  %one32 = load i64, ptr %one, align 4
-  %add = add i64 %start31, %one32
-  store i64 %add, ptr %next, align 4
-  %start33 = load i64, ptr %start, align 4
-  %int_extend34 = zext i64 %start33 to i128
-  store i128 %int_extend34, ptr %wide_start, align 4
-  %wide_start35 = load i128, ptr %wide_start, align 4
-  %int_trunc36 = trunc i128 %wide_start35 to i64
-  store i64 %int_trunc36, ptr %position_start, align 4
-  %next37 = load i64, ptr %next, align 4
-  %int_extend38 = zext i64 %next37 to i128
-  store i128 %int_extend38, ptr %wide_next, align 4
-  %wide_next39 = load i128, ptr %wide_next, align 4
-  %int_trunc40 = trunc i128 %wide_next39 to i64
-  store i64 %int_trunc40, ptr %position_next, align 4
+if.then28:                                        ; preds = %if.merge17
+  %start30 = load i64, ptr %start, align 8
+  %one31 = load i64, ptr %one, align 8
+  %add = add i64 %start30, %one31
+  store i64 %add, ptr %next, align 8
+  %start32 = load i64, ptr %start, align 8
+  %int_extend33 = zext i64 %start32 to i128
+  store i128 %int_extend33, ptr %wide_start, align 16
+  %wide_start34 = load i128, ptr %wide_start, align 16
+  %int_trunc35 = trunc i128 %wide_start34 to i64
+  store i64 %int_trunc35, ptr %position_start, align 8
+  %next36 = load i64, ptr %next, align 8
+  %int_extend37 = zext i64 %next36 to i128
+  store i128 %int_extend37, ptr %wide_next, align 16
+  %wide_next38 = load i128, ptr %wide_next, align 16
+  %int_trunc39 = trunc i128 %wide_next38 to i64
+  store i64 %int_trunc39, ptr %position_next, align 8
   store i8 0, ptr %prefix_first, align 1
-  %data41 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place42 = load i32, ptr %data41, align 4
-  %position_start43 = load i64, ptr %position_start, align 4
-  %offset_base44 = inttoptr i32 %place42 to ptr
-  %offset45 = getelementptr inbounds i8, ptr %offset_base44, i64 %position_start43
-  %offset_address46 = ptrtoint ptr %offset45 to i32
-  %load_base47 = inttoptr i32 %offset_address46 to ptr
-  %load48 = load i8, ptr %load_base47, align 1
-  store i8 %load48, ptr %assignment_value49, align 1
-  %assignment_value50 = load i8, ptr %assignment_value49, align 1
-  store i8 %assignment_value50, ptr %prefix_first, align 1
+  %data40 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place41 = load ptr, ptr %data40, align 4
+  %position_start42 = load i64, ptr %position_start, align 8
+  %offset43 = getelementptr inbounds i8, ptr %place41, i64 %position_start42
+  %load44 = load i8, ptr %offset43, align 1
+  store i8 %load44, ptr %assignment_value45, align 1
+  %assignment_value46 = load i8, ptr %assignment_value45, align 1
+  store i8 %assignment_value46, ptr %prefix_first, align 1
   store i8 0, ptr %prefix_second, align 1
-  %data51 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place52 = load i32, ptr %data51, align 4
-  %position_next53 = load i64, ptr %position_next, align 4
-  %offset_base54 = inttoptr i32 %place52 to ptr
-  %offset55 = getelementptr inbounds i8, ptr %offset_base54, i64 %position_next53
-  %offset_address56 = ptrtoint ptr %offset55 to i32
-  %load_base57 = inttoptr i32 %offset_address56 to ptr
-  %load58 = load i8, ptr %load_base57, align 1
-  store i8 %load58, ptr %assignment_value59, align 1
-  %assignment_value60 = load i8, ptr %assignment_value59, align 1
-  store i8 %assignment_value60, ptr %prefix_second, align 1
-  %prefix_first61 = load i8, ptr %prefix_first, align 1
-  %prefix_second62 = load i8, ptr %prefix_second, align 1
-  %call63 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %prefix_first61, i8 %prefix_second62)
-  store i8 %call63, ptr %detected, align 1
-  %detected64 = load i8, ptr %detected, align 1
-  store i8 %detected64, ptr %assignment_value65, align 1
-  %assignment_value66 = load i8, ptr %assignment_value65, align 1
-  store i8 %assignment_value66, ptr %radix, align 1
-  %detected67 = load i8, ptr %detected, align 1
-  %ne = icmp ne i8 %detected67, 10
-  br i1 %ne, label %if.then68, label %if.merge69
+  %data47 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place48 = load ptr, ptr %data47, align 4
+  %position_next49 = load i64, ptr %position_next, align 8
+  %offset50 = getelementptr inbounds i8, ptr %place48, i64 %position_next49
+  %load51 = load i8, ptr %offset50, align 1
+  store i8 %load51, ptr %assignment_value52, align 1
+  %assignment_value53 = load i8, ptr %assignment_value52, align 1
+  store i8 %assignment_value53, ptr %prefix_second, align 1
+  %prefix_first54 = load i8, ptr %prefix_first, align 1
+  %prefix_second55 = load i8, ptr %prefix_second, align 1
+  %call56 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %prefix_first54, i8 %prefix_second55)
+  store i8 %call56, ptr %detected, align 1
+  %detected57 = load i8, ptr %detected, align 1
+  store i8 %detected57, ptr %assignment_value58, align 1
+  %assignment_value59 = load i8, ptr %assignment_value58, align 1
+  store i8 %assignment_value59, ptr %radix, align 1
+  %detected60 = load i8, ptr %detected, align 1
+  %ne = icmp ne i8 %detected60, 10
+  br i1 %ne, label %if.then61, label %if.merge62
 
-if.merge30:                                       ; preds = %if.merge69, %if.merge18
-  %data75 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place76 = load i32, ptr %data75, align 4
-  %start77 = load i64, ptr %start, align 4
-  %length78 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place79 = load i64, ptr %length78, align 4
-  %radix80 = load i8, ptr %radix, align 1
-  %call81 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f693132385f6e6567(i32 %place76, i64 %start77, i64 %place79, i8 %radix80)
-  %output = extractvalue { i128, i1 } %call81, 0
-  store i128 %output, ptr %magnitude, align 4
-  %output82 = extractvalue { i128, i1 } %call81, 1
-  store i1 %output82, ptr %valid, align 1
-  %magnitude83 = load i128, ptr %magnitude, align 4
-  %negative84 = load i1, ptr %negative, align 1
-  %call85 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f6938(i128 %magnitude83, i1 %negative84)
-  store i1 %call85, ptr %fits, align 1
-  %valid86 = load i1, ptr %valid, align 1
-  br i1 %valid86, label %short_circuit.rhs87, label %short_circuit.merge88
+if.merge29:                                       ; preds = %if.merge62, %if.merge17
+  %data68 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place69 = load ptr, ptr %data68, align 4
+  %start70 = load i64, ptr %start, align 8
+  %length71 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place72 = load i64, ptr %length71, align 8
+  %radix73 = load i8, ptr %radix, align 1
+  %call74 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f693132385f6e6567(ptr %place69, i64 %start70, i64 %place72, i8 %radix73)
+  %output = extractvalue { i128, i1 } %call74, 0
+  store i128 %output, ptr %magnitude, align 16
+  %output75 = extractvalue { i128, i1 } %call74, 1
+  store i1 %output75, ptr %valid, align 1
+  %magnitude76 = load i128, ptr %magnitude, align 16
+  %negative77 = load i1, ptr %negative, align 1
+  %call78 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f6938(i128 %magnitude76, i1 %negative77)
+  store i1 %call78, ptr %fits, align 1
+  %valid79 = load i1, ptr %valid, align 1
+  br i1 %valid79, label %short_circuit.rhs80, label %short_circuit.merge81
 
-if.then68:                                        ; preds = %if.then29
-  %start70 = load i64, ptr %start, align 4
-  %two71 = load i64, ptr %two, align 4
-  %add72 = add i64 %start70, %two71
-  store i64 %add72, ptr %assignment_value73, align 4
-  %assignment_value74 = load i64, ptr %assignment_value73, align 4
-  store i64 %assignment_value74, ptr %start, align 4
-  br label %if.merge69
+if.then61:                                        ; preds = %if.then28
+  %start63 = load i64, ptr %start, align 8
+  %two64 = load i64, ptr %two, align 8
+  %add65 = add i64 %start63, %two64
+  store i64 %add65, ptr %assignment_value66, align 8
+  %assignment_value67 = load i64, ptr %assignment_value66, align 8
+  store i64 %assignment_value67, ptr %start, align 8
+  br label %if.merge62
 
-if.merge69:                                       ; preds = %if.then68, %if.then29
-  br label %if.merge30
+if.merge62:                                       ; preds = %if.then61, %if.then28
+  br label %if.merge29
 
-short_circuit.rhs87:                              ; preds = %if.merge30
-  %fits89 = load i1, ptr %fits, align 1
-  br label %short_circuit.merge88
+short_circuit.rhs80:                              ; preds = %if.merge29
+  %fits82 = load i1, ptr %fits, align 1
+  br label %short_circuit.merge81
 
-short_circuit.merge88:                            ; preds = %short_circuit.rhs87, %if.merge30
-  %short_circuit90 = phi i1 [ false, %if.merge30 ], [ %fits89, %short_circuit.rhs87 ]
-  br i1 %short_circuit90, label %if.then91, label %if.merge92
+short_circuit.merge81:                            ; preds = %short_circuit.rhs80, %if.merge29
+  %short_circuit83 = phi i1 [ false, %if.merge29 ], [ %fits82, %short_circuit.rhs80 ]
+  br i1 %short_circuit83, label %if.then84, label %if.merge85
 
-if.then91:                                        ; preds = %short_circuit.merge88
-  %negative93 = load i1, ptr %negative, align 1
-  br i1 %negative93, label %if.then94, label %if.else95
+if.then84:                                        ; preds = %short_circuit.merge81
+  %negative86 = load i1, ptr %negative, align 1
+  br i1 %negative86, label %if.then87, label %if.else88
 
-if.merge92:                                       ; preds = %if.merge96, %short_circuit.merge88
+if.merge85:                                       ; preds = %if.merge89, %short_circuit.merge81
   br label %if.merge
 
-if.then94:                                        ; preds = %if.then91
-  %zero_wide97 = load i128, ptr %zero_wide, align 4
-  %magnitude98 = load i128, ptr %magnitude, align 4
-  %sub99 = sub i128 %zero_wide97, %magnitude98
-  store i128 %sub99, ptr %flipped, align 4
-  %flipped100 = load i128, ptr %flipped, align 4
-  %int_trunc101 = trunc i128 %flipped100 to i8
-  store i8 %int_trunc101, ptr %assignment_value102, align 1
-  %assignment_value103 = load i8, ptr %assignment_value102, align 1
-  store i8 %assignment_value103, ptr %out, align 1
-  br label %if.merge96
+if.then87:                                        ; preds = %if.then84
+  %zero_wide90 = load i128, ptr %zero_wide, align 16
+  %magnitude91 = load i128, ptr %magnitude, align 16
+  %sub92 = sub i128 %zero_wide90, %magnitude91
+  store i128 %sub92, ptr %flipped, align 16
+  %flipped93 = load i128, ptr %flipped, align 16
+  %int_trunc94 = trunc i128 %flipped93 to i8
+  store i8 %int_trunc94, ptr %assignment_value95, align 1
+  %assignment_value96 = load i8, ptr %assignment_value95, align 1
+  store i8 %assignment_value96, ptr %out, align 1
+  br label %if.merge89
 
-if.else95:                                        ; preds = %if.then91
-  %magnitude104 = load i128, ptr %magnitude, align 4
-  %int_trunc105 = trunc i128 %magnitude104 to i8
-  store i8 %int_trunc105, ptr %assignment_value106, align 1
-  %assignment_value107 = load i8, ptr %assignment_value106, align 1
-  store i8 %assignment_value107, ptr %out, align 1
-  br label %if.merge96
+if.else88:                                        ; preds = %if.then84
+  %magnitude97 = load i128, ptr %magnitude, align 16
+  %int_trunc98 = trunc i128 %magnitude97 to i8
+  store i8 %int_trunc98, ptr %assignment_value99, align 1
+  %assignment_value100 = load i8, ptr %assignment_value99, align 1
+  store i8 %assignment_value100, ptr %out, align 1
+  br label %if.merge89
 
-if.merge96:                                       ; preds = %if.else95, %if.then94
-  %address = ptrtoint ptr %out to i32
-  store i32 %address, ptr %assignment_value108, align 4
-  %assignment_value109 = load i32, ptr %assignment_value108, align 4
-  store i32 %assignment_value109, ptr %result, align 4
-  br label %if.merge92
+if.merge89:                                       ; preds = %if.else88, %if.then87
+  store ptr %out, ptr %assignment_value101, align 4
+  %assignment_value102 = load ptr, ptr %assignment_value101, align 4
+  store ptr %assignment_value102, ptr %result, align 4
+  br label %if.merge85
 
 return_result_null_0:                             ; preds = %if.merge
   br label %return_result_merge_2
@@ -4546,53 +4452,51 @@ return_result_copy_1:                             ; preds = %if.merge
   br i1 %allocation_failed, label %allocation_panic, label %allocation_continue
 
 return_result_merge_2:                            ; preds = %allocation_continue, %return_result_null_0
-  %return_result = phi i32 [ 0, %return_result_null_0 ], [ %return_result_address, %allocation_continue ]
-  ret i32 %return_result
+  %return_result = phi ptr [ null, %return_result_null_0 ], [ %allocation, %allocation_continue ]
+  ret ptr %return_result
 
 allocation_panic:                                 ; preds = %return_result_copy_1
   call void @__wosy_core_system_panic()
   unreachable
 
 allocation_continue:                              ; preds = %return_result_copy_1
-  %return_result_source = inttoptr i32 %result110 to ptr
-  %return_result_value = load i8, ptr %return_result_source, align 1
+  %return_result_value = load i8, ptr %result103, align 1
   store i8 %return_result_value, ptr %allocation, align 1
-  %return_result_address = ptrtoint ptr %allocation to i32
   br label %return_result_merge_2
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f693136(ptr %text) #0 {
+define ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f693136(ptr %text) #0 {
 entry:
-  %assignment_value108 = alloca i32, align 4
-  %assignment_value106 = alloca i16, align 2
-  %assignment_value102 = alloca i16, align 2
-  %flipped = alloca i128, align 8
+  %assignment_value101 = alloca ptr, align 4
+  %assignment_value99 = alloca i16, align 2
+  %assignment_value95 = alloca i16, align 2
+  %flipped = alloca i128, align 16
   %fits = alloca i1, align 1
   %valid = alloca i1, align 1
-  %magnitude = alloca i128, align 8
-  %assignment_value73 = alloca i64, align 8
-  %assignment_value65 = alloca i8, align 1
+  %magnitude = alloca i128, align 16
+  %assignment_value66 = alloca i64, align 8
+  %assignment_value58 = alloca i8, align 1
   %detected = alloca i8, align 1
-  %assignment_value59 = alloca i8, align 1
+  %assignment_value52 = alloca i8, align 1
   %prefix_second = alloca i8, align 1
-  %assignment_value49 = alloca i8, align 1
+  %assignment_value45 = alloca i8, align 1
   %prefix_first = alloca i8, align 1
   %position_next = alloca i64, align 8
-  %wide_next = alloca i128, align 8
+  %wide_next = alloca i128, align 16
   %position_start = alloca i64, align 8
-  %wide_start = alloca i128, align 8
+  %wide_start = alloca i128, align 16
   %next = alloca i64, align 8
   %rest = alloca i64, align 8
-  %assignment_value22 = alloca i64, align 8
-  %assignment_value19 = alloca i1, align 1
-  %assignment_value14 = alloca i8, align 1
+  %assignment_value21 = alloca i64, align 8
+  %assignment_value18 = alloca i1, align 1
+  %assignment_value13 = alloca i8, align 1
   %first = alloca i8, align 1
   %position_zero = alloca i64, align 8
-  %wide_zero = alloca i128, align 8
-  %assignment_value = alloca i32, align 4
-  %result = alloca i32, align 4
+  %wide_zero = alloca i128, align 16
+  %assignment_value = alloca ptr, align 4
+  %result = alloca ptr, align 4
   %out = alloca i16, align 2
-  %zero_wide = alloca i128, align 8
+  %zero_wide = alloca i128, align 16
   %negative = alloca i1, align 1
   %start = alloca i64, align 8
   %radix = alloca i8, align 1
@@ -4601,214 +4505,204 @@ entry:
   %zero = alloca i64, align 8
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  store i64 0, ptr %zero, align 4
-  store i64 1, ptr %one, align 4
-  store i64 2, ptr %two, align 4
+  store i64 0, ptr %zero, align 8
+  store i64 1, ptr %one, align 8
+  store i64 2, ptr %two, align 8
   store i8 10, ptr %radix, align 1
-  %zero2 = load i64, ptr %zero, align 4
-  store i64 %zero2, ptr %start, align 4
+  %zero2 = load i64, ptr %zero, align 8
+  store i64 %zero2, ptr %start, align 8
   store i1 false, ptr %negative, align 1
-  %zero3 = load i64, ptr %zero, align 4
+  %zero3 = load i64, ptr %zero, align 8
   %int_extend = zext i64 %zero3 to i128
-  store i128 %int_extend, ptr %zero_wide, align 4
+  store i128 %int_extend, ptr %zero_wide, align 16
   store i16 0, ptr %out, align 2
-  store i32 0, ptr %result, align 4
+  store ptr null, ptr %result, align 4
   %data = getelementptr inbounds i8, ptr %text1, i8 0
-  %place = load i32, ptr %data, align 4
-  %eq = icmp eq i32 %place, 0
-  br i1 %eq, label %short_circuit.merge, label %short_circuit.rhs
+  %place = load ptr, ptr %data, align 4
+  %pointer_cmp = icmp eq ptr %place, null
+  br i1 %pointer_cmp, label %short_circuit.merge, label %short_circuit.rhs
 
 short_circuit.rhs:                                ; preds = %entry
   %length = getelementptr inbounds i8, ptr %text1, i8 8
-  %place4 = load i64, ptr %length, align 4
-  %zero5 = load i64, ptr %zero, align 4
-  %eq6 = icmp eq i64 %place4, %zero5
+  %place4 = load i64, ptr %length, align 8
+  %zero5 = load i64, ptr %zero, align 8
+  %eq = icmp eq i64 %place4, %zero5
   br label %short_circuit.merge
 
 short_circuit.merge:                              ; preds = %short_circuit.rhs, %entry
-  %short_circuit = phi i1 [ true, %entry ], [ %eq6, %short_circuit.rhs ]
+  %short_circuit = phi i1 [ true, %entry ], [ %eq, %short_circuit.rhs ]
   br i1 %short_circuit, label %if.then, label %if.else
 
 if.then:                                          ; preds = %short_circuit.merge
-  store i32 0, ptr %assignment_value, align 4
-  %assignment_value7 = load i32, ptr %assignment_value, align 4
-  store i32 %assignment_value7, ptr %result, align 4
+  store ptr null, ptr %assignment_value, align 4
+  %assignment_value6 = load ptr, ptr %assignment_value, align 4
+  store ptr %assignment_value6, ptr %result, align 4
   br label %if.merge
 
 if.else:                                          ; preds = %short_circuit.merge
-  %zero8 = load i64, ptr %zero, align 4
-  %int_extend9 = zext i64 %zero8 to i128
-  store i128 %int_extend9, ptr %wide_zero, align 4
-  %wide_zero10 = load i128, ptr %wide_zero, align 4
-  %int_trunc = trunc i128 %wide_zero10 to i64
-  store i64 %int_trunc, ptr %position_zero, align 4
+  %zero7 = load i64, ptr %zero, align 8
+  %int_extend8 = zext i64 %zero7 to i128
+  store i128 %int_extend8, ptr %wide_zero, align 16
+  %wide_zero9 = load i128, ptr %wide_zero, align 16
+  %int_trunc = trunc i128 %wide_zero9 to i64
+  store i64 %int_trunc, ptr %position_zero, align 8
   store i8 0, ptr %first, align 1
-  %data11 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place12 = load i32, ptr %data11, align 4
-  %position_zero13 = load i64, ptr %position_zero, align 4
-  %offset_base = inttoptr i32 %place12 to ptr
-  %offset = getelementptr inbounds i8, ptr %offset_base, i64 %position_zero13
-  %offset_address = ptrtoint ptr %offset to i32
-  %load_base = inttoptr i32 %offset_address to ptr
-  %load = load i8, ptr %load_base, align 1
-  store i8 %load, ptr %assignment_value14, align 1
-  %assignment_value15 = load i8, ptr %assignment_value14, align 1
-  store i8 %assignment_value15, ptr %first, align 1
-  %first16 = load i8, ptr %first, align 1
-  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %first16)
-  br i1 %call, label %if.then17, label %if.merge18
+  %data10 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place11 = load ptr, ptr %data10, align 4
+  %position_zero12 = load i64, ptr %position_zero, align 8
+  %offset = getelementptr inbounds i8, ptr %place11, i64 %position_zero12
+  %load = load i8, ptr %offset, align 1
+  store i8 %load, ptr %assignment_value13, align 1
+  %assignment_value14 = load i8, ptr %assignment_value13, align 1
+  store i8 %assignment_value14, ptr %first, align 1
+  %first15 = load i8, ptr %first, align 1
+  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %first15)
+  br i1 %call, label %if.then16, label %if.merge17
 
-if.merge:                                         ; preds = %if.merge92, %if.then
-  %result110 = load i32, ptr %result, align 4
-  %return_result_is_null = icmp eq i32 %result110, 0
+if.merge:                                         ; preds = %if.merge85, %if.then
+  %result103 = load ptr, ptr %result, align 4
+  %return_result_is_null = icmp eq ptr %result103, null
   br i1 %return_result_is_null, label %return_result_null_0, label %return_result_copy_1
 
-if.then17:                                        ; preds = %if.else
-  store i1 true, ptr %assignment_value19, align 1
-  %assignment_value20 = load i1, ptr %assignment_value19, align 1
-  store i1 %assignment_value20, ptr %negative, align 1
-  %one21 = load i64, ptr %one, align 4
-  store i64 %one21, ptr %assignment_value22, align 4
-  %assignment_value23 = load i64, ptr %assignment_value22, align 4
-  store i64 %assignment_value23, ptr %start, align 4
-  br label %if.merge18
+if.then16:                                        ; preds = %if.else
+  store i1 true, ptr %assignment_value18, align 1
+  %assignment_value19 = load i1, ptr %assignment_value18, align 1
+  store i1 %assignment_value19, ptr %negative, align 1
+  %one20 = load i64, ptr %one, align 8
+  store i64 %one20, ptr %assignment_value21, align 8
+  %assignment_value22 = load i64, ptr %assignment_value21, align 8
+  store i64 %assignment_value22, ptr %start, align 8
+  br label %if.merge17
 
-if.merge18:                                       ; preds = %if.then17, %if.else
-  %length24 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place25 = load i64, ptr %length24, align 4
-  %start26 = load i64, ptr %start, align 4
-  %sub = sub i64 %place25, %start26
-  store i64 %sub, ptr %rest, align 4
-  %rest27 = load i64, ptr %rest, align 4
-  %two28 = load i64, ptr %two, align 4
-  %ge = icmp uge i64 %rest27, %two28
-  br i1 %ge, label %if.then29, label %if.merge30
+if.merge17:                                       ; preds = %if.then16, %if.else
+  %length23 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place24 = load i64, ptr %length23, align 8
+  %start25 = load i64, ptr %start, align 8
+  %sub = sub i64 %place24, %start25
+  store i64 %sub, ptr %rest, align 8
+  %rest26 = load i64, ptr %rest, align 8
+  %two27 = load i64, ptr %two, align 8
+  %ge = icmp uge i64 %rest26, %two27
+  br i1 %ge, label %if.then28, label %if.merge29
 
-if.then29:                                        ; preds = %if.merge18
-  %start31 = load i64, ptr %start, align 4
-  %one32 = load i64, ptr %one, align 4
-  %add = add i64 %start31, %one32
-  store i64 %add, ptr %next, align 4
-  %start33 = load i64, ptr %start, align 4
-  %int_extend34 = zext i64 %start33 to i128
-  store i128 %int_extend34, ptr %wide_start, align 4
-  %wide_start35 = load i128, ptr %wide_start, align 4
-  %int_trunc36 = trunc i128 %wide_start35 to i64
-  store i64 %int_trunc36, ptr %position_start, align 4
-  %next37 = load i64, ptr %next, align 4
-  %int_extend38 = zext i64 %next37 to i128
-  store i128 %int_extend38, ptr %wide_next, align 4
-  %wide_next39 = load i128, ptr %wide_next, align 4
-  %int_trunc40 = trunc i128 %wide_next39 to i64
-  store i64 %int_trunc40, ptr %position_next, align 4
+if.then28:                                        ; preds = %if.merge17
+  %start30 = load i64, ptr %start, align 8
+  %one31 = load i64, ptr %one, align 8
+  %add = add i64 %start30, %one31
+  store i64 %add, ptr %next, align 8
+  %start32 = load i64, ptr %start, align 8
+  %int_extend33 = zext i64 %start32 to i128
+  store i128 %int_extend33, ptr %wide_start, align 16
+  %wide_start34 = load i128, ptr %wide_start, align 16
+  %int_trunc35 = trunc i128 %wide_start34 to i64
+  store i64 %int_trunc35, ptr %position_start, align 8
+  %next36 = load i64, ptr %next, align 8
+  %int_extend37 = zext i64 %next36 to i128
+  store i128 %int_extend37, ptr %wide_next, align 16
+  %wide_next38 = load i128, ptr %wide_next, align 16
+  %int_trunc39 = trunc i128 %wide_next38 to i64
+  store i64 %int_trunc39, ptr %position_next, align 8
   store i8 0, ptr %prefix_first, align 1
-  %data41 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place42 = load i32, ptr %data41, align 4
-  %position_start43 = load i64, ptr %position_start, align 4
-  %offset_base44 = inttoptr i32 %place42 to ptr
-  %offset45 = getelementptr inbounds i8, ptr %offset_base44, i64 %position_start43
-  %offset_address46 = ptrtoint ptr %offset45 to i32
-  %load_base47 = inttoptr i32 %offset_address46 to ptr
-  %load48 = load i8, ptr %load_base47, align 1
-  store i8 %load48, ptr %assignment_value49, align 1
-  %assignment_value50 = load i8, ptr %assignment_value49, align 1
-  store i8 %assignment_value50, ptr %prefix_first, align 1
+  %data40 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place41 = load ptr, ptr %data40, align 4
+  %position_start42 = load i64, ptr %position_start, align 8
+  %offset43 = getelementptr inbounds i8, ptr %place41, i64 %position_start42
+  %load44 = load i8, ptr %offset43, align 1
+  store i8 %load44, ptr %assignment_value45, align 1
+  %assignment_value46 = load i8, ptr %assignment_value45, align 1
+  store i8 %assignment_value46, ptr %prefix_first, align 1
   store i8 0, ptr %prefix_second, align 1
-  %data51 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place52 = load i32, ptr %data51, align 4
-  %position_next53 = load i64, ptr %position_next, align 4
-  %offset_base54 = inttoptr i32 %place52 to ptr
-  %offset55 = getelementptr inbounds i8, ptr %offset_base54, i64 %position_next53
-  %offset_address56 = ptrtoint ptr %offset55 to i32
-  %load_base57 = inttoptr i32 %offset_address56 to ptr
-  %load58 = load i8, ptr %load_base57, align 1
-  store i8 %load58, ptr %assignment_value59, align 1
-  %assignment_value60 = load i8, ptr %assignment_value59, align 1
-  store i8 %assignment_value60, ptr %prefix_second, align 1
-  %prefix_first61 = load i8, ptr %prefix_first, align 1
-  %prefix_second62 = load i8, ptr %prefix_second, align 1
-  %call63 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %prefix_first61, i8 %prefix_second62)
-  store i8 %call63, ptr %detected, align 1
-  %detected64 = load i8, ptr %detected, align 1
-  store i8 %detected64, ptr %assignment_value65, align 1
-  %assignment_value66 = load i8, ptr %assignment_value65, align 1
-  store i8 %assignment_value66, ptr %radix, align 1
-  %detected67 = load i8, ptr %detected, align 1
-  %ne = icmp ne i8 %detected67, 10
-  br i1 %ne, label %if.then68, label %if.merge69
+  %data47 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place48 = load ptr, ptr %data47, align 4
+  %position_next49 = load i64, ptr %position_next, align 8
+  %offset50 = getelementptr inbounds i8, ptr %place48, i64 %position_next49
+  %load51 = load i8, ptr %offset50, align 1
+  store i8 %load51, ptr %assignment_value52, align 1
+  %assignment_value53 = load i8, ptr %assignment_value52, align 1
+  store i8 %assignment_value53, ptr %prefix_second, align 1
+  %prefix_first54 = load i8, ptr %prefix_first, align 1
+  %prefix_second55 = load i8, ptr %prefix_second, align 1
+  %call56 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %prefix_first54, i8 %prefix_second55)
+  store i8 %call56, ptr %detected, align 1
+  %detected57 = load i8, ptr %detected, align 1
+  store i8 %detected57, ptr %assignment_value58, align 1
+  %assignment_value59 = load i8, ptr %assignment_value58, align 1
+  store i8 %assignment_value59, ptr %radix, align 1
+  %detected60 = load i8, ptr %detected, align 1
+  %ne = icmp ne i8 %detected60, 10
+  br i1 %ne, label %if.then61, label %if.merge62
 
-if.merge30:                                       ; preds = %if.merge69, %if.merge18
-  %data75 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place76 = load i32, ptr %data75, align 4
-  %start77 = load i64, ptr %start, align 4
-  %length78 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place79 = load i64, ptr %length78, align 4
-  %radix80 = load i8, ptr %radix, align 1
-  %call81 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f693132385f6e6567(i32 %place76, i64 %start77, i64 %place79, i8 %radix80)
-  %output = extractvalue { i128, i1 } %call81, 0
-  store i128 %output, ptr %magnitude, align 4
-  %output82 = extractvalue { i128, i1 } %call81, 1
-  store i1 %output82, ptr %valid, align 1
-  %magnitude83 = load i128, ptr %magnitude, align 4
-  %negative84 = load i1, ptr %negative, align 1
-  %call85 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f693136(i128 %magnitude83, i1 %negative84)
-  store i1 %call85, ptr %fits, align 1
-  %valid86 = load i1, ptr %valid, align 1
-  br i1 %valid86, label %short_circuit.rhs87, label %short_circuit.merge88
+if.merge29:                                       ; preds = %if.merge62, %if.merge17
+  %data68 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place69 = load ptr, ptr %data68, align 4
+  %start70 = load i64, ptr %start, align 8
+  %length71 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place72 = load i64, ptr %length71, align 8
+  %radix73 = load i8, ptr %radix, align 1
+  %call74 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f693132385f6e6567(ptr %place69, i64 %start70, i64 %place72, i8 %radix73)
+  %output = extractvalue { i128, i1 } %call74, 0
+  store i128 %output, ptr %magnitude, align 16
+  %output75 = extractvalue { i128, i1 } %call74, 1
+  store i1 %output75, ptr %valid, align 1
+  %magnitude76 = load i128, ptr %magnitude, align 16
+  %negative77 = load i1, ptr %negative, align 1
+  %call78 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f693136(i128 %magnitude76, i1 %negative77)
+  store i1 %call78, ptr %fits, align 1
+  %valid79 = load i1, ptr %valid, align 1
+  br i1 %valid79, label %short_circuit.rhs80, label %short_circuit.merge81
 
-if.then68:                                        ; preds = %if.then29
-  %start70 = load i64, ptr %start, align 4
-  %two71 = load i64, ptr %two, align 4
-  %add72 = add i64 %start70, %two71
-  store i64 %add72, ptr %assignment_value73, align 4
-  %assignment_value74 = load i64, ptr %assignment_value73, align 4
-  store i64 %assignment_value74, ptr %start, align 4
-  br label %if.merge69
+if.then61:                                        ; preds = %if.then28
+  %start63 = load i64, ptr %start, align 8
+  %two64 = load i64, ptr %two, align 8
+  %add65 = add i64 %start63, %two64
+  store i64 %add65, ptr %assignment_value66, align 8
+  %assignment_value67 = load i64, ptr %assignment_value66, align 8
+  store i64 %assignment_value67, ptr %start, align 8
+  br label %if.merge62
 
-if.merge69:                                       ; preds = %if.then68, %if.then29
-  br label %if.merge30
+if.merge62:                                       ; preds = %if.then61, %if.then28
+  br label %if.merge29
 
-short_circuit.rhs87:                              ; preds = %if.merge30
-  %fits89 = load i1, ptr %fits, align 1
-  br label %short_circuit.merge88
+short_circuit.rhs80:                              ; preds = %if.merge29
+  %fits82 = load i1, ptr %fits, align 1
+  br label %short_circuit.merge81
 
-short_circuit.merge88:                            ; preds = %short_circuit.rhs87, %if.merge30
-  %short_circuit90 = phi i1 [ false, %if.merge30 ], [ %fits89, %short_circuit.rhs87 ]
-  br i1 %short_circuit90, label %if.then91, label %if.merge92
+short_circuit.merge81:                            ; preds = %short_circuit.rhs80, %if.merge29
+  %short_circuit83 = phi i1 [ false, %if.merge29 ], [ %fits82, %short_circuit.rhs80 ]
+  br i1 %short_circuit83, label %if.then84, label %if.merge85
 
-if.then91:                                        ; preds = %short_circuit.merge88
-  %negative93 = load i1, ptr %negative, align 1
-  br i1 %negative93, label %if.then94, label %if.else95
+if.then84:                                        ; preds = %short_circuit.merge81
+  %negative86 = load i1, ptr %negative, align 1
+  br i1 %negative86, label %if.then87, label %if.else88
 
-if.merge92:                                       ; preds = %if.merge96, %short_circuit.merge88
+if.merge85:                                       ; preds = %if.merge89, %short_circuit.merge81
   br label %if.merge
 
-if.then94:                                        ; preds = %if.then91
-  %zero_wide97 = load i128, ptr %zero_wide, align 4
-  %magnitude98 = load i128, ptr %magnitude, align 4
-  %sub99 = sub i128 %zero_wide97, %magnitude98
-  store i128 %sub99, ptr %flipped, align 4
-  %flipped100 = load i128, ptr %flipped, align 4
-  %int_trunc101 = trunc i128 %flipped100 to i16
-  store i16 %int_trunc101, ptr %assignment_value102, align 2
-  %assignment_value103 = load i16, ptr %assignment_value102, align 2
-  store i16 %assignment_value103, ptr %out, align 2
-  br label %if.merge96
+if.then87:                                        ; preds = %if.then84
+  %zero_wide90 = load i128, ptr %zero_wide, align 16
+  %magnitude91 = load i128, ptr %magnitude, align 16
+  %sub92 = sub i128 %zero_wide90, %magnitude91
+  store i128 %sub92, ptr %flipped, align 16
+  %flipped93 = load i128, ptr %flipped, align 16
+  %int_trunc94 = trunc i128 %flipped93 to i16
+  store i16 %int_trunc94, ptr %assignment_value95, align 2
+  %assignment_value96 = load i16, ptr %assignment_value95, align 2
+  store i16 %assignment_value96, ptr %out, align 2
+  br label %if.merge89
 
-if.else95:                                        ; preds = %if.then91
-  %magnitude104 = load i128, ptr %magnitude, align 4
-  %int_trunc105 = trunc i128 %magnitude104 to i16
-  store i16 %int_trunc105, ptr %assignment_value106, align 2
-  %assignment_value107 = load i16, ptr %assignment_value106, align 2
-  store i16 %assignment_value107, ptr %out, align 2
-  br label %if.merge96
+if.else88:                                        ; preds = %if.then84
+  %magnitude97 = load i128, ptr %magnitude, align 16
+  %int_trunc98 = trunc i128 %magnitude97 to i16
+  store i16 %int_trunc98, ptr %assignment_value99, align 2
+  %assignment_value100 = load i16, ptr %assignment_value99, align 2
+  store i16 %assignment_value100, ptr %out, align 2
+  br label %if.merge89
 
-if.merge96:                                       ; preds = %if.else95, %if.then94
-  %address = ptrtoint ptr %out to i32
-  store i32 %address, ptr %assignment_value108, align 4
-  %assignment_value109 = load i32, ptr %assignment_value108, align 4
-  store i32 %assignment_value109, ptr %result, align 4
-  br label %if.merge92
+if.merge89:                                       ; preds = %if.else88, %if.then87
+  store ptr %out, ptr %assignment_value101, align 4
+  %assignment_value102 = load ptr, ptr %assignment_value101, align 4
+  store ptr %assignment_value102, ptr %result, align 4
+  br label %if.merge85
 
 return_result_null_0:                             ; preds = %if.merge
   br label %return_result_merge_2
@@ -4819,53 +4713,51 @@ return_result_copy_1:                             ; preds = %if.merge
   br i1 %allocation_failed, label %allocation_panic, label %allocation_continue
 
 return_result_merge_2:                            ; preds = %allocation_continue, %return_result_null_0
-  %return_result = phi i32 [ 0, %return_result_null_0 ], [ %return_result_address, %allocation_continue ]
-  ret i32 %return_result
+  %return_result = phi ptr [ null, %return_result_null_0 ], [ %allocation, %allocation_continue ]
+  ret ptr %return_result
 
 allocation_panic:                                 ; preds = %return_result_copy_1
   call void @__wosy_core_system_panic()
   unreachable
 
 allocation_continue:                              ; preds = %return_result_copy_1
-  %return_result_source = inttoptr i32 %result110 to ptr
-  %return_result_value = load i16, ptr %return_result_source, align 2
+  %return_result_value = load i16, ptr %result103, align 2
   store i16 %return_result_value, ptr %allocation, align 2
-  %return_result_address = ptrtoint ptr %allocation to i32
   br label %return_result_merge_2
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f693332(ptr %text) #0 {
+define ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f693332(ptr %text) #0 {
 entry:
-  %assignment_value108 = alloca i32, align 4
-  %assignment_value106 = alloca i32, align 4
-  %assignment_value102 = alloca i32, align 4
-  %flipped = alloca i128, align 8
+  %assignment_value101 = alloca ptr, align 4
+  %assignment_value99 = alloca i32, align 4
+  %assignment_value95 = alloca i32, align 4
+  %flipped = alloca i128, align 16
   %fits = alloca i1, align 1
   %valid = alloca i1, align 1
-  %magnitude = alloca i128, align 8
-  %assignment_value73 = alloca i64, align 8
-  %assignment_value65 = alloca i8, align 1
+  %magnitude = alloca i128, align 16
+  %assignment_value66 = alloca i64, align 8
+  %assignment_value58 = alloca i8, align 1
   %detected = alloca i8, align 1
-  %assignment_value59 = alloca i8, align 1
+  %assignment_value52 = alloca i8, align 1
   %prefix_second = alloca i8, align 1
-  %assignment_value49 = alloca i8, align 1
+  %assignment_value45 = alloca i8, align 1
   %prefix_first = alloca i8, align 1
   %position_next = alloca i64, align 8
-  %wide_next = alloca i128, align 8
+  %wide_next = alloca i128, align 16
   %position_start = alloca i64, align 8
-  %wide_start = alloca i128, align 8
+  %wide_start = alloca i128, align 16
   %next = alloca i64, align 8
   %rest = alloca i64, align 8
-  %assignment_value22 = alloca i64, align 8
-  %assignment_value19 = alloca i1, align 1
-  %assignment_value14 = alloca i8, align 1
+  %assignment_value21 = alloca i64, align 8
+  %assignment_value18 = alloca i1, align 1
+  %assignment_value13 = alloca i8, align 1
   %first = alloca i8, align 1
   %position_zero = alloca i64, align 8
-  %wide_zero = alloca i128, align 8
-  %assignment_value = alloca i32, align 4
-  %result = alloca i32, align 4
+  %wide_zero = alloca i128, align 16
+  %assignment_value = alloca ptr, align 4
+  %result = alloca ptr, align 4
   %out = alloca i32, align 4
-  %zero_wide = alloca i128, align 8
+  %zero_wide = alloca i128, align 16
   %negative = alloca i1, align 1
   %start = alloca i64, align 8
   %radix = alloca i8, align 1
@@ -4874,214 +4766,204 @@ entry:
   %zero = alloca i64, align 8
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  store i64 0, ptr %zero, align 4
-  store i64 1, ptr %one, align 4
-  store i64 2, ptr %two, align 4
+  store i64 0, ptr %zero, align 8
+  store i64 1, ptr %one, align 8
+  store i64 2, ptr %two, align 8
   store i8 10, ptr %radix, align 1
-  %zero2 = load i64, ptr %zero, align 4
-  store i64 %zero2, ptr %start, align 4
+  %zero2 = load i64, ptr %zero, align 8
+  store i64 %zero2, ptr %start, align 8
   store i1 false, ptr %negative, align 1
-  %zero3 = load i64, ptr %zero, align 4
+  %zero3 = load i64, ptr %zero, align 8
   %int_extend = zext i64 %zero3 to i128
-  store i128 %int_extend, ptr %zero_wide, align 4
+  store i128 %int_extend, ptr %zero_wide, align 16
   store i32 0, ptr %out, align 4
-  store i32 0, ptr %result, align 4
+  store ptr null, ptr %result, align 4
   %data = getelementptr inbounds i8, ptr %text1, i8 0
-  %place = load i32, ptr %data, align 4
-  %eq = icmp eq i32 %place, 0
-  br i1 %eq, label %short_circuit.merge, label %short_circuit.rhs
+  %place = load ptr, ptr %data, align 4
+  %pointer_cmp = icmp eq ptr %place, null
+  br i1 %pointer_cmp, label %short_circuit.merge, label %short_circuit.rhs
 
 short_circuit.rhs:                                ; preds = %entry
   %length = getelementptr inbounds i8, ptr %text1, i8 8
-  %place4 = load i64, ptr %length, align 4
-  %zero5 = load i64, ptr %zero, align 4
-  %eq6 = icmp eq i64 %place4, %zero5
+  %place4 = load i64, ptr %length, align 8
+  %zero5 = load i64, ptr %zero, align 8
+  %eq = icmp eq i64 %place4, %zero5
   br label %short_circuit.merge
 
 short_circuit.merge:                              ; preds = %short_circuit.rhs, %entry
-  %short_circuit = phi i1 [ true, %entry ], [ %eq6, %short_circuit.rhs ]
+  %short_circuit = phi i1 [ true, %entry ], [ %eq, %short_circuit.rhs ]
   br i1 %short_circuit, label %if.then, label %if.else
 
 if.then:                                          ; preds = %short_circuit.merge
-  store i32 0, ptr %assignment_value, align 4
-  %assignment_value7 = load i32, ptr %assignment_value, align 4
-  store i32 %assignment_value7, ptr %result, align 4
+  store ptr null, ptr %assignment_value, align 4
+  %assignment_value6 = load ptr, ptr %assignment_value, align 4
+  store ptr %assignment_value6, ptr %result, align 4
   br label %if.merge
 
 if.else:                                          ; preds = %short_circuit.merge
-  %zero8 = load i64, ptr %zero, align 4
-  %int_extend9 = zext i64 %zero8 to i128
-  store i128 %int_extend9, ptr %wide_zero, align 4
-  %wide_zero10 = load i128, ptr %wide_zero, align 4
-  %int_trunc = trunc i128 %wide_zero10 to i64
-  store i64 %int_trunc, ptr %position_zero, align 4
+  %zero7 = load i64, ptr %zero, align 8
+  %int_extend8 = zext i64 %zero7 to i128
+  store i128 %int_extend8, ptr %wide_zero, align 16
+  %wide_zero9 = load i128, ptr %wide_zero, align 16
+  %int_trunc = trunc i128 %wide_zero9 to i64
+  store i64 %int_trunc, ptr %position_zero, align 8
   store i8 0, ptr %first, align 1
-  %data11 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place12 = load i32, ptr %data11, align 4
-  %position_zero13 = load i64, ptr %position_zero, align 4
-  %offset_base = inttoptr i32 %place12 to ptr
-  %offset = getelementptr inbounds i8, ptr %offset_base, i64 %position_zero13
-  %offset_address = ptrtoint ptr %offset to i32
-  %load_base = inttoptr i32 %offset_address to ptr
-  %load = load i8, ptr %load_base, align 1
-  store i8 %load, ptr %assignment_value14, align 1
-  %assignment_value15 = load i8, ptr %assignment_value14, align 1
-  store i8 %assignment_value15, ptr %first, align 1
-  %first16 = load i8, ptr %first, align 1
-  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %first16)
-  br i1 %call, label %if.then17, label %if.merge18
+  %data10 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place11 = load ptr, ptr %data10, align 4
+  %position_zero12 = load i64, ptr %position_zero, align 8
+  %offset = getelementptr inbounds i8, ptr %place11, i64 %position_zero12
+  %load = load i8, ptr %offset, align 1
+  store i8 %load, ptr %assignment_value13, align 1
+  %assignment_value14 = load i8, ptr %assignment_value13, align 1
+  store i8 %assignment_value14, ptr %first, align 1
+  %first15 = load i8, ptr %first, align 1
+  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %first15)
+  br i1 %call, label %if.then16, label %if.merge17
 
-if.merge:                                         ; preds = %if.merge92, %if.then
-  %result110 = load i32, ptr %result, align 4
-  %return_result_is_null = icmp eq i32 %result110, 0
+if.merge:                                         ; preds = %if.merge85, %if.then
+  %result103 = load ptr, ptr %result, align 4
+  %return_result_is_null = icmp eq ptr %result103, null
   br i1 %return_result_is_null, label %return_result_null_0, label %return_result_copy_1
 
-if.then17:                                        ; preds = %if.else
-  store i1 true, ptr %assignment_value19, align 1
-  %assignment_value20 = load i1, ptr %assignment_value19, align 1
-  store i1 %assignment_value20, ptr %negative, align 1
-  %one21 = load i64, ptr %one, align 4
-  store i64 %one21, ptr %assignment_value22, align 4
-  %assignment_value23 = load i64, ptr %assignment_value22, align 4
-  store i64 %assignment_value23, ptr %start, align 4
-  br label %if.merge18
+if.then16:                                        ; preds = %if.else
+  store i1 true, ptr %assignment_value18, align 1
+  %assignment_value19 = load i1, ptr %assignment_value18, align 1
+  store i1 %assignment_value19, ptr %negative, align 1
+  %one20 = load i64, ptr %one, align 8
+  store i64 %one20, ptr %assignment_value21, align 8
+  %assignment_value22 = load i64, ptr %assignment_value21, align 8
+  store i64 %assignment_value22, ptr %start, align 8
+  br label %if.merge17
 
-if.merge18:                                       ; preds = %if.then17, %if.else
-  %length24 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place25 = load i64, ptr %length24, align 4
-  %start26 = load i64, ptr %start, align 4
-  %sub = sub i64 %place25, %start26
-  store i64 %sub, ptr %rest, align 4
-  %rest27 = load i64, ptr %rest, align 4
-  %two28 = load i64, ptr %two, align 4
-  %ge = icmp uge i64 %rest27, %two28
-  br i1 %ge, label %if.then29, label %if.merge30
+if.merge17:                                       ; preds = %if.then16, %if.else
+  %length23 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place24 = load i64, ptr %length23, align 8
+  %start25 = load i64, ptr %start, align 8
+  %sub = sub i64 %place24, %start25
+  store i64 %sub, ptr %rest, align 8
+  %rest26 = load i64, ptr %rest, align 8
+  %two27 = load i64, ptr %two, align 8
+  %ge = icmp uge i64 %rest26, %two27
+  br i1 %ge, label %if.then28, label %if.merge29
 
-if.then29:                                        ; preds = %if.merge18
-  %start31 = load i64, ptr %start, align 4
-  %one32 = load i64, ptr %one, align 4
-  %add = add i64 %start31, %one32
-  store i64 %add, ptr %next, align 4
-  %start33 = load i64, ptr %start, align 4
-  %int_extend34 = zext i64 %start33 to i128
-  store i128 %int_extend34, ptr %wide_start, align 4
-  %wide_start35 = load i128, ptr %wide_start, align 4
-  %int_trunc36 = trunc i128 %wide_start35 to i64
-  store i64 %int_trunc36, ptr %position_start, align 4
-  %next37 = load i64, ptr %next, align 4
-  %int_extend38 = zext i64 %next37 to i128
-  store i128 %int_extend38, ptr %wide_next, align 4
-  %wide_next39 = load i128, ptr %wide_next, align 4
-  %int_trunc40 = trunc i128 %wide_next39 to i64
-  store i64 %int_trunc40, ptr %position_next, align 4
+if.then28:                                        ; preds = %if.merge17
+  %start30 = load i64, ptr %start, align 8
+  %one31 = load i64, ptr %one, align 8
+  %add = add i64 %start30, %one31
+  store i64 %add, ptr %next, align 8
+  %start32 = load i64, ptr %start, align 8
+  %int_extend33 = zext i64 %start32 to i128
+  store i128 %int_extend33, ptr %wide_start, align 16
+  %wide_start34 = load i128, ptr %wide_start, align 16
+  %int_trunc35 = trunc i128 %wide_start34 to i64
+  store i64 %int_trunc35, ptr %position_start, align 8
+  %next36 = load i64, ptr %next, align 8
+  %int_extend37 = zext i64 %next36 to i128
+  store i128 %int_extend37, ptr %wide_next, align 16
+  %wide_next38 = load i128, ptr %wide_next, align 16
+  %int_trunc39 = trunc i128 %wide_next38 to i64
+  store i64 %int_trunc39, ptr %position_next, align 8
   store i8 0, ptr %prefix_first, align 1
-  %data41 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place42 = load i32, ptr %data41, align 4
-  %position_start43 = load i64, ptr %position_start, align 4
-  %offset_base44 = inttoptr i32 %place42 to ptr
-  %offset45 = getelementptr inbounds i8, ptr %offset_base44, i64 %position_start43
-  %offset_address46 = ptrtoint ptr %offset45 to i32
-  %load_base47 = inttoptr i32 %offset_address46 to ptr
-  %load48 = load i8, ptr %load_base47, align 1
-  store i8 %load48, ptr %assignment_value49, align 1
-  %assignment_value50 = load i8, ptr %assignment_value49, align 1
-  store i8 %assignment_value50, ptr %prefix_first, align 1
+  %data40 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place41 = load ptr, ptr %data40, align 4
+  %position_start42 = load i64, ptr %position_start, align 8
+  %offset43 = getelementptr inbounds i8, ptr %place41, i64 %position_start42
+  %load44 = load i8, ptr %offset43, align 1
+  store i8 %load44, ptr %assignment_value45, align 1
+  %assignment_value46 = load i8, ptr %assignment_value45, align 1
+  store i8 %assignment_value46, ptr %prefix_first, align 1
   store i8 0, ptr %prefix_second, align 1
-  %data51 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place52 = load i32, ptr %data51, align 4
-  %position_next53 = load i64, ptr %position_next, align 4
-  %offset_base54 = inttoptr i32 %place52 to ptr
-  %offset55 = getelementptr inbounds i8, ptr %offset_base54, i64 %position_next53
-  %offset_address56 = ptrtoint ptr %offset55 to i32
-  %load_base57 = inttoptr i32 %offset_address56 to ptr
-  %load58 = load i8, ptr %load_base57, align 1
-  store i8 %load58, ptr %assignment_value59, align 1
-  %assignment_value60 = load i8, ptr %assignment_value59, align 1
-  store i8 %assignment_value60, ptr %prefix_second, align 1
-  %prefix_first61 = load i8, ptr %prefix_first, align 1
-  %prefix_second62 = load i8, ptr %prefix_second, align 1
-  %call63 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %prefix_first61, i8 %prefix_second62)
-  store i8 %call63, ptr %detected, align 1
-  %detected64 = load i8, ptr %detected, align 1
-  store i8 %detected64, ptr %assignment_value65, align 1
-  %assignment_value66 = load i8, ptr %assignment_value65, align 1
-  store i8 %assignment_value66, ptr %radix, align 1
-  %detected67 = load i8, ptr %detected, align 1
-  %ne = icmp ne i8 %detected67, 10
-  br i1 %ne, label %if.then68, label %if.merge69
+  %data47 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place48 = load ptr, ptr %data47, align 4
+  %position_next49 = load i64, ptr %position_next, align 8
+  %offset50 = getelementptr inbounds i8, ptr %place48, i64 %position_next49
+  %load51 = load i8, ptr %offset50, align 1
+  store i8 %load51, ptr %assignment_value52, align 1
+  %assignment_value53 = load i8, ptr %assignment_value52, align 1
+  store i8 %assignment_value53, ptr %prefix_second, align 1
+  %prefix_first54 = load i8, ptr %prefix_first, align 1
+  %prefix_second55 = load i8, ptr %prefix_second, align 1
+  %call56 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %prefix_first54, i8 %prefix_second55)
+  store i8 %call56, ptr %detected, align 1
+  %detected57 = load i8, ptr %detected, align 1
+  store i8 %detected57, ptr %assignment_value58, align 1
+  %assignment_value59 = load i8, ptr %assignment_value58, align 1
+  store i8 %assignment_value59, ptr %radix, align 1
+  %detected60 = load i8, ptr %detected, align 1
+  %ne = icmp ne i8 %detected60, 10
+  br i1 %ne, label %if.then61, label %if.merge62
 
-if.merge30:                                       ; preds = %if.merge69, %if.merge18
-  %data75 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place76 = load i32, ptr %data75, align 4
-  %start77 = load i64, ptr %start, align 4
-  %length78 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place79 = load i64, ptr %length78, align 4
-  %radix80 = load i8, ptr %radix, align 1
-  %call81 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f693132385f6e6567(i32 %place76, i64 %start77, i64 %place79, i8 %radix80)
-  %output = extractvalue { i128, i1 } %call81, 0
-  store i128 %output, ptr %magnitude, align 4
-  %output82 = extractvalue { i128, i1 } %call81, 1
-  store i1 %output82, ptr %valid, align 1
-  %magnitude83 = load i128, ptr %magnitude, align 4
-  %negative84 = load i1, ptr %negative, align 1
-  %call85 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f693332(i128 %magnitude83, i1 %negative84)
-  store i1 %call85, ptr %fits, align 1
-  %valid86 = load i1, ptr %valid, align 1
-  br i1 %valid86, label %short_circuit.rhs87, label %short_circuit.merge88
+if.merge29:                                       ; preds = %if.merge62, %if.merge17
+  %data68 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place69 = load ptr, ptr %data68, align 4
+  %start70 = load i64, ptr %start, align 8
+  %length71 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place72 = load i64, ptr %length71, align 8
+  %radix73 = load i8, ptr %radix, align 1
+  %call74 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f693132385f6e6567(ptr %place69, i64 %start70, i64 %place72, i8 %radix73)
+  %output = extractvalue { i128, i1 } %call74, 0
+  store i128 %output, ptr %magnitude, align 16
+  %output75 = extractvalue { i128, i1 } %call74, 1
+  store i1 %output75, ptr %valid, align 1
+  %magnitude76 = load i128, ptr %magnitude, align 16
+  %negative77 = load i1, ptr %negative, align 1
+  %call78 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f693332(i128 %magnitude76, i1 %negative77)
+  store i1 %call78, ptr %fits, align 1
+  %valid79 = load i1, ptr %valid, align 1
+  br i1 %valid79, label %short_circuit.rhs80, label %short_circuit.merge81
 
-if.then68:                                        ; preds = %if.then29
-  %start70 = load i64, ptr %start, align 4
-  %two71 = load i64, ptr %two, align 4
-  %add72 = add i64 %start70, %two71
-  store i64 %add72, ptr %assignment_value73, align 4
-  %assignment_value74 = load i64, ptr %assignment_value73, align 4
-  store i64 %assignment_value74, ptr %start, align 4
-  br label %if.merge69
+if.then61:                                        ; preds = %if.then28
+  %start63 = load i64, ptr %start, align 8
+  %two64 = load i64, ptr %two, align 8
+  %add65 = add i64 %start63, %two64
+  store i64 %add65, ptr %assignment_value66, align 8
+  %assignment_value67 = load i64, ptr %assignment_value66, align 8
+  store i64 %assignment_value67, ptr %start, align 8
+  br label %if.merge62
 
-if.merge69:                                       ; preds = %if.then68, %if.then29
-  br label %if.merge30
+if.merge62:                                       ; preds = %if.then61, %if.then28
+  br label %if.merge29
 
-short_circuit.rhs87:                              ; preds = %if.merge30
-  %fits89 = load i1, ptr %fits, align 1
-  br label %short_circuit.merge88
+short_circuit.rhs80:                              ; preds = %if.merge29
+  %fits82 = load i1, ptr %fits, align 1
+  br label %short_circuit.merge81
 
-short_circuit.merge88:                            ; preds = %short_circuit.rhs87, %if.merge30
-  %short_circuit90 = phi i1 [ false, %if.merge30 ], [ %fits89, %short_circuit.rhs87 ]
-  br i1 %short_circuit90, label %if.then91, label %if.merge92
+short_circuit.merge81:                            ; preds = %short_circuit.rhs80, %if.merge29
+  %short_circuit83 = phi i1 [ false, %if.merge29 ], [ %fits82, %short_circuit.rhs80 ]
+  br i1 %short_circuit83, label %if.then84, label %if.merge85
 
-if.then91:                                        ; preds = %short_circuit.merge88
-  %negative93 = load i1, ptr %negative, align 1
-  br i1 %negative93, label %if.then94, label %if.else95
+if.then84:                                        ; preds = %short_circuit.merge81
+  %negative86 = load i1, ptr %negative, align 1
+  br i1 %negative86, label %if.then87, label %if.else88
 
-if.merge92:                                       ; preds = %if.merge96, %short_circuit.merge88
+if.merge85:                                       ; preds = %if.merge89, %short_circuit.merge81
   br label %if.merge
 
-if.then94:                                        ; preds = %if.then91
-  %zero_wide97 = load i128, ptr %zero_wide, align 4
-  %magnitude98 = load i128, ptr %magnitude, align 4
-  %sub99 = sub i128 %zero_wide97, %magnitude98
-  store i128 %sub99, ptr %flipped, align 4
-  %flipped100 = load i128, ptr %flipped, align 4
-  %int_trunc101 = trunc i128 %flipped100 to i32
-  store i32 %int_trunc101, ptr %assignment_value102, align 4
-  %assignment_value103 = load i32, ptr %assignment_value102, align 4
-  store i32 %assignment_value103, ptr %out, align 4
-  br label %if.merge96
+if.then87:                                        ; preds = %if.then84
+  %zero_wide90 = load i128, ptr %zero_wide, align 16
+  %magnitude91 = load i128, ptr %magnitude, align 16
+  %sub92 = sub i128 %zero_wide90, %magnitude91
+  store i128 %sub92, ptr %flipped, align 16
+  %flipped93 = load i128, ptr %flipped, align 16
+  %int_trunc94 = trunc i128 %flipped93 to i32
+  store i32 %int_trunc94, ptr %assignment_value95, align 4
+  %assignment_value96 = load i32, ptr %assignment_value95, align 4
+  store i32 %assignment_value96, ptr %out, align 4
+  br label %if.merge89
 
-if.else95:                                        ; preds = %if.then91
-  %magnitude104 = load i128, ptr %magnitude, align 4
-  %int_trunc105 = trunc i128 %magnitude104 to i32
-  store i32 %int_trunc105, ptr %assignment_value106, align 4
-  %assignment_value107 = load i32, ptr %assignment_value106, align 4
-  store i32 %assignment_value107, ptr %out, align 4
-  br label %if.merge96
+if.else88:                                        ; preds = %if.then84
+  %magnitude97 = load i128, ptr %magnitude, align 16
+  %int_trunc98 = trunc i128 %magnitude97 to i32
+  store i32 %int_trunc98, ptr %assignment_value99, align 4
+  %assignment_value100 = load i32, ptr %assignment_value99, align 4
+  store i32 %assignment_value100, ptr %out, align 4
+  br label %if.merge89
 
-if.merge96:                                       ; preds = %if.else95, %if.then94
-  %address = ptrtoint ptr %out to i32
-  store i32 %address, ptr %assignment_value108, align 4
-  %assignment_value109 = load i32, ptr %assignment_value108, align 4
-  store i32 %assignment_value109, ptr %result, align 4
-  br label %if.merge92
+if.merge89:                                       ; preds = %if.else88, %if.then87
+  store ptr %out, ptr %assignment_value101, align 4
+  %assignment_value102 = load ptr, ptr %assignment_value101, align 4
+  store ptr %assignment_value102, ptr %result, align 4
+  br label %if.merge85
 
 return_result_null_0:                             ; preds = %if.merge
   br label %return_result_merge_2
@@ -5092,53 +4974,51 @@ return_result_copy_1:                             ; preds = %if.merge
   br i1 %allocation_failed, label %allocation_panic, label %allocation_continue
 
 return_result_merge_2:                            ; preds = %allocation_continue, %return_result_null_0
-  %return_result = phi i32 [ 0, %return_result_null_0 ], [ %return_result_address, %allocation_continue ]
-  ret i32 %return_result
+  %return_result = phi ptr [ null, %return_result_null_0 ], [ %allocation, %allocation_continue ]
+  ret ptr %return_result
 
 allocation_panic:                                 ; preds = %return_result_copy_1
   call void @__wosy_core_system_panic()
   unreachable
 
 allocation_continue:                              ; preds = %return_result_copy_1
-  %return_result_source = inttoptr i32 %result110 to ptr
-  %return_result_value = load i32, ptr %return_result_source, align 4
+  %return_result_value = load i32, ptr %result103, align 4
   store i32 %return_result_value, ptr %allocation, align 4
-  %return_result_address = ptrtoint ptr %allocation to i32
   br label %return_result_merge_2
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f693634(ptr %text) #0 {
+define ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f693634(ptr %text) #0 {
 entry:
-  %assignment_value108 = alloca i32, align 4
-  %assignment_value106 = alloca i64, align 8
-  %assignment_value102 = alloca i64, align 8
-  %flipped = alloca i128, align 8
+  %assignment_value101 = alloca ptr, align 4
+  %assignment_value99 = alloca i64, align 8
+  %assignment_value95 = alloca i64, align 8
+  %flipped = alloca i128, align 16
   %fits = alloca i1, align 1
   %valid = alloca i1, align 1
-  %magnitude = alloca i128, align 8
-  %assignment_value73 = alloca i64, align 8
-  %assignment_value65 = alloca i8, align 1
+  %magnitude = alloca i128, align 16
+  %assignment_value66 = alloca i64, align 8
+  %assignment_value58 = alloca i8, align 1
   %detected = alloca i8, align 1
-  %assignment_value59 = alloca i8, align 1
+  %assignment_value52 = alloca i8, align 1
   %prefix_second = alloca i8, align 1
-  %assignment_value49 = alloca i8, align 1
+  %assignment_value45 = alloca i8, align 1
   %prefix_first = alloca i8, align 1
   %position_next = alloca i64, align 8
-  %wide_next = alloca i128, align 8
+  %wide_next = alloca i128, align 16
   %position_start = alloca i64, align 8
-  %wide_start = alloca i128, align 8
+  %wide_start = alloca i128, align 16
   %next = alloca i64, align 8
   %rest = alloca i64, align 8
-  %assignment_value22 = alloca i64, align 8
-  %assignment_value19 = alloca i1, align 1
-  %assignment_value14 = alloca i8, align 1
+  %assignment_value21 = alloca i64, align 8
+  %assignment_value18 = alloca i1, align 1
+  %assignment_value13 = alloca i8, align 1
   %first = alloca i8, align 1
   %position_zero = alloca i64, align 8
-  %wide_zero = alloca i128, align 8
-  %assignment_value = alloca i32, align 4
-  %result = alloca i32, align 4
+  %wide_zero = alloca i128, align 16
+  %assignment_value = alloca ptr, align 4
+  %result = alloca ptr, align 4
   %out = alloca i64, align 8
-  %zero_wide = alloca i128, align 8
+  %zero_wide = alloca i128, align 16
   %negative = alloca i1, align 1
   %start = alloca i64, align 8
   %radix = alloca i8, align 1
@@ -5147,214 +5027,204 @@ entry:
   %zero = alloca i64, align 8
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  store i64 0, ptr %zero, align 4
-  store i64 1, ptr %one, align 4
-  store i64 2, ptr %two, align 4
+  store i64 0, ptr %zero, align 8
+  store i64 1, ptr %one, align 8
+  store i64 2, ptr %two, align 8
   store i8 10, ptr %radix, align 1
-  %zero2 = load i64, ptr %zero, align 4
-  store i64 %zero2, ptr %start, align 4
+  %zero2 = load i64, ptr %zero, align 8
+  store i64 %zero2, ptr %start, align 8
   store i1 false, ptr %negative, align 1
-  %zero3 = load i64, ptr %zero, align 4
+  %zero3 = load i64, ptr %zero, align 8
   %int_extend = zext i64 %zero3 to i128
-  store i128 %int_extend, ptr %zero_wide, align 4
-  store i64 0, ptr %out, align 4
-  store i32 0, ptr %result, align 4
+  store i128 %int_extend, ptr %zero_wide, align 16
+  store i64 0, ptr %out, align 8
+  store ptr null, ptr %result, align 4
   %data = getelementptr inbounds i8, ptr %text1, i8 0
-  %place = load i32, ptr %data, align 4
-  %eq = icmp eq i32 %place, 0
-  br i1 %eq, label %short_circuit.merge, label %short_circuit.rhs
+  %place = load ptr, ptr %data, align 4
+  %pointer_cmp = icmp eq ptr %place, null
+  br i1 %pointer_cmp, label %short_circuit.merge, label %short_circuit.rhs
 
 short_circuit.rhs:                                ; preds = %entry
   %length = getelementptr inbounds i8, ptr %text1, i8 8
-  %place4 = load i64, ptr %length, align 4
-  %zero5 = load i64, ptr %zero, align 4
-  %eq6 = icmp eq i64 %place4, %zero5
+  %place4 = load i64, ptr %length, align 8
+  %zero5 = load i64, ptr %zero, align 8
+  %eq = icmp eq i64 %place4, %zero5
   br label %short_circuit.merge
 
 short_circuit.merge:                              ; preds = %short_circuit.rhs, %entry
-  %short_circuit = phi i1 [ true, %entry ], [ %eq6, %short_circuit.rhs ]
+  %short_circuit = phi i1 [ true, %entry ], [ %eq, %short_circuit.rhs ]
   br i1 %short_circuit, label %if.then, label %if.else
 
 if.then:                                          ; preds = %short_circuit.merge
-  store i32 0, ptr %assignment_value, align 4
-  %assignment_value7 = load i32, ptr %assignment_value, align 4
-  store i32 %assignment_value7, ptr %result, align 4
+  store ptr null, ptr %assignment_value, align 4
+  %assignment_value6 = load ptr, ptr %assignment_value, align 4
+  store ptr %assignment_value6, ptr %result, align 4
   br label %if.merge
 
 if.else:                                          ; preds = %short_circuit.merge
-  %zero8 = load i64, ptr %zero, align 4
-  %int_extend9 = zext i64 %zero8 to i128
-  store i128 %int_extend9, ptr %wide_zero, align 4
-  %wide_zero10 = load i128, ptr %wide_zero, align 4
-  %int_trunc = trunc i128 %wide_zero10 to i64
-  store i64 %int_trunc, ptr %position_zero, align 4
+  %zero7 = load i64, ptr %zero, align 8
+  %int_extend8 = zext i64 %zero7 to i128
+  store i128 %int_extend8, ptr %wide_zero, align 16
+  %wide_zero9 = load i128, ptr %wide_zero, align 16
+  %int_trunc = trunc i128 %wide_zero9 to i64
+  store i64 %int_trunc, ptr %position_zero, align 8
   store i8 0, ptr %first, align 1
-  %data11 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place12 = load i32, ptr %data11, align 4
-  %position_zero13 = load i64, ptr %position_zero, align 4
-  %offset_base = inttoptr i32 %place12 to ptr
-  %offset = getelementptr inbounds i8, ptr %offset_base, i64 %position_zero13
-  %offset_address = ptrtoint ptr %offset to i32
-  %load_base = inttoptr i32 %offset_address to ptr
-  %load = load i8, ptr %load_base, align 1
-  store i8 %load, ptr %assignment_value14, align 1
-  %assignment_value15 = load i8, ptr %assignment_value14, align 1
-  store i8 %assignment_value15, ptr %first, align 1
-  %first16 = load i8, ptr %first, align 1
-  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %first16)
-  br i1 %call, label %if.then17, label %if.merge18
+  %data10 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place11 = load ptr, ptr %data10, align 4
+  %position_zero12 = load i64, ptr %position_zero, align 8
+  %offset = getelementptr inbounds i8, ptr %place11, i64 %position_zero12
+  %load = load i8, ptr %offset, align 1
+  store i8 %load, ptr %assignment_value13, align 1
+  %assignment_value14 = load i8, ptr %assignment_value13, align 1
+  store i8 %assignment_value14, ptr %first, align 1
+  %first15 = load i8, ptr %first, align 1
+  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %first15)
+  br i1 %call, label %if.then16, label %if.merge17
 
-if.merge:                                         ; preds = %if.merge92, %if.then
-  %result110 = load i32, ptr %result, align 4
-  %return_result_is_null = icmp eq i32 %result110, 0
+if.merge:                                         ; preds = %if.merge85, %if.then
+  %result103 = load ptr, ptr %result, align 4
+  %return_result_is_null = icmp eq ptr %result103, null
   br i1 %return_result_is_null, label %return_result_null_0, label %return_result_copy_1
 
-if.then17:                                        ; preds = %if.else
-  store i1 true, ptr %assignment_value19, align 1
-  %assignment_value20 = load i1, ptr %assignment_value19, align 1
-  store i1 %assignment_value20, ptr %negative, align 1
-  %one21 = load i64, ptr %one, align 4
-  store i64 %one21, ptr %assignment_value22, align 4
-  %assignment_value23 = load i64, ptr %assignment_value22, align 4
-  store i64 %assignment_value23, ptr %start, align 4
-  br label %if.merge18
+if.then16:                                        ; preds = %if.else
+  store i1 true, ptr %assignment_value18, align 1
+  %assignment_value19 = load i1, ptr %assignment_value18, align 1
+  store i1 %assignment_value19, ptr %negative, align 1
+  %one20 = load i64, ptr %one, align 8
+  store i64 %one20, ptr %assignment_value21, align 8
+  %assignment_value22 = load i64, ptr %assignment_value21, align 8
+  store i64 %assignment_value22, ptr %start, align 8
+  br label %if.merge17
 
-if.merge18:                                       ; preds = %if.then17, %if.else
-  %length24 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place25 = load i64, ptr %length24, align 4
-  %start26 = load i64, ptr %start, align 4
-  %sub = sub i64 %place25, %start26
-  store i64 %sub, ptr %rest, align 4
-  %rest27 = load i64, ptr %rest, align 4
-  %two28 = load i64, ptr %two, align 4
-  %ge = icmp uge i64 %rest27, %two28
-  br i1 %ge, label %if.then29, label %if.merge30
+if.merge17:                                       ; preds = %if.then16, %if.else
+  %length23 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place24 = load i64, ptr %length23, align 8
+  %start25 = load i64, ptr %start, align 8
+  %sub = sub i64 %place24, %start25
+  store i64 %sub, ptr %rest, align 8
+  %rest26 = load i64, ptr %rest, align 8
+  %two27 = load i64, ptr %two, align 8
+  %ge = icmp uge i64 %rest26, %two27
+  br i1 %ge, label %if.then28, label %if.merge29
 
-if.then29:                                        ; preds = %if.merge18
-  %start31 = load i64, ptr %start, align 4
-  %one32 = load i64, ptr %one, align 4
-  %add = add i64 %start31, %one32
-  store i64 %add, ptr %next, align 4
-  %start33 = load i64, ptr %start, align 4
-  %int_extend34 = zext i64 %start33 to i128
-  store i128 %int_extend34, ptr %wide_start, align 4
-  %wide_start35 = load i128, ptr %wide_start, align 4
-  %int_trunc36 = trunc i128 %wide_start35 to i64
-  store i64 %int_trunc36, ptr %position_start, align 4
-  %next37 = load i64, ptr %next, align 4
-  %int_extend38 = zext i64 %next37 to i128
-  store i128 %int_extend38, ptr %wide_next, align 4
-  %wide_next39 = load i128, ptr %wide_next, align 4
-  %int_trunc40 = trunc i128 %wide_next39 to i64
-  store i64 %int_trunc40, ptr %position_next, align 4
+if.then28:                                        ; preds = %if.merge17
+  %start30 = load i64, ptr %start, align 8
+  %one31 = load i64, ptr %one, align 8
+  %add = add i64 %start30, %one31
+  store i64 %add, ptr %next, align 8
+  %start32 = load i64, ptr %start, align 8
+  %int_extend33 = zext i64 %start32 to i128
+  store i128 %int_extend33, ptr %wide_start, align 16
+  %wide_start34 = load i128, ptr %wide_start, align 16
+  %int_trunc35 = trunc i128 %wide_start34 to i64
+  store i64 %int_trunc35, ptr %position_start, align 8
+  %next36 = load i64, ptr %next, align 8
+  %int_extend37 = zext i64 %next36 to i128
+  store i128 %int_extend37, ptr %wide_next, align 16
+  %wide_next38 = load i128, ptr %wide_next, align 16
+  %int_trunc39 = trunc i128 %wide_next38 to i64
+  store i64 %int_trunc39, ptr %position_next, align 8
   store i8 0, ptr %prefix_first, align 1
-  %data41 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place42 = load i32, ptr %data41, align 4
-  %position_start43 = load i64, ptr %position_start, align 4
-  %offset_base44 = inttoptr i32 %place42 to ptr
-  %offset45 = getelementptr inbounds i8, ptr %offset_base44, i64 %position_start43
-  %offset_address46 = ptrtoint ptr %offset45 to i32
-  %load_base47 = inttoptr i32 %offset_address46 to ptr
-  %load48 = load i8, ptr %load_base47, align 1
-  store i8 %load48, ptr %assignment_value49, align 1
-  %assignment_value50 = load i8, ptr %assignment_value49, align 1
-  store i8 %assignment_value50, ptr %prefix_first, align 1
+  %data40 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place41 = load ptr, ptr %data40, align 4
+  %position_start42 = load i64, ptr %position_start, align 8
+  %offset43 = getelementptr inbounds i8, ptr %place41, i64 %position_start42
+  %load44 = load i8, ptr %offset43, align 1
+  store i8 %load44, ptr %assignment_value45, align 1
+  %assignment_value46 = load i8, ptr %assignment_value45, align 1
+  store i8 %assignment_value46, ptr %prefix_first, align 1
   store i8 0, ptr %prefix_second, align 1
-  %data51 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place52 = load i32, ptr %data51, align 4
-  %position_next53 = load i64, ptr %position_next, align 4
-  %offset_base54 = inttoptr i32 %place52 to ptr
-  %offset55 = getelementptr inbounds i8, ptr %offset_base54, i64 %position_next53
-  %offset_address56 = ptrtoint ptr %offset55 to i32
-  %load_base57 = inttoptr i32 %offset_address56 to ptr
-  %load58 = load i8, ptr %load_base57, align 1
-  store i8 %load58, ptr %assignment_value59, align 1
-  %assignment_value60 = load i8, ptr %assignment_value59, align 1
-  store i8 %assignment_value60, ptr %prefix_second, align 1
-  %prefix_first61 = load i8, ptr %prefix_first, align 1
-  %prefix_second62 = load i8, ptr %prefix_second, align 1
-  %call63 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %prefix_first61, i8 %prefix_second62)
-  store i8 %call63, ptr %detected, align 1
-  %detected64 = load i8, ptr %detected, align 1
-  store i8 %detected64, ptr %assignment_value65, align 1
-  %assignment_value66 = load i8, ptr %assignment_value65, align 1
-  store i8 %assignment_value66, ptr %radix, align 1
-  %detected67 = load i8, ptr %detected, align 1
-  %ne = icmp ne i8 %detected67, 10
-  br i1 %ne, label %if.then68, label %if.merge69
+  %data47 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place48 = load ptr, ptr %data47, align 4
+  %position_next49 = load i64, ptr %position_next, align 8
+  %offset50 = getelementptr inbounds i8, ptr %place48, i64 %position_next49
+  %load51 = load i8, ptr %offset50, align 1
+  store i8 %load51, ptr %assignment_value52, align 1
+  %assignment_value53 = load i8, ptr %assignment_value52, align 1
+  store i8 %assignment_value53, ptr %prefix_second, align 1
+  %prefix_first54 = load i8, ptr %prefix_first, align 1
+  %prefix_second55 = load i8, ptr %prefix_second, align 1
+  %call56 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %prefix_first54, i8 %prefix_second55)
+  store i8 %call56, ptr %detected, align 1
+  %detected57 = load i8, ptr %detected, align 1
+  store i8 %detected57, ptr %assignment_value58, align 1
+  %assignment_value59 = load i8, ptr %assignment_value58, align 1
+  store i8 %assignment_value59, ptr %radix, align 1
+  %detected60 = load i8, ptr %detected, align 1
+  %ne = icmp ne i8 %detected60, 10
+  br i1 %ne, label %if.then61, label %if.merge62
 
-if.merge30:                                       ; preds = %if.merge69, %if.merge18
-  %data75 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place76 = load i32, ptr %data75, align 4
-  %start77 = load i64, ptr %start, align 4
-  %length78 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place79 = load i64, ptr %length78, align 4
-  %radix80 = load i8, ptr %radix, align 1
-  %call81 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f693132385f6e6567(i32 %place76, i64 %start77, i64 %place79, i8 %radix80)
-  %output = extractvalue { i128, i1 } %call81, 0
-  store i128 %output, ptr %magnitude, align 4
-  %output82 = extractvalue { i128, i1 } %call81, 1
-  store i1 %output82, ptr %valid, align 1
-  %magnitude83 = load i128, ptr %magnitude, align 4
-  %negative84 = load i1, ptr %negative, align 1
-  %call85 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f693634(i128 %magnitude83, i1 %negative84)
-  store i1 %call85, ptr %fits, align 1
-  %valid86 = load i1, ptr %valid, align 1
-  br i1 %valid86, label %short_circuit.rhs87, label %short_circuit.merge88
+if.merge29:                                       ; preds = %if.merge62, %if.merge17
+  %data68 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place69 = load ptr, ptr %data68, align 4
+  %start70 = load i64, ptr %start, align 8
+  %length71 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place72 = load i64, ptr %length71, align 8
+  %radix73 = load i8, ptr %radix, align 1
+  %call74 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f693132385f6e6567(ptr %place69, i64 %start70, i64 %place72, i8 %radix73)
+  %output = extractvalue { i128, i1 } %call74, 0
+  store i128 %output, ptr %magnitude, align 16
+  %output75 = extractvalue { i128, i1 } %call74, 1
+  store i1 %output75, ptr %valid, align 1
+  %magnitude76 = load i128, ptr %magnitude, align 16
+  %negative77 = load i1, ptr %negative, align 1
+  %call78 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f693634(i128 %magnitude76, i1 %negative77)
+  store i1 %call78, ptr %fits, align 1
+  %valid79 = load i1, ptr %valid, align 1
+  br i1 %valid79, label %short_circuit.rhs80, label %short_circuit.merge81
 
-if.then68:                                        ; preds = %if.then29
-  %start70 = load i64, ptr %start, align 4
-  %two71 = load i64, ptr %two, align 4
-  %add72 = add i64 %start70, %two71
-  store i64 %add72, ptr %assignment_value73, align 4
-  %assignment_value74 = load i64, ptr %assignment_value73, align 4
-  store i64 %assignment_value74, ptr %start, align 4
-  br label %if.merge69
+if.then61:                                        ; preds = %if.then28
+  %start63 = load i64, ptr %start, align 8
+  %two64 = load i64, ptr %two, align 8
+  %add65 = add i64 %start63, %two64
+  store i64 %add65, ptr %assignment_value66, align 8
+  %assignment_value67 = load i64, ptr %assignment_value66, align 8
+  store i64 %assignment_value67, ptr %start, align 8
+  br label %if.merge62
 
-if.merge69:                                       ; preds = %if.then68, %if.then29
-  br label %if.merge30
+if.merge62:                                       ; preds = %if.then61, %if.then28
+  br label %if.merge29
 
-short_circuit.rhs87:                              ; preds = %if.merge30
-  %fits89 = load i1, ptr %fits, align 1
-  br label %short_circuit.merge88
+short_circuit.rhs80:                              ; preds = %if.merge29
+  %fits82 = load i1, ptr %fits, align 1
+  br label %short_circuit.merge81
 
-short_circuit.merge88:                            ; preds = %short_circuit.rhs87, %if.merge30
-  %short_circuit90 = phi i1 [ false, %if.merge30 ], [ %fits89, %short_circuit.rhs87 ]
-  br i1 %short_circuit90, label %if.then91, label %if.merge92
+short_circuit.merge81:                            ; preds = %short_circuit.rhs80, %if.merge29
+  %short_circuit83 = phi i1 [ false, %if.merge29 ], [ %fits82, %short_circuit.rhs80 ]
+  br i1 %short_circuit83, label %if.then84, label %if.merge85
 
-if.then91:                                        ; preds = %short_circuit.merge88
-  %negative93 = load i1, ptr %negative, align 1
-  br i1 %negative93, label %if.then94, label %if.else95
+if.then84:                                        ; preds = %short_circuit.merge81
+  %negative86 = load i1, ptr %negative, align 1
+  br i1 %negative86, label %if.then87, label %if.else88
 
-if.merge92:                                       ; preds = %if.merge96, %short_circuit.merge88
+if.merge85:                                       ; preds = %if.merge89, %short_circuit.merge81
   br label %if.merge
 
-if.then94:                                        ; preds = %if.then91
-  %zero_wide97 = load i128, ptr %zero_wide, align 4
-  %magnitude98 = load i128, ptr %magnitude, align 4
-  %sub99 = sub i128 %zero_wide97, %magnitude98
-  store i128 %sub99, ptr %flipped, align 4
-  %flipped100 = load i128, ptr %flipped, align 4
-  %int_trunc101 = trunc i128 %flipped100 to i64
-  store i64 %int_trunc101, ptr %assignment_value102, align 4
-  %assignment_value103 = load i64, ptr %assignment_value102, align 4
-  store i64 %assignment_value103, ptr %out, align 4
-  br label %if.merge96
+if.then87:                                        ; preds = %if.then84
+  %zero_wide90 = load i128, ptr %zero_wide, align 16
+  %magnitude91 = load i128, ptr %magnitude, align 16
+  %sub92 = sub i128 %zero_wide90, %magnitude91
+  store i128 %sub92, ptr %flipped, align 16
+  %flipped93 = load i128, ptr %flipped, align 16
+  %int_trunc94 = trunc i128 %flipped93 to i64
+  store i64 %int_trunc94, ptr %assignment_value95, align 8
+  %assignment_value96 = load i64, ptr %assignment_value95, align 8
+  store i64 %assignment_value96, ptr %out, align 8
+  br label %if.merge89
 
-if.else95:                                        ; preds = %if.then91
-  %magnitude104 = load i128, ptr %magnitude, align 4
-  %int_trunc105 = trunc i128 %magnitude104 to i64
-  store i64 %int_trunc105, ptr %assignment_value106, align 4
-  %assignment_value107 = load i64, ptr %assignment_value106, align 4
-  store i64 %assignment_value107, ptr %out, align 4
-  br label %if.merge96
+if.else88:                                        ; preds = %if.then84
+  %magnitude97 = load i128, ptr %magnitude, align 16
+  %int_trunc98 = trunc i128 %magnitude97 to i64
+  store i64 %int_trunc98, ptr %assignment_value99, align 8
+  %assignment_value100 = load i64, ptr %assignment_value99, align 8
+  store i64 %assignment_value100, ptr %out, align 8
+  br label %if.merge89
 
-if.merge96:                                       ; preds = %if.else95, %if.then94
-  %address = ptrtoint ptr %out to i32
-  store i32 %address, ptr %assignment_value108, align 4
-  %assignment_value109 = load i32, ptr %assignment_value108, align 4
-  store i32 %assignment_value109, ptr %result, align 4
-  br label %if.merge92
+if.merge89:                                       ; preds = %if.else88, %if.then87
+  store ptr %out, ptr %assignment_value101, align 4
+  %assignment_value102 = load ptr, ptr %assignment_value101, align 4
+  store ptr %assignment_value102, ptr %result, align 4
+  br label %if.merge85
 
 return_result_null_0:                             ; preds = %if.merge
   br label %return_result_merge_2
@@ -5365,60 +5235,58 @@ return_result_copy_1:                             ; preds = %if.merge
   br i1 %allocation_failed, label %allocation_panic, label %allocation_continue
 
 return_result_merge_2:                            ; preds = %allocation_continue, %return_result_null_0
-  %return_result = phi i32 [ 0, %return_result_null_0 ], [ %return_result_address, %allocation_continue ]
-  ret i32 %return_result
+  %return_result = phi ptr [ null, %return_result_null_0 ], [ %allocation, %allocation_continue ]
+  ret ptr %return_result
 
 allocation_panic:                                 ; preds = %return_result_copy_1
   call void @__wosy_core_system_panic()
   unreachable
 
 allocation_continue:                              ; preds = %return_result_copy_1
-  %return_result_source = inttoptr i32 %result110 to ptr
-  %return_result_value = load i64, ptr %return_result_source, align 4
-  store i64 %return_result_value, ptr %allocation, align 4
-  %return_result_address = ptrtoint ptr %allocation to i32
+  %return_result_value = load i64, ptr %result103, align 8
+  store i64 %return_result_value, ptr %allocation, align 8
   br label %return_result_merge_2
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69313238(ptr %text) #0 {
+define ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69313238(ptr %text) #0 {
 entry:
-  %assignment_value123 = alloca i32, align 4
-  %assignment_value121 = alloca i128, align 8
-  %assignment_value114 = alloca i128, align 8
-  %neg_hi = alloca i128, align 8
-  %hi_ext = alloca i128, align 8
-  %lo_ext = alloca i128, align 8
+  %assignment_value117 = alloca ptr, align 4
+  %assignment_value115 = alloca i128, align 16
+  %assignment_value108 = alloca i128, align 16
+  %neg_hi = alloca i128, align 16
+  %hi_ext = alloca i128, align 16
+  %lo_ext = alloca i128, align 16
   %hi64 = alloca i64, align 8
-  %hi_wide = alloca i128, align 8
+  %hi_wide = alloca i128, align 16
   %lo64 = alloca i64, align 8
   %fits = alloca i1, align 1
   %valid = alloca i1, align 1
-  %magnitude = alloca i128, align 8
-  %assignment_value73 = alloca i64, align 8
-  %assignment_value65 = alloca i8, align 1
+  %magnitude = alloca i128, align 16
+  %assignment_value67 = alloca i64, align 8
+  %assignment_value58 = alloca i8, align 1
   %detected = alloca i8, align 1
-  %assignment_value59 = alloca i8, align 1
+  %assignment_value52 = alloca i8, align 1
   %prefix_second = alloca i8, align 1
-  %assignment_value49 = alloca i8, align 1
+  %assignment_value45 = alloca i8, align 1
   %prefix_first = alloca i8, align 1
   %position_next = alloca i64, align 8
-  %wide_next = alloca i128, align 8
+  %wide_next = alloca i128, align 16
   %position_start = alloca i64, align 8
-  %wide_start = alloca i128, align 8
+  %wide_start = alloca i128, align 16
   %next = alloca i64, align 8
   %rest = alloca i64, align 8
-  %assignment_value22 = alloca i64, align 8
-  %assignment_value19 = alloca i1, align 1
-  %assignment_value14 = alloca i8, align 1
+  %assignment_value21 = alloca i64, align 8
+  %assignment_value18 = alloca i1, align 1
+  %assignment_value13 = alloca i8, align 1
   %first = alloca i8, align 1
   %position_zero = alloca i64, align 8
-  %wide_zero = alloca i128, align 8
-  %assignment_value = alloca i32, align 4
-  %result = alloca i32, align 4
-  %out = alloca i128, align 8
-  %zero_signed = alloca i128, align 8
-  %two64_signed = alloca i128, align 8
-  %two64 = alloca i128, align 8
+  %wide_zero = alloca i128, align 16
+  %assignment_value = alloca ptr, align 4
+  %result = alloca ptr, align 4
+  %out = alloca i128, align 16
+  %zero_signed = alloca i128, align 16
+  %two64_signed = alloca i128, align 16
+  %two64 = alloca i128, align 16
   %negative = alloca i1, align 1
   %start = alloca i64, align 8
   %radix = alloca i8, align 1
@@ -5427,238 +5295,228 @@ entry:
   %zero = alloca i64, align 8
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  store i64 0, ptr %zero, align 4
-  store i64 1, ptr %one, align 4
-  store i64 2, ptr %two, align 4
+  store i64 0, ptr %zero, align 8
+  store i64 1, ptr %one, align 8
+  store i64 2, ptr %two, align 8
   store i8 10, ptr %radix, align 1
-  %zero2 = load i64, ptr %zero, align 4
-  store i64 %zero2, ptr %start, align 4
+  %zero2 = load i64, ptr %zero, align 8
+  store i64 %zero2, ptr %start, align 8
   store i1 false, ptr %negative, align 1
-  store i128 18446744073709551616, ptr %two64, align 4
-  store i128 18446744073709551616, ptr %two64_signed, align 4
-  %zero3 = load i64, ptr %zero, align 4
+  store i128 18446744073709551616, ptr %two64, align 16
+  store i128 18446744073709551616, ptr %two64_signed, align 16
+  %zero3 = load i64, ptr %zero, align 8
   %int_extend = zext i64 %zero3 to i128
-  store i128 %int_extend, ptr %zero_signed, align 4
-  store i128 0, ptr %out, align 4
-  store i32 0, ptr %result, align 4
+  store i128 %int_extend, ptr %zero_signed, align 16
+  store i128 0, ptr %out, align 16
+  store ptr null, ptr %result, align 4
   %data = getelementptr inbounds i8, ptr %text1, i8 0
-  %place = load i32, ptr %data, align 4
-  %eq = icmp eq i32 %place, 0
-  br i1 %eq, label %short_circuit.merge, label %short_circuit.rhs
+  %place = load ptr, ptr %data, align 4
+  %pointer_cmp = icmp eq ptr %place, null
+  br i1 %pointer_cmp, label %short_circuit.merge, label %short_circuit.rhs
 
 short_circuit.rhs:                                ; preds = %entry
   %length = getelementptr inbounds i8, ptr %text1, i8 8
-  %place4 = load i64, ptr %length, align 4
-  %zero5 = load i64, ptr %zero, align 4
-  %eq6 = icmp eq i64 %place4, %zero5
+  %place4 = load i64, ptr %length, align 8
+  %zero5 = load i64, ptr %zero, align 8
+  %eq = icmp eq i64 %place4, %zero5
   br label %short_circuit.merge
 
 short_circuit.merge:                              ; preds = %short_circuit.rhs, %entry
-  %short_circuit = phi i1 [ true, %entry ], [ %eq6, %short_circuit.rhs ]
+  %short_circuit = phi i1 [ true, %entry ], [ %eq, %short_circuit.rhs ]
   br i1 %short_circuit, label %if.then, label %if.else
 
 if.then:                                          ; preds = %short_circuit.merge
-  store i32 0, ptr %assignment_value, align 4
-  %assignment_value7 = load i32, ptr %assignment_value, align 4
-  store i32 %assignment_value7, ptr %result, align 4
+  store ptr null, ptr %assignment_value, align 4
+  %assignment_value6 = load ptr, ptr %assignment_value, align 4
+  store ptr %assignment_value6, ptr %result, align 4
   br label %if.merge
 
 if.else:                                          ; preds = %short_circuit.merge
-  %zero8 = load i64, ptr %zero, align 4
-  %int_extend9 = zext i64 %zero8 to i128
-  store i128 %int_extend9, ptr %wide_zero, align 4
-  %wide_zero10 = load i128, ptr %wide_zero, align 4
-  %int_trunc = trunc i128 %wide_zero10 to i64
-  store i64 %int_trunc, ptr %position_zero, align 4
+  %zero7 = load i64, ptr %zero, align 8
+  %int_extend8 = zext i64 %zero7 to i128
+  store i128 %int_extend8, ptr %wide_zero, align 16
+  %wide_zero9 = load i128, ptr %wide_zero, align 16
+  %int_trunc = trunc i128 %wide_zero9 to i64
+  store i64 %int_trunc, ptr %position_zero, align 8
   store i8 0, ptr %first, align 1
-  %data11 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place12 = load i32, ptr %data11, align 4
-  %position_zero13 = load i64, ptr %position_zero, align 4
-  %offset_base = inttoptr i32 %place12 to ptr
-  %offset = getelementptr inbounds i8, ptr %offset_base, i64 %position_zero13
-  %offset_address = ptrtoint ptr %offset to i32
-  %load_base = inttoptr i32 %offset_address to ptr
-  %load = load i8, ptr %load_base, align 1
-  store i8 %load, ptr %assignment_value14, align 1
-  %assignment_value15 = load i8, ptr %assignment_value14, align 1
-  store i8 %assignment_value15, ptr %first, align 1
-  %first16 = load i8, ptr %first, align 1
-  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %first16)
-  br i1 %call, label %if.then17, label %if.merge18
+  %data10 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place11 = load ptr, ptr %data10, align 4
+  %position_zero12 = load i64, ptr %position_zero, align 8
+  %offset = getelementptr inbounds i8, ptr %place11, i64 %position_zero12
+  %load = load i8, ptr %offset, align 1
+  store i8 %load, ptr %assignment_value13, align 1
+  %assignment_value14 = load i8, ptr %assignment_value13, align 1
+  store i8 %assignment_value14, ptr %first, align 1
+  %first15 = load i8, ptr %first, align 1
+  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %first15)
+  br i1 %call, label %if.then16, label %if.merge17
 
-if.merge:                                         ; preds = %if.merge92, %if.then
-  %result125 = load i32, ptr %result, align 4
-  %return_result_is_null = icmp eq i32 %result125, 0
+if.merge:                                         ; preds = %if.merge86, %if.then
+  %result119 = load ptr, ptr %result, align 4
+  %return_result_is_null = icmp eq ptr %result119, null
   br i1 %return_result_is_null, label %return_result_null_0, label %return_result_copy_1
 
-if.then17:                                        ; preds = %if.else
-  store i1 true, ptr %assignment_value19, align 1
-  %assignment_value20 = load i1, ptr %assignment_value19, align 1
-  store i1 %assignment_value20, ptr %negative, align 1
-  %one21 = load i64, ptr %one, align 4
-  store i64 %one21, ptr %assignment_value22, align 4
-  %assignment_value23 = load i64, ptr %assignment_value22, align 4
-  store i64 %assignment_value23, ptr %start, align 4
-  br label %if.merge18
+if.then16:                                        ; preds = %if.else
+  store i1 true, ptr %assignment_value18, align 1
+  %assignment_value19 = load i1, ptr %assignment_value18, align 1
+  store i1 %assignment_value19, ptr %negative, align 1
+  %one20 = load i64, ptr %one, align 8
+  store i64 %one20, ptr %assignment_value21, align 8
+  %assignment_value22 = load i64, ptr %assignment_value21, align 8
+  store i64 %assignment_value22, ptr %start, align 8
+  br label %if.merge17
 
-if.merge18:                                       ; preds = %if.then17, %if.else
-  %length24 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place25 = load i64, ptr %length24, align 4
-  %start26 = load i64, ptr %start, align 4
-  %sub = sub i64 %place25, %start26
-  store i64 %sub, ptr %rest, align 4
-  %rest27 = load i64, ptr %rest, align 4
-  %two28 = load i64, ptr %two, align 4
-  %ge = icmp uge i64 %rest27, %two28
-  br i1 %ge, label %if.then29, label %if.merge30
+if.merge17:                                       ; preds = %if.then16, %if.else
+  %length23 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place24 = load i64, ptr %length23, align 8
+  %start25 = load i64, ptr %start, align 8
+  %sub = sub i64 %place24, %start25
+  store i64 %sub, ptr %rest, align 8
+  %rest26 = load i64, ptr %rest, align 8
+  %two27 = load i64, ptr %two, align 8
+  %ge = icmp uge i64 %rest26, %two27
+  br i1 %ge, label %if.then28, label %if.merge29
 
-if.then29:                                        ; preds = %if.merge18
-  %start31 = load i64, ptr %start, align 4
-  %one32 = load i64, ptr %one, align 4
-  %add = add i64 %start31, %one32
-  store i64 %add, ptr %next, align 4
-  %start33 = load i64, ptr %start, align 4
-  %int_extend34 = zext i64 %start33 to i128
-  store i128 %int_extend34, ptr %wide_start, align 4
-  %wide_start35 = load i128, ptr %wide_start, align 4
-  %int_trunc36 = trunc i128 %wide_start35 to i64
-  store i64 %int_trunc36, ptr %position_start, align 4
-  %next37 = load i64, ptr %next, align 4
-  %int_extend38 = zext i64 %next37 to i128
-  store i128 %int_extend38, ptr %wide_next, align 4
-  %wide_next39 = load i128, ptr %wide_next, align 4
-  %int_trunc40 = trunc i128 %wide_next39 to i64
-  store i64 %int_trunc40, ptr %position_next, align 4
+if.then28:                                        ; preds = %if.merge17
+  %start30 = load i64, ptr %start, align 8
+  %one31 = load i64, ptr %one, align 8
+  %add = add i64 %start30, %one31
+  store i64 %add, ptr %next, align 8
+  %start32 = load i64, ptr %start, align 8
+  %int_extend33 = zext i64 %start32 to i128
+  store i128 %int_extend33, ptr %wide_start, align 16
+  %wide_start34 = load i128, ptr %wide_start, align 16
+  %int_trunc35 = trunc i128 %wide_start34 to i64
+  store i64 %int_trunc35, ptr %position_start, align 8
+  %next36 = load i64, ptr %next, align 8
+  %int_extend37 = zext i64 %next36 to i128
+  store i128 %int_extend37, ptr %wide_next, align 16
+  %wide_next38 = load i128, ptr %wide_next, align 16
+  %int_trunc39 = trunc i128 %wide_next38 to i64
+  store i64 %int_trunc39, ptr %position_next, align 8
   store i8 0, ptr %prefix_first, align 1
-  %data41 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place42 = load i32, ptr %data41, align 4
-  %position_start43 = load i64, ptr %position_start, align 4
-  %offset_base44 = inttoptr i32 %place42 to ptr
-  %offset45 = getelementptr inbounds i8, ptr %offset_base44, i64 %position_start43
-  %offset_address46 = ptrtoint ptr %offset45 to i32
-  %load_base47 = inttoptr i32 %offset_address46 to ptr
-  %load48 = load i8, ptr %load_base47, align 1
-  store i8 %load48, ptr %assignment_value49, align 1
-  %assignment_value50 = load i8, ptr %assignment_value49, align 1
-  store i8 %assignment_value50, ptr %prefix_first, align 1
+  %data40 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place41 = load ptr, ptr %data40, align 4
+  %position_start42 = load i64, ptr %position_start, align 8
+  %offset43 = getelementptr inbounds i8, ptr %place41, i64 %position_start42
+  %load44 = load i8, ptr %offset43, align 1
+  store i8 %load44, ptr %assignment_value45, align 1
+  %assignment_value46 = load i8, ptr %assignment_value45, align 1
+  store i8 %assignment_value46, ptr %prefix_first, align 1
   store i8 0, ptr %prefix_second, align 1
-  %data51 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place52 = load i32, ptr %data51, align 4
-  %position_next53 = load i64, ptr %position_next, align 4
-  %offset_base54 = inttoptr i32 %place52 to ptr
-  %offset55 = getelementptr inbounds i8, ptr %offset_base54, i64 %position_next53
-  %offset_address56 = ptrtoint ptr %offset55 to i32
-  %load_base57 = inttoptr i32 %offset_address56 to ptr
-  %load58 = load i8, ptr %load_base57, align 1
-  store i8 %load58, ptr %assignment_value59, align 1
-  %assignment_value60 = load i8, ptr %assignment_value59, align 1
-  store i8 %assignment_value60, ptr %prefix_second, align 1
-  %prefix_first61 = load i8, ptr %prefix_first, align 1
-  %prefix_second62 = load i8, ptr %prefix_second, align 1
-  %call63 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %prefix_first61, i8 %prefix_second62)
-  store i8 %call63, ptr %detected, align 1
-  %detected64 = load i8, ptr %detected, align 1
-  store i8 %detected64, ptr %assignment_value65, align 1
-  %assignment_value66 = load i8, ptr %assignment_value65, align 1
-  store i8 %assignment_value66, ptr %radix, align 1
-  %detected67 = load i8, ptr %detected, align 1
-  %ne = icmp ne i8 %detected67, 10
-  br i1 %ne, label %if.then68, label %if.merge69
+  %data47 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place48 = load ptr, ptr %data47, align 4
+  %position_next49 = load i64, ptr %position_next, align 8
+  %offset50 = getelementptr inbounds i8, ptr %place48, i64 %position_next49
+  %load51 = load i8, ptr %offset50, align 1
+  store i8 %load51, ptr %assignment_value52, align 1
+  %assignment_value53 = load i8, ptr %assignment_value52, align 1
+  store i8 %assignment_value53, ptr %prefix_second, align 1
+  %prefix_first54 = load i8, ptr %prefix_first, align 1
+  %prefix_second55 = load i8, ptr %prefix_second, align 1
+  %call56 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %prefix_first54, i8 %prefix_second55)
+  store i8 %call56, ptr %detected, align 1
+  %detected57 = load i8, ptr %detected, align 1
+  store i8 %detected57, ptr %assignment_value58, align 1
+  %assignment_value59 = load i8, ptr %assignment_value58, align 1
+  store i8 %assignment_value59, ptr %radix, align 1
+  %detected60 = load i8, ptr %detected, align 1
+  %ne = icmp ne i8 %detected60, 10
+  br i1 %ne, label %if.then61, label %if.merge62
 
-if.merge30:                                       ; preds = %if.merge69, %if.merge18
-  %data75 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place76 = load i32, ptr %data75, align 4
-  %start77 = load i64, ptr %start, align 4
-  %length78 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place79 = load i64, ptr %length78, align 4
-  %radix80 = load i8, ptr %radix, align 1
-  %call81 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f693132385f6e6567(i32 %place76, i64 %start77, i64 %place79, i8 %radix80)
-  %output = extractvalue { i128, i1 } %call81, 0
-  store i128 %output, ptr %magnitude, align 4
-  %output82 = extractvalue { i128, i1 } %call81, 1
-  store i1 %output82, ptr %valid, align 1
-  %magnitude83 = load i128, ptr %magnitude, align 4
-  %negative84 = load i1, ptr %negative, align 1
-  %call85 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f69313238(i128 %magnitude83, i1 %negative84)
-  store i1 %call85, ptr %fits, align 1
-  %valid86 = load i1, ptr %valid, align 1
-  br i1 %valid86, label %short_circuit.rhs87, label %short_circuit.merge88
+if.merge29:                                       ; preds = %if.merge62, %if.merge17
+  %data69 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place70 = load ptr, ptr %data69, align 4
+  %start71 = load i64, ptr %start, align 8
+  %length72 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place73 = load i64, ptr %length72, align 8
+  %radix74 = load i8, ptr %radix, align 1
+  %call75 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f693132385f6e6567(ptr %place70, i64 %start71, i64 %place73, i8 %radix74)
+  %output = extractvalue { i128, i1 } %call75, 0
+  store i128 %output, ptr %magnitude, align 16
+  %output76 = extractvalue { i128, i1 } %call75, 1
+  store i1 %output76, ptr %valid, align 1
+  %magnitude77 = load i128, ptr %magnitude, align 16
+  %negative78 = load i1, ptr %negative, align 1
+  %call79 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f69313238(i128 %magnitude77, i1 %negative78)
+  store i1 %call79, ptr %fits, align 1
+  %valid80 = load i1, ptr %valid, align 1
+  br i1 %valid80, label %short_circuit.rhs81, label %short_circuit.merge82
 
-if.then68:                                        ; preds = %if.then29
-  %start70 = load i64, ptr %start, align 4
-  %two71 = load i64, ptr %two, align 4
-  %add72 = add i64 %start70, %two71
-  store i64 %add72, ptr %assignment_value73, align 4
-  %assignment_value74 = load i64, ptr %assignment_value73, align 4
-  store i64 %assignment_value74, ptr %start, align 4
-  br label %if.merge69
+if.then61:                                        ; preds = %if.then28
+  %start63 = load i64, ptr %start, align 8
+  %two65 = load i64, ptr %two, align 8
+  %add66 = add i64 %start63, %two65
+  store i64 %add66, ptr %assignment_value67, align 8
+  %assignment_value68 = load i64, ptr %assignment_value67, align 8
+  store i64 %assignment_value68, ptr %start, align 8
+  br label %if.merge62
 
-if.merge69:                                       ; preds = %if.then68, %if.then29
-  br label %if.merge30
+if.merge62:                                       ; preds = %if.then61, %if.then28
+  br label %if.merge29
 
-short_circuit.rhs87:                              ; preds = %if.merge30
-  %fits89 = load i1, ptr %fits, align 1
-  br label %short_circuit.merge88
+short_circuit.rhs81:                              ; preds = %if.merge29
+  %fits83 = load i1, ptr %fits, align 1
+  br label %short_circuit.merge82
 
-short_circuit.merge88:                            ; preds = %short_circuit.rhs87, %if.merge30
-  %short_circuit90 = phi i1 [ false, %if.merge30 ], [ %fits89, %short_circuit.rhs87 ]
-  br i1 %short_circuit90, label %if.then91, label %if.merge92
+short_circuit.merge82:                            ; preds = %short_circuit.rhs81, %if.merge29
+  %short_circuit84 = phi i1 [ false, %if.merge29 ], [ %fits83, %short_circuit.rhs81 ]
+  br i1 %short_circuit84, label %if.then85, label %if.merge86
 
-if.then91:                                        ; preds = %short_circuit.merge88
-  %magnitude93 = load i128, ptr %magnitude, align 4
-  %int_trunc94 = trunc i128 %magnitude93 to i64
-  store i64 %int_trunc94, ptr %lo64, align 4
-  %magnitude95 = load i128, ptr %magnitude, align 4
-  %two6496 = load i128, ptr %two64, align 4
-  %div = udiv i128 %magnitude95, %two6496
-  store i128 %div, ptr %hi_wide, align 4
-  %hi_wide97 = load i128, ptr %hi_wide, align 4
-  %int_trunc98 = trunc i128 %hi_wide97 to i64
-  store i64 %int_trunc98, ptr %hi64, align 4
-  %lo6499 = load i64, ptr %lo64, align 4
-  %int_extend100 = zext i64 %lo6499 to i128
-  store i128 %int_extend100, ptr %lo_ext, align 4
-  %hi64101 = load i64, ptr %hi64, align 4
-  %int_extend102 = zext i64 %hi64101 to i128
-  store i128 %int_extend102, ptr %hi_ext, align 4
-  %negative103 = load i1, ptr %negative, align 1
-  br i1 %negative103, label %if.then104, label %if.else105
+if.then85:                                        ; preds = %short_circuit.merge82
+  %magnitude87 = load i128, ptr %magnitude, align 16
+  %int_trunc88 = trunc i128 %magnitude87 to i64
+  store i64 %int_trunc88, ptr %lo64, align 8
+  %magnitude89 = load i128, ptr %magnitude, align 16
+  %two6490 = load i128, ptr %two64, align 16
+  %div = udiv i128 %magnitude89, %two6490
+  store i128 %div, ptr %hi_wide, align 16
+  %hi_wide91 = load i128, ptr %hi_wide, align 16
+  %int_trunc92 = trunc i128 %hi_wide91 to i64
+  store i64 %int_trunc92, ptr %hi64, align 8
+  %lo6493 = load i64, ptr %lo64, align 8
+  %int_extend94 = zext i64 %lo6493 to i128
+  store i128 %int_extend94, ptr %lo_ext, align 16
+  %hi6495 = load i64, ptr %hi64, align 8
+  %int_extend96 = zext i64 %hi6495 to i128
+  store i128 %int_extend96, ptr %hi_ext, align 16
+  %negative97 = load i1, ptr %negative, align 1
+  br i1 %negative97, label %if.then98, label %if.else99
 
-if.merge92:                                       ; preds = %if.merge106, %short_circuit.merge88
+if.merge86:                                       ; preds = %if.merge100, %short_circuit.merge82
   br label %if.merge
 
-if.then104:                                       ; preds = %if.then91
-  %zero_signed107 = load i128, ptr %zero_signed, align 4
-  %hi_ext108 = load i128, ptr %hi_ext, align 4
-  %sub109 = sub i128 %zero_signed107, %hi_ext108
-  store i128 %sub109, ptr %neg_hi, align 4
-  %neg_hi110 = load i128, ptr %neg_hi, align 4
-  %two64_signed111 = load i128, ptr %two64_signed, align 4
-  %mul = mul i128 %neg_hi110, %two64_signed111
-  %lo_ext112 = load i128, ptr %lo_ext, align 4
-  %sub113 = sub i128 %mul, %lo_ext112
-  store i128 %sub113, ptr %assignment_value114, align 4
-  %assignment_value115 = load i128, ptr %assignment_value114, align 4
-  store i128 %assignment_value115, ptr %out, align 4
-  br label %if.merge106
+if.then98:                                        ; preds = %if.then85
+  %zero_signed101 = load i128, ptr %zero_signed, align 16
+  %hi_ext102 = load i128, ptr %hi_ext, align 16
+  %sub103 = sub i128 %zero_signed101, %hi_ext102
+  store i128 %sub103, ptr %neg_hi, align 16
+  %neg_hi104 = load i128, ptr %neg_hi, align 16
+  %two64_signed105 = load i128, ptr %two64_signed, align 16
+  %mul = mul i128 %neg_hi104, %two64_signed105
+  %lo_ext106 = load i128, ptr %lo_ext, align 16
+  %sub107 = sub i128 %mul, %lo_ext106
+  store i128 %sub107, ptr %assignment_value108, align 16
+  %assignment_value109 = load i128, ptr %assignment_value108, align 16
+  store i128 %assignment_value109, ptr %out, align 16
+  br label %if.merge100
 
-if.else105:                                       ; preds = %if.then91
-  %hi_ext116 = load i128, ptr %hi_ext, align 4
-  %two64_signed117 = load i128, ptr %two64_signed, align 4
-  %mul118 = mul i128 %hi_ext116, %two64_signed117
-  %lo_ext119 = load i128, ptr %lo_ext, align 4
-  %add120 = add i128 %mul118, %lo_ext119
-  store i128 %add120, ptr %assignment_value121, align 4
-  %assignment_value122 = load i128, ptr %assignment_value121, align 4
-  store i128 %assignment_value122, ptr %out, align 4
-  br label %if.merge106
+if.else99:                                        ; preds = %if.then85
+  %hi_ext110 = load i128, ptr %hi_ext, align 16
+  %two64_signed111 = load i128, ptr %two64_signed, align 16
+  %mul112 = mul i128 %hi_ext110, %two64_signed111
+  %lo_ext113 = load i128, ptr %lo_ext, align 16
+  %add114 = add i128 %mul112, %lo_ext113
+  store i128 %add114, ptr %assignment_value115, align 16
+  %assignment_value116 = load i128, ptr %assignment_value115, align 16
+  store i128 %assignment_value116, ptr %out, align 16
+  br label %if.merge100
 
-if.merge106:                                      ; preds = %if.else105, %if.then104
-  %address = ptrtoint ptr %out to i32
-  store i32 %address, ptr %assignment_value123, align 4
-  %assignment_value124 = load i32, ptr %assignment_value123, align 4
-  store i32 %assignment_value124, ptr %result, align 4
-  br label %if.merge92
+if.merge100:                                      ; preds = %if.else99, %if.then98
+  store ptr %out, ptr %assignment_value117, align 4
+  %assignment_value118 = load ptr, ptr %assignment_value117, align 4
+  store ptr %assignment_value118, ptr %result, align 4
+  br label %if.merge86
 
 return_result_null_0:                             ; preds = %if.merge
   br label %return_result_merge_2
@@ -5669,45 +5527,40 @@ return_result_copy_1:                             ; preds = %if.merge
   br i1 %allocation_failed, label %allocation_panic, label %allocation_continue
 
 return_result_merge_2:                            ; preds = %allocation_continue, %return_result_null_0
-  %return_result = phi i32 [ 0, %return_result_null_0 ], [ %return_result_address, %allocation_continue ]
-  ret i32 %return_result
+  %return_result = phi ptr [ null, %return_result_null_0 ], [ %allocation, %allocation_continue ]
+  ret ptr %return_result
 
 allocation_panic:                                 ; preds = %return_result_copy_1
   call void @__wosy_core_system_panic()
   unreachable
 
 allocation_continue:                              ; preds = %return_result_copy_1
-  %return_result_source = inttoptr i32 %result125 to ptr
-  %return_result_value = load i128, ptr %return_result_source, align 4
-  store i128 %return_result_value, ptr %allocation, align 4
-  %return_result_address = ptrtoint ptr %allocation to i32
+  %return_result_value = load i128, ptr %result119, align 16
+  store i128 %return_result_value, ptr %allocation, align 16
   br label %return_result_merge_2
 }
 
-define i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(i32 %data, i64 %index) {
+define i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(ptr %data, i64 %index) {
 entry:
   %assignment_value = alloca i8, align 1
   %byte = alloca i8, align 1
   %position = alloca i64, align 8
-  %wide = alloca i128, align 8
-  %data1 = alloca i32, align 4
-  store i32 %data, ptr %data1, align 4
+  %wide = alloca i128, align 16
+  %data1 = alloca ptr, align 4
+  store ptr %data, ptr %data1, align 4
   %index2 = alloca i64, align 8
-  store i64 %index, ptr %index2, align 4
-  %index3 = load i64, ptr %index2, align 4
+  store i64 %index, ptr %index2, align 8
+  %index3 = load i64, ptr %index2, align 8
   %int_extend = zext i64 %index3 to i128
-  store i128 %int_extend, ptr %wide, align 4
-  %wide4 = load i128, ptr %wide, align 4
+  store i128 %int_extend, ptr %wide, align 16
+  %wide4 = load i128, ptr %wide, align 16
   %int_trunc = trunc i128 %wide4 to i64
-  store i64 %int_trunc, ptr %position, align 4
+  store i64 %int_trunc, ptr %position, align 8
   store i8 0, ptr %byte, align 1
-  %data5 = load i32, ptr %data1, align 4
-  %position6 = load i64, ptr %position, align 4
-  %offset_base = inttoptr i32 %data5 to ptr
-  %offset = getelementptr inbounds i8, ptr %offset_base, i64 %position6
-  %offset_address = ptrtoint ptr %offset to i32
-  %load_base = inttoptr i32 %offset_address to ptr
-  %load = load i8, ptr %load_base, align 1
+  %data5 = load ptr, ptr %data1, align 4
+  %position6 = load i64, ptr %position, align 8
+  %offset = getelementptr inbounds i8, ptr %data5, i64 %position6
+  %load = load i8, ptr %offset, align 1
   store i8 %load, ptr %assignment_value, align 1
   %assignment_value7 = load i8, ptr %assignment_value, align 1
   store i8 %assignment_value7, ptr %byte, align 1
@@ -5760,7 +5613,7 @@ short_circuit.merge:                              ; preds = %short_circuit.rhs, 
   ret i1 %short_circuit
 }
 
-define { i64, double, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f696e7465676572(i32 %data, i64 %pos, i64 %end, double %mant, i32 %extra_scale, i1 %valid, i1 %saw_int, i1 %last_underscore, i1 %int_done) {
+define { i64, double, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f696e7465676572(ptr %data, i64 %pos, i64 %end, double %mant, i32 %extra_scale, i1 %valid, i1 %saw_int, i1 %last_underscore, i1 %int_done) {
 entry:
   %assignment_value161 = alloca i1, align 1
   %assignment_value159 = alloca i64, align 8
@@ -5801,12 +5654,12 @@ entry:
   %ten_value = alloca double, align 8
   %two = alloca i64, align 8
   %one = alloca i64, align 8
-  %data1 = alloca i32, align 4
-  store i32 %data, ptr %data1, align 4
+  %data1 = alloca ptr, align 4
+  store ptr %data, ptr %data1, align 4
   %pos2 = alloca i64, align 8
-  store i64 %pos, ptr %pos2, align 4
+  store i64 %pos, ptr %pos2, align 8
   %end3 = alloca i64, align 8
-  store i64 %end, ptr %end3, align 4
+  store i64 %end, ptr %end3, align 8
   %mant4 = alloca double, align 8
   store double %mant, ptr %mant4, align 8
   %extra_scale5 = alloca i32, align 4
@@ -5819,14 +5672,14 @@ entry:
   store i1 %last_underscore, ptr %last_underscore8, align 1
   %int_done9 = alloca i1, align 1
   store i1 %int_done, ptr %int_done9, align 1
-  store i64 1, ptr %one, align 4
-  store i64 2, ptr %two, align 4
+  store i64 1, ptr %one, align 8
+  store i64 2, ptr %two, align 8
   store double 1.000000e+01, ptr %ten_value, align 8
   store double 1.000000e+300, ptr %big_limit, align 8
   store i8 48, ptr %zero_digit, align 1
   store i32 1, ptr %one_count, align 4
-  %pos10 = load i64, ptr %pos2, align 4
-  %end11 = load i64, ptr %end3, align 4
+  %pos10 = load i64, ptr %pos2, align 8
+  %end11 = load i64, ptr %end3, align 8
   %lt = icmp ult i64 %pos10, %end11
   br i1 %lt, label %short_circuit.rhs, label %short_circuit.merge
 
@@ -5848,17 +5701,17 @@ short_circuit.merge14:                            ; preds = %short_circuit.rhs13
   br i1 %short_circuit16, label %if.then, label %if.merge
 
 if.then:                                          ; preds = %short_circuit.merge14
-  %end17 = load i64, ptr %end3, align 4
-  %pos18 = load i64, ptr %pos2, align 4
+  %end17 = load i64, ptr %end3, align 8
+  %pos18 = load i64, ptr %pos2, align 8
   %sub = sub i64 %end17, %pos18
-  store i64 %sub, ptr %length, align 4
-  %length19 = load i64, ptr %length, align 4
-  %one20 = load i64, ptr %one, align 4
+  store i64 %sub, ptr %length, align 8
+  %length19 = load i64, ptr %length, align 8
+  %one20 = load i64, ptr %one, align 8
   %gt = icmp ugt i64 %length19, %one20
   br i1 %gt, label %if.then21, label %if.else
 
 if.merge:                                         ; preds = %if.merge22, %short_circuit.merge14
-  %pos163 = load i64, ptr %pos2, align 4
+  %pos163 = load i64, ptr %pos2, align 8
   %mant164 = load double, ptr %mant4, align 8
   %extra_scale165 = load i32, ptr %extra_scale5, align 4
   %valid166 = load i1, ptr %valid6, align 1
@@ -5875,25 +5728,25 @@ if.merge:                                         ; preds = %if.merge22, %short_
   ret { i64, double, i32, i1, i1, i1, i1 } %output176
 
 if.then21:                                        ; preds = %if.then
-  %pos23 = load i64, ptr %pos2, align 4
-  %length24 = load i64, ptr %length, align 4
-  %two25 = load i64, ptr %two, align 4
+  %pos23 = load i64, ptr %pos2, align 8
+  %length24 = load i64, ptr %length, align 8
+  %two25 = load i64, ptr %two, align 8
   %div = udiv i64 %length24, %two25
   %add = add i64 %pos23, %div
-  store i64 %add, ptr %mid, align 4
-  %data26 = load i32, ptr %data1, align 4
-  %pos27 = load i64, ptr %pos2, align 4
-  %mid28 = load i64, ptr %mid, align 4
+  store i64 %add, ptr %mid, align 8
+  %data26 = load ptr, ptr %data1, align 4
+  %pos27 = load i64, ptr %pos2, align 8
+  %mid28 = load i64, ptr %mid, align 8
   %mant29 = load double, ptr %mant4, align 8
   %extra_scale30 = load i32, ptr %extra_scale5, align 4
   %valid31 = load i1, ptr %valid6, align 1
   %saw_int32 = load i1, ptr %saw_int7, align 1
   %last_underscore33 = load i1, ptr %last_underscore8, align 1
   %int_done34 = load i1, ptr %int_done9, align 1
-  %call = call { i64, double, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f696e7465676572(i32 %data26, i64 %pos27, i64 %mid28, double %mant29, i32 %extra_scale30, i1 %valid31, i1 %saw_int32, i1 %last_underscore33, i1 %int_done34)
+  %call = call { i64, double, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f696e7465676572(ptr %data26, i64 %pos27, i64 %mid28, double %mant29, i32 %extra_scale30, i1 %valid31, i1 %saw_int32, i1 %last_underscore33, i1 %int_done34)
   %output = extractvalue { i64, double, i32, i1, i1, i1, i1 } %call, 0
-  store i64 %output, ptr %assignment_value, align 4
-  %assignment_value35 = load i64, ptr %assignment_value, align 4
+  store i64 %output, ptr %assignment_value, align 8
+  %assignment_value35 = load i64, ptr %assignment_value, align 8
   %output36 = extractvalue { i64, double, i32, i1, i1, i1, i1 } %call, 1
   store double %output36, ptr %assignment_value37, align 8
   %assignment_value38 = load double, ptr %assignment_value37, align 8
@@ -5912,7 +5765,7 @@ if.then21:                                        ; preds = %if.then
   %output51 = extractvalue { i64, double, i32, i1, i1, i1, i1 } %call, 6
   store i1 %output51, ptr %assignment_value52, align 1
   %assignment_value53 = load i1, ptr %assignment_value52, align 1
-  store i64 %assignment_value35, ptr %pos2, align 4
+  store i64 %assignment_value35, ptr %pos2, align 8
   store double %assignment_value38, ptr %mant4, align 8
   store i32 %assignment_value41, ptr %extra_scale5, align 4
   store i1 %assignment_value44, ptr %valid6, align 1
@@ -5923,9 +5776,9 @@ if.then21:                                        ; preds = %if.then
   br i1 %valid54, label %short_circuit.rhs55, label %short_circuit.merge56
 
 if.else:                                          ; preds = %if.then
-  %data93 = load i32, ptr %data1, align 4
-  %pos94 = load i64, ptr %pos2, align 4
-  %call95 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(i32 %data93, i64 %pos94)
+  %data93 = load ptr, ptr %data1, align 4
+  %pos94 = load i64, ptr %pos2, align 8
+  %call95 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(ptr %data93, i64 %pos94)
   store i8 %call95, ptr %byte, align 1
   %byte96 = load i8, ptr %byte, align 1
   %call97 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f64696769743130(i8 %byte96)
@@ -5949,19 +5802,19 @@ short_circuit.merge56:                            ; preds = %short_circuit.rhs55
   br i1 %short_circuit59, label %if.then60, label %if.merge61
 
 if.then60:                                        ; preds = %short_circuit.merge56
-  %data62 = load i32, ptr %data1, align 4
-  %pos63 = load i64, ptr %pos2, align 4
-  %end64 = load i64, ptr %end3, align 4
+  %data62 = load ptr, ptr %data1, align 4
+  %pos63 = load i64, ptr %pos2, align 8
+  %end64 = load i64, ptr %end3, align 8
   %mant65 = load double, ptr %mant4, align 8
   %extra_scale66 = load i32, ptr %extra_scale5, align 4
   %valid67 = load i1, ptr %valid6, align 1
   %saw_int68 = load i1, ptr %saw_int7, align 1
   %last_underscore69 = load i1, ptr %last_underscore8, align 1
   %int_done70 = load i1, ptr %int_done9, align 1
-  %call71 = call { i64, double, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f696e7465676572(i32 %data62, i64 %pos63, i64 %end64, double %mant65, i32 %extra_scale66, i1 %valid67, i1 %saw_int68, i1 %last_underscore69, i1 %int_done70)
+  %call71 = call { i64, double, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f696e7465676572(ptr %data62, i64 %pos63, i64 %end64, double %mant65, i32 %extra_scale66, i1 %valid67, i1 %saw_int68, i1 %last_underscore69, i1 %int_done70)
   %output72 = extractvalue { i64, double, i32, i1, i1, i1, i1 } %call71, 0
-  store i64 %output72, ptr %assignment_value73, align 4
-  %assignment_value74 = load i64, ptr %assignment_value73, align 4
+  store i64 %output72, ptr %assignment_value73, align 8
+  %assignment_value74 = load i64, ptr %assignment_value73, align 8
   %output75 = extractvalue { i64, double, i32, i1, i1, i1, i1 } %call71, 1
   store double %output75, ptr %assignment_value76, align 8
   %assignment_value77 = load double, ptr %assignment_value76, align 8
@@ -5980,7 +5833,7 @@ if.then60:                                        ; preds = %short_circuit.merge
   %output90 = extractvalue { i64, double, i32, i1, i1, i1, i1 } %call71, 6
   store i1 %output90, ptr %assignment_value91, align 1
   %assignment_value92 = load i1, ptr %assignment_value91, align 1
-  store i64 %assignment_value74, ptr %pos2, align 4
+  store i64 %assignment_value74, ptr %pos2, align 8
   store double %assignment_value77, ptr %mant4, align 8
   store i32 %assignment_value80, ptr %extra_scale5, align 4
   store i1 %assignment_value83, ptr %valid6, align 1
@@ -5999,8 +5852,8 @@ if.then101:                                       ; preds = %if.else
   store i8 %sub106, ptr %small_int, align 1
   %small_int107 = load i8, ptr %small_int, align 1
   %int_extend = zext i8 %small_int107 to i64
-  store i64 %int_extend, ptr %wide_digit, align 4
-  %wide_digit108 = load i64, ptr %wide_digit, align 4
+  store i64 %int_extend, ptr %wide_digit, align 8
+  %wide_digit108 = load i64, ptr %wide_digit, align 8
   %uint_to_float = uitofp i64 %wide_digit108 to double
   store double %uint_to_float, ptr %digit_value, align 8
   %mant109 = load double, ptr %mant4, align 8
@@ -6045,12 +5898,12 @@ if.merge119:                                      ; preds = %if.then118, %if.the
   store i1 true, ptr %assignment_value132, align 1
   %assignment_value133 = load i1, ptr %assignment_value132, align 1
   store i1 %assignment_value133, ptr %saw_int7, align 1
-  %pos134 = load i64, ptr %pos2, align 4
-  %one135 = load i64, ptr %one, align 4
+  %pos134 = load i64, ptr %pos2, align 8
+  %one135 = load i64, ptr %one, align 8
   %add136 = add i64 %pos134, %one135
-  store i64 %add136, ptr %assignment_value137, align 4
-  %assignment_value138 = load i64, ptr %assignment_value137, align 4
-  store i64 %assignment_value138, ptr %pos2, align 4
+  store i64 %add136, ptr %assignment_value137, align 8
+  %assignment_value138 = load i64, ptr %assignment_value137, align 8
+  store i64 %assignment_value138, ptr %pos2, align 8
   br label %if.merge103
 
 if.then140:                                       ; preds = %if.else102
@@ -6087,16 +5940,16 @@ if.merge151:                                      ; preds = %if.then150, %if.mer
   store i1 true, ptr %assignment_value154, align 1
   %assignment_value155 = load i1, ptr %assignment_value154, align 1
   store i1 %assignment_value155, ptr %last_underscore8, align 1
-  %pos156 = load i64, ptr %pos2, align 4
-  %one157 = load i64, ptr %one, align 4
+  %pos156 = load i64, ptr %pos2, align 8
+  %one157 = load i64, ptr %one, align 8
   %add158 = add i64 %pos156, %one157
-  store i64 %add158, ptr %assignment_value159, align 4
-  %assignment_value160 = load i64, ptr %assignment_value159, align 4
-  store i64 %assignment_value160, ptr %pos2, align 4
+  store i64 %add158, ptr %assignment_value159, align 8
+  %assignment_value160 = load i64, ptr %assignment_value159, align 8
+  store i64 %assignment_value160, ptr %pos2, align 8
   br label %if.merge142
 }
 
-define { i64, double, i32, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6672616374696f6e(i32 %data, i64 %pos, i64 %end, double %mant, i32 %extra_scale, i32 %frac_count, i1 %valid, i1 %frac_started, i1 %frac_trail, i1 %frac_done) {
+define { i64, double, i32, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6672616374696f6e(ptr %data, i64 %pos, i64 %end, double %mant, i32 %extra_scale, i32 %frac_count, i1 %valid, i1 %frac_started, i1 %frac_trail, i1 %frac_done) {
 entry:
   %assignment_value180 = alloca i1, align 1
   %assignment_value178 = alloca i64, align 8
@@ -6141,12 +5994,12 @@ entry:
   %ten_value = alloca double, align 8
   %two = alloca i64, align 8
   %one = alloca i64, align 8
-  %data1 = alloca i32, align 4
-  store i32 %data, ptr %data1, align 4
+  %data1 = alloca ptr, align 4
+  store ptr %data, ptr %data1, align 4
   %pos2 = alloca i64, align 8
-  store i64 %pos, ptr %pos2, align 4
+  store i64 %pos, ptr %pos2, align 8
   %end3 = alloca i64, align 8
-  store i64 %end, ptr %end3, align 4
+  store i64 %end, ptr %end3, align 8
   %mant4 = alloca double, align 8
   store double %mant, ptr %mant4, align 8
   %extra_scale5 = alloca i32, align 4
@@ -6161,15 +6014,15 @@ entry:
   store i1 %frac_trail, ptr %frac_trail9, align 1
   %frac_done10 = alloca i1, align 1
   store i1 %frac_done, ptr %frac_done10, align 1
-  store i64 1, ptr %one, align 4
-  store i64 2, ptr %two, align 4
+  store i64 1, ptr %one, align 8
+  store i64 2, ptr %two, align 8
   store double 1.000000e+01, ptr %ten_value, align 8
   store double 1.000000e+300, ptr %big_limit, align 8
   store i8 48, ptr %zero_digit, align 1
   store i32 1, ptr %one_count, align 4
   store i32 1000000, ptr %cap, align 4
-  %pos11 = load i64, ptr %pos2, align 4
-  %end12 = load i64, ptr %end3, align 4
+  %pos11 = load i64, ptr %pos2, align 8
+  %end12 = load i64, ptr %end3, align 8
   %lt = icmp ult i64 %pos11, %end12
   br i1 %lt, label %short_circuit.rhs, label %short_circuit.merge
 
@@ -6191,17 +6044,17 @@ short_circuit.merge15:                            ; preds = %short_circuit.rhs14
   br i1 %short_circuit17, label %if.then, label %if.merge
 
 if.then:                                          ; preds = %short_circuit.merge15
-  %end18 = load i64, ptr %end3, align 4
-  %pos19 = load i64, ptr %pos2, align 4
+  %end18 = load i64, ptr %end3, align 8
+  %pos19 = load i64, ptr %pos2, align 8
   %sub = sub i64 %end18, %pos19
-  store i64 %sub, ptr %length, align 4
-  %length20 = load i64, ptr %length, align 4
-  %one21 = load i64, ptr %one, align 4
+  store i64 %sub, ptr %length, align 8
+  %length20 = load i64, ptr %length, align 8
+  %one21 = load i64, ptr %one, align 8
   %gt = icmp ugt i64 %length20, %one21
   br i1 %gt, label %if.then22, label %if.else
 
 if.merge:                                         ; preds = %if.merge23, %short_circuit.merge15
-  %pos182 = load i64, ptr %pos2, align 4
+  %pos182 = load i64, ptr %pos2, align 8
   %mant183 = load double, ptr %mant4, align 8
   %extra_scale184 = load i32, ptr %extra_scale5, align 4
   %frac_count185 = load i32, ptr %frac_count6, align 4
@@ -6220,15 +6073,15 @@ if.merge:                                         ; preds = %if.merge23, %short_
   ret { i64, double, i32, i32, i1, i1, i1, i1 } %output197
 
 if.then22:                                        ; preds = %if.then
-  %pos24 = load i64, ptr %pos2, align 4
-  %length25 = load i64, ptr %length, align 4
-  %two26 = load i64, ptr %two, align 4
+  %pos24 = load i64, ptr %pos2, align 8
+  %length25 = load i64, ptr %length, align 8
+  %two26 = load i64, ptr %two, align 8
   %div = udiv i64 %length25, %two26
   %add = add i64 %pos24, %div
-  store i64 %add, ptr %mid, align 4
-  %data27 = load i32, ptr %data1, align 4
-  %pos28 = load i64, ptr %pos2, align 4
-  %mid29 = load i64, ptr %mid, align 4
+  store i64 %add, ptr %mid, align 8
+  %data27 = load ptr, ptr %data1, align 4
+  %pos28 = load i64, ptr %pos2, align 8
+  %mid29 = load i64, ptr %mid, align 8
   %mant30 = load double, ptr %mant4, align 8
   %extra_scale31 = load i32, ptr %extra_scale5, align 4
   %frac_count32 = load i32, ptr %frac_count6, align 4
@@ -6236,10 +6089,10 @@ if.then22:                                        ; preds = %if.then
   %frac_started34 = load i1, ptr %frac_started8, align 1
   %frac_trail35 = load i1, ptr %frac_trail9, align 1
   %frac_done36 = load i1, ptr %frac_done10, align 1
-  %call = call { i64, double, i32, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6672616374696f6e(i32 %data27, i64 %pos28, i64 %mid29, double %mant30, i32 %extra_scale31, i32 %frac_count32, i1 %valid33, i1 %frac_started34, i1 %frac_trail35, i1 %frac_done36)
+  %call = call { i64, double, i32, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6672616374696f6e(ptr %data27, i64 %pos28, i64 %mid29, double %mant30, i32 %extra_scale31, i32 %frac_count32, i1 %valid33, i1 %frac_started34, i1 %frac_trail35, i1 %frac_done36)
   %output = extractvalue { i64, double, i32, i32, i1, i1, i1, i1 } %call, 0
-  store i64 %output, ptr %assignment_value, align 4
-  %assignment_value37 = load i64, ptr %assignment_value, align 4
+  store i64 %output, ptr %assignment_value, align 8
+  %assignment_value37 = load i64, ptr %assignment_value, align 8
   %output38 = extractvalue { i64, double, i32, i32, i1, i1, i1, i1 } %call, 1
   store double %output38, ptr %assignment_value39, align 8
   %assignment_value40 = load double, ptr %assignment_value39, align 8
@@ -6261,7 +6114,7 @@ if.then22:                                        ; preds = %if.then
   %output56 = extractvalue { i64, double, i32, i32, i1, i1, i1, i1 } %call, 7
   store i1 %output56, ptr %assignment_value57, align 1
   %assignment_value58 = load i1, ptr %assignment_value57, align 1
-  store i64 %assignment_value37, ptr %pos2, align 4
+  store i64 %assignment_value37, ptr %pos2, align 8
   store double %assignment_value40, ptr %mant4, align 8
   store i32 %assignment_value43, ptr %extra_scale5, align 4
   store i32 %assignment_value46, ptr %frac_count6, align 4
@@ -6273,9 +6126,9 @@ if.then22:                                        ; preds = %if.then
   br i1 %valid59, label %short_circuit.rhs60, label %short_circuit.merge61
 
 if.else:                                          ; preds = %if.then
-  %data102 = load i32, ptr %data1, align 4
-  %pos103 = load i64, ptr %pos2, align 4
-  %call104 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(i32 %data102, i64 %pos103)
+  %data102 = load ptr, ptr %data1, align 4
+  %pos103 = load i64, ptr %pos2, align 8
+  %call104 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(ptr %data102, i64 %pos103)
   store i8 %call104, ptr %byte, align 1
   %byte105 = load i8, ptr %byte, align 1
   %call106 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f64696769743130(i8 %byte105)
@@ -6299,9 +6152,9 @@ short_circuit.merge61:                            ; preds = %short_circuit.rhs60
   br i1 %short_circuit64, label %if.then65, label %if.merge66
 
 if.then65:                                        ; preds = %short_circuit.merge61
-  %data67 = load i32, ptr %data1, align 4
-  %pos68 = load i64, ptr %pos2, align 4
-  %end69 = load i64, ptr %end3, align 4
+  %data67 = load ptr, ptr %data1, align 4
+  %pos68 = load i64, ptr %pos2, align 8
+  %end69 = load i64, ptr %end3, align 8
   %mant70 = load double, ptr %mant4, align 8
   %extra_scale71 = load i32, ptr %extra_scale5, align 4
   %frac_count72 = load i32, ptr %frac_count6, align 4
@@ -6309,10 +6162,10 @@ if.then65:                                        ; preds = %short_circuit.merge
   %frac_started74 = load i1, ptr %frac_started8, align 1
   %frac_trail75 = load i1, ptr %frac_trail9, align 1
   %frac_done76 = load i1, ptr %frac_done10, align 1
-  %call77 = call { i64, double, i32, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6672616374696f6e(i32 %data67, i64 %pos68, i64 %end69, double %mant70, i32 %extra_scale71, i32 %frac_count72, i1 %valid73, i1 %frac_started74, i1 %frac_trail75, i1 %frac_done76)
+  %call77 = call { i64, double, i32, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6672616374696f6e(ptr %data67, i64 %pos68, i64 %end69, double %mant70, i32 %extra_scale71, i32 %frac_count72, i1 %valid73, i1 %frac_started74, i1 %frac_trail75, i1 %frac_done76)
   %output78 = extractvalue { i64, double, i32, i32, i1, i1, i1, i1 } %call77, 0
-  store i64 %output78, ptr %assignment_value79, align 4
-  %assignment_value80 = load i64, ptr %assignment_value79, align 4
+  store i64 %output78, ptr %assignment_value79, align 8
+  %assignment_value80 = load i64, ptr %assignment_value79, align 8
   %output81 = extractvalue { i64, double, i32, i32, i1, i1, i1, i1 } %call77, 1
   store double %output81, ptr %assignment_value82, align 8
   %assignment_value83 = load double, ptr %assignment_value82, align 8
@@ -6334,7 +6187,7 @@ if.then65:                                        ; preds = %short_circuit.merge
   %output99 = extractvalue { i64, double, i32, i32, i1, i1, i1, i1 } %call77, 7
   store i1 %output99, ptr %assignment_value100, align 1
   %assignment_value101 = load i1, ptr %assignment_value100, align 1
-  store i64 %assignment_value80, ptr %pos2, align 4
+  store i64 %assignment_value80, ptr %pos2, align 8
   store double %assignment_value83, ptr %mant4, align 8
   store i32 %assignment_value86, ptr %extra_scale5, align 4
   store i32 %assignment_value89, ptr %frac_count6, align 4
@@ -6354,8 +6207,8 @@ if.then110:                                       ; preds = %if.else
   store i8 %sub115, ptr %small_frac, align 1
   %small_frac116 = load i8, ptr %small_frac, align 1
   %int_extend = zext i8 %small_frac116 to i64
-  store i64 %int_extend, ptr %wide_digit, align 4
-  %wide_digit117 = load i64, ptr %wide_digit, align 4
+  store i64 %int_extend, ptr %wide_digit, align 8
+  %wide_digit117 = load i64, ptr %wide_digit, align 8
   %uint_to_float = uitofp i64 %wide_digit117 to double
   store double %uint_to_float, ptr %digit_value, align 8
   %mant118 = load double, ptr %mant4, align 8
@@ -6415,12 +6268,12 @@ if.merge143:                                      ; preds = %if.then142, %if.mer
   store i1 false, ptr %assignment_value151, align 1
   %assignment_value152 = load i1, ptr %assignment_value151, align 1
   store i1 %assignment_value152, ptr %frac_trail9, align 1
-  %pos153 = load i64, ptr %pos2, align 4
-  %one154 = load i64, ptr %one, align 4
+  %pos153 = load i64, ptr %pos2, align 8
+  %one154 = load i64, ptr %one, align 8
   %add155 = add i64 %pos153, %one154
-  store i64 %add155, ptr %assignment_value156, align 4
-  %assignment_value157 = load i64, ptr %assignment_value156, align 4
-  store i64 %assignment_value157, ptr %pos2, align 4
+  store i64 %add155, ptr %assignment_value156, align 8
+  %assignment_value157 = load i64, ptr %assignment_value156, align 8
+  store i64 %assignment_value157, ptr %pos2, align 8
   br label %if.merge112
 
 if.then159:                                       ; preds = %if.else111
@@ -6457,16 +6310,16 @@ if.merge170:                                      ; preds = %if.then169, %if.mer
   store i1 true, ptr %assignment_value173, align 1
   %assignment_value174 = load i1, ptr %assignment_value173, align 1
   store i1 %assignment_value174, ptr %frac_trail9, align 1
-  %pos175 = load i64, ptr %pos2, align 4
-  %one176 = load i64, ptr %one, align 4
+  %pos175 = load i64, ptr %pos2, align 8
+  %one176 = load i64, ptr %one, align 8
   %add177 = add i64 %pos175, %one176
-  store i64 %add177, ptr %assignment_value178, align 4
-  %assignment_value179 = load i64, ptr %assignment_value178, align 4
-  store i64 %assignment_value179, ptr %pos2, align 4
+  store i64 %add177, ptr %assignment_value178, align 8
+  %assignment_value179 = load i64, ptr %assignment_value178, align 8
+  store i64 %assignment_value179, ptr %pos2, align 8
   br label %if.merge161
 }
 
-define { i64, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6578706f6e656e74(i32 %data, i64 %pos, i64 %end, i32 %exp_value, i1 %valid, i1 %exp_started, i1 %exp_trail, i1 %exp_done) {
+define { i64, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6578706f6e656e74(ptr %data, i64 %pos, i64 %end, i32 %exp_value, i1 %valid, i1 %exp_started, i1 %exp_trail, i1 %exp_done) {
 entry:
   %assignment_value141 = alloca i1, align 1
   %assignment_value139 = alloca i64, align 8
@@ -6501,12 +6354,12 @@ entry:
   %zero_digit = alloca i8, align 1
   %two = alloca i64, align 8
   %one = alloca i64, align 8
-  %data1 = alloca i32, align 4
-  store i32 %data, ptr %data1, align 4
+  %data1 = alloca ptr, align 4
+  store ptr %data, ptr %data1, align 4
   %pos2 = alloca i64, align 8
-  store i64 %pos, ptr %pos2, align 4
+  store i64 %pos, ptr %pos2, align 8
   %end3 = alloca i64, align 8
-  store i64 %end, ptr %end3, align 4
+  store i64 %end, ptr %end3, align 8
   %exp_value4 = alloca i32, align 4
   store i32 %exp_value, ptr %exp_value4, align 4
   %valid5 = alloca i1, align 1
@@ -6517,13 +6370,13 @@ entry:
   store i1 %exp_trail, ptr %exp_trail7, align 1
   %exp_done8 = alloca i1, align 1
   store i1 %exp_done, ptr %exp_done8, align 1
-  store i64 1, ptr %one, align 4
-  store i64 2, ptr %two, align 4
+  store i64 1, ptr %one, align 8
+  store i64 2, ptr %two, align 8
   store i8 48, ptr %zero_digit, align 1
   store i32 10, ptr %ten_count, align 4
   store i32 1000000, ptr %cap, align 4
-  %pos9 = load i64, ptr %pos2, align 4
-  %end10 = load i64, ptr %end3, align 4
+  %pos9 = load i64, ptr %pos2, align 8
+  %end10 = load i64, ptr %end3, align 8
   %lt = icmp ult i64 %pos9, %end10
   br i1 %lt, label %short_circuit.rhs, label %short_circuit.merge
 
@@ -6545,17 +6398,17 @@ short_circuit.merge13:                            ; preds = %short_circuit.rhs12
   br i1 %short_circuit15, label %if.then, label %if.merge
 
 if.then:                                          ; preds = %short_circuit.merge13
-  %end16 = load i64, ptr %end3, align 4
-  %pos17 = load i64, ptr %pos2, align 4
+  %end16 = load i64, ptr %end3, align 8
+  %pos17 = load i64, ptr %pos2, align 8
   %sub = sub i64 %end16, %pos17
-  store i64 %sub, ptr %length, align 4
-  %length18 = load i64, ptr %length, align 4
-  %one19 = load i64, ptr %one, align 4
+  store i64 %sub, ptr %length, align 8
+  %length18 = load i64, ptr %length, align 8
+  %one19 = load i64, ptr %one, align 8
   %gt = icmp ugt i64 %length18, %one19
   br i1 %gt, label %if.then20, label %if.else
 
 if.merge:                                         ; preds = %if.merge21, %short_circuit.merge13
-  %pos143 = load i64, ptr %pos2, align 4
+  %pos143 = load i64, ptr %pos2, align 8
   %exp_value144 = load i32, ptr %exp_value4, align 4
   %valid145 = load i1, ptr %valid5, align 1
   %exp_started146 = load i1, ptr %exp_started6, align 1
@@ -6570,24 +6423,24 @@ if.merge:                                         ; preds = %if.merge21, %short_
   ret { i64, i32, i1, i1, i1, i1 } %output154
 
 if.then20:                                        ; preds = %if.then
-  %pos22 = load i64, ptr %pos2, align 4
-  %length23 = load i64, ptr %length, align 4
-  %two24 = load i64, ptr %two, align 4
+  %pos22 = load i64, ptr %pos2, align 8
+  %length23 = load i64, ptr %length, align 8
+  %two24 = load i64, ptr %two, align 8
   %div = udiv i64 %length23, %two24
   %add = add i64 %pos22, %div
-  store i64 %add, ptr %mid, align 4
-  %data25 = load i32, ptr %data1, align 4
-  %pos26 = load i64, ptr %pos2, align 4
-  %mid27 = load i64, ptr %mid, align 4
+  store i64 %add, ptr %mid, align 8
+  %data25 = load ptr, ptr %data1, align 4
+  %pos26 = load i64, ptr %pos2, align 8
+  %mid27 = load i64, ptr %mid, align 8
   %exp_value28 = load i32, ptr %exp_value4, align 4
   %valid29 = load i1, ptr %valid5, align 1
   %exp_started30 = load i1, ptr %exp_started6, align 1
   %exp_trail31 = load i1, ptr %exp_trail7, align 1
   %exp_done32 = load i1, ptr %exp_done8, align 1
-  %call = call { i64, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6578706f6e656e74(i32 %data25, i64 %pos26, i64 %mid27, i32 %exp_value28, i1 %valid29, i1 %exp_started30, i1 %exp_trail31, i1 %exp_done32)
+  %call = call { i64, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6578706f6e656e74(ptr %data25, i64 %pos26, i64 %mid27, i32 %exp_value28, i1 %valid29, i1 %exp_started30, i1 %exp_trail31, i1 %exp_done32)
   %output = extractvalue { i64, i32, i1, i1, i1, i1 } %call, 0
-  store i64 %output, ptr %assignment_value, align 4
-  %assignment_value33 = load i64, ptr %assignment_value, align 4
+  store i64 %output, ptr %assignment_value, align 8
+  %assignment_value33 = load i64, ptr %assignment_value, align 8
   %output34 = extractvalue { i64, i32, i1, i1, i1, i1 } %call, 1
   store i32 %output34, ptr %assignment_value35, align 4
   %assignment_value36 = load i32, ptr %assignment_value35, align 4
@@ -6603,7 +6456,7 @@ if.then20:                                        ; preds = %if.then
   %output46 = extractvalue { i64, i32, i1, i1, i1, i1 } %call, 5
   store i1 %output46, ptr %assignment_value47, align 1
   %assignment_value48 = load i1, ptr %assignment_value47, align 1
-  store i64 %assignment_value33, ptr %pos2, align 4
+  store i64 %assignment_value33, ptr %pos2, align 8
   store i32 %assignment_value36, ptr %exp_value4, align 4
   store i1 %assignment_value39, ptr %valid5, align 1
   store i1 %assignment_value42, ptr %exp_started6, align 1
@@ -6613,9 +6466,9 @@ if.then20:                                        ; preds = %if.then
   br i1 %valid49, label %short_circuit.rhs50, label %short_circuit.merge51
 
 if.else:                                          ; preds = %if.then
-  %data84 = load i32, ptr %data1, align 4
-  %pos85 = load i64, ptr %pos2, align 4
-  %call86 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(i32 %data84, i64 %pos85)
+  %data84 = load ptr, ptr %data1, align 4
+  %pos85 = load i64, ptr %pos2, align 8
+  %call86 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(ptr %data84, i64 %pos85)
   store i8 %call86, ptr %byte, align 1
   %byte87 = load i8, ptr %byte, align 1
   %call88 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f64696769743130(i8 %byte87)
@@ -6639,18 +6492,18 @@ short_circuit.merge51:                            ; preds = %short_circuit.rhs50
   br i1 %short_circuit54, label %if.then55, label %if.merge56
 
 if.then55:                                        ; preds = %short_circuit.merge51
-  %data57 = load i32, ptr %data1, align 4
-  %pos58 = load i64, ptr %pos2, align 4
-  %end59 = load i64, ptr %end3, align 4
+  %data57 = load ptr, ptr %data1, align 4
+  %pos58 = load i64, ptr %pos2, align 8
+  %end59 = load i64, ptr %end3, align 8
   %exp_value60 = load i32, ptr %exp_value4, align 4
   %valid61 = load i1, ptr %valid5, align 1
   %exp_started62 = load i1, ptr %exp_started6, align 1
   %exp_trail63 = load i1, ptr %exp_trail7, align 1
   %exp_done64 = load i1, ptr %exp_done8, align 1
-  %call65 = call { i64, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6578706f6e656e74(i32 %data57, i64 %pos58, i64 %end59, i32 %exp_value60, i1 %valid61, i1 %exp_started62, i1 %exp_trail63, i1 %exp_done64)
+  %call65 = call { i64, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6578706f6e656e74(ptr %data57, i64 %pos58, i64 %end59, i32 %exp_value60, i1 %valid61, i1 %exp_started62, i1 %exp_trail63, i1 %exp_done64)
   %output66 = extractvalue { i64, i32, i1, i1, i1, i1 } %call65, 0
-  store i64 %output66, ptr %assignment_value67, align 4
-  %assignment_value68 = load i64, ptr %assignment_value67, align 4
+  store i64 %output66, ptr %assignment_value67, align 8
+  %assignment_value68 = load i64, ptr %assignment_value67, align 8
   %output69 = extractvalue { i64, i32, i1, i1, i1, i1 } %call65, 1
   store i32 %output69, ptr %assignment_value70, align 4
   %assignment_value71 = load i32, ptr %assignment_value70, align 4
@@ -6666,7 +6519,7 @@ if.then55:                                        ; preds = %short_circuit.merge
   %output81 = extractvalue { i64, i32, i1, i1, i1, i1 } %call65, 5
   store i1 %output81, ptr %assignment_value82, align 1
   %assignment_value83 = load i1, ptr %assignment_value82, align 1
-  store i64 %assignment_value68, ptr %pos2, align 4
+  store i64 %assignment_value68, ptr %pos2, align 8
   store i32 %assignment_value71, ptr %exp_value4, align 4
   store i1 %assignment_value74, ptr %valid5, align 1
   store i1 %assignment_value77, ptr %exp_started6, align 1
@@ -6715,12 +6568,12 @@ if.merge103:                                      ; preds = %if.then102, %if.the
   store i1 false, ptr %assignment_value112, align 1
   %assignment_value113 = load i1, ptr %assignment_value112, align 1
   store i1 %assignment_value113, ptr %exp_trail7, align 1
-  %pos114 = load i64, ptr %pos2, align 4
-  %one115 = load i64, ptr %one, align 4
+  %pos114 = load i64, ptr %pos2, align 8
+  %one115 = load i64, ptr %one, align 8
   %add116 = add i64 %pos114, %one115
-  store i64 %add116, ptr %assignment_value117, align 4
-  %assignment_value118 = load i64, ptr %assignment_value117, align 4
-  store i64 %assignment_value118, ptr %pos2, align 4
+  store i64 %add116, ptr %assignment_value117, align 8
+  %assignment_value118 = load i64, ptr %assignment_value117, align 8
+  store i64 %assignment_value118, ptr %pos2, align 8
   br label %if.merge94
 
 if.then120:                                       ; preds = %if.else93
@@ -6757,12 +6610,12 @@ if.merge131:                                      ; preds = %if.then130, %if.mer
   store i1 true, ptr %assignment_value134, align 1
   %assignment_value135 = load i1, ptr %assignment_value134, align 1
   store i1 %assignment_value135, ptr %exp_trail7, align 1
-  %pos136 = load i64, ptr %pos2, align 4
-  %one137 = load i64, ptr %one, align 4
+  %pos136 = load i64, ptr %pos2, align 8
+  %one137 = load i64, ptr %one, align 8
   %add138 = add i64 %pos136, %one137
-  store i64 %add138, ptr %assignment_value139, align 4
-  %assignment_value140 = load i64, ptr %assignment_value139, align 4
-  store i64 %assignment_value140, ptr %pos2, align 4
+  store i64 %add138, ptr %assignment_value139, align 8
+  %assignment_value140 = load i64, ptr %assignment_value139, align 8
+  store i64 %assignment_value140, ptr %pos2, align 8
   br label %if.merge122
 }
 
@@ -6882,7 +6735,7 @@ if.merge6:                                        ; preds = %if.else, %if.then5
   br label %if.merge
 }
 
-define { double, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f663634(i32 %data, i64 %start, i64 %end) {
+define { double, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f663634(ptr %data, i64 %start, i64 %end) {
 entry:
   %assignment_value298 = alloca i1, align 1
   %assignment_value288 = alloca i1, align 1
@@ -6957,13 +6810,13 @@ entry:
   %f64_max = alloca double, align 8
   %zero_value = alloca double, align 8
   %one = alloca i64, align 8
-  %data1 = alloca i32, align 4
-  store i32 %data, ptr %data1, align 4
+  %data1 = alloca ptr, align 4
+  store ptr %data, ptr %data1, align 4
   %start2 = alloca i64, align 8
-  store i64 %start, ptr %start2, align 4
+  store i64 %start, ptr %start2, align 8
   %end3 = alloca i64, align 8
-  store i64 %end, ptr %end3, align 4
-  store i64 1, ptr %one, align 4
+  store i64 %end, ptr %end3, align 8
+  store i64 1, ptr %one, align 8
   store double 0.000000e+00, ptr %zero_value, align 8
   store double 0x7FEFFFFFFFFFFFFF, ptr %f64_max, align 8
   store i32 0, ptr %zero_count, align 4
@@ -6972,8 +6825,8 @@ entry:
   %limit5 = load i32, ptr %limit, align 4
   %sub = sub i32 %zero_count4, %limit5
   store i32 %sub, ptr %neg_limit, align 4
-  %start6 = load i64, ptr %start2, align 4
-  store i64 %start6, ptr %pos, align 4
+  %start6 = load i64, ptr %start2, align 8
+  store i64 %start6, ptr %pos, align 8
   %zero_value7 = load double, ptr %zero_value, align 8
   store double %zero_value7, ptr %mant, align 8
   %zero_count8 = load i32, ptr %zero_count, align 4
@@ -6982,19 +6835,19 @@ entry:
   store i1 false, ptr %saw_int, align 1
   store i1 false, ptr %last_underscore, align 1
   store i1 false, ptr %int_done, align 1
-  %data9 = load i32, ptr %data1, align 4
-  %pos10 = load i64, ptr %pos, align 4
-  %end11 = load i64, ptr %end3, align 4
+  %data9 = load ptr, ptr %data1, align 4
+  %pos10 = load i64, ptr %pos, align 8
+  %end11 = load i64, ptr %end3, align 8
   %mant12 = load double, ptr %mant, align 8
   %extra_scale13 = load i32, ptr %extra_scale, align 4
   %valid14 = load i1, ptr %valid, align 1
   %saw_int15 = load i1, ptr %saw_int, align 1
   %last_underscore16 = load i1, ptr %last_underscore, align 1
   %int_done17 = load i1, ptr %int_done, align 1
-  %call = call { i64, double, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f696e7465676572(i32 %data9, i64 %pos10, i64 %end11, double %mant12, i32 %extra_scale13, i1 %valid14, i1 %saw_int15, i1 %last_underscore16, i1 %int_done17)
+  %call = call { i64, double, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f696e7465676572(ptr %data9, i64 %pos10, i64 %end11, double %mant12, i32 %extra_scale13, i1 %valid14, i1 %saw_int15, i1 %last_underscore16, i1 %int_done17)
   %output = extractvalue { i64, double, i32, i1, i1, i1, i1 } %call, 0
-  store i64 %output, ptr %assignment_value, align 4
-  %assignment_value18 = load i64, ptr %assignment_value, align 4
+  store i64 %output, ptr %assignment_value, align 8
+  %assignment_value18 = load i64, ptr %assignment_value, align 8
   %output19 = extractvalue { i64, double, i32, i1, i1, i1, i1 } %call, 1
   store double %output19, ptr %assignment_value20, align 8
   %assignment_value21 = load double, ptr %assignment_value20, align 8
@@ -7013,7 +6866,7 @@ entry:
   %output34 = extractvalue { i64, double, i32, i1, i1, i1, i1 } %call, 6
   store i1 %output34, ptr %assignment_value35, align 1
   %assignment_value36 = load i1, ptr %assignment_value35, align 1
-  store i64 %assignment_value18, ptr %pos, align 4
+  store i64 %assignment_value18, ptr %pos, align 8
   store double %assignment_value21, ptr %mant, align 8
   store i32 %assignment_value24, ptr %extra_scale, align 4
   store i1 %assignment_value27, ptr %valid, align 1
@@ -7051,8 +6904,8 @@ if.merge44:                                       ; preds = %if.then43, %if.merg
   br i1 %valid47, label %short_circuit.rhs, label %short_circuit.merge
 
 short_circuit.rhs:                                ; preds = %if.merge44
-  %pos48 = load i64, ptr %pos, align 4
-  %end49 = load i64, ptr %end3, align 4
+  %pos48 = load i64, ptr %pos, align 8
+  %end49 = load i64, ptr %end3, align 8
   %lt = icmp ult i64 %pos48, %end49
   br label %short_circuit.merge
 
@@ -7061,9 +6914,9 @@ short_circuit.merge:                              ; preds = %short_circuit.rhs, 
   br i1 %short_circuit, label %if.then50, label %if.merge51
 
 if.then50:                                        ; preds = %short_circuit.merge
-  %data52 = load i32, ptr %data1, align 4
-  %pos53 = load i64, ptr %pos, align 4
-  %call54 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(i32 %data52, i64 %pos53)
+  %data52 = load ptr, ptr %data1, align 4
+  %pos53 = load i64, ptr %pos, align 8
+  %call54 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(ptr %data52, i64 %pos53)
   store i8 %call54, ptr %byte, align 1
   %byte55 = load i8, ptr %byte, align 1
   %call56 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f646f74(i8 %byte55)
@@ -7077,12 +6930,12 @@ if.then57:                                        ; preds = %if.then50
   store i1 true, ptr %assignment_value59, align 1
   %assignment_value60 = load i1, ptr %assignment_value59, align 1
   store i1 %assignment_value60, ptr %has_dot, align 1
-  %pos61 = load i64, ptr %pos, align 4
-  %one62 = load i64, ptr %one, align 4
+  %pos61 = load i64, ptr %pos, align 8
+  %one62 = load i64, ptr %one, align 8
   %add = add i64 %pos61, %one62
-  store i64 %add, ptr %assignment_value63, align 4
-  %assignment_value64 = load i64, ptr %assignment_value63, align 4
-  store i64 %assignment_value64, ptr %pos, align 4
+  store i64 %add, ptr %assignment_value63, align 8
+  %assignment_value64 = load i64, ptr %assignment_value63, align 8
+  store i64 %assignment_value64, ptr %pos, align 8
   br label %if.merge58
 
 if.merge58:                                       ; preds = %if.then57, %if.then50
@@ -7100,9 +6953,9 @@ if.then70:                                        ; preds = %short_circuit.merge
   store i1 false, ptr %frac_started, align 1
   store i1 false, ptr %frac_trail, align 1
   store i1 false, ptr %frac_done, align 1
-  %data72 = load i32, ptr %data1, align 4
-  %pos73 = load i64, ptr %pos, align 4
-  %end74 = load i64, ptr %end3, align 4
+  %data72 = load ptr, ptr %data1, align 4
+  %pos73 = load i64, ptr %pos, align 8
+  %end74 = load i64, ptr %end3, align 8
   %mant75 = load double, ptr %mant, align 8
   %extra_scale76 = load i32, ptr %extra_scale, align 4
   %frac_count77 = load i32, ptr %frac_count, align 4
@@ -7110,10 +6963,10 @@ if.then70:                                        ; preds = %short_circuit.merge
   %frac_started79 = load i1, ptr %frac_started, align 1
   %frac_trail80 = load i1, ptr %frac_trail, align 1
   %frac_done81 = load i1, ptr %frac_done, align 1
-  %call82 = call { i64, double, i32, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6672616374696f6e(i32 %data72, i64 %pos73, i64 %end74, double %mant75, i32 %extra_scale76, i32 %frac_count77, i1 %valid78, i1 %frac_started79, i1 %frac_trail80, i1 %frac_done81)
+  %call82 = call { i64, double, i32, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6672616374696f6e(ptr %data72, i64 %pos73, i64 %end74, double %mant75, i32 %extra_scale76, i32 %frac_count77, i1 %valid78, i1 %frac_started79, i1 %frac_trail80, i1 %frac_done81)
   %output83 = extractvalue { i64, double, i32, i32, i1, i1, i1, i1 } %call82, 0
-  store i64 %output83, ptr %assignment_value84, align 4
-  %assignment_value85 = load i64, ptr %assignment_value84, align 4
+  store i64 %output83, ptr %assignment_value84, align 8
+  %assignment_value85 = load i64, ptr %assignment_value84, align 8
   %output86 = extractvalue { i64, double, i32, i32, i1, i1, i1, i1 } %call82, 1
   store double %output86, ptr %assignment_value87, align 8
   %assignment_value88 = load double, ptr %assignment_value87, align 8
@@ -7135,7 +6988,7 @@ if.then70:                                        ; preds = %short_circuit.merge
   %output104 = extractvalue { i64, double, i32, i32, i1, i1, i1, i1 } %call82, 7
   store i1 %output104, ptr %assignment_value105, align 1
   %assignment_value106 = load i1, ptr %assignment_value105, align 1
-  store i64 %assignment_value85, ptr %pos, align 4
+  store i64 %assignment_value85, ptr %pos, align 8
   store double %assignment_value88, ptr %mant, align 8
   store i32 %assignment_value91, ptr %extra_scale, align 4
   store i32 %assignment_value94, ptr %frac_count, align 4
@@ -7161,8 +7014,8 @@ if.merge109:                                      ; preds = %if.then108, %if.the
   br label %if.merge71
 
 short_circuit.rhs113:                             ; preds = %if.merge71
-  %pos115 = load i64, ptr %pos, align 4
-  %end116 = load i64, ptr %end3, align 4
+  %pos115 = load i64, ptr %pos, align 8
+  %end116 = load i64, ptr %end3, align 8
   %lt117 = icmp ult i64 %pos115, %end116
   br label %short_circuit.merge114
 
@@ -7171,9 +7024,9 @@ short_circuit.merge114:                           ; preds = %short_circuit.rhs11
   br i1 %short_circuit118, label %if.then119, label %if.merge120
 
 if.then119:                                       ; preds = %short_circuit.merge114
-  %data121 = load i32, ptr %data1, align 4
-  %pos122 = load i64, ptr %pos, align 4
-  %call123 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(i32 %data121, i64 %pos122)
+  %data121 = load ptr, ptr %data1, align 4
+  %pos122 = load i64, ptr %pos, align 8
+  %call123 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(ptr %data121, i64 %pos122)
   store i8 %call123, ptr %byte124, align 1
   %byte125 = load i8, ptr %byte124, align 1
   %call126 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f65(i8 %byte125)
@@ -7187,12 +7040,12 @@ if.then127:                                       ; preds = %if.then119
   store i1 true, ptr %assignment_value129, align 1
   %assignment_value130 = load i1, ptr %assignment_value129, align 1
   store i1 %assignment_value130, ptr %has_exp, align 1
-  %pos131 = load i64, ptr %pos, align 4
-  %one132 = load i64, ptr %one, align 4
+  %pos131 = load i64, ptr %pos, align 8
+  %one132 = load i64, ptr %one, align 8
   %add133 = add i64 %pos131, %one132
-  store i64 %add133, ptr %assignment_value134, align 4
-  %assignment_value135 = load i64, ptr %assignment_value134, align 4
-  store i64 %assignment_value135, ptr %pos, align 4
+  store i64 %add133, ptr %assignment_value134, align 8
+  %assignment_value135 = load i64, ptr %assignment_value134, align 8
+  store i64 %assignment_value135, ptr %pos, align 8
   br label %if.merge128
 
 if.merge128:                                      ; preds = %if.then127, %if.then119
@@ -7207,8 +7060,8 @@ short_circuit.merge138:                           ; preds = %short_circuit.rhs13
   br i1 %short_circuit140, label %if.then141, label %if.merge142
 
 if.then141:                                       ; preds = %short_circuit.merge138
-  %pos143 = load i64, ptr %pos, align 4
-  %end144 = load i64, ptr %end3, align 4
+  %pos143 = load i64, ptr %pos, align 8
+  %end144 = load i64, ptr %end3, align 8
   %lt145 = icmp ult i64 %pos143, %end144
   br i1 %lt145, label %if.then146, label %if.merge147
 
@@ -7219,9 +7072,9 @@ if.merge142:                                      ; preds = %if.merge207, %short
   br i1 %valid211, label %if.then212, label %if.merge213
 
 if.then146:                                       ; preds = %if.then141
-  %data148 = load i32, ptr %data1, align 4
-  %pos149 = load i64, ptr %pos, align 4
-  %call150 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(i32 %data148, i64 %pos149)
+  %data148 = load ptr, ptr %data1, align 4
+  %pos149 = load i64, ptr %pos, align 8
+  %call150 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(ptr %data148, i64 %pos149)
   store i8 %call150, ptr %byte151, align 1
   %byte152 = load i8, ptr %byte151, align 1
   %call153 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %byte152)
@@ -7231,18 +7084,18 @@ if.merge147:                                      ; preds = %if.merge155, %if.th
   store i1 false, ptr %exp_started, align 1
   store i1 false, ptr %exp_trail, align 1
   store i1 false, ptr %exp_done, align 1
-  %data172 = load i32, ptr %data1, align 4
-  %pos173 = load i64, ptr %pos, align 4
-  %end174 = load i64, ptr %end3, align 4
+  %data172 = load ptr, ptr %data1, align 4
+  %pos173 = load i64, ptr %pos, align 8
+  %end174 = load i64, ptr %end3, align 8
   %exp_value175 = load i32, ptr %exp_value, align 4
   %valid176 = load i1, ptr %valid, align 1
   %exp_started177 = load i1, ptr %exp_started, align 1
   %exp_trail178 = load i1, ptr %exp_trail, align 1
   %exp_done179 = load i1, ptr %exp_done, align 1
-  %call180 = call { i64, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6578706f6e656e74(i32 %data172, i64 %pos173, i64 %end174, i32 %exp_value175, i1 %valid176, i1 %exp_started177, i1 %exp_trail178, i1 %exp_done179)
+  %call180 = call { i64, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6578706f6e656e74(ptr %data172, i64 %pos173, i64 %end174, i32 %exp_value175, i1 %valid176, i1 %exp_started177, i1 %exp_trail178, i1 %exp_done179)
   %output181 = extractvalue { i64, i32, i1, i1, i1, i1 } %call180, 0
-  store i64 %output181, ptr %assignment_value182, align 4
-  %assignment_value183 = load i64, ptr %assignment_value182, align 4
+  store i64 %output181, ptr %assignment_value182, align 8
+  %assignment_value183 = load i64, ptr %assignment_value182, align 8
   %output184 = extractvalue { i64, i32, i1, i1, i1, i1 } %call180, 1
   store i32 %output184, ptr %assignment_value185, align 4
   %assignment_value186 = load i32, ptr %assignment_value185, align 4
@@ -7258,7 +7111,7 @@ if.merge147:                                      ; preds = %if.merge155, %if.th
   %output196 = extractvalue { i64, i32, i1, i1, i1, i1 } %call180, 5
   store i1 %output196, ptr %assignment_value197, align 1
   %assignment_value198 = load i1, ptr %assignment_value197, align 1
-  store i64 %assignment_value183, ptr %pos, align 4
+  store i64 %assignment_value183, ptr %pos, align 8
   store i32 %assignment_value186, ptr %exp_value, align 4
   store i1 %assignment_value189, ptr %valid, align 1
   store i1 %assignment_value192, ptr %exp_started, align 1
@@ -7272,12 +7125,12 @@ if.then154:                                       ; preds = %if.then146
   store i1 true, ptr %assignment_value156, align 1
   %assignment_value157 = load i1, ptr %assignment_value156, align 1
   store i1 %assignment_value157, ptr %exp_negative, align 1
-  %pos158 = load i64, ptr %pos, align 4
-  %one159 = load i64, ptr %one, align 4
+  %pos158 = load i64, ptr %pos, align 8
+  %one159 = load i64, ptr %one, align 8
   %add160 = add i64 %pos158, %one159
-  store i64 %add160, ptr %assignment_value161, align 4
-  %assignment_value162 = load i64, ptr %assignment_value161, align 4
-  store i64 %assignment_value162, ptr %pos, align 4
+  store i64 %add160, ptr %assignment_value161, align 8
+  %assignment_value162 = load i64, ptr %assignment_value161, align 8
+  store i64 %assignment_value162, ptr %pos, align 8
   br label %if.merge155
 
 if.else:                                          ; preds = %if.then146
@@ -7289,12 +7142,12 @@ if.merge155:                                      ; preds = %if.merge166, %if.th
   br label %if.merge147
 
 if.then165:                                       ; preds = %if.else
-  %pos167 = load i64, ptr %pos, align 4
-  %one168 = load i64, ptr %one, align 4
+  %pos167 = load i64, ptr %pos, align 8
+  %one168 = load i64, ptr %one, align 8
   %add169 = add i64 %pos167, %one168
-  store i64 %add169, ptr %assignment_value170, align 4
-  %assignment_value171 = load i64, ptr %assignment_value170, align 4
-  store i64 %assignment_value171, ptr %pos, align 4
+  store i64 %add169, ptr %assignment_value170, align 8
+  %assignment_value171 = load i64, ptr %assignment_value170, align 8
+  store i64 %assignment_value171, ptr %pos, align 8
   br label %if.merge166
 
 if.merge166:                                      ; preds = %if.then165, %if.else
@@ -7456,8 +7309,8 @@ if.merge287:                                      ; preds = %if.then286, %short_
   br i1 %valid290, label %short_circuit.rhs291, label %short_circuit.merge292
 
 short_circuit.rhs291:                             ; preds = %if.merge287
-  %pos293 = load i64, ptr %pos, align 4
-  %end294 = load i64, ptr %end3, align 4
+  %pos293 = load i64, ptr %pos, align 8
+  %end294 = load i64, ptr %end3, align 8
   %ne = icmp ne i64 %pos293, %end294
   br label %short_circuit.merge292
 
@@ -7479,11 +7332,11 @@ if.merge297:                                      ; preds = %if.then296, %short_
   ret { double, i1 } %output303
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f663332(ptr %text) #0 {
+define ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f663332(ptr %text) #0 {
 entry:
-  %assignment_value54 = alloca i32, align 4
+  %assignment_value53 = alloca ptr, align 4
   %out = alloca float, align 4
-  %assignment_value51 = alloca float, align 4
+  %assignment_value50 = alloca float, align 4
   %neg_one = alloca float, align 4
   %one_single = alloca float, align 4
   %zero_single = alloca float, align 4
@@ -7494,150 +7347,149 @@ entry:
   %narrowed = alloca float, align 4
   %valid = alloca i1, align 1
   %magnitude = alloca double, align 8
-  %assignment_value19 = alloca i64, align 8
-  %assignment_value16 = alloca i1, align 1
+  %assignment_value18 = alloca i64, align 8
+  %assignment_value15 = alloca i1, align 1
   %negative = alloca i1, align 1
   %pos = alloca i64, align 8
   %rejected = alloca i1, align 1
   %first = alloca i8, align 1
-  %assignment_value = alloca i32, align 4
-  %result = alloca i32, align 4
+  %assignment_value = alloca ptr, align 4
+  %result = alloca ptr, align 4
   %f64_max = alloca double, align 8
   %one = alloca i64, align 8
   %zero = alloca i64, align 8
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  store i64 0, ptr %zero, align 4
-  store i64 1, ptr %one, align 4
+  store i64 0, ptr %zero, align 8
+  store i64 1, ptr %one, align 8
   store double 0x7FEFFFFFFFFFFFFF, ptr %f64_max, align 8
-  store i32 0, ptr %result, align 4
+  store ptr null, ptr %result, align 4
   %data = getelementptr inbounds i8, ptr %text1, i8 0
-  %place = load i32, ptr %data, align 4
-  %eq = icmp eq i32 %place, 0
-  br i1 %eq, label %short_circuit.merge, label %short_circuit.rhs
+  %place = load ptr, ptr %data, align 4
+  %pointer_cmp = icmp eq ptr %place, null
+  br i1 %pointer_cmp, label %short_circuit.merge, label %short_circuit.rhs
 
 short_circuit.rhs:                                ; preds = %entry
   %length = getelementptr inbounds i8, ptr %text1, i8 8
-  %place2 = load i64, ptr %length, align 4
-  %zero3 = load i64, ptr %zero, align 4
-  %eq4 = icmp eq i64 %place2, %zero3
+  %place2 = load i64, ptr %length, align 8
+  %zero3 = load i64, ptr %zero, align 8
+  %eq = icmp eq i64 %place2, %zero3
   br label %short_circuit.merge
 
 short_circuit.merge:                              ; preds = %short_circuit.rhs, %entry
-  %short_circuit = phi i1 [ true, %entry ], [ %eq4, %short_circuit.rhs ]
+  %short_circuit = phi i1 [ true, %entry ], [ %eq, %short_circuit.rhs ]
   br i1 %short_circuit, label %if.then, label %if.else
 
 if.then:                                          ; preds = %short_circuit.merge
-  store i32 0, ptr %assignment_value, align 4
-  %assignment_value5 = load i32, ptr %assignment_value, align 4
-  store i32 %assignment_value5, ptr %result, align 4
+  store ptr null, ptr %assignment_value, align 4
+  %assignment_value4 = load ptr, ptr %assignment_value, align 4
+  store ptr %assignment_value4, ptr %result, align 4
   br label %if.merge
 
 if.else:                                          ; preds = %short_circuit.merge
-  %data6 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place7 = load i32, ptr %data6, align 4
-  %zero8 = load i64, ptr %zero, align 4
-  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(i32 %place7, i64 %zero8)
+  %data5 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place6 = load ptr, ptr %data5, align 4
+  %zero7 = load i64, ptr %zero, align 8
+  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(ptr %place6, i64 %zero7)
   store i8 %call, ptr %first, align 1
-  %first9 = load i8, ptr %first, align 1
-  %call10 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f706c7573(i8 %first9)
-  store i1 %call10, ptr %rejected, align 1
-  %zero11 = load i64, ptr %zero, align 4
-  store i64 %zero11, ptr %pos, align 4
+  %first8 = load i8, ptr %first, align 1
+  %call9 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f706c7573(i8 %first8)
+  store i1 %call9, ptr %rejected, align 1
+  %zero10 = load i64, ptr %zero, align 8
+  store i64 %zero10, ptr %pos, align 8
   store i1 false, ptr %negative, align 1
-  %first12 = load i8, ptr %first, align 1
-  %call13 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %first12)
-  br i1 %call13, label %if.then14, label %if.merge15
+  %first11 = load i8, ptr %first, align 1
+  %call12 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %first11)
+  br i1 %call12, label %if.then13, label %if.merge14
 
-if.merge:                                         ; preds = %if.merge23, %if.then
-  %result56 = load i32, ptr %result, align 4
-  %return_result_is_null = icmp eq i32 %result56, 0
+if.merge:                                         ; preds = %if.merge22, %if.then
+  %result55 = load ptr, ptr %result, align 4
+  %return_result_is_null = icmp eq ptr %result55, null
   br i1 %return_result_is_null, label %return_result_null_0, label %return_result_copy_1
 
-if.then14:                                        ; preds = %if.else
-  store i1 true, ptr %assignment_value16, align 1
-  %assignment_value17 = load i1, ptr %assignment_value16, align 1
-  store i1 %assignment_value17, ptr %negative, align 1
-  %one18 = load i64, ptr %one, align 4
-  store i64 %one18, ptr %assignment_value19, align 4
-  %assignment_value20 = load i64, ptr %assignment_value19, align 4
-  store i64 %assignment_value20, ptr %pos, align 4
-  br label %if.merge15
+if.then13:                                        ; preds = %if.else
+  store i1 true, ptr %assignment_value15, align 1
+  %assignment_value16 = load i1, ptr %assignment_value15, align 1
+  store i1 %assignment_value16, ptr %negative, align 1
+  %one17 = load i64, ptr %one, align 8
+  store i64 %one17, ptr %assignment_value18, align 8
+  %assignment_value19 = load i64, ptr %assignment_value18, align 8
+  store i64 %assignment_value19, ptr %pos, align 8
+  br label %if.merge14
 
-if.merge15:                                       ; preds = %if.then14, %if.else
-  %rejected21 = load i1, ptr %rejected, align 1
-  %not = xor i1 %rejected21, true
-  br i1 %not, label %if.then22, label %if.merge23
+if.merge14:                                       ; preds = %if.then13, %if.else
+  %rejected20 = load i1, ptr %rejected, align 1
+  %not = xor i1 %rejected20, true
+  br i1 %not, label %if.then21, label %if.merge22
 
-if.then22:                                        ; preds = %if.merge15
-  %data24 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place25 = load i32, ptr %data24, align 4
-  %pos26 = load i64, ptr %pos, align 4
-  %length27 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place28 = load i64, ptr %length27, align 4
-  %call29 = call { double, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f663634(i32 %place25, i64 %pos26, i64 %place28)
-  %output = extractvalue { double, i1 } %call29, 0
+if.then21:                                        ; preds = %if.merge14
+  %data23 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place24 = load ptr, ptr %data23, align 4
+  %pos25 = load i64, ptr %pos, align 8
+  %length26 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place27 = load i64, ptr %length26, align 8
+  %call28 = call { double, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f663634(ptr %place24, i64 %pos25, i64 %place27)
+  %output = extractvalue { double, i1 } %call28, 0
   store double %output, ptr %magnitude, align 8
-  %output30 = extractvalue { double, i1 } %call29, 1
-  store i1 %output30, ptr %valid, align 1
-  %valid31 = load i1, ptr %valid, align 1
-  br i1 %valid31, label %if.then32, label %if.merge33
+  %output29 = extractvalue { double, i1 } %call28, 1
+  store i1 %output29, ptr %valid, align 1
+  %valid30 = load i1, ptr %valid, align 1
+  br i1 %valid30, label %if.then31, label %if.merge32
 
-if.merge23:                                       ; preds = %if.merge33, %if.merge15
+if.merge22:                                       ; preds = %if.merge32, %if.merge14
   br label %if.merge
 
-if.then32:                                        ; preds = %if.then22
-  %magnitude34 = load double, ptr %magnitude, align 8
-  %float_trunc = fptrunc double %magnitude34 to float
+if.then31:                                        ; preds = %if.then21
+  %magnitude33 = load double, ptr %magnitude, align 8
+  %float_trunc = fptrunc double %magnitude33 to float
   store float %float_trunc, ptr %narrowed, align 4
-  %narrowed35 = load float, ptr %narrowed, align 4
-  %float_extend = fpext float %narrowed35 to double
+  %narrowed34 = load float, ptr %narrowed, align 4
+  %float_extend = fpext float %narrowed34 to double
   store double %float_extend, ptr %back, align 8
-  %back36 = load double, ptr %back, align 8
-  %f64_max37 = load double, ptr %f64_max, align 8
-  %gt = fcmp ogt double %back36, %f64_max37
+  %back35 = load double, ptr %back, align 8
+  %f64_max36 = load double, ptr %f64_max, align 8
+  %gt = fcmp ogt double %back35, %f64_max36
   store i1 %gt, ptr %overflowed, align 1
-  %overflowed38 = load i1, ptr %overflowed, align 1
-  %not39 = xor i1 %overflowed38, true
-  store i1 %not39, ptr %fits, align 1
-  %fits40 = load i1, ptr %fits, align 1
-  br i1 %fits40, label %if.then41, label %if.merge42
+  %overflowed37 = load i1, ptr %overflowed, align 1
+  %not38 = xor i1 %overflowed37, true
+  store i1 %not38, ptr %fits, align 1
+  %fits39 = load i1, ptr %fits, align 1
+  br i1 %fits39, label %if.then40, label %if.merge41
 
-if.merge33:                                       ; preds = %if.merge42, %if.then22
-  br label %if.merge23
+if.merge32:                                       ; preds = %if.merge41, %if.then21
+  br label %if.merge22
 
-if.then41:                                        ; preds = %if.then32
-  %narrowed43 = load float, ptr %narrowed, align 4
-  store float %narrowed43, ptr %value, align 4
-  %negative44 = load i1, ptr %negative, align 1
-  br i1 %negative44, label %if.then45, label %if.merge46
+if.then40:                                        ; preds = %if.then31
+  %narrowed42 = load float, ptr %narrowed, align 4
+  store float %narrowed42, ptr %value, align 4
+  %negative43 = load i1, ptr %negative, align 1
+  br i1 %negative43, label %if.then44, label %if.merge45
 
-if.merge42:                                       ; preds = %if.merge46, %if.then32
-  br label %if.merge33
+if.merge41:                                       ; preds = %if.merge45, %if.then31
+  br label %if.merge32
 
-if.then45:                                        ; preds = %if.then41
+if.then44:                                        ; preds = %if.then40
   store float 0.000000e+00, ptr %zero_single, align 4
   store float 1.000000e+00, ptr %one_single, align 4
-  %zero_single47 = load float, ptr %zero_single, align 4
-  %one_single48 = load float, ptr %one_single, align 4
-  %sub = fsub float %zero_single47, %one_single48
+  %zero_single46 = load float, ptr %zero_single, align 4
+  %one_single47 = load float, ptr %one_single, align 4
+  %sub = fsub float %zero_single46, %one_single47
   store float %sub, ptr %neg_one, align 4
-  %narrowed49 = load float, ptr %narrowed, align 4
-  %neg_one50 = load float, ptr %neg_one, align 4
-  %mul = fmul float %narrowed49, %neg_one50
-  store float %mul, ptr %assignment_value51, align 4
-  %assignment_value52 = load float, ptr %assignment_value51, align 4
-  store float %assignment_value52, ptr %value, align 4
-  br label %if.merge46
+  %narrowed48 = load float, ptr %narrowed, align 4
+  %neg_one49 = load float, ptr %neg_one, align 4
+  %mul = fmul float %narrowed48, %neg_one49
+  store float %mul, ptr %assignment_value50, align 4
+  %assignment_value51 = load float, ptr %assignment_value50, align 4
+  store float %assignment_value51, ptr %value, align 4
+  br label %if.merge45
 
-if.merge46:                                       ; preds = %if.then45, %if.then41
-  %value53 = load float, ptr %value, align 4
-  store float %value53, ptr %out, align 4
-  %address = ptrtoint ptr %out to i32
-  store i32 %address, ptr %assignment_value54, align 4
-  %assignment_value55 = load i32, ptr %assignment_value54, align 4
-  store i32 %assignment_value55, ptr %result, align 4
-  br label %if.merge42
+if.merge45:                                       ; preds = %if.then44, %if.then40
+  %value52 = load float, ptr %value, align 4
+  store float %value52, ptr %out, align 4
+  store ptr %out, ptr %assignment_value53, align 4
+  %assignment_value54 = load ptr, ptr %assignment_value53, align 4
+  store ptr %assignment_value54, ptr %result, align 4
+  br label %if.merge41
 
 return_result_null_0:                             ; preds = %if.merge
   br label %return_result_merge_2
@@ -7648,154 +7500,151 @@ return_result_copy_1:                             ; preds = %if.merge
   br i1 %allocation_failed, label %allocation_panic, label %allocation_continue
 
 return_result_merge_2:                            ; preds = %allocation_continue, %return_result_null_0
-  %return_result = phi i32 [ 0, %return_result_null_0 ], [ %return_result_address, %allocation_continue ]
-  ret i32 %return_result
+  %return_result = phi ptr [ null, %return_result_null_0 ], [ %allocation, %allocation_continue ]
+  ret ptr %return_result
 
 allocation_panic:                                 ; preds = %return_result_copy_1
   call void @__wosy_core_system_panic()
   unreachable
 
 allocation_continue:                              ; preds = %return_result_copy_1
-  %return_result_source = inttoptr i32 %result56 to ptr
-  %return_result_value = load float, ptr %return_result_source, align 4
+  %return_result_value = load float, ptr %result55, align 4
   store float %return_result_value, ptr %allocation, align 4
-  %return_result_address = ptrtoint ptr %allocation to i32
   br label %return_result_merge_2
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f663634(ptr %text) #0 {
+define ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f663634(ptr %text) #0 {
 entry:
-  %assignment_value45 = alloca i32, align 4
+  %assignment_value44 = alloca ptr, align 4
   %out = alloca double, align 8
-  %assignment_value42 = alloca double, align 8
+  %assignment_value41 = alloca double, align 8
   %neg_one = alloca double, align 8
   %value = alloca double, align 8
   %valid = alloca i1, align 1
   %magnitude = alloca double, align 8
-  %assignment_value19 = alloca i64, align 8
-  %assignment_value16 = alloca i1, align 1
+  %assignment_value18 = alloca i64, align 8
+  %assignment_value15 = alloca i1, align 1
   %negative = alloca i1, align 1
   %pos = alloca i64, align 8
   %rejected = alloca i1, align 1
   %first = alloca i8, align 1
-  %assignment_value = alloca i32, align 4
-  %result = alloca i32, align 4
+  %assignment_value = alloca ptr, align 4
+  %result = alloca ptr, align 4
   %one_value = alloca double, align 8
   %zero_value = alloca double, align 8
   %one = alloca i64, align 8
   %zero = alloca i64, align 8
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  store i64 0, ptr %zero, align 4
-  store i64 1, ptr %one, align 4
+  store i64 0, ptr %zero, align 8
+  store i64 1, ptr %one, align 8
   store double 0.000000e+00, ptr %zero_value, align 8
   store double 1.000000e+00, ptr %one_value, align 8
-  store i32 0, ptr %result, align 4
+  store ptr null, ptr %result, align 4
   %data = getelementptr inbounds i8, ptr %text1, i8 0
-  %place = load i32, ptr %data, align 4
-  %eq = icmp eq i32 %place, 0
-  br i1 %eq, label %short_circuit.merge, label %short_circuit.rhs
+  %place = load ptr, ptr %data, align 4
+  %pointer_cmp = icmp eq ptr %place, null
+  br i1 %pointer_cmp, label %short_circuit.merge, label %short_circuit.rhs
 
 short_circuit.rhs:                                ; preds = %entry
   %length = getelementptr inbounds i8, ptr %text1, i8 8
-  %place2 = load i64, ptr %length, align 4
-  %zero3 = load i64, ptr %zero, align 4
-  %eq4 = icmp eq i64 %place2, %zero3
+  %place2 = load i64, ptr %length, align 8
+  %zero3 = load i64, ptr %zero, align 8
+  %eq = icmp eq i64 %place2, %zero3
   br label %short_circuit.merge
 
 short_circuit.merge:                              ; preds = %short_circuit.rhs, %entry
-  %short_circuit = phi i1 [ true, %entry ], [ %eq4, %short_circuit.rhs ]
+  %short_circuit = phi i1 [ true, %entry ], [ %eq, %short_circuit.rhs ]
   br i1 %short_circuit, label %if.then, label %if.else
 
 if.then:                                          ; preds = %short_circuit.merge
-  store i32 0, ptr %assignment_value, align 4
-  %assignment_value5 = load i32, ptr %assignment_value, align 4
-  store i32 %assignment_value5, ptr %result, align 4
+  store ptr null, ptr %assignment_value, align 4
+  %assignment_value4 = load ptr, ptr %assignment_value, align 4
+  store ptr %assignment_value4, ptr %result, align 4
   br label %if.merge
 
 if.else:                                          ; preds = %short_circuit.merge
-  %data6 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place7 = load i32, ptr %data6, align 4
-  %zero8 = load i64, ptr %zero, align 4
-  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(i32 %place7, i64 %zero8)
+  %data5 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place6 = load ptr, ptr %data5, align 4
+  %zero7 = load i64, ptr %zero, align 8
+  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(ptr %place6, i64 %zero7)
   store i8 %call, ptr %first, align 1
-  %first9 = load i8, ptr %first, align 1
-  %call10 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f706c7573(i8 %first9)
-  store i1 %call10, ptr %rejected, align 1
-  %zero11 = load i64, ptr %zero, align 4
-  store i64 %zero11, ptr %pos, align 4
+  %first8 = load i8, ptr %first, align 1
+  %call9 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f706c7573(i8 %first8)
+  store i1 %call9, ptr %rejected, align 1
+  %zero10 = load i64, ptr %zero, align 8
+  store i64 %zero10, ptr %pos, align 8
   store i1 false, ptr %negative, align 1
-  %first12 = load i8, ptr %first, align 1
-  %call13 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %first12)
-  br i1 %call13, label %if.then14, label %if.merge15
+  %first11 = load i8, ptr %first, align 1
+  %call12 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %first11)
+  br i1 %call12, label %if.then13, label %if.merge14
 
-if.merge:                                         ; preds = %if.merge23, %if.then
-  %result47 = load i32, ptr %result, align 4
-  %return_result_is_null = icmp eq i32 %result47, 0
+if.merge:                                         ; preds = %if.merge22, %if.then
+  %result46 = load ptr, ptr %result, align 4
+  %return_result_is_null = icmp eq ptr %result46, null
   br i1 %return_result_is_null, label %return_result_null_0, label %return_result_copy_1
 
-if.then14:                                        ; preds = %if.else
-  store i1 true, ptr %assignment_value16, align 1
-  %assignment_value17 = load i1, ptr %assignment_value16, align 1
-  store i1 %assignment_value17, ptr %negative, align 1
-  %one18 = load i64, ptr %one, align 4
-  store i64 %one18, ptr %assignment_value19, align 4
-  %assignment_value20 = load i64, ptr %assignment_value19, align 4
-  store i64 %assignment_value20, ptr %pos, align 4
-  br label %if.merge15
+if.then13:                                        ; preds = %if.else
+  store i1 true, ptr %assignment_value15, align 1
+  %assignment_value16 = load i1, ptr %assignment_value15, align 1
+  store i1 %assignment_value16, ptr %negative, align 1
+  %one17 = load i64, ptr %one, align 8
+  store i64 %one17, ptr %assignment_value18, align 8
+  %assignment_value19 = load i64, ptr %assignment_value18, align 8
+  store i64 %assignment_value19, ptr %pos, align 8
+  br label %if.merge14
 
-if.merge15:                                       ; preds = %if.then14, %if.else
-  %rejected21 = load i1, ptr %rejected, align 1
-  %not = xor i1 %rejected21, true
-  br i1 %not, label %if.then22, label %if.merge23
+if.merge14:                                       ; preds = %if.then13, %if.else
+  %rejected20 = load i1, ptr %rejected, align 1
+  %not = xor i1 %rejected20, true
+  br i1 %not, label %if.then21, label %if.merge22
 
-if.then22:                                        ; preds = %if.merge15
-  %data24 = getelementptr inbounds i8, ptr %text1, i8 0
-  %place25 = load i32, ptr %data24, align 4
-  %pos26 = load i64, ptr %pos, align 4
-  %length27 = getelementptr inbounds i8, ptr %text1, i8 8
-  %place28 = load i64, ptr %length27, align 4
-  %call29 = call { double, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f663634(i32 %place25, i64 %pos26, i64 %place28)
-  %output = extractvalue { double, i1 } %call29, 0
+if.then21:                                        ; preds = %if.merge14
+  %data23 = getelementptr inbounds i8, ptr %text1, i8 0
+  %place24 = load ptr, ptr %data23, align 4
+  %pos25 = load i64, ptr %pos, align 8
+  %length26 = getelementptr inbounds i8, ptr %text1, i8 8
+  %place27 = load i64, ptr %length26, align 8
+  %call28 = call { double, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f663634(ptr %place24, i64 %pos25, i64 %place27)
+  %output = extractvalue { double, i1 } %call28, 0
   store double %output, ptr %magnitude, align 8
-  %output30 = extractvalue { double, i1 } %call29, 1
-  store i1 %output30, ptr %valid, align 1
-  %valid31 = load i1, ptr %valid, align 1
-  br i1 %valid31, label %if.then32, label %if.merge33
+  %output29 = extractvalue { double, i1 } %call28, 1
+  store i1 %output29, ptr %valid, align 1
+  %valid30 = load i1, ptr %valid, align 1
+  br i1 %valid30, label %if.then31, label %if.merge32
 
-if.merge23:                                       ; preds = %if.merge33, %if.merge15
+if.merge22:                                       ; preds = %if.merge32, %if.merge14
   br label %if.merge
 
-if.then32:                                        ; preds = %if.then22
-  %magnitude34 = load double, ptr %magnitude, align 8
-  store double %magnitude34, ptr %value, align 8
-  %negative35 = load i1, ptr %negative, align 1
-  br i1 %negative35, label %if.then36, label %if.merge37
+if.then31:                                        ; preds = %if.then21
+  %magnitude33 = load double, ptr %magnitude, align 8
+  store double %magnitude33, ptr %value, align 8
+  %negative34 = load i1, ptr %negative, align 1
+  br i1 %negative34, label %if.then35, label %if.merge36
 
-if.merge33:                                       ; preds = %if.merge37, %if.then22
-  br label %if.merge23
+if.merge32:                                       ; preds = %if.merge36, %if.then21
+  br label %if.merge22
 
-if.then36:                                        ; preds = %if.then32
-  %zero_value38 = load double, ptr %zero_value, align 8
-  %one_value39 = load double, ptr %one_value, align 8
-  %sub = fsub double %zero_value38, %one_value39
+if.then35:                                        ; preds = %if.then31
+  %zero_value37 = load double, ptr %zero_value, align 8
+  %one_value38 = load double, ptr %one_value, align 8
+  %sub = fsub double %zero_value37, %one_value38
   store double %sub, ptr %neg_one, align 8
-  %magnitude40 = load double, ptr %magnitude, align 8
-  %neg_one41 = load double, ptr %neg_one, align 8
-  %mul = fmul double %magnitude40, %neg_one41
-  store double %mul, ptr %assignment_value42, align 8
-  %assignment_value43 = load double, ptr %assignment_value42, align 8
-  store double %assignment_value43, ptr %value, align 8
-  br label %if.merge37
+  %magnitude39 = load double, ptr %magnitude, align 8
+  %neg_one40 = load double, ptr %neg_one, align 8
+  %mul = fmul double %magnitude39, %neg_one40
+  store double %mul, ptr %assignment_value41, align 8
+  %assignment_value42 = load double, ptr %assignment_value41, align 8
+  store double %assignment_value42, ptr %value, align 8
+  br label %if.merge36
 
-if.merge37:                                       ; preds = %if.then36, %if.then32
-  %value44 = load double, ptr %value, align 8
-  store double %value44, ptr %out, align 8
-  %address = ptrtoint ptr %out to i32
-  store i32 %address, ptr %assignment_value45, align 4
-  %assignment_value46 = load i32, ptr %assignment_value45, align 4
-  store i32 %assignment_value46, ptr %result, align 4
-  br label %if.merge33
+if.merge36:                                       ; preds = %if.then35, %if.then31
+  %value43 = load double, ptr %value, align 8
+  store double %value43, ptr %out, align 8
+  store ptr %out, ptr %assignment_value44, align 4
+  %assignment_value45 = load ptr, ptr %assignment_value44, align 4
+  store ptr %assignment_value45, ptr %result, align 4
+  br label %if.merge32
 
 return_result_null_0:                             ; preds = %if.merge
   br label %return_result_merge_2
@@ -7806,18 +7655,16 @@ return_result_copy_1:                             ; preds = %if.merge
   br i1 %allocation_failed, label %allocation_panic, label %allocation_continue
 
 return_result_merge_2:                            ; preds = %allocation_continue, %return_result_null_0
-  %return_result = phi i32 [ 0, %return_result_null_0 ], [ %return_result_address, %allocation_continue ]
-  ret i32 %return_result
+  %return_result = phi ptr [ null, %return_result_null_0 ], [ %allocation, %allocation_continue ]
+  ret ptr %return_result
 
 allocation_panic:                                 ; preds = %return_result_copy_1
   call void @__wosy_core_system_panic()
   unreachable
 
 allocation_continue:                              ; preds = %return_result_copy_1
-  %return_result_source = inttoptr i32 %result47 to ptr
-  %return_result_value = load double, ptr %return_result_source, align 8
+  %return_result_value = load double, ptr %result46, align 8
   store double %return_result_value, ptr %allocation, align 8
-  %return_result_address = ptrtoint ptr %allocation to i32
   br label %return_result_merge_2
 }
 
@@ -7825,8 +7672,8 @@ define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__3064373834
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
-  %assignment_value31 = alloca i32, align 4
-  %data = alloca i32, align 4
+  %assignment_value31 = alloca ptr, align 4
+  %data = alloca ptr, align 4
   %assignment_value28 = alloca i64, align 8
   %assignment_value25 = alloca i8, align 1
   %assignment_value22 = alloca i8, align 1
@@ -7869,7 +7716,7 @@ allocation_continue:                              ; preds = %entry
   %assignment_value13 = load i8, ptr %assignment_value12, align 1
   %array_element14 = getelementptr inbounds i8, ptr %allocation, i64 4
   store i8 %assignment_value13, ptr %array_element14, align 1
-  store i64 5, ptr %length, align 4
+  store i64 5, ptr %length, align 8
   %value15 = load i1, ptr %value1, align 1
   br i1 %value15, label %if.then, label %if.merge
 
@@ -7890,24 +7737,23 @@ if.then:                                          ; preds = %allocation_continue
   %assignment_value26 = load i8, ptr %assignment_value25, align 1
   %array_element27 = getelementptr inbounds i8, ptr %allocation, i64 3
   store i8 %assignment_value26, ptr %array_element27, align 1
-  store i64 4, ptr %assignment_value28, align 4
-  %assignment_value29 = load i64, ptr %assignment_value28, align 4
-  store i64 %assignment_value29, ptr %length, align 4
+  store i64 4, ptr %assignment_value28, align 8
+  %assignment_value29 = load i64, ptr %assignment_value28, align 8
+  store i64 %assignment_value29, ptr %length, align 8
   br label %if.merge
 
 if.merge:                                         ; preds = %if.then, %allocation_continue
-  store i32 0, ptr %data, align 4
+  store ptr null, ptr %data, align 4
   %array_element30 = getelementptr inbounds i8, ptr %allocation, i64 0
-  %address = ptrtoint ptr %array_element30 to i32
-  store i32 %address, ptr %assignment_value31, align 4
-  %assignment_value32 = load i32, ptr %assignment_value31, align 4
-  store i32 %assignment_value32, ptr %data, align 4
-  %data33 = load i32, ptr %data, align 4
-  %length34 = load i64, ptr %length, align 4
+  store ptr %array_element30, ptr %assignment_value31, align 4
+  %assignment_value32 = load ptr, ptr %assignment_value31, align 4
+  store ptr %assignment_value32, ptr %data, align 4
+  %data33 = load ptr, ptr %data, align 4
+  %length34 = load i64, ptr %length, align 8
   %data35 = getelementptr inbounds i8, ptr %struct_literal, i8 0
-  store i32 %data33, ptr %data35, align 4
+  store ptr %data33, ptr %data35, align 4
   %length36 = getelementptr inbounds i8, ptr %struct_literal, i8 8
-  store i64 %length34, ptr %length36, align 4
+  store i64 %length34, ptr %length36, align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text, ptr align 1 %struct_literal, i32 16, i1 false)
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %0, ptr align 1 %text, i32 16, i1 false)
   ret ptr %allocation
@@ -7917,8 +7763,8 @@ define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__3064373834
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
-  %assignment_value137 = alloca i32, align 4
-  %data = alloca i32, align 4
+  %assignment_value137 = alloca ptr, align 4
+  %data = alloca ptr, align 4
   %assignment_value132 = alloca i8, align 1
   %assignment_value122 = alloca i8, align 1
   %assignment_value110 = alloca i8, align 1
@@ -7962,10 +7808,10 @@ allocation_panic:                                 ; preds = %entry
   unreachable
 
 allocation_continue:                              ; preds = %entry
-  store i64 1, ptr %one, align 4
-  store i64 2, ptr %two, align 4
-  store i64 3, ptr %three, align 4
-  store i64 4, ptr %four, align 4
+  store i64 1, ptr %one, align 8
+  store i64 2, ptr %two, align 8
+  store i64 3, ptr %three, align 8
+  store i64 4, ptr %four, align 8
   store i32 128, ptr %ascii_limit, align 4
   store i32 2048, ptr %two_byte_limit, align 4
   store i32 65536, ptr %three_byte_limit, align 4
@@ -7977,18 +7823,18 @@ allocation_continue:                              ; preds = %entry
   store i32 6, ptr %shift_six, align 4
   store i32 12, ptr %shift_twelve, align 4
   store i32 18, ptr %shift_eighteen, align 4
-  %one3 = load i64, ptr %one, align 4
-  store i64 %one3, ptr %length, align 4
+  %one3 = load i64, ptr %one, align 8
+  store i64 %one3, ptr %length, align 8
   %scalar4 = load i32, ptr %scalar, align 4
   %ascii_limit5 = load i32, ptr %ascii_limit, align 4
   %ge = icmp uge i32 %scalar4, %ascii_limit5
   br i1 %ge, label %if.then, label %if.merge
 
 if.then:                                          ; preds = %allocation_continue
-  %two6 = load i64, ptr %two, align 4
-  store i64 %two6, ptr %assignment_value, align 4
-  %assignment_value7 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value7, ptr %length, align 4
+  %two6 = load i64, ptr %two, align 8
+  store i64 %two6, ptr %assignment_value, align 8
+  %assignment_value7 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value7, ptr %length, align 8
   br label %if.merge
 
 if.merge:                                         ; preds = %if.then, %allocation_continue
@@ -7998,10 +7844,10 @@ if.merge:                                         ; preds = %if.then, %allocatio
   br i1 %ge10, label %if.then11, label %if.merge12
 
 if.then11:                                        ; preds = %if.merge
-  %three13 = load i64, ptr %three, align 4
-  store i64 %three13, ptr %assignment_value14, align 4
-  %assignment_value15 = load i64, ptr %assignment_value14, align 4
-  store i64 %assignment_value15, ptr %length, align 4
+  %three13 = load i64, ptr %three, align 8
+  store i64 %three13, ptr %assignment_value14, align 8
+  %assignment_value15 = load i64, ptr %assignment_value14, align 8
+  store i64 %assignment_value15, ptr %length, align 8
   br label %if.merge12
 
 if.merge12:                                       ; preds = %if.then11, %if.merge
@@ -8011,15 +7857,15 @@ if.merge12:                                       ; preds = %if.then11, %if.merg
   br i1 %ge18, label %if.then19, label %if.merge20
 
 if.then19:                                        ; preds = %if.merge12
-  %four21 = load i64, ptr %four, align 4
-  store i64 %four21, ptr %assignment_value22, align 4
-  %assignment_value23 = load i64, ptr %assignment_value22, align 4
-  store i64 %assignment_value23, ptr %length, align 4
+  %four21 = load i64, ptr %four, align 8
+  store i64 %four21, ptr %assignment_value22, align 8
+  %assignment_value23 = load i64, ptr %assignment_value22, align 8
+  store i64 %assignment_value23, ptr %length, align 8
   br label %if.merge20
 
 if.merge20:                                       ; preds = %if.then19, %if.merge12
-  %length24 = load i64, ptr %length, align 4
-  %one25 = load i64, ptr %one, align 4
+  %length24 = load i64, ptr %length, align 8
+  %one25 = load i64, ptr %one, align 8
   %eq = icmp eq i64 %length24, %one25
   br i1 %eq, label %if.then26, label %if.merge27
 
@@ -8033,8 +7879,8 @@ if.then26:                                        ; preds = %if.merge20
   br label %if.merge27
 
 if.merge27:                                       ; preds = %if.then26, %if.merge20
-  %length31 = load i64, ptr %length, align 4
-  %two32 = load i64, ptr %two, align 4
+  %length31 = load i64, ptr %length, align 8
+  %two32 = load i64, ptr %two, align 8
   %eq33 = icmp eq i64 %length31, %two32
   br i1 %eq33, label %if.then34, label %if.merge35
 
@@ -8057,14 +7903,14 @@ if.then34:                                        ; preds = %if.merge27
   %int_trunc47 = trunc i32 %or46 to i8
   store i8 %int_trunc47, ptr %assignment_value48, align 1
   %assignment_value49 = load i8, ptr %assignment_value48, align 1
-  %one50 = load i64, ptr %one, align 4
+  %one50 = load i64, ptr %one, align 8
   %array_element51 = getelementptr inbounds i8, ptr %allocation, i64 %one50
   store i8 %assignment_value49, ptr %array_element51, align 1
   br label %if.merge35
 
 if.merge35:                                       ; preds = %if.then34, %if.merge27
-  %length52 = load i64, ptr %length, align 4
-  %three53 = load i64, ptr %three, align 4
+  %length52 = load i64, ptr %length, align 8
+  %three53 = load i64, ptr %three, align 8
   %eq54 = icmp eq i64 %length52, %three53
   br i1 %eq54, label %if.then55, label %if.merge56
 
@@ -8089,7 +7935,7 @@ if.then55:                                        ; preds = %if.merge35
   %int_trunc73 = trunc i32 %or72 to i8
   store i8 %int_trunc73, ptr %assignment_value74, align 1
   %assignment_value75 = load i8, ptr %assignment_value74, align 1
-  %one76 = load i64, ptr %one, align 4
+  %one76 = load i64, ptr %one, align 8
   %array_element77 = getelementptr inbounds i8, ptr %allocation, i64 %one76
   store i8 %assignment_value75, ptr %array_element77, align 1
   %continuation_prefix78 = load i32, ptr %continuation_prefix, align 4
@@ -8100,14 +7946,14 @@ if.then55:                                        ; preds = %if.merge35
   %int_trunc83 = trunc i32 %or82 to i8
   store i8 %int_trunc83, ptr %assignment_value84, align 1
   %assignment_value85 = load i8, ptr %assignment_value84, align 1
-  %two86 = load i64, ptr %two, align 4
+  %two86 = load i64, ptr %two, align 8
   %array_element87 = getelementptr inbounds i8, ptr %allocation, i64 %two86
   store i8 %assignment_value85, ptr %array_element87, align 1
   br label %if.merge56
 
 if.merge56:                                       ; preds = %if.then55, %if.merge35
-  %length88 = load i64, ptr %length, align 4
-  %four89 = load i64, ptr %four, align 4
+  %length88 = load i64, ptr %length, align 8
+  %four89 = load i64, ptr %four, align 8
   %eq90 = icmp eq i64 %length88, %four89
   br i1 %eq90, label %if.then91, label %if.merge92
 
@@ -8132,7 +7978,7 @@ if.then91:                                        ; preds = %if.merge56
   %int_trunc109 = trunc i32 %or108 to i8
   store i8 %int_trunc109, ptr %assignment_value110, align 1
   %assignment_value111 = load i8, ptr %assignment_value110, align 1
-  %one112 = load i64, ptr %one, align 4
+  %one112 = load i64, ptr %one, align 8
   %array_element113 = getelementptr inbounds i8, ptr %allocation, i64 %one112
   store i8 %assignment_value111, ptr %array_element113, align 1
   %continuation_prefix114 = load i32, ptr %continuation_prefix, align 4
@@ -8145,7 +7991,7 @@ if.then91:                                        ; preds = %if.merge56
   %int_trunc121 = trunc i32 %or120 to i8
   store i8 %int_trunc121, ptr %assignment_value122, align 1
   %assignment_value123 = load i8, ptr %assignment_value122, align 1
-  %two124 = load i64, ptr %two, align 4
+  %two124 = load i64, ptr %two, align 8
   %array_element125 = getelementptr inbounds i8, ptr %allocation, i64 %two124
   store i8 %assignment_value123, ptr %array_element125, align 1
   %continuation_prefix126 = load i32, ptr %continuation_prefix, align 4
@@ -8156,24 +8002,23 @@ if.then91:                                        ; preds = %if.merge56
   %int_trunc131 = trunc i32 %or130 to i8
   store i8 %int_trunc131, ptr %assignment_value132, align 1
   %assignment_value133 = load i8, ptr %assignment_value132, align 1
-  %three134 = load i64, ptr %three, align 4
+  %three134 = load i64, ptr %three, align 8
   %array_element135 = getelementptr inbounds i8, ptr %allocation, i64 %three134
   store i8 %assignment_value133, ptr %array_element135, align 1
   br label %if.merge92
 
 if.merge92:                                       ; preds = %if.then91, %if.merge56
-  store i32 0, ptr %data, align 4
+  store ptr null, ptr %data, align 4
   %array_element136 = getelementptr inbounds i8, ptr %allocation, i64 0
-  %address = ptrtoint ptr %array_element136 to i32
-  store i32 %address, ptr %assignment_value137, align 4
-  %assignment_value138 = load i32, ptr %assignment_value137, align 4
-  store i32 %assignment_value138, ptr %data, align 4
-  %data139 = load i32, ptr %data, align 4
-  %length140 = load i64, ptr %length, align 4
+  store ptr %array_element136, ptr %assignment_value137, align 4
+  %assignment_value138 = load ptr, ptr %assignment_value137, align 4
+  store ptr %assignment_value138, ptr %data, align 4
+  %data139 = load ptr, ptr %data, align 4
+  %length140 = load i64, ptr %length, align 8
   %data141 = getelementptr inbounds i8, ptr %struct_literal, i8 0
-  store i32 %data139, ptr %data141, align 4
+  store ptr %data139, ptr %data141, align 4
   %length142 = getelementptr inbounds i8, ptr %struct_literal, i8 8
-  store i64 %length140, ptr %length142, align 4
+  store i64 %length140, ptr %length142, align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text, ptr align 1 %struct_literal, i32 16, i1 false)
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %0, ptr align 1 %text, i32 16, i1 false)
   ret ptr %allocation
@@ -8196,16 +8041,16 @@ entry:
   %minus = alloca i8, align 1
   %one = alloca i64, align 8
   %zero = alloca i8, align 1
-  %scratch1 = alloca ptr, align 8
-  store ptr %scratch, ptr %scratch1, align 8
+  %scratch1 = alloca ptr, align 4
+  store ptr %scratch, ptr %scratch1, align 4
   %index2 = alloca i64, align 8
-  store i64 %index, ptr %index2, align 4
+  store i64 %index, ptr %index2, align 8
   %remaining3 = alloca i8, align 1
   store i8 %remaining, ptr %remaining3, align 1
   %negative4 = alloca i1, align 1
   store i1 %negative, ptr %negative4, align 1
   %capacity5 = alloca i64, align 8
-  store i64 %capacity, ptr %capacity5, align 4
+  store i64 %capacity, ptr %capacity5, align 8
   store i8 0, ptr %zero, align 1
   %remaining6 = load i8, ptr %remaining3, align 1
   %zero7 = load i8, ptr %zero, align 1
@@ -8230,33 +8075,33 @@ if.merge:                                         ; preds = %if.merge30, %if.mer
   ret i64 %if
 
 if.then9:                                         ; preds = %if.then
-  store i64 1, ptr %one, align 4
+  store i64 1, ptr %one, align 8
   store i8 45, ptr %minus, align 1
-  %index11 = load i64, ptr %index2, align 4
-  %one12 = load i64, ptr %one, align 4
+  %index11 = load i64, ptr %index2, align 8
+  %one12 = load i64, ptr %one, align 8
   %sub = sub i64 %index11, %one12
-  store i64 %sub, ptr %assignment_value, align 4
-  %assignment_value13 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value13, ptr %index2, align 4
+  store i64 %sub, ptr %assignment_value, align 8
+  %assignment_value13 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value13, ptr %index2, align 8
   %minus14 = load i8, ptr %minus, align 1
   store i8 %minus14, ptr %assignment_value15, align 1
   %assignment_value16 = load i8, ptr %assignment_value15, align 1
-  %scratch17 = load ptr, ptr %scratch1, align 8
-  %index18 = load i64, ptr %index2, align 4
+  %scratch17 = load ptr, ptr %scratch1, align 4
+  %index18 = load i64, ptr %index2, align 8
   %array_element = getelementptr inbounds i8, ptr %scratch17, i64 %index18
   store i8 %assignment_value16, ptr %array_element, align 1
   br label %if.merge10
 
 if.merge10:                                       ; preds = %if.then9, %if.then
-  %capacity19 = load i64, ptr %capacity5, align 4
-  %index20 = load i64, ptr %index2, align 4
+  %capacity19 = load i64, ptr %capacity5, align 8
+  %index20 = load i64, ptr %index2, align 8
   %sub21 = sub i64 %capacity19, %index20
-  store i64 %sub21, ptr %length, align 4
-  %scratch22 = load ptr, ptr %scratch1, align 8
-  %index23 = load i64, ptr %index2, align 4
-  %capacity24 = load i64, ptr %capacity5, align 4
+  store i64 %sub21, ptr %length, align 8
+  %scratch22 = load ptr, ptr %scratch1, align 4
+  %index23 = load i64, ptr %index2, align 8
+  %capacity24 = load i64, ptr %capacity5, align 8
   call void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch22, i64 0, i64 %index23, i64 %capacity24)
-  %length25 = load i64, ptr %length, align 4
+  %length25 = load i64, ptr %length, align 8
   br label %if.merge
 
 if.then29:                                        ; preds = %if.else
@@ -8275,30 +8120,30 @@ if.merge30:                                       ; preds = %if.then29, %if.else
   %wide_digit37 = load i16, ptr %wide_digit, align 2
   %int_trunc = trunc i16 %wide_digit37 to i8
   store i8 %int_trunc, ptr %digit, align 1
-  store i64 1, ptr %one38, align 4
+  store i64 1, ptr %one38, align 8
   store i8 48, ptr %zero_digit, align 1
-  %index39 = load i64, ptr %index2, align 4
-  %one40 = load i64, ptr %one38, align 4
+  %index39 = load i64, ptr %index2, align 8
+  %one40 = load i64, ptr %one38, align 8
   %sub41 = sub i64 %index39, %one40
-  store i64 %sub41, ptr %assignment_value42, align 4
-  %assignment_value43 = load i64, ptr %assignment_value42, align 4
-  store i64 %assignment_value43, ptr %index2, align 4
+  store i64 %sub41, ptr %assignment_value42, align 8
+  %assignment_value43 = load i64, ptr %assignment_value42, align 8
+  store i64 %assignment_value43, ptr %index2, align 8
   %zero_digit44 = load i8, ptr %zero_digit, align 1
   %digit45 = load i8, ptr %digit, align 1
   %add = add i8 %zero_digit44, %digit45
   store i8 %add, ptr %assignment_value46, align 1
   %assignment_value47 = load i8, ptr %assignment_value46, align 1
-  %scratch48 = load ptr, ptr %scratch1, align 8
-  %index49 = load i64, ptr %index2, align 4
+  %scratch48 = load ptr, ptr %scratch1, align 4
+  %index49 = load i64, ptr %index2, align 8
   %array_element50 = getelementptr inbounds i8, ptr %scratch48, i64 %index49
   store i8 %assignment_value47, ptr %array_element50, align 1
-  %scratch51 = load ptr, ptr %scratch1, align 8
-  %index52 = load i64, ptr %index2, align 4
+  %scratch51 = load ptr, ptr %scratch1, align 4
+  %index52 = load i64, ptr %index2, align 8
   %remaining53 = load i8, ptr %remaining3, align 1
   %ten54 = load i8, ptr %ten, align 1
   %div = sdiv i8 %remaining53, %ten54
   %negative55 = load i1, ptr %negative4, align 1
-  %capacity56 = load i64, ptr %capacity5, align 4
+  %capacity56 = load i64, ptr %capacity5, align 8
   %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f6938(ptr %scratch51, i64 %index52, i8 %div, i1 %negative55, i64 %capacity56)
   br label %if.merge
 }
@@ -8319,16 +8164,16 @@ entry:
   %minus = alloca i8, align 1
   %one = alloca i64, align 8
   %zero = alloca i16, align 2
-  %scratch1 = alloca ptr, align 8
-  store ptr %scratch, ptr %scratch1, align 8
+  %scratch1 = alloca ptr, align 4
+  store ptr %scratch, ptr %scratch1, align 4
   %index2 = alloca i64, align 8
-  store i64 %index, ptr %index2, align 4
+  store i64 %index, ptr %index2, align 8
   %remaining3 = alloca i16, align 2
   store i16 %remaining, ptr %remaining3, align 2
   %negative4 = alloca i1, align 1
   store i1 %negative, ptr %negative4, align 1
   %capacity5 = alloca i64, align 8
-  store i64 %capacity, ptr %capacity5, align 4
+  store i64 %capacity, ptr %capacity5, align 8
   store i16 0, ptr %zero, align 2
   %remaining6 = load i16, ptr %remaining3, align 2
   %zero7 = load i16, ptr %zero, align 2
@@ -8353,33 +8198,33 @@ if.merge:                                         ; preds = %if.merge30, %if.mer
   ret i64 %if
 
 if.then9:                                         ; preds = %if.then
-  store i64 1, ptr %one, align 4
+  store i64 1, ptr %one, align 8
   store i8 45, ptr %minus, align 1
-  %index11 = load i64, ptr %index2, align 4
-  %one12 = load i64, ptr %one, align 4
+  %index11 = load i64, ptr %index2, align 8
+  %one12 = load i64, ptr %one, align 8
   %sub = sub i64 %index11, %one12
-  store i64 %sub, ptr %assignment_value, align 4
-  %assignment_value13 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value13, ptr %index2, align 4
+  store i64 %sub, ptr %assignment_value, align 8
+  %assignment_value13 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value13, ptr %index2, align 8
   %minus14 = load i8, ptr %minus, align 1
   store i8 %minus14, ptr %assignment_value15, align 1
   %assignment_value16 = load i8, ptr %assignment_value15, align 1
-  %scratch17 = load ptr, ptr %scratch1, align 8
-  %index18 = load i64, ptr %index2, align 4
+  %scratch17 = load ptr, ptr %scratch1, align 4
+  %index18 = load i64, ptr %index2, align 8
   %array_element = getelementptr inbounds i8, ptr %scratch17, i64 %index18
   store i8 %assignment_value16, ptr %array_element, align 1
   br label %if.merge10
 
 if.merge10:                                       ; preds = %if.then9, %if.then
-  %capacity19 = load i64, ptr %capacity5, align 4
-  %index20 = load i64, ptr %index2, align 4
+  %capacity19 = load i64, ptr %capacity5, align 8
+  %index20 = load i64, ptr %index2, align 8
   %sub21 = sub i64 %capacity19, %index20
-  store i64 %sub21, ptr %length, align 4
-  %scratch22 = load ptr, ptr %scratch1, align 8
-  %index23 = load i64, ptr %index2, align 4
-  %capacity24 = load i64, ptr %capacity5, align 4
+  store i64 %sub21, ptr %length, align 8
+  %scratch22 = load ptr, ptr %scratch1, align 4
+  %index23 = load i64, ptr %index2, align 8
+  %capacity24 = load i64, ptr %capacity5, align 8
   call void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch22, i64 0, i64 %index23, i64 %capacity24)
-  %length25 = load i64, ptr %length, align 4
+  %length25 = load i64, ptr %length, align 8
   br label %if.merge
 
 if.then29:                                        ; preds = %if.else
@@ -8395,30 +8240,30 @@ if.merge30:                                       ; preds = %if.then29, %if.else
   %digit_signed36 = load i16, ptr %digit_signed, align 2
   %int_trunc = trunc i16 %digit_signed36 to i8
   store i8 %int_trunc, ptr %digit, align 1
-  store i64 1, ptr %one37, align 4
+  store i64 1, ptr %one37, align 8
   store i8 48, ptr %zero_digit, align 1
-  %index38 = load i64, ptr %index2, align 4
-  %one39 = load i64, ptr %one37, align 4
+  %index38 = load i64, ptr %index2, align 8
+  %one39 = load i64, ptr %one37, align 8
   %sub40 = sub i64 %index38, %one39
-  store i64 %sub40, ptr %assignment_value41, align 4
-  %assignment_value42 = load i64, ptr %assignment_value41, align 4
-  store i64 %assignment_value42, ptr %index2, align 4
+  store i64 %sub40, ptr %assignment_value41, align 8
+  %assignment_value42 = load i64, ptr %assignment_value41, align 8
+  store i64 %assignment_value42, ptr %index2, align 8
   %zero_digit43 = load i8, ptr %zero_digit, align 1
   %digit44 = load i8, ptr %digit, align 1
   %add = add i8 %zero_digit43, %digit44
   store i8 %add, ptr %assignment_value45, align 1
   %assignment_value46 = load i8, ptr %assignment_value45, align 1
-  %scratch47 = load ptr, ptr %scratch1, align 8
-  %index48 = load i64, ptr %index2, align 4
+  %scratch47 = load ptr, ptr %scratch1, align 4
+  %index48 = load i64, ptr %index2, align 8
   %array_element49 = getelementptr inbounds i8, ptr %scratch47, i64 %index48
   store i8 %assignment_value46, ptr %array_element49, align 1
-  %scratch50 = load ptr, ptr %scratch1, align 8
-  %index51 = load i64, ptr %index2, align 4
+  %scratch50 = load ptr, ptr %scratch1, align 4
+  %index51 = load i64, ptr %index2, align 8
   %remaining52 = load i16, ptr %remaining3, align 2
   %ten53 = load i16, ptr %ten, align 2
   %div = sdiv i16 %remaining52, %ten53
   %negative54 = load i1, ptr %negative4, align 1
-  %capacity55 = load i64, ptr %capacity5, align 4
+  %capacity55 = load i64, ptr %capacity5, align 8
   %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f693136(ptr %scratch50, i64 %index51, i16 %div, i1 %negative54, i64 %capacity55)
   br label %if.merge
 }
@@ -8439,16 +8284,16 @@ entry:
   %minus = alloca i8, align 1
   %one = alloca i64, align 8
   %zero = alloca i32, align 4
-  %scratch1 = alloca ptr, align 8
-  store ptr %scratch, ptr %scratch1, align 8
+  %scratch1 = alloca ptr, align 4
+  store ptr %scratch, ptr %scratch1, align 4
   %index2 = alloca i64, align 8
-  store i64 %index, ptr %index2, align 4
+  store i64 %index, ptr %index2, align 8
   %remaining3 = alloca i32, align 4
   store i32 %remaining, ptr %remaining3, align 4
   %negative4 = alloca i1, align 1
   store i1 %negative, ptr %negative4, align 1
   %capacity5 = alloca i64, align 8
-  store i64 %capacity, ptr %capacity5, align 4
+  store i64 %capacity, ptr %capacity5, align 8
   store i32 0, ptr %zero, align 4
   %remaining6 = load i32, ptr %remaining3, align 4
   %zero7 = load i32, ptr %zero, align 4
@@ -8473,33 +8318,33 @@ if.merge:                                         ; preds = %if.merge30, %if.mer
   ret i64 %if
 
 if.then9:                                         ; preds = %if.then
-  store i64 1, ptr %one, align 4
+  store i64 1, ptr %one, align 8
   store i8 45, ptr %minus, align 1
-  %index11 = load i64, ptr %index2, align 4
-  %one12 = load i64, ptr %one, align 4
+  %index11 = load i64, ptr %index2, align 8
+  %one12 = load i64, ptr %one, align 8
   %sub = sub i64 %index11, %one12
-  store i64 %sub, ptr %assignment_value, align 4
-  %assignment_value13 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value13, ptr %index2, align 4
+  store i64 %sub, ptr %assignment_value, align 8
+  %assignment_value13 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value13, ptr %index2, align 8
   %minus14 = load i8, ptr %minus, align 1
   store i8 %minus14, ptr %assignment_value15, align 1
   %assignment_value16 = load i8, ptr %assignment_value15, align 1
-  %scratch17 = load ptr, ptr %scratch1, align 8
-  %index18 = load i64, ptr %index2, align 4
+  %scratch17 = load ptr, ptr %scratch1, align 4
+  %index18 = load i64, ptr %index2, align 8
   %array_element = getelementptr inbounds i8, ptr %scratch17, i64 %index18
   store i8 %assignment_value16, ptr %array_element, align 1
   br label %if.merge10
 
 if.merge10:                                       ; preds = %if.then9, %if.then
-  %capacity19 = load i64, ptr %capacity5, align 4
-  %index20 = load i64, ptr %index2, align 4
+  %capacity19 = load i64, ptr %capacity5, align 8
+  %index20 = load i64, ptr %index2, align 8
   %sub21 = sub i64 %capacity19, %index20
-  store i64 %sub21, ptr %length, align 4
-  %scratch22 = load ptr, ptr %scratch1, align 8
-  %index23 = load i64, ptr %index2, align 4
-  %capacity24 = load i64, ptr %capacity5, align 4
+  store i64 %sub21, ptr %length, align 8
+  %scratch22 = load ptr, ptr %scratch1, align 4
+  %index23 = load i64, ptr %index2, align 8
+  %capacity24 = load i64, ptr %capacity5, align 8
   call void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch22, i64 0, i64 %index23, i64 %capacity24)
-  %length25 = load i64, ptr %length, align 4
+  %length25 = load i64, ptr %length, align 8
   br label %if.merge
 
 if.then29:                                        ; preds = %if.else
@@ -8515,30 +8360,30 @@ if.merge30:                                       ; preds = %if.then29, %if.else
   %digit_signed36 = load i32, ptr %digit_signed, align 4
   %int_trunc = trunc i32 %digit_signed36 to i8
   store i8 %int_trunc, ptr %digit, align 1
-  store i64 1, ptr %one37, align 4
+  store i64 1, ptr %one37, align 8
   store i8 48, ptr %zero_digit, align 1
-  %index38 = load i64, ptr %index2, align 4
-  %one39 = load i64, ptr %one37, align 4
+  %index38 = load i64, ptr %index2, align 8
+  %one39 = load i64, ptr %one37, align 8
   %sub40 = sub i64 %index38, %one39
-  store i64 %sub40, ptr %assignment_value41, align 4
-  %assignment_value42 = load i64, ptr %assignment_value41, align 4
-  store i64 %assignment_value42, ptr %index2, align 4
+  store i64 %sub40, ptr %assignment_value41, align 8
+  %assignment_value42 = load i64, ptr %assignment_value41, align 8
+  store i64 %assignment_value42, ptr %index2, align 8
   %zero_digit43 = load i8, ptr %zero_digit, align 1
   %digit44 = load i8, ptr %digit, align 1
   %add = add i8 %zero_digit43, %digit44
   store i8 %add, ptr %assignment_value45, align 1
   %assignment_value46 = load i8, ptr %assignment_value45, align 1
-  %scratch47 = load ptr, ptr %scratch1, align 8
-  %index48 = load i64, ptr %index2, align 4
+  %scratch47 = load ptr, ptr %scratch1, align 4
+  %index48 = load i64, ptr %index2, align 8
   %array_element49 = getelementptr inbounds i8, ptr %scratch47, i64 %index48
   store i8 %assignment_value46, ptr %array_element49, align 1
-  %scratch50 = load ptr, ptr %scratch1, align 8
-  %index51 = load i64, ptr %index2, align 4
+  %scratch50 = load ptr, ptr %scratch1, align 4
+  %index51 = load i64, ptr %index2, align 8
   %remaining52 = load i32, ptr %remaining3, align 4
   %ten53 = load i32, ptr %ten, align 4
   %div = sdiv i32 %remaining52, %ten53
   %negative54 = load i1, ptr %negative4, align 1
-  %capacity55 = load i64, ptr %capacity5, align 4
+  %capacity55 = load i64, ptr %capacity5, align 8
   %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f693332(ptr %scratch50, i64 %index51, i32 %div, i1 %negative54, i64 %capacity55)
   br label %if.merge
 }
@@ -8559,19 +8404,19 @@ entry:
   %minus = alloca i8, align 1
   %one = alloca i64, align 8
   %zero = alloca i64, align 8
-  %scratch1 = alloca ptr, align 8
-  store ptr %scratch, ptr %scratch1, align 8
+  %scratch1 = alloca ptr, align 4
+  store ptr %scratch, ptr %scratch1, align 4
   %index2 = alloca i64, align 8
-  store i64 %index, ptr %index2, align 4
+  store i64 %index, ptr %index2, align 8
   %remaining3 = alloca i64, align 8
-  store i64 %remaining, ptr %remaining3, align 4
+  store i64 %remaining, ptr %remaining3, align 8
   %negative4 = alloca i1, align 1
   store i1 %negative, ptr %negative4, align 1
   %capacity5 = alloca i64, align 8
-  store i64 %capacity, ptr %capacity5, align 4
-  store i64 0, ptr %zero, align 4
-  %remaining6 = load i64, ptr %remaining3, align 4
-  %zero7 = load i64, ptr %zero, align 4
+  store i64 %capacity, ptr %capacity5, align 8
+  store i64 0, ptr %zero, align 8
+  %remaining6 = load i64, ptr %remaining3, align 8
+  %zero7 = load i64, ptr %zero, align 8
   %eq = icmp eq i64 %remaining6, %zero7
   br i1 %eq, label %if.then, label %if.else
 
@@ -8580,11 +8425,11 @@ if.then:                                          ; preds = %entry
   br i1 %negative8, label %if.then9, label %if.merge10
 
 if.else:                                          ; preds = %entry
-  store i64 10, ptr %ten, align 4
-  %remaining26 = load i64, ptr %remaining3, align 4
-  %ten27 = load i64, ptr %ten, align 4
+  store i64 10, ptr %ten, align 8
+  %remaining26 = load i64, ptr %remaining3, align 8
+  %ten27 = load i64, ptr %ten, align 8
   %rem = srem i64 %remaining26, %ten27
-  store i64 %rem, ptr %digit_signed, align 4
+  store i64 %rem, ptr %digit_signed, align 8
   %negative28 = load i1, ptr %negative4, align 1
   br i1 %negative28, label %if.then29, label %if.merge30
 
@@ -8593,72 +8438,72 @@ if.merge:                                         ; preds = %if.merge30, %if.mer
   ret i64 %if
 
 if.then9:                                         ; preds = %if.then
-  store i64 1, ptr %one, align 4
+  store i64 1, ptr %one, align 8
   store i8 45, ptr %minus, align 1
-  %index11 = load i64, ptr %index2, align 4
-  %one12 = load i64, ptr %one, align 4
+  %index11 = load i64, ptr %index2, align 8
+  %one12 = load i64, ptr %one, align 8
   %sub = sub i64 %index11, %one12
-  store i64 %sub, ptr %assignment_value, align 4
-  %assignment_value13 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value13, ptr %index2, align 4
+  store i64 %sub, ptr %assignment_value, align 8
+  %assignment_value13 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value13, ptr %index2, align 8
   %minus14 = load i8, ptr %minus, align 1
   store i8 %minus14, ptr %assignment_value15, align 1
   %assignment_value16 = load i8, ptr %assignment_value15, align 1
-  %scratch17 = load ptr, ptr %scratch1, align 8
-  %index18 = load i64, ptr %index2, align 4
+  %scratch17 = load ptr, ptr %scratch1, align 4
+  %index18 = load i64, ptr %index2, align 8
   %array_element = getelementptr inbounds i8, ptr %scratch17, i64 %index18
   store i8 %assignment_value16, ptr %array_element, align 1
   br label %if.merge10
 
 if.merge10:                                       ; preds = %if.then9, %if.then
-  %capacity19 = load i64, ptr %capacity5, align 4
-  %index20 = load i64, ptr %index2, align 4
+  %capacity19 = load i64, ptr %capacity5, align 8
+  %index20 = load i64, ptr %index2, align 8
   %sub21 = sub i64 %capacity19, %index20
-  store i64 %sub21, ptr %length, align 4
-  %scratch22 = load ptr, ptr %scratch1, align 8
-  %index23 = load i64, ptr %index2, align 4
-  %capacity24 = load i64, ptr %capacity5, align 4
+  store i64 %sub21, ptr %length, align 8
+  %scratch22 = load ptr, ptr %scratch1, align 4
+  %index23 = load i64, ptr %index2, align 8
+  %capacity24 = load i64, ptr %capacity5, align 8
   call void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch22, i64 0, i64 %index23, i64 %capacity24)
-  %length25 = load i64, ptr %length, align 4
+  %length25 = load i64, ptr %length, align 8
   br label %if.merge
 
 if.then29:                                        ; preds = %if.else
-  %zero31 = load i64, ptr %zero, align 4
-  %digit_signed32 = load i64, ptr %digit_signed, align 4
+  %zero31 = load i64, ptr %zero, align 8
+  %digit_signed32 = load i64, ptr %digit_signed, align 8
   %sub33 = sub i64 %zero31, %digit_signed32
-  store i64 %sub33, ptr %assignment_value34, align 4
-  %assignment_value35 = load i64, ptr %assignment_value34, align 4
-  store i64 %assignment_value35, ptr %digit_signed, align 4
+  store i64 %sub33, ptr %assignment_value34, align 8
+  %assignment_value35 = load i64, ptr %assignment_value34, align 8
+  store i64 %assignment_value35, ptr %digit_signed, align 8
   br label %if.merge30
 
 if.merge30:                                       ; preds = %if.then29, %if.else
-  %digit_signed36 = load i64, ptr %digit_signed, align 4
+  %digit_signed36 = load i64, ptr %digit_signed, align 8
   %int_trunc = trunc i64 %digit_signed36 to i8
   store i8 %int_trunc, ptr %digit, align 1
-  store i64 1, ptr %one37, align 4
+  store i64 1, ptr %one37, align 8
   store i8 48, ptr %zero_digit, align 1
-  %index38 = load i64, ptr %index2, align 4
-  %one39 = load i64, ptr %one37, align 4
+  %index38 = load i64, ptr %index2, align 8
+  %one39 = load i64, ptr %one37, align 8
   %sub40 = sub i64 %index38, %one39
-  store i64 %sub40, ptr %assignment_value41, align 4
-  %assignment_value42 = load i64, ptr %assignment_value41, align 4
-  store i64 %assignment_value42, ptr %index2, align 4
+  store i64 %sub40, ptr %assignment_value41, align 8
+  %assignment_value42 = load i64, ptr %assignment_value41, align 8
+  store i64 %assignment_value42, ptr %index2, align 8
   %zero_digit43 = load i8, ptr %zero_digit, align 1
   %digit44 = load i8, ptr %digit, align 1
   %add = add i8 %zero_digit43, %digit44
   store i8 %add, ptr %assignment_value45, align 1
   %assignment_value46 = load i8, ptr %assignment_value45, align 1
-  %scratch47 = load ptr, ptr %scratch1, align 8
-  %index48 = load i64, ptr %index2, align 4
+  %scratch47 = load ptr, ptr %scratch1, align 4
+  %index48 = load i64, ptr %index2, align 8
   %array_element49 = getelementptr inbounds i8, ptr %scratch47, i64 %index48
   store i8 %assignment_value46, ptr %array_element49, align 1
-  %scratch50 = load ptr, ptr %scratch1, align 8
-  %index51 = load i64, ptr %index2, align 4
-  %remaining52 = load i64, ptr %remaining3, align 4
-  %ten53 = load i64, ptr %ten, align 4
+  %scratch50 = load ptr, ptr %scratch1, align 4
+  %index51 = load i64, ptr %index2, align 8
+  %remaining52 = load i64, ptr %remaining3, align 8
+  %ten53 = load i64, ptr %ten, align 8
   %div = sdiv i64 %remaining52, %ten53
   %negative54 = load i1, ptr %negative4, align 1
-  %capacity55 = load i64, ptr %capacity5, align 4
+  %capacity55 = load i64, ptr %capacity5, align 8
   %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f693634(ptr %scratch50, i64 %index51, i64 %div, i1 %negative54, i64 %capacity55)
   br label %if.merge
 }
@@ -8673,14 +8518,14 @@ entry:
   %ten = alloca i8, align 1
   %length = alloca i64, align 8
   %zero = alloca i8, align 1
-  %scratch1 = alloca ptr, align 8
-  store ptr %scratch, ptr %scratch1, align 8
+  %scratch1 = alloca ptr, align 4
+  store ptr %scratch, ptr %scratch1, align 4
   %index2 = alloca i64, align 8
-  store i64 %index, ptr %index2, align 4
+  store i64 %index, ptr %index2, align 8
   %remaining3 = alloca i8, align 1
   store i8 %remaining, ptr %remaining3, align 1
   %capacity4 = alloca i64, align 8
-  store i64 %capacity, ptr %capacity4, align 4
+  store i64 %capacity, ptr %capacity4, align 8
   store i8 0, ptr %zero, align 1
   %remaining5 = load i8, ptr %remaining3, align 1
   %zero6 = load i8, ptr %zero, align 1
@@ -8688,15 +8533,15 @@ entry:
   br i1 %eq, label %if.then, label %if.else
 
 if.then:                                          ; preds = %entry
-  %capacity7 = load i64, ptr %capacity4, align 4
-  %index8 = load i64, ptr %index2, align 4
+  %capacity7 = load i64, ptr %capacity4, align 8
+  %index8 = load i64, ptr %index2, align 8
   %sub = sub i64 %capacity7, %index8
-  store i64 %sub, ptr %length, align 4
-  %scratch9 = load ptr, ptr %scratch1, align 8
-  %index10 = load i64, ptr %index2, align 4
-  %capacity11 = load i64, ptr %capacity4, align 4
+  store i64 %sub, ptr %length, align 8
+  %scratch9 = load ptr, ptr %scratch1, align 4
+  %index10 = load i64, ptr %index2, align 8
+  %capacity11 = load i64, ptr %capacity4, align 8
   call void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch9, i64 0, i64 %index10, i64 %capacity11)
-  %length12 = load i64, ptr %length, align 4
+  %length12 = load i64, ptr %length, align 8
   br label %if.merge
 
 if.else:                                          ; preds = %entry
@@ -8705,29 +8550,29 @@ if.else:                                          ; preds = %entry
   %ten14 = load i8, ptr %ten, align 1
   %rem = urem i8 %remaining13, %ten14
   store i8 %rem, ptr %digit, align 1
-  store i64 1, ptr %one, align 4
+  store i64 1, ptr %one, align 8
   store i8 48, ptr %zero_digit, align 1
-  %index15 = load i64, ptr %index2, align 4
-  %one16 = load i64, ptr %one, align 4
+  %index15 = load i64, ptr %index2, align 8
+  %one16 = load i64, ptr %one, align 8
   %sub17 = sub i64 %index15, %one16
-  store i64 %sub17, ptr %assignment_value, align 4
-  %assignment_value18 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value18, ptr %index2, align 4
+  store i64 %sub17, ptr %assignment_value, align 8
+  %assignment_value18 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value18, ptr %index2, align 8
   %zero_digit19 = load i8, ptr %zero_digit, align 1
   %digit20 = load i8, ptr %digit, align 1
   %add = add i8 %zero_digit19, %digit20
   store i8 %add, ptr %assignment_value21, align 1
   %assignment_value22 = load i8, ptr %assignment_value21, align 1
-  %scratch23 = load ptr, ptr %scratch1, align 8
-  %index24 = load i64, ptr %index2, align 4
+  %scratch23 = load ptr, ptr %scratch1, align 4
+  %index24 = load i64, ptr %index2, align 8
   %array_element = getelementptr inbounds i8, ptr %scratch23, i64 %index24
   store i8 %assignment_value22, ptr %array_element, align 1
-  %scratch25 = load ptr, ptr %scratch1, align 8
-  %index26 = load i64, ptr %index2, align 4
+  %scratch25 = load ptr, ptr %scratch1, align 4
+  %index26 = load i64, ptr %index2, align 8
   %remaining27 = load i8, ptr %remaining3, align 1
   %ten28 = load i8, ptr %ten, align 1
   %div = udiv i8 %remaining27, %ten28
-  %capacity29 = load i64, ptr %capacity4, align 4
+  %capacity29 = load i64, ptr %capacity4, align 8
   %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f7538(ptr %scratch25, i64 %index26, i8 %div, i64 %capacity29)
   br label %if.merge
 
@@ -8747,14 +8592,14 @@ entry:
   %ten = alloca i16, align 2
   %length = alloca i64, align 8
   %zero = alloca i16, align 2
-  %scratch1 = alloca ptr, align 8
-  store ptr %scratch, ptr %scratch1, align 8
+  %scratch1 = alloca ptr, align 4
+  store ptr %scratch, ptr %scratch1, align 4
   %index2 = alloca i64, align 8
-  store i64 %index, ptr %index2, align 4
+  store i64 %index, ptr %index2, align 8
   %remaining3 = alloca i16, align 2
   store i16 %remaining, ptr %remaining3, align 2
   %capacity4 = alloca i64, align 8
-  store i64 %capacity, ptr %capacity4, align 4
+  store i64 %capacity, ptr %capacity4, align 8
   store i16 0, ptr %zero, align 2
   %remaining5 = load i16, ptr %remaining3, align 2
   %zero6 = load i16, ptr %zero, align 2
@@ -8762,15 +8607,15 @@ entry:
   br i1 %eq, label %if.then, label %if.else
 
 if.then:                                          ; preds = %entry
-  %capacity7 = load i64, ptr %capacity4, align 4
-  %index8 = load i64, ptr %index2, align 4
+  %capacity7 = load i64, ptr %capacity4, align 8
+  %index8 = load i64, ptr %index2, align 8
   %sub = sub i64 %capacity7, %index8
-  store i64 %sub, ptr %length, align 4
-  %scratch9 = load ptr, ptr %scratch1, align 8
-  %index10 = load i64, ptr %index2, align 4
-  %capacity11 = load i64, ptr %capacity4, align 4
+  store i64 %sub, ptr %length, align 8
+  %scratch9 = load ptr, ptr %scratch1, align 4
+  %index10 = load i64, ptr %index2, align 8
+  %capacity11 = load i64, ptr %capacity4, align 8
   call void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch9, i64 0, i64 %index10, i64 %capacity11)
-  %length12 = load i64, ptr %length, align 4
+  %length12 = load i64, ptr %length, align 8
   br label %if.merge
 
 if.else:                                          ; preds = %entry
@@ -8782,29 +8627,29 @@ if.else:                                          ; preds = %entry
   %digit_wide15 = load i16, ptr %digit_wide, align 2
   %int_trunc = trunc i16 %digit_wide15 to i8
   store i8 %int_trunc, ptr %digit, align 1
-  store i64 1, ptr %one, align 4
+  store i64 1, ptr %one, align 8
   store i8 48, ptr %zero_digit, align 1
-  %index16 = load i64, ptr %index2, align 4
-  %one17 = load i64, ptr %one, align 4
+  %index16 = load i64, ptr %index2, align 8
+  %one17 = load i64, ptr %one, align 8
   %sub18 = sub i64 %index16, %one17
-  store i64 %sub18, ptr %assignment_value, align 4
-  %assignment_value19 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value19, ptr %index2, align 4
+  store i64 %sub18, ptr %assignment_value, align 8
+  %assignment_value19 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value19, ptr %index2, align 8
   %zero_digit20 = load i8, ptr %zero_digit, align 1
   %digit21 = load i8, ptr %digit, align 1
   %add = add i8 %zero_digit20, %digit21
   store i8 %add, ptr %assignment_value22, align 1
   %assignment_value23 = load i8, ptr %assignment_value22, align 1
-  %scratch24 = load ptr, ptr %scratch1, align 8
-  %index25 = load i64, ptr %index2, align 4
+  %scratch24 = load ptr, ptr %scratch1, align 4
+  %index25 = load i64, ptr %index2, align 8
   %array_element = getelementptr inbounds i8, ptr %scratch24, i64 %index25
   store i8 %assignment_value23, ptr %array_element, align 1
-  %scratch26 = load ptr, ptr %scratch1, align 8
-  %index27 = load i64, ptr %index2, align 4
+  %scratch26 = load ptr, ptr %scratch1, align 4
+  %index27 = load i64, ptr %index2, align 8
   %remaining28 = load i16, ptr %remaining3, align 2
   %ten29 = load i16, ptr %ten, align 2
   %div = udiv i16 %remaining28, %ten29
-  %capacity30 = load i64, ptr %capacity4, align 4
+  %capacity30 = load i64, ptr %capacity4, align 8
   %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f753136(ptr %scratch26, i64 %index27, i16 %div, i64 %capacity30)
   br label %if.merge
 
@@ -8824,14 +8669,14 @@ entry:
   %ten = alloca i32, align 4
   %length = alloca i64, align 8
   %zero = alloca i32, align 4
-  %scratch1 = alloca ptr, align 8
-  store ptr %scratch, ptr %scratch1, align 8
+  %scratch1 = alloca ptr, align 4
+  store ptr %scratch, ptr %scratch1, align 4
   %index2 = alloca i64, align 8
-  store i64 %index, ptr %index2, align 4
+  store i64 %index, ptr %index2, align 8
   %remaining3 = alloca i32, align 4
   store i32 %remaining, ptr %remaining3, align 4
   %capacity4 = alloca i64, align 8
-  store i64 %capacity, ptr %capacity4, align 4
+  store i64 %capacity, ptr %capacity4, align 8
   store i32 0, ptr %zero, align 4
   %remaining5 = load i32, ptr %remaining3, align 4
   %zero6 = load i32, ptr %zero, align 4
@@ -8839,15 +8684,15 @@ entry:
   br i1 %eq, label %if.then, label %if.else
 
 if.then:                                          ; preds = %entry
-  %capacity7 = load i64, ptr %capacity4, align 4
-  %index8 = load i64, ptr %index2, align 4
+  %capacity7 = load i64, ptr %capacity4, align 8
+  %index8 = load i64, ptr %index2, align 8
   %sub = sub i64 %capacity7, %index8
-  store i64 %sub, ptr %length, align 4
-  %scratch9 = load ptr, ptr %scratch1, align 8
-  %index10 = load i64, ptr %index2, align 4
-  %capacity11 = load i64, ptr %capacity4, align 4
+  store i64 %sub, ptr %length, align 8
+  %scratch9 = load ptr, ptr %scratch1, align 4
+  %index10 = load i64, ptr %index2, align 8
+  %capacity11 = load i64, ptr %capacity4, align 8
   call void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch9, i64 0, i64 %index10, i64 %capacity11)
-  %length12 = load i64, ptr %length, align 4
+  %length12 = load i64, ptr %length, align 8
   br label %if.merge
 
 if.else:                                          ; preds = %entry
@@ -8859,29 +8704,29 @@ if.else:                                          ; preds = %entry
   %digit_wide15 = load i32, ptr %digit_wide, align 4
   %int_trunc = trunc i32 %digit_wide15 to i8
   store i8 %int_trunc, ptr %digit, align 1
-  store i64 1, ptr %one, align 4
+  store i64 1, ptr %one, align 8
   store i8 48, ptr %zero_digit, align 1
-  %index16 = load i64, ptr %index2, align 4
-  %one17 = load i64, ptr %one, align 4
+  %index16 = load i64, ptr %index2, align 8
+  %one17 = load i64, ptr %one, align 8
   %sub18 = sub i64 %index16, %one17
-  store i64 %sub18, ptr %assignment_value, align 4
-  %assignment_value19 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value19, ptr %index2, align 4
+  store i64 %sub18, ptr %assignment_value, align 8
+  %assignment_value19 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value19, ptr %index2, align 8
   %zero_digit20 = load i8, ptr %zero_digit, align 1
   %digit21 = load i8, ptr %digit, align 1
   %add = add i8 %zero_digit20, %digit21
   store i8 %add, ptr %assignment_value22, align 1
   %assignment_value23 = load i8, ptr %assignment_value22, align 1
-  %scratch24 = load ptr, ptr %scratch1, align 8
-  %index25 = load i64, ptr %index2, align 4
+  %scratch24 = load ptr, ptr %scratch1, align 4
+  %index25 = load i64, ptr %index2, align 8
   %array_element = getelementptr inbounds i8, ptr %scratch24, i64 %index25
   store i8 %assignment_value23, ptr %array_element, align 1
-  %scratch26 = load ptr, ptr %scratch1, align 8
-  %index27 = load i64, ptr %index2, align 4
+  %scratch26 = load ptr, ptr %scratch1, align 4
+  %index27 = load i64, ptr %index2, align 8
   %remaining28 = load i32, ptr %remaining3, align 4
   %ten29 = load i32, ptr %ten, align 4
   %div = udiv i32 %remaining28, %ten29
-  %capacity30 = load i64, ptr %capacity4, align 4
+  %capacity30 = load i64, ptr %capacity4, align 8
   %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f753332(ptr %scratch26, i64 %index27, i32 %div, i64 %capacity30)
   br label %if.merge
 
@@ -8901,64 +8746,64 @@ entry:
   %ten = alloca i64, align 8
   %length = alloca i64, align 8
   %zero = alloca i64, align 8
-  %scratch1 = alloca ptr, align 8
-  store ptr %scratch, ptr %scratch1, align 8
+  %scratch1 = alloca ptr, align 4
+  store ptr %scratch, ptr %scratch1, align 4
   %index2 = alloca i64, align 8
-  store i64 %index, ptr %index2, align 4
+  store i64 %index, ptr %index2, align 8
   %remaining3 = alloca i64, align 8
-  store i64 %remaining, ptr %remaining3, align 4
+  store i64 %remaining, ptr %remaining3, align 8
   %capacity4 = alloca i64, align 8
-  store i64 %capacity, ptr %capacity4, align 4
-  store i64 0, ptr %zero, align 4
-  %remaining5 = load i64, ptr %remaining3, align 4
-  %zero6 = load i64, ptr %zero, align 4
+  store i64 %capacity, ptr %capacity4, align 8
+  store i64 0, ptr %zero, align 8
+  %remaining5 = load i64, ptr %remaining3, align 8
+  %zero6 = load i64, ptr %zero, align 8
   %eq = icmp eq i64 %remaining5, %zero6
   br i1 %eq, label %if.then, label %if.else
 
 if.then:                                          ; preds = %entry
-  %capacity7 = load i64, ptr %capacity4, align 4
-  %index8 = load i64, ptr %index2, align 4
+  %capacity7 = load i64, ptr %capacity4, align 8
+  %index8 = load i64, ptr %index2, align 8
   %sub = sub i64 %capacity7, %index8
-  store i64 %sub, ptr %length, align 4
-  %scratch9 = load ptr, ptr %scratch1, align 8
-  %index10 = load i64, ptr %index2, align 4
-  %capacity11 = load i64, ptr %capacity4, align 4
+  store i64 %sub, ptr %length, align 8
+  %scratch9 = load ptr, ptr %scratch1, align 4
+  %index10 = load i64, ptr %index2, align 8
+  %capacity11 = load i64, ptr %capacity4, align 8
   call void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch9, i64 0, i64 %index10, i64 %capacity11)
-  %length12 = load i64, ptr %length, align 4
+  %length12 = load i64, ptr %length, align 8
   br label %if.merge
 
 if.else:                                          ; preds = %entry
-  store i64 10, ptr %ten, align 4
-  %remaining13 = load i64, ptr %remaining3, align 4
-  %ten14 = load i64, ptr %ten, align 4
+  store i64 10, ptr %ten, align 8
+  %remaining13 = load i64, ptr %remaining3, align 8
+  %ten14 = load i64, ptr %ten, align 8
   %rem = urem i64 %remaining13, %ten14
-  store i64 %rem, ptr %digit_wide, align 4
-  %digit_wide15 = load i64, ptr %digit_wide, align 4
+  store i64 %rem, ptr %digit_wide, align 8
+  %digit_wide15 = load i64, ptr %digit_wide, align 8
   %int_trunc = trunc i64 %digit_wide15 to i8
   store i8 %int_trunc, ptr %digit, align 1
-  store i64 1, ptr %one, align 4
+  store i64 1, ptr %one, align 8
   store i8 48, ptr %zero_digit, align 1
-  %index16 = load i64, ptr %index2, align 4
-  %one17 = load i64, ptr %one, align 4
+  %index16 = load i64, ptr %index2, align 8
+  %one17 = load i64, ptr %one, align 8
   %sub18 = sub i64 %index16, %one17
-  store i64 %sub18, ptr %assignment_value, align 4
-  %assignment_value19 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value19, ptr %index2, align 4
+  store i64 %sub18, ptr %assignment_value, align 8
+  %assignment_value19 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value19, ptr %index2, align 8
   %zero_digit20 = load i8, ptr %zero_digit, align 1
   %digit21 = load i8, ptr %digit, align 1
   %add = add i8 %zero_digit20, %digit21
   store i8 %add, ptr %assignment_value22, align 1
   %assignment_value23 = load i8, ptr %assignment_value22, align 1
-  %scratch24 = load ptr, ptr %scratch1, align 8
-  %index25 = load i64, ptr %index2, align 4
+  %scratch24 = load ptr, ptr %scratch1, align 4
+  %index25 = load i64, ptr %index2, align 8
   %array_element = getelementptr inbounds i8, ptr %scratch24, i64 %index25
   store i8 %assignment_value23, ptr %array_element, align 1
-  %scratch26 = load ptr, ptr %scratch1, align 8
-  %index27 = load i64, ptr %index2, align 4
-  %remaining28 = load i64, ptr %remaining3, align 4
-  %ten29 = load i64, ptr %ten, align 4
+  %scratch26 = load ptr, ptr %scratch1, align 4
+  %index27 = load i64, ptr %index2, align 8
+  %remaining28 = load i64, ptr %remaining3, align 8
+  %ten29 = load i64, ptr %ten, align 8
   %div = udiv i64 %remaining28, %ten29
-  %capacity30 = load i64, ptr %capacity4, align 4
+  %capacity30 = load i64, ptr %capacity4, align 8
   %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f753634(ptr %scratch26, i64 %index27, i64 %div, i64 %capacity30)
   br label %if.merge
 
@@ -8971,39 +8816,39 @@ define void @wosy_fn__737464__7372632f626f6f7473747261702e77__306437383434376462
 entry:
   %one = alloca i64, align 8
   %assignment_value = alloca i8, align 1
-  %scratch1 = alloca ptr, align 8
-  store ptr %scratch, ptr %scratch1, align 8
+  %scratch1 = alloca ptr, align 4
+  store ptr %scratch, ptr %scratch1, align 4
   %target2 = alloca i64, align 8
-  store i64 %target, ptr %target2, align 4
+  store i64 %target, ptr %target2, align 8
   %source3 = alloca i64, align 8
-  store i64 %source, ptr %source3, align 4
+  store i64 %source, ptr %source3, align 8
   %capacity4 = alloca i64, align 8
-  store i64 %capacity, ptr %capacity4, align 4
-  %source5 = load i64, ptr %source3, align 4
-  %capacity6 = load i64, ptr %capacity4, align 4
+  store i64 %capacity, ptr %capacity4, align 8
+  %source5 = load i64, ptr %source3, align 8
+  %capacity6 = load i64, ptr %capacity4, align 8
   %lt = icmp ult i64 %source5, %capacity6
   br i1 %lt, label %if.then, label %if.merge
 
 if.then:                                          ; preds = %entry
-  %scratch7 = load ptr, ptr %scratch1, align 8
-  %source8 = load i64, ptr %source3, align 4
+  %scratch7 = load ptr, ptr %scratch1, align 4
+  %source8 = load i64, ptr %source3, align 8
   %array_element = getelementptr inbounds i8, ptr %scratch7, i64 %source8
   %place = load i8, ptr %array_element, align 1
   store i8 %place, ptr %assignment_value, align 1
   %assignment_value9 = load i8, ptr %assignment_value, align 1
-  %scratch10 = load ptr, ptr %scratch1, align 8
-  %target11 = load i64, ptr %target2, align 4
+  %scratch10 = load ptr, ptr %scratch1, align 4
+  %target11 = load i64, ptr %target2, align 8
   %array_element12 = getelementptr inbounds i8, ptr %scratch10, i64 %target11
   store i8 %assignment_value9, ptr %array_element12, align 1
-  store i64 1, ptr %one, align 4
-  %scratch13 = load ptr, ptr %scratch1, align 8
-  %target14 = load i64, ptr %target2, align 4
-  %one15 = load i64, ptr %one, align 4
+  store i64 1, ptr %one, align 8
+  %scratch13 = load ptr, ptr %scratch1, align 4
+  %target14 = load i64, ptr %target2, align 8
+  %one15 = load i64, ptr %one, align 8
   %add = add i64 %target14, %one15
-  %source16 = load i64, ptr %source3, align 4
-  %one17 = load i64, ptr %one, align 4
+  %source16 = load i64, ptr %source3, align 8
+  %one17 = load i64, ptr %one, align 8
   %add18 = add i64 %source16, %one17
-  %capacity19 = load i64, ptr %capacity4, align 4
+  %capacity19 = load i64, ptr %capacity4, align 8
   call void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch13, i64 %add, i64 %add18, i64 %capacity19)
   br label %if.merge
 
@@ -9015,8 +8860,8 @@ define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__3064373834
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
-  %assignment_value20 = alloca i32, align 4
-  %data = alloca i32, align 4
+  %assignment_value20 = alloca ptr, align 4
+  %data = alloca ptr, align 4
   %length = alloca i64, align 8
   %assignment_value12 = alloca i8, align 1
   %assignment_value = alloca i64, align 8
@@ -9038,12 +8883,12 @@ allocation_panic:                                 ; preds = %entry
   unreachable
 
 allocation_continue:                              ; preds = %entry
-  store i64 4, ptr %capacity, align 4
-  store i64 1, ptr %one, align 4
+  store i64 4, ptr %capacity, align 8
+  store i64 1, ptr %one, align 8
   store i8 0, ptr %zero, align 1
   store i8 48, ptr %zero_digit, align 1
-  %capacity2 = load i64, ptr %capacity, align 4
-  store i64 %capacity2, ptr %index, align 4
+  %capacity2 = load i64, ptr %capacity, align 8
+  store i64 %capacity2, ptr %index, align 8
   %value3 = load i8, ptr %value1, align 1
   store i8 %value3, ptr %remaining, align 1
   %remaining4 = load i8, ptr %remaining, align 1
@@ -9056,39 +8901,38 @@ allocation_continue:                              ; preds = %entry
   br i1 %eq, label %if.then, label %if.merge
 
 if.then:                                          ; preds = %allocation_continue
-  %index8 = load i64, ptr %index, align 4
-  %one9 = load i64, ptr %one, align 4
+  %index8 = load i64, ptr %index, align 8
+  %one9 = load i64, ptr %one, align 8
   %sub = sub i64 %index8, %one9
-  store i64 %sub, ptr %assignment_value, align 4
-  %assignment_value10 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value10, ptr %index, align 4
+  store i64 %sub, ptr %assignment_value, align 8
+  %assignment_value10 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value10, ptr %index, align 8
   %zero_digit11 = load i8, ptr %zero_digit, align 1
   store i8 %zero_digit11, ptr %assignment_value12, align 1
   %assignment_value13 = load i8, ptr %assignment_value12, align 1
-  %index14 = load i64, ptr %index, align 4
+  %index14 = load i64, ptr %index, align 8
   %array_element = getelementptr inbounds i8, ptr %allocation, i64 %index14
   store i8 %assignment_value13, ptr %array_element, align 1
   br label %if.merge
 
 if.merge:                                         ; preds = %if.then, %allocation_continue
-  %index15 = load i64, ptr %index, align 4
+  %index15 = load i64, ptr %index, align 8
   %remaining16 = load i8, ptr %remaining, align 1
   %negative17 = load i1, ptr %negative, align 1
-  %capacity18 = load i64, ptr %capacity, align 4
+  %capacity18 = load i64, ptr %capacity, align 8
   %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f6938(ptr %allocation, i64 %index15, i8 %remaining16, i1 %negative17, i64 %capacity18)
-  store i64 %call, ptr %length, align 4
-  store i32 0, ptr %data, align 4
+  store i64 %call, ptr %length, align 8
+  store ptr null, ptr %data, align 4
   %array_element19 = getelementptr inbounds i8, ptr %allocation, i64 0
-  %address = ptrtoint ptr %array_element19 to i32
-  store i32 %address, ptr %assignment_value20, align 4
-  %assignment_value21 = load i32, ptr %assignment_value20, align 4
-  store i32 %assignment_value21, ptr %data, align 4
-  %data22 = load i32, ptr %data, align 4
-  %length23 = load i64, ptr %length, align 4
+  store ptr %array_element19, ptr %assignment_value20, align 4
+  %assignment_value21 = load ptr, ptr %assignment_value20, align 4
+  store ptr %assignment_value21, ptr %data, align 4
+  %data22 = load ptr, ptr %data, align 4
+  %length23 = load i64, ptr %length, align 8
   %data24 = getelementptr inbounds i8, ptr %struct_literal, i8 0
-  store i32 %data22, ptr %data24, align 4
+  store ptr %data22, ptr %data24, align 4
   %length25 = getelementptr inbounds i8, ptr %struct_literal, i8 8
-  store i64 %length23, ptr %length25, align 4
+  store i64 %length23, ptr %length25, align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text, ptr align 1 %struct_literal, i32 16, i1 false)
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %0, ptr align 1 %text, i32 16, i1 false)
   ret ptr %allocation
@@ -9098,8 +8942,8 @@ define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__3064373834
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
-  %assignment_value20 = alloca i32, align 4
-  %data = alloca i32, align 4
+  %assignment_value20 = alloca ptr, align 4
+  %data = alloca ptr, align 4
   %length = alloca i64, align 8
   %assignment_value12 = alloca i8, align 1
   %assignment_value = alloca i64, align 8
@@ -9121,12 +8965,12 @@ allocation_panic:                                 ; preds = %entry
   unreachable
 
 allocation_continue:                              ; preds = %entry
-  store i64 6, ptr %capacity, align 4
-  store i64 1, ptr %one, align 4
+  store i64 6, ptr %capacity, align 8
+  store i64 1, ptr %one, align 8
   store i16 0, ptr %zero, align 2
   store i8 48, ptr %zero_digit, align 1
-  %capacity2 = load i64, ptr %capacity, align 4
-  store i64 %capacity2, ptr %index, align 4
+  %capacity2 = load i64, ptr %capacity, align 8
+  store i64 %capacity2, ptr %index, align 8
   %value3 = load i16, ptr %value1, align 2
   store i16 %value3, ptr %remaining, align 2
   %remaining4 = load i16, ptr %remaining, align 2
@@ -9139,39 +8983,38 @@ allocation_continue:                              ; preds = %entry
   br i1 %eq, label %if.then, label %if.merge
 
 if.then:                                          ; preds = %allocation_continue
-  %index8 = load i64, ptr %index, align 4
-  %one9 = load i64, ptr %one, align 4
+  %index8 = load i64, ptr %index, align 8
+  %one9 = load i64, ptr %one, align 8
   %sub = sub i64 %index8, %one9
-  store i64 %sub, ptr %assignment_value, align 4
-  %assignment_value10 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value10, ptr %index, align 4
+  store i64 %sub, ptr %assignment_value, align 8
+  %assignment_value10 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value10, ptr %index, align 8
   %zero_digit11 = load i8, ptr %zero_digit, align 1
   store i8 %zero_digit11, ptr %assignment_value12, align 1
   %assignment_value13 = load i8, ptr %assignment_value12, align 1
-  %index14 = load i64, ptr %index, align 4
+  %index14 = load i64, ptr %index, align 8
   %array_element = getelementptr inbounds i8, ptr %allocation, i64 %index14
   store i8 %assignment_value13, ptr %array_element, align 1
   br label %if.merge
 
 if.merge:                                         ; preds = %if.then, %allocation_continue
-  %index15 = load i64, ptr %index, align 4
+  %index15 = load i64, ptr %index, align 8
   %remaining16 = load i16, ptr %remaining, align 2
   %negative17 = load i1, ptr %negative, align 1
-  %capacity18 = load i64, ptr %capacity, align 4
+  %capacity18 = load i64, ptr %capacity, align 8
   %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f693136(ptr %allocation, i64 %index15, i16 %remaining16, i1 %negative17, i64 %capacity18)
-  store i64 %call, ptr %length, align 4
-  store i32 0, ptr %data, align 4
+  store i64 %call, ptr %length, align 8
+  store ptr null, ptr %data, align 4
   %array_element19 = getelementptr inbounds i8, ptr %allocation, i64 0
-  %address = ptrtoint ptr %array_element19 to i32
-  store i32 %address, ptr %assignment_value20, align 4
-  %assignment_value21 = load i32, ptr %assignment_value20, align 4
-  store i32 %assignment_value21, ptr %data, align 4
-  %data22 = load i32, ptr %data, align 4
-  %length23 = load i64, ptr %length, align 4
+  store ptr %array_element19, ptr %assignment_value20, align 4
+  %assignment_value21 = load ptr, ptr %assignment_value20, align 4
+  store ptr %assignment_value21, ptr %data, align 4
+  %data22 = load ptr, ptr %data, align 4
+  %length23 = load i64, ptr %length, align 8
   %data24 = getelementptr inbounds i8, ptr %struct_literal, i8 0
-  store i32 %data22, ptr %data24, align 4
+  store ptr %data22, ptr %data24, align 4
   %length25 = getelementptr inbounds i8, ptr %struct_literal, i8 8
-  store i64 %length23, ptr %length25, align 4
+  store i64 %length23, ptr %length25, align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text, ptr align 1 %struct_literal, i32 16, i1 false)
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %0, ptr align 1 %text, i32 16, i1 false)
   ret ptr %allocation
@@ -9181,8 +9024,8 @@ define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__3064373834
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
-  %assignment_value20 = alloca i32, align 4
-  %data = alloca i32, align 4
+  %assignment_value20 = alloca ptr, align 4
+  %data = alloca ptr, align 4
   %length = alloca i64, align 8
   %assignment_value12 = alloca i8, align 1
   %assignment_value = alloca i64, align 8
@@ -9204,12 +9047,12 @@ allocation_panic:                                 ; preds = %entry
   unreachable
 
 allocation_continue:                              ; preds = %entry
-  store i64 11, ptr %capacity, align 4
-  store i64 1, ptr %one, align 4
+  store i64 11, ptr %capacity, align 8
+  store i64 1, ptr %one, align 8
   store i32 0, ptr %zero, align 4
   store i8 48, ptr %zero_digit, align 1
-  %capacity2 = load i64, ptr %capacity, align 4
-  store i64 %capacity2, ptr %index, align 4
+  %capacity2 = load i64, ptr %capacity, align 8
+  store i64 %capacity2, ptr %index, align 8
   %value3 = load i32, ptr %value1, align 4
   store i32 %value3, ptr %remaining, align 4
   %remaining4 = load i32, ptr %remaining, align 4
@@ -9222,39 +9065,38 @@ allocation_continue:                              ; preds = %entry
   br i1 %eq, label %if.then, label %if.merge
 
 if.then:                                          ; preds = %allocation_continue
-  %index8 = load i64, ptr %index, align 4
-  %one9 = load i64, ptr %one, align 4
+  %index8 = load i64, ptr %index, align 8
+  %one9 = load i64, ptr %one, align 8
   %sub = sub i64 %index8, %one9
-  store i64 %sub, ptr %assignment_value, align 4
-  %assignment_value10 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value10, ptr %index, align 4
+  store i64 %sub, ptr %assignment_value, align 8
+  %assignment_value10 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value10, ptr %index, align 8
   %zero_digit11 = load i8, ptr %zero_digit, align 1
   store i8 %zero_digit11, ptr %assignment_value12, align 1
   %assignment_value13 = load i8, ptr %assignment_value12, align 1
-  %index14 = load i64, ptr %index, align 4
+  %index14 = load i64, ptr %index, align 8
   %array_element = getelementptr inbounds i8, ptr %allocation, i64 %index14
   store i8 %assignment_value13, ptr %array_element, align 1
   br label %if.merge
 
 if.merge:                                         ; preds = %if.then, %allocation_continue
-  %index15 = load i64, ptr %index, align 4
+  %index15 = load i64, ptr %index, align 8
   %remaining16 = load i32, ptr %remaining, align 4
   %negative17 = load i1, ptr %negative, align 1
-  %capacity18 = load i64, ptr %capacity, align 4
+  %capacity18 = load i64, ptr %capacity, align 8
   %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f693332(ptr %allocation, i64 %index15, i32 %remaining16, i1 %negative17, i64 %capacity18)
-  store i64 %call, ptr %length, align 4
-  store i32 0, ptr %data, align 4
+  store i64 %call, ptr %length, align 8
+  store ptr null, ptr %data, align 4
   %array_element19 = getelementptr inbounds i8, ptr %allocation, i64 0
-  %address = ptrtoint ptr %array_element19 to i32
-  store i32 %address, ptr %assignment_value20, align 4
-  %assignment_value21 = load i32, ptr %assignment_value20, align 4
-  store i32 %assignment_value21, ptr %data, align 4
-  %data22 = load i32, ptr %data, align 4
-  %length23 = load i64, ptr %length, align 4
+  store ptr %array_element19, ptr %assignment_value20, align 4
+  %assignment_value21 = load ptr, ptr %assignment_value20, align 4
+  store ptr %assignment_value21, ptr %data, align 4
+  %data22 = load ptr, ptr %data, align 4
+  %length23 = load i64, ptr %length, align 8
   %data24 = getelementptr inbounds i8, ptr %struct_literal, i8 0
-  store i32 %data22, ptr %data24, align 4
+  store ptr %data22, ptr %data24, align 4
   %length25 = getelementptr inbounds i8, ptr %struct_literal, i8 8
-  store i64 %length23, ptr %length25, align 4
+  store i64 %length23, ptr %length25, align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text, ptr align 1 %struct_literal, i32 16, i1 false)
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %0, ptr align 1 %text, i32 16, i1 false)
   ret ptr %allocation
@@ -9264,8 +9106,8 @@ define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__3064373834
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
-  %assignment_value20 = alloca i32, align 4
-  %data = alloca i32, align 4
+  %assignment_value20 = alloca ptr, align 4
+  %data = alloca ptr, align 4
   %length = alloca i64, align 8
   %assignment_value12 = alloca i8, align 1
   %assignment_value = alloca i64, align 8
@@ -9277,7 +9119,7 @@ entry:
   %one = alloca i64, align 8
   %capacity = alloca i64, align 8
   %value1 = alloca i64, align 8
-  store i64 %value, ptr %value1, align 4
+  store i64 %value, ptr %value1, align 8
   %allocation = call ptr @__wosy_core_alloc(i64 20, i64 1)
   %allocation_failed = icmp eq ptr %allocation, null
   br i1 %allocation_failed, label %allocation_panic, label %allocation_continue
@@ -9287,57 +9129,56 @@ allocation_panic:                                 ; preds = %entry
   unreachable
 
 allocation_continue:                              ; preds = %entry
-  store i64 20, ptr %capacity, align 4
-  store i64 1, ptr %one, align 4
-  store i64 0, ptr %zero, align 4
+  store i64 20, ptr %capacity, align 8
+  store i64 1, ptr %one, align 8
+  store i64 0, ptr %zero, align 8
   store i8 48, ptr %zero_digit, align 1
-  %capacity2 = load i64, ptr %capacity, align 4
-  store i64 %capacity2, ptr %index, align 4
-  %value3 = load i64, ptr %value1, align 4
-  store i64 %value3, ptr %remaining, align 4
-  %remaining4 = load i64, ptr %remaining, align 4
-  %zero5 = load i64, ptr %zero, align 4
+  %capacity2 = load i64, ptr %capacity, align 8
+  store i64 %capacity2, ptr %index, align 8
+  %value3 = load i64, ptr %value1, align 8
+  store i64 %value3, ptr %remaining, align 8
+  %remaining4 = load i64, ptr %remaining, align 8
+  %zero5 = load i64, ptr %zero, align 8
   %lt = icmp slt i64 %remaining4, %zero5
   store i1 %lt, ptr %negative, align 1
-  %remaining6 = load i64, ptr %remaining, align 4
-  %zero7 = load i64, ptr %zero, align 4
+  %remaining6 = load i64, ptr %remaining, align 8
+  %zero7 = load i64, ptr %zero, align 8
   %eq = icmp eq i64 %remaining6, %zero7
   br i1 %eq, label %if.then, label %if.merge
 
 if.then:                                          ; preds = %allocation_continue
-  %index8 = load i64, ptr %index, align 4
-  %one9 = load i64, ptr %one, align 4
+  %index8 = load i64, ptr %index, align 8
+  %one9 = load i64, ptr %one, align 8
   %sub = sub i64 %index8, %one9
-  store i64 %sub, ptr %assignment_value, align 4
-  %assignment_value10 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value10, ptr %index, align 4
+  store i64 %sub, ptr %assignment_value, align 8
+  %assignment_value10 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value10, ptr %index, align 8
   %zero_digit11 = load i8, ptr %zero_digit, align 1
   store i8 %zero_digit11, ptr %assignment_value12, align 1
   %assignment_value13 = load i8, ptr %assignment_value12, align 1
-  %index14 = load i64, ptr %index, align 4
+  %index14 = load i64, ptr %index, align 8
   %array_element = getelementptr inbounds i8, ptr %allocation, i64 %index14
   store i8 %assignment_value13, ptr %array_element, align 1
   br label %if.merge
 
 if.merge:                                         ; preds = %if.then, %allocation_continue
-  %index15 = load i64, ptr %index, align 4
-  %remaining16 = load i64, ptr %remaining, align 4
+  %index15 = load i64, ptr %index, align 8
+  %remaining16 = load i64, ptr %remaining, align 8
   %negative17 = load i1, ptr %negative, align 1
-  %capacity18 = load i64, ptr %capacity, align 4
+  %capacity18 = load i64, ptr %capacity, align 8
   %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f693634(ptr %allocation, i64 %index15, i64 %remaining16, i1 %negative17, i64 %capacity18)
-  store i64 %call, ptr %length, align 4
-  store i32 0, ptr %data, align 4
+  store i64 %call, ptr %length, align 8
+  store ptr null, ptr %data, align 4
   %array_element19 = getelementptr inbounds i8, ptr %allocation, i64 0
-  %address = ptrtoint ptr %array_element19 to i32
-  store i32 %address, ptr %assignment_value20, align 4
-  %assignment_value21 = load i32, ptr %assignment_value20, align 4
-  store i32 %assignment_value21, ptr %data, align 4
-  %data22 = load i32, ptr %data, align 4
-  %length23 = load i64, ptr %length, align 4
+  store ptr %array_element19, ptr %assignment_value20, align 4
+  %assignment_value21 = load ptr, ptr %assignment_value20, align 4
+  store ptr %assignment_value21, ptr %data, align 4
+  %data22 = load ptr, ptr %data, align 4
+  %length23 = load i64, ptr %length, align 8
   %data24 = getelementptr inbounds i8, ptr %struct_literal, i8 0
-  store i32 %data22, ptr %data24, align 4
+  store ptr %data22, ptr %data24, align 4
   %length25 = getelementptr inbounds i8, ptr %struct_literal, i8 8
-  store i64 %length23, ptr %length25, align 4
+  store i64 %length23, ptr %length25, align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text, ptr align 1 %struct_literal, i32 16, i1 false)
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %0, ptr align 1 %text, i32 16, i1 false)
   ret ptr %allocation
@@ -9347,16 +9188,16 @@ define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__3064373834
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
-  %assignment_value = alloca i32, align 4
-  %data = alloca i32, align 4
+  %assignment_value = alloca ptr, align 4
+  %data = alloca ptr, align 4
   %length = alloca i64, align 8
-  %magnitude = alloca i128, align 8
-  %before_last = alloca i128, align 8
+  %magnitude = alloca i128, align 16
+  %before_last = alloca i128, align 16
   %negative = alloca i1, align 1
-  %zero = alloca i128, align 8
+  %zero = alloca i128, align 16
   %capacity = alloca i64, align 8
-  %value1 = alloca i128, align 8
-  store i128 %value, ptr %value1, align 4
+  %value1 = alloca i128, align 16
+  store i128 %value, ptr %value1, align 16
   %allocation = call ptr @__wosy_core_alloc(i64 40, i64 1)
   %allocation_failed = icmp eq ptr %allocation, null
   br i1 %allocation_failed, label %allocation_panic, label %allocation_continue
@@ -9366,49 +9207,48 @@ allocation_panic:                                 ; preds = %entry
   unreachable
 
 allocation_continue:                              ; preds = %entry
-  store i64 40, ptr %capacity, align 4
-  store i128 0, ptr %zero, align 4
-  %value2 = load i128, ptr %value1, align 4
-  %zero3 = load i128, ptr %zero, align 4
+  store i64 40, ptr %capacity, align 8
+  store i128 0, ptr %zero, align 16
+  %value2 = load i128, ptr %value1, align 16
+  %zero3 = load i128, ptr %zero, align 16
   %lt = icmp slt i128 %value2, %zero3
   store i1 %lt, ptr %negative, align 1
   %negative4 = load i1, ptr %negative, align 1
   br i1 %negative4, label %if.then, label %if.else
 
 if.then:                                          ; preds = %allocation_continue
-  %zero5 = load i128, ptr %zero, align 4
-  %value6 = load i128, ptr %value1, align 4
+  %zero5 = load i128, ptr %zero, align 16
+  %value6 = load i128, ptr %value1, align 16
   %add = add i128 %value6, 1
   %sub = sub i128 %zero5, %add
-  store i128 %sub, ptr %before_last, align 4
-  %before_last7 = load i128, ptr %before_last, align 4
+  store i128 %sub, ptr %before_last, align 16
+  %before_last7 = load i128, ptr %before_last, align 16
   %add8 = add i128 %before_last7, 1
   br label %if.merge
 
 if.else:                                          ; preds = %allocation_continue
-  %value9 = load i128, ptr %value1, align 4
+  %value9 = load i128, ptr %value1, align 16
   br label %if.merge
 
 if.merge:                                         ; preds = %if.else, %if.then
   %if = phi i128 [ %add8, %if.then ], [ %value9, %if.else ]
-  store i128 %if, ptr %magnitude, align 4
-  %magnitude10 = load i128, ptr %magnitude, align 4
+  store i128 %if, ptr %magnitude, align 16
+  %magnitude10 = load i128, ptr %magnitude, align 16
   %negative11 = load i1, ptr %negative, align 1
-  %capacity12 = load i64, ptr %capacity, align 4
+  %capacity12 = load i64, ptr %capacity, align 8
   %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f776964655f646563696d616c(ptr %allocation, i128 %magnitude10, i1 %negative11, i64 %capacity12)
-  store i64 %call, ptr %length, align 4
-  store i32 0, ptr %data, align 4
+  store i64 %call, ptr %length, align 8
+  store ptr null, ptr %data, align 4
   %array_element = getelementptr inbounds i8, ptr %allocation, i64 0
-  %address = ptrtoint ptr %array_element to i32
-  store i32 %address, ptr %assignment_value, align 4
-  %assignment_value13 = load i32, ptr %assignment_value, align 4
-  store i32 %assignment_value13, ptr %data, align 4
-  %data14 = load i32, ptr %data, align 4
-  %length15 = load i64, ptr %length, align 4
+  store ptr %array_element, ptr %assignment_value, align 4
+  %assignment_value13 = load ptr, ptr %assignment_value, align 4
+  store ptr %assignment_value13, ptr %data, align 4
+  %data14 = load ptr, ptr %data, align 4
+  %length15 = load i64, ptr %length, align 8
   %data16 = getelementptr inbounds i8, ptr %struct_literal, i8 0
-  store i32 %data14, ptr %data16, align 4
+  store ptr %data14, ptr %data16, align 4
   %length17 = getelementptr inbounds i8, ptr %struct_literal, i8 8
-  store i64 %length15, ptr %length17, align 4
+  store i64 %length15, ptr %length17, align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text, ptr align 1 %struct_literal, i32 16, i1 false)
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %0, ptr align 1 %text, i32 16, i1 false)
   ret ptr %allocation
@@ -9418,8 +9258,8 @@ define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__3064373834
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
-  %assignment_value17 = alloca i32, align 4
-  %data = alloca i32, align 4
+  %assignment_value17 = alloca ptr, align 4
+  %data = alloca ptr, align 4
   %length = alloca i64, align 8
   %assignment_value10 = alloca i8, align 1
   %assignment_value = alloca i64, align 8
@@ -9440,12 +9280,12 @@ allocation_panic:                                 ; preds = %entry
   unreachable
 
 allocation_continue:                              ; preds = %entry
-  store i64 3, ptr %capacity, align 4
-  store i64 1, ptr %one, align 4
+  store i64 3, ptr %capacity, align 8
+  store i64 1, ptr %one, align 8
   store i8 48, ptr %zero_digit, align 1
   store i8 0, ptr %zero_value, align 1
-  %capacity2 = load i64, ptr %capacity, align 4
-  store i64 %capacity2, ptr %index, align 4
+  %capacity2 = load i64, ptr %capacity, align 8
+  store i64 %capacity2, ptr %index, align 8
   %value3 = load i8, ptr %value1, align 1
   store i8 %value3, ptr %remaining, align 1
   %remaining4 = load i8, ptr %remaining, align 1
@@ -9454,38 +9294,37 @@ allocation_continue:                              ; preds = %entry
   br i1 %eq, label %if.then, label %if.merge
 
 if.then:                                          ; preds = %allocation_continue
-  %index6 = load i64, ptr %index, align 4
-  %one7 = load i64, ptr %one, align 4
+  %index6 = load i64, ptr %index, align 8
+  %one7 = load i64, ptr %one, align 8
   %sub = sub i64 %index6, %one7
-  store i64 %sub, ptr %assignment_value, align 4
-  %assignment_value8 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value8, ptr %index, align 4
+  store i64 %sub, ptr %assignment_value, align 8
+  %assignment_value8 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value8, ptr %index, align 8
   %zero_digit9 = load i8, ptr %zero_digit, align 1
   store i8 %zero_digit9, ptr %assignment_value10, align 1
   %assignment_value11 = load i8, ptr %assignment_value10, align 1
-  %index12 = load i64, ptr %index, align 4
+  %index12 = load i64, ptr %index, align 8
   %array_element = getelementptr inbounds i8, ptr %allocation, i64 %index12
   store i8 %assignment_value11, ptr %array_element, align 1
   br label %if.merge
 
 if.merge:                                         ; preds = %if.then, %allocation_continue
-  %index13 = load i64, ptr %index, align 4
+  %index13 = load i64, ptr %index, align 8
   %remaining14 = load i8, ptr %remaining, align 1
-  %capacity15 = load i64, ptr %capacity, align 4
+  %capacity15 = load i64, ptr %capacity, align 8
   %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f7538(ptr %allocation, i64 %index13, i8 %remaining14, i64 %capacity15)
-  store i64 %call, ptr %length, align 4
-  store i32 0, ptr %data, align 4
+  store i64 %call, ptr %length, align 8
+  store ptr null, ptr %data, align 4
   %array_element16 = getelementptr inbounds i8, ptr %allocation, i64 0
-  %address = ptrtoint ptr %array_element16 to i32
-  store i32 %address, ptr %assignment_value17, align 4
-  %assignment_value18 = load i32, ptr %assignment_value17, align 4
-  store i32 %assignment_value18, ptr %data, align 4
-  %data19 = load i32, ptr %data, align 4
-  %length20 = load i64, ptr %length, align 4
+  store ptr %array_element16, ptr %assignment_value17, align 4
+  %assignment_value18 = load ptr, ptr %assignment_value17, align 4
+  store ptr %assignment_value18, ptr %data, align 4
+  %data19 = load ptr, ptr %data, align 4
+  %length20 = load i64, ptr %length, align 8
   %data21 = getelementptr inbounds i8, ptr %struct_literal, i8 0
-  store i32 %data19, ptr %data21, align 4
+  store ptr %data19, ptr %data21, align 4
   %length22 = getelementptr inbounds i8, ptr %struct_literal, i8 8
-  store i64 %length20, ptr %length22, align 4
+  store i64 %length20, ptr %length22, align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text, ptr align 1 %struct_literal, i32 16, i1 false)
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %0, ptr align 1 %text, i32 16, i1 false)
   ret ptr %allocation
@@ -9495,8 +9334,8 @@ define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__3064373834
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
-  %assignment_value17 = alloca i32, align 4
-  %data = alloca i32, align 4
+  %assignment_value17 = alloca ptr, align 4
+  %data = alloca ptr, align 4
   %length = alloca i64, align 8
   %assignment_value10 = alloca i8, align 1
   %assignment_value = alloca i64, align 8
@@ -9517,12 +9356,12 @@ allocation_panic:                                 ; preds = %entry
   unreachable
 
 allocation_continue:                              ; preds = %entry
-  store i64 5, ptr %capacity, align 4
-  store i64 1, ptr %one, align 4
+  store i64 5, ptr %capacity, align 8
+  store i64 1, ptr %one, align 8
   store i8 48, ptr %zero_digit, align 1
   store i16 0, ptr %zero_value, align 2
-  %capacity2 = load i64, ptr %capacity, align 4
-  store i64 %capacity2, ptr %index, align 4
+  %capacity2 = load i64, ptr %capacity, align 8
+  store i64 %capacity2, ptr %index, align 8
   %value3 = load i16, ptr %value1, align 2
   store i16 %value3, ptr %remaining, align 2
   %remaining4 = load i16, ptr %remaining, align 2
@@ -9531,38 +9370,37 @@ allocation_continue:                              ; preds = %entry
   br i1 %eq, label %if.then, label %if.merge
 
 if.then:                                          ; preds = %allocation_continue
-  %index6 = load i64, ptr %index, align 4
-  %one7 = load i64, ptr %one, align 4
+  %index6 = load i64, ptr %index, align 8
+  %one7 = load i64, ptr %one, align 8
   %sub = sub i64 %index6, %one7
-  store i64 %sub, ptr %assignment_value, align 4
-  %assignment_value8 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value8, ptr %index, align 4
+  store i64 %sub, ptr %assignment_value, align 8
+  %assignment_value8 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value8, ptr %index, align 8
   %zero_digit9 = load i8, ptr %zero_digit, align 1
   store i8 %zero_digit9, ptr %assignment_value10, align 1
   %assignment_value11 = load i8, ptr %assignment_value10, align 1
-  %index12 = load i64, ptr %index, align 4
+  %index12 = load i64, ptr %index, align 8
   %array_element = getelementptr inbounds i8, ptr %allocation, i64 %index12
   store i8 %assignment_value11, ptr %array_element, align 1
   br label %if.merge
 
 if.merge:                                         ; preds = %if.then, %allocation_continue
-  %index13 = load i64, ptr %index, align 4
+  %index13 = load i64, ptr %index, align 8
   %remaining14 = load i16, ptr %remaining, align 2
-  %capacity15 = load i64, ptr %capacity, align 4
+  %capacity15 = load i64, ptr %capacity, align 8
   %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f753136(ptr %allocation, i64 %index13, i16 %remaining14, i64 %capacity15)
-  store i64 %call, ptr %length, align 4
-  store i32 0, ptr %data, align 4
+  store i64 %call, ptr %length, align 8
+  store ptr null, ptr %data, align 4
   %array_element16 = getelementptr inbounds i8, ptr %allocation, i64 0
-  %address = ptrtoint ptr %array_element16 to i32
-  store i32 %address, ptr %assignment_value17, align 4
-  %assignment_value18 = load i32, ptr %assignment_value17, align 4
-  store i32 %assignment_value18, ptr %data, align 4
-  %data19 = load i32, ptr %data, align 4
-  %length20 = load i64, ptr %length, align 4
+  store ptr %array_element16, ptr %assignment_value17, align 4
+  %assignment_value18 = load ptr, ptr %assignment_value17, align 4
+  store ptr %assignment_value18, ptr %data, align 4
+  %data19 = load ptr, ptr %data, align 4
+  %length20 = load i64, ptr %length, align 8
   %data21 = getelementptr inbounds i8, ptr %struct_literal, i8 0
-  store i32 %data19, ptr %data21, align 4
+  store ptr %data19, ptr %data21, align 4
   %length22 = getelementptr inbounds i8, ptr %struct_literal, i8 8
-  store i64 %length20, ptr %length22, align 4
+  store i64 %length20, ptr %length22, align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text, ptr align 1 %struct_literal, i32 16, i1 false)
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %0, ptr align 1 %text, i32 16, i1 false)
   ret ptr %allocation
@@ -9572,8 +9410,8 @@ define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__3064373834
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
-  %assignment_value17 = alloca i32, align 4
-  %data = alloca i32, align 4
+  %assignment_value17 = alloca ptr, align 4
+  %data = alloca ptr, align 4
   %length = alloca i64, align 8
   %assignment_value10 = alloca i8, align 1
   %assignment_value = alloca i64, align 8
@@ -9594,12 +9432,12 @@ allocation_panic:                                 ; preds = %entry
   unreachable
 
 allocation_continue:                              ; preds = %entry
-  store i64 10, ptr %capacity, align 4
-  store i64 1, ptr %one, align 4
+  store i64 10, ptr %capacity, align 8
+  store i64 1, ptr %one, align 8
   store i8 48, ptr %zero_digit, align 1
   store i32 0, ptr %zero_value, align 4
-  %capacity2 = load i64, ptr %capacity, align 4
-  store i64 %capacity2, ptr %index, align 4
+  %capacity2 = load i64, ptr %capacity, align 8
+  store i64 %capacity2, ptr %index, align 8
   %value3 = load i32, ptr %value1, align 4
   store i32 %value3, ptr %remaining, align 4
   %remaining4 = load i32, ptr %remaining, align 4
@@ -9608,38 +9446,37 @@ allocation_continue:                              ; preds = %entry
   br i1 %eq, label %if.then, label %if.merge
 
 if.then:                                          ; preds = %allocation_continue
-  %index6 = load i64, ptr %index, align 4
-  %one7 = load i64, ptr %one, align 4
+  %index6 = load i64, ptr %index, align 8
+  %one7 = load i64, ptr %one, align 8
   %sub = sub i64 %index6, %one7
-  store i64 %sub, ptr %assignment_value, align 4
-  %assignment_value8 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value8, ptr %index, align 4
+  store i64 %sub, ptr %assignment_value, align 8
+  %assignment_value8 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value8, ptr %index, align 8
   %zero_digit9 = load i8, ptr %zero_digit, align 1
   store i8 %zero_digit9, ptr %assignment_value10, align 1
   %assignment_value11 = load i8, ptr %assignment_value10, align 1
-  %index12 = load i64, ptr %index, align 4
+  %index12 = load i64, ptr %index, align 8
   %array_element = getelementptr inbounds i8, ptr %allocation, i64 %index12
   store i8 %assignment_value11, ptr %array_element, align 1
   br label %if.merge
 
 if.merge:                                         ; preds = %if.then, %allocation_continue
-  %index13 = load i64, ptr %index, align 4
+  %index13 = load i64, ptr %index, align 8
   %remaining14 = load i32, ptr %remaining, align 4
-  %capacity15 = load i64, ptr %capacity, align 4
+  %capacity15 = load i64, ptr %capacity, align 8
   %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f753332(ptr %allocation, i64 %index13, i32 %remaining14, i64 %capacity15)
-  store i64 %call, ptr %length, align 4
-  store i32 0, ptr %data, align 4
+  store i64 %call, ptr %length, align 8
+  store ptr null, ptr %data, align 4
   %array_element16 = getelementptr inbounds i8, ptr %allocation, i64 0
-  %address = ptrtoint ptr %array_element16 to i32
-  store i32 %address, ptr %assignment_value17, align 4
-  %assignment_value18 = load i32, ptr %assignment_value17, align 4
-  store i32 %assignment_value18, ptr %data, align 4
-  %data19 = load i32, ptr %data, align 4
-  %length20 = load i64, ptr %length, align 4
+  store ptr %array_element16, ptr %assignment_value17, align 4
+  %assignment_value18 = load ptr, ptr %assignment_value17, align 4
+  store ptr %assignment_value18, ptr %data, align 4
+  %data19 = load ptr, ptr %data, align 4
+  %length20 = load i64, ptr %length, align 8
   %data21 = getelementptr inbounds i8, ptr %struct_literal, i8 0
-  store i32 %data19, ptr %data21, align 4
+  store ptr %data19, ptr %data21, align 4
   %length22 = getelementptr inbounds i8, ptr %struct_literal, i8 8
-  store i64 %length20, ptr %length22, align 4
+  store i64 %length20, ptr %length22, align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text, ptr align 1 %struct_literal, i32 16, i1 false)
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %0, ptr align 1 %text, i32 16, i1 false)
   ret ptr %allocation
@@ -9649,8 +9486,8 @@ define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__3064373834
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
-  %assignment_value17 = alloca i32, align 4
-  %data = alloca i32, align 4
+  %assignment_value17 = alloca ptr, align 4
+  %data = alloca ptr, align 4
   %length = alloca i64, align 8
   %assignment_value10 = alloca i8, align 1
   %assignment_value = alloca i64, align 8
@@ -9661,7 +9498,7 @@ entry:
   %one = alloca i64, align 8
   %capacity = alloca i64, align 8
   %value1 = alloca i64, align 8
-  store i64 %value, ptr %value1, align 4
+  store i64 %value, ptr %value1, align 8
   %allocation = call ptr @__wosy_core_alloc(i64 20, i64 1)
   %allocation_failed = icmp eq ptr %allocation, null
   br i1 %allocation_failed, label %allocation_panic, label %allocation_continue
@@ -9671,52 +9508,51 @@ allocation_panic:                                 ; preds = %entry
   unreachable
 
 allocation_continue:                              ; preds = %entry
-  store i64 20, ptr %capacity, align 4
-  store i64 1, ptr %one, align 4
+  store i64 20, ptr %capacity, align 8
+  store i64 1, ptr %one, align 8
   store i8 48, ptr %zero_digit, align 1
-  store i64 0, ptr %zero_value, align 4
-  %capacity2 = load i64, ptr %capacity, align 4
-  store i64 %capacity2, ptr %index, align 4
-  %value3 = load i64, ptr %value1, align 4
-  store i64 %value3, ptr %remaining, align 4
-  %remaining4 = load i64, ptr %remaining, align 4
-  %zero_value5 = load i64, ptr %zero_value, align 4
+  store i64 0, ptr %zero_value, align 8
+  %capacity2 = load i64, ptr %capacity, align 8
+  store i64 %capacity2, ptr %index, align 8
+  %value3 = load i64, ptr %value1, align 8
+  store i64 %value3, ptr %remaining, align 8
+  %remaining4 = load i64, ptr %remaining, align 8
+  %zero_value5 = load i64, ptr %zero_value, align 8
   %eq = icmp eq i64 %remaining4, %zero_value5
   br i1 %eq, label %if.then, label %if.merge
 
 if.then:                                          ; preds = %allocation_continue
-  %index6 = load i64, ptr %index, align 4
-  %one7 = load i64, ptr %one, align 4
+  %index6 = load i64, ptr %index, align 8
+  %one7 = load i64, ptr %one, align 8
   %sub = sub i64 %index6, %one7
-  store i64 %sub, ptr %assignment_value, align 4
-  %assignment_value8 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value8, ptr %index, align 4
+  store i64 %sub, ptr %assignment_value, align 8
+  %assignment_value8 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value8, ptr %index, align 8
   %zero_digit9 = load i8, ptr %zero_digit, align 1
   store i8 %zero_digit9, ptr %assignment_value10, align 1
   %assignment_value11 = load i8, ptr %assignment_value10, align 1
-  %index12 = load i64, ptr %index, align 4
+  %index12 = load i64, ptr %index, align 8
   %array_element = getelementptr inbounds i8, ptr %allocation, i64 %index12
   store i8 %assignment_value11, ptr %array_element, align 1
   br label %if.merge
 
 if.merge:                                         ; preds = %if.then, %allocation_continue
-  %index13 = load i64, ptr %index, align 4
-  %remaining14 = load i64, ptr %remaining, align 4
-  %capacity15 = load i64, ptr %capacity, align 4
+  %index13 = load i64, ptr %index, align 8
+  %remaining14 = load i64, ptr %remaining, align 8
+  %capacity15 = load i64, ptr %capacity, align 8
   %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f753634(ptr %allocation, i64 %index13, i64 %remaining14, i64 %capacity15)
-  store i64 %call, ptr %length, align 4
-  store i32 0, ptr %data, align 4
+  store i64 %call, ptr %length, align 8
+  store ptr null, ptr %data, align 4
   %array_element16 = getelementptr inbounds i8, ptr %allocation, i64 0
-  %address = ptrtoint ptr %array_element16 to i32
-  store i32 %address, ptr %assignment_value17, align 4
-  %assignment_value18 = load i32, ptr %assignment_value17, align 4
-  store i32 %assignment_value18, ptr %data, align 4
-  %data19 = load i32, ptr %data, align 4
-  %length20 = load i64, ptr %length, align 4
+  store ptr %array_element16, ptr %assignment_value17, align 4
+  %assignment_value18 = load ptr, ptr %assignment_value17, align 4
+  store ptr %assignment_value18, ptr %data, align 4
+  %data19 = load ptr, ptr %data, align 4
+  %length20 = load i64, ptr %length, align 8
   %data21 = getelementptr inbounds i8, ptr %struct_literal, i8 0
-  store i32 %data19, ptr %data21, align 4
+  store ptr %data19, ptr %data21, align 4
   %length22 = getelementptr inbounds i8, ptr %struct_literal, i8 8
-  store i64 %length20, ptr %length22, align 4
+  store i64 %length20, ptr %length22, align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text, ptr align 1 %struct_literal, i32 16, i1 false)
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %0, ptr align 1 %text, i32 16, i1 false)
   ret ptr %allocation
@@ -9725,41 +9561,41 @@ if.merge:                                         ; preds = %if.then, %allocatio
 define { i128, i8 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f73756274726163745f75313238(i128 %remaining, i128 %scale, i8 %digit) {
 entry:
   %next_digit = alloca i8, align 1
-  %rest = alloca i128, align 8
+  %rest = alloca i128, align 16
   %one_digit = alloca i8, align 1
-  %remaining1 = alloca i128, align 8
-  store i128 %remaining, ptr %remaining1, align 4
-  %scale2 = alloca i128, align 8
-  store i128 %scale, ptr %scale2, align 4
+  %remaining1 = alloca i128, align 16
+  store i128 %remaining, ptr %remaining1, align 16
+  %scale2 = alloca i128, align 16
+  store i128 %scale, ptr %scale2, align 16
   %digit3 = alloca i8, align 1
   store i8 %digit, ptr %digit3, align 1
-  %remaining4 = load i128, ptr %remaining1, align 4
-  %scale5 = load i128, ptr %scale2, align 4
+  %remaining4 = load i128, ptr %remaining1, align 16
+  %scale5 = load i128, ptr %scale2, align 16
   %ge = icmp uge i128 %remaining4, %scale5
   br i1 %ge, label %if.then, label %if.else
 
 if.then:                                          ; preds = %entry
   store i8 1, ptr %one_digit, align 1
-  %remaining6 = load i128, ptr %remaining1, align 4
-  %scale7 = load i128, ptr %scale2, align 4
+  %remaining6 = load i128, ptr %remaining1, align 16
+  %scale7 = load i128, ptr %scale2, align 16
   %sub = sub i128 %remaining6, %scale7
-  %scale8 = load i128, ptr %scale2, align 4
+  %scale8 = load i128, ptr %scale2, align 16
   %digit9 = load i8, ptr %digit3, align 1
   %one_digit10 = load i8, ptr %one_digit, align 1
   %add = add i8 %digit9, %one_digit10
   %call = call { i128, i8 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f73756274726163745f75313238(i128 %sub, i128 %scale8, i8 %add)
   %output = extractvalue { i128, i8 } %call, 0
-  store i128 %output, ptr %rest, align 4
+  store i128 %output, ptr %rest, align 16
   %output11 = extractvalue { i128, i8 } %call, 1
   store i8 %output11, ptr %next_digit, align 1
-  %rest12 = load i128, ptr %rest, align 4
+  %rest12 = load i128, ptr %rest, align 16
   %next_digit13 = load i8, ptr %next_digit, align 1
   %output14 = insertvalue { i128, i8 } zeroinitializer, i128 %rest12, 0
   %output15 = insertvalue { i128, i8 } %output14, i8 %next_digit13, 1
   br label %if.merge
 
 if.else:                                          ; preds = %entry
-  %remaining16 = load i128, ptr %remaining1, align 4
+  %remaining16 = load i128, ptr %remaining1, align 16
   %digit17 = load i8, ptr %digit3, align 1
   %output18 = insertvalue { i128, i8 } zeroinitializer, i128 %remaining16, 0
   %output19 = insertvalue { i128, i8 } %output18, i8 %digit17, 1
@@ -9788,16 +9624,16 @@ entry:
   %zero_digit = alloca i8, align 1
   %one = alloca i64, align 8
   %zero = alloca i64, align 8
-  %scratch1 = alloca ptr, align 8
-  store ptr %scratch, ptr %scratch1, align 8
+  %scratch1 = alloca ptr, align 4
+  store ptr %scratch, ptr %scratch1, align 4
   %index2 = alloca i64, align 8
-  store i64 %index, ptr %index2, align 4
+  store i64 %index, ptr %index2, align 8
   %remaining3 = alloca i64, align 8
-  store i64 %remaining, ptr %remaining3, align 4
+  store i64 %remaining, ptr %remaining3, align 8
   %upper4 = alloca i64, align 8
-  store i64 %upper, ptr %upper4, align 4
+  store i64 %upper, ptr %upper4, align 8
   %width5 = alloca i64, align 8
-  store i64 %width, ptr %width5, align 4
+  store i64 %width, ptr %width5, align 8
   %leading6 = alloca i8, align 1
   store i8 %leading, ptr %leading6, align 1
   %has_upper7 = alloca i1, align 1
@@ -9805,18 +9641,18 @@ entry:
   %negative8 = alloca i1, align 1
   store i1 %negative, ptr %negative8, align 1
   %capacity9 = alloca i64, align 8
-  store i64 %capacity, ptr %capacity9, align 4
-  store i64 0, ptr %zero, align 4
-  store i64 1, ptr %one, align 4
+  store i64 %capacity, ptr %capacity9, align 8
+  store i64 0, ptr %zero, align 8
+  store i64 1, ptr %one, align 8
   store i8 48, ptr %zero_digit, align 1
-  %remaining10 = load i64, ptr %remaining3, align 4
-  %zero11 = load i64, ptr %zero, align 4
+  %remaining10 = load i64, ptr %remaining3, align 8
+  %zero11 = load i64, ptr %zero, align 8
   %ne = icmp ne i64 %remaining10, %zero11
   br i1 %ne, label %short_circuit.merge, label %short_circuit.rhs
 
 short_circuit.rhs:                                ; preds = %entry
-  %width12 = load i64, ptr %width5, align 4
-  %zero13 = load i64, ptr %zero, align 4
+  %width12 = load i64, ptr %width5, align 8
+  %zero13 = load i64, ptr %zero, align 8
   %ne14 = icmp ne i64 %width12, %zero13
   br label %short_circuit.merge
 
@@ -9825,37 +9661,37 @@ short_circuit.merge:                              ; preds = %short_circuit.rhs, 
   br i1 %short_circuit, label %if.then, label %if.else
 
 if.then:                                          ; preds = %short_circuit.merge
-  store i64 10, ptr %ten, align 4
-  %remaining15 = load i64, ptr %remaining3, align 4
-  %ten16 = load i64, ptr %ten, align 4
+  store i64 10, ptr %ten, align 8
+  %remaining15 = load i64, ptr %remaining3, align 8
+  %ten16 = load i64, ptr %ten, align 8
   %div = udiv i64 %remaining15, %ten16
-  store i64 %div, ptr %quotient, align 4
-  %remaining17 = load i64, ptr %remaining3, align 4
-  %quotient18 = load i64, ptr %quotient, align 4
-  %ten19 = load i64, ptr %ten, align 4
+  store i64 %div, ptr %quotient, align 8
+  %remaining17 = load i64, ptr %remaining3, align 8
+  %quotient18 = load i64, ptr %quotient, align 8
+  %ten19 = load i64, ptr %ten, align 8
   %mul = mul i64 %quotient18, %ten19
   %sub = sub i64 %remaining17, %mul
-  store i64 %sub, ptr %remainder, align 4
-  %remainder20 = load i64, ptr %remainder, align 4
+  store i64 %sub, ptr %remainder, align 8
+  %remainder20 = load i64, ptr %remainder, align 8
   %int_trunc = trunc i64 %remainder20 to i8
   store i8 %int_trunc, ptr %digit, align 1
-  %index21 = load i64, ptr %index2, align 4
-  %one22 = load i64, ptr %one, align 4
+  %index21 = load i64, ptr %index2, align 8
+  %one22 = load i64, ptr %one, align 8
   %sub23 = sub i64 %index21, %one22
-  store i64 %sub23, ptr %assignment_value, align 4
-  %assignment_value24 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value24, ptr %index2, align 4
+  store i64 %sub23, ptr %assignment_value, align 8
+  %assignment_value24 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value24, ptr %index2, align 8
   %zero_digit25 = load i8, ptr %zero_digit, align 1
   %digit26 = load i8, ptr %digit, align 1
   %add = add i8 %zero_digit25, %digit26
   store i8 %add, ptr %assignment_value27, align 1
   %assignment_value28 = load i8, ptr %assignment_value27, align 1
-  %scratch29 = load ptr, ptr %scratch1, align 8
-  %index30 = load i64, ptr %index2, align 4
+  %scratch29 = load ptr, ptr %scratch1, align 4
+  %index30 = load i64, ptr %index2, align 8
   %array_element = getelementptr inbounds i8, ptr %scratch29, i64 %index30
   store i8 %assignment_value28, ptr %array_element, align 1
-  %width31 = load i64, ptr %width5, align 4
-  %zero32 = load i64, ptr %zero, align 4
+  %width31 = load i64, ptr %width5, align 8
+  %zero32 = load i64, ptr %zero, align 8
   %ne33 = icmp ne i64 %width31, %zero32
   br i1 %ne33, label %if.then34, label %if.merge35
 
@@ -9868,24 +9704,24 @@ if.merge:                                         ; preds = %if.merge53, %if.mer
   ret i64 %if108
 
 if.then34:                                        ; preds = %if.then
-  %width36 = load i64, ptr %width5, align 4
-  %one37 = load i64, ptr %one, align 4
+  %width36 = load i64, ptr %width5, align 8
+  %one37 = load i64, ptr %one, align 8
   %sub38 = sub i64 %width36, %one37
-  store i64 %sub38, ptr %assignment_value39, align 4
-  %assignment_value40 = load i64, ptr %assignment_value39, align 4
-  store i64 %assignment_value40, ptr %width5, align 4
+  store i64 %sub38, ptr %assignment_value39, align 8
+  %assignment_value40 = load i64, ptr %assignment_value39, align 8
+  store i64 %assignment_value40, ptr %width5, align 8
   br label %if.merge35
 
 if.merge35:                                       ; preds = %if.then34, %if.then
-  %scratch41 = load ptr, ptr %scratch1, align 8
-  %index42 = load i64, ptr %index2, align 4
-  %quotient43 = load i64, ptr %quotient, align 4
-  %upper44 = load i64, ptr %upper4, align 4
-  %width45 = load i64, ptr %width5, align 4
+  %scratch41 = load ptr, ptr %scratch1, align 4
+  %index42 = load i64, ptr %index2, align 8
+  %quotient43 = load i64, ptr %quotient, align 8
+  %upper44 = load i64, ptr %upper4, align 8
+  %width45 = load i64, ptr %width5, align 8
   %leading46 = load i8, ptr %leading6, align 1
   %has_upper47 = load i1, ptr %has_upper7, align 1
   %negative48 = load i1, ptr %negative8, align 1
-  %capacity49 = load i64, ptr %capacity9, align 4
+  %capacity49 = load i64, ptr %capacity9, align 8
   %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f646563696d616c5f6368756e6b73(ptr %scratch41, i64 %index42, i64 %quotient43, i64 %upper44, i64 %width45, i8 %leading46, i1 %has_upper47, i1 %negative48, i64 %capacity49)
   br label %if.merge
 
@@ -9907,37 +9743,37 @@ if.then56:                                        ; preds = %if.then51
   br label %if.merge58
 
 if.else57:                                        ; preds = %if.then51
-  %zero59 = load i64, ptr %zero, align 4
+  %zero59 = load i64, ptr %zero, align 8
   br label %if.merge58
 
 if.merge58:                                       ; preds = %if.else57, %if.then56
   %if = phi i64 [ 19, %if.then56 ], [ %zero59, %if.else57 ]
-  store i64 %if, ptr %padded, align 4
-  %scratch60 = load ptr, ptr %scratch1, align 8
-  %index61 = load i64, ptr %index2, align 4
-  %upper62 = load i64, ptr %upper4, align 4
-  %zero63 = load i64, ptr %zero, align 4
-  %padded64 = load i64, ptr %padded, align 4
+  store i64 %if, ptr %padded, align 8
+  %scratch60 = load ptr, ptr %scratch1, align 4
+  %index61 = load i64, ptr %index2, align 8
+  %upper62 = load i64, ptr %upper4, align 8
+  %zero63 = load i64, ptr %zero, align 8
+  %padded64 = load i64, ptr %padded, align 8
   %leading65 = load i8, ptr %leading6, align 1
   %negative66 = load i1, ptr %negative8, align 1
-  %capacity67 = load i64, ptr %capacity9, align 4
+  %capacity67 = load i64, ptr %capacity9, align 8
   %call68 = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f646563696d616c5f6368756e6b73(ptr %scratch60, i64 %index61, i64 %upper62, i64 %zero63, i64 %padded64, i8 %leading65, i1 false, i1 %negative66, i64 %capacity67)
   br label %if.merge53
 
 if.then71:                                        ; preds = %if.else52
-  %index73 = load i64, ptr %index2, align 4
-  %one74 = load i64, ptr %one, align 4
+  %index73 = load i64, ptr %index2, align 8
+  %one74 = load i64, ptr %one, align 8
   %sub75 = sub i64 %index73, %one74
-  store i64 %sub75, ptr %assignment_value76, align 4
-  %assignment_value77 = load i64, ptr %assignment_value76, align 4
-  store i64 %assignment_value77, ptr %index2, align 4
+  store i64 %sub75, ptr %assignment_value76, align 8
+  %assignment_value77 = load i64, ptr %assignment_value76, align 8
+  store i64 %assignment_value77, ptr %index2, align 8
   %zero_digit78 = load i8, ptr %zero_digit, align 1
   %leading79 = load i8, ptr %leading6, align 1
   %add80 = add i8 %zero_digit78, %leading79
   store i8 %add80, ptr %assignment_value81, align 1
   %assignment_value82 = load i8, ptr %assignment_value81, align 1
-  %scratch83 = load ptr, ptr %scratch1, align 8
-  %index84 = load i64, ptr %index2, align 4
+  %scratch83 = load ptr, ptr %scratch1, align 4
+  %index84 = load i64, ptr %index2, align 8
   %array_element85 = getelementptr inbounds i8, ptr %scratch83, i64 %index84
   store i8 %assignment_value82, ptr %array_element85, align 1
   br label %if.merge72
@@ -9947,31 +9783,31 @@ if.merge72:                                       ; preds = %if.then71, %if.else
   br i1 %negative86, label %if.then87, label %if.merge88
 
 if.then87:                                        ; preds = %if.merge72
-  %index89 = load i64, ptr %index2, align 4
-  %one90 = load i64, ptr %one, align 4
+  %index89 = load i64, ptr %index2, align 8
+  %one90 = load i64, ptr %one, align 8
   %sub91 = sub i64 %index89, %one90
-  store i64 %sub91, ptr %assignment_value92, align 4
-  %assignment_value93 = load i64, ptr %assignment_value92, align 4
-  store i64 %assignment_value93, ptr %index2, align 4
+  store i64 %sub91, ptr %assignment_value92, align 8
+  %assignment_value93 = load i64, ptr %assignment_value92, align 8
+  store i64 %assignment_value93, ptr %index2, align 8
   store i8 45, ptr %assignment_value94, align 1
   %assignment_value95 = load i8, ptr %assignment_value94, align 1
-  %scratch96 = load ptr, ptr %scratch1, align 8
-  %index97 = load i64, ptr %index2, align 4
+  %scratch96 = load ptr, ptr %scratch1, align 4
+  %index97 = load i64, ptr %index2, align 8
   %array_element98 = getelementptr inbounds i8, ptr %scratch96, i64 %index97
   store i8 %assignment_value95, ptr %array_element98, align 1
   br label %if.merge88
 
 if.merge88:                                       ; preds = %if.then87, %if.merge72
-  %capacity99 = load i64, ptr %capacity9, align 4
-  %index100 = load i64, ptr %index2, align 4
+  %capacity99 = load i64, ptr %capacity9, align 8
+  %index100 = load i64, ptr %index2, align 8
   %sub101 = sub i64 %capacity99, %index100
-  store i64 %sub101, ptr %length, align 4
-  %scratch102 = load ptr, ptr %scratch1, align 8
-  %zero103 = load i64, ptr %zero, align 4
-  %index104 = load i64, ptr %index2, align 4
-  %capacity105 = load i64, ptr %capacity9, align 4
+  store i64 %sub101, ptr %length, align 8
+  %scratch102 = load ptr, ptr %scratch1, align 4
+  %zero103 = load i64, ptr %zero, align 8
+  %index104 = load i64, ptr %index2, align 8
+  %capacity105 = load i64, ptr %capacity9, align 8
   call void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch102, i64 %zero103, i64 %index104, i64 %capacity105)
-  %length106 = load i64, ptr %length, align 4
+  %length106 = load i64, ptr %length, align 8
   br label %if.merge53
 }
 
@@ -9981,92 +9817,92 @@ entry:
   %assignment_value27 = alloca i64, align 8
   %assignment_value25 = alloca i64, align 8
   %assignment_value21 = alloca i8, align 1
-  %assignment_value18 = alloca i128, align 8
+  %assignment_value18 = alloca i128, align 16
   %assignment_value = alloca i64, align 8
-  %remainder = alloca i128, align 8
-  %quotient = alloca i128, align 8
+  %remainder = alloca i128, align 16
+  %quotient = alloca i128, align 16
   %has_upper = alloca i1, align 1
   %leading = alloca i8, align 1
   %width = alloca i64, align 8
   %upper = alloca i64, align 8
   %remaining = alloca i64, align 8
-  %chunk_base = alloca i128, align 8
-  %scratch1 = alloca ptr, align 8
-  store ptr %scratch, ptr %scratch1, align 8
-  %value2 = alloca i128, align 8
-  store i128 %value, ptr %value2, align 4
+  %chunk_base = alloca i128, align 16
+  %scratch1 = alloca ptr, align 4
+  store ptr %scratch, ptr %scratch1, align 4
+  %value2 = alloca i128, align 16
+  store i128 %value, ptr %value2, align 16
   %negative3 = alloca i1, align 1
   store i1 %negative, ptr %negative3, align 1
   %capacity4 = alloca i64, align 8
-  store i64 %capacity, ptr %capacity4, align 4
-  store i128 10000000000000000000, ptr %chunk_base, align 4
-  store i64 0, ptr %remaining, align 4
-  store i64 0, ptr %upper, align 4
-  store i64 1, ptr %width, align 4
+  store i64 %capacity, ptr %capacity4, align 8
+  store i128 10000000000000000000, ptr %chunk_base, align 16
+  store i64 0, ptr %remaining, align 8
+  store i64 0, ptr %upper, align 8
+  store i64 1, ptr %width, align 8
   store i8 0, ptr %leading, align 1
-  %value5 = load i128, ptr %value2, align 4
-  %chunk_base6 = load i128, ptr %chunk_base, align 4
+  %value5 = load i128, ptr %value2, align 16
+  %chunk_base6 = load i128, ptr %chunk_base, align 16
   %ge = icmp uge i128 %value5, %chunk_base6
   store i1 %ge, ptr %has_upper, align 1
   %has_upper7 = load i1, ptr %has_upper, align 1
   br i1 %has_upper7, label %if.then, label %if.else
 
 if.then:                                          ; preds = %entry
-  %value8 = load i128, ptr %value2, align 4
-  %chunk_base9 = load i128, ptr %chunk_base, align 4
+  %value8 = load i128, ptr %value2, align 16
+  %chunk_base9 = load i128, ptr %chunk_base, align 16
   %div = udiv i128 %value8, %chunk_base9
-  store i128 %div, ptr %quotient, align 4
-  %value10 = load i128, ptr %value2, align 4
-  %quotient11 = load i128, ptr %quotient, align 4
-  %chunk_base12 = load i128, ptr %chunk_base, align 4
+  store i128 %div, ptr %quotient, align 16
+  %value10 = load i128, ptr %value2, align 16
+  %quotient11 = load i128, ptr %quotient, align 16
+  %chunk_base12 = load i128, ptr %chunk_base, align 16
   %mul = mul i128 %quotient11, %chunk_base12
   %sub = sub i128 %value10, %mul
-  store i128 %sub, ptr %remainder, align 4
-  %remainder13 = load i128, ptr %remainder, align 4
+  store i128 %sub, ptr %remainder, align 16
+  %remainder13 = load i128, ptr %remainder, align 16
   %int_trunc = trunc i128 %remainder13 to i64
-  store i64 %int_trunc, ptr %assignment_value, align 4
-  %assignment_value14 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value14, ptr %remaining, align 4
-  %quotient15 = load i128, ptr %quotient, align 4
-  %chunk_base16 = load i128, ptr %chunk_base, align 4
+  store i64 %int_trunc, ptr %assignment_value, align 8
+  %assignment_value14 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value14, ptr %remaining, align 8
+  %quotient15 = load i128, ptr %quotient, align 16
+  %chunk_base16 = load i128, ptr %chunk_base, align 16
   %leading17 = load i8, ptr %leading, align 1
   %call = call { i128, i8 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f73756274726163745f75313238(i128 %quotient15, i128 %chunk_base16, i8 %leading17)
   %output = extractvalue { i128, i8 } %call, 0
-  store i128 %output, ptr %assignment_value18, align 4
-  %assignment_value19 = load i128, ptr %assignment_value18, align 4
+  store i128 %output, ptr %assignment_value18, align 16
+  %assignment_value19 = load i128, ptr %assignment_value18, align 16
   %output20 = extractvalue { i128, i8 } %call, 1
   store i8 %output20, ptr %assignment_value21, align 1
   %assignment_value22 = load i8, ptr %assignment_value21, align 1
-  store i128 %assignment_value19, ptr %quotient, align 4
+  store i128 %assignment_value19, ptr %quotient, align 16
   store i8 %assignment_value22, ptr %leading, align 1
-  %quotient23 = load i128, ptr %quotient, align 4
+  %quotient23 = load i128, ptr %quotient, align 16
   %int_trunc24 = trunc i128 %quotient23 to i64
-  store i64 %int_trunc24, ptr %assignment_value25, align 4
-  %assignment_value26 = load i64, ptr %assignment_value25, align 4
-  store i64 %assignment_value26, ptr %upper, align 4
-  store i64 19, ptr %assignment_value27, align 4
-  %assignment_value28 = load i64, ptr %assignment_value27, align 4
-  store i64 %assignment_value28, ptr %width, align 4
+  store i64 %int_trunc24, ptr %assignment_value25, align 8
+  %assignment_value26 = load i64, ptr %assignment_value25, align 8
+  store i64 %assignment_value26, ptr %upper, align 8
+  store i64 19, ptr %assignment_value27, align 8
+  %assignment_value28 = load i64, ptr %assignment_value27, align 8
+  store i64 %assignment_value28, ptr %width, align 8
   br label %if.merge
 
 if.else:                                          ; preds = %entry
-  %value29 = load i128, ptr %value2, align 4
+  %value29 = load i128, ptr %value2, align 16
   %int_trunc30 = trunc i128 %value29 to i64
-  store i64 %int_trunc30, ptr %assignment_value31, align 4
-  %assignment_value32 = load i64, ptr %assignment_value31, align 4
-  store i64 %assignment_value32, ptr %remaining, align 4
+  store i64 %int_trunc30, ptr %assignment_value31, align 8
+  %assignment_value32 = load i64, ptr %assignment_value31, align 8
+  store i64 %assignment_value32, ptr %remaining, align 8
   br label %if.merge
 
 if.merge:                                         ; preds = %if.else, %if.then
-  %scratch33 = load ptr, ptr %scratch1, align 8
-  %capacity34 = load i64, ptr %capacity4, align 4
-  %remaining35 = load i64, ptr %remaining, align 4
-  %upper36 = load i64, ptr %upper, align 4
-  %width37 = load i64, ptr %width, align 4
+  %scratch33 = load ptr, ptr %scratch1, align 4
+  %capacity34 = load i64, ptr %capacity4, align 8
+  %remaining35 = load i64, ptr %remaining, align 8
+  %upper36 = load i64, ptr %upper, align 8
+  %width37 = load i64, ptr %width, align 8
   %leading38 = load i8, ptr %leading, align 1
   %has_upper39 = load i1, ptr %has_upper, align 1
   %negative40 = load i1, ptr %negative3, align 1
-  %capacity41 = load i64, ptr %capacity4, align 4
+  %capacity41 = load i64, ptr %capacity4, align 8
   %call42 = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f646563696d616c5f6368756e6b73(ptr %scratch33, i64 %capacity34, i64 %remaining35, i64 %upper36, i64 %width37, i8 %leading38, i1 %has_upper39, i1 %negative40, i64 %capacity41)
   ret i64 %call42
 }
@@ -10075,12 +9911,12 @@ define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__3064373834
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
-  %assignment_value = alloca i32, align 4
-  %data = alloca i32, align 4
+  %assignment_value = alloca ptr, align 4
+  %data = alloca ptr, align 4
   %length = alloca i64, align 8
   %capacity = alloca i64, align 8
-  %value1 = alloca i128, align 8
-  store i128 %value, ptr %value1, align 4
+  %value1 = alloca i128, align 16
+  store i128 %value, ptr %value1, align 16
   %allocation = call ptr @__wosy_core_alloc(i64 39, i64 1)
   %allocation_failed = icmp eq ptr %allocation, null
   br i1 %allocation_failed, label %allocation_panic, label %allocation_continue
@@ -10090,23 +9926,22 @@ allocation_panic:                                 ; preds = %entry
   unreachable
 
 allocation_continue:                              ; preds = %entry
-  store i64 39, ptr %capacity, align 4
-  %value2 = load i128, ptr %value1, align 4
-  %capacity3 = load i64, ptr %capacity, align 4
+  store i64 39, ptr %capacity, align 8
+  %value2 = load i128, ptr %value1, align 16
+  %capacity3 = load i64, ptr %capacity, align 8
   %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f776964655f646563696d616c(ptr %allocation, i128 %value2, i1 false, i64 %capacity3)
-  store i64 %call, ptr %length, align 4
-  store i32 0, ptr %data, align 4
+  store i64 %call, ptr %length, align 8
+  store ptr null, ptr %data, align 4
   %array_element = getelementptr inbounds i8, ptr %allocation, i64 0
-  %address = ptrtoint ptr %array_element to i32
-  store i32 %address, ptr %assignment_value, align 4
-  %assignment_value4 = load i32, ptr %assignment_value, align 4
-  store i32 %assignment_value4, ptr %data, align 4
-  %data5 = load i32, ptr %data, align 4
-  %length6 = load i64, ptr %length, align 4
+  store ptr %array_element, ptr %assignment_value, align 4
+  %assignment_value4 = load ptr, ptr %assignment_value, align 4
+  store ptr %assignment_value4, ptr %data, align 4
+  %data5 = load ptr, ptr %data, align 4
+  %length6 = load i64, ptr %length, align 8
   %data7 = getelementptr inbounds i8, ptr %struct_literal, i8 0
-  store i32 %data5, ptr %data7, align 4
+  store ptr %data5, ptr %data7, align 4
   %length8 = getelementptr inbounds i8, ptr %struct_literal, i8 8
-  store i64 %length6, ptr %length8, align 4
+  store i64 %length6, ptr %length8, align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text, ptr align 1 %struct_literal, i32 16, i1 false)
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %0, ptr align 1 %text, i32 16, i1 false)
   ret ptr %allocation
@@ -10129,12 +9964,12 @@ entry:
   %exponent2 = alloca i32, align 4
   store i32 %exponent, ptr %exponent2, align 4
   %budget3 = alloca i64, align 8
-  store i64 %budget, ptr %budget3, align 4
+  store i64 %budget, ptr %budget3, align 8
   store double 1.000000e+01, ptr %ten_value, align 8
-  store i64 0, ptr %zero, align 4
-  store i64 1, ptr %one, align 4
-  %budget4 = load i64, ptr %budget3, align 4
-  %zero5 = load i64, ptr %zero, align 4
+  store i64 0, ptr %zero, align 8
+  store i64 1, ptr %one, align 8
+  %budget4 = load i64, ptr %budget3, align 8
+  %zero5 = load i64, ptr %zero, align 8
   %eq = icmp eq i64 %budget4, %zero5
   br i1 %eq, label %short_circuit.merge, label %short_circuit.rhs
 
@@ -10157,8 +9992,8 @@ if.then:                                          ; preds = %short_circuit.merge
   br label %if.merge
 
 if.else:                                          ; preds = %short_circuit.merge
-  %budget11 = load i64, ptr %budget3, align 4
-  %one12 = load i64, ptr %one, align 4
+  %budget11 = load i64, ptr %budget3, align 8
+  %one12 = load i64, ptr %one, align 8
   %eq13 = icmp eq i64 %budget11, %one12
   br i1 %eq13, label %if.then14, label %if.else15
 
@@ -10179,14 +10014,14 @@ if.then14:                                        ; preds = %if.else
   br label %if.merge16
 
 if.else15:                                        ; preds = %if.else
-  store i64 2, ptr %two, align 4
-  %budget23 = load i64, ptr %budget3, align 4
-  %two24 = load i64, ptr %two, align 4
+  store i64 2, ptr %two, align 8
+  %budget23 = load i64, ptr %budget3, align 8
+  %two24 = load i64, ptr %two, align 8
   %div25 = udiv i64 %budget23, %two24
-  store i64 %div25, ptr %half, align 4
+  store i64 %div25, ptr %half, align 8
   %scaled26 = load double, ptr %scaled1, align 8
   %exponent27 = load i32, ptr %exponent2, align 4
-  %half28 = load i64, ptr %half, align 4
+  %half28 = load i64, ptr %half, align 8
   %call = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6e6f726d616c697a655f666c6f61745f646f776e(double %scaled26, i32 %exponent27, i64 %half28)
   %output29 = extractvalue { double, i32 } %call, 0
   store double %output29, ptr %left, align 8
@@ -10204,8 +10039,8 @@ if.merge16:                                       ; preds = %if.merge36, %if.the
 if.then34:                                        ; preds = %if.else15
   %left37 = load double, ptr %left, align 8
   %left_exponent38 = load i32, ptr %left_exponent, align 4
-  %budget39 = load i64, ptr %budget3, align 4
-  %half40 = load i64, ptr %half, align 4
+  %budget39 = load i64, ptr %budget3, align 8
+  %half40 = load i64, ptr %half, align 8
   %sub = sub i64 %budget39, %half40
   %call41 = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6e6f726d616c697a655f666c6f61745f646f776e(double %left37, i32 %left_exponent38, i64 %sub)
   %output42 = extractvalue { double, i32 } %call41, 0
@@ -10248,12 +10083,12 @@ entry:
   %exponent2 = alloca i32, align 4
   store i32 %exponent, ptr %exponent2, align 4
   %budget3 = alloca i64, align 8
-  store i64 %budget, ptr %budget3, align 4
+  store i64 %budget, ptr %budget3, align 8
   store double 1.000000e+00, ptr %one_value, align 8
-  store i64 0, ptr %zero, align 4
-  store i64 1, ptr %one, align 4
-  %budget4 = load i64, ptr %budget3, align 4
-  %zero5 = load i64, ptr %zero, align 4
+  store i64 0, ptr %zero, align 8
+  store i64 1, ptr %one, align 8
+  %budget4 = load i64, ptr %budget3, align 8
+  %zero5 = load i64, ptr %zero, align 8
   %eq = icmp eq i64 %budget4, %zero5
   br i1 %eq, label %short_circuit.merge, label %short_circuit.rhs
 
@@ -10276,8 +10111,8 @@ if.then:                                          ; preds = %short_circuit.merge
   br label %if.merge
 
 if.else:                                          ; preds = %short_circuit.merge
-  %budget11 = load i64, ptr %budget3, align 4
-  %one12 = load i64, ptr %one, align 4
+  %budget11 = load i64, ptr %budget3, align 8
+  %one12 = load i64, ptr %one, align 8
   %eq13 = icmp eq i64 %budget11, %one12
   br i1 %eq13, label %if.then14, label %if.else15
 
@@ -10299,14 +10134,14 @@ if.then14:                                        ; preds = %if.else
   br label %if.merge16
 
 if.else15:                                        ; preds = %if.else
-  store i64 2, ptr %two, align 4
-  %budget23 = load i64, ptr %budget3, align 4
-  %two24 = load i64, ptr %two, align 4
+  store i64 2, ptr %two, align 8
+  %budget23 = load i64, ptr %budget3, align 8
+  %two24 = load i64, ptr %two, align 8
   %div = udiv i64 %budget23, %two24
-  store i64 %div, ptr %half, align 4
+  store i64 %div, ptr %half, align 8
   %scaled25 = load double, ptr %scaled1, align 8
   %exponent26 = load i32, ptr %exponent2, align 4
-  %half27 = load i64, ptr %half, align 4
+  %half27 = load i64, ptr %half, align 8
   %call = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6e6f726d616c697a655f666c6f61745f7570(double %scaled25, i32 %exponent26, i64 %half27)
   %output28 = extractvalue { double, i32 } %call, 0
   store double %output28, ptr %left, align 8
@@ -10324,8 +10159,8 @@ if.merge16:                                       ; preds = %if.merge35, %if.the
 if.then33:                                        ; preds = %if.else15
   %left36 = load double, ptr %left, align 8
   %left_exponent37 = load i32, ptr %left_exponent, align 4
-  %budget38 = load i64, ptr %budget3, align 4
-  %half39 = load i64, ptr %half, align 4
+  %budget38 = load i64, ptr %budget3, align 8
+  %half39 = load i64, ptr %half, align 8
   %sub40 = sub i64 %budget38, %half39
   %call41 = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6e6f726d616c697a655f666c6f61745f7570(double %left36, i32 %left_exponent37, i64 %sub40)
   %output42 = extractvalue { double, i32 } %call41, 0
@@ -10376,12 +10211,12 @@ entry:
   %point = alloca i8, align 1
   %one = alloca i64, align 8
   %zero_digit = alloca i8, align 1
-  %scratch1 = alloca ptr, align 8
-  store ptr %scratch, ptr %scratch1, align 8
+  %scratch1 = alloca ptr, align 4
+  store ptr %scratch, ptr %scratch1, align 4
   %round_position2 = alloca i64, align 8
-  store i64 %round_position, ptr %round_position2, align 4
+  store i64 %round_position, ptr %round_position2, align 8
   %digit_start3 = alloca i64, align 8
-  store i64 %digit_start, ptr %digit_start3, align 4
+  store i64 %digit_start, ptr %digit_start3, align 8
   %exponent4 = alloca i32, align 4
   store i32 %exponent, ptr %exponent4, align 4
   %rounding5 = alloca i1, align 1
@@ -10391,12 +10226,12 @@ entry:
   br i1 %rounding6, label %if.then, label %if.else
 
 if.then:                                          ; preds = %entry
-  store i64 1, ptr %one, align 4
+  store i64 1, ptr %one, align 8
   store i8 46, ptr %point, align 1
   store i8 57, ptr %nine_digit, align 1
   store i8 1, ptr %one_digit, align 1
-  %scratch7 = load ptr, ptr %scratch1, align 8
-  %round_position8 = load i64, ptr %round_position2, align 4
+  %scratch7 = load ptr, ptr %scratch1, align 4
+  %round_position8 = load i64, ptr %round_position2, align 8
   %array_element = getelementptr inbounds i8, ptr %scratch7, i64 %round_position8
   %place = load i8, ptr %array_element, align 1
   store i8 %place, ptr %current, align 1
@@ -10408,16 +10243,16 @@ if.then:                                          ; preds = %entry
   %nine_digit12 = load i8, ptr %nine_digit, align 1
   %eq13 = icmp eq i8 %current11, %nine_digit12
   store i1 %eq13, ptr %is_nine, align 1
-  %round_position14 = load i64, ptr %round_position2, align 4
-  %digit_start15 = load i64, ptr %digit_start3, align 4
+  %round_position14 = load i64, ptr %round_position2, align 8
+  %digit_start15 = load i64, ptr %digit_start3, align 8
   %eq16 = icmp eq i64 %round_position14, %digit_start15
   store i1 %eq16, ptr %at_start, align 1
   %is_point17 = load i1, ptr %is_point, align 1
   br i1 %is_point17, label %if.then18, label %if.merge19
 
 if.else:                                          ; preds = %entry
-  %scratch89 = load ptr, ptr %scratch1, align 8
-  %digit_start90 = load i64, ptr %digit_start3, align 4
+  %scratch89 = load ptr, ptr %scratch1, align 4
+  %digit_start90 = load i64, ptr %digit_start3, align 8
   %array_element91 = getelementptr inbounds i8, ptr %scratch89, i64 %digit_start90
   %place92 = load i8, ptr %array_element91, align 1
   store i8 %place92, ptr %leading, align 1
@@ -10431,12 +10266,12 @@ if.merge:                                         ; preds = %if.merge97, %if.mer
   ret i32 %if
 
 if.then18:                                        ; preds = %if.then
-  %round_position20 = load i64, ptr %round_position2, align 4
-  %one21 = load i64, ptr %one, align 4
+  %round_position20 = load i64, ptr %round_position2, align 8
+  %one21 = load i64, ptr %one, align 8
   %sub = sub i64 %round_position20, %one21
-  store i64 %sub, ptr %assignment_value, align 4
-  %assignment_value22 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value22, ptr %round_position2, align 4
+  store i64 %sub, ptr %assignment_value, align 8
+  %assignment_value22 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value22, ptr %round_position2, align 8
   br label %if.merge19
 
 if.merge19:                                       ; preds = %if.then18, %if.then
@@ -10498,16 +10333,16 @@ if.then48:                                        ; preds = %short_circuit.merge
   %zero_digit50 = load i8, ptr %zero_digit, align 1
   store i8 %zero_digit50, ptr %assignment_value51, align 1
   %assignment_value52 = load i8, ptr %assignment_value51, align 1
-  %scratch53 = load ptr, ptr %scratch1, align 8
-  %round_position54 = load i64, ptr %round_position2, align 4
+  %scratch53 = load ptr, ptr %scratch1, align 4
+  %round_position54 = load i64, ptr %round_position2, align 8
   %array_element55 = getelementptr inbounds i8, ptr %scratch53, i64 %round_position54
   store i8 %assignment_value52, ptr %array_element55, align 1
-  %round_position56 = load i64, ptr %round_position2, align 4
-  %one57 = load i64, ptr %one, align 4
+  %round_position56 = load i64, ptr %round_position2, align 8
+  %one57 = load i64, ptr %one, align 8
   %sub58 = sub i64 %round_position56, %one57
-  store i64 %sub58, ptr %assignment_value59, align 4
-  %assignment_value60 = load i64, ptr %assignment_value59, align 4
-  store i64 %assignment_value60, ptr %round_position2, align 4
+  store i64 %sub58, ptr %assignment_value59, align 8
+  %assignment_value60 = load i64, ptr %assignment_value59, align 8
+  store i64 %assignment_value60, ptr %round_position2, align 8
   br label %if.merge49
 
 if.merge49:                                       ; preds = %if.then48, %short_circuit.merge43
@@ -10518,8 +10353,8 @@ if.then62:                                        ; preds = %if.merge49
   %zero_digit64 = load i8, ptr %zero_digit, align 1
   store i8 %zero_digit64, ptr %assignment_value65, align 1
   %assignment_value66 = load i8, ptr %assignment_value65, align 1
-  %scratch67 = load ptr, ptr %scratch1, align 8
-  %round_position68 = load i64, ptr %round_position2, align 4
+  %scratch67 = load ptr, ptr %scratch1, align 4
+  %round_position68 = load i64, ptr %round_position2, align 8
   %array_element69 = getelementptr inbounds i8, ptr %scratch67, i64 %round_position68
   store i8 %assignment_value66, ptr %array_element69, align 1
   store i1 false, ptr %assignment_value70, align 1
@@ -10537,8 +10372,8 @@ if.then73:                                        ; preds = %if.merge63
   %add = add i8 %current75, %one_digit76
   store i8 %add, ptr %assignment_value77, align 1
   %assignment_value78 = load i8, ptr %assignment_value77, align 1
-  %scratch79 = load ptr, ptr %scratch1, align 8
-  %round_position80 = load i64, ptr %round_position2, align 4
+  %scratch79 = load ptr, ptr %scratch1, align 4
+  %round_position80 = load i64, ptr %round_position2, align 8
   %array_element81 = getelementptr inbounds i8, ptr %scratch79, i64 %round_position80
   store i8 %assignment_value78, ptr %array_element81, align 1
   store i1 false, ptr %assignment_value82, align 1
@@ -10547,9 +10382,9 @@ if.then73:                                        ; preds = %if.merge63
   br label %if.merge74
 
 if.merge74:                                       ; preds = %if.then73, %if.merge63
-  %scratch84 = load ptr, ptr %scratch1, align 8
-  %round_position85 = load i64, ptr %round_position2, align 4
-  %digit_start86 = load i64, ptr %digit_start3, align 4
+  %scratch84 = load ptr, ptr %scratch1, align 4
+  %round_position85 = load i64, ptr %round_position2, align 8
+  %digit_start86 = load i64, ptr %digit_start3, align 8
   %exponent87 = load i32, ptr %exponent4, align 4
   %rounding88 = load i1, ptr %rounding5, align 1
   %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f63617272795f663332(ptr %scratch84, i64 %round_position85, i64 %digit_start86, i32 %exponent87, i1 %rounding88)
@@ -10561,8 +10396,8 @@ if.then96:                                        ; preds = %if.else
   %one_char98 = load i8, ptr %one_char, align 1
   store i8 %one_char98, ptr %assignment_value99, align 1
   %assignment_value100 = load i8, ptr %assignment_value99, align 1
-  %scratch101 = load ptr, ptr %scratch1, align 8
-  %digit_start102 = load i64, ptr %digit_start3, align 4
+  %scratch101 = load ptr, ptr %scratch1, align 4
+  %digit_start102 = load i64, ptr %digit_start3, align 8
   %array_element103 = getelementptr inbounds i8, ptr %scratch101, i64 %digit_start102
   store i8 %assignment_value100, ptr %array_element103, align 1
   %exponent104 = load i32, ptr %exponent4, align 4
@@ -10599,27 +10434,27 @@ entry:
   %zero = alloca i64, align 8
   %one = alloca i64, align 8
   %nine = alloca i64, align 8
-  %scratch1 = alloca ptr, align 8
-  store ptr %scratch, ptr %scratch1, align 8
+  %scratch1 = alloca ptr, align 4
+  store ptr %scratch, ptr %scratch1, align 4
   %digit_start2 = alloca i64, align 8
-  store i64 %digit_start, ptr %digit_start2, align 4
+  store i64 %digit_start, ptr %digit_start2, align 8
   %emit3 = alloca i64, align 8
-  store i64 %emit, ptr %emit3, align 4
+  store i64 %emit, ptr %emit3, align 8
   %produced4 = alloca i64, align 8
-  store i64 %produced, ptr %produced4, align 4
+  store i64 %produced, ptr %produced4, align 8
   %scaled5 = alloca double, align 8
   store double %scaled, ptr %scaled5, align 8
   %exponent6 = alloca i32, align 4
   store i32 %exponent, ptr %exponent6, align 4
-  store i64 9, ptr %nine, align 4
-  store i64 1, ptr %one, align 4
-  %produced7 = load i64, ptr %produced4, align 4
-  %nine8 = load i64, ptr %nine, align 4
+  store i64 9, ptr %nine, align 8
+  store i64 1, ptr %one, align 8
+  %produced7 = load i64, ptr %produced4, align 8
+  %nine8 = load i64, ptr %nine, align 8
   %lt = icmp ult i64 %produced7, %nine8
   br i1 %lt, label %if.then, label %if.else
 
 if.then:                                          ; preds = %entry
-  store i64 0, ptr %zero, align 4
+  store i64 0, ptr %zero, align 8
   store i8 48, ptr %zero_digit, align 1
   store i8 46, ptr %point, align 1
   store double 1.000000e+01, ptr %ten_value, align 8
@@ -10634,18 +10469,18 @@ if.then:                                          ; preds = %entry
   %add = add i8 %zero_digit11, %digit12
   store i8 %add, ptr %assignment_value, align 1
   %assignment_value13 = load i8, ptr %assignment_value, align 1
-  %scratch14 = load ptr, ptr %scratch1, align 8
-  %emit15 = load i64, ptr %emit3, align 4
+  %scratch14 = load ptr, ptr %scratch1, align 4
+  %emit15 = load i64, ptr %emit3, align 8
   %array_element = getelementptr inbounds i8, ptr %scratch14, i64 %emit15
   store i8 %assignment_value13, ptr %array_element, align 1
-  %emit16 = load i64, ptr %emit3, align 4
-  %one17 = load i64, ptr %one, align 4
+  %emit16 = load i64, ptr %emit3, align 8
+  %one17 = load i64, ptr %one, align 8
   %add18 = add i64 %emit16, %one17
-  store i64 %add18, ptr %assignment_value19, align 4
-  %assignment_value20 = load i64, ptr %assignment_value19, align 4
-  store i64 %assignment_value20, ptr %emit3, align 4
-  %produced21 = load i64, ptr %produced4, align 4
-  %zero22 = load i64, ptr %zero, align 4
+  store i64 %add18, ptr %assignment_value19, align 8
+  %assignment_value20 = load i64, ptr %assignment_value19, align 8
+  store i64 %assignment_value20, ptr %emit3, align 8
+  %produced21 = load i64, ptr %produced4, align 8
+  %zero22 = load i64, ptr %zero, align 8
   %eq = icmp eq i64 %produced21, %zero22
   br i1 %eq, label %if.then23, label %if.merge24
 
@@ -10664,16 +10499,16 @@ if.then23:                                        ; preds = %if.then
   %point25 = load i8, ptr %point, align 1
   store i8 %point25, ptr %assignment_value26, align 1
   %assignment_value27 = load i8, ptr %assignment_value26, align 1
-  %scratch28 = load ptr, ptr %scratch1, align 8
-  %emit29 = load i64, ptr %emit3, align 4
+  %scratch28 = load ptr, ptr %scratch1, align 4
+  %emit29 = load i64, ptr %emit3, align 8
   %array_element30 = getelementptr inbounds i8, ptr %scratch28, i64 %emit29
   store i8 %assignment_value27, ptr %array_element30, align 1
-  %emit31 = load i64, ptr %emit3, align 4
-  %one32 = load i64, ptr %one, align 4
+  %emit31 = load i64, ptr %emit3, align 8
+  %one32 = load i64, ptr %one, align 8
   %add33 = add i64 %emit31, %one32
-  store i64 %add33, ptr %assignment_value34, align 4
-  %assignment_value35 = load i64, ptr %assignment_value34, align 4
-  store i64 %assignment_value35, ptr %emit3, align 4
+  store i64 %add33, ptr %assignment_value34, align 8
+  %assignment_value35 = load i64, ptr %assignment_value34, align 8
+  store i64 %assignment_value35, ptr %emit3, align 8
   br label %if.merge24
 
 if.merge24:                                       ; preds = %if.then23, %if.then
@@ -10692,31 +10527,31 @@ if.merge24:                                       ; preds = %if.then23, %if.then
   store double %mul, ptr %assignment_value43, align 8
   %assignment_value44 = load double, ptr %assignment_value43, align 8
   store double %assignment_value44, ptr %scaled5, align 8
-  %scratch45 = load ptr, ptr %scratch1, align 8
-  %digit_start46 = load i64, ptr %digit_start2, align 4
-  %emit47 = load i64, ptr %emit3, align 4
-  %produced48 = load i64, ptr %produced4, align 4
-  %one49 = load i64, ptr %one, align 4
+  %scratch45 = load ptr, ptr %scratch1, align 4
+  %digit_start46 = load i64, ptr %digit_start2, align 8
+  %emit47 = load i64, ptr %emit3, align 8
+  %produced48 = load i64, ptr %produced4, align 8
+  %one49 = load i64, ptr %one, align 8
   %add50 = add i64 %produced48, %one49
   %scaled51 = load double, ptr %scaled5, align 8
   %exponent52 = load i32, ptr %exponent6, align 4
   %call = call { i64, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f663332(ptr %scratch45, i64 %digit_start46, i64 %emit47, i64 %add50, double %scaled51, i32 %exponent52)
   %output = extractvalue { i64, i32 } %call, 0
-  store i64 %output, ptr %result_emit, align 4
+  store i64 %output, ptr %result_emit, align 8
   %output53 = extractvalue { i64, i32 } %call, 1
   store i32 %output53, ptr %result_exponent, align 4
-  %result_emit54 = load i64, ptr %result_emit, align 4
+  %result_emit54 = load i64, ptr %result_emit, align 8
   %result_exponent55 = load i32, ptr %result_exponent, align 4
   %output56 = insertvalue { i64, i32 } zeroinitializer, i64 %result_emit54, 0
   %output57 = insertvalue { i64, i32 } %output56, i32 %result_exponent55, 1
   br label %if.merge
 
 if.then60:                                        ; preds = %if.else
-  %scratch62 = load ptr, ptr %scratch1, align 8
-  %emit63 = load i64, ptr %emit3, align 4
-  %one64 = load i64, ptr %one, align 4
+  %scratch62 = load ptr, ptr %scratch1, align 4
+  %emit63 = load i64, ptr %emit3, align 8
+  %one64 = load i64, ptr %one, align 8
   %sub65 = sub i64 %emit63, %one64
-  %digit_start66 = load i64, ptr %digit_start2, align 4
+  %digit_start66 = load i64, ptr %digit_start2, align 8
   %exponent67 = load i32, ptr %exponent6, align 4
   %call68 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f63617272795f663332(ptr %scratch62, i64 %sub65, i64 %digit_start66, i32 %exponent67, i1 true)
   store i32 %call68, ptr %assignment_value69, align 4
@@ -10725,7 +10560,7 @@ if.then60:                                        ; preds = %if.else
   br label %if.merge61
 
 if.merge61:                                       ; preds = %if.then60, %if.else
-  %emit71 = load i64, ptr %emit3, align 4
+  %emit71 = load i64, ptr %emit3, align 8
   %exponent72 = load i32, ptr %exponent6, align 4
   %output73 = insertvalue { i64, i32 } zeroinitializer, i64 %emit71, 0
   %output74 = insertvalue { i64, i32 } %output73, i32 %exponent72, 1
@@ -10736,8 +10571,8 @@ define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__3064373834
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
-  %assignment_value180 = alloca i32, align 4
-  %data = alloca i32, align 4
+  %assignment_value180 = alloca ptr, align 4
+  %data = alloca ptr, align 4
   %assignment_value177 = alloca i64, align 8
   %assignment_value170 = alloca i8, align 1
   %one_digit_out = alloca i8, align 1
@@ -10801,8 +10636,8 @@ allocation_panic:                                 ; preds = %entry
   unreachable
 
 allocation_continue:                              ; preds = %entry
-  store i64 1, ptr %one, align 4
-  store i64 0, ptr %zero, align 4
+  store i64 1, ptr %one, align 8
+  store i64 0, ptr %zero, align 8
   store double 0.000000e+00, ptr %zero_value, align 8
   store double 1.000000e+00, ptr %one_value, align 8
   store i8 48, ptr %zero_digit, align 1
@@ -10831,8 +10666,8 @@ if.then:                                          ; preds = %allocation_continue
   br label %if.merge
 
 if.merge:                                         ; preds = %if.then, %allocation_continue
-  %zero10 = load i64, ptr %zero, align 4
-  store i64 %zero10, ptr %emit, align 4
+  %zero10 = load i64, ptr %zero, align 8
+  store i64 %zero10, ptr %emit, align 8
   %negative11 = load i1, ptr %negative, align 1
   br i1 %negative11, label %if.then12, label %if.merge13
 
@@ -10842,10 +10677,10 @@ if.then12:                                        ; preds = %if.merge
   %assignment_value16 = load i8, ptr %assignment_value15, align 1
   %array_element = getelementptr inbounds i8, ptr %allocation, i64 0
   store i8 %assignment_value16, ptr %array_element, align 1
-  %one17 = load i64, ptr %one, align 4
-  store i64 %one17, ptr %assignment_value18, align 4
-  %assignment_value19 = load i64, ptr %assignment_value18, align 4
-  store i64 %assignment_value19, ptr %emit, align 4
+  %one17 = load i64, ptr %one, align 8
+  store i64 %one17, ptr %assignment_value18, align 8
+  %assignment_value19 = load i64, ptr %assignment_value18, align 8
+  store i64 %assignment_value19, ptr %emit, align 8
   br label %if.merge13
 
 if.merge13:                                       ; preds = %if.then12, %if.merge
@@ -10865,10 +10700,10 @@ if.then22:                                        ; preds = %if.merge13
   br i1 %lt28, label %if.then29, label %if.merge30
 
 if.else:                                          ; preds = %if.merge13
-  store i64 50, ptr %budget, align 4
+  store i64 50, ptr %budget, align 8
   %magnitude50 = load double, ptr %magnitude, align 8
   %zero_count51 = load i32, ptr %zero_count, align 4
-  %budget52 = load i64, ptr %budget, align 4
+  %budget52 = load i64, ptr %budget, align 8
   %call = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6e6f726d616c697a655f666c6f61745f646f776e(double %magnitude50, i32 %zero_count51, i64 %budget52)
   %output = extractvalue { double, i32 } %call, 0
   store double %output, ptr %down, align 8
@@ -10876,38 +10711,38 @@ if.else:                                          ; preds = %if.merge13
   store i32 %output53, ptr %down_exponent, align 4
   %down54 = load double, ptr %down, align 8
   %down_exponent55 = load i32, ptr %down_exponent, align 4
-  %budget56 = load i64, ptr %budget, align 4
+  %budget56 = load i64, ptr %budget, align 8
   %call57 = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6e6f726d616c697a655f666c6f61745f7570(double %down54, i32 %down_exponent55, i64 %budget56)
   %output58 = extractvalue { double, i32 } %call57, 0
   store double %output58, ptr %scaled, align 8
   %output59 = extractvalue { double, i32 } %call57, 1
   store i32 %output59, ptr %normalized_exponent, align 4
-  %emit60 = load i64, ptr %emit, align 4
-  %emit61 = load i64, ptr %emit, align 4
-  %zero62 = load i64, ptr %zero, align 4
+  %emit60 = load i64, ptr %emit, align 8
+  %emit61 = load i64, ptr %emit, align 8
+  %zero62 = load i64, ptr %zero, align 8
   %scaled63 = load double, ptr %scaled, align 8
   %normalized_exponent64 = load i32, ptr %normalized_exponent, align 4
   %call65 = call { i64, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f663332(ptr %allocation, i64 %emit60, i64 %emit61, i64 %zero62, double %scaled63, i32 %normalized_exponent64)
   %output66 = extractvalue { i64, i32 } %call65, 0
-  store i64 %output66, ptr %digit_emit, align 4
+  store i64 %output66, ptr %digit_emit, align 8
   %output67 = extractvalue { i64, i32 } %call65, 1
   store i32 %output67, ptr %exponent, align 4
-  %digit_emit68 = load i64, ptr %digit_emit, align 4
-  store i64 %digit_emit68, ptr %assignment_value69, align 4
-  %assignment_value70 = load i64, ptr %assignment_value69, align 4
-  store i64 %assignment_value70, ptr %emit, align 4
+  %digit_emit68 = load i64, ptr %digit_emit, align 8
+  store i64 %digit_emit68, ptr %assignment_value69, align 8
+  %assignment_value70 = load i64, ptr %assignment_value69, align 8
+  store i64 %assignment_value70, ptr %emit, align 8
   %exponent_mark71 = load i8, ptr %exponent_mark, align 1
   store i8 %exponent_mark71, ptr %assignment_value72, align 1
   %assignment_value73 = load i8, ptr %assignment_value72, align 1
-  %emit74 = load i64, ptr %emit, align 4
+  %emit74 = load i64, ptr %emit, align 8
   %array_element75 = getelementptr inbounds i8, ptr %allocation, i64 %emit74
   store i8 %assignment_value73, ptr %array_element75, align 1
-  %emit76 = load i64, ptr %emit, align 4
-  %one77 = load i64, ptr %one, align 4
+  %emit76 = load i64, ptr %emit, align 8
+  %one77 = load i64, ptr %one, align 8
   %add78 = add i64 %emit76, %one77
-  store i64 %add78, ptr %assignment_value79, align 4
-  %assignment_value80 = load i64, ptr %assignment_value79, align 4
-  store i64 %assignment_value80, ptr %emit, align 4
+  store i64 %add78, ptr %assignment_value79, align 8
+  %assignment_value80 = load i64, ptr %assignment_value79, align 8
+  store i64 %assignment_value80, ptr %emit, align 8
   %exponent81 = load i32, ptr %exponent, align 4
   store i32 %exponent81, ptr %remaining_exponent, align 4
   %remaining_exponent82 = load i32, ptr %remaining_exponent, align 4
@@ -10916,18 +10751,17 @@ if.else:                                          ; preds = %if.merge13
   br i1 %lt84, label %if.then85, label %if.merge86
 
 if.merge23:                                       ; preds = %if.merge150, %if.merge30
-  store i32 0, ptr %data, align 4
+  store ptr null, ptr %data, align 4
   %array_element179 = getelementptr inbounds i8, ptr %allocation, i64 0
-  %address = ptrtoint ptr %array_element179 to i32
-  store i32 %address, ptr %assignment_value180, align 4
-  %assignment_value181 = load i32, ptr %assignment_value180, align 4
-  store i32 %assignment_value181, ptr %data, align 4
-  %data182 = load i32, ptr %data, align 4
-  %emit183 = load i64, ptr %emit, align 4
+  store ptr %array_element179, ptr %assignment_value180, align 4
+  %assignment_value181 = load ptr, ptr %assignment_value180, align 4
+  store ptr %assignment_value181, ptr %data, align 4
+  %data182 = load ptr, ptr %data, align 4
+  %emit183 = load i64, ptr %emit, align 8
   %data184 = getelementptr inbounds i8, ptr %struct_literal, i8 0
-  store i32 %data182, ptr %data184, align 4
+  store ptr %data182, ptr %data184, align 4
   %length = getelementptr inbounds i8, ptr %struct_literal, i8 8
-  store i64 %emit183, ptr %length, align 4
+  store i64 %emit183, ptr %length, align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text, ptr align 1 %struct_literal, i32 16, i1 false)
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %0, ptr align 1 %text, i32 16, i1 false)
   ret ptr %allocation
@@ -10936,45 +10770,45 @@ if.then29:                                        ; preds = %if.then22
   %minus31 = load i8, ptr %minus, align 1
   store i8 %minus31, ptr %assignment_value32, align 1
   %assignment_value33 = load i8, ptr %assignment_value32, align 1
-  %emit34 = load i64, ptr %emit, align 4
+  %emit34 = load i64, ptr %emit, align 8
   %array_element35 = getelementptr inbounds i8, ptr %allocation, i64 %emit34
   store i8 %assignment_value33, ptr %array_element35, align 1
-  %emit36 = load i64, ptr %emit, align 4
-  %one37 = load i64, ptr %one, align 4
+  %emit36 = load i64, ptr %emit, align 8
+  %one37 = load i64, ptr %one, align 8
   %add = add i64 %emit36, %one37
-  store i64 %add, ptr %assignment_value38, align 4
-  %assignment_value39 = load i64, ptr %assignment_value38, align 4
-  store i64 %assignment_value39, ptr %emit, align 4
+  store i64 %add, ptr %assignment_value38, align 8
+  %assignment_value39 = load i64, ptr %assignment_value38, align 8
+  store i64 %assignment_value39, ptr %emit, align 8
   br label %if.merge30
 
 if.merge30:                                       ; preds = %if.then29, %if.then22
   %zero_digit40 = load i8, ptr %zero_digit, align 1
   store i8 %zero_digit40, ptr %assignment_value41, align 1
   %assignment_value42 = load i8, ptr %assignment_value41, align 1
-  %emit43 = load i64, ptr %emit, align 4
+  %emit43 = load i64, ptr %emit, align 8
   %array_element44 = getelementptr inbounds i8, ptr %allocation, i64 %emit43
   store i8 %assignment_value42, ptr %array_element44, align 1
-  %emit45 = load i64, ptr %emit, align 4
-  %one46 = load i64, ptr %one, align 4
+  %emit45 = load i64, ptr %emit, align 8
+  %one46 = load i64, ptr %one, align 8
   %add47 = add i64 %emit45, %one46
-  store i64 %add47, ptr %assignment_value48, align 4
-  %assignment_value49 = load i64, ptr %assignment_value48, align 4
-  store i64 %assignment_value49, ptr %emit, align 4
+  store i64 %add47, ptr %assignment_value48, align 8
+  %assignment_value49 = load i64, ptr %assignment_value48, align 8
+  store i64 %assignment_value49, ptr %emit, align 8
   br label %if.merge23
 
 if.then85:                                        ; preds = %if.else
   %minus87 = load i8, ptr %minus, align 1
   store i8 %minus87, ptr %assignment_value88, align 1
   %assignment_value89 = load i8, ptr %assignment_value88, align 1
-  %emit90 = load i64, ptr %emit, align 4
+  %emit90 = load i64, ptr %emit, align 8
   %array_element91 = getelementptr inbounds i8, ptr %allocation, i64 %emit90
   store i8 %assignment_value89, ptr %array_element91, align 1
-  %emit92 = load i64, ptr %emit, align 4
-  %one93 = load i64, ptr %one, align 4
+  %emit92 = load i64, ptr %emit, align 8
+  %one93 = load i64, ptr %one, align 8
   %add94 = add i64 %emit92, %one93
-  store i64 %add94, ptr %assignment_value95, align 4
-  %assignment_value96 = load i64, ptr %assignment_value95, align 4
-  store i64 %assignment_value96, ptr %emit, align 4
+  store i64 %add94, ptr %assignment_value95, align 8
+  %assignment_value96 = load i64, ptr %assignment_value95, align 8
+  store i64 %assignment_value96, ptr %emit, align 8
   %zero_count97 = load i32, ptr %zero_count, align 4
   %remaining_exponent98 = load i32, ptr %remaining_exponent, align 4
   %sub99 = sub i32 %zero_count97, %remaining_exponent98
@@ -11045,15 +10879,15 @@ if.then133:                                       ; preds = %if.merge127
   %add138 = add i8 %zero_digit136, %hundred_digit137
   store i8 %add138, ptr %assignment_value139, align 1
   %assignment_value140 = load i8, ptr %assignment_value139, align 1
-  %emit141 = load i64, ptr %emit, align 4
+  %emit141 = load i64, ptr %emit, align 8
   %array_element142 = getelementptr inbounds i8, ptr %allocation, i64 %emit141
   store i8 %assignment_value140, ptr %array_element142, align 1
-  %emit143 = load i64, ptr %emit, align 4
-  %one144 = load i64, ptr %one, align 4
+  %emit143 = load i64, ptr %emit, align 8
+  %one144 = load i64, ptr %one, align 8
   %add145 = add i64 %emit143, %one144
-  store i64 %add145, ptr %assignment_value146, align 4
-  %assignment_value147 = load i64, ptr %assignment_value146, align 4
-  store i64 %assignment_value147, ptr %emit, align 4
+  store i64 %add145, ptr %assignment_value146, align 8
+  %assignment_value147 = load i64, ptr %assignment_value146, align 8
+  store i64 %assignment_value147, ptr %emit, align 8
   br label %if.merge134
 
 if.merge134:                                      ; preds = %if.then133, %if.merge127
@@ -11069,15 +10903,15 @@ if.then149:                                       ; preds = %if.merge134
   %add155 = add i8 %zero_digit153, %ten_digit154
   store i8 %add155, ptr %assignment_value156, align 1
   %assignment_value157 = load i8, ptr %assignment_value156, align 1
-  %emit158 = load i64, ptr %emit, align 4
+  %emit158 = load i64, ptr %emit, align 8
   %array_element159 = getelementptr inbounds i8, ptr %allocation, i64 %emit158
   store i8 %assignment_value157, ptr %array_element159, align 1
-  %emit160 = load i64, ptr %emit, align 4
-  %one161 = load i64, ptr %one, align 4
+  %emit160 = load i64, ptr %emit, align 8
+  %one161 = load i64, ptr %one, align 8
   %add162 = add i64 %emit160, %one161
-  store i64 %add162, ptr %assignment_value163, align 4
-  %assignment_value164 = load i64, ptr %assignment_value163, align 4
-  store i64 %assignment_value164, ptr %emit, align 4
+  store i64 %add162, ptr %assignment_value163, align 8
+  %assignment_value164 = load i64, ptr %assignment_value163, align 8
+  store i64 %assignment_value164, ptr %emit, align 8
   br label %if.merge150
 
 if.merge150:                                      ; preds = %if.then149, %if.merge134
@@ -11089,15 +10923,15 @@ if.merge150:                                      ; preds = %if.then149, %if.mer
   %add169 = add i8 %zero_digit167, %one_digit_out168
   store i8 %add169, ptr %assignment_value170, align 1
   %assignment_value171 = load i8, ptr %assignment_value170, align 1
-  %emit172 = load i64, ptr %emit, align 4
+  %emit172 = load i64, ptr %emit, align 8
   %array_element173 = getelementptr inbounds i8, ptr %allocation, i64 %emit172
   store i8 %assignment_value171, ptr %array_element173, align 1
-  %emit174 = load i64, ptr %emit, align 4
-  %one175 = load i64, ptr %one, align 4
+  %emit174 = load i64, ptr %emit, align 8
+  %one175 = load i64, ptr %one, align 8
   %add176 = add i64 %emit174, %one175
-  store i64 %add176, ptr %assignment_value177, align 4
-  %assignment_value178 = load i64, ptr %assignment_value177, align 4
-  store i64 %assignment_value178, ptr %emit, align 4
+  store i64 %add176, ptr %assignment_value177, align 8
+  %assignment_value178 = load i64, ptr %assignment_value177, align 8
+  store i64 %assignment_value178, ptr %emit, align 8
   br label %if.merge23
 }
 
@@ -11127,12 +10961,12 @@ entry:
   %point = alloca i8, align 1
   %one = alloca i64, align 8
   %zero_digit = alloca i8, align 1
-  %scratch1 = alloca ptr, align 8
-  store ptr %scratch, ptr %scratch1, align 8
+  %scratch1 = alloca ptr, align 4
+  store ptr %scratch, ptr %scratch1, align 4
   %round_position2 = alloca i64, align 8
-  store i64 %round_position, ptr %round_position2, align 4
+  store i64 %round_position, ptr %round_position2, align 8
   %digit_start3 = alloca i64, align 8
-  store i64 %digit_start, ptr %digit_start3, align 4
+  store i64 %digit_start, ptr %digit_start3, align 8
   %exponent4 = alloca i32, align 4
   store i32 %exponent, ptr %exponent4, align 4
   %rounding5 = alloca i1, align 1
@@ -11142,12 +10976,12 @@ entry:
   br i1 %rounding6, label %if.then, label %if.else
 
 if.then:                                          ; preds = %entry
-  store i64 1, ptr %one, align 4
+  store i64 1, ptr %one, align 8
   store i8 46, ptr %point, align 1
   store i8 57, ptr %nine_digit, align 1
   store i8 1, ptr %one_digit, align 1
-  %scratch7 = load ptr, ptr %scratch1, align 8
-  %round_position8 = load i64, ptr %round_position2, align 4
+  %scratch7 = load ptr, ptr %scratch1, align 4
+  %round_position8 = load i64, ptr %round_position2, align 8
   %array_element = getelementptr inbounds i8, ptr %scratch7, i64 %round_position8
   %place = load i8, ptr %array_element, align 1
   store i8 %place, ptr %current, align 1
@@ -11159,16 +10993,16 @@ if.then:                                          ; preds = %entry
   %nine_digit12 = load i8, ptr %nine_digit, align 1
   %eq13 = icmp eq i8 %current11, %nine_digit12
   store i1 %eq13, ptr %is_nine, align 1
-  %round_position14 = load i64, ptr %round_position2, align 4
-  %digit_start15 = load i64, ptr %digit_start3, align 4
+  %round_position14 = load i64, ptr %round_position2, align 8
+  %digit_start15 = load i64, ptr %digit_start3, align 8
   %eq16 = icmp eq i64 %round_position14, %digit_start15
   store i1 %eq16, ptr %at_start, align 1
   %is_point17 = load i1, ptr %is_point, align 1
   br i1 %is_point17, label %if.then18, label %if.merge19
 
 if.else:                                          ; preds = %entry
-  %scratch89 = load ptr, ptr %scratch1, align 8
-  %digit_start90 = load i64, ptr %digit_start3, align 4
+  %scratch89 = load ptr, ptr %scratch1, align 4
+  %digit_start90 = load i64, ptr %digit_start3, align 8
   %array_element91 = getelementptr inbounds i8, ptr %scratch89, i64 %digit_start90
   %place92 = load i8, ptr %array_element91, align 1
   store i8 %place92, ptr %leading, align 1
@@ -11182,12 +11016,12 @@ if.merge:                                         ; preds = %if.merge97, %if.mer
   ret i32 %if
 
 if.then18:                                        ; preds = %if.then
-  %round_position20 = load i64, ptr %round_position2, align 4
-  %one21 = load i64, ptr %one, align 4
+  %round_position20 = load i64, ptr %round_position2, align 8
+  %one21 = load i64, ptr %one, align 8
   %sub = sub i64 %round_position20, %one21
-  store i64 %sub, ptr %assignment_value, align 4
-  %assignment_value22 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value22, ptr %round_position2, align 4
+  store i64 %sub, ptr %assignment_value, align 8
+  %assignment_value22 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value22, ptr %round_position2, align 8
   br label %if.merge19
 
 if.merge19:                                       ; preds = %if.then18, %if.then
@@ -11249,16 +11083,16 @@ if.then48:                                        ; preds = %short_circuit.merge
   %zero_digit50 = load i8, ptr %zero_digit, align 1
   store i8 %zero_digit50, ptr %assignment_value51, align 1
   %assignment_value52 = load i8, ptr %assignment_value51, align 1
-  %scratch53 = load ptr, ptr %scratch1, align 8
-  %round_position54 = load i64, ptr %round_position2, align 4
+  %scratch53 = load ptr, ptr %scratch1, align 4
+  %round_position54 = load i64, ptr %round_position2, align 8
   %array_element55 = getelementptr inbounds i8, ptr %scratch53, i64 %round_position54
   store i8 %assignment_value52, ptr %array_element55, align 1
-  %round_position56 = load i64, ptr %round_position2, align 4
-  %one57 = load i64, ptr %one, align 4
+  %round_position56 = load i64, ptr %round_position2, align 8
+  %one57 = load i64, ptr %one, align 8
   %sub58 = sub i64 %round_position56, %one57
-  store i64 %sub58, ptr %assignment_value59, align 4
-  %assignment_value60 = load i64, ptr %assignment_value59, align 4
-  store i64 %assignment_value60, ptr %round_position2, align 4
+  store i64 %sub58, ptr %assignment_value59, align 8
+  %assignment_value60 = load i64, ptr %assignment_value59, align 8
+  store i64 %assignment_value60, ptr %round_position2, align 8
   br label %if.merge49
 
 if.merge49:                                       ; preds = %if.then48, %short_circuit.merge43
@@ -11269,8 +11103,8 @@ if.then62:                                        ; preds = %if.merge49
   %zero_digit64 = load i8, ptr %zero_digit, align 1
   store i8 %zero_digit64, ptr %assignment_value65, align 1
   %assignment_value66 = load i8, ptr %assignment_value65, align 1
-  %scratch67 = load ptr, ptr %scratch1, align 8
-  %round_position68 = load i64, ptr %round_position2, align 4
+  %scratch67 = load ptr, ptr %scratch1, align 4
+  %round_position68 = load i64, ptr %round_position2, align 8
   %array_element69 = getelementptr inbounds i8, ptr %scratch67, i64 %round_position68
   store i8 %assignment_value66, ptr %array_element69, align 1
   store i1 false, ptr %assignment_value70, align 1
@@ -11288,8 +11122,8 @@ if.then73:                                        ; preds = %if.merge63
   %add = add i8 %current75, %one_digit76
   store i8 %add, ptr %assignment_value77, align 1
   %assignment_value78 = load i8, ptr %assignment_value77, align 1
-  %scratch79 = load ptr, ptr %scratch1, align 8
-  %round_position80 = load i64, ptr %round_position2, align 4
+  %scratch79 = load ptr, ptr %scratch1, align 4
+  %round_position80 = load i64, ptr %round_position2, align 8
   %array_element81 = getelementptr inbounds i8, ptr %scratch79, i64 %round_position80
   store i8 %assignment_value78, ptr %array_element81, align 1
   store i1 false, ptr %assignment_value82, align 1
@@ -11298,9 +11132,9 @@ if.then73:                                        ; preds = %if.merge63
   br label %if.merge74
 
 if.merge74:                                       ; preds = %if.then73, %if.merge63
-  %scratch84 = load ptr, ptr %scratch1, align 8
-  %round_position85 = load i64, ptr %round_position2, align 4
-  %digit_start86 = load i64, ptr %digit_start3, align 4
+  %scratch84 = load ptr, ptr %scratch1, align 4
+  %round_position85 = load i64, ptr %round_position2, align 8
+  %digit_start86 = load i64, ptr %digit_start3, align 8
   %exponent87 = load i32, ptr %exponent4, align 4
   %rounding88 = load i1, ptr %rounding5, align 1
   %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f63617272795f663634(ptr %scratch84, i64 %round_position85, i64 %digit_start86, i32 %exponent87, i1 %rounding88)
@@ -11312,8 +11146,8 @@ if.then96:                                        ; preds = %if.else
   %one_char98 = load i8, ptr %one_char, align 1
   store i8 %one_char98, ptr %assignment_value99, align 1
   %assignment_value100 = load i8, ptr %assignment_value99, align 1
-  %scratch101 = load ptr, ptr %scratch1, align 8
-  %digit_start102 = load i64, ptr %digit_start3, align 4
+  %scratch101 = load ptr, ptr %scratch1, align 4
+  %digit_start102 = load i64, ptr %digit_start3, align 8
   %array_element103 = getelementptr inbounds i8, ptr %scratch101, i64 %digit_start102
   store i8 %assignment_value100, ptr %array_element103, align 1
   %exponent104 = load i32, ptr %exponent4, align 4
@@ -11350,27 +11184,27 @@ entry:
   %zero = alloca i64, align 8
   %one = alloca i64, align 8
   %seventeen = alloca i64, align 8
-  %scratch1 = alloca ptr, align 8
-  store ptr %scratch, ptr %scratch1, align 8
+  %scratch1 = alloca ptr, align 4
+  store ptr %scratch, ptr %scratch1, align 4
   %digit_start2 = alloca i64, align 8
-  store i64 %digit_start, ptr %digit_start2, align 4
+  store i64 %digit_start, ptr %digit_start2, align 8
   %emit3 = alloca i64, align 8
-  store i64 %emit, ptr %emit3, align 4
+  store i64 %emit, ptr %emit3, align 8
   %produced4 = alloca i64, align 8
-  store i64 %produced, ptr %produced4, align 4
+  store i64 %produced, ptr %produced4, align 8
   %scaled5 = alloca double, align 8
   store double %scaled, ptr %scaled5, align 8
   %exponent6 = alloca i32, align 4
   store i32 %exponent, ptr %exponent6, align 4
-  store i64 17, ptr %seventeen, align 4
-  store i64 1, ptr %one, align 4
-  %produced7 = load i64, ptr %produced4, align 4
-  %seventeen8 = load i64, ptr %seventeen, align 4
+  store i64 17, ptr %seventeen, align 8
+  store i64 1, ptr %one, align 8
+  %produced7 = load i64, ptr %produced4, align 8
+  %seventeen8 = load i64, ptr %seventeen, align 8
   %lt = icmp ult i64 %produced7, %seventeen8
   br i1 %lt, label %if.then, label %if.else
 
 if.then:                                          ; preds = %entry
-  store i64 0, ptr %zero, align 4
+  store i64 0, ptr %zero, align 8
   store i8 48, ptr %zero_digit, align 1
   store i8 46, ptr %point, align 1
   store double 1.000000e+01, ptr %ten_value, align 8
@@ -11385,18 +11219,18 @@ if.then:                                          ; preds = %entry
   %add = add i8 %zero_digit11, %digit12
   store i8 %add, ptr %assignment_value, align 1
   %assignment_value13 = load i8, ptr %assignment_value, align 1
-  %scratch14 = load ptr, ptr %scratch1, align 8
-  %emit15 = load i64, ptr %emit3, align 4
+  %scratch14 = load ptr, ptr %scratch1, align 4
+  %emit15 = load i64, ptr %emit3, align 8
   %array_element = getelementptr inbounds i8, ptr %scratch14, i64 %emit15
   store i8 %assignment_value13, ptr %array_element, align 1
-  %emit16 = load i64, ptr %emit3, align 4
-  %one17 = load i64, ptr %one, align 4
+  %emit16 = load i64, ptr %emit3, align 8
+  %one17 = load i64, ptr %one, align 8
   %add18 = add i64 %emit16, %one17
-  store i64 %add18, ptr %assignment_value19, align 4
-  %assignment_value20 = load i64, ptr %assignment_value19, align 4
-  store i64 %assignment_value20, ptr %emit3, align 4
-  %produced21 = load i64, ptr %produced4, align 4
-  %zero22 = load i64, ptr %zero, align 4
+  store i64 %add18, ptr %assignment_value19, align 8
+  %assignment_value20 = load i64, ptr %assignment_value19, align 8
+  store i64 %assignment_value20, ptr %emit3, align 8
+  %produced21 = load i64, ptr %produced4, align 8
+  %zero22 = load i64, ptr %zero, align 8
   %eq = icmp eq i64 %produced21, %zero22
   br i1 %eq, label %if.then23, label %if.merge24
 
@@ -11415,16 +11249,16 @@ if.then23:                                        ; preds = %if.then
   %point25 = load i8, ptr %point, align 1
   store i8 %point25, ptr %assignment_value26, align 1
   %assignment_value27 = load i8, ptr %assignment_value26, align 1
-  %scratch28 = load ptr, ptr %scratch1, align 8
-  %emit29 = load i64, ptr %emit3, align 4
+  %scratch28 = load ptr, ptr %scratch1, align 4
+  %emit29 = load i64, ptr %emit3, align 8
   %array_element30 = getelementptr inbounds i8, ptr %scratch28, i64 %emit29
   store i8 %assignment_value27, ptr %array_element30, align 1
-  %emit31 = load i64, ptr %emit3, align 4
-  %one32 = load i64, ptr %one, align 4
+  %emit31 = load i64, ptr %emit3, align 8
+  %one32 = load i64, ptr %one, align 8
   %add33 = add i64 %emit31, %one32
-  store i64 %add33, ptr %assignment_value34, align 4
-  %assignment_value35 = load i64, ptr %assignment_value34, align 4
-  store i64 %assignment_value35, ptr %emit3, align 4
+  store i64 %add33, ptr %assignment_value34, align 8
+  %assignment_value35 = load i64, ptr %assignment_value34, align 8
+  store i64 %assignment_value35, ptr %emit3, align 8
   br label %if.merge24
 
 if.merge24:                                       ; preds = %if.then23, %if.then
@@ -11443,31 +11277,31 @@ if.merge24:                                       ; preds = %if.then23, %if.then
   store double %mul, ptr %assignment_value43, align 8
   %assignment_value44 = load double, ptr %assignment_value43, align 8
   store double %assignment_value44, ptr %scaled5, align 8
-  %scratch45 = load ptr, ptr %scratch1, align 8
-  %digit_start46 = load i64, ptr %digit_start2, align 4
-  %emit47 = load i64, ptr %emit3, align 4
-  %produced48 = load i64, ptr %produced4, align 4
-  %one49 = load i64, ptr %one, align 4
+  %scratch45 = load ptr, ptr %scratch1, align 4
+  %digit_start46 = load i64, ptr %digit_start2, align 8
+  %emit47 = load i64, ptr %emit3, align 8
+  %produced48 = load i64, ptr %produced4, align 8
+  %one49 = load i64, ptr %one, align 8
   %add50 = add i64 %produced48, %one49
   %scaled51 = load double, ptr %scaled5, align 8
   %exponent52 = load i32, ptr %exponent6, align 4
   %call = call { i64, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f663634(ptr %scratch45, i64 %digit_start46, i64 %emit47, i64 %add50, double %scaled51, i32 %exponent52)
   %output = extractvalue { i64, i32 } %call, 0
-  store i64 %output, ptr %result_emit, align 4
+  store i64 %output, ptr %result_emit, align 8
   %output53 = extractvalue { i64, i32 } %call, 1
   store i32 %output53, ptr %result_exponent, align 4
-  %result_emit54 = load i64, ptr %result_emit, align 4
+  %result_emit54 = load i64, ptr %result_emit, align 8
   %result_exponent55 = load i32, ptr %result_exponent, align 4
   %output56 = insertvalue { i64, i32 } zeroinitializer, i64 %result_emit54, 0
   %output57 = insertvalue { i64, i32 } %output56, i32 %result_exponent55, 1
   br label %if.merge
 
 if.then60:                                        ; preds = %if.else
-  %scratch62 = load ptr, ptr %scratch1, align 8
-  %emit63 = load i64, ptr %emit3, align 4
-  %one64 = load i64, ptr %one, align 4
+  %scratch62 = load ptr, ptr %scratch1, align 4
+  %emit63 = load i64, ptr %emit3, align 8
+  %one64 = load i64, ptr %one, align 8
   %sub65 = sub i64 %emit63, %one64
-  %digit_start66 = load i64, ptr %digit_start2, align 4
+  %digit_start66 = load i64, ptr %digit_start2, align 8
   %exponent67 = load i32, ptr %exponent6, align 4
   %call68 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f63617272795f663634(ptr %scratch62, i64 %sub65, i64 %digit_start66, i32 %exponent67, i1 true)
   store i32 %call68, ptr %assignment_value69, align 4
@@ -11476,7 +11310,7 @@ if.then60:                                        ; preds = %if.else
   br label %if.merge61
 
 if.merge61:                                       ; preds = %if.then60, %if.else
-  %emit71 = load i64, ptr %emit3, align 4
+  %emit71 = load i64, ptr %emit3, align 8
   %exponent72 = load i32, ptr %exponent6, align 4
   %output73 = insertvalue { i64, i32 } zeroinitializer, i64 %emit71, 0
   %output74 = insertvalue { i64, i32 } %output73, i32 %exponent72, 1
@@ -11487,8 +11321,8 @@ define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__3064373834
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
-  %assignment_value179 = alloca i32, align 4
-  %data = alloca i32, align 4
+  %assignment_value179 = alloca ptr, align 4
+  %data = alloca ptr, align 4
   %assignment_value176 = alloca i64, align 8
   %assignment_value169 = alloca i8, align 1
   %one_digit_out = alloca i8, align 1
@@ -11551,8 +11385,8 @@ allocation_panic:                                 ; preds = %entry
   unreachable
 
 allocation_continue:                              ; preds = %entry
-  store i64 1, ptr %one, align 4
-  store i64 0, ptr %zero, align 4
+  store i64 1, ptr %one, align 8
+  store i64 0, ptr %zero, align 8
   store double 0.000000e+00, ptr %zero_value, align 8
   store double 1.000000e+00, ptr %one_value, align 8
   store i8 48, ptr %zero_digit, align 1
@@ -11578,8 +11412,8 @@ if.then:                                          ; preds = %allocation_continue
   br label %if.merge
 
 if.merge:                                         ; preds = %if.then, %allocation_continue
-  %zero9 = load i64, ptr %zero, align 4
-  store i64 %zero9, ptr %emit, align 4
+  %zero9 = load i64, ptr %zero, align 8
+  store i64 %zero9, ptr %emit, align 8
   %negative10 = load i1, ptr %negative, align 1
   br i1 %negative10, label %if.then11, label %if.merge12
 
@@ -11589,10 +11423,10 @@ if.then11:                                        ; preds = %if.merge
   %assignment_value15 = load i8, ptr %assignment_value14, align 1
   %array_element = getelementptr inbounds i8, ptr %allocation, i64 0
   store i8 %assignment_value15, ptr %array_element, align 1
-  %one16 = load i64, ptr %one, align 4
-  store i64 %one16, ptr %assignment_value17, align 4
-  %assignment_value18 = load i64, ptr %assignment_value17, align 4
-  store i64 %assignment_value18, ptr %emit, align 4
+  %one16 = load i64, ptr %one, align 8
+  store i64 %one16, ptr %assignment_value17, align 8
+  %assignment_value18 = load i64, ptr %assignment_value17, align 8
+  store i64 %assignment_value18, ptr %emit, align 8
   br label %if.merge12
 
 if.merge12:                                       ; preds = %if.then11, %if.merge
@@ -11612,10 +11446,10 @@ if.then21:                                        ; preds = %if.merge12
   br i1 %lt27, label %if.then28, label %if.merge29
 
 if.else:                                          ; preds = %if.merge12
-  store i64 400, ptr %budget, align 4
+  store i64 400, ptr %budget, align 8
   %magnitude49 = load double, ptr %magnitude, align 8
   %zero_count50 = load i32, ptr %zero_count, align 4
-  %budget51 = load i64, ptr %budget, align 4
+  %budget51 = load i64, ptr %budget, align 8
   %call = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6e6f726d616c697a655f666c6f61745f646f776e(double %magnitude49, i32 %zero_count50, i64 %budget51)
   %output = extractvalue { double, i32 } %call, 0
   store double %output, ptr %down, align 8
@@ -11623,38 +11457,38 @@ if.else:                                          ; preds = %if.merge12
   store i32 %output52, ptr %down_exponent, align 4
   %down53 = load double, ptr %down, align 8
   %down_exponent54 = load i32, ptr %down_exponent, align 4
-  %budget55 = load i64, ptr %budget, align 4
+  %budget55 = load i64, ptr %budget, align 8
   %call56 = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6e6f726d616c697a655f666c6f61745f7570(double %down53, i32 %down_exponent54, i64 %budget55)
   %output57 = extractvalue { double, i32 } %call56, 0
   store double %output57, ptr %scaled, align 8
   %output58 = extractvalue { double, i32 } %call56, 1
   store i32 %output58, ptr %normalized_exponent, align 4
-  %emit59 = load i64, ptr %emit, align 4
-  %emit60 = load i64, ptr %emit, align 4
-  %zero61 = load i64, ptr %zero, align 4
+  %emit59 = load i64, ptr %emit, align 8
+  %emit60 = load i64, ptr %emit, align 8
+  %zero61 = load i64, ptr %zero, align 8
   %scaled62 = load double, ptr %scaled, align 8
   %normalized_exponent63 = load i32, ptr %normalized_exponent, align 4
   %call64 = call { i64, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f663634(ptr %allocation, i64 %emit59, i64 %emit60, i64 %zero61, double %scaled62, i32 %normalized_exponent63)
   %output65 = extractvalue { i64, i32 } %call64, 0
-  store i64 %output65, ptr %digit_emit, align 4
+  store i64 %output65, ptr %digit_emit, align 8
   %output66 = extractvalue { i64, i32 } %call64, 1
   store i32 %output66, ptr %exponent, align 4
-  %digit_emit67 = load i64, ptr %digit_emit, align 4
-  store i64 %digit_emit67, ptr %assignment_value68, align 4
-  %assignment_value69 = load i64, ptr %assignment_value68, align 4
-  store i64 %assignment_value69, ptr %emit, align 4
+  %digit_emit67 = load i64, ptr %digit_emit, align 8
+  store i64 %digit_emit67, ptr %assignment_value68, align 8
+  %assignment_value69 = load i64, ptr %assignment_value68, align 8
+  store i64 %assignment_value69, ptr %emit, align 8
   %exponent_mark70 = load i8, ptr %exponent_mark, align 1
   store i8 %exponent_mark70, ptr %assignment_value71, align 1
   %assignment_value72 = load i8, ptr %assignment_value71, align 1
-  %emit73 = load i64, ptr %emit, align 4
+  %emit73 = load i64, ptr %emit, align 8
   %array_element74 = getelementptr inbounds i8, ptr %allocation, i64 %emit73
   store i8 %assignment_value72, ptr %array_element74, align 1
-  %emit75 = load i64, ptr %emit, align 4
-  %one76 = load i64, ptr %one, align 4
+  %emit75 = load i64, ptr %emit, align 8
+  %one76 = load i64, ptr %one, align 8
   %add77 = add i64 %emit75, %one76
-  store i64 %add77, ptr %assignment_value78, align 4
-  %assignment_value79 = load i64, ptr %assignment_value78, align 4
-  store i64 %assignment_value79, ptr %emit, align 4
+  store i64 %add77, ptr %assignment_value78, align 8
+  %assignment_value79 = load i64, ptr %assignment_value78, align 8
+  store i64 %assignment_value79, ptr %emit, align 8
   %exponent80 = load i32, ptr %exponent, align 4
   store i32 %exponent80, ptr %remaining_exponent, align 4
   %remaining_exponent81 = load i32, ptr %remaining_exponent, align 4
@@ -11663,18 +11497,17 @@ if.else:                                          ; preds = %if.merge12
   br i1 %lt83, label %if.then84, label %if.merge85
 
 if.merge22:                                       ; preds = %if.merge149, %if.merge29
-  store i32 0, ptr %data, align 4
+  store ptr null, ptr %data, align 4
   %array_element178 = getelementptr inbounds i8, ptr %allocation, i64 0
-  %address = ptrtoint ptr %array_element178 to i32
-  store i32 %address, ptr %assignment_value179, align 4
-  %assignment_value180 = load i32, ptr %assignment_value179, align 4
-  store i32 %assignment_value180, ptr %data, align 4
-  %data181 = load i32, ptr %data, align 4
-  %emit182 = load i64, ptr %emit, align 4
+  store ptr %array_element178, ptr %assignment_value179, align 4
+  %assignment_value180 = load ptr, ptr %assignment_value179, align 4
+  store ptr %assignment_value180, ptr %data, align 4
+  %data181 = load ptr, ptr %data, align 4
+  %emit182 = load i64, ptr %emit, align 8
   %data183 = getelementptr inbounds i8, ptr %struct_literal, i8 0
-  store i32 %data181, ptr %data183, align 4
+  store ptr %data181, ptr %data183, align 4
   %length = getelementptr inbounds i8, ptr %struct_literal, i8 8
-  store i64 %emit182, ptr %length, align 4
+  store i64 %emit182, ptr %length, align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text, ptr align 1 %struct_literal, i32 16, i1 false)
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %0, ptr align 1 %text, i32 16, i1 false)
   ret ptr %allocation
@@ -11683,45 +11516,45 @@ if.then28:                                        ; preds = %if.then21
   %minus30 = load i8, ptr %minus, align 1
   store i8 %minus30, ptr %assignment_value31, align 1
   %assignment_value32 = load i8, ptr %assignment_value31, align 1
-  %emit33 = load i64, ptr %emit, align 4
+  %emit33 = load i64, ptr %emit, align 8
   %array_element34 = getelementptr inbounds i8, ptr %allocation, i64 %emit33
   store i8 %assignment_value32, ptr %array_element34, align 1
-  %emit35 = load i64, ptr %emit, align 4
-  %one36 = load i64, ptr %one, align 4
+  %emit35 = load i64, ptr %emit, align 8
+  %one36 = load i64, ptr %one, align 8
   %add = add i64 %emit35, %one36
-  store i64 %add, ptr %assignment_value37, align 4
-  %assignment_value38 = load i64, ptr %assignment_value37, align 4
-  store i64 %assignment_value38, ptr %emit, align 4
+  store i64 %add, ptr %assignment_value37, align 8
+  %assignment_value38 = load i64, ptr %assignment_value37, align 8
+  store i64 %assignment_value38, ptr %emit, align 8
   br label %if.merge29
 
 if.merge29:                                       ; preds = %if.then28, %if.then21
   %zero_digit39 = load i8, ptr %zero_digit, align 1
   store i8 %zero_digit39, ptr %assignment_value40, align 1
   %assignment_value41 = load i8, ptr %assignment_value40, align 1
-  %emit42 = load i64, ptr %emit, align 4
+  %emit42 = load i64, ptr %emit, align 8
   %array_element43 = getelementptr inbounds i8, ptr %allocation, i64 %emit42
   store i8 %assignment_value41, ptr %array_element43, align 1
-  %emit44 = load i64, ptr %emit, align 4
-  %one45 = load i64, ptr %one, align 4
+  %emit44 = load i64, ptr %emit, align 8
+  %one45 = load i64, ptr %one, align 8
   %add46 = add i64 %emit44, %one45
-  store i64 %add46, ptr %assignment_value47, align 4
-  %assignment_value48 = load i64, ptr %assignment_value47, align 4
-  store i64 %assignment_value48, ptr %emit, align 4
+  store i64 %add46, ptr %assignment_value47, align 8
+  %assignment_value48 = load i64, ptr %assignment_value47, align 8
+  store i64 %assignment_value48, ptr %emit, align 8
   br label %if.merge22
 
 if.then84:                                        ; preds = %if.else
   %minus86 = load i8, ptr %minus, align 1
   store i8 %minus86, ptr %assignment_value87, align 1
   %assignment_value88 = load i8, ptr %assignment_value87, align 1
-  %emit89 = load i64, ptr %emit, align 4
+  %emit89 = load i64, ptr %emit, align 8
   %array_element90 = getelementptr inbounds i8, ptr %allocation, i64 %emit89
   store i8 %assignment_value88, ptr %array_element90, align 1
-  %emit91 = load i64, ptr %emit, align 4
-  %one92 = load i64, ptr %one, align 4
+  %emit91 = load i64, ptr %emit, align 8
+  %one92 = load i64, ptr %one, align 8
   %add93 = add i64 %emit91, %one92
-  store i64 %add93, ptr %assignment_value94, align 4
-  %assignment_value95 = load i64, ptr %assignment_value94, align 4
-  store i64 %assignment_value95, ptr %emit, align 4
+  store i64 %add93, ptr %assignment_value94, align 8
+  %assignment_value95 = load i64, ptr %assignment_value94, align 8
+  store i64 %assignment_value95, ptr %emit, align 8
   %zero_count96 = load i32, ptr %zero_count, align 4
   %remaining_exponent97 = load i32, ptr %remaining_exponent, align 4
   %sub98 = sub i32 %zero_count96, %remaining_exponent97
@@ -11792,15 +11625,15 @@ if.then132:                                       ; preds = %if.merge126
   %add137 = add i8 %zero_digit135, %hundred_digit136
   store i8 %add137, ptr %assignment_value138, align 1
   %assignment_value139 = load i8, ptr %assignment_value138, align 1
-  %emit140 = load i64, ptr %emit, align 4
+  %emit140 = load i64, ptr %emit, align 8
   %array_element141 = getelementptr inbounds i8, ptr %allocation, i64 %emit140
   store i8 %assignment_value139, ptr %array_element141, align 1
-  %emit142 = load i64, ptr %emit, align 4
-  %one143 = load i64, ptr %one, align 4
+  %emit142 = load i64, ptr %emit, align 8
+  %one143 = load i64, ptr %one, align 8
   %add144 = add i64 %emit142, %one143
-  store i64 %add144, ptr %assignment_value145, align 4
-  %assignment_value146 = load i64, ptr %assignment_value145, align 4
-  store i64 %assignment_value146, ptr %emit, align 4
+  store i64 %add144, ptr %assignment_value145, align 8
+  %assignment_value146 = load i64, ptr %assignment_value145, align 8
+  store i64 %assignment_value146, ptr %emit, align 8
   br label %if.merge133
 
 if.merge133:                                      ; preds = %if.then132, %if.merge126
@@ -11816,15 +11649,15 @@ if.then148:                                       ; preds = %if.merge133
   %add154 = add i8 %zero_digit152, %ten_digit153
   store i8 %add154, ptr %assignment_value155, align 1
   %assignment_value156 = load i8, ptr %assignment_value155, align 1
-  %emit157 = load i64, ptr %emit, align 4
+  %emit157 = load i64, ptr %emit, align 8
   %array_element158 = getelementptr inbounds i8, ptr %allocation, i64 %emit157
   store i8 %assignment_value156, ptr %array_element158, align 1
-  %emit159 = load i64, ptr %emit, align 4
-  %one160 = load i64, ptr %one, align 4
+  %emit159 = load i64, ptr %emit, align 8
+  %one160 = load i64, ptr %one, align 8
   %add161 = add i64 %emit159, %one160
-  store i64 %add161, ptr %assignment_value162, align 4
-  %assignment_value163 = load i64, ptr %assignment_value162, align 4
-  store i64 %assignment_value163, ptr %emit, align 4
+  store i64 %add161, ptr %assignment_value162, align 8
+  %assignment_value163 = load i64, ptr %assignment_value162, align 8
+  store i64 %assignment_value163, ptr %emit, align 8
   br label %if.merge149
 
 if.merge149:                                      ; preds = %if.then148, %if.merge133
@@ -11836,15 +11669,15 @@ if.merge149:                                      ; preds = %if.then148, %if.mer
   %add168 = add i8 %zero_digit166, %one_digit_out167
   store i8 %add168, ptr %assignment_value169, align 1
   %assignment_value170 = load i8, ptr %assignment_value169, align 1
-  %emit171 = load i64, ptr %emit, align 4
+  %emit171 = load i64, ptr %emit, align 8
   %array_element172 = getelementptr inbounds i8, ptr %allocation, i64 %emit171
   store i8 %assignment_value170, ptr %array_element172, align 1
-  %emit173 = load i64, ptr %emit, align 4
-  %one174 = load i64, ptr %one, align 4
+  %emit173 = load i64, ptr %emit, align 8
+  %one174 = load i64, ptr %one, align 8
   %add175 = add i64 %emit173, %one174
-  store i64 %add175, ptr %assignment_value176, align 4
-  %assignment_value177 = load i64, ptr %assignment_value176, align 4
-  store i64 %assignment_value177, ptr %emit, align 4
+  store i64 %add175, ptr %assignment_value176, align 8
+  %assignment_value177 = load i64, ptr %assignment_value176, align 8
+  store i64 %assignment_value177, ptr %emit, align 8
   br label %if.merge22
 }
 
@@ -11852,11 +11685,11 @@ if.merge149:                                      ; preds = %if.then148, %if.mer
 
 
 
-define { i64, i1 } @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f66645f726561645f6f6e6365(i32 %destination, i64 %capacity) #0 {
+define { i64, i1 } @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f66645f726561645f6f6e6365(ptr %destination, i64 %capacity) #0 {
 entry:
-  %assignment_value14 = alloca i1, align 1
-  %assignment_value12 = alloca i64, align 8
-  %assignment_value10 = alloca i1, align 1
+  %assignment_value13 = alloca i1, align 1
+  %assignment_value11 = alloca i64, align 8
+  %assignment_value9 = alloca i1, align 1
   %assignment_value = alloca i64, align 8
   %complete = alloca i1, align 1
   %reported = alloca i64, align 8
@@ -11865,79 +11698,77 @@ entry:
   %struct_literal5 = alloca [4 x i8], align 4
   %_iovec = alloca [8 x i8], align 4
   %struct_literal = alloca [8 x i8], align 4
-  %destination1 = alloca i32, align 4
-  store i32 %destination, ptr %destination1, align 4
+  %destination1 = alloca ptr, align 4
+  store ptr %destination, ptr %destination1, align 4
   %capacity2 = alloca i64, align 8
-  store i64 %capacity, ptr %capacity2, align 4
-  %destination3 = load i32, ptr %destination1, align 4
-  %capacity4 = load i64, ptr %capacity2, align 4
+  store i64 %capacity, ptr %capacity2, align 8
+  %destination3 = load ptr, ptr %destination1, align 4
+  %capacity4 = load i64, ptr %capacity2, align 8
   %int_trunc = trunc i64 %capacity4 to i32
   %data = getelementptr inbounds i8, ptr %struct_literal, i8 0
-  store i32 %destination3, ptr %data, align 4
+  store ptr %destination3, ptr %data, align 4
   %length = getelementptr inbounds i8, ptr %struct_literal, i8 4
   store i32 %int_trunc, ptr %length, align 4
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %_iovec, ptr align 1 %struct_literal, i32 8, i1 false)
   %value = getelementptr inbounds i8, ptr %struct_literal5, i8 0
   store i32 0, ptr %value, align 4
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %_byte_count, ptr align 1 %struct_literal5, i32 4, i1 false)
-  %address = ptrtoint ptr %_iovec to i32
-  %address6 = ptrtoint ptr %_byte_count to i32
-  %call = call i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f66645f72656164(i32 0, i32 %address, i32 1, i32 %address6)
+  %call = call i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f66645f72656164(i32 0, ptr %_iovec, i32 1, ptr %_byte_count)
   store i32 %call, ptr %_result, align 4
-  store i64 0, ptr %reported, align 4
+  store i64 0, ptr %reported, align 8
   store i1 false, ptr %complete, align 1
-  %_result7 = load i32, ptr %_result, align 4
-  %eq = icmp eq i32 %_result7, 0
+  %_result6 = load i32, ptr %_result, align 4
+  %eq = icmp eq i32 %_result6, 0
   br i1 %eq, label %if.then, label %if.else
 
 if.then:                                          ; preds = %entry
-  %value8 = getelementptr inbounds i8, ptr %_byte_count, i8 0
-  %place = load i32, ptr %value8, align 4
+  %value7 = getelementptr inbounds i8, ptr %_byte_count, i8 0
+  %place = load i32, ptr %value7, align 4
   %int_extend = zext i32 %place to i64
-  store i64 %int_extend, ptr %assignment_value, align 4
-  %assignment_value9 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value9, ptr %reported, align 4
-  store i1 true, ptr %assignment_value10, align 1
-  %assignment_value11 = load i1, ptr %assignment_value10, align 1
-  store i1 %assignment_value11, ptr %complete, align 1
+  store i64 %int_extend, ptr %assignment_value, align 8
+  %assignment_value8 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value8, ptr %reported, align 8
+  store i1 true, ptr %assignment_value9, align 1
+  %assignment_value10 = load i1, ptr %assignment_value9, align 1
+  store i1 %assignment_value10, ptr %complete, align 1
   br label %if.merge
 
 if.else:                                          ; preds = %entry
-  store i64 0, ptr %assignment_value12, align 4
-  %assignment_value13 = load i64, ptr %assignment_value12, align 4
-  store i64 %assignment_value13, ptr %reported, align 4
-  store i1 false, ptr %assignment_value14, align 1
-  %assignment_value15 = load i1, ptr %assignment_value14, align 1
-  store i1 %assignment_value15, ptr %complete, align 1
+  store i64 0, ptr %assignment_value11, align 8
+  %assignment_value12 = load i64, ptr %assignment_value11, align 8
+  store i64 %assignment_value12, ptr %reported, align 8
+  store i1 false, ptr %assignment_value13, align 1
+  %assignment_value14 = load i1, ptr %assignment_value13, align 1
+  store i1 %assignment_value14, ptr %complete, align 1
   br label %if.merge
 
 if.merge:                                         ; preds = %if.else, %if.then
-  %reported16 = load i64, ptr %reported, align 4
-  %complete17 = load i1, ptr %complete, align 1
-  %output = insertvalue { i64, i1 } zeroinitializer, i64 %reported16, 0
-  %output18 = insertvalue { i64, i1 } %output, i1 %complete17, 1
-  ret { i64, i1 } %output18
+  %reported15 = load i64, ptr %reported, align 8
+  %complete16 = load i1, ptr %complete, align 1
+  %output = insertvalue { i64, i1 } zeroinitializer, i64 %reported15, 0
+  %output17 = insertvalue { i64, i1 } %output, i1 %complete16, 1
+  ret { i64, i1 } %output17
 }
 
-define i32 @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__66645f77726974655f6f6e6365(i32 %descriptor, i32 %iovec_address, i32 %byte_count_address) {
+define i32 @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__66645f77726974655f6f6e6365(i32 %descriptor, ptr %iovec_address, ptr %byte_count_address) {
 entry:
   %result = alloca i32, align 4
   %descriptor1 = alloca i32, align 4
   store i32 %descriptor, ptr %descriptor1, align 4
-  %iovec_address2 = alloca i32, align 4
-  store i32 %iovec_address, ptr %iovec_address2, align 4
-  %byte_count_address3 = alloca i32, align 4
-  store i32 %byte_count_address, ptr %byte_count_address3, align 4
+  %iovec_address2 = alloca ptr, align 4
+  store ptr %iovec_address, ptr %iovec_address2, align 4
+  %byte_count_address3 = alloca ptr, align 4
+  store ptr %byte_count_address, ptr %byte_count_address3, align 4
   %descriptor4 = load i32, ptr %descriptor1, align 4
-  %iovec_address5 = load i32, ptr %iovec_address2, align 4
-  %byte_count_address6 = load i32, ptr %byte_count_address3, align 4
-  %call = call i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__66645f7772697465(i32 %descriptor4, i32 %iovec_address5, i32 1, i32 %byte_count_address6)
+  %iovec_address5 = load ptr, ptr %iovec_address2, align 4
+  %byte_count_address6 = load ptr, ptr %byte_count_address3, align 4
+  %call = call i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__66645f7772697465(i32 %descriptor4, ptr %iovec_address5, i32 1, ptr %byte_count_address6)
   store i32 %call, ptr %result, align 4
   %result7 = load i32, ptr %result, align 4
   ret i32 %result7
 }
 
-define { i64, i1 } @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__726561645f696e746f(i32 %destination, i64 %capacity) {
+define { i64, i1 } @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__726561645f696e746f(ptr %destination, i64 %capacity) {
 entry:
   %assignment_value26 = alloca i1, align 1
   %assignment_value24 = alloca i64, align 8
@@ -11950,65 +11781,65 @@ entry:
   %maximum = alloca i64, align 8
   %maximum_u32 = alloca i32, align 4
   %zero = alloca i64, align 8
-  %destination1 = alloca i32, align 4
-  store i32 %destination, ptr %destination1, align 4
+  %destination1 = alloca ptr, align 4
+  store ptr %destination, ptr %destination1, align 4
   %capacity2 = alloca i64, align 8
-  store i64 %capacity, ptr %capacity2, align 4
-  store i64 0, ptr %zero, align 4
+  store i64 %capacity, ptr %capacity2, align 8
+  store i64 0, ptr %zero, align 8
   store i32 -1, ptr %maximum_u32, align 4
   %maximum_u323 = load i32, ptr %maximum_u32, align 4
   %int_extend = zext i32 %maximum_u323 to i64
-  store i64 %int_extend, ptr %maximum, align 4
-  %zero4 = load i64, ptr %zero, align 4
-  store i64 %zero4, ptr %reported, align 4
+  store i64 %int_extend, ptr %maximum, align 8
+  %zero4 = load i64, ptr %zero, align 8
+  store i64 %zero4, ptr %reported, align 8
   store i1 false, ptr %complete, align 1
-  %capacity5 = load i64, ptr %capacity2, align 4
-  %zero6 = load i64, ptr %zero, align 4
+  %capacity5 = load i64, ptr %capacity2, align 8
+  %zero6 = load i64, ptr %zero, align 8
   %eq = icmp eq i64 %capacity5, %zero6
   br i1 %eq, label %if.then, label %if.else
 
 if.then:                                          ; preds = %entry
-  %zero7 = load i64, ptr %zero, align 4
-  store i64 %zero7, ptr %assignment_value, align 4
-  %assignment_value8 = load i64, ptr %assignment_value, align 4
-  store i64 %assignment_value8, ptr %reported, align 4
+  %zero7 = load i64, ptr %zero, align 8
+  store i64 %zero7, ptr %assignment_value, align 8
+  %assignment_value8 = load i64, ptr %assignment_value, align 8
+  store i64 %assignment_value8, ptr %reported, align 8
   store i1 true, ptr %assignment_value9, align 1
   %assignment_value10 = load i1, ptr %assignment_value9, align 1
   store i1 %assignment_value10, ptr %complete, align 1
   br label %if.merge
 
 if.else:                                          ; preds = %entry
-  %capacity11 = load i64, ptr %capacity2, align 4
-  %maximum12 = load i64, ptr %maximum, align 4
+  %capacity11 = load i64, ptr %capacity2, align 8
+  %maximum12 = load i64, ptr %maximum, align 8
   %le = icmp ule i64 %capacity11, %maximum12
   br i1 %le, label %if.then13, label %if.else14
 
 if.merge:                                         ; preds = %if.merge15, %if.then
-  %reported28 = load i64, ptr %reported, align 4
+  %reported28 = load i64, ptr %reported, align 8
   %complete29 = load i1, ptr %complete, align 1
   %output30 = insertvalue { i64, i1 } zeroinitializer, i64 %reported28, 0
   %output31 = insertvalue { i64, i1 } %output30, i1 %complete29, 1
   ret { i64, i1 } %output31
 
 if.then13:                                        ; preds = %if.else
-  %destination16 = load i32, ptr %destination1, align 4
-  %capacity17 = load i64, ptr %capacity2, align 4
-  %call = call { i64, i1 } @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f66645f726561645f6f6e6365(i32 %destination16, i64 %capacity17)
+  %destination16 = load ptr, ptr %destination1, align 4
+  %capacity17 = load i64, ptr %capacity2, align 8
+  %call = call { i64, i1 } @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f66645f726561645f6f6e6365(ptr %destination16, i64 %capacity17)
   %output = extractvalue { i64, i1 } %call, 0
-  store i64 %output, ptr %assignment_value18, align 4
-  %assignment_value19 = load i64, ptr %assignment_value18, align 4
+  store i64 %output, ptr %assignment_value18, align 8
+  %assignment_value19 = load i64, ptr %assignment_value18, align 8
   %output20 = extractvalue { i64, i1 } %call, 1
   store i1 %output20, ptr %assignment_value21, align 1
   %assignment_value22 = load i1, ptr %assignment_value21, align 1
-  store i64 %assignment_value19, ptr %reported, align 4
+  store i64 %assignment_value19, ptr %reported, align 8
   store i1 %assignment_value22, ptr %complete, align 1
   br label %if.merge15
 
 if.else14:                                        ; preds = %if.else
-  %zero23 = load i64, ptr %zero, align 4
-  store i64 %zero23, ptr %assignment_value24, align 4
-  %assignment_value25 = load i64, ptr %assignment_value24, align 4
-  store i64 %assignment_value25, ptr %reported, align 4
+  %zero23 = load i64, ptr %zero, align 8
+  store i64 %zero23, ptr %assignment_value24, align 8
+  %assignment_value25 = load i64, ptr %assignment_value24, align 8
+  store i64 %assignment_value25, ptr %reported, align 8
   store i1 false, ptr %assignment_value26, align 1
   %assignment_value27 = load i1, ptr %assignment_value26, align 1
   store i1 %assignment_value27, ptr %complete, align 1
@@ -12041,10 +11872,10 @@ entry:
   %sub = alloca [48 x i8], align 8
   %struct_literal = alloca [48 x i8], align 8
   %nanoseconds1 = alloca i64, align 8
-  store i64 %nanoseconds, ptr %nanoseconds1, align 4
-  %nanoseconds2 = load i64, ptr %nanoseconds1, align 4
+  store i64 %nanoseconds, ptr %nanoseconds1, align 8
+  %nanoseconds2 = load i64, ptr %nanoseconds1, align 8
   %userdata = getelementptr inbounds i8, ptr %struct_literal, i8 0
-  store i64 0, ptr %userdata, align 4
+  store i64 0, ptr %userdata, align 8
   %clock_tag = getelementptr inbounds i8, ptr %struct_literal, i8 8
   store i8 0, ptr %clock_tag, align 1
   %_pad_1 = getelementptr inbounds i8, ptr %struct_literal, i8 9
@@ -12072,9 +11903,9 @@ entry:
   %_pad_11 = getelementptr inbounds i8, ptr %struct_literal, i8 23
   store i8 0, ptr %_pad_11, align 1
   %timeout = getelementptr inbounds i8, ptr %struct_literal, i8 24
-  store i64 %nanoseconds2, ptr %timeout, align 4
+  store i64 %nanoseconds2, ptr %timeout, align 8
   %precision = getelementptr inbounds i8, ptr %struct_literal, i8 32
-  store i64 0, ptr %precision, align 4
+  store i64 0, ptr %precision, align 8
   %flags = getelementptr inbounds i8, ptr %struct_literal, i8 40
   store i16 0, ptr %flags, align 2
   %_pad_12 = getelementptr inbounds i8, ptr %struct_literal, i8 42
@@ -12091,7 +11922,7 @@ entry:
   store i8 0, ptr %_pad_17, align 1
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %sub, ptr align 1 %struct_literal, i32 48, i1 false)
   %userdata4 = getelementptr inbounds i8, ptr %struct_literal3, i8 0
-  store i64 0, ptr %userdata4, align 4
+  store i64 0, ptr %userdata4, align 8
   %error = getelementptr inbounds i8, ptr %struct_literal3, i8 8
   store i16 0, ptr %error, align 2
   %event_type = getelementptr inbounds i8, ptr %struct_literal3, i8 10
@@ -12107,7 +11938,7 @@ entry:
   %_pad_512 = getelementptr inbounds i8, ptr %struct_literal3, i8 15
   store i8 0, ptr %_pad_512, align 1
   %nbytes = getelementptr inbounds i8, ptr %struct_literal3, i8 16
-  store i64 0, ptr %nbytes, align 4
+  store i64 0, ptr %nbytes, align 8
   %flags13 = getelementptr inbounds i8, ptr %struct_literal3, i8 24
   store i16 0, ptr %flags13, align 2
   %_pad_614 = getelementptr inbounds i8, ptr %struct_literal3, i8 26
@@ -12126,10 +11957,7 @@ entry:
   %value = getelementptr inbounds i8, ptr %struct_literal20, i8 0
   store i32 0, ptr %value, align 4
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %fired, ptr align 1 %struct_literal20, i32 4, i1 false)
-  %address = ptrtoint ptr %sub to i32
-  %address21 = ptrtoint ptr %event to i32
-  %address22 = ptrtoint ptr %fired to i32
-  %call = call i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f706f6c6c5f6f6e656f6666(i32 %address, i32 %address21, i32 1, i32 %address22)
+  %call = call i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f706f6c6c5f6f6e656f6666(ptr %sub, ptr %event, i32 1, ptr %fired)
   ret void
 }
 
@@ -12154,17 +11982,17 @@ entry:
 define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f33313330__(i64 %value, ptr %0) {
 entry:
   %value1 = alloca i64, align 8
-  store i64 %value, ptr %value1, align 4
-  %value2 = load i64, ptr %value1, align 4
+  store i64 %value, ptr %value1, align 8
+  %value2 = load i64, ptr %value1, align 8
   %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f753634(i64 %value2, ptr %0)
   ret ptr %aggregate_original_base
 }
 
 define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f33313331__(i128 %value, ptr %0) {
 entry:
-  %value1 = alloca i128, align 8
-  store i128 %value, ptr %value1, align 4
-  %value2 = load i128, ptr %value1, align 4
+  %value1 = alloca i128, align 16
+  store i128 %value, ptr %value1, align 16
+  %value2 = load i128, ptr %value1, align 16
   %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f75313238(i128 %value2, ptr %0)
   ret ptr %aggregate_original_base
 }
@@ -12217,17 +12045,17 @@ entry:
 define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f3335__(i64 %value, ptr %0) {
 entry:
   %value1 = alloca i64, align 8
-  store i64 %value, ptr %value1, align 4
-  %value2 = load i64, ptr %value1, align 4
+  store i64 %value, ptr %value1, align 8
+  %value2 = load i64, ptr %value1, align 8
   %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f693634(i64 %value2, ptr %0)
   ret ptr %aggregate_original_base
 }
 
 define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f3336__(i128 %value, ptr %0) {
 entry:
-  %value1 = alloca i128, align 8
-  store i128 %value, ptr %value1, align 4
-  %value2 = load i128, ptr %value1, align 4
+  %value1 = alloca i128, align 16
+  store i128 %value, ptr %value1, align 16
+  %value2 = load i128, ptr %value1, align 16
   %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f69313238(i128 %value2, ptr %0)
   ret ptr %aggregate_original_base
 }
@@ -12259,100 +12087,100 @@ entry:
   ret ptr %aggregate_original_base
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3330__(ptr %text) #0 {
+define ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3330__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f7538(ptr %text1)
-  ret i32 %call
+  %call = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f7538(ptr %text1)
+  ret ptr %call
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3331__(ptr %text) #0 {
+define ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3331__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f753136(ptr %text1)
-  ret i32 %call
+  %call = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f753136(ptr %text1)
+  ret ptr %call
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f33313330__(ptr %text) #0 {
+define ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f33313330__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f663332(ptr %text1)
-  ret i32 %call
+  %call = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f663332(ptr %text1)
+  ret ptr %call
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f33313331__(ptr %text) #0 {
+define ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f33313331__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f663634(ptr %text1)
-  ret i32 %call
+  %call = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f663634(ptr %text1)
+  ret ptr %call
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3332__(ptr %text) #0 {
+define ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3332__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f753332(ptr %text1)
-  ret i32 %call
+  %call = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f753332(ptr %text1)
+  ret ptr %call
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3333__(ptr %text) #0 {
+define ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3333__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f753634(ptr %text1)
-  ret i32 %call
+  %call = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f753634(ptr %text1)
+  ret ptr %call
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr %text) #0 {
+define ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f75313238(ptr %text1)
-  ret i32 %call
+  %call = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f75313238(ptr %text1)
+  ret ptr %call
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3335__(ptr %text) #0 {
+define ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3335__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f6938(ptr %text1)
-  ret i32 %call
+  %call = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f6938(ptr %text1)
+  ret ptr %call
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3336__(ptr %text) #0 {
+define ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3336__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f693136(ptr %text1)
-  ret i32 %call
+  %call = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f693136(ptr %text1)
+  ret ptr %call
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3337__(ptr %text) #0 {
+define ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3337__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f693332(ptr %text1)
-  ret i32 %call
+  %call = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f693332(ptr %text1)
+  ret ptr %call
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3338__(ptr %text) #0 {
+define ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3338__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f693634(ptr %text1)
-  ret i32 %call
+  %call = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f693634(ptr %text1)
+  ret ptr %call
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3339__(ptr %text) #0 {
+define ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3339__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69313238(ptr %text1)
-  ret i32 %call
+  %call = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69313238(ptr %text1)
+  ret ptr %call
 }
 
 define i32 @main() {

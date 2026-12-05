@@ -1123,17 +1123,45 @@ fn copyable_checked_dereference_remains_a_read_in_both_validators() {
 }
 
 #[test]
-fn indexed_dereference_of_fixed_array_is_rejected_by_current_grammar() {
+fn indexed_checked_array_places_read_and_write_in_both_validators() {
+    let valid = "%%start
+struct Buffer { f32[8] data; }
+unit(*!Buffer,*Buffer,u64) update = fn(a,b,i) { (*a).data[i] = (*a).data[i] + (*b).data[i]; };
+unit(*!(f32[8]),*(f32[8]),u64) direct = fn(a,b,i) { (*a)[i] = (*a)[i] + (*b)[i]; };
+%%end";
+    let bad_write = valid.replace("unit(*!Buffer", "unit(*Buffer");
+    let bad_direct = valid.replace("unit(*!(f32[8])", "unit(*(f32[8])");
+    for (text, write_allowed) in [(valid, true), (&bad_write, false), (&bad_direct, false)] {
+        let parsed = parse_source(source(), text.to_owned(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let standalone = validate_text(text);
+        let project = validate_scalar_project(ScalarProject::new(
+            vec![ScalarModule::from_program(derive_scalar_program(&parsed.result).program, Vec::new())],
+            vec![source()],
+        ));
+        for diagnostics in [&standalone.diagnostics, &project.diagnostics] {
+            if write_allowed {
+                assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            } else {
+                assert!(diagnostics.iter().any(|d| d.message == "assignment dereference requires a mutable checked reference"), "{diagnostics:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_checked_array_index_does_not_allow_moving_a_noncopy_element() {
     let text = "%%start\nstruct Payload { i32 value; }\nPayload(Payload[2], u64) take = fn(values, index) { *!(Payload[2]) writer = &!values; (*writer)[index] };\n%%end";
     let parsed = parse_source(source(), text.to_owned(), &[]);
-    assert!(
-        parsed
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.code == "S0001"),
-        "{:?}",
-        parsed.diagnostics
-    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let standalone = validate_text(text);
+    let project = validate_scalar_project(ScalarProject::new(
+        vec![ScalarModule::from_program(derive_scalar_program(&parsed.result).program, Vec::new())],
+        vec![source()],
+    ));
+    for diagnostics in [&standalone.diagnostics, &project.diagnostics] {
+        assert!(diagnostics.iter().any(|d| d.code == "B0003" && d.message == "array elements cannot be moved individually"), "{diagnostics:?}");
+    }
 }
 
 #[test]

@@ -75,7 +75,7 @@ pub(super) fn emit_automatic_return_result<'ctx, 'module>(
     value: BasicValueEnum<'ctx>,
     aggregate_type: &ScalarType,
 ) -> Result<BasicValueEnum<'ctx>, String> {
-    let address = value.into_int_value();
+    let address = value.into_pointer_value();
     let function = state
         .builder
         .get_insert_block()
@@ -102,7 +102,7 @@ pub(super) fn emit_automatic_return_result<'ctx, 'module>(
         .build_int_compare(
             IntPredicate::EQ,
             address,
-            address.get_type().const_int(0, false),
+            address.get_type().const_null(),
             "return_result_is_null",
         )
         .map_err(builder_error)?;
@@ -122,14 +122,7 @@ pub(super) fn emit_automatic_return_result<'ctx, 'module>(
         aggregate_type,
         context.i64_type().const_int(1, false),
     )?;
-    let source = state
-        .builder
-        .build_int_to_ptr(
-            address,
-            context.ptr_type(AddressSpace::default()),
-            "return_result_source",
-        )
-        .map_err(builder_error)?;
+    let source = address;
     if matches!(aggregate_type, ScalarType::Struct(_) | ScalarType::Array { .. }) {
         memory::copy_fixed_aggregate(context, state, destination, source, aggregate_type)?;
     } else {
@@ -143,14 +136,7 @@ pub(super) fn emit_automatic_return_result<'ctx, 'module>(
             .build_store(destination, copied)
             .map_err(builder_error)?;
     }
-    let heap_address = state
-        .builder
-        .build_ptr_to_int(
-            destination,
-            pointer_integer_type(context, state.target_layout),
-            "return_result_address",
-        )
-        .map_err(builder_error)?;
+    let heap_address = destination;
     let copy_end = state
         .builder
         .get_insert_block()
@@ -166,10 +152,10 @@ pub(super) fn emit_automatic_return_result<'ctx, 'module>(
         .map_err(builder_error)?;
     phi.add_incoming(&[
         (
-            &BasicValueEnum::IntValue(address.get_type().const_int(0, false)),
+            &BasicValueEnum::PointerValue(address.get_type().const_null()),
             null_block,
         ),
-        (&BasicValueEnum::IntValue(heap_address), copy_end),
+        (&BasicValueEnum::PointerValue(heap_address), copy_end),
     ]);
     Ok(phi.as_basic_value())
 }

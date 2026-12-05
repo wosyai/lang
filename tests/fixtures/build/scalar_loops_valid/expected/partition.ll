@@ -1,5 +1,6 @@
 ; ModuleID = 'src/main.w'
 source_filename = "src/main.w"
+target datalayout = "e-p:64:64-i64:64-i128:128"
 
 @result = internal global i32 0
 
