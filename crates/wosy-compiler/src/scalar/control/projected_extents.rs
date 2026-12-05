@@ -58,7 +58,7 @@ pub(in crate::scalar) enum ProjectedOwnerTransition<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RecordChoiceArm<'a> {
+pub(crate) struct RecordChoiceArm<'a> {
     owner: &'a ReferenceBindingId,
     read: CfgPointId,
     moved: CfgPointId,
