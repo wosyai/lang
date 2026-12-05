@@ -263,6 +263,7 @@ pub(super) struct ProjectedOwnerEmitter<'ctx> {
     record_calls: BTreeMap<usize, BTreeSet<ScalarStructFieldId>>,
     pending_records: BTreeMap<usize, (PointerValue<'ctx>, PointerValue<'ctx>)>,
     received_records: BTreeSet<usize>,
+    record_return_arms: BTreeSet<usize>,
     tree_formals: BTreeSet<usize>,
     handoff_sidecars: BTreeMap<IndexedTreeInputKey, PointerValue<'ctx>>,
     handed_off_trees: BTreeSet<usize>,
@@ -291,7 +292,7 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
             fixed_arrays: BTreeMap::new(),
             indexed_releases: BTreeSet::new(), indexed_root_releases: BTreeSet::new(), indexed_accesses: BTreeSet::new(), indexed_borrows: BTreeSet::new(), indexed_installs: BTreeSet::new(), replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), indexed_return_base: None, indexed_return_arms: BTreeSet::new(), indexed_null_arms: BTreeSet::new(),
             root_replacements: BTreeSet::new(), pending_trees: BTreeMap::new(), received_trees: BTreeSet::new(), tree_formals: BTreeSet::new(),
-            record_calls, pending_records: BTreeMap::new(), received_records: BTreeSet::new(),
+            record_calls, pending_records: BTreeMap::new(), received_records: BTreeSet::new(), record_return_arms: BTreeSet::new(),
             handoff_sidecars: BTreeMap::new(), handed_off_trees: BTreeSet::new(), released: false, returned: false }
     }
 
@@ -1413,23 +1414,74 @@ pub(super) fn publish_record_return<'ctx>(
     let nodes = state.body_call_nodes.ok_or("owning record return lacks authored occurrences")?;
     let mut frame = state.projected_owner.take().ok_or("owning record return lacks a closed ownership plan")?;
     let returned = frame.plan.returning_record.as_ref().ok_or("missing owning record result proof")?;
-    let [movement] = returned.movements.as_slice() else { return Err("owning record return needs branch selection".into()); };
     let mut expressions = block.final_expressions();
     let (expression, _) = expressions.next().ok_or("missing owning record returned expression")?;
-    let ScalarExpression::Name { name, .. } = expression else { return Err("owning record returned a different expression".into()); };
     let [output] = outputs.outputs.as_slice() else { return Err("owning record changed output arity".into()); };
     let ScalarType::Struct(structure) = &output.ty else { return Err("owning record changed nominal type".into()); };
     if !nodes.is_root_block(block) || expressions.next().is_some() || frame.returned
         || nodes.expression_ordinal(expression) != Some(returned.ordinal)
-        || nodes.lexical_expression_binding(expression) != Some(&movement.owner)
         || returned.fields.is_empty() || returned.fields.iter().any(|field| &field.structure != structure)
-        || !matches!(state.storage.get(name), Some((base, ty)) if ty == &output.ty
+    { return Err("owning record return changed its exact output".into()); }
+    if let [movement] = returned.movements.as_slice() {
+        if movement.scope_exit.is_some() || !frame.record_return_arms.is_empty() {
+            return Err("direct record return changed its exact scope".into());
+        }
+        let owner = movement.owner.clone();
+        let fields = returned.fields.clone();
+        write_record_return_sidecar(context, state, &mut frame, expression, result, sidecar, &owner, &fields)?;
+    } else if !matches!(expression, ScalarExpression::If { .. })
+        || !matches!(result, EmitValue::Basic(BasicValueEnum::PointerValue(_)))
+        || returned.movements.len() != 2 || frame.record_return_arms.len() != 2
+        || returned.movements.iter().any(|arm| arm.scope_exit.is_none() || !frame.record_return_arms.contains(&arm.ordinal))
+    { return Err("owning record return lost an exact conditional arm".into()); }
+    frame.returned = true;
+    state.projected_owner = Some(frame);
+    Ok(())
+}
+
+pub(super) fn publish_record_return_arm<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, block: &ScalarBlock,
+    result: &EmitValue<'ctx>, sidecar: PointerValue<'ctx>,
+) -> Result<(), String> {
+    let Some(nodes) = state.body_call_nodes else { return Ok(()); };
+    if nodes.is_root_block(block) { return Ok(()); }
+    let mut expressions = block.final_expressions();
+    let Some((expression, _)) = expressions.next() else { return Ok(()); };
+    let Some(at) = nodes.expression_ordinal(expression) else { return Ok(()); };
+    let Some(returned) = state.projected_owner.as_ref().and_then(|frame| frame.plan.returning_record.as_ref()) else {
+        return Ok(());
+    };
+    let Some(arm) = returned.movements.iter().find(|arm| arm.scope_exit.is_some() && arm.ordinal == at) else {
+        return Ok(());
+    };
+    if expressions.next().is_some() { return Err("owning record arm changed its tail arity".into()); }
+    let owner = arm.owner.clone();
+    let fields = returned.fields.clone();
+    let mut frame = state.projected_owner.take().ok_or("record result arm lost its prepared ownership")?;
+    if !frame.record_return_arms.insert(at) {
+        return Err("owning record result arm published its backing twice".into());
+    }
+    write_record_return_sidecar(context, state, &mut frame, expression, result, sidecar, &owner, &fields)?;
+    state.projected_owner = Some(frame);
+    Ok(())
+}
+
+fn write_record_return_sidecar<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, frame: &mut ProjectedOwnerEmitter<'ctx>,
+    expression: &ScalarExpression, result: &EmitValue<'ctx>, sidecar: PointerValue<'ctx>,
+    owner: &ReferenceBindingId, fields: &BTreeSet<ScalarStructFieldId>,
+) -> Result<(), String> {
+    let nodes = state.body_call_nodes.ok_or("owning record return lacks authored occurrences")?;
+    let ScalarExpression::Name { name, .. } = expression else { return Err("owning record returned a different expression".into()); };
+    let structure = &fields.first().ok_or("owning record has no fields to transfer")?.structure;
+    if nodes.lexical_expression_binding(expression) != Some(owner)
+        || !matches!(state.storage.get(name), Some((base, ScalarType::Struct(actual))) if actual == structure
             && matches!(result, EmitValue::Basic(BasicValueEnum::PointerValue(value)) if value == base))
     { return Err("owning record return changed its exact moved declaration".into()); }
     let descriptor = super::aggregate_transfer::array_descriptor_type(context);
-    let mut sidecar_value = record_return_sidecar_type(context, &returned.fields).get_undef();
-    for (index, field) in returned.fields.iter().enumerate() {
-        let key = (movement.owner.clone(), field.clone());
+    let mut sidecar_value = record_return_sidecar_type(context, fields).get_undef();
+    for (index, field) in fields.iter().enumerate() {
+        let key = (owner.clone(), field.clone());
         if frame.vacant.contains(&key) || frame.plan.indexed_carrier_roots.contains_key(&key) {
             return Err("owning record result includes a lane outside its proved inventory".into());
         }
@@ -1448,8 +1500,6 @@ pub(super) fn publish_record_return<'ctx>(
             .map_err(builder_error)?.into_struct_value();
     }
     state.builder.build_store(sidecar, sidecar_value).map_err(builder_error)?;
-    frame.returned = true;
-    state.projected_owner = Some(frame);
     Ok(())
 }
 

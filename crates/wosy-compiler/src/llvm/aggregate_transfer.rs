@@ -3148,6 +3148,9 @@ fn mixed_allocation_pair<'ctx>(
 pub(super) fn commit_named_result_arm<'ctx>(
     context: &'ctx Context, state: &mut EmitState<'ctx, '_>, block: &ScalarBlock, result: EmitValue<'ctx>,
 ) -> Result<EmitValue<'ctx>, String> {
+    if let Some(sidecar) = state.aggregate.as_ref().and_then(|aggregate| aggregate.record_return_sidecar) {
+        super::projected_owner::publish_record_return_arm(context, state, block, &result, sidecar)?;
+    }
     let Some(aggregate) = state.aggregate.as_mut() else { return Ok(result) };
     if !aggregate.plan.local_result_arms.is_empty() {
         let nodes = state.body_call_nodes.ok_or("missing structured local result occurrences")?;
