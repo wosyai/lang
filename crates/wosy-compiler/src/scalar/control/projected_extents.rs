@@ -2328,7 +2328,7 @@ impl<'a> ProjectedExtents<'a> {
         let parent_loan = loan.parent.as_deref()?;
         if projected.as_ref() != parent_loan || loan.origin_place != *place
             || place.binding != parent_loan.origin_place.binding || parent_loan.parent.is_some()
-            || loan.mode != crate::scalar::ScalarReferenceMutability::Mutable || parent_loan.mode != loan.mode
+            || (loan.mode == crate::scalar::ScalarReferenceMutability::Mutable && parent_loan.mode != loan.mode)
         { return None; }
         let [read] = self.predecessors.get(issue.0)?.as_slice() else { return None; };
         let read = self.cfg.points.get(read.0)?;
@@ -2349,7 +2349,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut origins = self.facts.indexed_owner_borrows.iter()
             .filter(|(_, receipt)| &receipt.origin == parent_origin);
         let (&parent, source) = origins.next()?;
-        if origins.next().is_some() || source.owner != place.binding || source.mode != loan.mode {
+        if origins.next().is_some() || source.owner != place.binding || source.mode != parent_loan.mode {
             return None;
         }
         Some((EmittableIndexedCallReborrow { parent, holder_read: read.id, holder: holder.clone(),

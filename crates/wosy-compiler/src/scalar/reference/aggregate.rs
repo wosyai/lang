@@ -15130,7 +15130,10 @@ impl ProjectReferenceResults {
                     && (child_return || matches!(routes[&target], PrivateRuntimeAccessRoute::Read(_) | PrivateRuntimeAccessRoute::Write(_)));
                 let indexed = indexed_call.then(|| self.callable_point_facts(caller.0, caller.1, caller.2)
                     .and_then(|facts| facts.indexed_owner_borrows.get(&borrow))).flatten();
-                if mutable || child_return || indexed.is_some() {
+                let whole_reborrow = indexed_call && matches!(&cfg.points.get(borrow.0)?.kind,
+                    CfgPointKind::Borrow { place, loan } if loan.parent.is_some()
+                        && matches!(place.place, ScalarPlace::Dereference { .. }));
+                if mutable || child_return || indexed.is_some() || whole_reborrow {
                     // Borrowing is the first actual. The remaining exact
                     // scalar actuals must neither touch a projected place
                     // nor run a call during the temporary exclusive loan.
@@ -15166,10 +15169,11 @@ impl ProjectReferenceResults {
                     }
                 }
                 let CfgPointKind::Borrow { place, loan } = &cfg.points.get(borrow.0)?.kind else { return None };
-                if indexed_call && !generic_access && !child_return && mutable && loan.mode == mode
-                    && matches!(routes[&target], PrivateRuntimeAccessRoute::Write(_))
+                if whole_reborrow && !generic_access && !child_return && loan.mode == mode
+                    && matches!((mode, &routes[&target]),
+                        (ScalarReferenceMutability::Mutable, PrivateRuntimeAccessRoute::Write(_))
+                        | (ScalarReferenceMutability::Shared, PrivateRuntimeAccessRoute::Read(_)))
                     && matches!(call_site.kind, CfgPointKind::Call { output: 0, .. })
-                    && matches!(place.place, ScalarPlace::Dereference { .. }) && loan.parent.is_some()
                 {
                     let OccurrenceNode::Expression(address) = *sites.structure.edges.get(&(
                         OccurrenceParent::Expression(ordinal), OccurrenceEdge::CallArgument(0)))? else { return None; };

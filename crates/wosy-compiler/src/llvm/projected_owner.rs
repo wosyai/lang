@@ -1352,8 +1352,8 @@ pub(super) fn capture_borrow<'ctx>(
             || !matches!(nodes.checked_place_type(place), Some(ScalarType::RuntimeArray { element: actual, .. })
                 if actual.as_ref() == element)
             || !matches!(state.storage.get(name), Some((_, ScalarType::CheckedReference {
-                mutability: crate::scalar::ScalarReferenceMutability::Mutable, inner,
-            })) if matches!(inner.as_ref(), ScalarType::RuntimeArray { element: actual, .. } if actual.as_ref() == element))
+                mutability, inner,
+            })) if *mutability == indexed.mode && matches!(inner.as_ref(), ScalarType::RuntimeArray { element: actual, .. } if actual.as_ref() == element))
             || !frame.indexed_borrows.contains(&indexed.address) || !frame.borrows.insert(call)
         { return Err("projected call reborrow changed its authenticated lexical parent".into()); }
         let pair = borrow_child(&frame, state.target_layout, indexed)?.current(context, state)?;
