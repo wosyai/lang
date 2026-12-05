@@ -18,6 +18,11 @@ mod diagnostic_report;
 mod publication_selection;
 mod semantic_pins;
 #[cfg(target_os = "linux")]
+mod git_pin_observation;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use git_pin_observation::GitPinObservation;
+#[cfg(target_os = "linux")]
 mod semantic_selection;
 mod delta;
 mod current_view;
