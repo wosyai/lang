@@ -581,70 +581,16 @@ pub(super) fn checked_call_owners(
     Ok(owners)
 }
 
-// This recognizes only fresh storage created by contextual literal lowering.
-pub(super) fn constructs_runtime_array_literal(expression: &ScalarExpression) -> bool {
-    fn block_constructs(block: &ScalarBlock) -> bool {
-        block.final_output_values.len() == 1
-            && constructs_runtime_array_literal(final_output_expression(block, 0))
-    }
-    match expression {
-        ScalarExpression::ArrayLiteral { .. } => true,
-        ScalarExpression::Block(block) => block_constructs(block),
-        ScalarExpression::If { then_branch, else_branch, .. } => {
-            block_constructs(then_branch) && block_constructs(else_branch)
-        }
-        _ => false,
-    }
-}
-
 pub(super) fn function_runtime_array_result_provenance(
     function: &ScalarFunction,
 ) -> Option<RuntimeArrayResultProvenance> {
-    let ScalarType::Callable { outputs, parameters, .. } = &function.signature else {
+    let ScalarType::Callable { outputs, .. } = &function.signature else {
         return None;
     };
-    if !matches!(outputs.outputs.first()?.ty, ScalarType::RuntimeArray { .. }) {
-        return None;
-    }
-    let expression = function.body.final_output_values.first()?.value.clone();
-    match expression {
-        ref expression if constructs_runtime_array_literal(expression) => {
-            Some(RuntimeArrayResultProvenance::FreshCall)
-        }
-        ScalarExpression::Call { .. } => {
-            Some(RuntimeArrayResultProvenance::FreshCall)
-        }
-        ScalarExpression::Name { name, .. } => {
-            if let Some((_, ty)) = function.parameters.iter().zip(parameters).find(|(parameter, _)| **parameter == name) {
-                return Some(match ty {
-                    ScalarType::RuntimeArray { .. } => RuntimeArrayResultProvenance::LocalOwner,
-                    ScalarType::Array { .. } => RuntimeArrayResultProvenance::FreshCall,
-                    _ => RuntimeArrayResultProvenance::ParameterAlias,
-                });
-            }
-            function.body.items.iter().find_map(|item| match item {
-                ScalarBlockItem::LocalBinding(binding)
-                    if binding_receivers(binding)
-                        .iter()
-                        .any(|(receiver, _)| receiver == &name) =>
-                {
-                    if binding.is_allocation {
-                        Some(RuntimeArrayResultProvenance::LocalOwner)
-                    } else if matches!(binding.declared_type, ScalarType::Array { .. }) {
-                        Some(RuntimeArrayResultProvenance::FreshCall)
-                    } else if matches!(binding.value, ScalarExpression::Call { .. })
-                        || constructs_runtime_array_literal(&binding.value)
-                    {
-                        Some(RuntimeArrayResultProvenance::FreshCall)
-                    } else {
-                        Some(RuntimeArrayResultProvenance::ParameterAlias)
-                    }
-                }
-                _ => None,
-            })
-        }
-        _ => Some(RuntimeArrayResultProvenance::FixedWidening),
-    }
+    // Runtime arrays are owning by-value results; a returned formal passes its
+    // receipt back, and a fixed-width source materializes owning storage.
+    matches!(outputs.outputs.first()?.ty, ScalarType::RuntimeArray { .. })
+        .then_some(RuntimeArrayResultProvenance::FreshCall)
 }
 
 pub(super) struct RuntimeArrayRelease<'ctx> {

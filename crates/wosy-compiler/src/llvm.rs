@@ -2221,13 +2221,10 @@ fn runtime_array_assignment_provenance(
                 source_name: None,
             }
         }
-        expression if ownership::constructs_runtime_array_literal(expression) => {
-            RuntimeArrayAssignmentProvenance {
-                result: RuntimeArrayResultProvenance::FreshCall,
-                source_name: None,
-            }
-        }
-        ScalarExpression::Member { .. } | ScalarExpression::ArrayLiteral { .. } => RuntimeArrayAssignmentProvenance {
+        ScalarExpression::Member { .. }
+        | ScalarExpression::ArrayLiteral { .. }
+        | ScalarExpression::If { .. }
+        | ScalarExpression::Block(_) => RuntimeArrayAssignmentProvenance {
             result: RuntimeArrayResultProvenance::FreshCall,
             source_name: None,
         },

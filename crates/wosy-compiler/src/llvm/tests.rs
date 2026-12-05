@@ -9870,12 +9870,17 @@ u64() count = fn { u8[] values = make(); core.array_len(&values) };
 
 #[test]
 fn runtime_array_literal_branches_carry_selected_extent_and_one_release() {
-    let text = "%%start
-u8[](bool) make = fn(short) { if (short) { [7, 8] } else { [9, 10, 11] } };
+    let source = "%%start
+u8[](bool) make = fn(short) { if (short) { SHORT } else { LONG } };
 u64(bool) count = fn(short) { u8[] values = make(short); core.array_len(&values) };
 %%end";
-    for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
-        let prepared = prepare_initializer_test(text, layout);
+    for (short, long) in [
+        ("[7, 8]", "[9, 10, 11]"),
+        ("u8[] values = [7, 8]; values", "u8[] values = [9, 10, 11]; values"),
+    ] {
+        let text = source.replace("SHORT", short).replace("LONG", long);
+        for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
+        let prepared = prepare_initializer_test(&text, layout);
         let source = &prepared.project().modules[0].source;
         let build = analyze_scalar_build(&prepared);
         assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
@@ -9899,6 +9904,7 @@ u64(bool) count = fn(short) { u8[] values = make(short); core.array_len(&values)
         }
     }
 }
+    }
 
 #[test]
 fn named_fixed_array_widens_to_owned_runtime_descriptor() {
