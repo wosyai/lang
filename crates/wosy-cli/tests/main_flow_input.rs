@@ -808,6 +808,90 @@ mod native_check_boundary {
     use wosy_daemon::NativeMainFlowBinding;
     use wosy_syntax::{ByteSpan, SourceSpan};
 
+    #[test]
+    fn native_graph_checkpoint_keeps_dependency_owner_and_exact_revision_after_reopen() {
+        // Fixture tests the real store and native binding, not the solver.
+        struct GraphCodec { stale_dependency: bool }
+        impl NativeMainFlowChecker for GraphCodec {
+            type Evidence = u8;
+            fn version(&self) -> NativeMainFlowVersion {
+                NativeMainFlowVersion { image: [51; 32], semantics: [52; 32], evidence_schema: [53; 32] }
+            }
+            fn accepts_verified_local_graphs(&self) -> bool { true }
+            fn exact_checkpoint_codec(&self) -> Option<[u8; 32]> { Some([54; 32]) }
+            fn encode_exact_checkpoint(&self, report: &NativeCheckReport<u8>) -> Result<Option<Vec<u8>>, CheckError> {
+                let [NativeCheckEntry::Evidence { owned, .. }] = report.ordered() else { panic!("missing evidence"); };
+                Ok(Some(vec![*owned]))
+            }
+            fn decode_exact_checkpoint(&self, source: &NativeMainFlowSource, bytes: &[u8])
+                -> Result<Option<NativeCheckReport<u8>>, CheckError> {
+                assert_eq!(bytes, [source.layout().pointer_size]);
+                let (modules, _) = source.local_graph().expect("verified local graph");
+                let mut origin = modules.canonical_modules().nth(1).unwrap().source.clone();
+                if self.stale_dependency { origin.revision.push_str("-old"); }
+                Ok(Some(NativeCheckReport::from_ordered(vec![NativeCheckEntry::Evidence {
+                    origin: SourceSpan::new(origin, ByteSpan::new(0, 1)), owned: bytes[0],
+                }])))
+            }
+            fn check(&self, source: &NativeMainFlowSource, previous: Option<&NativeCheckReport<u8>>)
+                -> Result<NativeCheckProgress<u8>, CheckError> {
+                assert!(!self.stale_dependency, "invalid recovered spans must not reach the provider");
+                let (modules, edges) = source.local_graph().expect("verified local graph");
+                assert_eq!(edges[0][0].target, 1);
+                let dependency = modules.canonical_modules().nth(1).unwrap().source.clone();
+                if let Some(previous) = previous {
+                    let [NativeCheckEntry::Evidence { origin, owned }] = previous.ordered()
+                        else { panic!("missing restored dependency evidence"); };
+                    assert_eq!((&origin.source, *owned), (&dependency, source.layout().pointer_size));
+                    return Ok(NativeCheckProgress::Complete(NativeCheckReport::from_ordered(Vec::new())));
+                }
+                Ok(NativeCheckProgress::Partial(NativeCheckReport::from_ordered(vec![NativeCheckEntry::Evidence {
+                    origin: SourceSpan::new(dependency, ByteSpan::new(0, 1)), owned: source.layout().pointer_size,
+                }])))
+            }
+        }
+
+        let scratch = project();
+        let root = &scratch.0;
+        fs::write(root.join("main.w"), "%%start\nlib = namespace app \"library.w\";\ni32 selected = lib.value;\n%%end\n").unwrap();
+        fs::write(root.join("library.w"), "%%start\ni32 value = 7;\n%%end\n").unwrap();
+        let path = root.join("native-graph-exact-checkpoint");
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            async fn run(store: &Arc<SourceStore>, selected: wosy_protocol::BuildSourceSelection, profile: &str,
+                stale: bool) -> Result<(MainFlowCheckOrigin, MainFlowCheckCompletion), CheckError> {
+                let owner = storage(store).attach_native_main_flow(GraphCodec { stale_dependency: stale });
+                let MainFlowInputPreparation::Ready(input) = owner.prepare_input(
+                    selected, profile.into(), None, deadline().into()).await?
+                    else { panic!("selected graph refused"); };
+                let wosy_daemon::MainFlowCheck::Evaluated(result) = owner.check(input, deadline().into()).await?
+                    else { panic!("graph evaluation unavailable"); };
+                Ok((result.origin(), result.completion()))
+            }
+            let mut client = client(root);
+            let store = Arc::new(SourceStore::open(&path, 8 << 20).unwrap());
+            select(&mut client, &store).await;
+            let selected = client.acknowledged_build_source("app").unwrap().unwrap();
+            assert_eq!(run(&store, selected.clone(), "dev", false).await.unwrap(),
+                (MainFlowCheckOrigin::Derived, MainFlowCheckCompletion::Partial));
+            Arc::into_inner(store).unwrap().close().await.unwrap();
+
+            let store = Arc::new(SourceStore::open(&path, 8 << 20).unwrap());
+            assert!(matches!(run(&store, selected.clone(), "dev", true).await,
+                Err(error) if error.to_string().contains("outside its exact authored source")));
+            assert_eq!(run(&store, selected.clone(), "wasm", false).await.unwrap(),
+                (MainFlowCheckOrigin::Derived, MainFlowCheckCompletion::Partial));
+            assert_eq!(run(&store, selected.clone(), "dev", false).await.unwrap(),
+                (MainFlowCheckOrigin::Resumed, MainFlowCheckCompletion::Complete));
+            fs::write(root.join("library.w"), "%%start\ni32 value = 8;\n%%end\n").unwrap();
+            select(&mut client, &store).await;
+            let replaced = client.acknowledged_build_source("app").unwrap().unwrap();
+            assert_ne!(selected.root, replaced.root);
+            assert_eq!(run(&store, replaced, "dev", false).await.unwrap(),
+                (MainFlowCheckOrigin::Derived, MainFlowCheckCompletion::Partial));
+            Arc::into_inner(store).unwrap().close().await.unwrap();
+        });
+    }
+
     struct NativeControl {
         calls: Arc<AtomicUsize>,
         bad_span: bool,

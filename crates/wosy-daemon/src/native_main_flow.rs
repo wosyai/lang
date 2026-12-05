@@ -39,7 +39,8 @@ fn verify_source(input: &MainFlowSourceInput, local_graphs: bool) -> Option<Nati
             let import = edge.import();
             Some(NativeMainFlowEdge {
                 origin: import.origin.clone(), path: import.path.as_path().to_str()?.to_owned(),
-                binding: import.binding.clone(), span: import.span, target: edge.target(),
+                binding: import.binding.clone(),
+                span: wosy_syntax::ByteSpan::new(import.span.start, import.span.end), target: edge.target(),
             })
         }).collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>()?;
         return NativeMainFlowSource::verify_local_graph(
