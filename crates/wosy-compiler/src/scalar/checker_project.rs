@@ -3749,7 +3749,7 @@ fn prepare_projected_startup_call_arguments<'a>(
                     let Some(predicate) = topology.initializer_predicates.get(argument) else { continue; };
                     let qualified = match predicate {
                         InitializerPredicate::Logic(nodes) =>
-                            nodes.iter().all(|node| matches!(node, Logic::Atom(_) | Logic::And(..) | Logic::Or(..) | Logic::Not(_)))
+                            nodes.iter().all(|node| matches!(node, Logic::Atom(_) | Logic::And(..) | Logic::Or(..) | Logic::Compare { .. } | Logic::Not(_)))
                                 && nodes.iter().any(|node| matches!(node, Logic::Atom(atom) if qualified_atom(atom))),
                         _ => qualified_atom(predicate),
                     };
@@ -5593,6 +5593,8 @@ fn walk_initializer_logic<S:Copy>(
     use super::reference::OccurrenceEdge as Edge;
     enum Work<S> {
         Visit(usize,S),Not,Then(bool,usize,S),
+        CompareRight { next:usize, at:S, for_equal:bool },
+        CompareResult { left:bool, for_equal:bool },
         Arguments { call:usize, at:S, next:usize, base:usize, collect:bool },
     }
     let mut work=vec![Work::Visit(0,root)];
@@ -5612,11 +5614,20 @@ fn walk_initializer_logic<S:Copy>(
                     Work::Then(matches!(nodes[index],Logic::And(..)),*right,at),
                     Work::Visit(*left,child(at,Edge::BinaryLeft)?),
                 ]),
+                Logic::Compare { left,right,for_equal } => work.extend([
+                    Work::CompareRight { next:*right,at,for_equal:*for_equal },
+                    Work::Visit(*left,child(at,Edge::BinaryLeft)?),
+                ]),
                 Logic::Not(node) => work.extend([Work::Not,Work::Visit(*node,child(at,Edge::UnaryOperand)?)]),
             },
             Work::Not => value=!value,
             Work::Then(on,next,at) if value==on => work.push(Work::Visit(next,child(at,Edge::BinaryRight)?)),
             Work::Then(..) => {}
+            Work::CompareRight { next,at,for_equal } => work.extend([
+                Work::CompareResult { left:value,for_equal },
+                Work::Visit(next,child(at,Edge::BinaryRight)?),
+            ]),
+            Work::CompareResult { left,for_equal } => value=(left==value)==for_equal,
             Work::Arguments {call,at,next,base,collect} => {
                 if collect { values.push(ObservedExactValue::Boolean(value)); }
                 let node=nodes.get(call).ok_or(ProjectCheck::MissingRootOccurrences)?;

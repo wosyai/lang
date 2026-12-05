@@ -6634,3 +6634,12 @@ fn startup_negates_checked_lexical_operands_in_bindings_and_conditions() {
          f64 q=if (-next==count && seed>0.0) { -2.0 } else { 2.0 }; f64 r=0.0;",
     );
 }
+
+#[test]
+fn startup_equality_preserves_both_typed_boolean_operands_in_order() {
+    check_startup_selected_lexical_pair(
+        "bool choice=seed>0.0; bool expected=true; \
+         bool same=choice==expected; bool opposite=choice!=expected; \
+         f64 q=if (same && !opposite) { -2.0 } else { 2.0 }; f64 r=0.0;",
+    );
+}

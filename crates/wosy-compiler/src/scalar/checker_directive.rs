@@ -64,6 +64,7 @@ pub(super) enum InitializerLogic {
     Atom(InitializerPredicate),
     And(usize, usize),
     Or(usize, usize),
+    Compare { left: usize, right: usize, for_equal: bool },
     Not(usize),
 }
 

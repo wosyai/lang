@@ -8672,10 +8672,21 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             ScalarExpression::Binary { operator: BinaryOperator::And | BinaryOperator::Or, .. }
                 | ScalarExpression::Unary { operator: super::UnaryOperator::LogicalNot, .. }
                 | ScalarExpression::Call { .. })
+            || self.checked_initializer_boolean_comparison(expression).is_some()
         {
             return Some(self.prepare_initializer_logic(expression, names, hypothetical_types));
         }
         self.checked_initializer_predicate_atom(expression, names)
+    }
+
+    #[cfg(feature = "internal-checker")]
+    fn checked_initializer_boolean_comparison(&self, expression: &ScalarExpression) -> Option<bool> {
+        let ScalarExpression::Binary { operator, left, right, .. } = expression else { return None; };
+        matches!(operator,BinaryOperator::Equal | BinaryOperator::NotEqual)
+            .then_some(())?;
+        [left,right].into_iter().all(|operand|
+            self.occurrence_typing.checked_expression_type(operand)==Some(&ScalarType::Bool))
+            .then_some(*operator==BinaryOperator::Equal)
     }
 
     #[cfg(feature = "internal-checker")]
@@ -8691,6 +8702,15 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         let mut nodes = vec![Logic::Opaque];
         let mut pending = vec![(0, expression)];
         while let Some((index, expression)) = pending.pop() {
+            let bool_comparison = self.checked_initializer_boolean_comparison(expression);
+            if let (ScalarExpression::Binary { left, right, .. }, Some(for_equal)) = (expression, bool_comparison) {
+                let left_index = nodes.len();
+                let right_index = left_index + 1;
+                nodes.extend([Logic::Opaque, Logic::Opaque]);
+                pending.extend([(right_index,right.as_ref()),(left_index,left.as_ref())]);
+                nodes[index] = Logic::Compare { left: left_index, right: right_index, for_equal };
+                continue;
+            }
             nodes[index] = match expression {
                 ScalarExpression::Binary {
                     operator: operator @ (BinaryOperator::And | BinaryOperator::Or), left, right, ..
