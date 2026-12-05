@@ -2888,6 +2888,42 @@ fn startup_call_evaluates_qualified_integer_arguments_before_the_real_call() {
 }
 
 #[test]
+fn startup_binding_receives_the_result_of_a_qualified_integer_argument() {
+    let first=require("result",52,"result.txt").replacen("false","selected == 7",1);
+    let last=require("last",53,"last.txt");
+    for layout in ["native","wasm-wasip1"] {
+        for (input,passes) in [("6",true),("2",false)] {
+            let app=format!(r#"%%start
+                lib=namespace foreign "source.w";
+                i8(i8) echo=fn(data) {{ data }};
+                i8 selected=echo(lib.value+1);
+                {first}
+                {last}
+            %%end"#);
+            let project=Fixture::new();
+            project.package("",layout,"dev","[dependencies.foreign]\npath = \"foreign\"",&app);
+            project.package("foreign",layout,"dev","","%%start\n%%end");
+            fs::write(project.0.join("foreign/src/source.w"),
+                format!("%%start i8 value={input}; %%end")).unwrap();
+            for scope in ["--main-flow-only","--declared-package"] {
+                for (budget,all) in [("--max-errors=1",false),("--all-errors",true)] {
+                    let observed=project.run(&[scope,budget]);
+                    let (status,out,err)=match(passes,all) {
+                        (true,_) => (53,"last","[last]"),
+                        (false,true) => (52,"resultlast","[result][last]"),
+                        (false,false) => (52,"result","[result]"),
+                    };
+                    assert_terminal(&observed,status,out.as_bytes(),err.as_bytes());
+                    assert_eq!(project.output().join("result.txt").exists(),!passes);
+                    assert_eq!(project.output().join("last.txt").exists(),all||passes);
+                    project.clear();
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn check_cap_process_preserves_exact_values_beyond_former_passive_nesting_ceiling() {
     let layers = 20;
     let ty = format!("f32{}", "[1]".repeat(layers));

@@ -2316,6 +2316,12 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 } else { None }
             } else { None };
             #[cfg(feature = "internal-checker")]
+            let prepared_binding_arguments = prepare_projected_startup_call_integers(
+                topology, outputs.primary, storage,
+                Some(QualifiedStartupReads { aliases: &frame.completed_qualifiers, storage: projected_storage, live: Some(&binding_live) }),
+                COLLECT && actual.permits_authored_startup_scalars(),
+            )?;
+            #[cfg(feature = "internal-checker")]
             if boolean_called || (!prepared_selected_value && !passive_literal && !passive_scalar && observed_f64_return.is_none()
                 && passive_return.is_none() && passive_import.is_none()) {
                 frame.passive_generation = generation + 1;
@@ -2356,6 +2362,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 { return Err(ProjectCheck::Unsupported); }
                 let ActualCallResult::ResultPair(pair) = run_scalar_initializer_call(
                     topology, actual, source, outputs.primary, &first.ty, Some(checked.receivers()), storage, failures, visits, false, None,
+                    #[cfg(feature = "internal-checker")] Some(&prepared_binding_arguments),
                 )? else { return Err(ProjectCheck::Unsupported); };
                 for (receiver, value) in [first, second].into_iter().zip(pair) {
                     let typed = initialized_proof_atom(&receiver.ty, value).ok_or(ProjectCheck::Unsupported)?;
@@ -2491,6 +2498,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     }
                     let ActualCallResult::FixedArray(cells) = run_scalar_initializer_call(
                         topology, actual, source, outputs.primary, ty, None, storage, failures, visits, false, None,
+                        #[cfg(feature = "internal-checker")] Some(&prepared_binding_arguments),
                     )? else { return Err(ProjectCheck::Unsupported); };
                     if let Some(trace) = &trace {
                         let mut trace = trace.borrow_mut();
@@ -2546,6 +2554,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     } else if matches!(expression, ScalarExpression::Call { .. }) {
                         match run_scalar_initializer_call(
                             topology, actual, source, outputs.primary, ty, None, storage, failures, visits, receiver.contextual_storage.is_none(), Some(expression),
+                            #[cfg(feature = "internal-checker")] Some(&prepared_binding_arguments),
                         )? {
                             ActualCallResult::Integer(value) => Cow::Owned(value),
                             #[cfg(feature = "internal-checker")]
@@ -3527,6 +3536,34 @@ enum InitializerStep {
     Enter(super::reference::BlockOrdinal),
 }
 
+#[cfg(feature = "internal-checker")]
+fn prepare_projected_startup_call_integers<'a>(
+    topology: &'a ModuleInitializationTopology, expression: OccurrenceOrdinal,
+    storage: &HashMap<ByteSpan, InitializerValue<'_>>, reads: Option<QualifiedStartupReads<'_,'_>>,
+    allow_authored_startup: bool,
+) -> Result<HashMap<OccurrenceOrdinal, (&'a ScalarType, BigInt)>, ProjectCheck> {
+    let structure = &topology.structure;
+    use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent};
+    let mut arguments = HashMap::new();
+    if allow_authored_startup {
+        if let Some(signature) = topology.checked_call_signatures.get(&expression) {
+            for (slot, ty) in signature.parameters.iter().enumerate() {
+                let Some(OccurrenceNode::Expression(argument)) = structure.edges.get(&(
+                    OccurrenceParent::Expression(expression), OccurrenceEdge::CallArgument(slot),
+                )) else { continue; };
+                let Some(tape) = structure.checker_initializer_integer_tapes.get(argument) else { continue; };
+                if !is_integer_type(ty) || structure.checked_types.expressions.get(argument) != Some(ty) {
+                    return Err(ProjectCheck::MissingRootOccurrences);
+                }
+                let value = evaluate_startup_integer_expression(tape, storage, reads)
+                    .ok_or(ProjectCheck::Unsupported)?;
+                arguments.insert(*argument, (ty, value));
+            }
+        }
+    }
+    Ok(arguments)
+}
+
 fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool>(
     topology: &ModuleInitializationTopology,
     actual: &mut CheckedCalls<'_, impl ActualIntegerObserver>,
@@ -3727,27 +3764,9 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
         }))
     } else { None };
     #[cfg(feature = "internal-checker")]
-    let prepared_arguments = {
-        use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent};
-        let mut arguments = HashMap::new();
-        if allow_authored_startup {
-            if let Some(signature) = topology.checked_call_signatures.get(&expression) {
-                for (slot, ty) in signature.parameters.iter().enumerate() {
-                    let Some(OccurrenceNode::Expression(argument)) = structure.edges.get(&(
-                        OccurrenceParent::Expression(expression), OccurrenceEdge::CallArgument(slot),
-                    )) else { continue; };
-                    let Some(tape) = structure.checker_initializer_integer_tapes.get(argument) else { continue; };
-                    if !is_integer_type(ty) || structure.checked_types.expressions.get(argument) != Some(ty) {
-                        return Err(ProjectCheck::MissingRootOccurrences);
-                    }
-                    let value = evaluate_startup_integer_expression(tape, storage, reads)
-                        .ok_or(ProjectCheck::Unsupported)?;
-                    arguments.insert(*argument, (ty, value));
-                }
-            }
-        }
-        arguments
-    };
+    let prepared_arguments = prepare_projected_startup_call_integers(
+        topology, expression, storage, reads, allow_authored_startup,
+    )?;
     // Argument evaluation precedes execution of the call, which may mutate an
     // owner not represented in the exact projected state.
     #[cfg(feature = "internal-checker")]
@@ -3874,6 +3893,7 @@ fn reached_startup_condition(
         if let Some(reads)=reads {reads.invalidate_after_unprojected_call();}
         return match run_scalar_initializer_call(
             topology, actual, source, condition, &ScalarType::Bool, None, storage, failures, visits, false, None,
+            #[cfg(feature = "internal-checker")] None,
         )? {
             ActualCallResult::Integer(value) => super::checker_flow::bool_result_lane(&value)
                 .map(|lane| Some(lane == 1)).ok_or(ProjectCheck::Unsupported),
@@ -3981,6 +4001,7 @@ fn selected_startup_scalar<'a>(
             if let Some(reads)=reads {reads.invalidate_after_unprojected_call();}
             let value = match run_scalar_initializer_call(
                 topology, actual, source, occurrence, expected, None, storage, failures, visits, false, None,
+                #[cfg(feature = "internal-checker")] None,
             )? {
                 ActualCallResult::Integer(value) => value,
                 ActualCallResult::EmptyScalar => return Ok(None),
@@ -4152,6 +4173,8 @@ fn run_scalar_initializer_call(
     #[cfg_attr(not(feature = "internal-checker"), allow(unused_variables))] visits: &[InitializationVisit],
     #[cfg_attr(not(feature = "internal-checker"), allow(unused_variables))] passive_binding: bool,
     binding_expression: Option<&ScalarExpression>,
+    #[cfg(feature = "internal-checker")]
+    prepared_arguments: Option<&HashMap<OccurrenceOrdinal, (&ScalarType, BigInt)>>,
 ) -> Result<ActualCallResult, ProjectCheck> {
     #[cfg(feature = "internal-checker")]
     let proof_site = actual.initializer_proof_site(topology, source, occurrence, failures.as_deref());
@@ -4181,7 +4204,13 @@ fn run_scalar_initializer_call(
     let collection = None;
     run_initializer_call(
         topology, actual, occurrence, expected, pair_receivers,
-        |argument, ty| initialized_scalar_initializer_argument(topology, storage, argument, ty),
+        |argument, ty| {
+            #[cfg(feature = "internal-checker")]
+            if let Some((prepared_ty, value)) = prepared_arguments.and_then(|arguments| arguments.get(&argument)) {
+                return (*prepared_ty == ty).then_some(value);
+            }
+            initialized_scalar_initializer_argument(topology, storage, argument, ty)
+        },
         collection, binding_expression,
         #[cfg(feature = "internal-checker")]
         proof_site,
@@ -5282,7 +5311,7 @@ fn run_actual_initializer_logic(
         { return Err(ProjectCheck::MissingRootOccurrences); }
         called=true;
         if let Some(reads)=reads {reads.invalidate_after_unprojected_call();}
-        match run_scalar_initializer_call(topology,actual,source,at,&ScalarType::Bool,None,storage,failures,visits,false,None)? {
+        match run_scalar_initializer_call(topology,actual,source,at,&ScalarType::Bool,None,storage,failures,visits,false,None, None)? {
             ActualCallResult::Integer(value)=>super::checker_flow::bool_result_lane(&value)
                 .map(|lane|Some(lane==1)).ok_or(ProjectCheck::Unsupported),
             ActualCallResult::EmptyScalar=>Ok(None),
