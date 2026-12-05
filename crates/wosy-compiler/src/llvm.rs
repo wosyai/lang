@@ -895,6 +895,7 @@ fn emit_single_module_llvm<'a>(
     if !exports.is_empty() {
         emit_wasm_root_export_wrappers(&context, &module, &functions, exports)?;
     }
+    link_checked_access_stdlib(&context, &module, target_layout)?;
     if prepared_render {
         exclusive_alias::annotate(&context, &module, &functions, &signatures)?;
     }
@@ -1439,6 +1440,7 @@ fn emit_project_llvm<'a>(
     if !exports.is_empty() {
         emit_wasm_root_export_wrappers(&context, &module, &functions, exports)?;
     }
+    link_checked_access_stdlib(&context, &module, target_layout)?;
     if prepared_render {
         exclusive_alias::annotate(&context, &module, &functions, &signatures)?;
     }
@@ -4556,21 +4558,78 @@ fn dereference_requires_null_guard<'ctx, 'module>(
     }
 }
 
-fn emit_checked_dereference_guard<'ctx, 'module>(
-    context: &'ctx Context,
-    state: &mut EmitState<'ctx, 'module>,
-    address: PointerValue<'ctx>,
+const CHECKED_NON_NULL: &str = "__wosy_std_check_non_null_address";
+
+fn emit_checked_access_call<'ctx>(
+    state: &EmitState<'ctx, '_>,
+    name: &str,
+    arguments: &[BasicMetadataValueEnum<'ctx>],
+    parameters: &[BasicMetadataTypeEnum<'ctx>],
 ) -> Result<(), String> {
-    let is_null = state
-        .builder
-        .build_int_compare(
-            IntPredicate::EQ,
-            address,
-            address.get_type().const_null(),
-            "deref_is_null",
-        )
-        .map_err(builder_error)?;
-    emit_checked_place_guard(context, state, is_null, "deref_null_panic", "deref_null_continue")
+    let ty = state.module.get_context().void_type().fn_type(parameters, false);
+    let function = state.module.get_function(name)
+        .unwrap_or_else(|| state.module.add_function(name, ty, None));
+    if function.get_type() != ty || function.count_basic_blocks() != 0 {
+        return Err(format!("reserved checked-access helper collision: {name}"));
+    }
+    state.builder.build_call(function, arguments, "").map_err(builder_error)?;
+    Ok(())
+}
+
+fn link_checked_access_stdlib<'ctx>(
+    context: &'ctx Context,
+    module: &Module<'ctx>,
+    target: ScalarTargetLayout,
+) -> Result<(), String> {
+    let helpers = [
+        (CHECKED_NON_NULL, "check_non_null_address"),
+    ];
+    if !helpers.iter().any(|(symbol, _)| module.get_function(symbol).is_some()) {
+        return Ok(());
+    }
+    let parsed = crate::parse_source(
+        wosy_syntax::SourceIdentity::new(
+            "wosy-toolchain".into(), "stdlib".into(), "src/checked_access.w".into(),
+            env!("CARGO_PKG_VERSION").into(),
+        ),
+        include_str!("../../../stdlib/src/checked_access.w").into(),
+        &[],
+    );
+    if !parsed.diagnostics.is_empty() {
+        return Err("bundled checked-access source has syntax diagnostics".into());
+    }
+    let helper = crate::derive_scalar_program_with_layout(&parsed.result, target);
+    let ir = emit_scalar_llvm_text(&helper)?;
+    let buffer = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(
+        ir.as_bytes(), "checked-access",
+    );
+    let compiled = context.create_module_from_ir(buffer).map_err(|error| error.to_string())?;
+    let main = compiled.get_function("main").ok_or("missing checked-access module entry")?;
+    // The stdlib source contains only functions and needs no program entry.
+    unsafe { main.delete() };
+    for (symbol, name) in helpers {
+        let function = compiled.get_function(name)
+            .ok_or_else(|| format!("missing stdlib checked-access function: {name}"))?;
+        if module.get_function(symbol).is_some() {
+            function.as_global_value().set_name(symbol);
+        } else {
+            unsafe { function.delete() };
+        }
+    }
+    module.link_in_module(compiled).map_err(|error| error.to_string())?;
+    let panic = module.get_function(CORE_SYSTEM_PANIC_SYMBOL)
+        .ok_or("missing checked-access panic runtime declaration")?;
+    let noreturn = inkwell::attributes::Attribute::get_named_enum_kind_id("noreturn");
+    panic.add_attribute(inkwell::attributes::AttributeLoc::Function, context.create_enum_attribute(noreturn, 0));
+    for (symbol, _) in helpers {
+        if let Some(function) = module.get_function(symbol) {
+            if function.count_basic_blocks() == 0 {
+                return Err(format!("checked-access implementation did not link: {symbol}"));
+            }
+            function.set_linkage(Linkage::Internal);
+        }
+    }
+    Ok(())
 }
 
 fn emit_checked_place_guard<'ctx>(

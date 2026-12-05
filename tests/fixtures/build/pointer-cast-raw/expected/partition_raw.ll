@@ -2,31 +2,31 @@
 source_filename = "src/main.w"
 target datalayout = "e-p:32:32-i64:64-i128:128"
 
-declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f66645f72656164(i32, ptr, i32, ptr) #2
-declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__66645f7772697465(i32, ptr, i32, ptr) #3
-declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f706f6c6c5f6f6e656f6666(ptr, ptr, i32, ptr) #4
-declare void @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f70726f635f65786974(i32) #5
+declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f66645f72656164(i32, ptr, i32, ptr) #3
+declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__66645f7772697465(i32, ptr, i32, ptr) #4
+declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f706f6c6c5f6f6e656f6666(ptr, ptr, i32, ptr) #5
+declare void @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f70726f635f65786974(i32) #6
 
-attributes #2 = { "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="fd_read" }
-attributes #3 = { "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="fd_write" }
-attributes #4 = { "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="poll_oneoff" }
-attributes #5 = { "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="proc_exit" }
+attributes #3 = { "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="fd_read" }
+attributes #4 = { "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="fd_write" }
+attributes #5 = { "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="poll_oneoff" }
+attributes #6 = { "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="proc_exit" }
 
 @wosy_utf8_literal_0 = private constant [1 x i8] c"\0A"
 @wosy_utf8_literal_1 = private constant [1 x i8] c"\0A"
 
 define void @wosy_fn__706f696e7465722d636173742d726177__7372632f6d61696e2e77__66666637306432326135346365616161303661656666326632666637636634316635633333636234663761653938643433353161363033373136343463386663__72756e() {
 entry:
-  %utf8_literal30 = alloca [16 x i8], align 8
-  %aggregate_destination26 = alloca [16 x i8], align 8
+  %utf8_literal27 = alloca [16 x i8], align 8
+  %aggregate_destination23 = alloca [16 x i8], align 8
   %utf8_literal = alloca [16 x i8], align 8
   %aggregate_destination = alloca [16 x i8], align 8
   %fifth = alloca i8, align 1
   %first = alloca i8, align 1
   %back = alloca ptr, align 4
-  %assignment_value18 = alloca ptr, align 4
-  %viewed = alloca ptr, align 4
   %assignment_value15 = alloca ptr, align 4
+  %viewed = alloca ptr, align 4
+  %assignment_value12 = alloca ptr, align 4
   %assignment_value8 = alloca i8, align 1
   %w4 = alloca ptr, align 4
   %at4 = alloca ptr, align 4
@@ -41,14 +41,7 @@ entry:
   store i8 7, ptr %assignment_value, align 1
   %assignment_value2 = load i8, ptr %assignment_value, align 1
   %w03 = load ptr, ptr %w0, align 4
-  %deref_is_null = icmp eq ptr %w03, null
-  br i1 %deref_is_null, label %deref_null_panic, label %deref_null_continue
-
-deref_null_panic:                                 ; preds = %entry
-  call void @__wosy_core_system_panic()
-  unreachable
-
-deref_null_continue:                              ; preds = %entry
+  call void @__wosy_std_check_non_null_address(ptr %w03)
   store i8 %assignment_value2, ptr %w03, align 1
   %storage4 = load ptr, ptr %storage, align 4
   %offset = getelementptr inbounds i8, ptr %storage4, i64 4
@@ -60,48 +53,41 @@ deref_null_continue:                              ; preds = %entry
   store i8 42, ptr %assignment_value8, align 1
   %assignment_value9 = load i8, ptr %assignment_value8, align 1
   %w410 = load ptr, ptr %w4, align 4
-  %deref_is_null11 = icmp eq ptr %w410, null
-  br i1 %deref_is_null11, label %deref_null_panic12, label %deref_null_continue13
-
-deref_null_panic12:                               ; preds = %deref_null_continue
-  call void @__wosy_core_system_panic()
-  unreachable
-
-deref_null_continue13:                            ; preds = %deref_null_continue
+  call void @__wosy_std_check_non_null_address(ptr %w410)
   store i8 %assignment_value9, ptr %w410, align 1
-  %storage14 = load ptr, ptr %storage, align 4
-  store ptr %storage14, ptr %assignment_value15, align 4
+  %storage11 = load ptr, ptr %storage, align 4
+  store ptr %storage11, ptr %assignment_value12, align 4
+  %assignment_value13 = load ptr, ptr %assignment_value12, align 4
+  store ptr %assignment_value13, ptr %viewed, align 4
+  %viewed14 = load ptr, ptr %viewed, align 4
+  store ptr %viewed14, ptr %assignment_value15, align 4
   %assignment_value16 = load ptr, ptr %assignment_value15, align 4
-  store ptr %assignment_value16, ptr %viewed, align 4
-  %viewed17 = load ptr, ptr %viewed, align 4
-  store ptr %viewed17, ptr %assignment_value18, align 4
-  %assignment_value19 = load ptr, ptr %assignment_value18, align 4
-  store ptr %assignment_value19, ptr %back, align 4
-  %back20 = load ptr, ptr %back, align 4
-  %load = load i8, ptr %back20, align 1
+  store ptr %assignment_value16, ptr %back, align 4
+  %back17 = load ptr, ptr %back, align 4
+  %load = load i8, ptr %back17, align 1
   store i8 %load, ptr %first, align 1
-  %back21 = load ptr, ptr %back, align 4
-  %offset22 = getelementptr inbounds i8, ptr %back21, i64 4
-  %load23 = load i8, ptr %offset22, align 1
-  store i8 %load23, ptr %fifth, align 1
-  %first24 = load i8, ptr %first, align 1
-  %aggregate_original_base = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f3337__(i8 %first24, ptr %aggregate_destination)
+  %back18 = load ptr, ptr %back, align 4
+  %offset19 = getelementptr inbounds i8, ptr %back18, i64 4
+  %load20 = load i8, ptr %offset19, align 1
+  store i8 %load20, ptr %fifth, align 1
+  %first21 = load i8, ptr %first, align 1
+  %aggregate_original_base = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f3337__(i8 %first21, ptr %aggregate_destination)
   %aggregate_input_call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %aggregate_destination, ptr %aggregate_original_base)
   %data = getelementptr inbounds i8, ptr %utf8_literal, i8 0
   store ptr @wosy_utf8_literal_0, ptr %data, align 4
   %length = getelementptr inbounds i8, ptr %utf8_literal, i8 8
   store i64 1, ptr %length, align 8
-  %aggregate_input_call25 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal, ptr null)
-  %fifth27 = load i8, ptr %fifth, align 1
-  %aggregate_original_base28 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f3337__(i8 %fifth27, ptr %aggregate_destination26)
-  %aggregate_input_call29 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %aggregate_destination26, ptr %aggregate_original_base28)
-  %data31 = getelementptr inbounds i8, ptr %utf8_literal30, i8 0
-  store ptr @wosy_utf8_literal_1, ptr %data31, align 4
-  %length32 = getelementptr inbounds i8, ptr %utf8_literal30, i8 8
-  store i64 1, ptr %length32, align 8
-  %aggregate_input_call33 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal30, ptr null)
-  %storage34 = load ptr, ptr %storage, align 4
-  call void @__wosy_core_free(ptr %storage34)
+  %aggregate_input_call22 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal, ptr null)
+  %fifth24 = load i8, ptr %fifth, align 1
+  %aggregate_original_base25 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f3337__(i8 %fifth24, ptr %aggregate_destination23)
+  %aggregate_input_call26 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %aggregate_destination23, ptr %aggregate_original_base25)
+  %data28 = getelementptr inbounds i8, ptr %utf8_literal27, i8 0
+  store ptr @wosy_utf8_literal_1, ptr %data28, align 4
+  %length29 = getelementptr inbounds i8, ptr %utf8_literal27, i8 8
+  store i64 1, ptr %length29, align 8
+  %aggregate_input_call30 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal27, ptr null)
+  %storage31 = load ptr, ptr %storage, align 4
+  call void @__wosy_core_free(ptr %storage31)
   ret void
 }
 
@@ -908,14 +894,7 @@ entry:
   store i64 %zero2, ptr %count, align 8
   store i1 false, ptr %complete, align 1
   %view3 = load ptr, ptr %view1, align 4
-  %deref_is_null = icmp eq ptr %view3, null
-  br i1 %deref_is_null, label %deref_null_panic, label %deref_null_continue
-
-deref_null_panic:                                 ; preds = %entry
-  call void @__wosy_core_system_panic()
-  unreachable
-
-deref_null_continue:                              ; preds = %entry
+  call void @__wosy_std_check_non_null_address(ptr %view3)
   %one4 = load i64, ptr %one, align 8
   %call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f696e746f(ptr %view3, i64 %one4)
   %output = extractvalue { i64, i1 } %call, 0
@@ -930,48 +909,41 @@ deref_null_continue:                              ; preds = %entry
   %not = xor i1 %complete9, true
   br i1 %not, label %if.then, label %if.else
 
-if.then:                                          ; preds = %deref_null_continue
+if.then:                                          ; preds = %entry
   br label %if.merge
 
-if.else:                                          ; preds = %deref_null_continue
+if.else:                                          ; preds = %entry
   %count10 = load i64, ptr %count, align 8
   %zero11 = load i64, ptr %zero, align 8
   %eq = icmp eq i64 %count10, %zero11
   br i1 %eq, label %if.then12, label %if.else13
 
 if.merge:                                         ; preds = %if.merge14, %if.then
-  %if24 = phi i32 [ 2, %if.then ], [ %if23, %if.merge14 ]
-  ret i32 %if24
+  %if21 = phi i32 [ 2, %if.then ], [ %if20, %if.merge14 ]
+  ret i32 %if21
 
 if.then12:                                        ; preds = %if.else
   br label %if.merge14
 
 if.else13:                                        ; preds = %if.else
   %view15 = load ptr, ptr %view1, align 4
-  %deref_is_null16 = icmp eq ptr %view15, null
-  br i1 %deref_is_null16, label %deref_null_panic17, label %deref_null_continue18
+  call void @__wosy_std_check_non_null_address(ptr %view15)
+  %place = load i8, ptr %view15, align 1
+  %eq16 = icmp eq i8 %place, 10
+  br i1 %eq16, label %if.then17, label %if.else18
 
-if.merge14:                                       ; preds = %if.merge22, %if.then12
-  %if23 = phi i32 [ 1, %if.then12 ], [ %if, %if.merge22 ]
+if.merge14:                                       ; preds = %if.merge19, %if.then12
+  %if20 = phi i32 [ 1, %if.then12 ], [ %if, %if.merge19 ]
   br label %if.merge
 
-deref_null_panic17:                               ; preds = %if.else13
-  call void @__wosy_core_system_panic()
-  unreachable
+if.then17:                                        ; preds = %if.else13
+  br label %if.merge19
 
-deref_null_continue18:                            ; preds = %if.else13
-  %place = load i8, ptr %view15, align 1
-  %eq19 = icmp eq i8 %place, 10
-  br i1 %eq19, label %if.then20, label %if.else21
+if.else18:                                        ; preds = %if.else13
+  br label %if.merge19
 
-if.then20:                                        ; preds = %deref_null_continue18
-  br label %if.merge22
-
-if.else21:                                        ; preds = %deref_null_continue18
-  br label %if.merge22
-
-if.merge22:                                       ; preds = %if.else21, %if.then20
-  %if = phi i32 [ 1, %if.then20 ], [ 0, %if.else21 ]
+if.merge19:                                       ; preds = %if.else18, %if.then17
+  %if = phi i32 [ 1, %if.then17 ], [ 0, %if.else18 ]
   br label %if.merge14
 }
 
@@ -1003,11 +975,11 @@ self_tail.else:                                   ; preds = %self_tail.header
 
 define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f7a65726f5f6361706163697479(i8 %first) #0 {
 entry:
-  %assignment_value58 = alloca i32, align 4
+  %assignment_value55 = alloca i32, align 4
   %outcome = alloca i32, align 4
   %first_outcome = alloca i32, align 4
-  %assignment_value44 = alloca i1, align 1
-  %assignment_value42 = alloca i32, align 4
+  %assignment_value41 = alloca i1, align 1
+  %assignment_value39 = alloca i32, align 4
   %assignment_value24 = alloca i1, align 1
   %assignment_value16 = alloca i1, align 1
   %assignment_value14 = alloca i32, align 4
@@ -1042,18 +1014,7 @@ if.then:                                          ; preds = %entry
   store i64 %zero4, ptr %count, align 8
   store i1 false, ptr %complete, align 1
   %view5 = load ptr, ptr %view, align 4
-  %deref_is_null = icmp eq ptr %view5, null
-  br i1 %deref_is_null, label %deref_null_panic, label %deref_null_continue
-
-if.merge:                                         ; preds = %if.merge41, %entry
-  %discard46 = load i1, ptr %discard, align 1
-  br i1 %discard46, label %if.then47, label %if.merge48
-
-deref_null_panic:                                 ; preds = %if.then
-  call void @__wosy_core_system_panic()
-  unreachable
-
-deref_null_continue:                              ; preds = %if.then
+  call void @__wosy_std_check_non_null_address(ptr %view5)
   %one6 = load i64, ptr %one, align 8
   %call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f696e746f(ptr %view5, i64 %one6)
   %output = extractvalue { i64, i1 } %call, 0
@@ -1068,7 +1029,11 @@ deref_null_continue:                              ; preds = %if.then
   %not = xor i1 %complete11, true
   br i1 %not, label %if.then12, label %if.merge13
 
-if.then12:                                        ; preds = %deref_null_continue
+if.merge:                                         ; preds = %if.merge38, %entry
+  %discard43 = load i1, ptr %discard, align 1
+  br i1 %discard43, label %if.then44, label %if.merge45
+
+if.then12:                                        ; preds = %if.then
   store i32 2, ptr %assignment_value14, align 4
   %assignment_value15 = load i32, ptr %assignment_value14, align 4
   store i32 %assignment_value15, ptr %status, align 4
@@ -1077,7 +1042,7 @@ if.then12:                                        ; preds = %deref_null_continue
   store i1 %assignment_value17, ptr %discard, align 1
   br label %if.merge13
 
-if.merge13:                                       ; preds = %if.then12, %deref_null_continue
+if.merge13:                                       ; preds = %if.then12, %if.then
   %complete18 = load i1, ptr %complete, align 1
   br i1 %complete18, label %short_circuit.rhs, label %short_circuit.merge
 
@@ -1113,72 +1078,65 @@ short_circuit.merge28:                            ; preds = %short_circuit.rhs27
 
 short_circuit.rhs32:                              ; preds = %short_circuit.merge28
   %view34 = load ptr, ptr %view, align 4
-  %deref_is_null35 = icmp eq ptr %view34, null
-  br i1 %deref_is_null35, label %deref_null_panic36, label %deref_null_continue37
-
-short_circuit.merge33:                            ; preds = %deref_null_continue37, %short_circuit.merge28
-  %short_circuit39 = phi i1 [ false, %short_circuit.merge28 ], [ %eq38, %deref_null_continue37 ]
-  br i1 %short_circuit39, label %if.then40, label %if.merge41
-
-deref_null_panic36:                               ; preds = %short_circuit.rhs32
-  call void @__wosy_core_system_panic()
-  unreachable
-
-deref_null_continue37:                            ; preds = %short_circuit.rhs32
+  call void @__wosy_std_check_non_null_address(ptr %view34)
   %place = load i8, ptr %view34, align 1
-  %eq38 = icmp eq i8 %place, 10
+  %eq35 = icmp eq i8 %place, 10
   br label %short_circuit.merge33
 
-if.then40:                                        ; preds = %short_circuit.merge33
-  store i32 0, ptr %assignment_value42, align 4
-  %assignment_value43 = load i32, ptr %assignment_value42, align 4
-  store i32 %assignment_value43, ptr %status, align 4
-  store i1 false, ptr %assignment_value44, align 1
-  %assignment_value45 = load i1, ptr %assignment_value44, align 1
-  store i1 %assignment_value45, ptr %discard, align 1
-  br label %if.merge41
+short_circuit.merge33:                            ; preds = %short_circuit.rhs32, %short_circuit.merge28
+  %short_circuit36 = phi i1 [ false, %short_circuit.merge28 ], [ %eq35, %short_circuit.rhs32 ]
+  br i1 %short_circuit36, label %if.then37, label %if.merge38
 
-if.merge41:                                       ; preds = %if.then40, %short_circuit.merge33
+if.then37:                                        ; preds = %short_circuit.merge33
+  store i32 0, ptr %assignment_value39, align 4
+  %assignment_value40 = load i32, ptr %assignment_value39, align 4
+  store i32 %assignment_value40, ptr %status, align 4
+  store i1 false, ptr %assignment_value41, align 1
+  %assignment_value42 = load i1, ptr %assignment_value41, align 1
+  store i1 %assignment_value42, ptr %discard, align 1
+  br label %if.merge38
+
+if.merge38:                                       ; preds = %if.then37, %short_circuit.merge33
   br label %if.merge
 
-if.then47:                                        ; preds = %if.merge
-  %view49 = load ptr, ptr %view, align 4
-  %call50 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f73746570(ptr %view49)
-  store i32 %call50, ptr %first_outcome, align 4
-  %view51 = load ptr, ptr %view, align 4
-  %first_outcome52 = load i32, ptr %first_outcome, align 4
-  %call53 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f636f6e74696e7565(ptr %view51, i32 %first_outcome52)
-  store i32 %call53, ptr %outcome, align 4
-  %outcome54 = load i32, ptr %outcome, align 4
-  %eq55 = icmp eq i32 %outcome54, 2
-  br i1 %eq55, label %if.then56, label %if.merge57
+if.then44:                                        ; preds = %if.merge
+  %view46 = load ptr, ptr %view, align 4
+  %call47 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f73746570(ptr %view46)
+  store i32 %call47, ptr %first_outcome, align 4
+  %view48 = load ptr, ptr %view, align 4
+  %first_outcome49 = load i32, ptr %first_outcome, align 4
+  %call50 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f636f6e74696e7565(ptr %view48, i32 %first_outcome49)
+  store i32 %call50, ptr %outcome, align 4
+  %outcome51 = load i32, ptr %outcome, align 4
+  %eq52 = icmp eq i32 %outcome51, 2
+  br i1 %eq52, label %if.then53, label %if.merge54
 
-if.merge48:                                       ; preds = %if.merge57, %if.merge
-  %status60 = load i32, ptr %status, align 4
-  ret i32 %status60
+if.merge45:                                       ; preds = %if.merge54, %if.merge
+  %status57 = load i32, ptr %status, align 4
+  ret i32 %status57
 
-if.then56:                                        ; preds = %if.then47
-  store i32 2, ptr %assignment_value58, align 4
-  %assignment_value59 = load i32, ptr %assignment_value58, align 4
-  store i32 %assignment_value59, ptr %status, align 4
-  br label %if.merge57
+if.then53:                                        ; preds = %if.then44
+  store i32 2, ptr %assignment_value55, align 4
+  %assignment_value56 = load i32, ptr %assignment_value55, align 4
+  store i32 %assignment_value56, ptr %status, align 4
+  br label %if.merge54
 
-if.merge57:                                       ; preds = %if.then56, %if.then47
-  br label %if.merge48
+if.merge54:                                       ; preds = %if.then53, %if.then44
+  br label %if.merge45
 }
 
 define { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f63617465645f73746570(ptr %bytes, ptr %view, i64 %max_bytes, i64 %length, i1 %pending_cr, i1 %reading, i32 %status) {
 entry:
-  %assignment_value98 = alloca i1, align 1
-  %assignment_value92 = alloca i64, align 8
-  %assignment_value84 = alloca i8, align 1
-  %assignment_value76 = alloca i32, align 4
-  %assignment_value66 = alloca i1, align 1
-  %assignment_value61 = alloca i64, align 8
-  %assignment_value55 = alloca i8, align 1
-  %assignment_value48 = alloca i32, align 4
-  %assignment_value39 = alloca i1, align 1
-  %assignment_value37 = alloca i1, align 1
+  %assignment_value95 = alloca i1, align 1
+  %assignment_value89 = alloca i64, align 8
+  %assignment_value81 = alloca i8, align 1
+  %assignment_value73 = alloca i32, align 4
+  %assignment_value63 = alloca i1, align 1
+  %assignment_value58 = alloca i64, align 8
+  %assignment_value52 = alloca i8, align 1
+  %assignment_value45 = alloca i32, align 4
+  %assignment_value36 = alloca i1, align 1
+  %assignment_value34 = alloca i1, align 1
   %byte = alloca i8, align 1
   %assignment_value25 = alloca i1, align 1
   %assignment_value18 = alloca i1, align 1
@@ -1213,14 +1171,7 @@ entry:
   store i64 %zero8, ptr %count, align 8
   store i1 false, ptr %complete, align 1
   %view9 = load ptr, ptr %view2, align 4
-  %deref_is_null = icmp eq ptr %view9, null
-  br i1 %deref_is_null, label %deref_null_panic, label %deref_null_continue
-
-deref_null_panic:                                 ; preds = %entry
-  call void @__wosy_core_system_panic()
-  unreachable
-
-deref_null_continue:                              ; preds = %entry
+  call void @__wosy_std_check_non_null_address(ptr %view9)
   %one10 = load i64, ptr %one, align 8
   %call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f696e746f(ptr %view9, i64 %one10)
   %output = extractvalue { i64, i1 } %call, 0
@@ -1235,7 +1186,7 @@ deref_null_continue:                              ; preds = %entry
   %not = xor i1 %complete15, true
   br i1 %not, label %if.then, label %if.else
 
-if.then:                                          ; preds = %deref_null_continue
+if.then:                                          ; preds = %entry
   store i32 2, ptr %assignment_value16, align 4
   %assignment_value17 = load i32, ptr %assignment_value16, align 4
   store i32 %assignment_value17, ptr %status7, align 4
@@ -1244,16 +1195,16 @@ if.then:                                          ; preds = %deref_null_continue
   store i1 %assignment_value19, ptr %reading6, align 1
   br label %if.merge
 
-if.else:                                          ; preds = %deref_null_continue
+if.else:                                          ; preds = %entry
   %count20 = load i64, ptr %count, align 8
   %zero21 = load i64, ptr %zero, align 8
   %eq = icmp eq i64 %count20, %zero21
   br i1 %eq, label %if.then22, label %if.else23
 
 if.merge:                                         ; preds = %if.merge24, %if.then
-  %status94 = load i32, ptr %status7, align 4
-  %eq95 = icmp eq i32 %status94, 4
-  br i1 %eq95, label %if.then96, label %if.merge97
+  %status91 = load i32, ptr %status7, align 4
+  %eq92 = icmp eq i32 %status91, 4
+  br i1 %eq92, label %if.then93, label %if.merge94
 
 if.then22:                                        ; preds = %if.else
   store i1 false, ptr %assignment_value25, align 1
@@ -1263,136 +1214,129 @@ if.then22:                                        ; preds = %if.else
 
 if.else23:                                        ; preds = %if.else
   %view27 = load ptr, ptr %view2, align 4
-  %deref_is_null28 = icmp eq ptr %view27, null
-  br i1 %deref_is_null28, label %deref_null_panic29, label %deref_null_continue30
-
-if.merge24:                                       ; preds = %if.merge36, %if.then22
-  br label %if.merge
-
-deref_null_panic29:                               ; preds = %if.else23
-  call void @__wosy_core_system_panic()
-  unreachable
-
-deref_null_continue30:                            ; preds = %if.else23
+  call void @__wosy_std_check_non_null_address(ptr %view27)
   %place = load i8, ptr %view27, align 1
   store i8 %place, ptr %byte, align 1
-  %byte31 = load i8, ptr %byte, align 1
-  %lf32 = load i8, ptr %lf, align 1
-  %eq33 = icmp eq i8 %byte31, %lf32
-  br i1 %eq33, label %if.then34, label %if.else35
+  %byte28 = load i8, ptr %byte, align 1
+  %lf29 = load i8, ptr %lf, align 1
+  %eq30 = icmp eq i8 %byte28, %lf29
+  br i1 %eq30, label %if.then31, label %if.else32
 
-if.then34:                                        ; preds = %deref_null_continue30
-  store i1 false, ptr %assignment_value37, align 1
-  %assignment_value38 = load i1, ptr %assignment_value37, align 1
-  store i1 %assignment_value38, ptr %pending_cr5, align 1
-  store i1 false, ptr %assignment_value39, align 1
-  %assignment_value40 = load i1, ptr %assignment_value39, align 1
-  store i1 %assignment_value40, ptr %reading6, align 1
-  br label %if.merge36
+if.merge24:                                       ; preds = %if.merge33, %if.then22
+  br label %if.merge
 
-if.else35:                                        ; preds = %deref_null_continue30
-  %pending_cr41 = load i1, ptr %pending_cr5, align 1
-  br i1 %pending_cr41, label %if.then42, label %if.merge43
+if.then31:                                        ; preds = %if.else23
+  store i1 false, ptr %assignment_value34, align 1
+  %assignment_value35 = load i1, ptr %assignment_value34, align 1
+  store i1 %assignment_value35, ptr %pending_cr5, align 1
+  store i1 false, ptr %assignment_value36, align 1
+  %assignment_value37 = load i1, ptr %assignment_value36, align 1
+  store i1 %assignment_value37, ptr %reading6, align 1
+  br label %if.merge33
 
-if.merge36:                                       ; preds = %if.merge71, %if.then34
+if.else32:                                        ; preds = %if.else23
+  %pending_cr38 = load i1, ptr %pending_cr5, align 1
+  br i1 %pending_cr38, label %if.then39, label %if.merge40
+
+if.merge33:                                       ; preds = %if.merge68, %if.then31
   br label %if.merge24
 
-if.then42:                                        ; preds = %if.else35
-  %length44 = load i64, ptr %length4, align 8
-  %max_bytes45 = load i64, ptr %max_bytes3, align 8
-  %status46 = load i32, ptr %status7, align 4
-  %call47 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f63617061636974795f737461747573(i64 %length44, i64 %max_bytes45, i32 %status46)
-  store i32 %call47, ptr %assignment_value48, align 4
-  %assignment_value49 = load i32, ptr %assignment_value48, align 4
-  store i32 %assignment_value49, ptr %status7, align 4
-  %length50 = load i64, ptr %length4, align 8
-  %max_bytes51 = load i64, ptr %max_bytes3, align 8
-  %lt = icmp ult i64 %length50, %max_bytes51
-  br i1 %lt, label %if.then52, label %if.merge53
+if.then39:                                        ; preds = %if.else32
+  %length41 = load i64, ptr %length4, align 8
+  %max_bytes42 = load i64, ptr %max_bytes3, align 8
+  %status43 = load i32, ptr %status7, align 4
+  %call44 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f63617061636974795f737461747573(i64 %length41, i64 %max_bytes42, i32 %status43)
+  store i32 %call44, ptr %assignment_value45, align 4
+  %assignment_value46 = load i32, ptr %assignment_value45, align 4
+  store i32 %assignment_value46, ptr %status7, align 4
+  %length47 = load i64, ptr %length4, align 8
+  %max_bytes48 = load i64, ptr %max_bytes3, align 8
+  %lt = icmp ult i64 %length47, %max_bytes48
+  br i1 %lt, label %if.then49, label %if.merge50
 
-if.merge43:                                       ; preds = %if.merge53, %if.else35
-  %byte63 = load i8, ptr %byte, align 1
-  %cr64 = load i8, ptr %cr, align 1
-  %eq65 = icmp eq i8 %byte63, %cr64
-  store i1 %eq65, ptr %assignment_value66, align 1
-  %assignment_value67 = load i1, ptr %assignment_value66, align 1
-  store i1 %assignment_value67, ptr %pending_cr5, align 1
-  %pending_cr68 = load i1, ptr %pending_cr5, align 1
-  %not69 = xor i1 %pending_cr68, true
-  br i1 %not69, label %if.then70, label %if.merge71
+if.merge40:                                       ; preds = %if.merge50, %if.else32
+  %byte60 = load i8, ptr %byte, align 1
+  %cr61 = load i8, ptr %cr, align 1
+  %eq62 = icmp eq i8 %byte60, %cr61
+  store i1 %eq62, ptr %assignment_value63, align 1
+  %assignment_value64 = load i1, ptr %assignment_value63, align 1
+  store i1 %assignment_value64, ptr %pending_cr5, align 1
+  %pending_cr65 = load i1, ptr %pending_cr5, align 1
+  %not66 = xor i1 %pending_cr65, true
+  br i1 %not66, label %if.then67, label %if.merge68
 
-if.then52:                                        ; preds = %if.then42
-  %cr54 = load i8, ptr %cr, align 1
-  store i8 %cr54, ptr %assignment_value55, align 1
-  %assignment_value56 = load i8, ptr %assignment_value55, align 1
-  %bytes57 = load ptr, ptr %bytes1, align 4
-  %length58 = load i64, ptr %length4, align 8
-  %array_element = getelementptr inbounds i8, ptr %bytes57, i64 %length58
-  store i8 %assignment_value56, ptr %array_element, align 1
-  %length59 = load i64, ptr %length4, align 8
-  %one60 = load i64, ptr %one, align 8
-  %add = add i64 %length59, %one60
-  store i64 %add, ptr %assignment_value61, align 8
-  %assignment_value62 = load i64, ptr %assignment_value61, align 8
-  store i64 %assignment_value62, ptr %length4, align 8
-  br label %if.merge53
+if.then49:                                        ; preds = %if.then39
+  %cr51 = load i8, ptr %cr, align 1
+  store i8 %cr51, ptr %assignment_value52, align 1
+  %assignment_value53 = load i8, ptr %assignment_value52, align 1
+  %bytes54 = load ptr, ptr %bytes1, align 4
+  %length55 = load i64, ptr %length4, align 8
+  %array_element = getelementptr inbounds i8, ptr %bytes54, i64 %length55
+  store i8 %assignment_value53, ptr %array_element, align 1
+  %length56 = load i64, ptr %length4, align 8
+  %one57 = load i64, ptr %one, align 8
+  %add = add i64 %length56, %one57
+  store i64 %add, ptr %assignment_value58, align 8
+  %assignment_value59 = load i64, ptr %assignment_value58, align 8
+  store i64 %assignment_value59, ptr %length4, align 8
+  br label %if.merge50
 
-if.merge53:                                       ; preds = %if.then52, %if.then42
-  br label %if.merge43
+if.merge50:                                       ; preds = %if.then49, %if.then39
+  br label %if.merge40
 
-if.then70:                                        ; preds = %if.merge43
-  %length72 = load i64, ptr %length4, align 8
-  %max_bytes73 = load i64, ptr %max_bytes3, align 8
-  %status74 = load i32, ptr %status7, align 4
-  %call75 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f63617061636974795f737461747573(i64 %length72, i64 %max_bytes73, i32 %status74)
-  store i32 %call75, ptr %assignment_value76, align 4
-  %assignment_value77 = load i32, ptr %assignment_value76, align 4
-  store i32 %assignment_value77, ptr %status7, align 4
-  %length78 = load i64, ptr %length4, align 8
-  %max_bytes79 = load i64, ptr %max_bytes3, align 8
-  %lt80 = icmp ult i64 %length78, %max_bytes79
-  br i1 %lt80, label %if.then81, label %if.merge82
+if.then67:                                        ; preds = %if.merge40
+  %length69 = load i64, ptr %length4, align 8
+  %max_bytes70 = load i64, ptr %max_bytes3, align 8
+  %status71 = load i32, ptr %status7, align 4
+  %call72 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f63617061636974795f737461747573(i64 %length69, i64 %max_bytes70, i32 %status71)
+  store i32 %call72, ptr %assignment_value73, align 4
+  %assignment_value74 = load i32, ptr %assignment_value73, align 4
+  store i32 %assignment_value74, ptr %status7, align 4
+  %length75 = load i64, ptr %length4, align 8
+  %max_bytes76 = load i64, ptr %max_bytes3, align 8
+  %lt77 = icmp ult i64 %length75, %max_bytes76
+  br i1 %lt77, label %if.then78, label %if.merge79
 
-if.merge71:                                       ; preds = %if.merge82, %if.merge43
-  br label %if.merge36
+if.merge68:                                       ; preds = %if.merge79, %if.merge40
+  br label %if.merge33
 
-if.then81:                                        ; preds = %if.then70
-  %byte83 = load i8, ptr %byte, align 1
-  store i8 %byte83, ptr %assignment_value84, align 1
-  %assignment_value85 = load i8, ptr %assignment_value84, align 1
-  %bytes86 = load ptr, ptr %bytes1, align 4
-  %length87 = load i64, ptr %length4, align 8
-  %array_element88 = getelementptr inbounds i8, ptr %bytes86, i64 %length87
-  store i8 %assignment_value85, ptr %array_element88, align 1
-  %length89 = load i64, ptr %length4, align 8
-  %one90 = load i64, ptr %one, align 8
-  %add91 = add i64 %length89, %one90
-  store i64 %add91, ptr %assignment_value92, align 8
-  %assignment_value93 = load i64, ptr %assignment_value92, align 8
-  store i64 %assignment_value93, ptr %length4, align 8
-  br label %if.merge82
+if.then78:                                        ; preds = %if.then67
+  %byte80 = load i8, ptr %byte, align 1
+  store i8 %byte80, ptr %assignment_value81, align 1
+  %assignment_value82 = load i8, ptr %assignment_value81, align 1
+  %bytes83 = load ptr, ptr %bytes1, align 4
+  %length84 = load i64, ptr %length4, align 8
+  %array_element85 = getelementptr inbounds i8, ptr %bytes83, i64 %length84
+  store i8 %assignment_value82, ptr %array_element85, align 1
+  %length86 = load i64, ptr %length4, align 8
+  %one87 = load i64, ptr %one, align 8
+  %add88 = add i64 %length86, %one87
+  store i64 %add88, ptr %assignment_value89, align 8
+  %assignment_value90 = load i64, ptr %assignment_value89, align 8
+  store i64 %assignment_value90, ptr %length4, align 8
+  br label %if.merge79
 
-if.merge82:                                       ; preds = %if.then81, %if.then70
-  br label %if.merge71
+if.merge79:                                       ; preds = %if.then78, %if.then67
+  br label %if.merge68
 
-if.then96:                                        ; preds = %if.merge
-  store i1 false, ptr %assignment_value98, align 1
-  %assignment_value99 = load i1, ptr %assignment_value98, align 1
-  store i1 %assignment_value99, ptr %reading6, align 1
-  br label %if.merge97
+if.then93:                                        ; preds = %if.merge
+  store i1 false, ptr %assignment_value95, align 1
+  %assignment_value96 = load i1, ptr %assignment_value95, align 1
+  store i1 %assignment_value96, ptr %reading6, align 1
+  br label %if.merge94
 
-if.merge97:                                       ; preds = %if.then96, %if.merge
-  %bytes100 = load ptr, ptr %bytes1, align 4
-  %length101 = load i64, ptr %length4, align 8
-  %pending_cr102 = load i1, ptr %pending_cr5, align 1
-  %reading103 = load i1, ptr %reading6, align 1
-  %status104 = load i32, ptr %status7, align 4
-  %output105 = insertvalue { ptr, i64, i1, i1, i32 } zeroinitializer, ptr %bytes100, 0
-  %output106 = insertvalue { ptr, i64, i1, i1, i32 } %output105, i64 %length101, 1
-  %output107 = insertvalue { ptr, i64, i1, i1, i32 } %output106, i1 %pending_cr102, 2
-  %output108 = insertvalue { ptr, i64, i1, i1, i32 } %output107, i1 %reading103, 3
-  %output109 = insertvalue { ptr, i64, i1, i1, i32 } %output108, i32 %status104, 4
-  ret { ptr, i64, i1, i1, i32 } %output109
+if.merge94:                                       ; preds = %if.then93, %if.merge
+  %bytes97 = load ptr, ptr %bytes1, align 4
+  %length98 = load i64, ptr %length4, align 8
+  %pending_cr99 = load i1, ptr %pending_cr5, align 1
+  %reading100 = load i1, ptr %reading6, align 1
+  %status101 = load i32, ptr %status7, align 4
+  %output102 = insertvalue { ptr, i64, i1, i1, i32 } zeroinitializer, ptr %bytes97, 0
+  %output103 = insertvalue { ptr, i64, i1, i1, i32 } %output102, i64 %length98, 1
+  %output104 = insertvalue { ptr, i64, i1, i1, i32 } %output103, i1 %pending_cr99, 2
+  %output105 = insertvalue { ptr, i64, i1, i1, i32 } %output104, i1 %reading100, 3
+  %output106 = insertvalue { ptr, i64, i1, i1, i32 } %output105, i32 %status101, 4
+  ret { ptr, i64, i1, i1, i32 } %output106
 }
 
 define { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f63617465645f72616e6765(ptr %bytes, ptr %view, i64 %max_bytes, i64 %budget, i64 %length, i1 %pending_cr, i1 %reading, i32 %status) {
@@ -12193,13 +12137,17 @@ declare ptr @__wosy_core_alloc(i64, i64)
 
 declare void @__wosy_core_free(ptr)
 
-declare void @__wosy_core_system_panic()
+; Function Attrs: noreturn
+declare void @__wosy_core_system_panic() #1
 
 declare ptr @__wosy_core_alloc.1(i64, i64)
 
 declare void @__wosy_core_free.2(ptr)
 
 declare void @__wosy_core_system_panic.3()
+
+; Function Attrs: nocallback nofree nounwind willreturn memory(argmem: readwrite)
+declare void @llvm.memmove.p0.p0.i32(ptr nocapture writeonly, ptr nocapture readonly, i32, i1 immarg) #2
 
 declare ptr @__wosy_core_alloc.4(i64, i64)
 
@@ -12212,9 +12160,6 @@ declare ptr @__wosy_core_alloc.7(i64, i64)
 declare void @__wosy_core_free.8(ptr)
 
 declare void @__wosy_core_system_panic.9()
-
-; Function Attrs: nocallback nofree nounwind willreturn memory(argmem: readwrite)
-declare void @llvm.memmove.p0.p0.i32(ptr nocapture writeonly, ptr nocapture readonly, i32, i1 immarg) #1
 
 declare ptr @__wosy_core_alloc.10(i64, i64)
 
@@ -12402,53 +12347,22 @@ declare void @__wosy_core_free.101(ptr)
 
 declare void @__wosy_core_system_panic.102()
 
-declare ptr @__wosy_core_alloc.103(i64, i64)
+define internal void @__wosy_std_check_non_null_address(ptr %address) {
+entry:
+  %address1 = alloca ptr, align 4
+  store ptr %address, ptr %address1, align 4
+  %address2 = load ptr, ptr %address1, align 4
+  %pointer_cmp = icmp eq ptr %address2, null
+  br i1 %pointer_cmp, label %if.then, label %if.merge
 
-declare void @__wosy_core_free.104(ptr)
+if.then:                                          ; preds = %entry
+  call void @__wosy_core_system_panic()
+  br label %if.merge
 
-declare void @__wosy_core_system_panic.105()
-
-declare ptr @__wosy_core_alloc.106(i64, i64)
-
-declare void @__wosy_core_free.107(ptr)
-
-declare void @__wosy_core_system_panic.108()
-
-declare ptr @__wosy_core_alloc.109(i64, i64)
-
-declare void @__wosy_core_free.110(ptr)
-
-declare void @__wosy_core_system_panic.111()
-
-declare ptr @__wosy_core_alloc.112(i64, i64)
-
-declare void @__wosy_core_free.113(ptr)
-
-declare void @__wosy_core_system_panic.114()
-
-declare ptr @__wosy_core_alloc.115(i64, i64)
-
-declare void @__wosy_core_free.116(ptr)
-
-declare void @__wosy_core_system_panic.117()
-
-declare ptr @__wosy_core_alloc.118(i64, i64)
-
-declare void @__wosy_core_free.119(ptr)
-
-declare void @__wosy_core_system_panic.120()
-
-declare ptr @__wosy_core_alloc.121(i64, i64)
-
-declare void @__wosy_core_free.122(ptr)
-
-declare void @__wosy_core_system_panic.123()
-
-declare ptr @__wosy_core_alloc.124(i64, i64)
-
-declare void @__wosy_core_free.125(ptr)
-
-declare void @__wosy_core_system_panic.126()
+if.merge:                                         ; preds = %if.then, %entry
+  ret void
+}
 
 attributes #0 = { "target-features"="+bulk-memory" }
-attributes #1 = { nocallback nofree nounwind willreturn memory(argmem: readwrite) }
+attributes #1 = { noreturn }
+attributes #2 = { nocallback nofree nounwind willreturn memory(argmem: readwrite) }

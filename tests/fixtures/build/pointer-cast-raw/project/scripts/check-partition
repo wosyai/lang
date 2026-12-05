@@ -19,7 +19,7 @@ This script:
      - the roundtripped pointer is read with raw `load i8` lines that
        carry no guard;
      - the bound checked-view writes (`*w0`, `*w4`) keep their null
-       guards (`deref_null` sites present).
+       guards (`call void @__wosy_std_check_non_null_address` sites present).
 2. Copies the partition verbatim to `partition.normalized.ll` for the
    exact-compare file assert in case.toml. No normalization remains: there
    is no absolute path material left to strip.
@@ -71,7 +71,7 @@ def main():
         failures.append("missing pass-through store into the roundtripped view")
     if "load i8" not in body:
         failures.append("missing raw byte reads through the roundtripped view")
-    if "deref_null" not in body:
+    if "call void @__wosy_std_check_non_null_address" not in body:
         failures.append("missing null guards on the bound checked-view writes")
     if re.search(r"\b(?:bitcast|inttoptr|ptrtoint)\b", body):
         failures.append("unexpected pointer conversion in project function")

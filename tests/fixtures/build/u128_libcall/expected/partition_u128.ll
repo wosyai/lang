@@ -2,15 +2,15 @@
 source_filename = "src/main.w"
 target datalayout = "e-p:32:32-i64:64-i128:128"
 
-declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f66645f72656164(i32, ptr, i32, ptr) #2
-declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__66645f7772697465(i32, ptr, i32, ptr) #3
-declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f706f6c6c5f6f6e656f6666(ptr, ptr, i32, ptr) #4
-declare void @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f70726f635f65786974(i32) #5
+declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f66645f72656164(i32, ptr, i32, ptr) #3
+declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__66645f7772697465(i32, ptr, i32, ptr) #4
+declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f706f6c6c5f6f6e656f6666(ptr, ptr, i32, ptr) #5
+declare void @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f70726f635f65786974(i32) #6
 
-attributes #2 = { "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="fd_read" }
-attributes #3 = { "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="fd_write" }
-attributes #4 = { "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="poll_oneoff" }
-attributes #5 = { "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="proc_exit" }
+attributes #3 = { "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="fd_read" }
+attributes #4 = { "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="fd_write" }
+attributes #5 = { "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="poll_oneoff" }
+attributes #6 = { "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="proc_exit" }
 
 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657330 = internal global [1 x i8] zeroinitializer
 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746130 = internal global ptr null
@@ -892,14 +892,7 @@ entry:
   store i64 %zero2, ptr %count, align 8
   store i1 false, ptr %complete, align 1
   %view3 = load ptr, ptr %view1, align 4
-  %deref_is_null = icmp eq ptr %view3, null
-  br i1 %deref_is_null, label %deref_null_panic, label %deref_null_continue
-
-deref_null_panic:                                 ; preds = %entry
-  call void @__wosy_core_system_panic()
-  unreachable
-
-deref_null_continue:                              ; preds = %entry
+  call void @__wosy_std_check_non_null_address(ptr %view3)
   %one4 = load i64, ptr %one, align 8
   %call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f696e746f(ptr %view3, i64 %one4)
   %output = extractvalue { i64, i1 } %call, 0
@@ -914,48 +907,41 @@ deref_null_continue:                              ; preds = %entry
   %not = xor i1 %complete9, true
   br i1 %not, label %if.then, label %if.else
 
-if.then:                                          ; preds = %deref_null_continue
+if.then:                                          ; preds = %entry
   br label %if.merge
 
-if.else:                                          ; preds = %deref_null_continue
+if.else:                                          ; preds = %entry
   %count10 = load i64, ptr %count, align 8
   %zero11 = load i64, ptr %zero, align 8
   %eq = icmp eq i64 %count10, %zero11
   br i1 %eq, label %if.then12, label %if.else13
 
 if.merge:                                         ; preds = %if.merge14, %if.then
-  %if24 = phi i32 [ 2, %if.then ], [ %if23, %if.merge14 ]
-  ret i32 %if24
+  %if21 = phi i32 [ 2, %if.then ], [ %if20, %if.merge14 ]
+  ret i32 %if21
 
 if.then12:                                        ; preds = %if.else
   br label %if.merge14
 
 if.else13:                                        ; preds = %if.else
   %view15 = load ptr, ptr %view1, align 4
-  %deref_is_null16 = icmp eq ptr %view15, null
-  br i1 %deref_is_null16, label %deref_null_panic17, label %deref_null_continue18
+  call void @__wosy_std_check_non_null_address(ptr %view15)
+  %place = load i8, ptr %view15, align 1
+  %eq16 = icmp eq i8 %place, 10
+  br i1 %eq16, label %if.then17, label %if.else18
 
-if.merge14:                                       ; preds = %if.merge22, %if.then12
-  %if23 = phi i32 [ 1, %if.then12 ], [ %if, %if.merge22 ]
+if.merge14:                                       ; preds = %if.merge19, %if.then12
+  %if20 = phi i32 [ 1, %if.then12 ], [ %if, %if.merge19 ]
   br label %if.merge
 
-deref_null_panic17:                               ; preds = %if.else13
-  call void @__wosy_core_system_panic()
-  unreachable
+if.then17:                                        ; preds = %if.else13
+  br label %if.merge19
 
-deref_null_continue18:                            ; preds = %if.else13
-  %place = load i8, ptr %view15, align 1
-  %eq19 = icmp eq i8 %place, 10
-  br i1 %eq19, label %if.then20, label %if.else21
+if.else18:                                        ; preds = %if.else13
+  br label %if.merge19
 
-if.then20:                                        ; preds = %deref_null_continue18
-  br label %if.merge22
-
-if.else21:                                        ; preds = %deref_null_continue18
-  br label %if.merge22
-
-if.merge22:                                       ; preds = %if.else21, %if.then20
-  %if = phi i32 [ 1, %if.then20 ], [ 0, %if.else21 ]
+if.merge19:                                       ; preds = %if.else18, %if.then17
+  %if = phi i32 [ 1, %if.then17 ], [ 0, %if.else18 ]
   br label %if.merge14
 }
 
@@ -987,11 +973,11 @@ self_tail.else:                                   ; preds = %self_tail.header
 
 define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f7a65726f5f6361706163697479(i8 %first) #0 {
 entry:
-  %assignment_value58 = alloca i32, align 4
+  %assignment_value55 = alloca i32, align 4
   %outcome = alloca i32, align 4
   %first_outcome = alloca i32, align 4
-  %assignment_value44 = alloca i1, align 1
-  %assignment_value42 = alloca i32, align 4
+  %assignment_value41 = alloca i1, align 1
+  %assignment_value39 = alloca i32, align 4
   %assignment_value24 = alloca i1, align 1
   %assignment_value16 = alloca i1, align 1
   %assignment_value14 = alloca i32, align 4
@@ -1026,18 +1012,7 @@ if.then:                                          ; preds = %entry
   store i64 %zero4, ptr %count, align 8
   store i1 false, ptr %complete, align 1
   %view5 = load ptr, ptr %view, align 4
-  %deref_is_null = icmp eq ptr %view5, null
-  br i1 %deref_is_null, label %deref_null_panic, label %deref_null_continue
-
-if.merge:                                         ; preds = %if.merge41, %entry
-  %discard46 = load i1, ptr %discard, align 1
-  br i1 %discard46, label %if.then47, label %if.merge48
-
-deref_null_panic:                                 ; preds = %if.then
-  call void @__wosy_core_system_panic()
-  unreachable
-
-deref_null_continue:                              ; preds = %if.then
+  call void @__wosy_std_check_non_null_address(ptr %view5)
   %one6 = load i64, ptr %one, align 8
   %call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f696e746f(ptr %view5, i64 %one6)
   %output = extractvalue { i64, i1 } %call, 0
@@ -1052,7 +1027,11 @@ deref_null_continue:                              ; preds = %if.then
   %not = xor i1 %complete11, true
   br i1 %not, label %if.then12, label %if.merge13
 
-if.then12:                                        ; preds = %deref_null_continue
+if.merge:                                         ; preds = %if.merge38, %entry
+  %discard43 = load i1, ptr %discard, align 1
+  br i1 %discard43, label %if.then44, label %if.merge45
+
+if.then12:                                        ; preds = %if.then
   store i32 2, ptr %assignment_value14, align 4
   %assignment_value15 = load i32, ptr %assignment_value14, align 4
   store i32 %assignment_value15, ptr %status, align 4
@@ -1061,7 +1040,7 @@ if.then12:                                        ; preds = %deref_null_continue
   store i1 %assignment_value17, ptr %discard, align 1
   br label %if.merge13
 
-if.merge13:                                       ; preds = %if.then12, %deref_null_continue
+if.merge13:                                       ; preds = %if.then12, %if.then
   %complete18 = load i1, ptr %complete, align 1
   br i1 %complete18, label %short_circuit.rhs, label %short_circuit.merge
 
@@ -1097,72 +1076,65 @@ short_circuit.merge28:                            ; preds = %short_circuit.rhs27
 
 short_circuit.rhs32:                              ; preds = %short_circuit.merge28
   %view34 = load ptr, ptr %view, align 4
-  %deref_is_null35 = icmp eq ptr %view34, null
-  br i1 %deref_is_null35, label %deref_null_panic36, label %deref_null_continue37
-
-short_circuit.merge33:                            ; preds = %deref_null_continue37, %short_circuit.merge28
-  %short_circuit39 = phi i1 [ false, %short_circuit.merge28 ], [ %eq38, %deref_null_continue37 ]
-  br i1 %short_circuit39, label %if.then40, label %if.merge41
-
-deref_null_panic36:                               ; preds = %short_circuit.rhs32
-  call void @__wosy_core_system_panic()
-  unreachable
-
-deref_null_continue37:                            ; preds = %short_circuit.rhs32
+  call void @__wosy_std_check_non_null_address(ptr %view34)
   %place = load i8, ptr %view34, align 1
-  %eq38 = icmp eq i8 %place, 10
+  %eq35 = icmp eq i8 %place, 10
   br label %short_circuit.merge33
 
-if.then40:                                        ; preds = %short_circuit.merge33
-  store i32 0, ptr %assignment_value42, align 4
-  %assignment_value43 = load i32, ptr %assignment_value42, align 4
-  store i32 %assignment_value43, ptr %status, align 4
-  store i1 false, ptr %assignment_value44, align 1
-  %assignment_value45 = load i1, ptr %assignment_value44, align 1
-  store i1 %assignment_value45, ptr %discard, align 1
-  br label %if.merge41
+short_circuit.merge33:                            ; preds = %short_circuit.rhs32, %short_circuit.merge28
+  %short_circuit36 = phi i1 [ false, %short_circuit.merge28 ], [ %eq35, %short_circuit.rhs32 ]
+  br i1 %short_circuit36, label %if.then37, label %if.merge38
 
-if.merge41:                                       ; preds = %if.then40, %short_circuit.merge33
+if.then37:                                        ; preds = %short_circuit.merge33
+  store i32 0, ptr %assignment_value39, align 4
+  %assignment_value40 = load i32, ptr %assignment_value39, align 4
+  store i32 %assignment_value40, ptr %status, align 4
+  store i1 false, ptr %assignment_value41, align 1
+  %assignment_value42 = load i1, ptr %assignment_value41, align 1
+  store i1 %assignment_value42, ptr %discard, align 1
+  br label %if.merge38
+
+if.merge38:                                       ; preds = %if.then37, %short_circuit.merge33
   br label %if.merge
 
-if.then47:                                        ; preds = %if.merge
-  %view49 = load ptr, ptr %view, align 4
-  %call50 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f73746570(ptr %view49)
-  store i32 %call50, ptr %first_outcome, align 4
-  %view51 = load ptr, ptr %view, align 4
-  %first_outcome52 = load i32, ptr %first_outcome, align 4
-  %call53 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f636f6e74696e7565(ptr %view51, i32 %first_outcome52)
-  store i32 %call53, ptr %outcome, align 4
-  %outcome54 = load i32, ptr %outcome, align 4
-  %eq55 = icmp eq i32 %outcome54, 2
-  br i1 %eq55, label %if.then56, label %if.merge57
+if.then44:                                        ; preds = %if.merge
+  %view46 = load ptr, ptr %view, align 4
+  %call47 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f73746570(ptr %view46)
+  store i32 %call47, ptr %first_outcome, align 4
+  %view48 = load ptr, ptr %view, align 4
+  %first_outcome49 = load i32, ptr %first_outcome, align 4
+  %call50 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f636f6e74696e7565(ptr %view48, i32 %first_outcome49)
+  store i32 %call50, ptr %outcome, align 4
+  %outcome51 = load i32, ptr %outcome, align 4
+  %eq52 = icmp eq i32 %outcome51, 2
+  br i1 %eq52, label %if.then53, label %if.merge54
 
-if.merge48:                                       ; preds = %if.merge57, %if.merge
-  %status60 = load i32, ptr %status, align 4
-  ret i32 %status60
+if.merge45:                                       ; preds = %if.merge54, %if.merge
+  %status57 = load i32, ptr %status, align 4
+  ret i32 %status57
 
-if.then56:                                        ; preds = %if.then47
-  store i32 2, ptr %assignment_value58, align 4
-  %assignment_value59 = load i32, ptr %assignment_value58, align 4
-  store i32 %assignment_value59, ptr %status, align 4
-  br label %if.merge57
+if.then53:                                        ; preds = %if.then44
+  store i32 2, ptr %assignment_value55, align 4
+  %assignment_value56 = load i32, ptr %assignment_value55, align 4
+  store i32 %assignment_value56, ptr %status, align 4
+  br label %if.merge54
 
-if.merge57:                                       ; preds = %if.then56, %if.then47
-  br label %if.merge48
+if.merge54:                                       ; preds = %if.then53, %if.then44
+  br label %if.merge45
 }
 
 define { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f63617465645f73746570(ptr %bytes, ptr %view, i64 %max_bytes, i64 %length, i1 %pending_cr, i1 %reading, i32 %status) {
 entry:
-  %assignment_value98 = alloca i1, align 1
-  %assignment_value92 = alloca i64, align 8
-  %assignment_value84 = alloca i8, align 1
-  %assignment_value76 = alloca i32, align 4
-  %assignment_value66 = alloca i1, align 1
-  %assignment_value61 = alloca i64, align 8
-  %assignment_value55 = alloca i8, align 1
-  %assignment_value48 = alloca i32, align 4
-  %assignment_value39 = alloca i1, align 1
-  %assignment_value37 = alloca i1, align 1
+  %assignment_value95 = alloca i1, align 1
+  %assignment_value89 = alloca i64, align 8
+  %assignment_value81 = alloca i8, align 1
+  %assignment_value73 = alloca i32, align 4
+  %assignment_value63 = alloca i1, align 1
+  %assignment_value58 = alloca i64, align 8
+  %assignment_value52 = alloca i8, align 1
+  %assignment_value45 = alloca i32, align 4
+  %assignment_value36 = alloca i1, align 1
+  %assignment_value34 = alloca i1, align 1
   %byte = alloca i8, align 1
   %assignment_value25 = alloca i1, align 1
   %assignment_value18 = alloca i1, align 1
@@ -1197,14 +1169,7 @@ entry:
   store i64 %zero8, ptr %count, align 8
   store i1 false, ptr %complete, align 1
   %view9 = load ptr, ptr %view2, align 4
-  %deref_is_null = icmp eq ptr %view9, null
-  br i1 %deref_is_null, label %deref_null_panic, label %deref_null_continue
-
-deref_null_panic:                                 ; preds = %entry
-  call void @__wosy_core_system_panic()
-  unreachable
-
-deref_null_continue:                              ; preds = %entry
+  call void @__wosy_std_check_non_null_address(ptr %view9)
   %one10 = load i64, ptr %one, align 8
   %call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f696e746f(ptr %view9, i64 %one10)
   %output = extractvalue { i64, i1 } %call, 0
@@ -1219,7 +1184,7 @@ deref_null_continue:                              ; preds = %entry
   %not = xor i1 %complete15, true
   br i1 %not, label %if.then, label %if.else
 
-if.then:                                          ; preds = %deref_null_continue
+if.then:                                          ; preds = %entry
   store i32 2, ptr %assignment_value16, align 4
   %assignment_value17 = load i32, ptr %assignment_value16, align 4
   store i32 %assignment_value17, ptr %status7, align 4
@@ -1228,16 +1193,16 @@ if.then:                                          ; preds = %deref_null_continue
   store i1 %assignment_value19, ptr %reading6, align 1
   br label %if.merge
 
-if.else:                                          ; preds = %deref_null_continue
+if.else:                                          ; preds = %entry
   %count20 = load i64, ptr %count, align 8
   %zero21 = load i64, ptr %zero, align 8
   %eq = icmp eq i64 %count20, %zero21
   br i1 %eq, label %if.then22, label %if.else23
 
 if.merge:                                         ; preds = %if.merge24, %if.then
-  %status94 = load i32, ptr %status7, align 4
-  %eq95 = icmp eq i32 %status94, 4
-  br i1 %eq95, label %if.then96, label %if.merge97
+  %status91 = load i32, ptr %status7, align 4
+  %eq92 = icmp eq i32 %status91, 4
+  br i1 %eq92, label %if.then93, label %if.merge94
 
 if.then22:                                        ; preds = %if.else
   store i1 false, ptr %assignment_value25, align 1
@@ -1247,136 +1212,129 @@ if.then22:                                        ; preds = %if.else
 
 if.else23:                                        ; preds = %if.else
   %view27 = load ptr, ptr %view2, align 4
-  %deref_is_null28 = icmp eq ptr %view27, null
-  br i1 %deref_is_null28, label %deref_null_panic29, label %deref_null_continue30
-
-if.merge24:                                       ; preds = %if.merge36, %if.then22
-  br label %if.merge
-
-deref_null_panic29:                               ; preds = %if.else23
-  call void @__wosy_core_system_panic()
-  unreachable
-
-deref_null_continue30:                            ; preds = %if.else23
+  call void @__wosy_std_check_non_null_address(ptr %view27)
   %place = load i8, ptr %view27, align 1
   store i8 %place, ptr %byte, align 1
-  %byte31 = load i8, ptr %byte, align 1
-  %lf32 = load i8, ptr %lf, align 1
-  %eq33 = icmp eq i8 %byte31, %lf32
-  br i1 %eq33, label %if.then34, label %if.else35
+  %byte28 = load i8, ptr %byte, align 1
+  %lf29 = load i8, ptr %lf, align 1
+  %eq30 = icmp eq i8 %byte28, %lf29
+  br i1 %eq30, label %if.then31, label %if.else32
 
-if.then34:                                        ; preds = %deref_null_continue30
-  store i1 false, ptr %assignment_value37, align 1
-  %assignment_value38 = load i1, ptr %assignment_value37, align 1
-  store i1 %assignment_value38, ptr %pending_cr5, align 1
-  store i1 false, ptr %assignment_value39, align 1
-  %assignment_value40 = load i1, ptr %assignment_value39, align 1
-  store i1 %assignment_value40, ptr %reading6, align 1
-  br label %if.merge36
+if.merge24:                                       ; preds = %if.merge33, %if.then22
+  br label %if.merge
 
-if.else35:                                        ; preds = %deref_null_continue30
-  %pending_cr41 = load i1, ptr %pending_cr5, align 1
-  br i1 %pending_cr41, label %if.then42, label %if.merge43
+if.then31:                                        ; preds = %if.else23
+  store i1 false, ptr %assignment_value34, align 1
+  %assignment_value35 = load i1, ptr %assignment_value34, align 1
+  store i1 %assignment_value35, ptr %pending_cr5, align 1
+  store i1 false, ptr %assignment_value36, align 1
+  %assignment_value37 = load i1, ptr %assignment_value36, align 1
+  store i1 %assignment_value37, ptr %reading6, align 1
+  br label %if.merge33
 
-if.merge36:                                       ; preds = %if.merge71, %if.then34
+if.else32:                                        ; preds = %if.else23
+  %pending_cr38 = load i1, ptr %pending_cr5, align 1
+  br i1 %pending_cr38, label %if.then39, label %if.merge40
+
+if.merge33:                                       ; preds = %if.merge68, %if.then31
   br label %if.merge24
 
-if.then42:                                        ; preds = %if.else35
-  %length44 = load i64, ptr %length4, align 8
-  %max_bytes45 = load i64, ptr %max_bytes3, align 8
-  %status46 = load i32, ptr %status7, align 4
-  %call47 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f63617061636974795f737461747573(i64 %length44, i64 %max_bytes45, i32 %status46)
-  store i32 %call47, ptr %assignment_value48, align 4
-  %assignment_value49 = load i32, ptr %assignment_value48, align 4
-  store i32 %assignment_value49, ptr %status7, align 4
-  %length50 = load i64, ptr %length4, align 8
-  %max_bytes51 = load i64, ptr %max_bytes3, align 8
-  %lt = icmp ult i64 %length50, %max_bytes51
-  br i1 %lt, label %if.then52, label %if.merge53
+if.then39:                                        ; preds = %if.else32
+  %length41 = load i64, ptr %length4, align 8
+  %max_bytes42 = load i64, ptr %max_bytes3, align 8
+  %status43 = load i32, ptr %status7, align 4
+  %call44 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f63617061636974795f737461747573(i64 %length41, i64 %max_bytes42, i32 %status43)
+  store i32 %call44, ptr %assignment_value45, align 4
+  %assignment_value46 = load i32, ptr %assignment_value45, align 4
+  store i32 %assignment_value46, ptr %status7, align 4
+  %length47 = load i64, ptr %length4, align 8
+  %max_bytes48 = load i64, ptr %max_bytes3, align 8
+  %lt = icmp ult i64 %length47, %max_bytes48
+  br i1 %lt, label %if.then49, label %if.merge50
 
-if.merge43:                                       ; preds = %if.merge53, %if.else35
-  %byte63 = load i8, ptr %byte, align 1
-  %cr64 = load i8, ptr %cr, align 1
-  %eq65 = icmp eq i8 %byte63, %cr64
-  store i1 %eq65, ptr %assignment_value66, align 1
-  %assignment_value67 = load i1, ptr %assignment_value66, align 1
-  store i1 %assignment_value67, ptr %pending_cr5, align 1
-  %pending_cr68 = load i1, ptr %pending_cr5, align 1
-  %not69 = xor i1 %pending_cr68, true
-  br i1 %not69, label %if.then70, label %if.merge71
+if.merge40:                                       ; preds = %if.merge50, %if.else32
+  %byte60 = load i8, ptr %byte, align 1
+  %cr61 = load i8, ptr %cr, align 1
+  %eq62 = icmp eq i8 %byte60, %cr61
+  store i1 %eq62, ptr %assignment_value63, align 1
+  %assignment_value64 = load i1, ptr %assignment_value63, align 1
+  store i1 %assignment_value64, ptr %pending_cr5, align 1
+  %pending_cr65 = load i1, ptr %pending_cr5, align 1
+  %not66 = xor i1 %pending_cr65, true
+  br i1 %not66, label %if.then67, label %if.merge68
 
-if.then52:                                        ; preds = %if.then42
-  %cr54 = load i8, ptr %cr, align 1
-  store i8 %cr54, ptr %assignment_value55, align 1
-  %assignment_value56 = load i8, ptr %assignment_value55, align 1
-  %bytes57 = load ptr, ptr %bytes1, align 4
-  %length58 = load i64, ptr %length4, align 8
-  %array_element = getelementptr inbounds i8, ptr %bytes57, i64 %length58
-  store i8 %assignment_value56, ptr %array_element, align 1
-  %length59 = load i64, ptr %length4, align 8
-  %one60 = load i64, ptr %one, align 8
-  %add = add i64 %length59, %one60
-  store i64 %add, ptr %assignment_value61, align 8
-  %assignment_value62 = load i64, ptr %assignment_value61, align 8
-  store i64 %assignment_value62, ptr %length4, align 8
-  br label %if.merge53
+if.then49:                                        ; preds = %if.then39
+  %cr51 = load i8, ptr %cr, align 1
+  store i8 %cr51, ptr %assignment_value52, align 1
+  %assignment_value53 = load i8, ptr %assignment_value52, align 1
+  %bytes54 = load ptr, ptr %bytes1, align 4
+  %length55 = load i64, ptr %length4, align 8
+  %array_element = getelementptr inbounds i8, ptr %bytes54, i64 %length55
+  store i8 %assignment_value53, ptr %array_element, align 1
+  %length56 = load i64, ptr %length4, align 8
+  %one57 = load i64, ptr %one, align 8
+  %add = add i64 %length56, %one57
+  store i64 %add, ptr %assignment_value58, align 8
+  %assignment_value59 = load i64, ptr %assignment_value58, align 8
+  store i64 %assignment_value59, ptr %length4, align 8
+  br label %if.merge50
 
-if.merge53:                                       ; preds = %if.then52, %if.then42
-  br label %if.merge43
+if.merge50:                                       ; preds = %if.then49, %if.then39
+  br label %if.merge40
 
-if.then70:                                        ; preds = %if.merge43
-  %length72 = load i64, ptr %length4, align 8
-  %max_bytes73 = load i64, ptr %max_bytes3, align 8
-  %status74 = load i32, ptr %status7, align 4
-  %call75 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f63617061636974795f737461747573(i64 %length72, i64 %max_bytes73, i32 %status74)
-  store i32 %call75, ptr %assignment_value76, align 4
-  %assignment_value77 = load i32, ptr %assignment_value76, align 4
-  store i32 %assignment_value77, ptr %status7, align 4
-  %length78 = load i64, ptr %length4, align 8
-  %max_bytes79 = load i64, ptr %max_bytes3, align 8
-  %lt80 = icmp ult i64 %length78, %max_bytes79
-  br i1 %lt80, label %if.then81, label %if.merge82
+if.then67:                                        ; preds = %if.merge40
+  %length69 = load i64, ptr %length4, align 8
+  %max_bytes70 = load i64, ptr %max_bytes3, align 8
+  %status71 = load i32, ptr %status7, align 4
+  %call72 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f63617061636974795f737461747573(i64 %length69, i64 %max_bytes70, i32 %status71)
+  store i32 %call72, ptr %assignment_value73, align 4
+  %assignment_value74 = load i32, ptr %assignment_value73, align 4
+  store i32 %assignment_value74, ptr %status7, align 4
+  %length75 = load i64, ptr %length4, align 8
+  %max_bytes76 = load i64, ptr %max_bytes3, align 8
+  %lt77 = icmp ult i64 %length75, %max_bytes76
+  br i1 %lt77, label %if.then78, label %if.merge79
 
-if.merge71:                                       ; preds = %if.merge82, %if.merge43
-  br label %if.merge36
+if.merge68:                                       ; preds = %if.merge79, %if.merge40
+  br label %if.merge33
 
-if.then81:                                        ; preds = %if.then70
-  %byte83 = load i8, ptr %byte, align 1
-  store i8 %byte83, ptr %assignment_value84, align 1
-  %assignment_value85 = load i8, ptr %assignment_value84, align 1
-  %bytes86 = load ptr, ptr %bytes1, align 4
-  %length87 = load i64, ptr %length4, align 8
-  %array_element88 = getelementptr inbounds i8, ptr %bytes86, i64 %length87
-  store i8 %assignment_value85, ptr %array_element88, align 1
-  %length89 = load i64, ptr %length4, align 8
-  %one90 = load i64, ptr %one, align 8
-  %add91 = add i64 %length89, %one90
-  store i64 %add91, ptr %assignment_value92, align 8
-  %assignment_value93 = load i64, ptr %assignment_value92, align 8
-  store i64 %assignment_value93, ptr %length4, align 8
-  br label %if.merge82
+if.then78:                                        ; preds = %if.then67
+  %byte80 = load i8, ptr %byte, align 1
+  store i8 %byte80, ptr %assignment_value81, align 1
+  %assignment_value82 = load i8, ptr %assignment_value81, align 1
+  %bytes83 = load ptr, ptr %bytes1, align 4
+  %length84 = load i64, ptr %length4, align 8
+  %array_element85 = getelementptr inbounds i8, ptr %bytes83, i64 %length84
+  store i8 %assignment_value82, ptr %array_element85, align 1
+  %length86 = load i64, ptr %length4, align 8
+  %one87 = load i64, ptr %one, align 8
+  %add88 = add i64 %length86, %one87
+  store i64 %add88, ptr %assignment_value89, align 8
+  %assignment_value90 = load i64, ptr %assignment_value89, align 8
+  store i64 %assignment_value90, ptr %length4, align 8
+  br label %if.merge79
 
-if.merge82:                                       ; preds = %if.then81, %if.then70
-  br label %if.merge71
+if.merge79:                                       ; preds = %if.then78, %if.then67
+  br label %if.merge68
 
-if.then96:                                        ; preds = %if.merge
-  store i1 false, ptr %assignment_value98, align 1
-  %assignment_value99 = load i1, ptr %assignment_value98, align 1
-  store i1 %assignment_value99, ptr %reading6, align 1
-  br label %if.merge97
+if.then93:                                        ; preds = %if.merge
+  store i1 false, ptr %assignment_value95, align 1
+  %assignment_value96 = load i1, ptr %assignment_value95, align 1
+  store i1 %assignment_value96, ptr %reading6, align 1
+  br label %if.merge94
 
-if.merge97:                                       ; preds = %if.then96, %if.merge
-  %bytes100 = load ptr, ptr %bytes1, align 4
-  %length101 = load i64, ptr %length4, align 8
-  %pending_cr102 = load i1, ptr %pending_cr5, align 1
-  %reading103 = load i1, ptr %reading6, align 1
-  %status104 = load i32, ptr %status7, align 4
-  %output105 = insertvalue { ptr, i64, i1, i1, i32 } zeroinitializer, ptr %bytes100, 0
-  %output106 = insertvalue { ptr, i64, i1, i1, i32 } %output105, i64 %length101, 1
-  %output107 = insertvalue { ptr, i64, i1, i1, i32 } %output106, i1 %pending_cr102, 2
-  %output108 = insertvalue { ptr, i64, i1, i1, i32 } %output107, i1 %reading103, 3
-  %output109 = insertvalue { ptr, i64, i1, i1, i32 } %output108, i32 %status104, 4
-  ret { ptr, i64, i1, i1, i32 } %output109
+if.merge94:                                       ; preds = %if.then93, %if.merge
+  %bytes97 = load ptr, ptr %bytes1, align 4
+  %length98 = load i64, ptr %length4, align 8
+  %pending_cr99 = load i1, ptr %pending_cr5, align 1
+  %reading100 = load i1, ptr %reading6, align 1
+  %status101 = load i32, ptr %status7, align 4
+  %output102 = insertvalue { ptr, i64, i1, i1, i32 } zeroinitializer, ptr %bytes97, 0
+  %output103 = insertvalue { ptr, i64, i1, i1, i32 } %output102, i64 %length98, 1
+  %output104 = insertvalue { ptr, i64, i1, i1, i32 } %output103, i1 %pending_cr99, 2
+  %output105 = insertvalue { ptr, i64, i1, i1, i32 } %output104, i1 %reading100, 3
+  %output106 = insertvalue { ptr, i64, i1, i1, i32 } %output105, i32 %status101, 4
+  ret { ptr, i64, i1, i1, i32 } %output106
 }
 
 define { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f63617465645f72616e6765(ptr %bytes, ptr %view, i64 %max_bytes, i64 %budget, i64 %length, i1 %pending_cr, i1 %reading, i32 %status) {
@@ -12169,52 +12127,52 @@ entry:
 
 define i32 @main() #0 {
 entry:
-  %utf8_literal567 = alloca [16 x i8], align 8
-  %utf8_literal559 = alloca [16 x i8], align 8
-  %struct_literal552 = alloca [16 x i8], align 8
-  %assignment_value550 = alloca ptr, align 4
-  %array_literal545 = alloca [4 x i8], align 1
-  %utf8_literal541 = alloca [16 x i8], align 8
-  %utf8_literal533 = alloca [16 x i8], align 8
-  %struct_literal526 = alloca [16 x i8], align 8
-  %assignment_value524 = alloca ptr, align 4
-  %array_literal521 = alloca [2 x i8], align 1
-  %utf8_literal517 = alloca [16 x i8], align 8
-  %utf8_literal509 = alloca [16 x i8], align 8
-  %struct_literal502 = alloca [16 x i8], align 8
-  %assignment_value500 = alloca ptr, align 4
-  %array_literal497 = alloca [2 x i8], align 1
-  %utf8_literal493 = alloca [16 x i8], align 8
-  %struct_literal483 = alloca [16 x i8], align 8
-  %assignment_value481 = alloca ptr, align 4
-  %array_literal475 = alloca [5 x i8], align 1
-  %utf8_literal471 = alloca [16 x i8], align 8
-  %utf8_literal463 = alloca [16 x i8], align 8
-  %struct_literal456 = alloca [16 x i8], align 8
-  %assignment_value454 = alloca ptr, align 4
-  %array_literal418 = alloca [35 x i8], align 1
-  %utf8_literal414 = alloca [16 x i8], align 8
-  %utf8_literal405 = alloca [16 x i8], align 8
-  %struct_literal394 = alloca [16 x i8], align 8
-  %assignment_value392 = alloca ptr, align 4
-  %array_literal346 = alloca [45 x i8], align 1
-  %utf8_literal342 = alloca [16 x i8], align 8
+  %utf8_literal552 = alloca [16 x i8], align 8
+  %utf8_literal544 = alloca [16 x i8], align 8
+  %struct_literal537 = alloca [16 x i8], align 8
+  %assignment_value535 = alloca ptr, align 4
+  %array_literal530 = alloca [4 x i8], align 1
+  %utf8_literal526 = alloca [16 x i8], align 8
+  %utf8_literal518 = alloca [16 x i8], align 8
+  %struct_literal511 = alloca [16 x i8], align 8
+  %assignment_value509 = alloca ptr, align 4
+  %array_literal506 = alloca [2 x i8], align 1
+  %utf8_literal502 = alloca [16 x i8], align 8
+  %utf8_literal494 = alloca [16 x i8], align 8
+  %struct_literal487 = alloca [16 x i8], align 8
+  %assignment_value485 = alloca ptr, align 4
+  %array_literal482 = alloca [2 x i8], align 1
+  %utf8_literal478 = alloca [16 x i8], align 8
+  %struct_literal471 = alloca [16 x i8], align 8
+  %assignment_value469 = alloca ptr, align 4
+  %array_literal463 = alloca [5 x i8], align 1
+  %utf8_literal459 = alloca [16 x i8], align 8
+  %utf8_literal451 = alloca [16 x i8], align 8
+  %struct_literal444 = alloca [16 x i8], align 8
+  %assignment_value442 = alloca ptr, align 4
+  %array_literal406 = alloca [35 x i8], align 1
+  %utf8_literal402 = alloca [16 x i8], align 8
+  %utf8_literal393 = alloca [16 x i8], align 8
+  %struct_literal385 = alloca [16 x i8], align 8
+  %assignment_value383 = alloca ptr, align 4
+  %array_literal337 = alloca [45 x i8], align 1
   %utf8_literal333 = alloca [16 x i8], align 8
-  %struct_literal322 = alloca [16 x i8], align 8
-  %assignment_value320 = alloca ptr, align 4
-  %array_literal189 = alloca [130 x i8], align 1
-  %utf8_literal185 = alloca [16 x i8], align 8
-  %utf8_literal176 = alloca [16 x i8], align 8
-  %struct_literal165 = alloca [16 x i8], align 8
-  %assignment_value163 = alloca ptr, align 4
-  %array_literal128 = alloca [34 x i8], align 1
-  %utf8_literal124 = alloca [16 x i8], align 8
-  %utf8_literal116 = alloca [16 x i8], align 8
-  %struct_literal109 = alloca [16 x i8], align 8
-  %assignment_value107 = alloca ptr, align 4
-  %array_literal67 = alloca [39 x i8], align 1
-  %utf8_literal63 = alloca [16 x i8], align 8
-  %utf8_literal55 = alloca [16 x i8], align 8
+  %utf8_literal324 = alloca [16 x i8], align 8
+  %struct_literal316 = alloca [16 x i8], align 8
+  %assignment_value314 = alloca ptr, align 4
+  %array_literal183 = alloca [130 x i8], align 1
+  %utf8_literal179 = alloca [16 x i8], align 8
+  %utf8_literal170 = alloca [16 x i8], align 8
+  %struct_literal162 = alloca [16 x i8], align 8
+  %assignment_value160 = alloca ptr, align 4
+  %array_literal125 = alloca [34 x i8], align 1
+  %utf8_literal121 = alloca [16 x i8], align 8
+  %utf8_literal113 = alloca [16 x i8], align 8
+  %struct_literal106 = alloca [16 x i8], align 8
+  %assignment_value104 = alloca ptr, align 4
+  %array_literal64 = alloca [39 x i8], align 1
+  %utf8_literal60 = alloca [16 x i8], align 8
+  %utf8_literal52 = alloca [16 x i8], align 8
   %struct_literal47 = alloca [16 x i8], align 8
   %assignment_value45 = alloca ptr, align 4
   %array_literal5 = alloca [39 x i8], align 1
@@ -12238,14 +12196,7 @@ entry:
   %call = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787430)
   store ptr %call, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756530, align 4
   %value0 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756530, align 4
-  %deref_is_null = icmp eq ptr %value0, null
-  br i1 %deref_is_null, label %deref_null_panic, label %deref_null_continue
-
-deref_null_panic:                                 ; preds = %entry
-  call void @__wosy_core_system_panic()
-  unreachable
-
-deref_null_continue:                              ; preds = %entry
+  call void @__wosy_std_check_non_null_address(ptr %value0)
   %place = load i128, ptr %value0, align 16
   store i128 %place, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657230, align 16
   %number0 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657230, align 16
@@ -12348,1023 +12299,988 @@ deref_null_continue:                              ; preds = %entry
   %call50 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787431)
   store ptr %call50, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756531, align 4
   %value1 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756531, align 4
-  %deref_is_null51 = icmp eq ptr %value1, null
-  br i1 %deref_is_null51, label %deref_null_panic52, label %deref_null_continue53
-
-deref_null_panic52:                               ; preds = %deref_null_continue
-  call void @__wosy_core_system_panic()
-  unreachable
-
-deref_null_continue53:                            ; preds = %deref_null_continue
-  %place54 = load i128, ptr %value1, align 16
-  store i128 %place54, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657231, align 16
+  call void @__wosy_std_check_non_null_address(ptr %value1)
+  %place51 = load i128, ptr %value1, align 16
+  store i128 %place51, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657231, align 16
   store i128 -1, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f657870656374656431, align 16
   %number1 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657231, align 16
   %expected1 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f657870656374656431, align 16
   %eq = icmp eq i128 %number1, %expected1
   br i1 %eq, label %if.then, label %if.merge
 
-if.then:                                          ; preds = %deref_null_continue53
-  %data56 = getelementptr inbounds i8, ptr %utf8_literal55, i8 0
-  store ptr @wosy_utf8_literal_1, ptr %data56, align 4
-  %length57 = getelementptr inbounds i8, ptr %utf8_literal55, i8 8
-  store i64 6, ptr %length57, align 8
-  %aggregate_input_call58 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal55, ptr null)
+if.then:                                          ; preds = %entry
+  %data53 = getelementptr inbounds i8, ptr %utf8_literal52, i8 0
+  store ptr @wosy_utf8_literal_1, ptr %data53, align 4
+  %length54 = getelementptr inbounds i8, ptr %utf8_literal52, i8 8
+  store i64 6, ptr %length54, align 8
+  %aggregate_input_call55 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal52, ptr null)
   br label %if.merge
 
-if.merge:                                         ; preds = %if.then, %deref_null_continue53
-  %number159 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657231, align 16
-  %expected160 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f657870656374656431, align 16
-  %ne = icmp ne i128 %number159, %expected160
-  br i1 %ne, label %if.then61, label %if.merge62
+if.merge:                                         ; preds = %if.then, %entry
+  %number156 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657231, align 16
+  %expected157 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f657870656374656431, align 16
+  %ne = icmp ne i128 %number156, %expected157
+  br i1 %ne, label %if.then58, label %if.merge59
 
-if.then61:                                        ; preds = %if.merge
-  %data64 = getelementptr inbounds i8, ptr %utf8_literal63, i8 0
-  store ptr @wosy_utf8_literal_2, ptr %data64, align 4
-  %length65 = getelementptr inbounds i8, ptr %utf8_literal63, i8 8
-  store i64 9, ptr %length65, align 8
-  %aggregate_input_call66 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal63, ptr null)
-  br label %if.merge62
+if.then58:                                        ; preds = %if.merge
+  %data61 = getelementptr inbounds i8, ptr %utf8_literal60, i8 0
+  store ptr @wosy_utf8_literal_2, ptr %data61, align 4
+  %length62 = getelementptr inbounds i8, ptr %utf8_literal60, i8 8
+  store i64 9, ptr %length62, align 8
+  %aggregate_input_call63 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal60, ptr null)
+  br label %if.merge59
 
-if.merge62:                                       ; preds = %if.then61, %if.merge
-  %array_element68 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 0
-  store i8 51, ptr %array_element68, align 1
-  %array_element69 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 1
-  store i8 52, ptr %array_element69, align 1
-  %array_element70 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 2
-  store i8 48, ptr %array_element70, align 1
-  %array_element71 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 3
-  store i8 50, ptr %array_element71, align 1
-  %array_element72 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 4
-  store i8 56, ptr %array_element72, align 1
-  %array_element73 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 5
-  store i8 50, ptr %array_element73, align 1
-  %array_element74 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 6
-  store i8 51, ptr %array_element74, align 1
-  %array_element75 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 7
-  store i8 54, ptr %array_element75, align 1
-  %array_element76 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 8
-  store i8 54, ptr %array_element76, align 1
-  %array_element77 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 9
+if.merge59:                                       ; preds = %if.then58, %if.merge
+  %array_element65 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 0
+  store i8 51, ptr %array_element65, align 1
+  %array_element66 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 1
+  store i8 52, ptr %array_element66, align 1
+  %array_element67 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 2
+  store i8 48, ptr %array_element67, align 1
+  %array_element68 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 3
+  store i8 50, ptr %array_element68, align 1
+  %array_element69 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 4
+  store i8 56, ptr %array_element69, align 1
+  %array_element70 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 5
+  store i8 50, ptr %array_element70, align 1
+  %array_element71 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 6
+  store i8 51, ptr %array_element71, align 1
+  %array_element72 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 7
+  store i8 54, ptr %array_element72, align 1
+  %array_element73 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 8
+  store i8 54, ptr %array_element73, align 1
+  %array_element74 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 9
+  store i8 57, ptr %array_element74, align 1
+  %array_element75 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 10
+  store i8 50, ptr %array_element75, align 1
+  %array_element76 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 11
+  store i8 48, ptr %array_element76, align 1
+  %array_element77 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 12
   store i8 57, ptr %array_element77, align 1
-  %array_element78 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 10
-  store i8 50, ptr %array_element78, align 1
-  %array_element79 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 11
-  store i8 48, ptr %array_element79, align 1
-  %array_element80 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 12
-  store i8 57, ptr %array_element80, align 1
-  %array_element81 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 13
-  store i8 51, ptr %array_element81, align 1
-  %array_element82 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 14
-  store i8 56, ptr %array_element82, align 1
-  %array_element83 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 15
+  %array_element78 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 13
+  store i8 51, ptr %array_element78, align 1
+  %array_element79 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 14
+  store i8 56, ptr %array_element79, align 1
+  %array_element80 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 15
+  store i8 52, ptr %array_element80, align 1
+  %array_element81 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 16
+  store i8 54, ptr %array_element81, align 1
+  %array_element82 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 17
+  store i8 51, ptr %array_element82, align 1
+  %array_element83 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 18
   store i8 52, ptr %array_element83, align 1
-  %array_element84 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 16
+  %array_element84 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 19
   store i8 54, ptr %array_element84, align 1
-  %array_element85 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 17
+  %array_element85 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 20
   store i8 51, ptr %array_element85, align 1
-  %array_element86 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 18
-  store i8 52, ptr %array_element86, align 1
-  %array_element87 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 19
-  store i8 54, ptr %array_element87, align 1
-  %array_element88 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 20
-  store i8 51, ptr %array_element88, align 1
-  %array_element89 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 21
-  store i8 51, ptr %array_element89, align 1
-  %array_element90 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 22
-  store i8 55, ptr %array_element90, align 1
-  %array_element91 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 23
-  store i8 52, ptr %array_element91, align 1
-  %array_element92 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 24
-  store i8 54, ptr %array_element92, align 1
-  %array_element93 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 25
-  store i8 48, ptr %array_element93, align 1
-  %array_element94 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 26
-  store i8 55, ptr %array_element94, align 1
-  %array_element95 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 27
-  store i8 52, ptr %array_element95, align 1
-  %array_element96 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 28
-  store i8 51, ptr %array_element96, align 1
-  %array_element97 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 29
-  store i8 49, ptr %array_element97, align 1
-  %array_element98 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 30
-  store i8 55, ptr %array_element98, align 1
-  %array_element99 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 31
-  store i8 54, ptr %array_element99, align 1
-  %array_element100 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 32
-  store i8 56, ptr %array_element100, align 1
-  %array_element101 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 33
-  store i8 50, ptr %array_element101, align 1
-  %array_element102 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 34
-  store i8 49, ptr %array_element102, align 1
-  %array_element103 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 35
-  store i8 49, ptr %array_element103, align 1
-  %array_element104 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 36
-  store i8 52, ptr %array_element104, align 1
-  %array_element105 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 37
-  store i8 53, ptr %array_element105, align 1
-  %array_element106 = getelementptr inbounds [39 x i8], ptr %array_literal67, i32 0, i32 38
-  store i8 54, ptr %array_element106, align 1
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657332, ptr align 1 %array_literal67, i32 39, i1 false)
+  %array_element86 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 21
+  store i8 51, ptr %array_element86, align 1
+  %array_element87 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 22
+  store i8 55, ptr %array_element87, align 1
+  %array_element88 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 23
+  store i8 52, ptr %array_element88, align 1
+  %array_element89 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 24
+  store i8 54, ptr %array_element89, align 1
+  %array_element90 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 25
+  store i8 48, ptr %array_element90, align 1
+  %array_element91 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 26
+  store i8 55, ptr %array_element91, align 1
+  %array_element92 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 27
+  store i8 52, ptr %array_element92, align 1
+  %array_element93 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 28
+  store i8 51, ptr %array_element93, align 1
+  %array_element94 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 29
+  store i8 49, ptr %array_element94, align 1
+  %array_element95 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 30
+  store i8 55, ptr %array_element95, align 1
+  %array_element96 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 31
+  store i8 54, ptr %array_element96, align 1
+  %array_element97 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 32
+  store i8 56, ptr %array_element97, align 1
+  %array_element98 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 33
+  store i8 50, ptr %array_element98, align 1
+  %array_element99 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 34
+  store i8 49, ptr %array_element99, align 1
+  %array_element100 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 35
+  store i8 49, ptr %array_element100, align 1
+  %array_element101 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 36
+  store i8 52, ptr %array_element101, align 1
+  %array_element102 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 37
+  store i8 53, ptr %array_element102, align 1
+  %array_element103 = getelementptr inbounds [39 x i8], ptr %array_literal64, i32 0, i32 38
+  store i8 54, ptr %array_element103, align 1
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657332, ptr align 1 %array_literal64, i32 39, i1 false)
   store ptr null, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746132, align 4
-  store ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657332, ptr %assignment_value107, align 4
-  %assignment_value108 = load ptr, ptr %assignment_value107, align 4
-  store ptr %assignment_value108, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746132, align 4
-  %data2110 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746132, align 4
-  %data111 = getelementptr inbounds i8, ptr %struct_literal109, i8 0
-  store ptr %data2110, ptr %data111, align 4
-  %length112 = getelementptr inbounds i8, ptr %struct_literal109, i8 8
-  store i64 39, ptr %length112, align 8
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787432, ptr align 1 %struct_literal109, i32 16, i1 false)
-  %call113 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787432)
-  store ptr %call113, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756532, align 4
+  store ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657332, ptr %assignment_value104, align 4
+  %assignment_value105 = load ptr, ptr %assignment_value104, align 4
+  store ptr %assignment_value105, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746132, align 4
+  %data2107 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746132, align 4
+  %data108 = getelementptr inbounds i8, ptr %struct_literal106, i8 0
+  store ptr %data2107, ptr %data108, align 4
+  %length109 = getelementptr inbounds i8, ptr %struct_literal106, i8 8
+  store i64 39, ptr %length109, align 8
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787432, ptr align 1 %struct_literal106, i32 16, i1 false)
+  %call110 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787432)
+  store ptr %call110, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756532, align 4
   %value2 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756532, align 4
   %pointer_cmp = icmp eq ptr %value2, null
-  br i1 %pointer_cmp, label %if.then114, label %if.merge115
+  br i1 %pointer_cmp, label %if.then111, label %if.merge112
 
-if.then114:                                       ; preds = %if.merge62
-  %data117 = getelementptr inbounds i8, ptr %utf8_literal116, i8 0
-  store ptr @wosy_utf8_literal_3, ptr %data117, align 4
-  %length118 = getelementptr inbounds i8, ptr %utf8_literal116, i8 8
-  store i64 5, ptr %length118, align 8
-  %aggregate_input_call119 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal116, ptr null)
-  br label %if.merge115
+if.then111:                                       ; preds = %if.merge59
+  %data114 = getelementptr inbounds i8, ptr %utf8_literal113, i8 0
+  store ptr @wosy_utf8_literal_3, ptr %data114, align 4
+  %length115 = getelementptr inbounds i8, ptr %utf8_literal113, i8 8
+  store i64 5, ptr %length115, align 8
+  %aggregate_input_call116 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal113, ptr null)
+  br label %if.merge112
 
-if.merge115:                                      ; preds = %if.then114, %if.merge62
-  %value2120 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756532, align 4
-  %pointer_cmp121 = icmp ne ptr %value2120, null
-  br i1 %pointer_cmp121, label %if.then122, label %if.merge123
+if.merge112:                                      ; preds = %if.then111, %if.merge59
+  %value2117 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756532, align 4
+  %pointer_cmp118 = icmp ne ptr %value2117, null
+  br i1 %pointer_cmp118, label %if.then119, label %if.merge120
 
-if.then122:                                       ; preds = %if.merge115
-  %data125 = getelementptr inbounds i8, ptr %utf8_literal124, i8 0
-  store ptr @wosy_utf8_literal_4, ptr %data125, align 4
-  %length126 = getelementptr inbounds i8, ptr %utf8_literal124, i8 8
-  store i64 11, ptr %length126, align 8
-  %aggregate_input_call127 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal124, ptr null)
-  br label %if.merge123
+if.then119:                                       ; preds = %if.merge112
+  %data122 = getelementptr inbounds i8, ptr %utf8_literal121, i8 0
+  store ptr @wosy_utf8_literal_4, ptr %data122, align 4
+  %length123 = getelementptr inbounds i8, ptr %utf8_literal121, i8 8
+  store i64 11, ptr %length123, align 8
+  %aggregate_input_call124 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal121, ptr null)
+  br label %if.merge120
 
-if.merge123:                                      ; preds = %if.then122, %if.merge115
-  %array_element129 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 0
-  store i8 48, ptr %array_element129, align 1
-  %array_element130 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 1
-  store i8 120, ptr %array_element130, align 1
-  %array_element131 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 2
+if.merge120:                                      ; preds = %if.then119, %if.merge112
+  %array_element126 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 0
+  store i8 48, ptr %array_element126, align 1
+  %array_element127 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 1
+  store i8 120, ptr %array_element127, align 1
+  %array_element128 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 2
+  store i8 70, ptr %array_element128, align 1
+  %array_element129 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 3
+  store i8 70, ptr %array_element129, align 1
+  %array_element130 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 4
+  store i8 70, ptr %array_element130, align 1
+  %array_element131 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 5
   store i8 70, ptr %array_element131, align 1
-  %array_element132 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 3
+  %array_element132 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 6
   store i8 70, ptr %array_element132, align 1
-  %array_element133 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 4
+  %array_element133 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 7
   store i8 70, ptr %array_element133, align 1
-  %array_element134 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 5
+  %array_element134 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 8
   store i8 70, ptr %array_element134, align 1
-  %array_element135 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 6
+  %array_element135 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 9
   store i8 70, ptr %array_element135, align 1
-  %array_element136 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 7
+  %array_element136 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 10
   store i8 70, ptr %array_element136, align 1
-  %array_element137 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 8
+  %array_element137 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 11
   store i8 70, ptr %array_element137, align 1
-  %array_element138 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 9
+  %array_element138 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 12
   store i8 70, ptr %array_element138, align 1
-  %array_element139 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 10
+  %array_element139 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 13
   store i8 70, ptr %array_element139, align 1
-  %array_element140 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 11
+  %array_element140 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 14
   store i8 70, ptr %array_element140, align 1
-  %array_element141 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 12
+  %array_element141 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 15
   store i8 70, ptr %array_element141, align 1
-  %array_element142 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 13
+  %array_element142 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 16
   store i8 70, ptr %array_element142, align 1
-  %array_element143 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 14
+  %array_element143 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 17
   store i8 70, ptr %array_element143, align 1
-  %array_element144 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 15
+  %array_element144 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 18
   store i8 70, ptr %array_element144, align 1
-  %array_element145 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 16
+  %array_element145 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 19
   store i8 70, ptr %array_element145, align 1
-  %array_element146 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 17
+  %array_element146 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 20
   store i8 70, ptr %array_element146, align 1
-  %array_element147 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 18
+  %array_element147 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 21
   store i8 70, ptr %array_element147, align 1
-  %array_element148 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 19
+  %array_element148 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 22
   store i8 70, ptr %array_element148, align 1
-  %array_element149 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 20
+  %array_element149 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 23
   store i8 70, ptr %array_element149, align 1
-  %array_element150 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 21
+  %array_element150 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 24
   store i8 70, ptr %array_element150, align 1
-  %array_element151 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 22
+  %array_element151 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 25
   store i8 70, ptr %array_element151, align 1
-  %array_element152 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 23
+  %array_element152 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 26
   store i8 70, ptr %array_element152, align 1
-  %array_element153 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 24
+  %array_element153 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 27
   store i8 70, ptr %array_element153, align 1
-  %array_element154 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 25
+  %array_element154 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 28
   store i8 70, ptr %array_element154, align 1
-  %array_element155 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 26
+  %array_element155 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 29
   store i8 70, ptr %array_element155, align 1
-  %array_element156 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 27
+  %array_element156 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 30
   store i8 70, ptr %array_element156, align 1
-  %array_element157 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 28
+  %array_element157 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 31
   store i8 70, ptr %array_element157, align 1
-  %array_element158 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 29
+  %array_element158 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 32
   store i8 70, ptr %array_element158, align 1
-  %array_element159 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 30
+  %array_element159 = getelementptr inbounds [34 x i8], ptr %array_literal125, i32 0, i32 33
   store i8 70, ptr %array_element159, align 1
-  %array_element160 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 31
-  store i8 70, ptr %array_element160, align 1
-  %array_element161 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 32
-  store i8 70, ptr %array_element161, align 1
-  %array_element162 = getelementptr inbounds [34 x i8], ptr %array_literal128, i32 0, i32 33
-  store i8 70, ptr %array_element162, align 1
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657333, ptr align 1 %array_literal128, i32 34, i1 false)
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657333, ptr align 1 %array_literal125, i32 34, i1 false)
   store ptr null, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746133, align 4
-  store ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657333, ptr %assignment_value163, align 4
-  %assignment_value164 = load ptr, ptr %assignment_value163, align 4
-  store ptr %assignment_value164, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746133, align 4
+  store ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657333, ptr %assignment_value160, align 4
+  %assignment_value161 = load ptr, ptr %assignment_value160, align 4
+  store ptr %assignment_value161, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746133, align 4
   %data3 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746133, align 4
-  %data166 = getelementptr inbounds i8, ptr %struct_literal165, i8 0
-  store ptr %data3, ptr %data166, align 4
-  %length167 = getelementptr inbounds i8, ptr %struct_literal165, i8 8
-  store i64 34, ptr %length167, align 8
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787433, ptr align 1 %struct_literal165, i32 16, i1 false)
-  %call168 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787433)
-  store ptr %call168, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756533, align 4
+  %data163 = getelementptr inbounds i8, ptr %struct_literal162, i8 0
+  store ptr %data3, ptr %data163, align 4
+  %length164 = getelementptr inbounds i8, ptr %struct_literal162, i8 8
+  store i64 34, ptr %length164, align 8
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787433, ptr align 1 %struct_literal162, i32 16, i1 false)
+  %call165 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787433)
+  store ptr %call165, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756533, align 4
   %value3 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756533, align 4
-  %deref_is_null169 = icmp eq ptr %value3, null
-  br i1 %deref_is_null169, label %deref_null_panic170, label %deref_null_continue171
-
-deref_null_panic170:                              ; preds = %if.merge123
-  call void @__wosy_core_system_panic()
-  unreachable
-
-deref_null_continue171:                           ; preds = %if.merge123
-  %place172 = load i128, ptr %value3, align 16
-  store i128 %place172, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657233, align 16
+  call void @__wosy_std_check_non_null_address(ptr %value3)
+  %place166 = load i128, ptr %value3, align 16
+  store i128 %place166, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657233, align 16
   store i128 -1, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f657870656374656433, align 16
   %number3 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657233, align 16
   %expected3 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f657870656374656433, align 16
-  %eq173 = icmp eq i128 %number3, %expected3
-  br i1 %eq173, label %if.then174, label %if.merge175
+  %eq167 = icmp eq i128 %number3, %expected3
+  br i1 %eq167, label %if.then168, label %if.merge169
 
-if.then174:                                       ; preds = %deref_null_continue171
-  %data177 = getelementptr inbounds i8, ptr %utf8_literal176, i8 0
-  store ptr @wosy_utf8_literal_5, ptr %data177, align 4
-  %length178 = getelementptr inbounds i8, ptr %utf8_literal176, i8 8
-  store i64 6, ptr %length178, align 8
-  %aggregate_input_call179 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal176, ptr null)
-  br label %if.merge175
+if.then168:                                       ; preds = %if.merge120
+  %data171 = getelementptr inbounds i8, ptr %utf8_literal170, i8 0
+  store ptr @wosy_utf8_literal_5, ptr %data171, align 4
+  %length172 = getelementptr inbounds i8, ptr %utf8_literal170, i8 8
+  store i64 6, ptr %length172, align 8
+  %aggregate_input_call173 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal170, ptr null)
+  br label %if.merge169
 
-if.merge175:                                      ; preds = %if.then174, %deref_null_continue171
-  %number3180 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657233, align 16
-  %expected3181 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f657870656374656433, align 16
-  %ne182 = icmp ne i128 %number3180, %expected3181
-  br i1 %ne182, label %if.then183, label %if.merge184
+if.merge169:                                      ; preds = %if.then168, %if.merge120
+  %number3174 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657233, align 16
+  %expected3175 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f657870656374656433, align 16
+  %ne176 = icmp ne i128 %number3174, %expected3175
+  br i1 %ne176, label %if.then177, label %if.merge178
 
-if.then183:                                       ; preds = %if.merge175
-  %data186 = getelementptr inbounds i8, ptr %utf8_literal185, i8 0
-  store ptr @wosy_utf8_literal_6, ptr %data186, align 4
-  %length187 = getelementptr inbounds i8, ptr %utf8_literal185, i8 8
-  store i64 9, ptr %length187, align 8
-  %aggregate_input_call188 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal185, ptr null)
-  br label %if.merge184
+if.then177:                                       ; preds = %if.merge169
+  %data180 = getelementptr inbounds i8, ptr %utf8_literal179, i8 0
+  store ptr @wosy_utf8_literal_6, ptr %data180, align 4
+  %length181 = getelementptr inbounds i8, ptr %utf8_literal179, i8 8
+  store i64 9, ptr %length181, align 8
+  %aggregate_input_call182 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal179, ptr null)
+  br label %if.merge178
 
-if.merge184:                                      ; preds = %if.then183, %if.merge175
-  %array_element190 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 0
-  store i8 48, ptr %array_element190, align 1
-  %array_element191 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 1
-  store i8 98, ptr %array_element191, align 1
-  %array_element192 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 2
+if.merge178:                                      ; preds = %if.then177, %if.merge169
+  %array_element184 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 0
+  store i8 48, ptr %array_element184, align 1
+  %array_element185 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 1
+  store i8 98, ptr %array_element185, align 1
+  %array_element186 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 2
+  store i8 49, ptr %array_element186, align 1
+  %array_element187 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 3
+  store i8 49, ptr %array_element187, align 1
+  %array_element188 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 4
+  store i8 49, ptr %array_element188, align 1
+  %array_element189 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 5
+  store i8 49, ptr %array_element189, align 1
+  %array_element190 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 6
+  store i8 49, ptr %array_element190, align 1
+  %array_element191 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 7
+  store i8 49, ptr %array_element191, align 1
+  %array_element192 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 8
   store i8 49, ptr %array_element192, align 1
-  %array_element193 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 3
+  %array_element193 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 9
   store i8 49, ptr %array_element193, align 1
-  %array_element194 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 4
+  %array_element194 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 10
   store i8 49, ptr %array_element194, align 1
-  %array_element195 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 5
+  %array_element195 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 11
   store i8 49, ptr %array_element195, align 1
-  %array_element196 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 6
+  %array_element196 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 12
   store i8 49, ptr %array_element196, align 1
-  %array_element197 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 7
+  %array_element197 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 13
   store i8 49, ptr %array_element197, align 1
-  %array_element198 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 8
+  %array_element198 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 14
   store i8 49, ptr %array_element198, align 1
-  %array_element199 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 9
+  %array_element199 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 15
   store i8 49, ptr %array_element199, align 1
-  %array_element200 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 10
+  %array_element200 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 16
   store i8 49, ptr %array_element200, align 1
-  %array_element201 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 11
+  %array_element201 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 17
   store i8 49, ptr %array_element201, align 1
-  %array_element202 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 12
+  %array_element202 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 18
   store i8 49, ptr %array_element202, align 1
-  %array_element203 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 13
+  %array_element203 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 19
   store i8 49, ptr %array_element203, align 1
-  %array_element204 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 14
+  %array_element204 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 20
   store i8 49, ptr %array_element204, align 1
-  %array_element205 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 15
+  %array_element205 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 21
   store i8 49, ptr %array_element205, align 1
-  %array_element206 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 16
+  %array_element206 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 22
   store i8 49, ptr %array_element206, align 1
-  %array_element207 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 17
+  %array_element207 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 23
   store i8 49, ptr %array_element207, align 1
-  %array_element208 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 18
+  %array_element208 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 24
   store i8 49, ptr %array_element208, align 1
-  %array_element209 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 19
+  %array_element209 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 25
   store i8 49, ptr %array_element209, align 1
-  %array_element210 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 20
+  %array_element210 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 26
   store i8 49, ptr %array_element210, align 1
-  %array_element211 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 21
+  %array_element211 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 27
   store i8 49, ptr %array_element211, align 1
-  %array_element212 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 22
+  %array_element212 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 28
   store i8 49, ptr %array_element212, align 1
-  %array_element213 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 23
+  %array_element213 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 29
   store i8 49, ptr %array_element213, align 1
-  %array_element214 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 24
+  %array_element214 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 30
   store i8 49, ptr %array_element214, align 1
-  %array_element215 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 25
+  %array_element215 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 31
   store i8 49, ptr %array_element215, align 1
-  %array_element216 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 26
+  %array_element216 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 32
   store i8 49, ptr %array_element216, align 1
-  %array_element217 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 27
+  %array_element217 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 33
   store i8 49, ptr %array_element217, align 1
-  %array_element218 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 28
+  %array_element218 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 34
   store i8 49, ptr %array_element218, align 1
-  %array_element219 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 29
+  %array_element219 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 35
   store i8 49, ptr %array_element219, align 1
-  %array_element220 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 30
+  %array_element220 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 36
   store i8 49, ptr %array_element220, align 1
-  %array_element221 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 31
+  %array_element221 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 37
   store i8 49, ptr %array_element221, align 1
-  %array_element222 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 32
+  %array_element222 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 38
   store i8 49, ptr %array_element222, align 1
-  %array_element223 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 33
+  %array_element223 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 39
   store i8 49, ptr %array_element223, align 1
-  %array_element224 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 34
+  %array_element224 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 40
   store i8 49, ptr %array_element224, align 1
-  %array_element225 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 35
+  %array_element225 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 41
   store i8 49, ptr %array_element225, align 1
-  %array_element226 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 36
+  %array_element226 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 42
   store i8 49, ptr %array_element226, align 1
-  %array_element227 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 37
+  %array_element227 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 43
   store i8 49, ptr %array_element227, align 1
-  %array_element228 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 38
+  %array_element228 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 44
   store i8 49, ptr %array_element228, align 1
-  %array_element229 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 39
+  %array_element229 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 45
   store i8 49, ptr %array_element229, align 1
-  %array_element230 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 40
+  %array_element230 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 46
   store i8 49, ptr %array_element230, align 1
-  %array_element231 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 41
+  %array_element231 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 47
   store i8 49, ptr %array_element231, align 1
-  %array_element232 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 42
+  %array_element232 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 48
   store i8 49, ptr %array_element232, align 1
-  %array_element233 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 43
+  %array_element233 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 49
   store i8 49, ptr %array_element233, align 1
-  %array_element234 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 44
+  %array_element234 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 50
   store i8 49, ptr %array_element234, align 1
-  %array_element235 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 45
+  %array_element235 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 51
   store i8 49, ptr %array_element235, align 1
-  %array_element236 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 46
+  %array_element236 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 52
   store i8 49, ptr %array_element236, align 1
-  %array_element237 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 47
+  %array_element237 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 53
   store i8 49, ptr %array_element237, align 1
-  %array_element238 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 48
+  %array_element238 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 54
   store i8 49, ptr %array_element238, align 1
-  %array_element239 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 49
+  %array_element239 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 55
   store i8 49, ptr %array_element239, align 1
-  %array_element240 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 50
+  %array_element240 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 56
   store i8 49, ptr %array_element240, align 1
-  %array_element241 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 51
+  %array_element241 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 57
   store i8 49, ptr %array_element241, align 1
-  %array_element242 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 52
+  %array_element242 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 58
   store i8 49, ptr %array_element242, align 1
-  %array_element243 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 53
+  %array_element243 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 59
   store i8 49, ptr %array_element243, align 1
-  %array_element244 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 54
+  %array_element244 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 60
   store i8 49, ptr %array_element244, align 1
-  %array_element245 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 55
+  %array_element245 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 61
   store i8 49, ptr %array_element245, align 1
-  %array_element246 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 56
+  %array_element246 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 62
   store i8 49, ptr %array_element246, align 1
-  %array_element247 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 57
+  %array_element247 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 63
   store i8 49, ptr %array_element247, align 1
-  %array_element248 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 58
+  %array_element248 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 64
   store i8 49, ptr %array_element248, align 1
-  %array_element249 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 59
+  %array_element249 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 65
   store i8 49, ptr %array_element249, align 1
-  %array_element250 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 60
+  %array_element250 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 66
   store i8 49, ptr %array_element250, align 1
-  %array_element251 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 61
+  %array_element251 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 67
   store i8 49, ptr %array_element251, align 1
-  %array_element252 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 62
+  %array_element252 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 68
   store i8 49, ptr %array_element252, align 1
-  %array_element253 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 63
+  %array_element253 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 69
   store i8 49, ptr %array_element253, align 1
-  %array_element254 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 64
+  %array_element254 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 70
   store i8 49, ptr %array_element254, align 1
-  %array_element255 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 65
+  %array_element255 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 71
   store i8 49, ptr %array_element255, align 1
-  %array_element256 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 66
+  %array_element256 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 72
   store i8 49, ptr %array_element256, align 1
-  %array_element257 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 67
+  %array_element257 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 73
   store i8 49, ptr %array_element257, align 1
-  %array_element258 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 68
+  %array_element258 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 74
   store i8 49, ptr %array_element258, align 1
-  %array_element259 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 69
+  %array_element259 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 75
   store i8 49, ptr %array_element259, align 1
-  %array_element260 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 70
+  %array_element260 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 76
   store i8 49, ptr %array_element260, align 1
-  %array_element261 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 71
+  %array_element261 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 77
   store i8 49, ptr %array_element261, align 1
-  %array_element262 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 72
+  %array_element262 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 78
   store i8 49, ptr %array_element262, align 1
-  %array_element263 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 73
+  %array_element263 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 79
   store i8 49, ptr %array_element263, align 1
-  %array_element264 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 74
+  %array_element264 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 80
   store i8 49, ptr %array_element264, align 1
-  %array_element265 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 75
+  %array_element265 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 81
   store i8 49, ptr %array_element265, align 1
-  %array_element266 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 76
+  %array_element266 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 82
   store i8 49, ptr %array_element266, align 1
-  %array_element267 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 77
+  %array_element267 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 83
   store i8 49, ptr %array_element267, align 1
-  %array_element268 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 78
+  %array_element268 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 84
   store i8 49, ptr %array_element268, align 1
-  %array_element269 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 79
+  %array_element269 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 85
   store i8 49, ptr %array_element269, align 1
-  %array_element270 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 80
+  %array_element270 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 86
   store i8 49, ptr %array_element270, align 1
-  %array_element271 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 81
+  %array_element271 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 87
   store i8 49, ptr %array_element271, align 1
-  %array_element272 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 82
+  %array_element272 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 88
   store i8 49, ptr %array_element272, align 1
-  %array_element273 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 83
+  %array_element273 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 89
   store i8 49, ptr %array_element273, align 1
-  %array_element274 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 84
+  %array_element274 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 90
   store i8 49, ptr %array_element274, align 1
-  %array_element275 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 85
+  %array_element275 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 91
   store i8 49, ptr %array_element275, align 1
-  %array_element276 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 86
+  %array_element276 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 92
   store i8 49, ptr %array_element276, align 1
-  %array_element277 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 87
+  %array_element277 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 93
   store i8 49, ptr %array_element277, align 1
-  %array_element278 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 88
+  %array_element278 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 94
   store i8 49, ptr %array_element278, align 1
-  %array_element279 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 89
+  %array_element279 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 95
   store i8 49, ptr %array_element279, align 1
-  %array_element280 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 90
+  %array_element280 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 96
   store i8 49, ptr %array_element280, align 1
-  %array_element281 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 91
+  %array_element281 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 97
   store i8 49, ptr %array_element281, align 1
-  %array_element282 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 92
+  %array_element282 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 98
   store i8 49, ptr %array_element282, align 1
-  %array_element283 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 93
+  %array_element283 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 99
   store i8 49, ptr %array_element283, align 1
-  %array_element284 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 94
+  %array_element284 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 100
   store i8 49, ptr %array_element284, align 1
-  %array_element285 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 95
+  %array_element285 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 101
   store i8 49, ptr %array_element285, align 1
-  %array_element286 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 96
+  %array_element286 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 102
   store i8 49, ptr %array_element286, align 1
-  %array_element287 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 97
+  %array_element287 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 103
   store i8 49, ptr %array_element287, align 1
-  %array_element288 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 98
+  %array_element288 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 104
   store i8 49, ptr %array_element288, align 1
-  %array_element289 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 99
+  %array_element289 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 105
   store i8 49, ptr %array_element289, align 1
-  %array_element290 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 100
+  %array_element290 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 106
   store i8 49, ptr %array_element290, align 1
-  %array_element291 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 101
+  %array_element291 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 107
   store i8 49, ptr %array_element291, align 1
-  %array_element292 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 102
+  %array_element292 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 108
   store i8 49, ptr %array_element292, align 1
-  %array_element293 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 103
+  %array_element293 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 109
   store i8 49, ptr %array_element293, align 1
-  %array_element294 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 104
+  %array_element294 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 110
   store i8 49, ptr %array_element294, align 1
-  %array_element295 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 105
+  %array_element295 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 111
   store i8 49, ptr %array_element295, align 1
-  %array_element296 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 106
+  %array_element296 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 112
   store i8 49, ptr %array_element296, align 1
-  %array_element297 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 107
+  %array_element297 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 113
   store i8 49, ptr %array_element297, align 1
-  %array_element298 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 108
+  %array_element298 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 114
   store i8 49, ptr %array_element298, align 1
-  %array_element299 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 109
+  %array_element299 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 115
   store i8 49, ptr %array_element299, align 1
-  %array_element300 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 110
+  %array_element300 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 116
   store i8 49, ptr %array_element300, align 1
-  %array_element301 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 111
+  %array_element301 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 117
   store i8 49, ptr %array_element301, align 1
-  %array_element302 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 112
+  %array_element302 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 118
   store i8 49, ptr %array_element302, align 1
-  %array_element303 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 113
+  %array_element303 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 119
   store i8 49, ptr %array_element303, align 1
-  %array_element304 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 114
+  %array_element304 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 120
   store i8 49, ptr %array_element304, align 1
-  %array_element305 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 115
+  %array_element305 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 121
   store i8 49, ptr %array_element305, align 1
-  %array_element306 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 116
+  %array_element306 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 122
   store i8 49, ptr %array_element306, align 1
-  %array_element307 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 117
+  %array_element307 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 123
   store i8 49, ptr %array_element307, align 1
-  %array_element308 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 118
+  %array_element308 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 124
   store i8 49, ptr %array_element308, align 1
-  %array_element309 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 119
+  %array_element309 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 125
   store i8 49, ptr %array_element309, align 1
-  %array_element310 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 120
+  %array_element310 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 126
   store i8 49, ptr %array_element310, align 1
-  %array_element311 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 121
+  %array_element311 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 127
   store i8 49, ptr %array_element311, align 1
-  %array_element312 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 122
+  %array_element312 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 128
   store i8 49, ptr %array_element312, align 1
-  %array_element313 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 123
+  %array_element313 = getelementptr inbounds [130 x i8], ptr %array_literal183, i32 0, i32 129
   store i8 49, ptr %array_element313, align 1
-  %array_element314 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 124
-  store i8 49, ptr %array_element314, align 1
-  %array_element315 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 125
-  store i8 49, ptr %array_element315, align 1
-  %array_element316 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 126
-  store i8 49, ptr %array_element316, align 1
-  %array_element317 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 127
-  store i8 49, ptr %array_element317, align 1
-  %array_element318 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 128
-  store i8 49, ptr %array_element318, align 1
-  %array_element319 = getelementptr inbounds [130 x i8], ptr %array_literal189, i32 0, i32 129
-  store i8 49, ptr %array_element319, align 1
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657334, ptr align 1 %array_literal189, i32 130, i1 false)
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657334, ptr align 1 %array_literal183, i32 130, i1 false)
   store ptr null, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746134, align 4
-  store ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657334, ptr %assignment_value320, align 4
-  %assignment_value321 = load ptr, ptr %assignment_value320, align 4
-  store ptr %assignment_value321, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746134, align 4
+  store ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657334, ptr %assignment_value314, align 4
+  %assignment_value315 = load ptr, ptr %assignment_value314, align 4
+  store ptr %assignment_value315, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746134, align 4
   %data4 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746134, align 4
-  %data323 = getelementptr inbounds i8, ptr %struct_literal322, i8 0
-  store ptr %data4, ptr %data323, align 4
-  %length324 = getelementptr inbounds i8, ptr %struct_literal322, i8 8
-  store i64 130, ptr %length324, align 8
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787434, ptr align 1 %struct_literal322, i32 16, i1 false)
-  %call325 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787434)
-  store ptr %call325, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756534, align 4
+  %data317 = getelementptr inbounds i8, ptr %struct_literal316, i8 0
+  store ptr %data4, ptr %data317, align 4
+  %length318 = getelementptr inbounds i8, ptr %struct_literal316, i8 8
+  store i64 130, ptr %length318, align 8
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787434, ptr align 1 %struct_literal316, i32 16, i1 false)
+  %call319 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787434)
+  store ptr %call319, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756534, align 4
   %value4 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756534, align 4
-  %deref_is_null326 = icmp eq ptr %value4, null
-  br i1 %deref_is_null326, label %deref_null_panic327, label %deref_null_continue328
-
-deref_null_panic327:                              ; preds = %if.merge184
-  call void @__wosy_core_system_panic()
-  unreachable
-
-deref_null_continue328:                           ; preds = %if.merge184
-  %place329 = load i128, ptr %value4, align 16
-  store i128 %place329, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657234, align 16
+  call void @__wosy_std_check_non_null_address(ptr %value4)
+  %place320 = load i128, ptr %value4, align 16
+  store i128 %place320, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657234, align 16
   store i128 -1, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f657870656374656434, align 16
   %number4 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657234, align 16
   %expected4 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f657870656374656434, align 16
-  %eq330 = icmp eq i128 %number4, %expected4
-  br i1 %eq330, label %if.then331, label %if.merge332
+  %eq321 = icmp eq i128 %number4, %expected4
+  br i1 %eq321, label %if.then322, label %if.merge323
 
-if.then331:                                       ; preds = %deref_null_continue328
+if.then322:                                       ; preds = %if.merge178
+  %data325 = getelementptr inbounds i8, ptr %utf8_literal324, i8 0
+  store ptr @wosy_utf8_literal_7, ptr %data325, align 4
+  %length326 = getelementptr inbounds i8, ptr %utf8_literal324, i8 8
+  store i64 6, ptr %length326, align 8
+  %aggregate_input_call327 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal324, ptr null)
+  br label %if.merge323
+
+if.merge323:                                      ; preds = %if.then322, %if.merge178
+  %number4328 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657234, align 16
+  %expected4329 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f657870656374656434, align 16
+  %ne330 = icmp ne i128 %number4328, %expected4329
+  br i1 %ne330, label %if.then331, label %if.merge332
+
+if.then331:                                       ; preds = %if.merge323
   %data334 = getelementptr inbounds i8, ptr %utf8_literal333, i8 0
-  store ptr @wosy_utf8_literal_7, ptr %data334, align 4
+  store ptr @wosy_utf8_literal_8, ptr %data334, align 4
   %length335 = getelementptr inbounds i8, ptr %utf8_literal333, i8 8
-  store i64 6, ptr %length335, align 8
+  store i64 9, ptr %length335, align 8
   %aggregate_input_call336 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal333, ptr null)
   br label %if.merge332
 
-if.merge332:                                      ; preds = %if.then331, %deref_null_continue328
-  %number4337 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657234, align 16
-  %expected4338 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f657870656374656434, align 16
-  %ne339 = icmp ne i128 %number4337, %expected4338
-  br i1 %ne339, label %if.then340, label %if.merge341
-
-if.then340:                                       ; preds = %if.merge332
-  %data343 = getelementptr inbounds i8, ptr %utf8_literal342, i8 0
-  store ptr @wosy_utf8_literal_8, ptr %data343, align 4
-  %length344 = getelementptr inbounds i8, ptr %utf8_literal342, i8 8
-  store i64 9, ptr %length344, align 8
-  %aggregate_input_call345 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal342, ptr null)
-  br label %if.merge341
-
-if.merge341:                                      ; preds = %if.then340, %if.merge332
-  %array_element347 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 0
-  store i8 48, ptr %array_element347, align 1
-  %array_element348 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 1
-  store i8 111, ptr %array_element348, align 1
-  %array_element349 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 2
-  store i8 51, ptr %array_element349, align 1
-  %array_element350 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 3
+if.merge332:                                      ; preds = %if.then331, %if.merge323
+  %array_element338 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 0
+  store i8 48, ptr %array_element338, align 1
+  %array_element339 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 1
+  store i8 111, ptr %array_element339, align 1
+  %array_element340 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 2
+  store i8 51, ptr %array_element340, align 1
+  %array_element341 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 3
+  store i8 55, ptr %array_element341, align 1
+  %array_element342 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 4
+  store i8 55, ptr %array_element342, align 1
+  %array_element343 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 5
+  store i8 55, ptr %array_element343, align 1
+  %array_element344 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 6
+  store i8 55, ptr %array_element344, align 1
+  %array_element345 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 7
+  store i8 55, ptr %array_element345, align 1
+  %array_element346 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 8
+  store i8 55, ptr %array_element346, align 1
+  %array_element347 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 9
+  store i8 55, ptr %array_element347, align 1
+  %array_element348 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 10
+  store i8 55, ptr %array_element348, align 1
+  %array_element349 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 11
+  store i8 55, ptr %array_element349, align 1
+  %array_element350 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 12
   store i8 55, ptr %array_element350, align 1
-  %array_element351 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 4
+  %array_element351 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 13
   store i8 55, ptr %array_element351, align 1
-  %array_element352 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 5
+  %array_element352 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 14
   store i8 55, ptr %array_element352, align 1
-  %array_element353 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 6
+  %array_element353 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 15
   store i8 55, ptr %array_element353, align 1
-  %array_element354 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 7
+  %array_element354 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 16
   store i8 55, ptr %array_element354, align 1
-  %array_element355 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 8
+  %array_element355 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 17
   store i8 55, ptr %array_element355, align 1
-  %array_element356 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 9
+  %array_element356 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 18
   store i8 55, ptr %array_element356, align 1
-  %array_element357 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 10
+  %array_element357 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 19
   store i8 55, ptr %array_element357, align 1
-  %array_element358 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 11
+  %array_element358 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 20
   store i8 55, ptr %array_element358, align 1
-  %array_element359 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 12
+  %array_element359 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 21
   store i8 55, ptr %array_element359, align 1
-  %array_element360 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 13
+  %array_element360 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 22
   store i8 55, ptr %array_element360, align 1
-  %array_element361 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 14
+  %array_element361 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 23
   store i8 55, ptr %array_element361, align 1
-  %array_element362 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 15
+  %array_element362 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 24
   store i8 55, ptr %array_element362, align 1
-  %array_element363 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 16
+  %array_element363 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 25
   store i8 55, ptr %array_element363, align 1
-  %array_element364 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 17
+  %array_element364 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 26
   store i8 55, ptr %array_element364, align 1
-  %array_element365 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 18
+  %array_element365 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 27
   store i8 55, ptr %array_element365, align 1
-  %array_element366 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 19
+  %array_element366 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 28
   store i8 55, ptr %array_element366, align 1
-  %array_element367 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 20
+  %array_element367 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 29
   store i8 55, ptr %array_element367, align 1
-  %array_element368 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 21
+  %array_element368 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 30
   store i8 55, ptr %array_element368, align 1
-  %array_element369 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 22
+  %array_element369 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 31
   store i8 55, ptr %array_element369, align 1
-  %array_element370 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 23
+  %array_element370 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 32
   store i8 55, ptr %array_element370, align 1
-  %array_element371 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 24
+  %array_element371 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 33
   store i8 55, ptr %array_element371, align 1
-  %array_element372 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 25
+  %array_element372 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 34
   store i8 55, ptr %array_element372, align 1
-  %array_element373 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 26
+  %array_element373 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 35
   store i8 55, ptr %array_element373, align 1
-  %array_element374 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 27
+  %array_element374 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 36
   store i8 55, ptr %array_element374, align 1
-  %array_element375 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 28
+  %array_element375 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 37
   store i8 55, ptr %array_element375, align 1
-  %array_element376 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 29
+  %array_element376 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 38
   store i8 55, ptr %array_element376, align 1
-  %array_element377 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 30
+  %array_element377 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 39
   store i8 55, ptr %array_element377, align 1
-  %array_element378 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 31
+  %array_element378 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 40
   store i8 55, ptr %array_element378, align 1
-  %array_element379 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 32
+  %array_element379 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 41
   store i8 55, ptr %array_element379, align 1
-  %array_element380 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 33
+  %array_element380 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 42
   store i8 55, ptr %array_element380, align 1
-  %array_element381 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 34
+  %array_element381 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 43
   store i8 55, ptr %array_element381, align 1
-  %array_element382 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 35
+  %array_element382 = getelementptr inbounds [45 x i8], ptr %array_literal337, i32 0, i32 44
   store i8 55, ptr %array_element382, align 1
-  %array_element383 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 36
-  store i8 55, ptr %array_element383, align 1
-  %array_element384 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 37
-  store i8 55, ptr %array_element384, align 1
-  %array_element385 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 38
-  store i8 55, ptr %array_element385, align 1
-  %array_element386 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 39
-  store i8 55, ptr %array_element386, align 1
-  %array_element387 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 40
-  store i8 55, ptr %array_element387, align 1
-  %array_element388 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 41
-  store i8 55, ptr %array_element388, align 1
-  %array_element389 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 42
-  store i8 55, ptr %array_element389, align 1
-  %array_element390 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 43
-  store i8 55, ptr %array_element390, align 1
-  %array_element391 = getelementptr inbounds [45 x i8], ptr %array_literal346, i32 0, i32 44
-  store i8 55, ptr %array_element391, align 1
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657335, ptr align 1 %array_literal346, i32 45, i1 false)
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657335, ptr align 1 %array_literal337, i32 45, i1 false)
   store ptr null, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746135, align 4
-  store ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657335, ptr %assignment_value392, align 4
-  %assignment_value393 = load ptr, ptr %assignment_value392, align 4
-  store ptr %assignment_value393, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746135, align 4
+  store ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657335, ptr %assignment_value383, align 4
+  %assignment_value384 = load ptr, ptr %assignment_value383, align 4
+  store ptr %assignment_value384, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746135, align 4
   %data5 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746135, align 4
-  %data395 = getelementptr inbounds i8, ptr %struct_literal394, i8 0
-  store ptr %data5, ptr %data395, align 4
-  %length396 = getelementptr inbounds i8, ptr %struct_literal394, i8 8
-  store i64 45, ptr %length396, align 8
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787435, ptr align 1 %struct_literal394, i32 16, i1 false)
-  %call397 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787435)
-  store ptr %call397, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756535, align 4
+  %data386 = getelementptr inbounds i8, ptr %struct_literal385, i8 0
+  store ptr %data5, ptr %data386, align 4
+  %length387 = getelementptr inbounds i8, ptr %struct_literal385, i8 8
+  store i64 45, ptr %length387, align 8
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787435, ptr align 1 %struct_literal385, i32 16, i1 false)
+  %call388 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787435)
+  store ptr %call388, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756535, align 4
   %value5 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756535, align 4
-  %deref_is_null398 = icmp eq ptr %value5, null
-  br i1 %deref_is_null398, label %deref_null_panic399, label %deref_null_continue400
-
-deref_null_panic399:                              ; preds = %if.merge341
-  call void @__wosy_core_system_panic()
-  unreachable
-
-deref_null_continue400:                           ; preds = %if.merge341
-  %place401 = load i128, ptr %value5, align 16
-  store i128 %place401, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657235, align 16
+  call void @__wosy_std_check_non_null_address(ptr %value5)
+  %place389 = load i128, ptr %value5, align 16
+  store i128 %place389, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657235, align 16
   store i128 -1, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f657870656374656435, align 16
   %number5 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657235, align 16
   %expected5 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f657870656374656435, align 16
-  %eq402 = icmp eq i128 %number5, %expected5
-  br i1 %eq402, label %if.then403, label %if.merge404
+  %eq390 = icmp eq i128 %number5, %expected5
+  br i1 %eq390, label %if.then391, label %if.merge392
 
-if.then403:                                       ; preds = %deref_null_continue400
-  %data406 = getelementptr inbounds i8, ptr %utf8_literal405, i8 0
-  store ptr @wosy_utf8_literal_9, ptr %data406, align 4
-  %length407 = getelementptr inbounds i8, ptr %utf8_literal405, i8 8
-  store i64 6, ptr %length407, align 8
-  %aggregate_input_call408 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal405, ptr null)
-  br label %if.merge404
+if.then391:                                       ; preds = %if.merge332
+  %data394 = getelementptr inbounds i8, ptr %utf8_literal393, i8 0
+  store ptr @wosy_utf8_literal_9, ptr %data394, align 4
+  %length395 = getelementptr inbounds i8, ptr %utf8_literal393, i8 8
+  store i64 6, ptr %length395, align 8
+  %aggregate_input_call396 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal393, ptr null)
+  br label %if.merge392
 
-if.merge404:                                      ; preds = %if.then403, %deref_null_continue400
-  %number5409 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657235, align 16
-  %expected5410 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f657870656374656435, align 16
-  %ne411 = icmp ne i128 %number5409, %expected5410
-  br i1 %ne411, label %if.then412, label %if.merge413
+if.merge392:                                      ; preds = %if.then391, %if.merge332
+  %number5397 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657235, align 16
+  %expected5398 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f657870656374656435, align 16
+  %ne399 = icmp ne i128 %number5397, %expected5398
+  br i1 %ne399, label %if.then400, label %if.merge401
 
-if.then412:                                       ; preds = %if.merge404
-  %data415 = getelementptr inbounds i8, ptr %utf8_literal414, i8 0
-  store ptr @wosy_utf8_literal_10, ptr %data415, align 4
-  %length416 = getelementptr inbounds i8, ptr %utf8_literal414, i8 8
-  store i64 9, ptr %length416, align 8
-  %aggregate_input_call417 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal414, ptr null)
-  br label %if.merge413
+if.then400:                                       ; preds = %if.merge392
+  %data403 = getelementptr inbounds i8, ptr %utf8_literal402, i8 0
+  store ptr @wosy_utf8_literal_10, ptr %data403, align 4
+  %length404 = getelementptr inbounds i8, ptr %utf8_literal402, i8 8
+  store i64 9, ptr %length404, align 8
+  %aggregate_input_call405 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal402, ptr null)
+  br label %if.merge401
 
-if.merge413:                                      ; preds = %if.then412, %if.merge404
-  %array_element419 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 0
+if.merge401:                                      ; preds = %if.then400, %if.merge392
+  %array_element407 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 0
+  store i8 48, ptr %array_element407, align 1
+  %array_element408 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 1
+  store i8 120, ptr %array_element408, align 1
+  %array_element409 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 2
+  store i8 49, ptr %array_element409, align 1
+  %array_element410 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 3
+  store i8 48, ptr %array_element410, align 1
+  %array_element411 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 4
+  store i8 48, ptr %array_element411, align 1
+  %array_element412 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 5
+  store i8 48, ptr %array_element412, align 1
+  %array_element413 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 6
+  store i8 48, ptr %array_element413, align 1
+  %array_element414 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 7
+  store i8 48, ptr %array_element414, align 1
+  %array_element415 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 8
+  store i8 48, ptr %array_element415, align 1
+  %array_element416 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 9
+  store i8 48, ptr %array_element416, align 1
+  %array_element417 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 10
+  store i8 48, ptr %array_element417, align 1
+  %array_element418 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 11
+  store i8 48, ptr %array_element418, align 1
+  %array_element419 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 12
   store i8 48, ptr %array_element419, align 1
-  %array_element420 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 1
-  store i8 120, ptr %array_element420, align 1
-  %array_element421 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 2
-  store i8 49, ptr %array_element421, align 1
-  %array_element422 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 3
+  %array_element420 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 13
+  store i8 48, ptr %array_element420, align 1
+  %array_element421 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 14
+  store i8 48, ptr %array_element421, align 1
+  %array_element422 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 15
   store i8 48, ptr %array_element422, align 1
-  %array_element423 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 4
+  %array_element423 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 16
   store i8 48, ptr %array_element423, align 1
-  %array_element424 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 5
+  %array_element424 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 17
   store i8 48, ptr %array_element424, align 1
-  %array_element425 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 6
+  %array_element425 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 18
   store i8 48, ptr %array_element425, align 1
-  %array_element426 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 7
+  %array_element426 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 19
   store i8 48, ptr %array_element426, align 1
-  %array_element427 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 8
+  %array_element427 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 20
   store i8 48, ptr %array_element427, align 1
-  %array_element428 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 9
+  %array_element428 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 21
   store i8 48, ptr %array_element428, align 1
-  %array_element429 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 10
+  %array_element429 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 22
   store i8 48, ptr %array_element429, align 1
-  %array_element430 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 11
+  %array_element430 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 23
   store i8 48, ptr %array_element430, align 1
-  %array_element431 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 12
+  %array_element431 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 24
   store i8 48, ptr %array_element431, align 1
-  %array_element432 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 13
+  %array_element432 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 25
   store i8 48, ptr %array_element432, align 1
-  %array_element433 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 14
+  %array_element433 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 26
   store i8 48, ptr %array_element433, align 1
-  %array_element434 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 15
+  %array_element434 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 27
   store i8 48, ptr %array_element434, align 1
-  %array_element435 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 16
+  %array_element435 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 28
   store i8 48, ptr %array_element435, align 1
-  %array_element436 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 17
+  %array_element436 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 29
   store i8 48, ptr %array_element436, align 1
-  %array_element437 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 18
+  %array_element437 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 30
   store i8 48, ptr %array_element437, align 1
-  %array_element438 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 19
+  %array_element438 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 31
   store i8 48, ptr %array_element438, align 1
-  %array_element439 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 20
+  %array_element439 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 32
   store i8 48, ptr %array_element439, align 1
-  %array_element440 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 21
+  %array_element440 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 33
   store i8 48, ptr %array_element440, align 1
-  %array_element441 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 22
+  %array_element441 = getelementptr inbounds [35 x i8], ptr %array_literal406, i32 0, i32 34
   store i8 48, ptr %array_element441, align 1
-  %array_element442 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 23
-  store i8 48, ptr %array_element442, align 1
-  %array_element443 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 24
-  store i8 48, ptr %array_element443, align 1
-  %array_element444 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 25
-  store i8 48, ptr %array_element444, align 1
-  %array_element445 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 26
-  store i8 48, ptr %array_element445, align 1
-  %array_element446 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 27
-  store i8 48, ptr %array_element446, align 1
-  %array_element447 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 28
-  store i8 48, ptr %array_element447, align 1
-  %array_element448 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 29
-  store i8 48, ptr %array_element448, align 1
-  %array_element449 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 30
-  store i8 48, ptr %array_element449, align 1
-  %array_element450 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 31
-  store i8 48, ptr %array_element450, align 1
-  %array_element451 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 32
-  store i8 48, ptr %array_element451, align 1
-  %array_element452 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 33
-  store i8 48, ptr %array_element452, align 1
-  %array_element453 = getelementptr inbounds [35 x i8], ptr %array_literal418, i32 0, i32 34
-  store i8 48, ptr %array_element453, align 1
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657336, ptr align 1 %array_literal418, i32 35, i1 false)
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657336, ptr align 1 %array_literal406, i32 35, i1 false)
   store ptr null, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746136, align 4
-  store ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657336, ptr %assignment_value454, align 4
-  %assignment_value455 = load ptr, ptr %assignment_value454, align 4
-  store ptr %assignment_value455, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746136, align 4
+  store ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657336, ptr %assignment_value442, align 4
+  %assignment_value443 = load ptr, ptr %assignment_value442, align 4
+  store ptr %assignment_value443, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746136, align 4
   %data6 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746136, align 4
-  %data457 = getelementptr inbounds i8, ptr %struct_literal456, i8 0
-  store ptr %data6, ptr %data457, align 4
-  %length458 = getelementptr inbounds i8, ptr %struct_literal456, i8 8
-  store i64 35, ptr %length458, align 8
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787436, ptr align 1 %struct_literal456, i32 16, i1 false)
-  %call459 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787436)
-  store ptr %call459, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756536, align 4
+  %data445 = getelementptr inbounds i8, ptr %struct_literal444, i8 0
+  store ptr %data6, ptr %data445, align 4
+  %length446 = getelementptr inbounds i8, ptr %struct_literal444, i8 8
+  store i64 35, ptr %length446, align 8
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787436, ptr align 1 %struct_literal444, i32 16, i1 false)
+  %call447 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787436)
+  store ptr %call447, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756536, align 4
   %value6 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756536, align 4
-  %pointer_cmp460 = icmp eq ptr %value6, null
-  br i1 %pointer_cmp460, label %if.then461, label %if.merge462
+  %pointer_cmp448 = icmp eq ptr %value6, null
+  br i1 %pointer_cmp448, label %if.then449, label %if.merge450
 
-if.then461:                                       ; preds = %if.merge413
-  %data464 = getelementptr inbounds i8, ptr %utf8_literal463, i8 0
-  store ptr @wosy_utf8_literal_11, ptr %data464, align 4
-  %length465 = getelementptr inbounds i8, ptr %utf8_literal463, i8 8
-  store i64 5, ptr %length465, align 8
-  %aggregate_input_call466 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal463, ptr null)
-  br label %if.merge462
+if.then449:                                       ; preds = %if.merge401
+  %data452 = getelementptr inbounds i8, ptr %utf8_literal451, i8 0
+  store ptr @wosy_utf8_literal_11, ptr %data452, align 4
+  %length453 = getelementptr inbounds i8, ptr %utf8_literal451, i8 8
+  store i64 5, ptr %length453, align 8
+  %aggregate_input_call454 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal451, ptr null)
+  br label %if.merge450
 
-if.merge462:                                      ; preds = %if.then461, %if.merge413
-  %value6467 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756536, align 4
-  %pointer_cmp468 = icmp ne ptr %value6467, null
-  br i1 %pointer_cmp468, label %if.then469, label %if.merge470
+if.merge450:                                      ; preds = %if.then449, %if.merge401
+  %value6455 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756536, align 4
+  %pointer_cmp456 = icmp ne ptr %value6455, null
+  br i1 %pointer_cmp456, label %if.then457, label %if.merge458
 
-if.then469:                                       ; preds = %if.merge462
-  %data472 = getelementptr inbounds i8, ptr %utf8_literal471, i8 0
-  store ptr @wosy_utf8_literal_12, ptr %data472, align 4
-  %length473 = getelementptr inbounds i8, ptr %utf8_literal471, i8 8
-  store i64 11, ptr %length473, align 8
-  %aggregate_input_call474 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal471, ptr null)
-  br label %if.merge470
+if.then457:                                       ; preds = %if.merge450
+  %data460 = getelementptr inbounds i8, ptr %utf8_literal459, i8 0
+  store ptr @wosy_utf8_literal_12, ptr %data460, align 4
+  %length461 = getelementptr inbounds i8, ptr %utf8_literal459, i8 8
+  store i64 11, ptr %length461, align 8
+  %aggregate_input_call462 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal459, ptr null)
+  br label %if.merge458
 
-if.merge470:                                      ; preds = %if.then469, %if.merge462
-  %array_element476 = getelementptr inbounds [5 x i8], ptr %array_literal475, i32 0, i32 0
-  store i8 49, ptr %array_element476, align 1
-  %array_element477 = getelementptr inbounds [5 x i8], ptr %array_literal475, i32 0, i32 1
-  store i8 95, ptr %array_element477, align 1
-  %array_element478 = getelementptr inbounds [5 x i8], ptr %array_literal475, i32 0, i32 2
-  store i8 48, ptr %array_element478, align 1
-  %array_element479 = getelementptr inbounds [5 x i8], ptr %array_literal475, i32 0, i32 3
-  store i8 48, ptr %array_element479, align 1
-  %array_element480 = getelementptr inbounds [5 x i8], ptr %array_literal475, i32 0, i32 4
-  store i8 48, ptr %array_element480, align 1
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657337, ptr align 1 %array_literal475, i32 5, i1 false)
+if.merge458:                                      ; preds = %if.then457, %if.merge450
+  %array_element464 = getelementptr inbounds [5 x i8], ptr %array_literal463, i32 0, i32 0
+  store i8 49, ptr %array_element464, align 1
+  %array_element465 = getelementptr inbounds [5 x i8], ptr %array_literal463, i32 0, i32 1
+  store i8 95, ptr %array_element465, align 1
+  %array_element466 = getelementptr inbounds [5 x i8], ptr %array_literal463, i32 0, i32 2
+  store i8 48, ptr %array_element466, align 1
+  %array_element467 = getelementptr inbounds [5 x i8], ptr %array_literal463, i32 0, i32 3
+  store i8 48, ptr %array_element467, align 1
+  %array_element468 = getelementptr inbounds [5 x i8], ptr %array_literal463, i32 0, i32 4
+  store i8 48, ptr %array_element468, align 1
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657337, ptr align 1 %array_literal463, i32 5, i1 false)
   store ptr null, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746137, align 4
-  store ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657337, ptr %assignment_value481, align 4
-  %assignment_value482 = load ptr, ptr %assignment_value481, align 4
-  store ptr %assignment_value482, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746137, align 4
+  store ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657337, ptr %assignment_value469, align 4
+  %assignment_value470 = load ptr, ptr %assignment_value469, align 4
+  store ptr %assignment_value470, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746137, align 4
   %data7 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746137, align 4
-  %data484 = getelementptr inbounds i8, ptr %struct_literal483, i8 0
-  store ptr %data7, ptr %data484, align 4
-  %length485 = getelementptr inbounds i8, ptr %struct_literal483, i8 8
-  store i64 5, ptr %length485, align 8
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787437, ptr align 1 %struct_literal483, i32 16, i1 false)
-  %call486 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787437)
-  store ptr %call486, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756537, align 4
+  %data472 = getelementptr inbounds i8, ptr %struct_literal471, i8 0
+  store ptr %data7, ptr %data472, align 4
+  %length473 = getelementptr inbounds i8, ptr %struct_literal471, i8 8
+  store i64 5, ptr %length473, align 8
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787437, ptr align 1 %struct_literal471, i32 16, i1 false)
+  %call474 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787437)
+  store ptr %call474, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756537, align 4
   %value7 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756537, align 4
-  %deref_is_null487 = icmp eq ptr %value7, null
-  br i1 %deref_is_null487, label %deref_null_panic488, label %deref_null_continue489
-
-deref_null_panic488:                              ; preds = %if.merge470
-  call void @__wosy_core_system_panic()
-  unreachable
-
-deref_null_continue489:                           ; preds = %if.merge470
-  %place490 = load i128, ptr %value7, align 16
-  store i128 %place490, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657237, align 16
+  call void @__wosy_std_check_non_null_address(ptr %value7)
+  %place475 = load i128, ptr %value7, align 16
+  store i128 %place475, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657237, align 16
   %number7 = load i128, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6e756d62657237, align 16
-  %aggregate_original_base491 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f33313331__(i128 %number7, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6f757437)
-  %aggregate_input_call492 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6f757437, ptr %aggregate_original_base491)
-  %data494 = getelementptr inbounds i8, ptr %utf8_literal493, i8 0
-  store ptr @wosy_utf8_literal_13, ptr %data494, align 4
-  %length495 = getelementptr inbounds i8, ptr %utf8_literal493, i8 8
-  store i64 1, ptr %length495, align 8
-  %aggregate_input_call496 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal493, ptr null)
-  %array_element498 = getelementptr inbounds [2 x i8], ptr %array_literal497, i32 0, i32 0
-  store i8 49, ptr %array_element498, align 1
-  %array_element499 = getelementptr inbounds [2 x i8], ptr %array_literal497, i32 0, i32 1
-  store i8 95, ptr %array_element499, align 1
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657338, ptr align 1 %array_literal497, i32 2, i1 false)
+  %aggregate_original_base476 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f33313331__(i128 %number7, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6f757437)
+  %aggregate_input_call477 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6f757437, ptr %aggregate_original_base476)
+  %data479 = getelementptr inbounds i8, ptr %utf8_literal478, i8 0
+  store ptr @wosy_utf8_literal_13, ptr %data479, align 4
+  %length480 = getelementptr inbounds i8, ptr %utf8_literal478, i8 8
+  store i64 1, ptr %length480, align 8
+  %aggregate_input_call481 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal478, ptr null)
+  %array_element483 = getelementptr inbounds [2 x i8], ptr %array_literal482, i32 0, i32 0
+  store i8 49, ptr %array_element483, align 1
+  %array_element484 = getelementptr inbounds [2 x i8], ptr %array_literal482, i32 0, i32 1
+  store i8 95, ptr %array_element484, align 1
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657338, ptr align 1 %array_literal482, i32 2, i1 false)
   store ptr null, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746138, align 4
-  store ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657338, ptr %assignment_value500, align 4
-  %assignment_value501 = load ptr, ptr %assignment_value500, align 4
-  store ptr %assignment_value501, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746138, align 4
+  store ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657338, ptr %assignment_value485, align 4
+  %assignment_value486 = load ptr, ptr %assignment_value485, align 4
+  store ptr %assignment_value486, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746138, align 4
   %data8 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746138, align 4
-  %data503 = getelementptr inbounds i8, ptr %struct_literal502, i8 0
-  store ptr %data8, ptr %data503, align 4
-  %length504 = getelementptr inbounds i8, ptr %struct_literal502, i8 8
-  store i64 2, ptr %length504, align 8
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787438, ptr align 1 %struct_literal502, i32 16, i1 false)
-  %call505 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787438)
-  store ptr %call505, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756538, align 4
+  %data488 = getelementptr inbounds i8, ptr %struct_literal487, i8 0
+  store ptr %data8, ptr %data488, align 4
+  %length489 = getelementptr inbounds i8, ptr %struct_literal487, i8 8
+  store i64 2, ptr %length489, align 8
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787438, ptr align 1 %struct_literal487, i32 16, i1 false)
+  %call490 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787438)
+  store ptr %call490, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756538, align 4
   %value8 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756538, align 4
-  %pointer_cmp506 = icmp eq ptr %value8, null
-  br i1 %pointer_cmp506, label %if.then507, label %if.merge508
+  %pointer_cmp491 = icmp eq ptr %value8, null
+  br i1 %pointer_cmp491, label %if.then492, label %if.merge493
 
-if.then507:                                       ; preds = %deref_null_continue489
-  %data510 = getelementptr inbounds i8, ptr %utf8_literal509, i8 0
-  store ptr @wosy_utf8_literal_14, ptr %data510, align 4
-  %length511 = getelementptr inbounds i8, ptr %utf8_literal509, i8 8
-  store i64 5, ptr %length511, align 8
-  %aggregate_input_call512 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal509, ptr null)
-  br label %if.merge508
+if.then492:                                       ; preds = %if.merge458
+  %data495 = getelementptr inbounds i8, ptr %utf8_literal494, i8 0
+  store ptr @wosy_utf8_literal_14, ptr %data495, align 4
+  %length496 = getelementptr inbounds i8, ptr %utf8_literal494, i8 8
+  store i64 5, ptr %length496, align 8
+  %aggregate_input_call497 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal494, ptr null)
+  br label %if.merge493
 
-if.merge508:                                      ; preds = %if.then507, %deref_null_continue489
-  %value8513 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756538, align 4
-  %pointer_cmp514 = icmp ne ptr %value8513, null
-  br i1 %pointer_cmp514, label %if.then515, label %if.merge516
+if.merge493:                                      ; preds = %if.then492, %if.merge458
+  %value8498 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756538, align 4
+  %pointer_cmp499 = icmp ne ptr %value8498, null
+  br i1 %pointer_cmp499, label %if.then500, label %if.merge501
 
-if.then515:                                       ; preds = %if.merge508
-  %data518 = getelementptr inbounds i8, ptr %utf8_literal517, i8 0
-  store ptr @wosy_utf8_literal_15, ptr %data518, align 4
-  %length519 = getelementptr inbounds i8, ptr %utf8_literal517, i8 8
-  store i64 11, ptr %length519, align 8
-  %aggregate_input_call520 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal517, ptr null)
-  br label %if.merge516
+if.then500:                                       ; preds = %if.merge493
+  %data503 = getelementptr inbounds i8, ptr %utf8_literal502, i8 0
+  store ptr @wosy_utf8_literal_15, ptr %data503, align 4
+  %length504 = getelementptr inbounds i8, ptr %utf8_literal502, i8 8
+  store i64 11, ptr %length504, align 8
+  %aggregate_input_call505 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal502, ptr null)
+  br label %if.merge501
 
-if.merge516:                                      ; preds = %if.then515, %if.merge508
-  %array_element522 = getelementptr inbounds [2 x i8], ptr %array_literal521, i32 0, i32 0
-  store i8 95, ptr %array_element522, align 1
-  %array_element523 = getelementptr inbounds [2 x i8], ptr %array_literal521, i32 0, i32 1
-  store i8 49, ptr %array_element523, align 1
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657339, ptr align 1 %array_literal521, i32 2, i1 false)
+if.merge501:                                      ; preds = %if.then500, %if.merge493
+  %array_element507 = getelementptr inbounds [2 x i8], ptr %array_literal506, i32 0, i32 0
+  store i8 95, ptr %array_element507, align 1
+  %array_element508 = getelementptr inbounds [2 x i8], ptr %array_literal506, i32 0, i32 1
+  store i8 49, ptr %array_element508, align 1
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657339, ptr align 1 %array_literal506, i32 2, i1 false)
   store ptr null, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746139, align 4
-  store ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657339, ptr %assignment_value524, align 4
-  %assignment_value525 = load ptr, ptr %assignment_value524, align 4
-  store ptr %assignment_value525, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746139, align 4
+  store ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f627974657339, ptr %assignment_value509, align 4
+  %assignment_value510 = load ptr, ptr %assignment_value509, align 4
+  store ptr %assignment_value510, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746139, align 4
   %data9 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f6461746139, align 4
-  %data527 = getelementptr inbounds i8, ptr %struct_literal526, i8 0
-  store ptr %data9, ptr %data527, align 4
-  %length528 = getelementptr inbounds i8, ptr %struct_literal526, i8 8
-  store i64 2, ptr %length528, align 8
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787439, ptr align 1 %struct_literal526, i32 16, i1 false)
-  %call529 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787439)
-  store ptr %call529, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756539, align 4
+  %data512 = getelementptr inbounds i8, ptr %struct_literal511, i8 0
+  store ptr %data9, ptr %data512, align 4
+  %length513 = getelementptr inbounds i8, ptr %struct_literal511, i8 8
+  store i64 2, ptr %length513, align 8
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787439, ptr align 1 %struct_literal511, i32 16, i1 false)
+  %call514 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f7465787439)
+  store ptr %call514, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756539, align 4
   %value9 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756539, align 4
-  %pointer_cmp530 = icmp eq ptr %value9, null
-  br i1 %pointer_cmp530, label %if.then531, label %if.merge532
+  %pointer_cmp515 = icmp eq ptr %value9, null
+  br i1 %pointer_cmp515, label %if.then516, label %if.merge517
 
-if.then531:                                       ; preds = %if.merge516
-  %data534 = getelementptr inbounds i8, ptr %utf8_literal533, i8 0
-  store ptr @wosy_utf8_literal_16, ptr %data534, align 4
-  %length535 = getelementptr inbounds i8, ptr %utf8_literal533, i8 8
-  store i64 5, ptr %length535, align 8
-  %aggregate_input_call536 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal533, ptr null)
-  br label %if.merge532
+if.then516:                                       ; preds = %if.merge501
+  %data519 = getelementptr inbounds i8, ptr %utf8_literal518, i8 0
+  store ptr @wosy_utf8_literal_16, ptr %data519, align 4
+  %length520 = getelementptr inbounds i8, ptr %utf8_literal518, i8 8
+  store i64 5, ptr %length520, align 8
+  %aggregate_input_call521 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal518, ptr null)
+  br label %if.merge517
 
-if.merge532:                                      ; preds = %if.then531, %if.merge516
-  %value9537 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756539, align 4
-  %pointer_cmp538 = icmp ne ptr %value9537, null
-  br i1 %pointer_cmp538, label %if.then539, label %if.merge540
+if.merge517:                                      ; preds = %if.then516, %if.merge501
+  %value9522 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c756539, align 4
+  %pointer_cmp523 = icmp ne ptr %value9522, null
+  br i1 %pointer_cmp523, label %if.then524, label %if.merge525
 
-if.then539:                                       ; preds = %if.merge532
-  %data542 = getelementptr inbounds i8, ptr %utf8_literal541, i8 0
-  store ptr @wosy_utf8_literal_17, ptr %data542, align 4
-  %length543 = getelementptr inbounds i8, ptr %utf8_literal541, i8 8
-  store i64 11, ptr %length543, align 8
-  %aggregate_input_call544 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal541, ptr null)
-  br label %if.merge540
+if.then524:                                       ; preds = %if.merge517
+  %data527 = getelementptr inbounds i8, ptr %utf8_literal526, i8 0
+  store ptr @wosy_utf8_literal_17, ptr %data527, align 4
+  %length528 = getelementptr inbounds i8, ptr %utf8_literal526, i8 8
+  store i64 11, ptr %length528, align 8
+  %aggregate_input_call529 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal526, ptr null)
+  br label %if.merge525
 
-if.merge540:                                      ; preds = %if.then539, %if.merge532
-  %array_element546 = getelementptr inbounds [4 x i8], ptr %array_literal545, i32 0, i32 0
-  store i8 49, ptr %array_element546, align 1
-  %array_element547 = getelementptr inbounds [4 x i8], ptr %array_literal545, i32 0, i32 1
-  store i8 95, ptr %array_element547, align 1
-  %array_element548 = getelementptr inbounds [4 x i8], ptr %array_literal545, i32 0, i32 2
-  store i8 95, ptr %array_element548, align 1
-  %array_element549 = getelementptr inbounds [4 x i8], ptr %array_literal545, i32 0, i32 3
-  store i8 48, ptr %array_element549, align 1
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f62797465733130, ptr align 1 %array_literal545, i32 4, i1 false)
+if.merge525:                                      ; preds = %if.then524, %if.merge517
+  %array_element531 = getelementptr inbounds [4 x i8], ptr %array_literal530, i32 0, i32 0
+  store i8 49, ptr %array_element531, align 1
+  %array_element532 = getelementptr inbounds [4 x i8], ptr %array_literal530, i32 0, i32 1
+  store i8 95, ptr %array_element532, align 1
+  %array_element533 = getelementptr inbounds [4 x i8], ptr %array_literal530, i32 0, i32 2
+  store i8 95, ptr %array_element533, align 1
+  %array_element534 = getelementptr inbounds [4 x i8], ptr %array_literal530, i32 0, i32 3
+  store i8 48, ptr %array_element534, align 1
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f62797465733130, ptr align 1 %array_literal530, i32 4, i1 false)
   store ptr null, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f646174613130, align 4
-  store ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f62797465733130, ptr %assignment_value550, align 4
-  %assignment_value551 = load ptr, ptr %assignment_value550, align 4
-  store ptr %assignment_value551, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f646174613130, align 4
+  store ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f62797465733130, ptr %assignment_value535, align 4
+  %assignment_value536 = load ptr, ptr %assignment_value535, align 4
+  store ptr %assignment_value536, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f646174613130, align 4
   %data10 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f646174613130, align 4
-  %data553 = getelementptr inbounds i8, ptr %struct_literal552, i8 0
-  store ptr %data10, ptr %data553, align 4
-  %length554 = getelementptr inbounds i8, ptr %struct_literal552, i8 8
-  store i64 4, ptr %length554, align 8
-  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f746578743130, ptr align 1 %struct_literal552, i32 16, i1 false)
-  %call555 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f746578743130)
-  store ptr %call555, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c75653130, align 4
+  %data538 = getelementptr inbounds i8, ptr %struct_literal537, i8 0
+  store ptr %data10, ptr %data538, align 4
+  %length539 = getelementptr inbounds i8, ptr %struct_literal537, i8 8
+  store i64 4, ptr %length539, align 8
+  call void @llvm.memmove.p0.p0.i32(ptr align 1 @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f746578743130, ptr align 1 %struct_literal537, i32 16, i1 false)
+  %call540 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f746578743130)
+  store ptr %call540, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c75653130, align 4
   %value10 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c75653130, align 4
-  %pointer_cmp556 = icmp eq ptr %value10, null
-  br i1 %pointer_cmp556, label %if.then557, label %if.merge558
+  %pointer_cmp541 = icmp eq ptr %value10, null
+  br i1 %pointer_cmp541, label %if.then542, label %if.merge543
 
-if.then557:                                       ; preds = %if.merge540
-  %data560 = getelementptr inbounds i8, ptr %utf8_literal559, i8 0
-  store ptr @wosy_utf8_literal_18, ptr %data560, align 4
-  %length561 = getelementptr inbounds i8, ptr %utf8_literal559, i8 8
-  store i64 5, ptr %length561, align 8
-  %aggregate_input_call562 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal559, ptr null)
-  br label %if.merge558
+if.then542:                                       ; preds = %if.merge525
+  %data545 = getelementptr inbounds i8, ptr %utf8_literal544, i8 0
+  store ptr @wosy_utf8_literal_18, ptr %data545, align 4
+  %length546 = getelementptr inbounds i8, ptr %utf8_literal544, i8 8
+  store i64 5, ptr %length546, align 8
+  %aggregate_input_call547 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal544, ptr null)
+  br label %if.merge543
 
-if.merge558:                                      ; preds = %if.then557, %if.merge540
-  %value10563 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c75653130, align 4
-  %pointer_cmp564 = icmp ne ptr %value10563, null
-  br i1 %pointer_cmp564, label %if.then565, label %if.merge566
+if.merge543:                                      ; preds = %if.then542, %if.merge525
+  %value10548 = load ptr, ptr @wosy_fn__753132385f6c696263616c6c__7372632f6d61696e2e77__64373263303165386235323032646438366232663538386637623638356666316130626661336661353131643362616231633931633365386635306537326363__676c6f62616c5f76616c75653130, align 4
+  %pointer_cmp549 = icmp ne ptr %value10548, null
+  br i1 %pointer_cmp549, label %if.then550, label %if.merge551
 
-if.then565:                                       ; preds = %if.merge558
-  %data568 = getelementptr inbounds i8, ptr %utf8_literal567, i8 0
-  store ptr @wosy_utf8_literal_19, ptr %data568, align 4
-  %length569 = getelementptr inbounds i8, ptr %utf8_literal567, i8 8
-  store i64 11, ptr %length569, align 8
-  %aggregate_input_call570 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal567, ptr null)
-  br label %if.merge566
+if.then550:                                       ; preds = %if.merge543
+  %data553 = getelementptr inbounds i8, ptr %utf8_literal552, i8 0
+  store ptr @wosy_utf8_literal_19, ptr %data553, align 4
+  %length554 = getelementptr inbounds i8, ptr %utf8_literal552, i8 8
+  store i64 11, ptr %length554, align 8
+  %aggregate_input_call555 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal552, ptr null)
+  br label %if.merge551
 
-if.merge566:                                      ; preds = %if.then565, %if.merge558
+if.merge551:                                      ; preds = %if.then550, %if.merge543
   call void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__65786974(i32 0)
   ret i32 0
 }
@@ -13376,7 +13292,8 @@ declare ptr @__wosy_core_alloc(i64, i64)
 
 declare void @__wosy_core_free(ptr)
 
-declare void @__wosy_core_system_panic()
+; Function Attrs: noreturn
+declare void @__wosy_core_system_panic() #2
 
 declare ptr @__wosy_core_alloc.1(i64, i64)
 
@@ -13570,77 +13487,22 @@ declare void @__wosy_core_free.95(ptr)
 
 declare void @__wosy_core_system_panic.96()
 
-declare ptr @__wosy_core_alloc.97(i64, i64)
+define internal void @__wosy_std_check_non_null_address(ptr %address) {
+entry:
+  %address1 = alloca ptr, align 4
+  store ptr %address, ptr %address1, align 4
+  %address2 = load ptr, ptr %address1, align 4
+  %pointer_cmp = icmp eq ptr %address2, null
+  br i1 %pointer_cmp, label %if.then, label %if.merge
 
-declare void @__wosy_core_free.98(ptr)
+if.then:                                          ; preds = %entry
+  call void @__wosy_core_system_panic()
+  br label %if.merge
 
-declare void @__wosy_core_system_panic.99()
-
-declare ptr @__wosy_core_alloc.100(i64, i64)
-
-declare void @__wosy_core_free.101(ptr)
-
-declare void @__wosy_core_system_panic.102()
-
-declare ptr @__wosy_core_alloc.103(i64, i64)
-
-declare void @__wosy_core_free.104(ptr)
-
-declare void @__wosy_core_system_panic.105()
-
-declare ptr @__wosy_core_alloc.106(i64, i64)
-
-declare void @__wosy_core_free.107(ptr)
-
-declare void @__wosy_core_system_panic.108()
-
-declare ptr @__wosy_core_alloc.109(i64, i64)
-
-declare void @__wosy_core_free.110(ptr)
-
-declare void @__wosy_core_system_panic.111()
-
-declare ptr @__wosy_core_alloc.112(i64, i64)
-
-declare void @__wosy_core_free.113(ptr)
-
-declare void @__wosy_core_system_panic.114()
-
-declare ptr @__wosy_core_alloc.115(i64, i64)
-
-declare void @__wosy_core_free.116(ptr)
-
-declare void @__wosy_core_system_panic.117()
-
-declare ptr @__wosy_core_alloc.118(i64, i64)
-
-declare void @__wosy_core_free.119(ptr)
-
-declare void @__wosy_core_system_panic.120()
-
-declare ptr @__wosy_core_alloc.121(i64, i64)
-
-declare void @__wosy_core_free.122(ptr)
-
-declare void @__wosy_core_system_panic.123()
-
-declare ptr @__wosy_core_alloc.124(i64, i64)
-
-declare void @__wosy_core_free.125(ptr)
-
-declare void @__wosy_core_system_panic.126()
-
-declare ptr @__wosy_core_alloc.127(i64, i64)
-
-declare void @__wosy_core_free.128(ptr)
-
-declare void @__wosy_core_system_panic.129()
-
-declare ptr @__wosy_core_alloc.130(i64, i64)
-
-declare void @__wosy_core_free.131(ptr)
-
-declare void @__wosy_core_system_panic.132()
+if.merge:                                         ; preds = %if.then, %entry
+  ret void
+}
 
 attributes #0 = { "target-features"="+bulk-memory" }
 attributes #1 = { nocallback nofree nounwind willreturn memory(argmem: readwrite) }
+attributes #2 = { noreturn }

@@ -14,7 +14,7 @@ This script:
        the cast results land in the bound `shared` (`*u8`) and `writer`
        (`*!u8`) slots with plain `store ptr` lines and no conversion
        instruction (no pointer-to-integer round trip or bitcast);
-     - every bound checked use keeps its null guard (`deref_null`
+     - every bound checked use keeps its null guard (`call void @__wosy_std_check_non_null_address`
        sites present for the shared read, the exclusive reads, and the
        exclusive writes).
 2. Copies the partition verbatim to `partition.normalized.ll` for the
@@ -66,7 +66,7 @@ def main():
         failures.append("missing pass-through store into the shared assertion")
     if not re.search(r"(?m)^  (%storage\d+) = load ptr, ptr %storage,.*\n  store ptr \1, ptr %writer,", body):
         failures.append("missing pass-through store into the exclusive assertion")
-    guards = re.findall(r"deref_null", body)
+    guards = re.findall(r"call void @__wosy_std_check_non_null_address", body)
     if not guards:
         failures.append("missing null guards on the bound checked uses")
     if re.search(r"\b(?:bitcast|inttoptr|ptrtoint)\b", body):
