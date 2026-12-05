@@ -204,3 +204,17 @@ source = "project/src/indexed_childresult_released_early.w"
 command = ["wosy", "build", "app"]
 exit = 1
 stderr_contains = ["B0003", "indexed child release must identify one live backing with no remaining borrow", "src/main.w"]
+
+[[assert]]
+source = "project/src/owning_record_reinstall_local_choice.w"
+command = ["wosy", "run", "app"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/owning_record_reinstall_local_choice_moved_invalid.w"
+command = ["wosy", "build", "app"]
+exit = 1
+stderr_contains = ["B0003", "read or move of unavailable place", "src/main.w"]
