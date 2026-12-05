@@ -2260,7 +2260,19 @@ fn ordinary_cli_typed_project_reuses_partition_with_import_in_final_artifact() {
     let previous = fs::read_to_string(&main).unwrap();
     fs::write(root.join("library.w"), "%%start\nu32 constant = 14;\n%%end\n").unwrap();
     fs::write(&main, previous.replace("%%start\n", "%%start\nlib = namespace app \"library.w\";\n")
-        .replace("u32 tied = first ^ second;", "u32 tied = first ^ second ^ lib.constant ^ 14;")).unwrap();
+        .replace("u32 tied = first ^ second;", "u32 tied = first ^ second ^ lib.constant ^ 14;")
+        .replace("%%end", "u32() probe_first = fn { first };\nu32() probe_second = fn { second };\nu32() probe_tied = fn { tied };\n%%end")).unwrap();
+    // Observe values through compiler-owned public Wasm wrappers. The
+    // project backend does not expose source-local LLVM global names.
+    let manifest = root.join("wosy.toml");
+    let configured = fs::read_to_string(&manifest).unwrap().replace("artifact-build-ordered", "artifact-build-footprint");
+    fs::write(&manifest, configured + r#"
+[targets.app.artifacts.main.profiles.dev.exports]
+read_first = "probe_first"
+read_second = "probe_second"
+read_tied = "probe_tied"
+"#).unwrap();
+    fs::write(root.join("expected-exports.json"), r#"[["read_first",14],["read_second",10],["read_tied",4]]"#).unwrap();
     let cold = typed_aggregate_success(root, "build");
     assert!(String::from_utf8_lossy(&cold.stderr).contains("compiled compiler LLVM after executing current comptime"));
     typed_aggregate_success(root, "run");
@@ -2274,6 +2286,7 @@ fn ordinary_cli_typed_project_reuses_partition_with_import_in_final_artifact() {
     typed_aggregate_success(root, "run");
     assert_eq!(selected().manifest().identity.llvm_input_identity, previous.manifest().identity.llvm_input_identity);
     assert_eq!(fs::read(root.join("evaluator-order")).unwrap(), b"[14,10]\n[14,10]\n");
+    assert_eq!(fs::read(root.join("footprint-final-builds")).unwrap(), b"build\nbuild\n");
 }
 
 #[cfg(target_os = "linux")]
