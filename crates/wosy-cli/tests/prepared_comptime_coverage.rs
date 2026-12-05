@@ -1670,6 +1670,15 @@ u32 different = solve(7, 13);
     let refreshed = chosen();
     assert_ne!(signed.manifest_path(), refreshed.manifest_path());
     assert_eq!(signed.manifest().identity.llvm_input_identity, refreshed.manifest().identity.llvm_input_identity);
+
+    let pointer = generation_store.join("artifact-manifest.json");
+    let malformed = b"{ not a manifest";
+    fs::write(&pointer, malformed).unwrap();
+    let refused = command("build");
+    assert!(!refused.status.success(), "corrupt selection must not be replaced as an ordinary cache miss");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("cannot read retained compiler generation"), "{stderr}");
+    assert_eq!(fs::read(pointer).unwrap(), malformed);
 }
 
 #[cfg(target_os = "linux")]

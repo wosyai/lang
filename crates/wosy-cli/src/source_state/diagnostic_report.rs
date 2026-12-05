@@ -722,6 +722,19 @@ fn bind_builder_inputs(
 }
 
 #[cfg(target_os = "linux")]
+fn open_optional_compiler_generation(
+    selection: std::io::Result<Option<wosy_project::SelectedArtifactGeneration>>,
+) -> Result<Option<wosy_project::SelectedArtifactGeneration>> {
+    match selection {
+        // Cold projects may not have a generation store. The reader maps a
+        // broken pointer/generation relationship to an error, not NotFound.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("cannot read retained compiler generation: {error}").into()),
+        Ok(selection) => Ok(selection),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn prepare_comptime_builder_inputs(
     source: AcknowledgedSourceGeneration, observed: Option<ObservedBuilderBasis>, target: &str, profile: &str,
     output: &Path, observation: wosy_project::ArtifactComptimeObservation,
@@ -767,31 +780,37 @@ fn prepare_comptime_builder_inputs(
         })
     };
 
-    let retained = key.and_then(|key| {
-        let selected = wosy_project::SelectedArtifactGeneration::open(&output.join("incremental")).ok().flatten()?;
+    let retained = (|| -> Result<Option<_>> {
+        let Some(key) = key else { return Ok(None); };
+        let Some(selected) = open_optional_compiler_generation(
+            wosy_project::SelectedArtifactGeneration::open(&output.join("incremental")),
+        )? else { return Ok(None); };
         let manifest = selected.manifest();
-        if manifest.source_observations != inputs.manifest.source_observations { return None; }
+        if manifest.source_observations != inputs.manifest.source_observations { return Ok(None); }
         let mut previous = manifest.identity.clone();
         let mut expected = inputs.manifest.identity.clone();
-        let (prior, current) = (manifest.comptime.as_ref()?, inputs.manifest.comptime.as_ref()?);
-        if revalidated_artifact_compiler_identity(manifest, target, profile).ok()? != previous.compiler_identity {
-            return None;
+        let (Some(prior), Some(current)) = (manifest.comptime.as_ref(), inputs.manifest.comptime.as_ref())
+            else { return Ok(None); };
+        if revalidated_artifact_compiler_identity(manifest, target, profile).ok().as_ref()
+            != Some(&previous.compiler_identity)
+        {
+            return Ok(None);
         }
         previous.compiler_identity = expected_artifact_compiler_identity(Some(prior));
         if independent.is_some() {
             if prior.site != current.site || prior.watches != current.watches || prior.additional_sites != current.additional_sites {
-                return None;
+                return Ok(None);
             }
             previous.configuration_identity.clear();
             expected.configuration_identity.clear();
         } else if prior.semantic_observation() != current.semantic_observation() {
-            return None;
+            return Ok(None);
         }
         expected.llvm_input_identity.clone_from(&previous.llvm_input_identity);
-        if previous != expected { return None; }
-        let bytes = selected.retained_compiler_partition(&key).ok().flatten()?;
-        Some((bytes, expected.llvm_input_identity))
-    });
+        if previous != expected { return Ok(None); }
+        let bytes = selected.retained_compiler_partition(&key)?;
+        Ok(bytes.map(|bytes| (bytes, expected.llvm_input_identity)))
+    })()?;
     if !ready.is_live() { return Ok(None); }
     let ready_observations = ready.take_observed_evaluators();
     let reused = retained.is_some();
@@ -948,26 +967,34 @@ impl SqliteSourceState {
             )).ok()?;
             Some(hash.finalize())
         });
-        let retained = key.and_then(|key| {
+        let retained = (|| -> Result<Option<_>> {
+            let Some(key) = key else { return Ok(None); };
             let store = output.join("incremental");
-            let admit = |selected: wosy_project::SelectedArtifactGeneration| {
+            let admit = |selected: wosy_project::SelectedArtifactGeneration| -> Result<Option<_>> {
                 let previous = selected.manifest();
-                if previous.comptime.as_ref()?.semantic_observation() != observation.semantic_observation() {
-                    return None;
+                let Some(prior) = previous.comptime.as_ref() else { return Ok(None); };
+                if prior.semantic_observation() != observation.semantic_observation() {
+                    return Ok(None);
                 }
-                if crate::artifact_inputs::revalidated_artifact_compiler_identity(previous, target, profile).ok()?
-                    != previous.identity.compiler_identity
-                {
-                    return None;
-                }
-                let bytes = selected.retained_compiler_partition(&key).ok().flatten()?;
-                (wosy_daemon::current_compiler_runtime_fingerprint() == compiler_runtime)
-                    .then_some((bytes, previous.identity.llvm_input_identity.clone()))
+                if crate::artifact_inputs::revalidated_artifact_compiler_identity(previous, target, profile)
+                    .ok().as_ref() != Some(&previous.identity.compiler_identity)
+                { return Ok(None); }
+                let Some(bytes) = selected.retained_compiler_partition(&key)? else { return Ok(None); };
+                Ok((wosy_daemon::current_compiler_runtime_fingerprint() == compiler_runtime)
+                    .then_some((bytes, previous.identity.llvm_input_identity.clone())))
             };
-            wosy_project::SelectedArtifactGeneration::open(&store).ok().flatten().and_then(&admit)
-                .or_else(|| wosy_project::SelectedArtifactGeneration::open_compiler_history(&store, &key)
-                    .ok().flatten().and_then(admit))
-        });
+            if let Some(selected) = open_optional_compiler_generation(
+                wosy_project::SelectedArtifactGeneration::open(&store),
+            )? && let Some(previous) = admit(selected)? {
+                return Ok(Some(previous));
+            }
+            match open_optional_compiler_generation(
+                wosy_project::SelectedArtifactGeneration::open_compiler_history(&store, &key),
+            )? {
+                Some(selected) => admit(selected),
+                None => Ok(None),
+            }
+        })()?;
         let reused = retained.is_some();
         let (partition, digest) = if let Some(partition) = retained {
             partition
