@@ -1539,7 +1539,7 @@ fn check_independent_linked_read(
             citation_only: false, named_pair: false, named_mixed_pair: false, named_pair_work: 0 },
         symbolic_module: target.0,
     };
-    let result = symbolic.run_call_cursor::<false>(body, &module.source, cursor, None,
+    let result = symbolic.run_call_cursor::<false>(body, &module.source, cursor, None, None,
         Some(OrderedCallCollection::new(&owner, None)), None, &[])?;
     if !matches!(result, ActualCallResult::Unit | ActualCallResult::EmptyUnit) {
         return Err(ProjectCheck::Unsupported);
@@ -1823,7 +1823,7 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
             if !Proof::ENABLED && body.structure.checker_has_bool_contextual_declaration {
                 cursor.allow_symbolic_contextual_bool();
             }
-            symbolic.run_call_cursor::<false>(body, &module.source, cursor, None, Some(collection), None, &[])?;
+            symbolic.run_call_cursor::<false>(body, &module.source, cursor, None, None, Some(collection), None, &[])?;
             active |= symbolic.had_obligations;
             continue;
         }
@@ -5140,6 +5140,7 @@ struct ExactCallActivation<'a> {
     cursor: ExactCallCursor<'a>,
     entry: Option<BigInt>,
     followed_self_edge: bool,
+    pure_unit_entry: Option<Box<[BigInt]>>,
     #[cfg(feature = "internal-checker")]
     callback_route: Option<Rc<PreparedCallbackRoute>>,
     #[cfg(feature = "internal-checker")]
@@ -5155,6 +5156,26 @@ struct ExactCallActivation<'a> {
     #[cfg(feature = "internal-checker")]
     verified_contextual_result: Option<(BigInt, BigInt)>,
     target: Option<((usize, usize), bool, ExactCallEffect<'a>, Option<usize>)>,
+}
+
+enum PreparedExactChild<'a> {
+    Enter(ExactCallActivation<'a>),
+    #[cfg(feature = "internal-checker")]
+    ProvenUnitNonreturn,
+}
+
+#[cfg(feature = "internal-checker")]
+fn pure_exact_unit_inputs(body: &FunctionCallSites, exact: &[&BigInt]) -> Option<Box<[BigInt]>> {
+    if !closed_actual_unit_history_frame(body) || !body.assignments.is_empty()
+        || body.structure.has_ordinary_contextual_places()
+        || !body.structure.module_storage_uses.is_empty()
+        || !body.callable_escapes.is_empty()
+        || body.boundary.parameters.len() != exact.len()
+        || !body.boundary.parameters.iter().zip(exact).all(|(slot, value)|
+            is_integer_type(&slot.ty) && integer_literal_fits_type(value,&slot.ty)) {
+        return None;
+    }
+    Some(exact.iter().map(|value|(*value).clone()).collect())
 }
 
 struct CheckedCalls<'a, Observer, const ACTUAL_STARTUP: bool = true> {
@@ -6172,7 +6193,13 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             cursor.restrict_returning_writes_to_direct_locals();
         }
         let entry = if traced_rank { exact.first().copied() } else { self.exact_self_entry(Some(exact)) }.cloned();
-        self.run_call_cursor::<NAMED>(body, source, cursor, entry, collection, named_root, forwarded)
+        #[cfg(feature = "internal-checker")]
+        let pure_unit_entry = if ACTUAL_STARTUP && !NAMED && *expected == ScalarType::Unit {
+            pure_exact_unit_inputs(body,exact)
+        } else { None };
+        #[cfg(not(feature = "internal-checker"))]
+        let pure_unit_entry = None;
+        self.run_call_cursor::<NAMED>(body, source, cursor, entry, pure_unit_entry, collection, named_root, forwarded)
     }
 
     #[cfg(feature = "internal-checker")]
@@ -6183,7 +6210,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
 
     fn run_call_cursor<const NAMED: bool>(
         &mut self, body: &'project FunctionCallSites, source: &'project SourceIdentity,
-        #[allow(unused_mut)] mut cursor: ExactCallCursor<'project>, entry: Option<BigInt>, collection: Option<OrderedCallCollection<'_, '_>>,
+        #[allow(unused_mut)] mut cursor: ExactCallCursor<'project>, entry: Option<BigInt>, pure_unit_entry: Option<Box<[BigInt]>>, collection: Option<OrderedCallCollection<'_, '_>>,
         named_root: Option<NamedStackRoot>,
         #[cfg_attr(not(feature = "internal-checker"), allow(unused_variables))] forwarded: &[ByteSpan],
     ) -> Result<ActualCallResult, ProjectCheck> {
@@ -6221,7 +6248,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             cursor.track_startup_path(source, Rc::clone(&trace), exact_bool).ok_or(ProjectCheck::Unsupported)?;
             Some((at, trace, exact_bool))
         } else { None };
-        let mut frames = vec![ExactCallActivation { body, source, cursor, entry, followed_self_edge: false,
+        let mut frames = vec![ExactCallActivation { body, source, cursor, entry, followed_self_edge: false, pure_unit_entry,
             #[cfg(feature = "internal-checker")]
             callback_route: None,
             #[cfg(feature = "internal-checker")]
@@ -6303,7 +6330,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 }
                 _ => None,
             };
-            let frame = frames.last_mut().ok_or(ProjectCheck::Unsupported)?;
+            let (frame, ancestors) = frames.split_last_mut().ok_or(ProjectCheck::Unsupported)?;
             #[cfg(feature = "internal-checker")]
             let ordinary_named = NAMED && frame.named_nested_scalars;
             #[cfg(not(feature = "internal-checker"))]
@@ -6421,7 +6448,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                         #[cfg(test)]
                         LINKED_FIXED_READ_ACTIVATIONS.with(|count| count.set(count.get() + 1));
                         frames.push(ExactCallActivation {
-                            body: callee, source: &owner.source, cursor, entry: None, followed_self_edge: false,
+                            body: callee, source: &owner.source, cursor, entry: None, followed_self_edge: false, pure_unit_entry: None,
                             callback_route: None, named_site: None, named_nested_scalars: false, plain_unit_frame: trace.is_some(),
                             contextual_origin: None, contextual_explicit: None, verified_contextual_result: None,
                             target: Some((target, true, call, Some(axis))),
@@ -6521,7 +6548,20 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                         }
                     }
                     #[allow(unused_mut)]
-                    let mut child = self.prepare_exact_child::<NAMED>(frame, call, active_collection, routed_unit)?;
+                    let mut child = match self.prepare_exact_child::<NAMED>(frame, ancestors, call, active_collection, routed_unit)? {
+                        PreparedExactChild::Enter(child) => child,
+                        #[cfg(feature = "internal-checker")]
+                        PreparedExactChild::ProvenUnitNonreturn => {
+                            if let Some(trace) = active_collection.and_then(|ordered|ordered.failures.borrow().startup_search.clone()) {
+                                let span = frame.body.occurrences.get(call.occurrence().0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
+                                trace.borrow_mut().append(failure_search::PathStep::Call(
+                                    wosy_syntax::SourceSpan::new(frame.source.clone(),span))).ok_or(ProjectCheck::Unsupported)?;
+                            }
+                            // No return or following instruction can occur.
+                            frame.cursor.resume(call,None,ActualCallResult::EmptyUnit).ok_or(ProjectCheck::Unsupported)?;
+                            continue;
+                        }
+                    };
                     #[cfg(feature = "internal-checker")]
                     if let Some(trace) = active_collection.and_then(|ordered| ordered.failures.borrow().startup_search.clone()) {
                         let traced_rank = trace.borrow().ranked_target;
@@ -6875,17 +6915,19 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         for &relay in &route.relays {self.active.insert(relay); self.note_reached(relay);}
         self.active.insert(callback);
         Ok(Some(ExactCallActivation {
-            body,source,cursor,entry:None,followed_self_edge:false,callback_route:Some(route),named_site:None,
+            body,source,cursor,entry:None,followed_self_edge:false,pure_unit_entry:None,callback_route:Some(route),named_site:None,
             named_nested_scalars:false,plain_unit_frame:trace.is_some(),contextual_origin:None,contextual_explicit:None,
             verified_contextual_result:None,target:Some((callback,true,ExactCallEffect::Unit(site),None)),
         }))
     }
 
     fn prepare_exact_child<const NAMED: bool>(
-        &mut self, parent: &mut ExactCallActivation<'project>, effect: ExactCallEffect<'project>,
+        &mut self, parent: &mut ExactCallActivation<'project>,
+        #[cfg_attr(not(feature = "internal-checker"), allow(unused_variables))] ancestors: &[ExactCallActivation<'project>],
+        effect: ExactCallEffect<'project>,
         collection: Option<OrderedCallCollection<'_, '_>>,
         #[cfg_attr(not(feature = "internal-checker"), allow(unused_variables))] routed_unit: bool,
-    ) -> Result<ExactCallActivation<'project>, ProjectCheck> {
+    ) -> Result<PreparedExactChild<'project>, ProjectCheck> {
         // These activations are appended to run_call_cursor's explicit work
         // stack. Admit every typed edge that satisfies the cycle/progress
         // rules below; stack length alone is not evidence of divergence.
@@ -7243,8 +7285,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 cursor.allow_projected_scalar_local_write().ok_or(ProjectCheck::Unsupported)?;
             }
             self.active.insert(target);
-            return Ok(ExactCallActivation {
-                body, source: &owner.source, cursor, entry: None, followed_self_edge: false,
+            return Ok(PreparedExactChild::Enter(ExactCallActivation {
+                body, source: &owner.source, cursor, entry: None, followed_self_edge: false, pure_unit_entry: None,
             #[cfg(feature = "internal-checker")]
             callback_route: None,
                 #[cfg(feature = "internal-checker")]
@@ -7260,7 +7302,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 #[cfg(feature = "internal-checker")]
                 verified_contextual_result: None,
                 target: Some((target, true, effect, Some(projection.caller_axis))),
-            });
+            }));
         }
         // Only the unary projected evaluator has this partial-return contract.
         if projected_narrow { return Err(ProjectCheck::Unsupported); }
@@ -7320,7 +7362,30 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             Some(NamedStackSite { call: span, observed_entry, nested_scalar })
         } else { None };
         let first_activation = !self.active.contains(&target);
-        if !first_activation && wide_values.is_none() && !matches!(
+        #[cfg(feature = "internal-checker")]
+        let pure_unit_entry = if ACTUAL_STARTUP && !NAMED && *expected == ScalarType::Unit
+            && parent.source == &owner.source && matches!(effect,ExactCallEffect::Unit(_)) {
+            pure_exact_unit_inputs(body,exact)
+        } else { None };
+        #[cfg(not(feature = "internal-checker"))]
+        let pure_unit_entry = None;
+        #[cfg(feature = "internal-checker")]
+        let mutual_exact_reentry = !first_activation && !std::ptr::eq(caller,body)
+            && parent.pure_unit_entry.is_some() && pure_unit_entry.is_some()
+            && ancestors.iter().rev().take_while(|frame|frame.pure_unit_entry.is_some())
+                .any(|frame| std::ptr::eq(frame.body,body) && frame.source==&owner.source);
+        #[cfg(not(feature = "internal-checker"))]
+        let mutual_exact_reentry = false;
+        #[cfg(feature = "internal-checker")]
+        if mutual_exact_reentry && ancestors.iter().rev().take_while(|frame|frame.pure_unit_entry.is_some())
+            .any(|frame|std::ptr::eq(frame.body,body) && frame.source==&owner.source
+                && frame.pure_unit_entry==pure_unit_entry) {
+            // Returning to the same authenticated body and its entire typed
+            // input across only closed, effect-free frames makes every
+            // subsequent execution repeat the already observed prefix.
+            return Ok(PreparedExactChild::ProvenUnitNonreturn);
+        }
+        if !first_activation && !mutual_exact_reentry && wide_values.is_none() && !matches!(
             (parent.entry.as_ref(), exact),
             (Some(previous), [value]) if ranked && !parent.followed_self_edge && std::ptr::eq(caller, body)
                 && value.sign() != num_bigint::Sign::Minus && *value < previous
@@ -7384,13 +7449,14 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         if restricted_local_writes { cursor.restrict_returning_writes_to_direct_locals(); }
         if first_activation {
             self.active.insert(target);
-        } else {
+        } else if !mutual_exact_reentry {
             parent.followed_self_edge = true;
         }
-        Ok(ExactCallActivation {
+        Ok(PreparedExactChild::Enter(ExactCallActivation {
             body, source: &owner.source, cursor,
             entry: if traced_self || forward_recipe.is_some() { exact.first().copied() } else { self.exact_self_entry(Some(exact)) }.cloned(),
             followed_self_edge: false,
+            pure_unit_entry,
             #[cfg(feature = "internal-checker")]
             callback_route: None,
             #[cfg(feature = "internal-checker")]
@@ -7406,7 +7472,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             #[cfg(feature = "internal-checker")]
             verified_contextual_result,
             target: Some((target, first_activation, effect, None)),
-        })
+        }))
     }
 
     fn run(
@@ -10092,7 +10158,7 @@ fn run_named_partition_cursor<'a, const ORDINARY_LOCALS: bool>(
     }
     let sink = RefCell::new(effects);
     let collection = OrderedCallCollection::new(&sink, runtime.visits);
-    let value = evaluator.run_call_cursor::<false>(body, source, cursor, None, Some(collection), None, &[])?;
+    let value = evaluator.run_call_cursor::<false>(body, source, cursor, None, None, Some(collection), None, &[])?;
     Ok((value, evaluator.had_obligations, evaluator.reached))
 }
 
@@ -48055,7 +48121,8 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                 unit(u8) second = fn(n) {{ if (n == 1) {{ first(0); }}; }};
                 first(2);
             %%end"#);
-            assert!(matches!(run("mutual-cycle", &mutual, scope), Err(ProjectCheck::Unsupported)));
+            let terminated = run("mutual-decreasing", &mutual, scope).unwrap();
+            assert!(terminated.active && terminated.directives.is_empty());
         }
     }
 

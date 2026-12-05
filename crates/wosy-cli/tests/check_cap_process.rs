@@ -2155,6 +2155,47 @@ fn actual_startup_calls_the_live_typed_callable_after_reassignment() {
 }
 
 #[test]
+fn exact_mutual_unit_reentry_keeps_complete_arguments_and_the_original_continuation() {
+    let finite = r#"%%start
+        unit(i8,i8) first=fn(a,b) {
+            if (a > 0) { second(b,a); };
+            CHECK
+        };
+        unit(i8,i8) second=fn(a,b) { first(b-1,a+1); };
+        first(2,3);
+    %%end"#;
+    let looped = r#"%%start
+        unit(i8,i8) first=fn(a,b) {
+            if (a == 1) { CHECK };
+            second(b,a);
+            UNREACHABLE
+        };
+        unit(i8,i8) second=fn(a,b) { first(a,b); };
+        first(1,2);
+        UNREACHABLE
+    %%end"#;
+    for layout in ["native","wasm-wasip1"] {
+        for (source,status,label) in [(finite,63,"terminating base"),(looped,64,"loop prefix")] {
+            let project=Fixture::new();
+            let check=require(label,status,"unit-reentry.txt");
+            let authored=if status==63 { check.replacen("false","a!=0",1) } else { check };
+            let source=source.replace("CHECK",&authored).replace("UNREACHABLE",&require("continuation not reachable",65,"unreachable.txt"));
+            project.package("",layout,"dev","",&source);
+            let marker=format!("[{label}]");
+            for scope in ["--main-flow-only","--declared-package"] {
+                for budget in ["--max-errors=1","--all-errors"] {
+                    let result=project.run(&[scope,budget]);
+                    assert_terminal(&result,i32::from(status),label.as_bytes(),marker.as_bytes());
+                    assert_eq!(fs::read(project.output().join("unit-reentry.txt")).unwrap(),label.as_bytes());
+                    assert!(!project.output().join("unreachable.txt").exists());
+                    project.clear();
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn check_cap_process_preserves_exact_values_beyond_former_passive_nesting_ceiling() {
     let layers = 20;
     let ty = format!("f32{}", "[1]".repeat(layers));
