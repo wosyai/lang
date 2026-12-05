@@ -2206,7 +2206,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
             #[cfg(feature = "internal-checker")]
             let qualified_scalar = passive_receiver.filter(|receiver|
                 matches!(&binding.value, ScalarExpression::Member { .. })
-                    && (is_integer_type(&receiver.ty) || matches!(receiver.ty,ScalarType::Bool|ScalarType::F32|ScalarType::F64)))
+                    && (is_integer_type(&receiver.ty) || receiver.ty==ScalarType::Bool))
                 .and_then(|receiver| {
                     let super::control::InitializationMember::Module { qualifier, declaration, .. } =
                         topology.identities.members.get(&outputs.primary)? else { return None; };
@@ -2220,19 +2220,17 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     (value.ty()==receiver.ty).then_some(value)
                 });
             #[cfg(feature = "internal-checker")]
-            let passive_float = passive_receiver.and_then(|receiver| {
-                match qualified_scalar.as_ref() {
-                    Some(ObservedExactValue::F32(value)) => return Some((ranked_float::Atom::Single(value.0),1)),
-                    Some(ObservedExactValue::F64(value)) => return Some((ranked_float::Atom::Double(*value),1)),
-                    _ => {}
-                }
-                prepared_closed_float_initializer(&binding.value,outputs.primary,structure,&receiver.ty)
-                    .or_else(|| current_passive_float_projection(topology,storage,outputs.primary,&binding.value,
-                        &receiver.ty,frame.passive_generation,source,projected_storage))
-            });
+            let passive_float = passive_receiver.filter(|receiver|matches!(receiver.ty,ScalarType::F32|ScalarType::F64))
+                .and_then(|receiver| initialized_float_expression(
+                    topology,source,&binding.value,outputs.primary,storage,frame.passive_generation,&receiver.ty,
+                    QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:None}));
             #[cfg(feature = "internal-checker")]
             let passive_integer = passive_receiver.filter(|receiver| is_integer_type(&receiver.ty)).and_then(|receiver| {
-                if matches!(&binding.value, ScalarExpression::Member { .. }) {
+                if let Some(tape)=structure.checker_initializer_integer_tapes.get(&outputs.primary) {
+                    evaluate_startup_integer_expression(tape,storage,
+                        Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:None}))
+                        .map(Cow::Owned)
+                } else if matches!(&binding.value, ScalarExpression::Member { .. }) {
                     let Some(ObservedExactValue::Integer(_, value)) = qualified_scalar.as_ref() else { return None; };
                     Some(Cow::Owned(value.clone()))
                 } else {
@@ -2640,7 +2638,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                             else { return Ok(StartupLane::Empty); };
                         BigInt::from(u8::from(value))
                     } else if is_integer_type(ty) {
-                        let tape=topology.structure.checker_initializer_integer_rhs.get(&rhs.expression)
+                        let tape=topology.structure.checker_initializer_integer_tapes.get(&rhs.expression)
                             .ok_or(ProjectCheck::Unsupported)?;
                         evaluate_startup_integer_expression(tape,storage,
                             Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:Some(&assignment_live)}))
@@ -2700,7 +2698,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                         InitializerValue::PassiveFloat { _atom }
                     }
                     (ty,Some(InitializerValue::Integer {ty: actual_ty,..})) if is_integer_type(ty) && *actual_ty==ty => {
-                        let tape=topology.structure.checker_initializer_integer_rhs.get(&rhs.expression).ok_or(ProjectCheck::Unsupported)?;
+                        let tape=topology.structure.checker_initializer_integer_tapes.get(&rhs.expression).ok_or(ProjectCheck::Unsupported)?;
                         let value=evaluate_startup_integer_expression(tape,storage,
                             Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:Some(&assignment_live)}))
                             .ok_or(ProjectCheck::Unsupported)?;
@@ -4552,7 +4550,21 @@ fn initialized_float_replacement(
     if topology.occurrences.get(at.0).map(|site| site.span)!=Some(super::typecheck::expression_span(expression))
         || topology.structure.checked_types.expressions.get(&at)!=Some(ty)
     { return Err(ProjectCheck::MissingRootOccurrences); }
-    let (atom,work)=prepared_float_initializer(expression,at,&topology.structure,ty,|syntax,at| {
+    let (atom,work)=initialized_float_expression(topology,&module.source,expression,at,storage,generation,ty,reads)
+        .ok_or(ProjectCheck::Unsupported)?;
+    let atom=match atom {
+        ranked_float::Atom::Single(bits)=>ObservedFloatAtom::Single(bits),
+        ranked_float::Atom::Double(bits)=>ObservedFloatAtom::Double(bits),
+    };
+    Ok((atom,work))
+}
+
+#[cfg(feature = "internal-checker")]
+fn initialized_float_expression(
+    topology:&ModuleInitializationTopology,source:&SourceIdentity,expression:&ScalarExpression,at:OccurrenceOrdinal,
+    storage:&HashMap<ByteSpan,InitializerValue<'_>>,generation:usize,ty:&ScalarType,reads:QualifiedStartupReads<'_,'_>,
+)->Option<(ranked_float::Atom,usize)> {
+    prepared_float_initializer(expression,at,&topology.structure,ty,|syntax,at| {
         match syntax {
             ScalarExpression::Name { .. } => {
                 let InitializationName::Storage(InitializationStorage::Module(span))=topology.identities.names.get(&at)?
@@ -4569,20 +4581,15 @@ fn initialized_float_replacement(
                             _=>None,
                         },
                     super::control::InitializationMember::Field { .. } =>
-                        current_passive_float_projection(topology,storage,at,syntax,ty,generation,&module.source,reads.storage),
+                        current_passive_float_projection(topology,storage,at,syntax,ty,generation,source,reads.storage),
                     _=>None,
                 }
             }
             ScalarExpression::IndexedRead { .. } =>
-                current_passive_float_projection(topology,storage,at,syntax,ty,generation,&module.source,reads.storage),
+                current_passive_float_projection(topology,storage,at,syntax,ty,generation,source,reads.storage),
             _=>None,
         }
-    }).ok_or(ProjectCheck::Unsupported)?;
-    let atom=match atom {
-        ranked_float::Atom::Single(bits)=>ObservedFloatAtom::Single(bits),
-        ranked_float::Atom::Double(bits)=>ObservedFloatAtom::Double(bits),
-    };
-    Ok((atom,work))
+    })
 }
 
 #[cfg(feature = "internal-checker")]

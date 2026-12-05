@@ -6508,7 +6508,7 @@ pub(super) struct OccurrenceStructure {
     #[cfg(feature = "internal-checker")]
     pub(super) checker_ordinary_scalar_locals: HashMap<(BlockOrdinal, usize), CheckerOrdinaryScalarLocal>,
     #[cfg(feature = "internal-checker")]
-    pub(super) checker_initializer_integer_rhs: HashMap<OccurrenceOrdinal, Vec<super::checker_directive::StartupIntegerStep>>,
+    pub(super) checker_initializer_integer_tapes: HashMap<OccurrenceOrdinal, Vec<super::checker_directive::StartupIntegerStep>>,
     #[cfg(feature = "internal-checker")]
     pub(super) checker_has_extended_scalar_local: bool,
     #[cfg(feature = "internal-checker")]
@@ -6752,7 +6752,7 @@ impl OccurrenceStructure {
             #[cfg(feature = "internal-checker")]
             checker_ordinary_scalar_locals: HashMap::new(),
             #[cfg(feature = "internal-checker")]
-            checker_initializer_integer_rhs: HashMap::new(),
+            checker_initializer_integer_tapes: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             checker_has_extended_scalar_local: false,
             #[cfg(feature = "internal-checker")]
@@ -9072,12 +9072,12 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         if self.occurrence_typing.checker_directives_enabled()
             && matches!(self.mode, WalkMode::ModuleInitialization { .. })
             && parent == OccurrenceParent::Block(self.structure.root)
-            && matches!(edge, OccurrenceEdge::AssignmentRhs { output: 0, .. })
+            && matches!(edge, OccurrenceEdge::AssignmentRhs { output: 0, .. } | OccurrenceEdge::BindingRoot { output: 0, .. })
             && self.structure.checked_types.expressions.get(&ordinal).is_some_and(is_integer_type)
         {
             let root_ty = &self.structure.checked_types.expressions[&ordinal];
             if let Some(operand) = self.prepare_startup_integer_operand(expression, names, root_ty) {
-                self.structure.checker_initializer_integer_rhs.insert(ordinal, operand);
+                self.structure.checker_initializer_integer_tapes.insert(ordinal, operand);
             }
         }
         #[cfg(feature = "internal-checker")]

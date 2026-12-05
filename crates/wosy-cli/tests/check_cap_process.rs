@@ -2809,6 +2809,48 @@ fn qualified_float_operands_use_the_typed_read_from_the_original_predecessor_ass
 }
 
 #[test]
+fn computed_bindings_and_assignments_share_the_real_qualified_numeric_values() {
+    let rest=require("last",62,"last.txt");
+    for layout in ["native","wasm-wasip1"] {
+        for (ty,initial,input,increment,expect) in [
+            ("i8","2","6","1","7"),("i8","2","5","1","7"),
+            ("f32","0.25","0.5","0.25","0.75"),("f32","0.25","0.25","0.25","0.75"),
+            ("f64","0.25","0.5","0.25","0.75"),("f64","0.25","0.25","0.25","0.75"),
+        ] {
+            let predicate=format!("computed == {expect} && lib.target == {expect}");
+            let checked=require("value",61,"value.txt").replacen("false",&predicate,1);
+            let app=format!(r#"%%start
+                lib=namespace foreign "source.w";
+                {ty} computed=lib.input+{increment};
+                lib.target=lib.input+{increment};
+                {checked}
+                {rest}
+            %%end"#);
+            let project=Fixture::new();
+            project.package("",layout,"dev","[dependencies.foreign]\npath = \"foreign\"",&app);
+            project.package("foreign",layout,"dev","","%%start\n%%end");
+            fs::write(project.0.join("foreign/src/source.w"),format!(
+                "%%start {ty} target={initial}; {ty} input={input}; %%end")).unwrap();
+            let passes=matches!(input,"6"|"0.5");
+            for scope in ["--main-flow-only","--declared-package"] {
+                for (budget,all) in [("--max-errors=1",false),("--all-errors",true)] {
+                    let observed=project.run(&[scope,budget]);
+                    let (status,out,err)=match(passes,all) {
+                        (true,_) => (62,"last","[last]"),
+                        (false,true) => (61,"valuelast","[value][last]"),
+                        (false,false) => (61,"value","[value]"),
+                    };
+                    assert_terminal(&observed,status,out.as_bytes(),err.as_bytes());
+                    assert_eq!(project.output().join("value.txt").exists(),!passes);
+                    assert_eq!(project.output().join("last.txt").exists(),all||passes);
+                    project.clear();
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn check_cap_process_preserves_exact_values_beyond_former_passive_nesting_ceiling() {
     let layers = 20;
     let ty = format!("f32{}", "[1]".repeat(layers));
