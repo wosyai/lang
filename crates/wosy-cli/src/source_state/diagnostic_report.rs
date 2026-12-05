@@ -985,8 +985,10 @@ impl SqliteSourceState {
             };
             if let Some(selected) = open_optional_compiler_generation(
                 wosy_project::SelectedArtifactGeneration::open(&store),
-            )? && let Some(previous) = admit(selected)? {
-                return Ok(Some(previous));
+            )? {
+                if let Some(previous) = admit(selected)? {
+                    return Ok(Some(previous));
+                }
             }
             match open_optional_compiler_generation(
                 wosy_project::SelectedArtifactGeneration::open_compiler_history(&store, &key),
