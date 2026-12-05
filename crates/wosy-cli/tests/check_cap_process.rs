@@ -2210,6 +2210,7 @@ fn reached_qualified_scalar_result_keeps_its_original_unit_continuation() {
     let owners=[
         r#"%%start i8(u8) walk=fn(n){ if (n<1) { 7 } else { 7 } }; %%end"#,
         r#"%%start i8(u8) walk=fn(n){ if (n<1) { 7 } else { walk(n-1) } }; %%end"#,
+        r#"%%start i8(u8) walk=fn(n){ if (n<1) { 7 } else { i8 cached=walk(n-1); cached } }; %%end"#,
     ];
     for (layout,owner) in ["native","wasm-wasip1"].into_iter().flat_map(|layout|
         owners.into_iter().map(move |owner|(layout,owner))) {

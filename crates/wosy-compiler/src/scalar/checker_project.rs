@@ -15120,7 +15120,9 @@ fn closed_exact_integer_self_history(calls: &ProjectCallSiteResults, body: &Func
         && matches!(body.boundary.parameters.as_slice(),[slot] if is_integer_type(&slot.ty))
         && matches!(body.boundary.results.as_slice(),[slot] if is_integer_type(&slot.ty))
         && !body.call_occurrences.is_empty()
-        && body.call_occurrences.iter().all(|site|body.self_tail_candidates.contains(&site.ordinal)
+        && body.call_occurrences.iter().all(|site|
+            (body.self_tail_candidates.contains(&site.ordinal)
+                || body.structure.checker_integer_call_locals.values().any(|local|local.call==site.ordinal))
             && body.structure.checker_direct_targets.get(&site.ordinal).is_some_and(|&(module,item)|
                 calls.function_body(module,item,None).is_some_and(|prepared|std::ptr::eq(prepared,body))))
 }
