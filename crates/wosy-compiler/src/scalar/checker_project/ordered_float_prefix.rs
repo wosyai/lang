@@ -831,6 +831,9 @@ pub(super) fn evaluate_observed_prefix(
             (SequenceKind::Binary(op), [F32(left), F32(right)]) => Boolean(
                 super::super::symbolic_integer::IntegerRelation::from_operator(op)?
                     .accepts(f32::from_bits(left.0).partial_cmp(&f32::from_bits(right.0))?)),
+            (SequenceKind::Binary(op), [F64(left), F64(right)]) => Boolean(
+                super::super::symbolic_integer::IntegerRelation::from_operator(op)?
+                    .accepts(f64::from_bits(*left).partial_cmp(&f64::from_bits(*right))?)),
             (SequenceKind::Binary(op), [Integer(left_ty,left),Integer(right_ty,right)]) if left_ty==right_ty => {
                 if let Some(relation)=super::super::symbolic_integer::IntegerRelation::from_operator(op) {
                     Boolean(relation.accepts(left.cmp(right)))

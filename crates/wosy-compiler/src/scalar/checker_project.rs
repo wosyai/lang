@@ -3276,7 +3276,40 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
         let (passing, failing) = if let Some(split) = &symbolic {
             (!split.accepted.is_empty(), split.witness.is_some())
         } else {
-            let value = evaluate_initializer_predicate(predicate, storage, allow_authored_startup)
+            let value = if let InitializerPredicate::Logic(nodes) = predicate {
+                if !allow_authored_startup { return Err(ProjectCheck::Unsupported); }
+                let mut plans = HashMap::new();
+                evaluate_initializer_logic(nodes, storage, |node| {
+                    use super::checker_directive::InitializerLogic;
+                    let InitializerLogic::HypotheticalCall { declaration, target, arguments } = node else { return None; };
+                    let module = actual.project.modules.get(target.0)?;
+                    let Some(ScalarItem::Function(function)) = module.items.get(target.1) else { return None; };
+                    if module.source != declaration.source || function.name_span != declaration.range { return None; }
+                    let plan = match plans.entry(*target) {
+                        std::collections::hash_map::Entry::Occupied(plan) => plan.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(plan) => plan.insert(
+                            ordered_float_prefix::plan_readonly_value_call(actual.project, actual.calls, *target)?),
+                    };
+                    if !plan.function.formals.iter().map(|(_,ty)|ty).eq(arguments.iter().map(|(ty,_)|ty)) {
+                        return None;
+                    }
+                    let formals = plan.function.formals.iter().zip(arguments).map(|((id, _),(ty,input))|
+                        Some((id.clone(), exact_hypothetical_argument(input,ty,storage)?)))
+                        .collect::<Option<HashMap<_,_>>>()?;
+                    let (result, trace) = ordered_float_prefix::evaluate_observed_prefix(
+                        &plan.certificate, Some(&plan.function), formals,
+                        |declaration,index,field| {
+                            if &declaration.source != source || index.is_some() || field.is_some() { return None; }
+                            exact_hypothetical_cell(storage.get(&declaration.range)?)
+                        }, false, &mut 0, |owner,at| {
+                            let module = actual.project.modules.get(owner.0)?;
+                            let body = actual.calls.function_body(owner.0,owner.1,None)?;
+                            Some(wosy_syntax::SourceSpan::new(module.source.clone(),body.occurrences.get(at.0)?.span))
+                        })?;
+                    let [ObservedExactValue::Boolean(value)] = result.as_slice() else { return None; };
+                    trace.is_none().then_some(*value)
+                })
+            } else { evaluate_initializer_predicate(predicate, storage, allow_authored_startup) }
                 .ok_or(ProjectCheck::Unsupported)?;
             (value, !value)
         };
@@ -4669,6 +4702,70 @@ fn try_symbolic_integer_initializer_call<'a, Observer: ActualIntegerObserver>(
     Ok(Some(view))
 }
 
+#[cfg(feature = "internal-checker")]
+fn evaluate_initializer_logic(
+    nodes: &[super::checker_directive::InitializerLogic], storage: &HashMap<ByteSpan, InitializerValue<'_>>,
+    mut evaluate_call: impl FnMut(&super::checker_directive::InitializerLogic) -> Option<bool>,
+) -> Option<bool> {
+    use super::checker_directive::InitializerLogic as Logic;
+    enum Work { Visit(usize), Not, Then { on: bool, next: usize } }
+    let mut work = vec![Work::Visit(0)];
+    let mut value = false;
+    while let Some(step) = work.pop() {
+        match step {
+            Work::Visit(index) => match nodes.get(index)? {
+                Logic::Opaque => return None,
+                call @ Logic::HypotheticalCall { .. } => value = evaluate_call(call)?,
+                Logic::Atom(atom) => value = evaluate_initializer_predicate(atom, storage, false)?,
+                Logic::And(left, right) | Logic::Or(left, right) => {
+                    let on = matches!(nodes[index], Logic::And(..));
+                    work.extend([Work::Then { on, next: *right }, Work::Visit(*left)]);
+                }
+                Logic::Not(child) => work.extend([Work::Not, Work::Visit(*child)]),
+            },
+            Work::Not => value = !value,
+            Work::Then { on, next } if value == on => work.push(Work::Visit(next)),
+            Work::Then { .. } => {},
+        }
+    }
+    Some(value)
+}
+
+#[cfg(feature = "internal-checker")]
+fn exact_hypothetical_cell(value: &InitializerValue<'_>) -> Option<ObservedExactValue> {
+    use ranked_float::Atom;
+    Some(match value {
+        InitializerValue::Boolean(value) => ObservedExactValue::Boolean(*value),
+        InitializerValue::Integer {ty,value} => ObservedExactValue::Integer((*ty).clone(),value.as_ref().clone()),
+        InitializerValue::PassiveFloat { _atom: Atom::Single(bits) } =>
+            ObservedExactValue::F32(super::checker_flow::projected_f32::ExactF32::checked_bits(*bits)?),
+        InitializerValue::PassiveFloat { _atom: Atom::Double(bits) } if f64::from_bits(*bits).is_finite() =>
+            ObservedExactValue::F64(*bits),
+        _ => return None,
+    })
+}
+
+#[cfg(feature = "internal-checker")]
+fn exact_hypothetical_argument(
+    input: &super::checker_directive::HypotheticalArgument, ty: &ScalarType,
+    storage: &HashMap<ByteSpan, InitializerValue<'_>>,
+) -> Option<ObservedExactValue> {
+    use super::checker_directive::{HypotheticalArgument as Argument, InitializerFloatOperand as Float, InitializerIntegerOperand as Integer};
+    use ranked_float::Atom;
+    let value = match input {
+        Argument::Boolean(value) => ObservedExactValue::Boolean(evaluate_initializer_predicate(value,storage,false)?),
+        Argument::Integer(Integer::Literal(value)) => ObservedExactValue::Integer(ty.clone(),value.clone()),
+        Argument::Float(Float::Literal(Atom::Single(bits))) =>
+            ObservedExactValue::F32(super::checker_flow::projected_f32::ExactF32::checked_bits(*bits)?),
+        Argument::Float(Float::Literal(Atom::Double(bits))) if f64::from_bits(*bits).is_finite() =>
+            ObservedExactValue::F64(*bits),
+        Argument::Integer(Integer::Storage(span)) | Argument::Float(Float::Storage(span)) =>
+            exact_hypothetical_cell(storage.get(span)?)?,
+        _ => return None,
+    };
+    (&value.ty() == ty).then_some(value)
+}
+
 fn evaluate_initializer_predicate(
     predicate: &InitializerPredicate,
     storage: &HashMap<ByteSpan, InitializerValue<'_>>,
@@ -4677,28 +4774,8 @@ fn evaluate_initializer_predicate(
     match predicate {
         #[cfg(feature = "internal-checker")]
         InitializerPredicate::Logic(nodes) => {
-            use super::checker_directive::InitializerLogic as Logic;
             if !allow_logic { return None; }
-            enum Work { Visit(usize), Not, Then { on: bool, next: usize } }
-            let mut work = vec![Work::Visit(0)];
-            let mut value = false;
-            while let Some(step) = work.pop() {
-                match step {
-                    Work::Visit(index) => match nodes.get(index)? {
-                        Logic::Opaque => return None,
-                        Logic::Atom(atom) => value = evaluate_initializer_predicate(atom, storage, false)?,
-                        Logic::And(left, right) | Logic::Or(left, right) => {
-                            let on = matches!(nodes[index], Logic::And(..));
-                            work.extend([Work::Then { on, next: *right }, Work::Visit(*left)]);
-                        }
-                        Logic::Not(child) => work.extend([Work::Not, Work::Visit(*child)]),
-                    },
-                    Work::Not => value = !value,
-                    Work::Then { on, next } if value == on => work.push(Work::Visit(next)),
-                    Work::Then { .. } => {},
-                }
-            }
-            Some(value)
+            evaluate_initializer_logic(nodes, storage, |_| None)
         }
         InitializerPredicate::Boolean(value) => Some(*value),
         InitializerPredicate::BooleanStorage(span) => match storage.get(span)? {

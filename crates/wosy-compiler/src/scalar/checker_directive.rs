@@ -52,10 +52,23 @@ pub(super) enum InitializerPredicate {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum InitializerLogic {
     Opaque,
+    HypotheticalCall {
+        declaration: wosy_syntax::SourceSpan,
+        target: (usize, usize),
+        arguments: Vec<(ScalarType, HypotheticalArgument)>,
+    },
     Atom(InitializerPredicate),
     And(usize, usize),
     Or(usize, usize),
     Not(usize),
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum HypotheticalArgument {
+    Boolean(InitializerPredicate),
+    Integer(InitializerIntegerOperand),
+    Float(InitializerFloatOperand),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -1990,7 +1990,7 @@ fn check_cap_process_uses_the_reached_atoms_of_large_startup_predicates() {
         for (last, expected, bind) in [
             ("true || identity(seed)", 0, false),
             ("false && identity(seed)", 13, false),
-            ("false || identity(seed)", 2, false),
+            ("false || identity(seed)", 0, false),
             ("true || identity(seed)", 0, true),
             ("false && identity(seed)", 13, true),
             ("false || identity(seed)", 2, true),
@@ -2009,6 +2009,35 @@ fn check_cap_process_uses_the_reached_atoms_of_large_startup_predicates() {
                         project.clear();
                     } else {
                         assert!(!project.output().exists());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reached_hypothetical_floats_keep_the_original_ieee_width() {
+    let failure = require("typed float", 57, "wide.txt");
+    for layout in ["native", "wasm-wasip1"] {
+        for (ty, value, operator, expected) in [
+            ("f32", "0.75", ">=", 0), ("f32", "0.5", ">=", 0), ("f32", "0.25", ">=", 57),
+            ("f64", "0.5000000000000001", ">", 0), ("f64", "0.5", ">", 57),
+        ] {
+            let fixture = Fixture::new();
+            let obligation = failure.replacen("false", "false || threshold(current)", 1);
+            let source = format!("%%start {ty} current={value}; bool({ty}) threshold=fn(input){{input {operator} 0.5}}; {obligation} %%end");
+            fixture.package("", layout, "dev", "", &source);
+            for scope in ["--main-flow-only", "--declared-package"] {
+                for budget in ["--max-errors=1", "--all-errors"] {
+                    let result = fixture.run(&[scope, budget]);
+                    assert_eq!(result.status.code(), Some(expected), "{layout} {ty} {value} {scope} {budget}: {result:?}");
+                    if expected == 57 {
+                        assert_terminal(&result, 57, b"typed float", b"[typed float]");
+                        assert_eq!(fs::read(fixture.output().join("wide.txt")).unwrap(), b"typed float");
+                        fixture.clear();
+                    } else {
+                        assert!(!fixture.output().exists());
                     }
                 }
             }

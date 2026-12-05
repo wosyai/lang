@@ -8653,13 +8653,15 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         &self,
         expression: &ScalarExpression,
         names: &BTreeMap<String, WalkBinding>,
+        hypothetical_types: Option<&BTreeMap<String, ScalarType>>,
     ) -> Option<super::checker_directive::InitializerPredicate> {
         #[cfg(feature = "internal-checker")]
         if matches!(expression,
             ScalarExpression::Binary { operator: BinaryOperator::And | BinaryOperator::Or, .. }
                 | ScalarExpression::Unary { operator: super::UnaryOperator::LogicalNot, .. })
+            || hypothetical_types.is_some() && matches!(expression, ScalarExpression::Call { .. })
         {
-            return Some(self.prepare_initializer_logic(expression, names));
+            return Some(self.prepare_initializer_logic(expression, names, hypothetical_types));
         }
         self.checked_initializer_predicate_atom(expression, names)
     }
@@ -8669,6 +8671,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         &self,
         expression: &ScalarExpression,
         names: &BTreeMap<String, WalkBinding>,
+        hypothetical_types: Option<&BTreeMap<String, ScalarType>>,
     ) -> super::checker_directive::InitializerPredicate {
         use super::checker_directive::{InitializerLogic as Logic, InitializerPredicate};
         // Use a flat source-indexed arena: preparation, evaluation, and drop do
@@ -8695,6 +8698,44 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                     nodes.push(Logic::Opaque);
                     pending.push((child, operand.as_ref()));
                     Logic::Not(child)
+                }
+                ScalarExpression::Call { arguments, .. } if hypothetical_types.is_some() => {
+                    let prepare = || {
+                        use super::checker_directive::{HypotheticalArgument as Argument,
+                            InitializerFloatOperand as Float, InitializerIntegerOperand as Integer};
+                        let WalkMode::ModuleInitialization { source, declarations } = &self.mode else { return None; };
+                        let signature = self.occurrence_typing.checked_call_signature(expression)?;
+                        if !matches!(signature.outputs.outputs.as_slice(), [result] if result.ty == ScalarType::Bool)
+                            || signature.parameters.len() != arguments.len()
+                        { return None; }
+                        let mut target = None;
+                        let ModuleInitializationCallTarget::Direct { declaration, concrete: ConcreteCallSelection::Declaration }
+                            = initialization_call_target(source, declarations, expression, names, hypothetical_types?,
+                                Some(signature), Some(&mut target)).ok()?
+                        else { return None; };
+                        let args = arguments.iter().zip(&signature.parameters).map(|(arg, ty)| {
+                            if self.occurrence_typing.checked_expression_type(arg)? != ty { return None; }
+                            let cell = || {
+                                let ScalarExpression::Name { name, .. } = arg else { return None; };
+                                let InitializationStorage::Module(span) = initializer_storage(name, names, source, declarations)?
+                                    else { return None; };
+                                Some(span)
+                            };
+                            let value = match ty {
+                                ScalarType::Bool => Argument::Boolean(self.checked_initializer_predicate_atom(arg,names)?),
+                                ScalarType::F32 | ScalarType::F64 => Argument::Float(
+                                    super::checker_project::ranked_float::Atom::literal(arg,ty)
+                                        .map(Float::Literal).or_else(|| cell().map(Float::Storage))?),
+                                ty if is_integer_type(ty) => Argument::Integer(
+                                    super::checker_flow::concrete_integer_literal(arg)
+                                        .map(|n| Integer::Literal(n.into_owned())).or_else(|| cell().map(Integer::Storage))?),
+                                _ => return None,
+                            };
+                            Some((ty.clone(), value))
+                        }).collect::<Option<Vec<_>>>()?;
+                        Some(Logic::HypotheticalCall { declaration, target: target?, arguments: args })
+                    };
+                    prepare().unwrap_or(Logic::Opaque)
                 }
                 _ => self.checked_initializer_predicate_atom(expression, names)
                     .map_or(Logic::Opaque, Logic::Atom),
@@ -8809,7 +8850,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             };
             let condition = &arguments[0];
             let (predicate, initializer_predicate) = if matches!(self.mode, WalkMode::ModuleInitialization { .. }) {
-                (None, self.checked_bool_initializer_predicate(condition, names))
+                (None, self.checked_bool_initializer_predicate(condition, names, Some(types)))
             } else {
                 (self.checked_callable_directive_predicate(condition, names), None)
             };
@@ -8962,7 +9003,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             && self.structure.checked_types.expressions.get(&ordinal) == Some(&ScalarType::Bool)
         {
             if matches!(self.mode, WalkMode::ModuleInitialization { .. }) {
-                if let Some(predicate) = self.checked_bool_initializer_predicate(expression, names) {
+                if let Some(predicate) = self.checked_bool_initializer_predicate(expression, names, None) {
                     self.initializer_predicates.insert(ordinal, predicate);
                 }
             } else if let Some(predicate) = self.checker_branch_predicate(expression, names) {
