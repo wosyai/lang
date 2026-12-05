@@ -207,18 +207,19 @@ fn requirement_condition(body:&FunctionCallSites,at:OccurrenceOrdinal) -> Option
             if !matches!(ty,ScalarType::I32|ScalarType::F32) { return None; }
             observed_f32_array::typed_place(body,*place,ty)?;
             indexed=true;
-        } else if *ty==ScalarType::I32 && st.checker_direct_targets.contains_key(&at) {
+        } else if is_integer_type(ty) && st.checker_direct_targets.contains_key(&at) {
             // The expression can only enter an authenticated same-module
             // scalar helper. The interpreter separately enforces a
             // read-only lane throughout the executed nested predicate.
             let signature=body.checked_call_signatures.get(&at)?;
-            if !matches!(signature.outputs.outputs.as_slice(),[output] if output.ty==ScalarType::I32)
-                || !signature.parameters.iter().all(|parameter|*parameter==ScalarType::I32)
+            if !matches!(signature.outputs.outputs.as_slice(),[output] if &output.ty==ty)
+                || !signature.parameters.iter().all(is_integer_type)
             { return None; }
-            for position in 0..signature.parameters.len() {
+            for (position, parameter) in signature.parameters.iter().enumerate() {
                 let OccurrenceNode::Expression(arg)=st.edges.get(&(
                     OccurrenceParent::Expression(at),OccurrenceEdge::CallArgument(position)))?
                     else { return None; };
+                if st.checked_types.expressions.get(arg)? != parameter { return None; }
                 pending.push(*arg);
             }
         } else { return None; }
