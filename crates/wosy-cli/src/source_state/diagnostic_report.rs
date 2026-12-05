@@ -735,6 +735,14 @@ fn open_optional_compiler_generation(
 }
 
 #[cfg(target_os = "linux")]
+fn export_emission_values(evaluators: &[wosy_project::ObservedArtifactEvaluator])
+    -> Option<Vec<&wosy_project::ObservedArtifactTypedScalar>>
+{
+    if evaluators.is_empty() { return None; }
+    evaluators.iter().map(|evaluator| evaluator.typed_scalar.as_ref()).collect()
+}
+
+#[cfg(target_os = "linux")]
 fn prepare_comptime_builder_inputs(
     source: AcknowledgedSourceGeneration, observed: Option<ObservedBuilderBasis>, target: &str, profile: &str,
     output: &Path, observation: wosy_project::ArtifactComptimeObservation,
@@ -758,6 +766,15 @@ fn prepare_comptime_builder_inputs(
     let llvm_started = Instant::now();
     let result_root = ready.result_root();
     let independent = ready.independent_export_inputs();
+    let ready_observations = ready.take_observed_evaluators();
+    // The emitter consumes the ordered typed values, not a cached tool key.
+    // Do not bind whole-project authority, opaque tool bytes or unrelated
+    // manifest roots to this byte-affecting projection.
+    let export_values = match independent {
+        Some(_) => Some(export_emission_values(&ready_observations)
+            .ok_or("selected export has no exact typed current evaluator values")?),
+        None => None,
+    };
     let key = if let Some(projected) = independent {
         let mut identity = inputs.manifest.identity.clone();
         identity.configuration_identity.clear();
@@ -766,9 +783,9 @@ fn prepare_comptime_builder_inputs(
             source.selection().project.as_str(), target, profile, ready.compiler_image().0,
             projected, &identity, profile_config, &inputs.manifest.source_observations,
             blake3::hash(runtime.as_bytes()).as_bytes(),
-            &comptime.site, &comptime.watches, &comptime.additional_sites,
+            &comptime.site, &comptime.watches, &comptime.additional_sites, &export_values,
         )).ok().map(|material| {
-            blake3::Hash::from(blake3::derive_key("Wosy independent typed export compiler partition v1", &material))
+            blake3::Hash::from(blake3::derive_key("Wosy independent typed export compiler partition v2", &material))
         })
     } else {
         serde_json::to_vec(&(
@@ -795,7 +812,9 @@ fn prepare_comptime_builder_inputs(
             else { return Ok(None); };
         previous.compiler_identity = expected_artifact_compiler_identity(Some(prior));
         if independent.is_some() {
-            if prior.site != current.site || prior.watches != current.watches || prior.additional_sites != current.additional_sites {
+            if prior.site != current.site || prior.watches != current.watches || prior.additional_sites != current.additional_sites
+                || export_emission_values(&prior.observed_evaluators) != export_values
+            {
                 return Ok(None);
             }
             previous.configuration_identity.clear();
@@ -809,7 +828,6 @@ fn prepare_comptime_builder_inputs(
         Ok(bytes.map(|bytes| (bytes, expected.llvm_input_identity)))
     })()?;
     if !ready.is_live() { return Ok(None); }
-    let ready_observations = ready.take_observed_evaluators();
     let reused = retained.is_some();
     let (partition, digest) = if let Some(retained) = retained {
         retained
@@ -1098,20 +1116,17 @@ impl SqliteSourceState {
         let scope = || LocalComptimeInputScope { target: plan.target(), profile: plan.profile(), site: plan.id(),
             watch_limits: budget.watch_limits };
         let observed = wosy_project::packages::observe_owned_local_comptime_inputs(&self.project, scope(), configuration_inputs)?;
-        let (ready, evaluator_reused) = if let Some(ready) = owner.retained_results(&observed)? {
-            (ready, true)
-        } else {
-            let execution = crate::comptime_fragment::execute_selected_concrete_wasip1(
-                plan.evaluators(), &self.project, scope(), configuration_inputs, ComptimeExecutionAttempt {
-                    seal: owner.execution_seal().clone(), root: plan.source_root().0,
-                    generation: source.generation(), authored_cst: plan.authored_cst().0,
-                }, private_parent, budget.evaluator_ir_bytes, budget.evaluator_module_bytes,
-                wosy_compiler::OrderedClosedWasip1::MAX_STDOUT, deadline.map(Instant::into_std), &cancelled,
-            )?;
-            if execution.observed().watches() != observed.watches() { return Ok(None); }
-            let Some(ready) = owner.retain_owned_results(source.generation(), &execution).await? else { return Ok(None); };
-            (ready, false)
-        };
+        // Tuple selection is unchanged. An opaque evaluator has no authority
+        // to replay a past terminal, even when the authored projection matches.
+        let execution = crate::comptime_fragment::execute_selected_concrete_wasip1(
+            plan.evaluators(), &self.project, scope(), configuration_inputs, ComptimeExecutionAttempt {
+                seal: owner.execution_seal().clone(), root: plan.source_root().0,
+                generation: source.generation(), authored_cst: plan.authored_cst().0,
+            }, private_parent, budget.evaluator_ir_bytes, budget.evaluator_module_bytes,
+            wosy_compiler::OrderedClosedWasip1::MAX_STDOUT, deadline.map(Instant::into_std), &cancelled,
+        )?;
+        if execution.observed().watches() != observed.watches() { return Ok(None); }
+        let Some(ready) = owner.retain_owned_results(source.generation(), &execution).await? else { return Ok(None); };
         let tool_elapsed = tool_started.elapsed();
         let Ok(current) = self.capture_live(plan.target(), plan.profile(), deadline, usize::MAX, true)? else { return Ok(None); };
         if current.captured.selection() != source.selection()
@@ -1129,7 +1144,7 @@ impl SqliteSourceState {
         {
             return Ok(None);
         }
-        prepare_comptime_builder_inputs(source, current.builder, plan.target(), plan.profile(), output, observation, ready, deadline, tool_elapsed, evaluator_reused)
+        prepare_comptime_builder_inputs(source, current.builder, plan.target(), plan.profile(), output, observation, ready, deadline, tool_elapsed, false)
     }
 
     /// Execute all closed sites before one ordinary continuation. Observe
@@ -1167,7 +1182,6 @@ impl SqliteSourceState {
             &self.project, plan.target(), plan.profile(), &sites, budget.watch_limits, configuration_inputs,
         )?;
         if observed.iter().any(|input| !input.declarations().parameters().is_empty()) { return Ok(None); }
-        let Some(hits) = owner.ordered_hits(&observed)? else { return Ok(None); };
         let initial_watches = observed.iter().map(|input| ArtifactComptimeSiteObservation {
             site: input.site().to_owned(), watches: input.watches().to_vec(),
         }).collect::<Vec<_>>();
@@ -1175,14 +1189,13 @@ impl SqliteSourceState {
         let mut executions = Vec::with_capacity(plan.evaluators().len());
         for (ordinal, (evaluator, before)) in plan.evaluators().iter().zip(&initial_watches).enumerate() {
             if cancelled() || owner.plan().is_none() { return Ok(None); }
-            if hits[ordinal] { executions.push(None); continue; }
-            executions.push(Some(crate::comptime_fragment::execute_selected_closed_wasip1(
+            executions.push(crate::comptime_fragment::execute_selected_closed_wasip1(
                 evaluator, &self.project, scope(ordinal), configuration_inputs,
                 ComptimeExecutionAttempt {
                     seal: owner.execution_seal().clone(), root: plan.source_root().0,
                     generation: source.generation(), authored_cst: plan.authored_cst().0,
                 }, &before.watches, private_parent, budget.evaluator_module_bytes, deadline.map(Instant::into_std), &cancelled,
-            )?));
+            )?);
         }
         let tool_elapsed = tool_started.elapsed();
         let Some(ready) = owner.retain_ordered_results(source.generation(), &observed, &executions).await? else { return Ok(None); };
@@ -1204,7 +1217,7 @@ impl SqliteSourceState {
         {
             return Ok(None);
         }
-        prepare_comptime_builder_inputs(source, current.builder, plan.target(), plan.profile(), output, observation, ready, deadline, tool_elapsed, hits.iter().all(|hit| *hit))
+        prepare_comptime_builder_inputs(source, current.builder, plan.target(), plan.profile(), output, observation, ready, deadline, tool_elapsed, false)
     }
 
     /// Rebind a retained compiler result to the current full authored cut.

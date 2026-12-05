@@ -240,35 +240,6 @@ pub(super) fn retire_typed_comptime(tx: &mut Transaction, source: NodeId) -> Res
 
 #[cfg(target_os = "linux")]
 impl SourceStore {
-    pub(super) fn read_comptime_members(&self, lease: &SourceLease, requested: &[NodeId])
-        -> Result<Option<std::collections::BTreeMap<NodeId, super::source_proposal::CachedComptimeMember>>> {
-        use std::collections::{BTreeMap, BTreeSet};
-        let grant = lease.grant();
-        let Some((tx, _owner)) = self.begin_leased_source(grant, surrealkv::Mode::ReadOnly)?
-            else { return Ok(None); };
-        let wanted = requested.iter().copied().collect::<BTreeSet<_>>();
-        let mut found = BTreeMap::new();
-        let prefix = key(TYPED_COMPTIME_BY_SOURCE, grant.root);
-        let mut rows = tx.range(prefix.as_slice(), [TYPED_COMPTIME_BY_SOURCE + 1].as_slice())?;
-        rows.seek_first()?;
-        while rows.valid() && rows.key().user_key().starts_with(&prefix) {
-            let value = rows.value_ref()?;
-            let id = NodeId(value.as_ref().try_into().map_err(|_| "invalid comptime member index")?);
-            let node = read_verified_node_with(&tx, id, |_| Ok(()))?;
-            if rows.key().user_key().get(prefix.len()..) != Some(id.0.as_slice())
-                || node.kind != Kind::SemanticComptime || node.children != [grant.root] {
-                return Err("retained evaluator belongs to a different source root".into());
-            }
-            if let Some((key, member)) = super::source_proposal::CachedComptimeMember::read(&node.data, &wanted)? {
-                if found.insert(key, member.clone()).is_some_and(|prior| prior != member) {
-                    return Err("conflicting results for one exact comptime key".into());
-                }
-            }
-            rows.next()?;
-        }
-        Ok(lease.finish_current(|| found))
-    }
-
     pub(super) fn retained_typed_comptime_count(&self, lease: &SourceLease) -> Result<Option<usize>> {
         let grant = lease.grant();
         let Some((tx, _owner)) = self.begin_leased_source(grant, surrealkv::Mode::ReadOnly)?

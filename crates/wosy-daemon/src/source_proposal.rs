@@ -537,43 +537,6 @@ pub(super) fn concrete_comptime_input_roster(
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn replay_concrete_members(
-    root: NodeId, target: &str, profile: &str, site: &str,
-    evaluators: &[wosy_compiler::BoundedStartupWasip1Evaluator], max_stdout: usize,
-    inputs: Vec<wosy_protocol::ComptimeInputs>,
-    mut members: std::collections::BTreeMap<NodeId, CachedComptimeMember>,
-) -> Result<Option<PairDecodedResults>> {
-    use wosy_protocol::{ComptimeResultRoot, ComptimeValue};
-    if inputs.len() != evaluators.len() { return Err("incomplete concrete comptime roster".into()); }
-    let mut results = Vec::new();
-    let mut values = Vec::new();
-    let mut modules = Vec::new();
-    let mut observed_evaluators = Vec::new();
-    let mut evidence = Vec::new();
-    for (inputs, evaluator) in inputs.into_iter().zip(evaluators) {
-        let key = inputs.clone().key()?;
-        let Some(member) = members.remove(&key.identity()) else { return Ok(None); };
-        let decoded = evaluator.parse_stdout(&member.stdout, max_stdout)
-            .map_err(|error| format!("retained comptime stdout failed typed decoding: {error:?}"))?;
-        let (ty, value) = canonical_comptime_scalar(evaluator.result_type(), &decoded)?;
-        let resolved_type = comptime_digest("Wosy resolved comptime scalar type v1", &ty)?;
-        let result = key.identify_result(resolved_type, &ComptimeValue::Scalar(value.clone()))?;
-        let record = member.observation.typed_scalar.as_ref().ok_or("retained concrete result omitted its type")?;
-        if member.observation.result != result.identity().0 || member.observation.fragment_ir != inputs.fragment_ir.0
-            || record.site != site || record.resolved_type != resolved_type.0 || record.value != value {
-            return Err("retained concrete output differs from the selected compiler evaluator".into());
-        }
-        results.push(result);
-        values.push(decoded);
-        modules.push(NodeId(member.observation.module));
-        observed_evaluators.push(member.observation);
-        evidence.push(OwnedComptimeMemberEvidence { inputs, resolved_type, value, stdout: member.stdout });
-    }
-    let (root, members) = ComptimeResultRoot::identify_with_members(root, target, profile, results)?;
-    Ok(Some(PairDecodedResults { root, members, values, modules, observed_evaluators, evidence }))
-}
-
-#[cfg(target_os = "linux")]
 struct OwnedConcreteComptimeScope<'a> {
     project: &'a std::path::Path,
     root: NodeId,
@@ -1447,7 +1410,7 @@ pub(super) fn same_cst(expected: &CstNode, actual: &CstNode) -> Option<bool> {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize)]
 pub(super) struct CachedComptimeMember {
     observation: wosy_project::ObservedArtifactEvaluator,
     stdout: Vec<u8>,
@@ -1474,32 +1437,5 @@ impl CachedComptimeMember {
         Ok(bytes)
     }
 
-    pub(super) fn read(bytes: &[u8], wanted: &std::collections::BTreeSet<NodeId>) -> Result<Option<(NodeId, Self)>> {
-        let Some(payload) = bytes.strip_prefix(Self::TAG) else { return Ok(None); };
-        let (key, tail) = payload.split_first_chunk::<32>().ok_or("truncated evaluation key")?;
-        let key = NodeId(*key);
-        if !wanted.contains(&key) { return Ok(None); }
-        let (len, tail) = tail.split_first_chunk::<8>().ok_or("truncated evaluation metadata size")?;
-        let (metadata, module) = tail.split_at_checked(usize::try_from(u64::from_be_bytes(*len))?)
-            .ok_or("truncated evaluation payload")?;
-        let member: Self = serde_json::from_slice(metadata)?;
-        if member.observation.key != key.0 || module.is_empty()
-            || blake3::hash(module).as_bytes() != &member.observation.module
-            || blake3::hash(&member.stdout).as_bytes() != &member.observation.terminal {
-            return Err("retained evaluator module or terminal differs from its record".into());
-        }
-        Ok(Some((key, member)))
-    }
 
-    pub(super) fn replay_ordered(self, key: wosy_protocol::ComptimeKey, evaluator: &wosy_compiler::OrderedClosedWasip1Site)
-        -> Result<(wosy_protocol::ComptimeResult, wosy_compiler::ScalarExpression, wosy_project::ObservedArtifactEvaluator)> {
-        let decoded = evaluator.read_stdout(&self.stdout)?;
-        let (result, expected_scalar) = ordered_value_identity(evaluator, key, &decoded, &self.stdout)?;
-        if self.observation.key != key.identity().0 || self.observation.result != result.identity().0
-            || self.observation.fragment_ir != *blake3::hash(evaluator.ir()).as_bytes()
-            || self.observation.typed_scalar != expected_scalar {
-            return Err("retained value is not for the exact selected ordered evaluator".into());
-        }
-        Ok((result, decoded, self.observation))
-    }
 }

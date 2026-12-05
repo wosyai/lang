@@ -246,19 +246,6 @@ impl SelectedExportedComptimeOwner<'_> {
     pub fn plan(&self) -> Option<&super::RootedExportedComptime> {
         self.lease.finish_current(|| &self.plan)
     }
-    pub fn retained_results(&self, observed: &wosy_project::packages::OwnedLocalComptimeInputs)
-        -> Result<Option<SelectedComptimeContinuation<'_>>> {
-        let Some(plan) = self.plan() else { return Ok(None); };
-        let inputs = super::source_proposal::rooted_export_input_roster(plan, self.configuration_inputs, observed)?;
-        let keys = inputs.iter().map(|input| input.clone().key().map(|key| key.identity()))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let Some(records) = self.store.read_comptime_members(self.lease, &keys)? else { return Ok(None); };
-        let Some(decoded) = super::source_proposal::replay_concrete_members(plan.source_root(), plan.target(),
-            plan.profile(), plan.id(), plan.evaluators(), wosy_compiler::OrderedClosedWasip1::MAX_STDOUT, inputs, records)?
-            else { return Ok(None); };
-        self.continue_export_results(plan, decoded)
-    }
-
     pub async fn retain_owned_results(&self, generation: i64, executed: &wosy_project::packages::OwnedLocalComptimeExecution)
         -> Result<Option<SelectedComptimeContinuation<'_>>> {
         let Some(plan) = self.plan() else { return Ok(None); };
@@ -334,41 +321,22 @@ impl SelectedOrderedComptimeOwner<'_> {
         }).collect()
     }
 
-    pub fn ordered_hits(&self, observed: &[wosy_project::packages::OwnedLocalComptimeInputs]) -> Result<Option<Vec<bool>>> {
-        let Some(plan) = self.plan() else { return Ok(None); };
-        let keys = self.exact_inputs(plan, observed)?.into_iter().map(|key| key.identity()).collect::<Vec<_>>();
-        Ok(self.store.read_comptime_members(self.lease, &keys)?.map(|records| {
-            keys.iter().map(|key| records.contains_key(key)).collect()
-        }))
-    }
-
     pub async fn retain_ordered_results(
         &self, generation: i64, observed: &[wosy_project::packages::OwnedLocalComptimeInputs],
-        executed: &[Option<wosy_project::packages::OwnedLocalComptimeExecution>],
+        executed: &[wosy_project::packages::OwnedLocalComptimeExecution],
     ) -> Result<Option<SelectedComptimeContinuation<'_>>> {
         let Some(plan) = self.plan() else { return Ok(None); };
         if executed.len() != observed.len() { return Err("incomplete ordered evaluation".into()); }
         let keys = self.exact_inputs(plan, observed)?;
-        let ids = keys.iter().map(|key| key.identity()).collect::<Vec<_>>();
-        let Some(mut retained) = self.store.read_comptime_members(self.lease, &ids)? else { return Ok(None); };
         let mut results = Vec::with_capacity(keys.len());
         for ((key, evaluator), execution) in keys.into_iter().zip(plan.evaluators()).zip(executed) {
-            let result = match execution {
-                Some(execution) => {
-                    let result = super::source_proposal::decode_ordered_closed_result(
-                        plan, evaluator, self.configuration_inputs, generation, &self.execution_seal, execution,
-                    )?;
-                    if result.2.key != key.identity().0 { return Ok(None); }
-                    let [receipt] = execution.pairs() else { return Err("expected one exact evaluator receipt".into()); };
-                    let data = super::source_proposal::CachedComptimeMember::encode(&result.2, receipt)?;
-                    if self.store.retain_exact_typed_comptime(self.lease, data).await?.is_none() { return Ok(None); }
-                    result
-                }
-                None => {
-                    let Some(record) = retained.remove(&key.identity()) else { return Ok(None); };
-                    record.replay_ordered(key, evaluator)?
-                }
-            };
+            let result = super::source_proposal::decode_ordered_closed_result(
+                plan, evaluator, self.configuration_inputs, generation, &self.execution_seal, execution,
+            )?;
+            if result.2.key != key.identity().0 { return Ok(None); }
+            let [receipt] = execution.pairs() else { return Err("expected one exact evaluator receipt".into()); };
+            let data = super::source_proposal::CachedComptimeMember::encode(&result.2, receipt)?;
+            if self.store.retain_exact_typed_comptime(self.lease, data).await?.is_none() { return Ok(None); }
             results.push(result);
         }
         self.continue_ordered(plan, results)
