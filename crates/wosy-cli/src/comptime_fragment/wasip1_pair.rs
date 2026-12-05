@@ -57,7 +57,7 @@ impl StagedWasip1ToolPair {
     ) -> Result<Option<CompletedWasip1TypedBuild>, Box<dyn std::error::Error + Send + Sync>> {
         use crate::source_preparation::ComptimeInputsFreshness;
         use wosy_project::packages::{execute_observed_comptime_set, ComptimeExecutionAttempt, LocalComptimeInputScope};
-        use wosy_protocol::{ComptimeInputs, ComptimeResultRoot, ComptimeWatchIdentity, NodeId};
+        use wosy_protocol::{ComptimeResultRoot, NodeId};
 
         let preparation = self.provision.preparation();
         let chosen = source.selection();
@@ -84,6 +84,9 @@ impl StagedWasip1ToolPair {
         // a separate initial cut and a final full cut after LLVM emission.
         let cancelled = || !still_selected().unwrap_or(false);
         let ir = self.provision.evaluator_ir();
+        // Know the candidate identity before invoking any tool. It is not
+        // permission to replay an opaque execution or an executable digest.
+        let expected = typed_terminal_identity(preparation, ir.blake3)?;
         let attempt = ComptimeExecutionAttempt {
             root: chosen.root.0, authored_cst: preparation.authored_cst().0,
             generation: source.generation(), seal: PreparedComptimeExecutionSeal::fresh(),
@@ -108,45 +111,11 @@ impl StagedWasip1ToolPair {
         };
         let stdout = evaluated.runner().stdout();
         preparation.continuation().evaluator().output().parse_stdout(stdout, preparation.max_stdout())?;
-        let mut shape = blake3::Hasher::new();
-        preparation.continuation().evaluator().output().write_resolved_shape(&mut shape)?;
-        fn hash(domain: &str, value: &impl serde::Serialize) -> Result<NodeId, serde_json::Error> {
-            let mut digest = blake3::Hasher::new_derive_key(domain);
-            serde_json::to_writer(&mut digest, value)?;
-            Ok(NodeId(*digest.finalize().as_bytes()))
-        }
-        let mut watches = Vec::with_capacity(watched.files.len());
-        for watch in &watched.files {
-            let tag = match watch.root {
-                wosy_project::packages::WatchRoot::OwningPackage => 0u8,
-                wosy_project::packages::WatchRoot::ConsumingProject => 1,
-            };
-            watches.push(ComptimeWatchIdentity {
-                input: hash("Wosy resolved comptime watch v1", &(tag, &watch.path))?,
-                content: NodeId::parse_hex(&watch.revision.0)?,
-            });
-        }
-        static IMAGE: std::sync::OnceLock<NodeId> = std::sync::OnceLock::new();
-        let compiler_image = if let Some(image) = IMAGE.get() { *image } else {
-            let image = wosy_protocol::compiler_image_digest(std::fs::File::open("/proc/self/exe")?)?;
-            *IMAGE.get_or_init(|| image)
-        };
-        let tools = preparation.declared_tools();
-        let (_, builder) = tools.builder();
-        let key = ComptimeInputs {
-            fragment_ir: NodeId(*evaluated.ir().as_bytes()),
-            function: hash("Wosy authored comptime function v1", &(preparation.authored_cst(), &watched.id))?,
-            specialization: hash("Wosy concrete comptime specialization v1", &Vec::<wosy_protocol::ComptimeScalarValue>::new())?,
-            concrete_values: Vec::new(), target: watched.target.clone(), profile: watched.profile.clone(), compiler_image,
-            builder: hash("Wosy declared comptime builder v1", &tools.builder())?,
-            runner: hash("Wosy declared comptime runner v1", &tools.runner())?,
-            toolchain: hash("Wosy declared comptime toolchain v1", &builder.toolchain_identity)?,
-            params: hash("Wosy empty comptime parameters v1", &())?,
-            permissions: hash("Wosy empty comptime permissions v1", &())?,
-            watches,
-        }.key()?;
         let terminal = NodeId(*blake3::hash(stdout).as_bytes());
-        let typed = key.identify_typed_stdout(NodeId(*shape.finalize().as_bytes()), terminal)?;
+        if evaluated.ir() != &ir.blake3 {
+            return Err("typed comptime execution did not observe the selected IR".into());
+        }
+        let typed = expected.key.identify_typed_stdout(expected.shape, terminal)?;
         let result = ComptimeResultRoot::identify(chosen.root, &watched.target, &watched.profile, [typed])?;
         if !fresh()? { return Ok(None); }
         let observation = wosy_project::ArtifactComptimeObservation {
@@ -154,13 +123,68 @@ impl StagedWasip1ToolPair {
             configuration_inputs: preparation.configuration_inputs().0,
             site: watched.id.clone(), watches: watched.files.clone(), additional_sites: Vec::new(),
             observed_evaluators: vec![wosy_project::ObservedArtifactEvaluator {
-                key: key.identity().0, result: typed.identity().0,
+                key: expected.key.identity().0, result: typed.identity().0,
                 fragment_ir: *evaluated.ir().as_bytes(), module: *evaluated.module().as_bytes(),
                 terminal: terminal.0, typed_scalar: None,
             }],
         };
         Ok(Some(CompletedWasip1TypedBuild { source: source.clone(), result: typed, execution: executed, observation }))
     }
+}
+
+
+/// Authored and staged identity only. No stdout/module is accepted here and
+/// opaque tool configurations still run the actual selected executable pair.
+struct ExpectedTypedTerminal {
+    key: wosy_protocol::ComptimeKey,
+    shape: wosy_protocol::NodeId,
+}
+
+fn typed_terminal_identity(
+    preparation: &crate::source_preparation::PreparedWasip1ComptimeInputs,
+    fragment_ir: blake3::Hash,
+) -> Result<ExpectedTypedTerminal, Box<dyn std::error::Error + Send + Sync>> {
+    use wosy_protocol::{ComptimeInputs, ComptimeWatchIdentity, NodeId};
+
+    let watched = preparation.watches();
+    let mut shape = blake3::Hasher::new();
+    preparation.continuation().evaluator().output().write_resolved_shape(&mut shape)?;
+    fn hash(domain: &str, value: &impl serde::Serialize) -> Result<NodeId, serde_json::Error> {
+        let mut digest = blake3::Hasher::new_derive_key(domain);
+        serde_json::to_writer(&mut digest, value)?;
+        Ok(NodeId(*digest.finalize().as_bytes()))
+    }
+    let mut watches = Vec::with_capacity(watched.files.len());
+    for watch in &watched.files {
+        let tag = match watch.root {
+            wosy_project::packages::WatchRoot::OwningPackage => 0u8,
+            wosy_project::packages::WatchRoot::ConsumingProject => 1,
+        };
+        watches.push(ComptimeWatchIdentity {
+            input: hash("Wosy resolved comptime watch v1", &(tag, &watch.path))?,
+            content: NodeId::parse_hex(&watch.revision.0)?,
+        });
+    }
+    static IMAGE: std::sync::OnceLock<NodeId> = std::sync::OnceLock::new();
+    let compiler_image = if let Some(image) = IMAGE.get() { *image } else {
+        let image = wosy_protocol::compiler_image_digest(std::fs::File::open("/proc/self/exe")?)?;
+        *IMAGE.get_or_init(|| image)
+    };
+    let tools = preparation.declared_tools();
+    let (_, builder) = tools.builder();
+    let key = ComptimeInputs {
+        fragment_ir: NodeId(*fragment_ir.as_bytes()),
+        function: hash("Wosy authored comptime function v1", &(preparation.authored_cst(), &watched.id))?,
+        specialization: hash("Wosy concrete comptime specialization v1", &Vec::<wosy_protocol::ComptimeScalarValue>::new())?,
+        concrete_values: Vec::new(), target: watched.target.clone(), profile: watched.profile.clone(), compiler_image,
+        builder: hash("Wosy declared comptime builder v1", &tools.builder())?,
+        runner: hash("Wosy declared comptime runner v1", &tools.runner())?,
+        toolchain: hash("Wosy declared comptime toolchain v1", &builder.toolchain_identity)?,
+        params: hash("Wosy empty comptime parameters v1", &())?,
+        permissions: hash("Wosy empty comptime permissions v1", &())?,
+        watches,
+    }.key()?;
+    Ok(ExpectedTypedTerminal { key, shape: NodeId(*shape.finalize().as_bytes()) })
 }
 
 
