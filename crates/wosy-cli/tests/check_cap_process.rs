@@ -2261,14 +2261,32 @@ fn check_cap_process_continues_across_more_than_sixty_four_exact_call_frames() {
                 }
             }
         }
-        // Initial caller arguments do not establish this property for a
-        // separately callable body. Package scope already declines the
-        // shallow case; more stack frames do not add caller authority.
+        // These wrappers have no exported entry and descend is called in
+        // both of its observed contexts. Package scope adds roots for truly
+        // unused or independently callable code, not for an imagined second
+        // invocation of an already reached private function.
         for wrappers in [2, 72] {
-            fs::write(project.0.join("src/main.w"), render("n <= 1", wrappers)).unwrap();
-            assert_terminal(&project.run(&["--declared-package"]), 2, b"",
-                b"wosy: check: unsupported analysis; no result published\n");
-            assert!(!project.output().exists());
+            for (condition,status) in [("n <= 1",0),("n != 0",13)] {
+                fs::write(project.0.join("src/main.w"), render(condition, wrappers)).unwrap();
+                for flags in [vec!["--declared-package"],vec!["--declared-package","--all-errors"]] {
+                    let report=project.run(&flags);
+                    if status==0 {
+                        assert_terminal(&report,0,b"",b"");
+                        assert!(!project.output().exists());
+                    } else {
+                        assert_terminal(&report,13,b"frame",b"[frame]");
+                        assert_eq!(fs::read(project.output().join("frame.txt")).unwrap(),b"frame");
+                        project.clear();
+                    }
+                }
+            }
+        }
+        if layout=="wasm-wasip1" {
+            let export=format!("{DEV_EXPORTS}browser_entry = \"descend\"\n");
+            project.package("",layout,"dev",&export,&render("n <= 1",2));
+            // Declaring a genuine independent entry must not let its full
+            // u8 domain inherit n=0 and n=1 from the source-only launch.
+            assert!(!project.run(&["--declared-package","--all-errors"]).status.success());
         }
     }
 }
