@@ -2634,7 +2634,7 @@ fn imported_comptime_capture_distinguishes_same_named_bindings_across_packages()
 #[test]
 #[ignore = "requires clang, wasm-ld, python3 and wasmtime"]
 fn imported_comptime_capture_tracks_initialization_through_a_distinct_alias() {
-    for (early, should_build) in [("beta", true), ("alpha", false)] {
+    for (early, transitive, should_build) in [("beta", false, true), ("alpha", false, false), ("alpha", true, true)] {
         let fixture = Scratch::new();
         let root = &fixture.0.join("app");
         fs::create_dir(root).unwrap();
@@ -2651,6 +2651,21 @@ fn imported_comptime_capture_tracks_initialization_through_a_distinct_alias() {
             // Both actual packages export the same name and same value. Only
             // the exact owner, not spelling or value, can prove readiness.
             fs::write(dependency.join("src/library.w"), "%%start\nu32 constant = 14;\n%%end\n").unwrap();
+        }
+        if transitive {
+            let alpha = fixture.0.join("alpha");
+            let manifest = alpha.join("wosy.toml");
+            fs::write(&manifest, fs::read_to_string(&manifest).unwrap()
+                + "
+[dependencies.beta]
+path = "../beta"
+").unwrap();
+            fs::write(alpha.join("src/library.w"),
+                r#"%%start
+child = namespace beta "library.w";
+u32 constant = 14;
+%%end
+"#).unwrap();
         }
         let main = root.join("main.w");
         fs::write(&main, fs::read_to_string(&main).unwrap().replace("%%start\n",
