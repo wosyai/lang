@@ -24387,5 +24387,28 @@ fn returned_owning_record_proves_the_exact_field_move_without_releasing_it() {
         assert_eq!(returning.fields.len(), 1);
         assert!(!plan.releases.iter().any(|(owner, field)|
             *owner == returning.owner && returning.fields.contains(field)));
+        use inkwell::{memory_buffer::MemoryBuffer, values::CallSiteValue};
+        let ir = emit_scalar_build_project_llvm(&checked).expect("real owning record call").to_text();
+        let context = Context::create();
+        let module = context.create_module_from_ir(
+            MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "owning-record-release-counts"),
+        ).unwrap();
+        module.verify().unwrap();
+        let producer = module.get_function(&self_tail_test_symbol(&source, true, "make")).unwrap();
+        let consumer = module.get_function(&self_tail_test_symbol(&source, true, "consume")).unwrap();
+        let free = module.get_function(super::CORE_FREE_SYMBOL).unwrap();
+        let alloc = module.get_function(super::CORE_ALLOC_SYMBOL).unwrap();
+        let count = |body: inkwell::values::FunctionValue<'_>, target| body
+            .get_basic_blocks().into_iter().flat_map(|block|
+                std::iter::successors(block.get_first_instruction(), |instruction| instruction.get_next_instruction()))
+            .filter(|&instruction| CallSiteValue::try_from(instruction).ok()
+                .is_some_and(|call| call.get_called_fn_value() == Some(target)))
+            .count();
+        assert_eq!(producer.count_params(), 4, "two authored arguments and the two result destinations");
+        assert_eq!(count(producer, alloc), 1, "only original backing allocation");
+        assert_eq!(count(producer, free), 0, "producer must not retire the transferred backing");
+        assert_eq!(count(consumer, alloc), 0, "receiver must not allocate a duplicate backing");
+        assert_eq!(count(consumer, producer), 1);
+        assert_eq!(count(consumer, free), 1, "receiver releases the original backing once");
     }
 }
