@@ -1,6 +1,6 @@
 //! Transfer the typed exclusive-loan contract to LLVM memory accesses without
 //! changing pointer ABI contracts or adding a runtime test.
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::basic_block::BasicBlock;
@@ -83,13 +83,14 @@ fn invariant_tail_loans<'ctx>(
     function: FunctionValue<'ctx>,
     formals: &[BasicValueEnum<'ctx>],
     references: &BTreeMap<usize, ScalarReferenceMutability>,
+    forwarded: Option<FunctionValue<'ctx>>,
     accesses: &[(InstructionValue<'ctx>, usize)],
 ) -> bool {
     if function.get_type().get_return_type().is_some()
         || references.len() != 2
         || formals.iter().enumerate().any(|(i, value)| value.is_pointer_value() != references.contains_key(&i))
-        || !accesses.iter().any(|(access, i)| access.get_opcode() == InstructionOpcode::Store
-            && references[i] == ScalarReferenceMutability::Mutable)
+        || (forwarded.is_none() && !accesses.iter().any(|(access, i)| access.get_opcode() == InstructionOpcode::Store
+            && references[i] == ScalarReferenceMutability::Mutable))
     {
         return false;
     }
@@ -102,7 +103,7 @@ fn invariant_tail_loans<'ctx>(
                 InstructionOpcode::Call => {
                     let Some(callee) = CallSiteValue::try_from(inst).ok().and_then(|call| call.get_called_fn_value())
                         else { return false };
-                    if callee == function {
+                    if callee == forwarded.unwrap_or(function) {
                         if recurrence.is_some() || !references.keys().all(|&i| {
                             operand(inst, i as u32).and_then(|value| address_formal(value, formals, function)) == Some(i)
                                 && operand(inst, i as u32).is_some_and(|value| {
@@ -160,20 +161,23 @@ fn invariant_tail_loans<'ctx>(
     // invariant self call. A terminating panic does not permit more accesses.
     fn reaches_tail<'ctx>(
         block: BasicBlock<'ctx>, tail: BasicBlock<'ctx>, panics: &HashSet<BasicBlock<'ctx>>,
-        visiting: &mut HashSet<BasicBlock<'ctx>>,
+        visiting: &mut HashSet<BasicBlock<'ctx>>, memo: &mut HashMap<BasicBlock<'ctx>, bool>,
     ) -> bool {
         if block == tail || panics.contains(&block) { return true }
+        if let Some(result) = memo.get(&block) { return *result }
         if !visiting.insert(block) { return false }
         let result = block.get_terminator().is_some_and(|terminator| {
             terminator.get_opcode() == InstructionOpcode::Br
                 && terminator.get_operands().filter_map(|operand| operand?.block())
-                    .all(|target| reaches_tail(target, tail, panics, visiting))
+                    .all(|target| reaches_tail(target, tail, panics, visiting, memo))
         });
         visiting.remove(&block);
+        memo.insert(block, result);
         result
     }
+    let mut memo = HashMap::new();
     accesses.iter().all(|(access, _)| access.get_parent()
-        .is_some_and(|block| reaches_tail(block, tail, &terminal_panics, &mut HashSet::new())))
+        .is_some_and(|block| reaches_tail(block, tail, &terminal_panics, &mut HashSet::new(), &mut memo)))
 }
 
 pub(super) fn annotate<'ctx>(
@@ -184,6 +188,8 @@ pub(super) fn annotate<'ctx>(
 ) -> Result<(), String> {
     let scope_kind = context.get_kind_id("alias.scope");
     let noalias_kind = context.get_kind_id("noalias");
+    let mut stable = Vec::new();
+    let mut wrappers = Vec::new();
     for (name, function) in functions {
         let Some(entry) = function.get_first_basic_block() else { continue };
         let Some(ScalarType::Callable { parameters, .. }) = signatures.get(name) else { continue };
@@ -212,14 +218,13 @@ pub(super) fn annotate<'ctx>(
         }
         // Do not introduce any marker without two traced arguments.
         let used = accesses.iter().map(|(_, formal)| *formal).collect::<std::collections::BTreeSet<_>>();
+        if accesses.is_empty() {
+            wrappers.push((*function, formals, references));
+            continue;
+        }
         if used.len() < 2 { continue; }
-        if invariant_tail_loans(*function, &formals, &references, &accesses) {
-            let kind = Attribute::get_named_enum_kind_id("noalias");
-            for (&i, mutability) in &references {
-                if *mutability == ScalarReferenceMutability::Mutable {
-                    function.add_attribute(AttributeLoc::Param(i as u32), context.create_enum_attribute(kind, 0));
-                }
-            }
+        if invariant_tail_loans(*function, &formals, &references, None, &accesses) {
+            stable.push((*function, references.clone()));
         }
         let domain = context.metadata_node(&[context.metadata_string(&format!("wosy.exclusive.{name}")).into()]);
         let scopes = used.iter().map(|formal| {
@@ -247,6 +252,32 @@ pub(super) fn annotate<'ctx>(
             if !peers.is_empty() {
                 instruction.set_metadata(context.metadata_node(&peers), noalias_kind)
                     .map_err(|error| format!("{error:?}"))?;
+            }
+        }
+    }
+    // A closed forwarding wrapper must pass the identical, same-role loans
+    // intact to an already-verified recurrence. This carries the contract
+    // through inlining without assuming every caller of a checked API is closed.
+    loop {
+        let mut added = Vec::new();
+        wrappers.retain(|(function, formals, references)| {
+            if stable.iter().any(|(callee, expected)| expected == references
+                && invariant_tail_loans(*function, formals, references, Some(*callee), &[]))
+            {
+                added.push((*function, references.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        if added.is_empty() { break }
+        stable.extend(added);
+    }
+    let kind = Attribute::get_named_enum_kind_id("noalias");
+    for (function, references) in stable {
+        for (index, mutability) in references {
+            if mutability == ScalarReferenceMutability::Mutable {
+                function.add_attribute(AttributeLoc::Param(index as u32), context.create_enum_attribute(kind, 0));
             }
         }
     }

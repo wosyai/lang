@@ -9765,6 +9765,8 @@ struct Buffer { f32[16] data; }
 unit(*!Buffer, *!Buffer, u64, u64) stable = fn(a,b,i,n) {
     if (i < n) { (*a).data[i] = (*a).data[i] + (*b).data[i]; stable(a,b,i+1,n); };
 };
+unit(*!Buffer, *!Buffer, u64) wrapper = fn(a,b,n) { stable(a,b,0,n); };
+unit(*!Buffer, *!Buffer, u64) wrong_roles = fn(a,b,n) { stable(b,a,0,n); };
 unit(*!Buffer, *!Buffer, u64, u64) swapped = fn(a,b,i,n) {
     if (i < n) { (*a).data[i] = (*a).data[i] + (*b).data[i]; swapped(b,a,i+1,n); };
 };
@@ -9780,7 +9782,7 @@ unit(*!Buffer, *Buffer, u64, u64) partial = fn(a,b,i,n) {
         let validation = analyze_scalar_build(&prepared);
         assert!(validation.diagnostics().is_empty(), "{:?}", validation.diagnostics());
         let ir = emit_scalar_build_single_module_llvm(&validation).unwrap().to_text();
-        for (name, expected) in [("stable", true), ("swapped", false), ("ordinary", false), ("partial", false)] {
+        for (name, expected) in [("stable", true), ("wrapper", true), ("wrong_roles", false), ("swapped", false), ("ordinary", false), ("partial", false)] {
             let declaration = ir.lines().find(|line| line.starts_with(&format!("define void @{name}(")))
                 .expect("authored function");
             assert_eq!(declaration.contains("ptr noalias %a"), expected, "{declaration}");
