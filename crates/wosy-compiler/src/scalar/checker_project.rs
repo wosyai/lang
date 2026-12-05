@@ -6626,7 +6626,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                         // prepare_exact_child already authenticated the
                         // resolved edge and completed namespace owner.
                         let qualified_scalar = trace.borrow().proof_free_scalar_initializers && frame.source != child.source
-                            && closed_startup_qualified_scalar_wrapper(frame.body, frame.source)
+                            && (closed_startup_qualified_scalar_wrapper(frame.body, frame.source)
+                                || (frame.plain_unit_frame && closed_actual_unit_with_scalar_history_frame(frame.body)))
                             && matches!(call, ExactCallEffect::Scalar { binding: Some(_), ty, .. } if is_integer_type(ty))
                             && closed_startup_scalar_history(child.body)
                             && matches!(child.body.boundary.parameters.as_slice(), [entry] if is_integer_type(&entry.ty))
@@ -6646,7 +6647,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                         // it neither invokes the symbolic cursor nor replays calls.
                         let plain_unit_edge = frame.plain_unit_frame
                             && matches!(call, ExactCallEffect::Unit(_))
-                            && closed_actual_unit_history_frame(child.body);
+                            && closed_actual_unit_with_scalar_history_frame(child.body);
                         if plain_unit_edge {
                             trace.borrow_mut().charge_plain_history_frame(child.body).ok_or(ProjectCheck::Unsupported)?;
                             child.plain_unit_frame = true;
@@ -7601,7 +7602,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             let matches_plain_snapshot = snapshot_candidate
                 && closed_snapshot_history(body, linked_fixed_snapshot);
             let plain_unit_tree = search.proof_free_scalar_initializers && *expected == ScalarType::Unit
-                && !body.call_occurrences.is_empty() && closed_actual_unit_history_frame(body);
+                && !body.call_occurrences.is_empty() && closed_actual_unit_with_scalar_history_frame(body);
             let ordinary_qualified = search.proof_free_scalar_initializers
                 && (matches_plain_scalar || plain_unit_tree || (*expected == ScalarType::Unit
                     && body.checker_named_route_frame() && literal_history_directives(body)));
@@ -15688,6 +15689,16 @@ fn closed_array_extent_history(body: &FunctionCallSites) -> bool {
 
 #[cfg(feature = "internal-checker")]
 fn closed_actual_unit_history_frame(body: &FunctionCallSites) -> bool {
+    closed_actual_unit_history_shape(body,false)
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_actual_unit_with_scalar_history_frame(body: &FunctionCallSites) -> bool {
+    closed_actual_unit_history_shape(body,true)
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_actual_unit_history_shape(body: &FunctionCallSites, bound_scalar: bool) -> bool {
     if closed_array_extent_history(body) { return true; }
     !body.structure.has_ordinary_contextual_places()
         // The ordinary exact cursor decides branch reachability, not
@@ -15698,6 +15709,10 @@ fn closed_actual_unit_history_frame(body: &FunctionCallSites) -> bool {
                 match body.resolved_call_site(site.ordinal).map(|call| &call.target) {
                     Some(ResolvedCallTarget::Core(crate::scalar::CoreOperationId::SystemPanic)) =>
                         signature.parameters.is_empty() && signature.outputs.outputs.is_empty(),
+                    Some(ResolvedCallTarget::ModuleCallable { concrete: ConcreteCallSelection::Declaration, .. }) =>
+                        matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit
+                            || (bound_scalar && is_integer_type(&output.ty)
+                                && body.structure.checker_integer_call_locals.values().any(|local|local.call==site.ordinal))),
                     _ => matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit),
                 }
             }))

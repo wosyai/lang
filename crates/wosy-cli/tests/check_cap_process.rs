@@ -2196,6 +2196,43 @@ fn exact_mutual_unit_reentry_keeps_complete_arguments_and_the_original_continuat
 }
 
 #[test]
+fn reached_qualified_scalar_result_keeps_its_original_unit_continuation() {
+    let source=r#"%%start
+        lib=namespace app "library.w";
+        unit(i8) visit=fn(entry){
+            i8 returned=lib.walk(80);
+            i8 shifted=returned+1;
+            if (entry==2) { PREDICATE };
+        };
+        visit(1);
+        visit(2);
+    %%end"#;
+    for layout in ["native","wasm-wasip1"] {
+        for (predicate,status) in [("shifted==8",0),("shifted==9",98)] {
+            let fixture=Fixture::new();
+            let terminal=require("qualified scalar",98,"qualified-scalar.txt").replacen("false",predicate,1);
+            fixture.package("",layout,"dev","",&source.replace("PREDICATE",&terminal));
+            fs::write(fixture.0.join("src/library.w"),r#"%%start
+                i8(u8) walk=fn(n){ if (n<1) { 7 } else { 7 } };
+            %%end"#).unwrap();
+            for scope in ["--main-flow-only","--declared-package"] {
+                for budget in ["--max-errors=1","--all-errors"] {
+                    let result=fixture.run(&[scope,budget]);
+                    if status==0 {
+                        assert_terminal(&result,0,b"",b"");
+                        assert!(!fixture.output().exists());
+                    } else {
+                        assert_terminal(&result,98,b"qualified scalar",b"[qualified scalar]");
+                        assert_eq!(fs::read(fixture.output().join("qualified-scalar.txt")).unwrap(),b"qualified scalar");
+                        fixture.clear();
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn check_cap_process_preserves_exact_values_beyond_former_passive_nesting_ceiling() {
     let layers = 20;
     let ty = format!("f32{}", "[1]".repeat(layers));
