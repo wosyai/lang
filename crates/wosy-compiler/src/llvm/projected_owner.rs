@@ -260,6 +260,9 @@ pub(super) struct ProjectedOwnerEmitter<'ctx> {
     indexed_null_arms: BTreeSet<usize>,
     pending_trees: BTreeMap<usize, Vec<IndexedTreeRecord<'ctx>>>,
     received_trees: BTreeSet<usize>,
+    record_calls: BTreeMap<usize, BTreeSet<ScalarStructFieldId>>,
+    pending_records: BTreeMap<usize, (PointerValue<'ctx>, PointerValue<'ctx>)>,
+    received_records: BTreeSet<usize>,
     tree_formals: BTreeSet<usize>,
     handoff_sidecars: BTreeMap<IndexedTreeInputKey, PointerValue<'ctx>>,
     handed_off_trees: BTreeSet<usize>,
@@ -282,10 +285,13 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
                 _ => {}
             }
         }
+        let record_calls = plan.received_record_fields.values()
+            .map(|(_, call, fields)| (*call, fields.keys().cloned().collect())).collect();
         Self { plan, branch_child_slots: BTreeMap::new(), live_roots: BTreeMap::new(), literal_members, generated: BTreeMap::new(), children: BTreeMap::new(), vacant: BTreeSet::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
             fixed_arrays: BTreeMap::new(),
             indexed_releases: BTreeSet::new(), indexed_root_releases: BTreeSet::new(), indexed_accesses: BTreeSet::new(), indexed_borrows: BTreeSet::new(), indexed_installs: BTreeSet::new(), replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), indexed_return_base: None, indexed_return_arms: BTreeSet::new(), indexed_null_arms: BTreeSet::new(),
             root_replacements: BTreeSet::new(), pending_trees: BTreeMap::new(), received_trees: BTreeSet::new(), tree_formals: BTreeSet::new(),
+            record_calls, pending_records: BTreeMap::new(), received_records: BTreeSet::new(),
             handoff_sidecars: BTreeMap::new(), handed_off_trees: BTreeSet::new(), released: false, returned: false }
     }
 
@@ -296,6 +302,7 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
 
     pub(super) fn finish(self) -> Result<(), String> {
         if !self.released || self.returned != (self.plan.returning.is_some() || self.plan.returning_tree.is_some() || self.plan.checked_indexed_alternatives.is_some())
+            || !self.pending_records.is_empty() || self.received_records.len() != self.record_calls.len()
             || !self.pending_trees.is_empty() || self.received_trees.len() != self.plan.received_trees.len() || !self.generated.is_empty() || !self.fixed_arrays.is_empty() || !self.fields.is_empty() || !self.vacant.is_empty()
             || self.tree_formals.len() != self.plan.formal_trees.len()
             || !self.handed_off_trees.iter().eq(self.plan.tree_handoffs.keys()) || !self.handoff_sidecars.is_empty()
@@ -1442,6 +1449,65 @@ pub(super) fn publish_record_return<'ctx>(
     frame.returned = true;
     state.projected_owner = Some(frame);
     Ok(())
+}
+
+pub(super) fn reserve_record_input<'ctx>(
+    context: &'ctx Context, state: &EmitState<'ctx, '_>, expression: &ScalarExpression,
+) -> Result<Option<(usize, PointerValue<'ctx>)>, String> {
+    let Some(frame) = state.projected_owner.as_ref() else { return Ok(None); };
+    let Some(call) = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression)) else { return Ok(None); };
+    let Some(fields) = frame.record_calls.get(&call) else { return Ok(None); };
+    if fields.is_empty() { return Err("owning record call has empty field inventory".into()); }
+    let slot = entry_alloca(state, record_return_sidecar_type(context, fields).into(), "owning_record_sidecar")?;
+    Ok(Some((call, slot)))
+}
+
+pub(super) fn stage_record_input<'ctx>(
+    state: &mut EmitState<'ctx, '_>, call: usize, physical: PointerValue<'ctx>, sidecar: PointerValue<'ctx>,
+) -> Result<(), String> {
+    let frame = state.projected_owner.as_mut().ok_or("missing owning record caller frame")?;
+    if !frame.record_calls.contains_key(&call) || frame.pending_records.insert(call, (physical, sidecar)).is_some() {
+        return Err("owning record result duplicated or changed occurrence".into());
+    }
+    Ok(())
+}
+
+pub(super) fn bind_record_input<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, binding: &crate::ScalarBinding, value: &EmitValue<'ctx>,
+) -> Result<bool, String> {
+    let Some(frame) = state.projected_owner.as_ref() else { return Ok(false); };
+    let Some(nodes) = state.body_call_nodes else { return Ok(false); };
+    let Some((block, item)) = nodes.binding_position(binding) else { return Ok(false); };
+    let Some((owner, call, fields)) = frame.plan.received_record_fields.get(&(block, item, 0)).cloned() else { return Ok(false); };
+    let [receiver] = binding.receivers.as_slice() else { return Err("owning record changed receiver arity".into()); };
+    let ScalarType::Struct(structure) = &receiver.ty else { return Err("owning record receiver lost its nominal identity".into()); };
+    let (physical, sidecar) = frame.pending_records.get(&call).copied().ok_or("owning record binding lacks call receipt")?;
+    if receiver.name_span != owner.declaration_span || nodes.expression_ordinal(&binding.value) != Some(call)
+        || !matches!(value, EmitValue::Basic(BasicValueEnum::PointerValue(actual)) if *actual == physical)
+        || fields.keys().any(|field| &field.structure != structure)
+        || frame.received_records.contains(&call)
+    { return Err("owning record changed its exact receipt destination".into()); }
+    let shape: BTreeSet<_> = fields.keys().cloned().collect();
+    let raw = state.builder.build_load(record_return_sidecar_type(context, &shape), sidecar, "owned_record_descriptor")
+        .map_err(builder_error)?.into_struct_value();
+    let mut slots = BTreeMap::new();
+    for (index, (field, element)) in fields.into_iter().enumerate() {
+        let index = u32::try_from(index).map_err(|_| "owning record sidecar index nonrepresentable")?;
+        let tuple = state.builder.build_extract_value(raw, index, "owned_record_field")
+            .map_err(builder_error)?.into_struct_value();
+        let slot = ProjectedPairSlot::reserve(context, state, state.target_layout, &element)?;
+        let pair = slot.unpack(state, tuple)?;
+        slot.publish(context, state, pair)?;
+        slots.insert((owner.clone(), field), slot);
+    }
+    let frame = state.projected_owner.as_mut().ok_or("owning record lost its receipt frame")?;
+    for (key, slot) in slots {
+        if frame.fields.insert(key, slot).is_some() { return Err("owning record receipt overwrote a live field".into()); }
+    }
+    frame.pending_records.remove(&call);
+    frame.received_records.insert(call);
+    state.storage.insert(receiver.name.clone(), (physical, receiver.ty.clone()));
+    Ok(true)
 }
 
 pub(super) fn expected_tree_input(

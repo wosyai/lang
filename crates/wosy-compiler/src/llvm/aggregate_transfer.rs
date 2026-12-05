@@ -2575,8 +2575,9 @@ fn emit_ordinary_result_call<'ctx, 'module>(
     let [output] = outputs.outputs.as_slice() else {
         return Err("invalid ordinary aggregate output sequence".into());
     };
+    let record_input = super::projected_owner::reserve_record_input(context, state, expression)?;
     if !matches!(output.ty, ScalarType::Struct(_)) || parameters.len() != arguments.len()
-        || function.count_params() as usize != parameters.len() + 1
+        || function.count_params() as usize != parameters.len() + 1 + usize::from(record_input.is_some())
         || function.get_type().get_return_type().is_some()
         || function.get_linkage() != Linkage::Internal
         || state.dynamic_owner_outputs.get(symbol).is_some_and(|owners| !owners.is_empty())
@@ -2584,7 +2585,7 @@ fn emit_ordinary_result_call<'ctx, 'module>(
         return Err("invalid ordinary aggregate destination call ABI".into());
     }
     let destination = entry_storage_alloca(context, state, &output.ty, "ordinary_result_destination")?;
-    let mut operands = Vec::with_capacity(parameters.len() + 1);
+    let mut operands = Vec::with_capacity(parameters.len() + 1 + usize::from(record_input.is_some()));
     for (argument, parameter) in arguments.iter().zip(parameters) {
         let emitted = match project {
             Some((module, modules)) => emit_project_typed_expression(context, state, argument, parameter, module, modules)?,
@@ -2593,7 +2594,11 @@ fn emit_ordinary_result_call<'ctx, 'module>(
         operands.push(BasicMetadataValueEnum::from(take_basic(emitted)?));
     }
     operands.push(destination.into());
+    if let Some((_, sidecar)) = record_input { operands.push(sidecar.into()); }
     state.builder.build_call(function, &operands, "").map_err(builder_error)?;
+    if let Some((call, sidecar)) = record_input {
+        super::projected_owner::stage_record_input(state, call, destination, sidecar)?;
+    }
     Ok(EmitValue::Basic(destination.into()))
 }
 

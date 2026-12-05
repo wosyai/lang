@@ -2929,6 +2929,7 @@ fn store_binding_outputs<'ctx, 'module>(
     }
     if aggregate_transfer::bind_tree_forward(state, binding, &value)? { return Ok(()); }
     if projected_owner::bind_tree_input(context, state, binding, &value)? { return Ok(()); }
+    if projected_owner::bind_record_input(context, state, binding, &value)? { return Ok(()); }
     if aggregate_transfer::store_received_binding(context, state, binding, &value)? {
         return Ok(());
     }
