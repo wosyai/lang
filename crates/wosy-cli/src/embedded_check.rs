@@ -406,9 +406,11 @@ impl Plan{
                     .into_iter().flatten().any(|span|!owns(span)){
                     return Err("foreign Check effect".into())
                 }
-                // Validate every report code prior to any visible output.
-                let code=u8::try_from(&deferred.code).map_err(|_|"Check status outside byte range")?;
-                if code!=0 && first_nonzero.is_none(){first_nonzero=Some(code);}
+                // Transport can represent only the selected process code,
+                // not necessarily every authored integer in the report.
+                if first_nonzero.is_none() && deferred.code.bits() != 0 {
+                    first_nonzero = Some(&deferred.code);
+                }
                 for file in &deferred.files{
                     if [&file.path_span,&file.bytes_span].into_iter().flatten().any(|span|!owns(span)){
                         return Err("foreign Check file".into())
@@ -420,12 +422,14 @@ impl Plan{
             }
         }
         if diagnostics_failed && has_effects {return Err("invalid Check cannot publish effects".into())}
+        let status = first_nonzero.map(u8::try_from).transpose()
+            .map_err(|_| "Check status outside byte range")?.unwrap_or(0);
         #[cfg(not(target_os="linux"))]
         {
             let _=root;
             if !files.is_empty(){return Err("Check file publication unavailable on this platform".into());}
         }
-        Ok(Self{status:first_nonzero.unwrap_or(0),
+        Ok(Self{status,
             #[cfg(target_os="linux")]
             files:if files.is_empty(){None}else{Some(files::FilePreflight::new(root,&files)?)},
         })
