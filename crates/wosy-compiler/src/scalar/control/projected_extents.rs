@@ -723,8 +723,10 @@ impl<'a> ProjectedExtents<'a> {
                 (moved, structure, source)
             } else if let Some((structure, [left, right])) = self.local_record_choice(value, bind) {
                 let K::Bind { binding: destination } = &self.cfg.points.get(bind.0)?.kind else { continue; };
-                let mut insert = |source| successors.entry((structure, source)).and_modify(|entry| *entry = None)
-                    .or_insert((source != destination && value < bind).then_some(destination));
+                let mut insert = |source| {
+                    successors.entry((structure, source)).and_modify(|entry| *entry = None)
+                        .or_insert((source != destination && value < bind).then_some(destination));
+                };
                 insert(left.owner);
                 if left.owner != right.owner { insert(right.owner); }
                 continue;
