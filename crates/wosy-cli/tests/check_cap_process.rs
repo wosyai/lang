@@ -2456,6 +2456,46 @@ fn qualified_scalar_replacement_updates_the_completed_owner_without_reinitializi
 }
 
 #[test]
+fn qualified_boolean_state_keeps_the_actual_value_and_branch_after_assignment() {
+    let check_old=require("old",41,"old.txt").replacen("false","!old",1);
+    let check_current=require("current",42,"current.txt").replacen("false","current",1);
+    let check_unconditional=require("last",43,"last.txt");
+    for layout in ["native","wasm-wasip1"] {
+        for flag in ["true","false"] {
+            let app=format!(r#"%%start
+                first=namespace foreign "source.w";
+                bool old=first.value;
+                first.value = {flag};
+                second=namespace foreign "source.w";
+                bool current=second.read();
+                {check_old}
+                {check_current}
+                {check_unconditional}
+            %%end"#);
+            let project=Fixture::new();
+            project.package("",layout,"dev","[dependencies.foreign]\npath = \"foreign\"",&app);
+            project.package("foreign",layout,"dev","","%%start\n%%end");
+            fs::write(project.0.join("foreign/src/source.w"),"%%start bool value=false; bool() read=fn{value}; %%end").unwrap();
+            for scope in ["--main-flow-only","--declared-package"] {
+                for (budget,all) in [("--max-errors=1",false),("--all-errors",true)] {
+                    let observed=project.run(&[scope,budget]);
+                    let (status,out,err)=match (flag,all) {
+                        ("true",_) => (43,"last","[last]"),
+                        (_,true) => (42,"currentlast","[current][last]"),
+                        (_,false) => (42,"current","[current]"),
+                    };
+                    assert_terminal(&observed,status,out.as_bytes(),err.as_bytes());
+                    assert!(!project.output().join("old.txt").exists());
+                    assert_eq!(project.output().join("current.txt").exists(),flag=="false");
+                    assert_eq!(project.output().join("last.txt").exists(),all||flag=="true");
+                    project.clear();
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn check_cap_process_preserves_exact_values_beyond_former_passive_nesting_ceiling() {
     let layers = 20;
     let ty = format!("f32{}", "[1]".repeat(layers));
