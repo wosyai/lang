@@ -825,19 +825,16 @@ impl SqliteSourceState {
     /// cache or permission to select a different builder.
     pub fn prepare_selected_typed_ordinary_inputs(
         &mut self, expected: &AcknowledgedSourceGeneration, target: &str, profile: &str, private_parent: &Path, output: &Path, budget: SelectedPairToolBudget,
-        admitted: &mut bool,
     ) -> Result<Option<SelectedPairOrdinaryInputs>> {
         use crate::source_preparation::{prepare_wasip1_comptime_inputs, Wasip1ComptimeInputSelection};
         use wosy_project::{ProjectConfiguration, ContentRevision};
         use wosy_syntax::ComptimeCst;
         let deadline = budget.timeout.map(|value| diagnostic_deadline(value)).transpose()?;
         let Ok(initial) = self.capture_live(target, profile, deadline, usize::MAX, true)? else {
-            *admitted = true;
             return Err("acknowledged typed build source changed before preparation".into());
         };
         let source = initial.captured.source;
         if source.selection() != expected.selection() || source.generation() != expected.generation() {
-            *admitted = true;
             return Err("selected typed build was superseded before evaluator preparation".into());
         }
         let Some(observed) = initial.builder else { return Ok(None); };
@@ -867,19 +864,19 @@ impl SqliteSourceState {
         if unique.len() != sites.len() { return Ok(None); }
 
         let mut pairs = Vec::with_capacity(sites.len());
-        let Ok((selected_basis, first)) = prepare_wasip1_comptime_inputs(&self.project, Wasip1ComptimeInputSelection {
+        let (selected_basis, first) = prepare_wasip1_comptime_inputs(&self.project, Wasip1ComptimeInputSelection {
             target, profile, id: &sites[0], max_authored_source_bytes: usize::MAX, max_stdout_bytes: usize::MAX,
             watch_limits: budget.watch_limits,
-        }) else { return Ok(None); };
+        }).map_err(|error| format!("selected comptime site {}: {error}", sites[0]))?;
         if selected_basis.root != source.selection().root || first.source_root() != source.selection().root {
             return Ok(None);
         }
         pairs.push(first);
         for id in &sites[1..] {
-            let Ok(peer) = pairs[0].prepare_peer(id) else { return Ok(None); };
+            let peer = pairs[0].prepare_peer(id)
+                .map_err(|error| format!("selected comptime site {id}: {error}"))?;
             pairs.push(peer);
         }
-        *admitted = true;
         let pairs: Vec<_> = pairs.into_iter().map(|inputs| {
             inputs.provision(private_parent, budget.evaluator_ir_bytes)?.stage_tool_pair()
         }).collect::<std::io::Result<_>>()?;

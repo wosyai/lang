@@ -2236,4 +2236,20 @@ u32 tied = first ^ second;
     checked("build");
     assert_eq!(order(), b"[14,10]\n[14,10]\n");
     assert_eq!(fs::read(root.join("evaluator-builds")).unwrap(), b"build\nbuild\n");
+
+    // Force the explicitly selected typed project route. The compiler
+    // receives the actual two-module graph and resolves the imported value
+    // while preparing the same ordered aggregate terminal.
+    let main = root.join("main.w");
+    let previous = fs::read_to_string(&main).unwrap();
+    fs::write(root.join("library.w"), "%%start\nu32 constant = 14;\n%%end\n").unwrap();
+    fs::write(&main, previous.replace("%%start\n", "%%start\nlib = namespace app \"library.w\";\n")
+        .replace("u32 left = 14;", "u32 left = lib.constant;")).unwrap();
+    assert!(!command("run").status.success());
+    checked("build");
+    checked("run");
+    assert_eq!(order(), b"[14,10]\n[14,10]\n[14,10]\n");
+    assert_eq!(fs::read(root.join("evaluator-builds")).unwrap(), b"build\nbuild\nbuild\n");
+    let manifest = selected();
+    assert!(manifest.manifest().source_observations.iter().any(|input| input.source.path.as_path() == Path::new("library.w")));
 }

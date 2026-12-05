@@ -247,9 +247,8 @@ pub(super) fn try_selected_comptime(
     let (state, result) = match attempt.map_err(|error| error.to_string())? {
         Preparation::NoSites => return Ok(false),
         Preparation::Typed(mut state, exact) => {
-            let mut admitted = false;
             let result = state.prepare_selected_typed_ordinary_inputs(&exact, target, profile, &store_path,
-                &paths.output, budget(), &mut admitted).map_err(|error| error.to_string())?
+                &paths.output, budget()).map_err(|error| error.to_string())?
                 .ok_or("selected project comptime did not produce a current builder input")?;
             (state, result)
         }
