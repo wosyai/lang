@@ -600,7 +600,7 @@ pub(super) fn constructs_runtime_array_literal(expression: &ScalarExpression) ->
 pub(super) fn function_runtime_array_result_provenance(
     function: &ScalarFunction,
 ) -> Option<RuntimeArrayResultProvenance> {
-    let ScalarType::Callable { outputs, .. } = &function.signature else {
+    let ScalarType::Callable { outputs, parameters, .. } = &function.signature else {
         return None;
     };
     if !matches!(outputs.outputs.first()?.ty, ScalarType::RuntimeArray { .. }) {
@@ -615,8 +615,12 @@ pub(super) fn function_runtime_array_result_provenance(
             Some(RuntimeArrayResultProvenance::FreshCall)
         }
         ScalarExpression::Name { name, .. } => {
-            if function.parameters.contains(&name) {
-                return Some(RuntimeArrayResultProvenance::ParameterAlias);
+            if let Some((_, ty)) = function.parameters.iter().zip(parameters).find(|(parameter, _)| **parameter == name) {
+                return Some(match ty {
+                    ScalarType::RuntimeArray { .. } => RuntimeArrayResultProvenance::LocalOwner,
+                    ScalarType::Array { .. } => RuntimeArrayResultProvenance::FreshCall,
+                    _ => RuntimeArrayResultProvenance::ParameterAlias,
+                });
             }
             function.body.items.iter().find_map(|item| match item {
                 ScalarBlockItem::LocalBinding(binding)
@@ -673,7 +677,7 @@ pub(super) fn capture_runtime_array_release<'ctx, 'module>(
     let descriptor = state.builder.build_load(
         super::runtime_array::descriptor_type(context), slot, "runtime_array_owner",
     ).map_err(builder_error)?;
-    let pointer = super::runtime_array::data_named(state.builder, descriptor, "runtime_array_owner_data")?.into();
+    let pointer: BasicValueEnum<'ctx> = super::runtime_array::data_named(state.builder, descriptor, "runtime_array_owner_data")?.into();
     let live = if let Some(live) = state.runtime_array_live.get(name) {
         Some(
             state
@@ -683,7 +687,8 @@ pub(super) fn capture_runtime_array_release<'ctx, 'module>(
                 .into_int_value(),
         )
     } else {
-        None
+        Some(state.builder.build_is_not_null(pointer.into_pointer_value(), "runtime_array_owner_is_live")
+            .map_err(builder_error)?)
     };
     Ok(Some(RuntimeArrayRelease { pointer, live }))
 }
@@ -776,6 +781,42 @@ pub(super) fn release_scope_runtime_array_owners<'ctx, 'module>(
         .collect::<Vec<_>>();
     for name in owners {
         release_runtime_array_owner(context, state, &name)?;
+    }
+    Ok(())
+}
+
+pub(super) fn transfer_runtime_array_argument<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    expression: &ScalarExpression,
+    project: Option<ProjectCallScope<'_>>,
+) -> Result<(), String> {
+    if let ScalarExpression::Name { name, .. } = expression {
+        // A fixed source creates fresh backing during contextual widening.
+        if memory::named_fixed_array_type(state, name).is_some() {
+            return Ok(());
+        }
+        if let Some((slot, ScalarType::RuntimeArray { .. })) = state.storage.get(name).cloned() {
+            state.builder.build_store(slot, runtime_array::descriptor_type(context).const_zero())
+                .map_err(builder_error)?;
+            if let Some(live) = state.runtime_array_live.get(name) {
+                state.builder.build_store(*live, context.bool_type().const_zero())
+                    .map_err(builder_error)?;
+            }
+            // Scope cleanup consults the actual slot/liveness on the paths that
+            // execute it, not a compile-time guess about conditional transfer.
+        } else if let Some((global, ScalarType::RuntimeArray { .. })) = state.globals.get(name) {
+            state.builder.build_store(global.as_pointer_value(), runtime_array::descriptor_type(context).const_zero())
+                .map_err(builder_error)?;
+        }
+    } else if let ScalarExpression::Member { receiver, name, .. } = expression {
+        if let Some(place) = memory::struct_member_place(state, receiver, name)? {
+            if matches!(assignment_place_type(state, &place), Some(ScalarType::RuntimeArray { .. })) {
+                let slot = place_pointer(context, state, &place, project)?;
+                state.builder.build_store(slot, runtime_array::descriptor_type(context).const_zero())
+                    .map_err(builder_error)?;
+            }
+        }
     }
     Ok(())
 }

@@ -2413,7 +2413,7 @@ fn emit_function<'ctx, 'module>(
             if matches!(parameter, ScalarType::RuntimeArray { .. }) {
                 state
                     .runtime_array_owners
-                    .insert(function.parameters[index].clone(), false);
+                    .insert(function.parameters[index].clone(), true);
                 state
                     .runtime_array_allocations
                     .insert(function.parameters[index].clone(), false);
@@ -2464,10 +2464,14 @@ fn emit_function<'ctx, 'module>(
         )?,
     };
     if let Some((expression, _)) = single_output {
+        if let [output] = outputs.outputs.as_slice() {
+            transfer_runtime_array_return(&mut state, &function.body, expression, &output.ty);
+        }
         for output in state.return_owner_slots.keys().copied().collect::<Vec<_>>() {
             record_forwarded_return_owner(context, &mut state, expression, output)?;
         }
     }
+    release_scope_runtime_array_owners(context, &mut state, &BTreeMap::new())?;
     release_automatic_return_result_owners(context, &mut state, &BTreeMap::new())?;
     if let Some(returned) =
         aggregate_transfer::finish_return(&mut state)?
@@ -2727,7 +2731,7 @@ fn emit_project_function<'ctx, 'module>(
             if matches!(parameter, ScalarType::RuntimeArray { .. }) {
                 state
                     .runtime_array_owners
-                    .insert(function.parameters[index].clone(), false);
+                    .insert(function.parameters[index].clone(), true);
                 state
                     .runtime_array_allocations
                     .insert(function.parameters[index].clone(), false);
@@ -2802,10 +2806,14 @@ fn emit_project_function<'ctx, 'module>(
         )?,
     };
     if let Some((expression, _)) = single_output {
+        if let [output] = outputs.outputs.as_slice() {
+            transfer_runtime_array_return(&mut state, &function.body, expression, &output.ty);
+        }
         for output in state.return_owner_slots.keys().copied().collect::<Vec<_>>() {
             record_forwarded_return_owner(context, &mut state, expression, output)?;
         }
     }
+    release_scope_runtime_array_owners(context, &mut state, &BTreeMap::new())?;
     release_automatic_return_result_owners(context, &mut state, &BTreeMap::new())?;
     if let Some(returned) =
         aggregate_transfer::finish_return(&mut state)?

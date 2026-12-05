@@ -9930,3 +9930,32 @@ u64() local_count = fn { u8[2] fixed = [4, 5]; u8[] erased = fixed; core.array_l
         }
     }
 }
+
+#[test]
+fn runtime_array_argument_adopts_fresh_or_moved_backing_once() {
+    let text = "%%start
+u64(u8[]) count = fn(values) { core.array_len(&values) };
+u64() fixed_count = fn { u8[3] values = [1, 2, 3]; count(values) };
+u64() moved_count = fn { u8[] values = [1, 2]; count(values) };
+%%end";
+    for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
+        let prepared = prepare_initializer_test(text, layout);
+        let source = &prepared.project().modules[0].source;
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for (llvm, symbols) in [
+            (emit_scalar_build_single_module_llvm(&build), ["count".into(), "fixed_count".into(), "moved_count".into()]),
+            (emit_scalar_build_project_llvm(&build), ["count", "fixed_count", "moved_count"].map(|name| project_function_name(source, name))),
+        ] {
+            let llvm = llvm.expect("runtime array formal transfer").to_text();
+            let body = |symbol: &str| {
+                let signature = format!("@{symbol}(");
+                let definition = llvm.lines().find(|line| line.starts_with("define ") && line.contains(&signature)).expect("descriptor function definition");
+                llvm.split_once(definition).unwrap().1.split_once("\n}").unwrap().0
+            };
+            assert_eq!(body(&symbols[0]).matches("call void @__wosy_core_free").count(), 1, "{llvm}");
+            assert!(body(&symbols[1]).contains("i64 3, 1"), "{llvm}");
+            assert!(body(&symbols[2]).contains("store { ptr, i64 } zeroinitializer"), "{llvm}");
+        }
+    }
+}

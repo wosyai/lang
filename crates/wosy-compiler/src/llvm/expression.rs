@@ -620,15 +620,9 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
                     "LLVM callable {qualified} has no callable signature"
                 ));
             };
-            let values = arguments
-                .iter()
-                .zip(parameters)
-                .map(|(argument, parameter)| {
-                    emit_project_typed_expression(
-                        context, state, argument, parameter, module, modules,
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let values = emit_contextual_arguments(
+                context, state, arguments, parameters, Some(ProjectCallScope { module, modules }),
+            )?;
             emit_call_values(context, state, &target, values)
         }
         ScalarExpression::Name { name, .. } => emit_expression(
@@ -810,13 +804,20 @@ pub(super) fn emit_contextual_arguments<'ctx, 'module>(
     arguments
         .iter()
         .zip(parameters)
-        .map(|(argument, parameter)| match project {
-            Some(ProjectCallScope { module, modules }) => {
-                emit_project_typed_expression(context, state, argument, parameter, module, modules)
+        .map(|(argument, parameter)| {
+            let value = match project {
+                Some(ProjectCallScope { module, modules }) => {
+                    emit_project_typed_expression(context, state, argument, parameter, module, modules)?
+                }
+                None => emit_typed_expression(context, state, argument, parameter)?,
+            };
+            if matches!(parameter, ScalarType::RuntimeArray { .. }) {
+                ownership::transfer_runtime_array_argument(context, state, argument, project)?;
             }
-            None => emit_typed_expression(context, state, argument, parameter),
+            Ok(value)
         })
         .collect()
+
 }
 
 fn emit_call<'ctx, 'module>(
@@ -843,11 +844,7 @@ fn emit_call<'ctx, 'module>(
             "LLVM callable {qualified} has no callable signature"
         ));
     };
-    let values = arguments
-        .iter()
-        .zip(parameters)
-        .map(|(argument, parameter)| emit_typed_expression(context, state, argument, parameter))
-        .collect::<Result<Vec<_>, _>>()?;
+    let values = emit_contextual_arguments(context, state, arguments, parameters, None)?;
     emit_call_values(context, state, &target, values)
 }
 
