@@ -1124,7 +1124,7 @@ fn copyable_checked_dereference_remains_a_read_in_both_validators() {
 
 #[test]
 fn raw_address_of_indexed_field_preserves_checked_reference_base() {
-    let text = "%%start\nstruct Row { f64[4] values; }\n*?f64(*Row,u64) address = fn(row,index) { unsafe { &?(*row).values[index] } };\n%%end";
+    let text = "%%start\nstruct Row { f64[4] values; }\n*?f64(*Row,u64) address = fn(record,index) { unsafe { &?(*record).values[index] } };\n%%end";
     let parsed = parse_source(source(), text.to_owned(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let single = validate_text(text);
