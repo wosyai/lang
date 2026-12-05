@@ -6398,3 +6398,30 @@ fn startup_passes_the_actual_selected_float() {
         }
     }
 }
+
+#[test]
+fn startup_float_branch_compares_actual_float_state() {
+    for target in ["native", "wasm-wasip1"] {
+        for (width, status, diagnostic) in [("f32", 73, b"rounded".as_slice()), ("f64", 74, b"distinct".as_slice())] {
+            let project = Fixture::new();
+            project.package("", target, "dev", "[dependencies.dep]\npath=\"dep\"",
+                &format!(r#"%%start
+                    service=namespace dep "service.w";
+                    {width} heading=1.00000001;
+                    service.outer(if (heading>1.0) {{ 2.0 }} else {{ -2.0 }});
+                    %%end"#));
+            project.package("dep", target, "dev", "", "%%start %%end");
+            fs::write(project.0.join("dep/src/service.w"), r#"%%start
+                unit(f64) outer=fn(x){
+                    core.require(x>0.0,{.stdout="rounded";.stderr="";.code=73;.files=[];});
+                    core.require(x<0.0,{.stdout="distinct";.stderr="";.code=74;.files=[];});
+                };
+                %%end"#).unwrap();
+            for scope in ["--main-flow-only", "--declared-package"] {
+                for cap in ["--max-errors=1", "--all-errors"] {
+                    assert_terminal(&project.run(&[scope, cap]), status, diagnostic, b"");
+                }
+            }
+        }
+    }
+}
