@@ -1413,6 +1413,7 @@ pub(super) fn publish_record_return<'ctx>(
     let nodes = state.body_call_nodes.ok_or("owning record return lacks authored occurrences")?;
     let mut frame = state.projected_owner.take().ok_or("owning record return lacks a closed ownership plan")?;
     let returned = frame.plan.returning_record.as_ref().ok_or("missing owning record result proof")?;
+    let [movement] = returned.movements.as_slice() else { return Err("owning record return needs branch selection".into()); };
     let mut expressions = block.final_expressions();
     let (expression, _) = expressions.next().ok_or("missing owning record returned expression")?;
     let ScalarExpression::Name { name, .. } = expression else { return Err("owning record returned a different expression".into()); };
@@ -1420,7 +1421,7 @@ pub(super) fn publish_record_return<'ctx>(
     let ScalarType::Struct(structure) = &output.ty else { return Err("owning record changed nominal type".into()); };
     if !nodes.is_root_block(block) || expressions.next().is_some() || frame.returned
         || nodes.expression_ordinal(expression) != Some(returned.ordinal)
-        || nodes.lexical_expression_binding(expression) != Some(&returned.owner)
+        || nodes.lexical_expression_binding(expression) != Some(&movement.owner)
         || returned.fields.is_empty() || returned.fields.iter().any(|field| &field.structure != structure)
         || !matches!(state.storage.get(name), Some((base, ty)) if ty == &output.ty
             && matches!(result, EmitValue::Basic(BasicValueEnum::PointerValue(value)) if value == base))
@@ -1428,7 +1429,7 @@ pub(super) fn publish_record_return<'ctx>(
     let descriptor = super::aggregate_transfer::array_descriptor_type(context);
     let mut sidecar_value = record_return_sidecar_type(context, &returned.fields).get_undef();
     for (index, field) in returned.fields.iter().enumerate() {
-        let key = (returned.owner.clone(), field.clone());
+        let key = (movement.owner.clone(), field.clone());
         if frame.vacant.contains(&key) || frame.plan.indexed_carrier_roots.contains_key(&key) {
             return Err("owning record result includes a lane outside its proved inventory".into());
         }

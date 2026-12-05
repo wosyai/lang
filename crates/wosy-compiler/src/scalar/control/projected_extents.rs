@@ -138,12 +138,19 @@ pub(crate) struct ClosedDirectArrayReturn {
 
 #[derive(Clone, Debug)]
 pub(crate) struct EmittableProjectedRecordReturn {
-    pub(crate) owner: ReferenceBindingId,
     pub(crate) ordinal: usize,
     pub(crate) fields: BTreeSet<ScalarStructFieldId>,
+    pub(crate) movements: Vec<EmittableProjectedRecordMove>,
+    output: CfgPointId,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct EmittableProjectedRecordMove {
+    pub(crate) owner: ReferenceBindingId,
+    pub(crate) ordinal: usize,
+    pub(crate) scope_exit: Option<CfgPointId>,
     read: CfgPointId,
     moved: CfgPointId,
-    output: CfgPointId,
 }
 
 #[derive(Clone, Debug)]
@@ -644,6 +651,7 @@ impl<'a> ProjectedExtents<'a> {
     fn retirement_owners<'b>(
         &'b self, exit: CfgPointId,
         anchors: impl IntoIterator<Item = (&'b ScalarStructId, &'b ReferenceBindingId)>,
+        returned_scope_exits: &BTreeMap<&'b ReferenceBindingId, CfgPointId>,
     ) -> Option<BTreeSet<(&'b ScalarStructId, &'b ReferenceBindingId)>> {
         use CfgPointKind as K;
         let leaving = self.facts.scope_exit_bindings.as_ref()?.get(&exit)?;
@@ -673,7 +681,9 @@ impl<'a> ProjectedExtents<'a> {
                 if !pending.insert(owner) { return None; }
                 owner = (*successor)?;
             }
-            if !leaving.contains(owner) { return None; }
+            if let Some(end) = returned_scope_exits.get(owner) {
+                if !self.facts.scope_exit_bindings.as_ref()?.get(end)?.contains(owner) { return None; }
+            } else if !leaving.contains(owner) { return None; }
             terminals.insert((structure, owner));
             memo.extend(pending.into_iter().map(|source| ((structure, source), owner)));
         }
@@ -883,20 +893,50 @@ impl<'a> ProjectedExtents<'a> {
         use CfgPointKind as K;
         let fields: BTreeSet<_> = lanes.keys().filter(|field| &field.structure == structure).cloned().collect();
         if fields.is_empty() { return None; }
-        let &read = self.facts.evaluations.get(&ordinal)?;
-        let K::Read { binding } = &self.cfg.points.get(read.0)?.kind else { return None; };
-        let moved = point_of_exact_move(self.cfg, read)?;
-        let point = self.cfg.points.get(moved.0)?;
-        if !matches!(&point.kind, K::Move { ty: ScalarType::Struct(actual), .. } if actual == structure) {
-            return None;
-        }
-        let [output] = point.successors.as_slice() else { return None; };
+        let &root = self.facts.evaluations.get(&ordinal)?;
+        let make_move = |value: CfgPointId, expression: OccurrenceOrdinal, end: Option<CfgPointId>| {
+            let K::Read { binding } = &self.cfg.points.get(value.0)?.kind else { return None; };
+            let moved = point_of_exact_move(self.cfg, value)?;
+            let transfer = self.cfg.points.get(moved.0)?;
+            if !matches!(&transfer.kind, K::Move { ty: ScalarType::Struct(actual), owner, place }
+                if actual == structure && owner == binding && &place.binding == binding && place.projections.is_empty())
+                || self.facts.evaluations.get(&expression) != Some(&value)
+            { return None; }
+            let [next] = transfer.successors.as_slice() else { return None; };
+            if let Some(end) = end {
+                let endpoint = self.cfg.points.get(end.0)?;
+                if *next != end || transfer.scope != endpoint.scope || !matches!(endpoint.kind, K::ScopeExit)
+                    || !self.facts.scope_exit_bindings.as_ref()?.get(&end)?.contains(binding)
+                { return None; }
+            }
+            Some((EmittableProjectedRecordMove {
+                owner: binding.clone(), ordinal: expression.0, scope_exit: end, read: value, moved,
+            }, *next))
+        };
+        let (movements, output) = if let Some(&(join, arms)) = self.facts.conditional_record_returns.get(&ordinal.0) {
+            let [(then_expression, then_value, then_exit), (else_expression, else_value, else_exit)] = arms;
+            if join != root || then_exit == else_exit || then_expression == else_expression {
+                return None;
+            }
+            let root = self.cfg.points.get(join.0)?;
+            let [output] = root.successors.as_slice() else { return None; };
+            let predecessors = self.predecessors.get(join.0)?;
+            if predecessors.len() != 2 || !predecessors.contains(&then_exit) || !predecessors.contains(&else_exit) {
+                return None;
+            }
+            let (then_move, _) = make_move(then_value, then_expression, Some(then_exit))?;
+            let (else_move, _) = make_move(else_value, else_expression, Some(else_exit))?;
+            if then_move.owner == else_move.owner || then_move.moved == else_move.moved { return None; }
+            (vec![then_move, else_move], *output)
+        } else {
+            let (movement, output) = make_move(root, ordinal, None)?;
+            (vec![movement], output)
+        };
         if !matches!(self.cfg.points.get(output.0)?.kind,
-            K::ReturnOutput { output: 0, value_point, checked: false } if value_point == read)
+            K::ReturnOutput { output: 0, value_point, checked: false } if value_point == root)
         { return None; }
         self.closed_owners_with_return(lanes, HashMap::new(), None, None, None, None,
-            Some(EmittableProjectedRecordReturn { owner: binding.clone(), ordinal: ordinal.0,
-                fields, read, moved, output: *output }), &BTreeSet::new())
+            Some(EmittableProjectedRecordReturn { ordinal: ordinal.0, fields, movements, output }), &BTreeSet::new())
     }
 
     pub(in crate::scalar) fn closed_indexed_tree_return(
@@ -2658,10 +2698,12 @@ impl<'a> ProjectedExtents<'a> {
             .chain(self.record_inputs.values().flat_map(|(owner, _, _, fields)|
                 fields.keys().map(move |field| (&field.structure, owner))))
             .chain(returning.as_ref().map(|output| (&output.field.structure, &output.source)))
-            .chain(returning_record.iter().flat_map(|record|
-                record.fields.iter().map(move |field| (&field.structure, &record.owner))))
+            .chain(returning_record.iter().flat_map(|record| record.movements.iter().flat_map(|movement|
+                record.fields.iter().map(move |field| (&field.structure, &movement.owner)))))
             .collect::<BTreeSet<_>>();
-        let terminals = if !anchors.is_empty() { self.retirement_owners(exit, anchors)? }
+        let returned_scope_exits = returning_record.iter().flat_map(|record| record.movements.iter())
+            .filter_map(|movement| Some((&movement.owner, movement.scope_exit?))).collect::<BTreeMap<_, _>>();
+        let terminals = if !anchors.is_empty() { self.retirement_owners(exit, anchors, &returned_scope_exits)? }
             else if !indexed_plain_releases.is_empty() { BTreeSet::new() }
             else { return None; };
         let mut groups = BTreeMap::<_, Vec<_>>::new();
@@ -2800,11 +2842,11 @@ impl<'a> ProjectedExtents<'a> {
         for (structure, terminal) in terminals {
             for &field in groups.get(structure)? {
                 let path = std::slice::from_ref(field);
-                if let Some(record) = returning_record.as_ref().filter(|record|
-                    terminal == &record.owner && record.fields.contains(field))
+                if let Some(movement) = returning_record.as_ref().filter(|record| record.fields.contains(field))
+                    .and_then(|record| record.movements.iter().find(|movement| terminal == &movement.owner))
                 {
-                    roots.push(Probe::Before(record.read, terminal, path));
-                    transfers.insert(record.moved);
+                    roots.push(Probe::Before(movement.read, terminal, path));
+                    transfers.insert(movement.moved);
                 } else if let Some(output) = returning.as_ref().filter(|output| &output.field == field && terminal == &output.source) {
                     if !output.checked_reference {
                         roots.push(Probe::Before(output.read, &output.owner, &[]));
@@ -3397,12 +3439,14 @@ impl<'a> ProjectedExtents<'a> {
                 conditional_children.insert((parent.clone(), backing.row.clone(), backing.field.clone()), IndexedChildPresence::Conditional);
                 live.transferred_result = true;
             }
-            if let Some(record) = returning_record.filter(|record| record.moved == point.id) {
+            if let Some((record, movement)) = returning_record.and_then(|record|
+                Some((record, record.movements.iter().find(|movement| movement.moved == point.id)?)))
+            {
                 if !live.loans.is_empty() || !live.pending.is_empty() || live.transferred_result
                     || !live.indexed_loans.is_empty()
                 { return None; }
                 for field in &record.fields {
-                    let key = (&record.owner, Some(field));
+                    let key = (&movement.owner, Some(field));
                     if live.carried.contains_key(&key) || live.vacant.contains_key(&key)
                         || !live.owners.remove(&key)
                     { return None; }
