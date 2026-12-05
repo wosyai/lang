@@ -905,8 +905,13 @@ impl<'a> ProjectedExtents<'a> {
             let [next] = transfer.successors.as_slice() else { return None; };
             if let Some(end) = end {
                 let endpoint = self.cfg.points.get(end.0)?;
+                let exits = self.facts.scope_exit_bindings.as_ref()?;
+                let ends_here = exits.get(&end).is_some_and(|leaving| leaving.contains(binding));
+                let ends_at_callable = exits.iter().any(|(point, leaving)|
+                    self.cfg.points.get(point.0).is_some_and(|node| node.scope == crate::scalar::ReferenceScopeId(0))
+                    && leaving.contains(binding));
                 if *next != end || transfer.scope != endpoint.scope || !matches!(endpoint.kind, K::ScopeExit)
-                    || !self.facts.scope_exit_bindings.as_ref()?.get(&end)?.contains(binding)
+                    || !(ends_here || ends_at_callable)
                 { return None; }
             }
             Some((EmittableProjectedRecordMove {
@@ -926,7 +931,7 @@ impl<'a> ProjectedExtents<'a> {
             }
             let (then_move, _) = make_move(then_value, then_expression, Some(then_exit))?;
             let (else_move, _) = make_move(else_value, else_expression, Some(else_exit))?;
-            if then_move.owner == else_move.owner || then_move.moved == else_move.moved { return None; }
+            if then_move.moved == else_move.moved { return None; }
             (vec![then_move, else_move], *output)
         } else {
             let (movement, output) = make_move(root, ordinal, None)?;
@@ -2702,7 +2707,11 @@ impl<'a> ProjectedExtents<'a> {
                 record.fields.iter().map(move |field| (&field.structure, &movement.owner)))))
             .collect::<BTreeSet<_>>();
         let returned_scope_exits = returning_record.iter().flat_map(|record| record.movements.iter())
-            .filter_map(|movement| Some((&movement.owner, movement.scope_exit?))).collect::<BTreeMap<_, _>>();
+            .filter_map(|movement| {
+                let end = movement.scope_exit?;
+                self.facts.scope_exit_bindings.as_ref()?.get(&end)?.contains(&movement.owner)
+                    .then_some((&movement.owner, end))
+            }).collect::<BTreeMap<_, _>>();
         let terminals = if !anchors.is_empty() { self.retirement_owners(exit, anchors, &returned_scope_exits)? }
             else if !indexed_plain_releases.is_empty() { BTreeSet::new() }
             else { return None; };
@@ -2842,12 +2851,16 @@ impl<'a> ProjectedExtents<'a> {
         for (structure, terminal) in terminals {
             for &field in groups.get(structure)? {
                 let path = std::slice::from_ref(field);
-                if let Some(movement) = returning_record.as_ref().filter(|record| record.fields.contains(field))
-                    .and_then(|record| record.movements.iter().find(|movement| terminal == &movement.owner))
+                let mut moved_here = false;
+                for movement in returning_record.iter().filter(|record| record.fields.contains(field))
+                    .flat_map(|record| record.movements.iter()).filter(|movement| terminal == &movement.owner)
                 {
                     roots.push(Probe::Before(movement.read, terminal, path));
                     transfers.insert(movement.moved);
-                } else if let Some(output) = returning.as_ref().filter(|output| &output.field == field && terminal == &output.source) {
+                    moved_here = true;
+                }
+                if moved_here { continue; }
+                if let Some(output) = returning.as_ref().filter(|output| &output.field == field && terminal == &output.source) {
                     if !output.checked_reference {
                         roots.push(Probe::Before(output.read, &output.owner, &[]));
                         transfers.insert(output.moved);
