@@ -1501,7 +1501,19 @@ u32 different = solve(7, 13);
             assert_eq!(selected.runtime(), wosy_compiler::core_runtime("llvm", "wasm-wasip1").unwrap());
             assert_eq!(fs::read_dir(&stage).unwrap().count(), 0);
             assert!(!project.join("artifact").exists());
-            assert_eq!(owner.retained_evidence_count().unwrap(), Some(1));
+            // The two specializations are distinct retained members, not one
+            // row for the entire command. An exact hit must not add rows.
+            assert_eq!(owner.retained_evidence_count().unwrap(), Some(2));
+            let unchanged = client.prepare_selected_pair_ordinary_inputs(
+                &owner, &stage, &project.join("artifact"), wosy_cli::source_state::SelectedPairToolBudget {
+                    watch_limits: wosy_project::packages::ComptimeWatchLimits::default(),
+                    evaluator_ir_bytes: 1 << 20, evaluator_module_bytes: 1 << 20, timeout: None,
+                }, || false,
+            ).await.unwrap().expect("unchanged source and observations replay the retained members");
+            assert_eq!(unchanged.result_root(), selected.result_root());
+            assert_eq!(unchanged.partition(), selected.partition());
+            assert!(unchanged.into_builder_inputs().4.evaluator_reused());
+            assert_eq!(owner.retained_evidence_count().unwrap(), Some(2));
             let old_result = selected.result_root();
             let old_watches = &selected.inputs().manifest.comptime.as_ref().unwrap().watches;
             assert_eq!(old_watches.len(), 1);
@@ -1516,7 +1528,8 @@ u32 different = solve(7, 13);
             assert_ne!(revised.result_root(), old_result);
             assert_ne!(&revised.inputs().manifest.comptime.as_ref().unwrap().watches, old_watches);
             assert_eq!(revised.partition(), selected.partition());
-            assert_eq!(owner.retained_evidence_count().unwrap(), Some(2));
+            assert!(!revised.into_builder_inputs().4.evaluator_reused());
+            assert_eq!(owner.retained_evidence_count().unwrap(), Some(4));
 
         }
         drop(owner);
@@ -1530,7 +1543,7 @@ u32 different = solve(7, 13);
         let SelectedPairComptimePreparation::Ready(owner) =
             session.prepare_unique_selected_pair_wasip1("dev".into(), LIMITS, 1 << 20, 11).await.unwrap()
             else { panic!("reopened exact source must have its owned pair"); };
-        assert_eq!(owner.retained_evidence_count().unwrap(), Some(if run_tools { 2 } else { 0 }));
+        assert_eq!(owner.retained_evidence_count().unwrap(), Some(if run_tools { 4 } else { 0 }));
         drop(owner);
         drop(session);
         fs::write(project.join("main.w"), r#"%%start
