@@ -3079,7 +3079,7 @@ fn startup_unit_with_real_boolean_arguments_preserves_authored_failure_prefix() 
 
 #[test]
 fn startup_qualified_float_call_preserves_caller_and_selected_owner() {
-    let first=require("first",71,"first.txt");
+    let first=require("first",71,"first.txt").replacen("false","input==2.0",1);
     let second=require("second",72,"second.txt");
     let last=require("last",73,"last.txt");
     for output in ["native","wasm-wasip1"] {
@@ -3097,7 +3097,7 @@ fn startup_qualified_float_call_preserves_caller_and_selected_owner() {
                 "%%start unit({ty}) observe=fn(input){{ {first} {second} }}; %%end"
             )).unwrap();
             fs::write(project.0.join("foreign/src/other.w"),format!(
-                "%%start unit({ty}) observe=fn(input){{ {} }}; %%end",require("wrong",74,"wrong.txt")
+                "%%start unit({ty}) observe=fn(input){{ {} }}; %%end",require("wrong",74,"wrong.txt").replacen("false","input==3.0",1)
             )).unwrap();
             for scope in ["--main-flow-only","--declared-package"] {
                 for (budget,out,err) in [
