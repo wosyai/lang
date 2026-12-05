@@ -1613,7 +1613,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     Some((output.expression, *value, arm.end))
                 };
                 if let (Some(then_arm), Some(else_arm)) = (candidate(*then_block, &then_arm), candidate(*else_block, &else_arm)) {
-                    self.proof_points.conditional_record_returns.insert(expression.0, (join, [then_arm, else_arm]));
+                    self.proof_points.conditional_record_arms.insert(join, [then_arm, else_arm]);
                 }
             }
         }
@@ -7637,6 +7637,21 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 }
                                 roots.extend(self.proof_points.indexed_carrier_roots.iter().filter_map(|((owner, field), root)|
                                     (owner == source).then(|| (field.clone(), root.clone()))));
+                            }
+                        }
+                    }
+                    // A local join may transfer exactly the same carrier from
+                    // both arms. Recognize its scalar companions while the
+                    // later whole-owner proof still validates both moves.
+                    if let Some([(_, left, _), (_, right, _)]) = self.proof_points.conditional_record_arms.get(&value) {
+                        if let [Some(CfgPointKind::Read { binding: source }), Some(CfgPointKind::Read { binding: alternative })] =
+                            [self.cfg.points.get(left.0).map(|point| &point.kind),
+                             self.cfg.points.get(right.0).map(|point| &point.kind)]
+                        {
+                            if source == alternative && (self.proof_points.ordinary_projected_carriers.contains(source)
+                                || self.proof_points.owning_record_call_receivers.contains_key(source))
+                            {
+                                self.proof_points.ordinary_projected_carriers.insert(carrier.clone());
                             }
                         }
                     }

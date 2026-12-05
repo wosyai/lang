@@ -663,9 +663,7 @@ impl<'a> ProjectedExtents<'a> {
         if node.successors.as_slice() != [bind] || self.predecessors.get(bind.0)?.as_slice() != [join]
             || !matches!(node.kind, K::Join | K::ConditionalOutput { .. })
         { return None; }
-        let mut candidates = self.facts.conditional_record_returns.values().filter(|(root, _)| *root == join);
-        let (_, arms) = candidates.next()?;
-        if candidates.next().is_some() { return None; }
+        let arms = self.facts.conditional_record_arms.get(&join)?;
         let exits = self.facts.scope_exit_bindings.as_ref()?;
         let qualify = |(ordinal, read, end): (OccurrenceOrdinal, CfgPointId, CfgPointId)| {
             if self.facts.evaluations.get(&ordinal) != Some(&read) { return None; }
@@ -966,9 +964,10 @@ impl<'a> ProjectedExtents<'a> {
                 owner: binding.clone(), ordinal: expression.0, scope_exit: end, read: value, moved,
             }, *next))
         };
-        let (movements, output) = if let Some(&(join, arms)) = self.facts.conditional_record_returns.get(&ordinal.0) {
+        let (movements, output) = if let Some(&arms) = self.facts.conditional_record_arms.get(&root) {
+            let join = root;
             let [(then_expression, then_value, then_exit), (else_expression, else_value, else_exit)] = arms;
-            if join != root || then_exit == else_exit || then_expression == else_expression {
+            if then_exit == else_exit || then_expression == else_expression {
                 return None;
             }
             let root = self.cfg.points.get(join.0)?;
