@@ -10740,15 +10740,15 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     static FALSE: std::sync::LazyLock<BigInt> = std::sync::LazyLock::new(|| BigInt::from(0u8));
                     static TRUE: std::sync::LazyLock<BigInt> = std::sync::LazyLock::new(|| BigInt::from(1u8));
                     let (no, yes) = if let Some(predicate) = structure.checker_simple_bool_outputs.get(&slot.expression) {
-                        let (yes, no, _) = path.split(roots, predicate)?;
+                        let (yes, no, _) = std::mem::take(&mut path).split(roots, predicate)?;
                         (no, yes)
                     } else {
                         let [no, yes] = path.ordinary_predicate_at(structure, slot.expression, roots, [true, true])??;
                         (no, yes)
                     };
                     match (no.is_unreachable(), yes.is_unreachable()) {
-                        (false, true) => Some(IntegerReturn::Const(&FALSE)),
-                        (true, false) => Some(IntegerReturn::Const(&TRUE)),
+                        (false, true) => { path = no; Some(IntegerReturn::Const(&FALSE)) }
+                        (true, false) => { path = yes; Some(IntegerReturn::Const(&TRUE)) }
                         _ => return None,
                     }
                 } else {
