@@ -6971,7 +6971,7 @@ impl ClosedAggregates {
             ((module, item, None), SourceSpan::new(source.clone(), span))).collect();
         let mut proved = producers.clone();
         let mut to_propagate: BTreeSet<_> = proved.keys().copied().collect();
-        let mut by_receiver = BTreeMap::<BodyKey, BTreeMap<OccurrenceOrdinal, BodyKey>>::new();
+        let mut by_receiver = BTreeMap::<BodyKey, BTreeMap<usize, BodyKey>>::new();
         let mut activated = BTreeSet::new();
         while let Some(producer) = to_propagate.pop_first() {
             let Some(uses) = census.consumers.get(&producer) else { continue; };
@@ -6982,7 +6982,7 @@ impl ClosedAggregates {
             activated.insert(producer);
             let mut affected = BTreeSet::new();
             for site in uses {
-                if by_receiver.entry(site.body).or_default().insert(site.occurrence, producer).is_some() {
+                if by_receiver.entry(site.body).or_default().insert(site.occurrence.0, producer).is_some() {
                     return Err("owning record call has two distinct producers".into());
                 }
                 if identities.contains_key(&site.body) && !proved.contains_key(&site.body) {
@@ -6990,7 +6990,7 @@ impl ClosedAggregates {
                 }
             }
             for receiver in affected {
-                let receipts = by_receiver[&receiver].iter().map(|(&call, producer)| (call, &proved[producer])).collect::<Vec<_>>();
+                let receipts = by_receiver[&receiver].iter().map(|(&call, producer)| (OccurrenceOrdinal(call), &proved[producer])).collect::<Vec<_>>();
                 if let Some(plan) = close_receiver(receiver, &receipts).filter(|plan| plan.returning_record.is_some()) {
                     proved.insert(receiver, plan);
                     to_propagate.insert(receiver);
@@ -6999,7 +6999,7 @@ impl ClosedAggregates {
         }
         let mut closed_receivers = BTreeMap::new();
         for (&receiver, sites) in &by_receiver {
-            let receipts = sites.iter().map(|(&call, producer)| (call, &proved[producer])).collect::<Vec<_>>();
+            let receipts = sites.iter().map(|(&call, producer)| (OccurrenceOrdinal(call), &proved[producer])).collect::<Vec<_>>();
             let plan = close_receiver(receiver, &receipts).ok_or("owning record lacks an exact receiver lifecycle")?;
             if let Some(original) = proved.get(&receiver) {
                 let before = original.returning_record.as_ref().ok_or("owning record producer lacks its output proof")?;
@@ -7026,7 +7026,7 @@ impl ClosedAggregates {
             }
             for (ordinal, producer) in by_receiver.remove(&receiver).ok_or("missing owning record receipt sites")? {
                 let declaration = identities.get(&producer).ok_or("owning record declaration absent from census")?;
-                if plan.ordinary_calls.insert(ordinal.0, declaration.clone()).is_some() {
+                if plan.ordinary_calls.insert(ordinal, declaration.clone()).is_some() {
                     return Err("owning record call has another ownership route".into());
                 }
             }
