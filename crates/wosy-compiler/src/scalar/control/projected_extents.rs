@@ -132,6 +132,7 @@ pub(crate) struct ClosedDirectArrayReturn {
     pub(crate) output: usize,
     pub(crate) element: ScalarType,
     pub(crate) binding_position: (usize, usize, usize),
+    pub(crate) owned_formal: Option<(crate::ByteSpan, ScalarType)>,
 }
 
 #[derive(Clone, Debug)]
@@ -830,7 +831,7 @@ impl<'a> ProjectedExtents<'a> {
             || !self.facts.standard_projected_births.contains_key(&birth)
         { return None; }
         Some(ClosedDirectArrayReturn { owner: owner.clone(), output: ordinal.0,
-            element: element.as_ref().clone(), binding_position })
+            element: element.as_ref().clone(), binding_position, owned_formal: None })
     }
 
     pub(in crate::scalar) fn with_owning_record_input(

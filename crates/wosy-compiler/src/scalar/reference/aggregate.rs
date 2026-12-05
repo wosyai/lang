@@ -3588,7 +3588,7 @@ pub(crate) struct ClosedBody {
     pub(crate) array_descriptor_return: bool,
     pub(crate) projected_array_return: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) direct_array_return: Option<crate::scalar::control::projected_extents::ClosedDirectArrayReturn>,
-    pub(crate) direct_array_descriptor_arguments: BTreeMap<usize, ByteSpan>,
+    pub(crate) direct_array_descriptor_arguments: BTreeMap<usize, (ByteSpan, ScalarType)>,
     pub(crate) projected_record_return: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_record_receiver: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_tree: Option<crate::scalar::control::ClosedProjectedOwner>,
@@ -3702,6 +3702,12 @@ pub(in crate::scalar) enum DirectArrayDescriptorProducer {
 impl DirectArrayDescriptorProducer {
     fn element(&self) -> &ScalarType {
         match self { Self::Local(proof) => &proof.element, Self::Formal(element) => element }
+    }
+    fn argument_element(&self) -> Option<&ScalarType> {
+        match self {
+            Self::Local(proof) => proof.owned_formal.as_ref().map(|(_, element)| element),
+            Self::Formal(element) => Some(element),
+        }
     }
 }
 
@@ -6840,7 +6846,7 @@ impl ClosedAggregates {
         &mut self, project: &ScalarProject, calls: &ProjectCallSiteResults,
         reservations: &AggregateReservations,
         producers: &BTreeMap<BodyKey, DirectArrayDescriptorProducer>,
-        exact_receiver: impl Fn(BodyKey, OccurrenceOrdinal, &ScalarType, bool) -> Option<(ByteSpan, Option<ByteSpan>)>,
+        exact_receiver: impl Fn(BodyKey, OccurrenceOrdinal, &ScalarType, Option<&ScalarType>) -> Option<(ByteSpan, Option<ByteSpan>)>,
     ) -> Result<(), String> {
         if producers.is_empty() { return Ok(()); }
         let layout = reservations.target_layout.ok_or("direct array ownership requires a target layout")?;
@@ -6866,11 +6872,11 @@ impl ClosedAggregates {
                 || census.exact_external_uses.contains(&producer)
             { continue; }
             let Some(uses) = census.consumers.get(&producer) else { continue; };
-            let formal = matches!(proof, DirectArrayDescriptorProducer::Formal(_));
+            let formal = proof.argument_element();
             let Some(sites) = uses.iter().map(|site| {
                 if !site.closed { return None; }
                 let (receiver, argument) = exact_receiver(site.body, site.occurrence, proof.element(), formal)?;
-                if argument.is_some() != formal { return None; }
+                if argument.is_some() != formal.is_some() { return None; }
                 Some((site.body, site.occurrence, receiver, argument))
             }).collect::<Option<Vec<_>>>() else { continue; };
             let result_domain = (layout, proof.element().clone());
@@ -6887,8 +6893,8 @@ impl ClosedAggregates {
             plan.signed_array_descriptor_result = Some(result_domain.clone());
             for (caller, ordinal, receiver, argument) in sites {
                 let plan = self.bodies.entry(caller).or_default();
-                if let Some(argument) = argument {
-                    if plan.direct_array_descriptor_arguments.insert(ordinal.0, argument).is_some() {
+                if let (Some(argument), Some(element)) = (argument, formal) {
+                    if plan.direct_array_descriptor_arguments.insert(ordinal.0, (argument, element.clone())).is_some() {
                         return Err("duplicate direct array argument proof".into());
                     }
                 }

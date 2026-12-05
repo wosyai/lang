@@ -3881,12 +3881,15 @@ fn emit_function<'ctx, 'module>(
             let argument = if index == 0 && aggregate_plan.is_some_and(|plan| plan.borrowed_extent_observer.is_some() || plan.private_runtime_access_formal.is_some()) {
                 aggregate_transfer::extract_borrowed_extent_formal(context, &mut state, argument)?
             } else if let Some(declaration) = array_descriptor_observer
-                .or_else(|| aggregate_plan.and_then(|plan| plan.grouped_owning_extent)).filter(|_| index == 0) {
+                .or_else(|| aggregate_plan.and_then(|plan| plan.grouped_owning_extent))
+                .or_else(|| aggregate_plan.and_then(|plan| plan.direct_array_return.as_ref())
+                    .and_then(|proof| proof.owned_formal.as_ref().map(|(span, _)| *span))).filter(|_| index == 0) {
                 let (backing, extent) = aggregate_transfer::extract_observing_array_formal(
                     context, builder, argument,
                 )?;
                 let indexed = aggregate_plan.is_some_and(|plan|
-                    plan.array_descriptor_index_observer || plan.grouped_owning_extent.is_some());
+                    plan.array_descriptor_index_observer || plan.grouped_owning_extent.is_some()
+                        || plan.direct_array_return.as_ref().is_some_and(|proof| proof.owned_formal.is_some()));
                 state.local_runtime_extents.insert(slot, (declaration, LocalRuntimeExtent::OwningFormal(extent), indexed));
                 backing
             } else {
@@ -3906,7 +3909,8 @@ fn emit_function<'ctx, 'module>(
             if matches!(parameter, ScalarType::RuntimeArray { .. }) {
                 state
                     .runtime_array_owners
-                    .insert(function.parameters[index].clone(), false);
+                    .insert(function.parameters[index].clone(), index == 0 && aggregate_plan
+                        .and_then(|plan| plan.direct_array_return.as_ref()).is_some_and(|proof| proof.owned_formal.is_some()));
                 state
                     .runtime_array_allocations
                     .insert(function.parameters[index].clone(), false);
@@ -4311,12 +4315,15 @@ fn emit_project_function<'ctx, 'module>(
             let argument = if index == 0 && aggregate_plan.is_some_and(|plan| plan.borrowed_extent_observer.is_some() || plan.private_runtime_access_formal.is_some()) {
                 aggregate_transfer::extract_borrowed_extent_formal(context, &mut state, argument)?
             } else if let Some(declaration) = array_descriptor_observer
-                .or_else(|| aggregate_plan.and_then(|plan| plan.grouped_owning_extent)).filter(|_| index == 0) {
+                .or_else(|| aggregate_plan.and_then(|plan| plan.grouped_owning_extent))
+                .or_else(|| aggregate_plan.and_then(|plan| plan.direct_array_return.as_ref())
+                    .and_then(|proof| proof.owned_formal.as_ref().map(|(span, _)| *span))).filter(|_| index == 0) {
                 let (backing, extent) = aggregate_transfer::extract_observing_array_formal(
                     context, builder, argument,
                 )?;
                 let indexed = aggregate_plan.is_some_and(|plan|
-                    plan.array_descriptor_index_observer || plan.grouped_owning_extent.is_some());
+                    plan.array_descriptor_index_observer || plan.grouped_owning_extent.is_some()
+                        || plan.direct_array_return.as_ref().is_some_and(|proof| proof.owned_formal.is_some()));
                 state.local_runtime_extents.insert(slot, (declaration, LocalRuntimeExtent::OwningFormal(extent), indexed));
                 backing
             } else {
@@ -4336,7 +4343,8 @@ fn emit_project_function<'ctx, 'module>(
             if matches!(parameter, ScalarType::RuntimeArray { .. }) {
                 state
                     .runtime_array_owners
-                    .insert(function.parameters[index].clone(), false);
+                    .insert(function.parameters[index].clone(), index == 0 && aggregate_plan
+                        .and_then(|plan| plan.direct_array_return.as_ref()).is_some_and(|proof| proof.owned_formal.is_some()));
                 state
                     .runtime_array_allocations
                     .insert(function.parameters[index].clone(), false);

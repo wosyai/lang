@@ -699,8 +699,8 @@ pub(super) fn emit_array_descriptor_call<'ctx>(
     let rebind = plan.array_descriptor_rebinds.get(&ordinal).map(|&(declaration, _)| declaration);
     let fresh = plan.widened_owning_receives.get(&ordinal).map(|&(declaration, _, _)| declaration);
     let owning = rebind.or(fresh);
-    let direct_argument = plan.direct_array_descriptor_arguments.get(&ordinal).copied();
-    let args = if let Some(declaration) = direct_argument {
+    let direct_argument = plan.direct_array_descriptor_arguments.get(&ordinal).cloned();
+    let args = if let Some((declaration, ref argument_element)) = direct_argument {
         let [argument @ ScalarExpression::Name { name, .. }] = arguments else {
             return Err("array descriptor relay changed its exact argument".into());
         };
@@ -720,10 +720,8 @@ pub(super) fn emit_array_descriptor_call<'ctx>(
                 | LocalRuntimeExtent::OrdinaryDescriptor { length, signed } => (length, signed),
             _ => return Err("array descriptor relay lacks a construction or call receipt".into()),
         };
-        let (target, element) = plan.signed_array_descriptor_calls.get(&ordinal)
-            .ok_or("array descriptor relay lacks its result domain")?;
-        if *actual != declaration || *target != state.target_layout
-            || !signed.is_some_and(|domain| domain.matches_consumer(*target, element))
+        if *actual != declaration
+            || !signed.is_some_and(|domain| domain.matches_consumer(state.target_layout, argument_element))
         { return Err("array descriptor relay changed its original address domain".into()); }
         let pair = state.builder.build_insert_value(array_descriptor_type(context).get_undef(), *backing,
             0, "direct_array_argument_backing").map_err(builder_error)?.into_struct_value();
@@ -1122,8 +1120,16 @@ pub(super) fn definition_type<'ctx>(
         {
             return Err("invalid sealed array descriptor producer".into());
         }
-        let args = parameters.iter().map(|ty| basic_type(context, ty, layout).map(Into::into))
-            .collect::<Result<Vec<BasicMetadataTypeEnum<'ctx>>, _>>()?;
+        let owned_formal = plan.direct_array_return.as_ref().and_then(|proof| proof.owned_formal.as_ref());
+        let args = if let Some((_, input)) = owned_formal {
+            if !matches!(parameters.as_slice(), [ScalarType::RuntimeArray { element, .. }] if element.as_ref() == input) {
+                return Err("direct result changed its ownership-bearing formal".into());
+            }
+            vec![array_descriptor_type(context).into()]
+        } else {
+            parameters.iter().map(|ty| basic_type(context, ty, layout).map(Into::into))
+                .collect::<Result<Vec<BasicMetadataTypeEnum<'ctx>>, _>>()?
+        };
         return Ok(array_descriptor_type(context).fn_type(&args, false));
     }
     if plan.is_some_and(|body| body.ordinary_result) {

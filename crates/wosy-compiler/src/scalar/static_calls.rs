@@ -694,16 +694,16 @@ impl<'a> ScalarBuildValidation<'a> {
                     .map(|plan| ((module, item, arm), plan))
             }).collect();
             result.install_direct_array_returns(&self.prepared.project, &self.prepared.calls, reservations, &direct,
-                |(module, item, arm), ordinal, element, formal| {
+                |(module, item, arm), ordinal, element, formal_element| {
                     let facts = self.results.callable_point_facts(module, item, arm)?;
                     let cfg = self.results.reference_cfg(module, item, arm)?;
                     let (call, receiver, ty) = facts.direct_array_call_receivers.get(&ordinal)?;
                     if cfg.primary_call_point(ordinal)? != *call
                         || !matches!(ty, ScalarType::RuntimeArray { element: actual, .. } if actual.as_ref() == element)
                     { return None; }
-                    let argument = if formal {
+                    let argument = if let Some(argument_element) = formal_element {
                         let source = self.results.projected_array_extents(module, item, arm)?
-                            .direct_owned_array_argument(*call, element)?;
+                            .direct_owned_array_argument(*call, argument_element)?;
                         Some(source.declaration_span)
                     } else { None };
                     Some((receiver.declaration_span, argument))
@@ -1276,15 +1276,24 @@ impl<'a> ScalarBuildValidation<'a> {
         if !self.diagnostics.is_empty() || self.prepared.checked_access().is_none() { return None; }
         let ScalarItem::Function(function) = self.prepared.project.modules.get(module)?.items.get(item)? else { return None; };
         if function.body.unsafe_context || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty() { return None; }
-        let ScalarType::Callable { outputs, .. } = &function.signature else { return None; };
+        let ScalarType::Callable { parameters, outputs } = &function.signature else { return None; };
         let [output] = outputs.outputs.as_slice() else { return None; };
         if !matches!(output.ty, ScalarType::RuntimeArray { .. }) { return None; }
         let sites = self.prepared.calls.function_body(module, item, None)?;
         let mut values = sites.structure.blocks.get(sites.structure.root.0)?.final_outputs();
         let value = values.next()?;
         if value.output != 0 || values.next().is_some() { return None; }
-        self.results.projected_array_extents(module, item, None)?
-            .direct_array_return(value.expression, &output.ty)
+        let mut proof = self.results.projected_array_extents(module, item, None)?
+            .direct_array_return(value.expression, &output.ty)?;
+        if let ([ScalarType::RuntimeArray { element, .. }], [formal]) =
+            (parameters.as_slice(), sites.boundary.parameters.as_slice())
+        {
+            if !reference::aggregate::ordinary_value(element) { return None; }
+            proof.owned_formal = Some((formal.span, element.as_ref().clone()));
+        } else if parameters.iter().any(|parameter| matches!(parameter, ScalarType::RuntimeArray { .. })) {
+            return None;
+        }
+        Some(proof)
     }
 
     pub(crate) fn closed_projected_record_return(
