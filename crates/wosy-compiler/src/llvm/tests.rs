@@ -9757,3 +9757,36 @@ struct Pair { *?u8 first; *?u8 second; }
         }
     }
 }
+
+#[test]
+fn only_invariant_tail_checked_loans_receive_function_alias_attributes() {
+    let text = "%%start
+struct Buffer { f32[16] data; }
+unit(*!Buffer, *!Buffer, u64, u64) stable = fn(a,b,i,n) {
+    if (i < n) { (*a).data[i] = (*a).data[i] + (*b).data[i]; stable(a,b,i+1,n); };
+};
+unit(*!Buffer, *!Buffer, u64) wrapper = fn(a,b,n) { stable(a,b,0,n); };
+unit(*!Buffer, *!Buffer, u64) wrong_roles = fn(a,b,n) { stable(b,a,0,n); };
+unit(*!Buffer, *!Buffer, u64, u64) swapped = fn(a,b,i,n) {
+    if (i < n) { (*a).data[i] = (*a).data[i] + (*b).data[i]; swapped(b,a,i+1,n); };
+};
+unit(*!Buffer, *Buffer, u64) ordinary = fn(a,b,i) {
+    (*a).data[i] = (*a).data[i] + (*b).data[i];
+};
+unit(*!Buffer, *Buffer, u64, u64) partial = fn(a,b,i,n) {
+    if (i < n) { (*a).data[i] = (*a).data[i] + (*b).data[i]; if (i != 0) { partial(a,b,i+1,n); }; };
+};
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let validation = analyze_scalar_build(&prepared);
+        assert!(validation.diagnostics().is_empty(), "{:?}", validation.diagnostics());
+        let ir = emit_scalar_build_single_module_llvm(&validation).unwrap().to_text();
+        for (name, expected) in [("stable", true), ("wrapper", true), ("wrong_roles", false), ("swapped", false), ("ordinary", false), ("partial", false)] {
+            let declaration = ir.lines().find(|line| line.starts_with(&format!("define void @{name}(")))
+                .expect("authored function");
+            assert_eq!(declaration.contains("ptr noalias %a"), expected, "{declaration}");
+            assert_eq!(declaration.contains("ptr noalias %b"), expected, "{declaration}");
+        }
+    }
+}
