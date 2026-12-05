@@ -178,6 +178,7 @@ pub(super) fn try_selected_comptime(
     enum Preparation {
         Finished(SqliteSourceState, SelectedPairOrdinaryInputs),
         Typed(SqliteSourceState, wosy_cli::source_state::AcknowledgedSourceGeneration),
+        NoSites,
     }
     // Another selected route may run unsandboxed configured tools while
     // owning the source store. Never wait synchronously for that owner:
@@ -191,27 +192,21 @@ pub(super) fn try_selected_comptime(
         let store = runtime.block_on(async { custody.open_store() }).map(Arc::new)?;
         Ok((custody, runtime, store_path, store))
     })();
-    let (custody, runtime, store_path, store) = match opened {
-        Ok(opened) => opened,
-        Err(error) => {
-            eprintln!("incremental comptime preparation unavailable; trying ordinary Build: {error}");
-            return Ok(false);
-        }
-    };
+    let (custody, runtime, store_path, store) = opened
+        .map_err(|error| format!("selected comptime source store could not open: {error}"))?;
     let budget = || SelectedPairToolBudget {
         watch_limits: wosy_project::packages::ComptimeWatchLimits {
             entries: usize::MAX, files: usize::MAX, content_bytes: u64::MAX,
         },
         evaluator_ir_bytes: usize::MAX, evaluator_module_bytes: u64::MAX, timeout: None,
     };
-    let mut admitted = false;
     let attempt = runtime.block_on(async {
         let mut state = SqliteSourceState::open(root, ClientSourceLimits { nodes: usize::MAX, encoded_bytes: usize::MAX })?;
-        if !establish_local_build_source(&mut state, &store, target).await? { return Ok(None); }
-        let Some(selected) = state.acknowledged_build_source(target)? else { return Ok(None); };
+        if !establish_local_build_source(&mut state, &store, target).await? { return Err("selected comptime did not acknowledge the current source".into()); }
+        let selected = state.acknowledged_build_source(target)?.ok_or("selected comptime source is not acknowledged")?;
         let one = NonZeroUsize::MIN;
         let worker = SourceStorageWorker::new(Arc::clone(&store), tokio::runtime::Handle::current(), one, one, one)?;
-        let Some(session) = worker.open_process_comptime(selected).await? else { return Ok(None); };
+        let session = worker.open_process_comptime(selected).await?.ok_or("selected comptime source lease was not acquired")?;
         let limits = BaseCstAdmissionLimits {
             records: usize::MAX, record_bytes: usize::MAX, graph_edges: usize::MAX,
             expanded_record_bytes: usize::MAX, cst_occurrences: usize::MAX, cst_depth: usize::MAX,
@@ -219,66 +214,46 @@ pub(super) fn try_selected_comptime(
         };
         let result = match session.prepare_selected_wasip1_comptime(profile.to_owned(), limits, usize::MAX).await? {
             SelectedComptimePreparation::Pair(owner) => {
-                admitted = true;
                 state.prepare_selected_pair_ordinary_inputs(&owner, &store_path, &paths.output, budget(), || false).await?
             }
             SelectedComptimePreparation::Ordered(owner) => {
-                admitted = true;
                 state.prepare_selected_ordered_ordinary_inputs(&owner, &store_path, &paths.output, budget(), || false).await?
             }
             SelectedComptimePreparation::Exports(owner) => {
-                admitted = true;
                 state.prepare_selected_exports_ordinary_inputs(&owner, &store_path, &paths.output, budget(), || false).await?
             }
-            // The independently typed fallback owns an acknowledged
-            // client selection, not the embedded source-store worker.
-            // Release worker and project source-store custody before any
-            // open external tool is executed in that fallback.
-            SelectedComptimePreparation::Refused(_) => {
-                let Some(exact) = state.capture_acknowledged_source(target)? else { return Ok(None); };
-                return Ok(Some(Preparation::Typed(state, exact)));
+            // The verified authored module roster chooses this path
+            // before evaluator preparation, not after a refused evaluator.
+            SelectedComptimePreparation::ProjectTyped => {
+                let exact = state.capture_acknowledged_source(target)?
+                    .ok_or("typed project comptime source changed before preparation")?;
+                return Ok(Preparation::Typed(state, exact));
+            }
+            SelectedComptimePreparation::NoSites => return Ok(Preparation::NoSites),
+            SelectedComptimePreparation::Refused(reason) => {
+                return Err(format!("selected comptime was refused: {reason:?}").into());
             }
         };
-        Ok::<_, BoxError>(result.map(|result| Preparation::Finished(state, result)))
+        let result = result.ok_or("selected comptime did not produce a current builder input")?;
+        Ok::<_, BoxError>(Preparation::Finished(state, result))
     });
     let close = match Arc::into_inner(store) {
         Some(store) => runtime.block_on(store.close()).map_err(|error| error.to_string()),
         None => Err("incremental comptime worker retained the source store".into()),
     };
-    // Join any remaining store work before another process can reserve it.
     drop(runtime);
     drop(custody);
-    if let Err(error) = close {
-        if attempt.is_ok() {
-            if admitted { return Err(format!("incremental comptime source store close failed: {error}")); }
-            eprintln!("incremental source store close failed: {error}");
-            return Ok(false);
+    close.map_err(|error| format!("selected comptime source store close failed: {error}"))?;
+    let (state, result) = match attempt.map_err(|error| error.to_string())? {
+        Preparation::NoSites => return Ok(false),
+        Preparation::Typed(mut state, exact) => {
+            let mut admitted = false;
+            let result = state.prepare_selected_typed_ordinary_inputs(&exact, target, profile, &store_path,
+                &paths.output, budget(), &mut admitted).map_err(|error| error.to_string())?
+                .ok_or("selected project comptime did not produce a current builder input")?;
+            (state, result)
         }
-    }
-    let attempt = match attempt {
-        Ok(Some(Preparation::Typed(mut state, exact))) => {
-            match state.prepare_selected_typed_ordinary_inputs(&exact, target, profile, &store_path,
-                &paths.output, budget(), &mut admitted) {
-                Ok(result) => Ok(result.map(|result| (state, result))),
-                Err(error) => Err(error),
-            }
-        }
-        Ok(Some(Preparation::Finished(state, inputs))) => Ok(Some((state, inputs))),
-        Ok(None) => Ok(None),
-        Err(error) => Err(error),
-    };
-    let (state, result) = match attempt {
-        Ok(Some(result)) => result,
-        // A decision to enter the tool-bearing route is one-way. A
-        // freshness refusal may follow successful tool execution; never
-        // hide it with an unrelated ordinary artifact.
-        Ok(None) if admitted => return Err("selected comptime did not produce a current builder input".into()),
-        Ok(None) => return Ok(false),
-        Err(error) if admitted => return Err(format!("selected comptime tool execution did not complete: {error}")),
-        Err(error) => {
-            eprintln!("incremental comptime preparation unavailable; trying ordinary Build: {error}");
-            return Ok(false);
-        }
+        Preparation::Finished(state, inputs) => (state, inputs),
     };
     let pending = result.inputs();
     let identity = &pending.manifest.identity;

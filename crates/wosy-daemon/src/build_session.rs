@@ -246,6 +246,8 @@ pub enum SelectedComptimePreparation<'a> {
     Pair(SelectedPairComptimeOwner<'a>),
     Ordered(SelectedOrderedComptimeOwner<'a>),
     Exports(SelectedExportedComptimeOwner<'a>),
+    ProjectTyped,
+    NoSites,
     Refused(super::RootedClosedComptimeRefusal),
 }
 
@@ -741,6 +743,8 @@ impl BuildDiagnosticSession<'_> {
                 self.lease.finish_current(|| ()).ok_or("selected comptime source lease expired")?;
                 let execution_seal = wosy_project::packages::PreparedComptimeExecutionSeal::fresh();
                 match plan {
+                    RootedSelectedComptime::ProjectTyped => SelectedComptimePreparation::ProjectTyped,
+                    RootedSelectedComptime::NoSites => SelectedComptimePreparation::NoSites,
                     RootedSelectedComptime::Pair(plan) => SelectedComptimePreparation::Pair(SelectedPairComptimeOwner {
                         lease: self.lease.as_ref(), store: self.worker.owned_source_store(), configuration_inputs, plan, execution_seal,
                     }),

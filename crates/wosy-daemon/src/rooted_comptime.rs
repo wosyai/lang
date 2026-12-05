@@ -23,6 +23,8 @@ pub(super) enum SiteScope {
     AuthoredFile,
     FirstTargetInitializer,
     DirectTargetCall,
+    #[cfg(target_os = "linux")]
+    OrdinarySelected,
 }
 
 pub struct RootedClosedComptimeRequest {
@@ -229,6 +231,8 @@ pub(super) enum RootedSelectedComptime {
     Pair(RootedPairCallGraphComptimePlan),
     Ordered(RootedOrderedComptime),
     Exports(RootedExportedComptime),
+    ProjectTyped,
+    NoSites,
 }
 
 #[cfg(target_os = "linux")]
@@ -282,6 +286,8 @@ struct VerifiedComptimeSource {
     artifact: wosy_project::ArtifactProfile,
     source: RootedComptimeIdentity,
     fresh: FreshParseResult,
+    #[cfg(target_os = "linux")]
+    multi_module: bool,
 }
 
 fn compiler_refusal(reason: ClosedComptimeRejection) -> RootedClosedComptimeRefusal {
@@ -438,7 +444,7 @@ impl SourceStore {
     pub(super) fn project_selected_wasip1_for_lease(
         &self, lease: &SourceLease, profile: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
     ) -> Result<SelectedComptime<(NodeId, RootedSelectedComptime)>> {
-        self.project_comptime_with_request_for_lease(lease, limits, SiteScope::DirectTargetCall, |config| {
+        self.project_comptime_with_request_for_lease(lease, limits, SiteScope::OrdinarySelected, |config| {
             let request = RootedClosedComptimeRequest {
                 profile, file: config.entry.clone(), id: String::new(), evaluator_layout: ScalarTargetLayout::WASM32,
                 source_limits: limits, output_bytes,
@@ -447,6 +453,21 @@ impl SourceStore {
         }, |input, request| {
             if input.artifact.backend != "llvm" || input.artifact.output != "wasm-wasip1" {
                 return Ok(Err(RootedClosedComptimeRefusal::ProfileNotWasip1));
+            }
+            if input.multi_module {
+                let view = self.leased_source_snapshot(lease.grant())?
+                    .ok_or("selected comptime source lease expired before project routing")?;
+                let plan = if self.ordinary_view_has_no_comptime(&view)? {
+                    RootedSelectedComptime::NoSites
+                } else {
+                    RootedSelectedComptime::ProjectTyped
+                };
+                return Ok(Ok((input.configuration_inputs, plan)));
+            }
+            if !input.fresh.result().canonical_cst().root.descendants()
+                .any(|node| wosy_syntax::ComptimeCst::from_node(&node).is_some())
+            {
+                return Ok(Ok((input.configuration_inputs, RootedSelectedComptime::NoSites)));
             }
             if let Some(exports) = &input.artifact.exports {
                 return Ok(match wosy_compiler::prepare_exported_pair_wasip1(&input.fresh, exports, request.output_bytes) {
@@ -460,7 +481,7 @@ impl SourceStore {
                 Some((node, site.id.text().to_owned()))
             });
             let Some((first, id)) = sites.next() else {
-                return Ok(Err(RootedClosedComptimeRefusal::Compiler(ClosedComptimeRejection::SiteNotFound)));
+                return Err("verified computable roster changed during selection".into());
             };
             if wosy_compiler::OrderedClosedWasip1::is_root_initializer(&first) || sites.next().is_some() {
                 return Ok(match wosy_compiler::prepare_ordered_closed_wasip1(&input.fresh, request.output_bytes) {
@@ -497,6 +518,8 @@ impl SourceStore {
                     request.evaluator_layout, |_| Some(ComptimeParameter::UnsupportedValue)),
                 SiteScope::FirstTargetInitializer => return first_entry_candidate(input.source, &input.fresh, request),
                 SiteScope::DirectTargetCall => return Err("direct comptime requires its typed route".into()),
+                #[cfg(target_os = "linux")]
+                SiteScope::OrdinarySelected => return Err("ordinary comptime requires its selected route".into()),
             };
             Ok(match derived {
                 Ok(fragment) => Ok(input.source.fragment(fragment, request.output_bytes)?),
@@ -640,6 +663,8 @@ impl SourceStore {
                 target: config.target, profile: request.profile.clone(),
             },
             fresh,
+            #[cfg(target_os = "linux")]
+            multi_module: index.files.len() != 1,
         }))
     }
 }
