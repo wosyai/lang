@@ -188,7 +188,7 @@ fn scalar_argument(value: wosy_compiler::DirectComptimeArgument) -> wosy_protoco
     }
 }
 
-fn pair_evaluator_shapes(plan: &super::RootedPairCallGraphComptimePlan) -> Option<Vec<PreparedPairEvaluatorShape>> {
+pub(super) fn pair_evaluator_shapes(plan: &super::RootedPairCallGraphComptimePlan) -> Option<Vec<PreparedPairEvaluatorShape>> {
     let output = plan.wasip1_output()?;
     let mut by_ordinal = vec![None; output.evaluators().len()];
     for (call, _) in output.evidence().calls() {
@@ -346,7 +346,6 @@ pub(super) fn decode_ordered_closed_result(
     config: NodeId, generation: i64, seal: &wosy_project::packages::PreparedComptimeExecutionSeal,
     executed: &wosy_project::packages::OwnedLocalComptimeExecution,
 ) -> Result<(wosy_protocol::ComptimeResult, wosy_compiler::ScalarExpression, wosy_project::ObservedArtifactEvaluator)> {
-    use wosy_protocol::ComptimeValue;
     let attempt = executed.attempt();
     let scope = executed.observed();
     let declarations = scope.declarations();
@@ -372,11 +371,32 @@ pub(super) fn decode_ordered_closed_result(
     }
     let stdout = receipt.runner().stdout();
     let decoded = evaluator.read_stdout(stdout)?;
-    let (type_name, value) = canonical_comptime_scalar(evaluator.result_type(), &decoded)?;
     let key = ordered_closed_input_key(plan, evaluator, scope)?;
-    let resolved_type = comptime_digest("Wosy resolved comptime scalar type v1", &type_name)?;
-    let result = key.identify_result(resolved_type, &ComptimeValue::Scalar(value.clone()))?;
-    Ok((result, decoded, evaluator_observation(key, result, receipt, evaluator.id(), resolved_type, value)))
+    let (result, typed_scalar) = ordered_value_identity(evaluator, key, &decoded, stdout)?;
+    Ok((result, decoded, wosy_project::ObservedArtifactEvaluator {
+        key: key.identity().0, result: result.identity().0, fragment_ir: *receipt.ir().as_bytes(),
+        module: *receipt.module().as_bytes(), terminal: *blake3::hash(stdout).as_bytes(),
+        typed_scalar,
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn ordered_value_identity(
+    evaluator: &wosy_compiler::OrderedClosedWasip1Site, key: wosy_protocol::ComptimeKey,
+    decoded: &wosy_compiler::ScalarExpression, stdout: &[u8],
+) -> Result<(wosy_protocol::ComptimeResult, Option<wosy_project::ObservedArtifactTypedScalar>)> {
+    use wosy_protocol::ComptimeValue;
+    let mut shape = blake3::Hasher::new();
+    if evaluator.write_typed_shape(&mut shape)? {
+        return Ok((key.identify_typed_stdout(NodeId(*shape.finalize().as_bytes()),
+            NodeId(*blake3::hash(stdout).as_bytes()))?, None));
+    }
+    let (ty, value) = canonical_comptime_scalar(evaluator.result_type(), decoded)?;
+    let resolved = comptime_digest("Wosy resolved comptime scalar type v1", &ty)?;
+    let result = key.identify_result(resolved, &ComptimeValue::Scalar(value.clone()))?;
+    Ok((result, Some(wosy_project::ObservedArtifactTypedScalar {
+        site: evaluator.id().to_owned(), resolved_type: resolved.0, value,
+    })))
 }
 
 #[cfg(target_os = "linux")]
@@ -1474,13 +1494,10 @@ impl CachedComptimeMember {
     pub(super) fn replay_ordered(self, key: wosy_protocol::ComptimeKey, evaluator: &wosy_compiler::OrderedClosedWasip1Site)
         -> Result<(wosy_protocol::ComptimeResult, wosy_compiler::ScalarExpression, wosy_project::ObservedArtifactEvaluator)> {
         let decoded = evaluator.read_stdout(&self.stdout)?;
-        let (ty, value) = canonical_comptime_scalar(evaluator.result_type(), &decoded)?;
-        let resolved = comptime_digest("Wosy resolved comptime scalar type v1", &ty)?;
-        let result = key.identify_result(resolved, &wosy_protocol::ComptimeValue::Scalar(value.clone()))?;
-        let scalar = self.observation.typed_scalar.as_ref().ok_or("missing retained ordered scalar")?;
+        let (result, expected_scalar) = ordered_value_identity(evaluator, key, &decoded, &self.stdout)?;
         if self.observation.key != key.identity().0 || self.observation.result != result.identity().0
             || self.observation.fragment_ir != *blake3::hash(evaluator.ir()).as_bytes()
-            || scalar.site != evaluator.id() || scalar.resolved_type != resolved.0 || scalar.value != value {
+            || self.observation.typed_scalar != expected_scalar {
             return Err("retained value is not for the exact selected ordered evaluator".into());
         }
         Ok((result, decoded, self.observation))

@@ -762,6 +762,10 @@ fn prepare_comptime_builder_inputs(
         let mut previous = manifest.identity.clone();
         let mut expected = inputs.manifest.identity.clone();
         let (prior, current) = (manifest.comptime.as_ref()?, inputs.manifest.comptime.as_ref()?);
+        if revalidated_artifact_compiler_identity(manifest, target, profile).ok()? != previous.compiler_identity {
+            return None;
+        }
+        previous.compiler_identity = expected_artifact_compiler_identity(Some(prior));
         if independent.is_some() {
             if prior.site != current.site || prior.watches != current.watches || prior.additional_sites != current.additional_sites {
                 return None;
@@ -789,8 +793,12 @@ fn prepare_comptime_builder_inputs(
         (bytes, digest)
     };
     require_diagnostic_time(deadline)?;
-    inputs.manifest.comptime.as_mut().expect("selected comptime observation")
-        .observed_evaluators = ready_observations;
+    let committed = inputs.manifest.comptime.as_mut().expect("selected comptime observation");
+    committed.observed_evaluators = ready_observations;
+    if committed.observed_evaluators.iter().any(|item| item.typed_scalar.is_none()) {
+        inputs.manifest.identity.compiler_identity =
+            checked_typed_artifact_compiler_identity(committed, &digest, target, profile)?;
+    }
     let verified = crate::artifact_inputs::VerifiedCompilerPartition::issued(source.clone(), profile, digest.clone(), key);
     inputs.manifest.identity.llvm_input_identity = digest;
     Ok(Some(SelectedPairOrdinaryInputs { source, result_root, inputs, partition, runtime,
@@ -998,15 +1006,22 @@ impl SqliteSourceState {
             target: plan.target(), profile: plan.profile(), site: plan.id(), watch_limits: budget.watch_limits,
         };
         let tool_started = Instant::now();
-        let execution = crate::comptime_fragment::execute_selected_pair_wasip1(
-            evaluators, &self.project, watch_scope(), owner.configuration_inputs().0,
-            ComptimeExecutionAttempt {
-                seal: owner.execution_seal().clone(), root: plan.source_root().0,
-                generation: source.generation(), authored_cst: plan.authored_cst().0,
-            }, private_parent, budget.evaluator_ir_bytes, budget.evaluator_module_bytes, deadline.map(Instant::into_std), &cancelled,
-        )?;
+        let observed = observe_owned_local_comptime_inputs(&self.project, watch_scope(), owner.configuration_inputs().0)?;
+        let (ready, evaluator_reused) = if let Some(ready) = owner.retained_pair_results(&observed)? {
+            (ready, true)
+        } else {
+            let execution = crate::comptime_fragment::execute_selected_pair_wasip1(
+                evaluators, &self.project, watch_scope(), owner.configuration_inputs().0,
+                ComptimeExecutionAttempt {
+                    seal: owner.execution_seal().clone(), root: plan.source_root().0,
+                    generation: source.generation(), authored_cst: plan.authored_cst().0,
+                }, private_parent, budget.evaluator_ir_bytes, budget.evaluator_module_bytes, deadline.map(Instant::into_std), &cancelled,
+            )?;
+            if execution.observed().watches() != observed.watches() { return Ok(None); }
+            let Some(ready) = owner.retain_owned_pair_results(source.generation(), &execution).await? else { return Ok(None); };
+            (ready, false)
+        };
         let tool_elapsed = tool_started.elapsed();
-        let Some(ready) = owner.prepare_owned_result(source.generation(), &execution)? else { return Ok(None); };
         let Ok(current) = self.capture_live(plan.target(), plan.profile(), deadline, usize::MAX, true)? else { return Ok(None); };
         if current.captured.selection() != source.selection()
             || current.captured.source.generation() != source.generation()
@@ -1015,21 +1030,17 @@ impl SqliteSourceState {
             return Ok(None);
         }
         let watches = observe_owned_local_comptime_inputs(&self.project, watch_scope(), owner.configuration_inputs().0)?;
-        if watches.watches() != execution.observed().watches() || !current.captured.is_current(self)?
+        if watches.watches() != observed.watches() || !current.captured.is_current(self)?
             || owner.plan().is_none()
         {
             return Ok(None);
-        }
-        {
-            let Some(_held) = self.hold_publication_selection(&source)? else { return Ok(None); };
-            if owner.retain_owned_evidence(source.generation(), &ready).await?.is_none() { return Ok(None); }
         }
         let observation = wosy_project::ArtifactComptimeObservation {
             source_root: ready.source_root().0, result_root: ready.result_root().identity().0,
             configuration_inputs: owner.configuration_inputs().0, site: plan.id().to_owned(),
             watches: watches.watches().to_vec(), additional_sites: Vec::new(), observed_evaluators: Vec::new(),
         };
-        prepare_comptime_builder_inputs(source, current.builder, plan.target(), plan.profile(), output, observation, ready, deadline, tool_elapsed, false)
+        prepare_comptime_builder_inputs(source, current.builder, plan.target(), plan.profile(), output, observation, ready, deadline, tool_elapsed, evaluator_reused)
     }
 
     /// Execute only the distinct concrete tuples in the verified explicit

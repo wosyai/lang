@@ -210,7 +210,7 @@ pub fn checked_typed_artifact_compiler_identity(
     target: &str, profile: &str,
 ) -> Result<String, String> {
     if observation.observed_evaluators.len() != observation.additional_sites.len() + 1
-        || observation.observed_evaluators.iter().any(|item| item.typed_scalar.is_some())
+        || observation.observed_evaluators.iter().all(|item| item.typed_scalar.is_some())
         || !wosy_protocol::ComptimeResultRoot::matches_observed_artifact(observation, target, profile)
             .map_err(|error| error.to_string())?
     {
@@ -219,7 +219,9 @@ pub fn checked_typed_artifact_compiler_identity(
     let mut sites = std::collections::BTreeSet::new();
     if std::iter::once(observation.site.as_str())
         .chain(observation.additional_sites.iter().map(|site| site.site.as_str()))
-        .any(|name| name.is_empty() || !sites.insert(name))
+        .zip(&observation.observed_evaluators)
+        .any(|(name, evaluator)| name.is_empty() || !sites.insert(name)
+            || evaluator.typed_scalar.as_ref().is_some_and(|value| value.site != name))
     {
         return Err("retained typed evaluator result roster repeats a site".into());
     }

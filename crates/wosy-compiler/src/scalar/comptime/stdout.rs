@@ -80,6 +80,7 @@ impl PreparedComptimeStdoutEvaluator {
     pub fn output(&self) -> &PreparedComptimeStdout { &self.output }
     pub fn llvm(&self) -> &LlvmPartition { &self.llvm }
     pub fn layout(&self) -> ScalarTargetLayout { self.layout }
+    pub(super) fn into_parts(self) -> (PreparedComptimeStdout, LlvmPartition) { (self.output, self.llvm) }
 }
 
 /// Emit the actual selected body using ordinary compiler return lowering.

@@ -1652,7 +1652,7 @@ u32 different = solve(7, 13);
     let signed = chosen();
     let warm = command("build");
     assert!(warm.status.success());
-    assert!(String::from_utf8_lossy(&warm.stderr).contains("reused compiler LLVM after executing current comptime"));
+    assert!(String::from_utf8_lossy(&warm.stderr).contains("reused compiler LLVM after reusing current comptime"));
     check("run");
     let refreshed = chosen();
     assert_ne!(signed.manifest_path(), refreshed.manifest_path());
@@ -2118,8 +2118,8 @@ u32() unknown = fn { solve(nonliteral(), 1) };
     let utility_stale = partition_command("run", "utility", "dev");
     assert!(String::from_utf8_lossy(&utility_stale.stderr).contains("artifact comptime inputs are stale"));
     check_partition_build("utility", "dev", false, 1);
-    check_partition_build("app", "dev", true, 2);
-    check_partition_build("app", "subset", true, 1);
+    check_partition_build("app", "dev", true, 0);
+    check_partition_build("app", "subset", true, 0);
     let current = chosen("dev");
 
     // Tampering with the completed WASI bytes must not reach the configured
@@ -2134,7 +2134,7 @@ u32() unknown = fn { solve(nonliteral(), 1) };
     let rejected = command("run", "dev");
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("selected artifact output verification failed"));
-    check_partition_build("app", "dev", true, 2);
+    check_partition_build("app", "dev", true, 0);
     let current = chosen("dev");
 
     // The builder returns a completed artifact, then the normal live
@@ -2161,4 +2161,79 @@ u32() unknown = fn { solve(nonliteral(), 1) };
     assert!(!command("build", "dev").status.success());
     assert_eq!(fs::read(order).unwrap(), prior);
     assert_eq!(chosen("dev").manifest_path(), current.manifest_path());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires ordinary clang, wasm-ld, python3 and wasmtime on PATH"]
+fn ordinary_cli_replays_exact_typed_aggregate_terminal_after_restart() {
+    use std::process::Command;
+    use wosy_project::SelectedArtifactGeneration;
+
+    let fixture = Scratch::new();
+    let root = &fixture.0;
+    let manifest = MANIFEST.replace("output = \"native\"", "output = \"wasm-wasip1\"")
+        .replace(r#""fixture-must-not-build""#, r#""python3", "ordinary_wasip1_pair.py", "artifact-build-ordered""#)
+        .replace(r#""fixture-must-not-run""#, r#""python3", "ordinary_wasip1_pair.py", "artifact-run""#)
+        .replace("[targets.app.profiles.dev]", "[targets.app.profiles.dev]\ncomptime_builder = \"typed\"\ncomptime_runner = \"typed\"\nbuild_permissions = []\nbuild_mounts = []")
+        + r#"
+[builders.typed]
+command = ["python3", "ordinary_wasip1_pair.py", "build"]
+toolchain_identity = "ordinary typed WASI fixture"
+[runners.typed]
+command = ["python3", "ordinary_wasip1_pair.py", "ordered-run"]
+[comptime.solve]
+watch = ["input.txt"]
+"#;
+    fs::write(root.join("wosy.toml"), manifest).unwrap();
+    fs::write(root.join("ordinary_wasip1_pair.py"), include_str!("fixtures/ordinary_wasip1_pair.py")).unwrap();
+    fs::write(root.join("main.w"), r#"%%start
+struct copy Pair { u32 left; u32 right; }
+Pair result = comptime solve { u32 left = 14; { .left = left; .right = left ^ 4; } };
+u32 first = result.left;
+u32 second = result.right;
+u32 tied = first ^ second;
+%%end
+"#).unwrap();
+    let watch = root.join("input.txt");
+    fs::write(&watch, "first declared revision").unwrap();
+    fs::write(root.join("audit-compiler-reuse"), b"count evaluator builds").unwrap();
+    let command = |verb: &str| Command::new(env!("CARGO_BIN_EXE_wosy"))
+        .current_dir(root).env("WOSY_INCREMENTAL", "1").args([verb, "app"]).output().unwrap();
+    let checked = |verb: &str| {
+        let out = command(verb);
+        assert!(out.status.success(), "{verb}: {}", String::from_utf8_lossy(&out.stderr));
+        out
+    };
+    let selected = || SelectedArtifactGeneration::open(&root.join(".wosy/artifacts/app/dev/main/incremental"))
+        .unwrap().unwrap();
+    let order = || fs::read(root.join("evaluator-order")).unwrap();
+
+    checked("build");
+    checked("run");
+    assert_eq!(order(), b"[14,10]\n");
+    let first = selected();
+    let previous = first.manifest().comptime.as_ref().unwrap();
+    assert_eq!(previous.site, "solve");
+    assert!(previous.observed_evaluators[0].typed_scalar.is_none());
+    assert!(first.manifest().identity.compiler_identity.contains(":typed-terminal-receipt-v1:"));
+    let mut tampered = first.manifest().clone();
+    tampered.comptime.as_mut().unwrap().observed_evaluators[0].terminal[0] ^= 1;
+    assert!(wosy_cli::artifact_inputs::revalidated_artifact_compiler_identity(&tampered, "app", "dev").is_err());
+
+    let warm = checked("build");
+    assert!(String::from_utf8_lossy(&warm.stderr).contains("reused compiler LLVM after reusing current comptime"));
+    checked("run");
+    assert_eq!(order(), b"[14,10]\n");
+    assert_eq!(selected().manifest().comptime.as_ref().unwrap().result_root, previous.result_root);
+
+    fs::write(&watch, b"different declared value").unwrap();
+    assert!(!command("run").status.success());
+    checked("build");
+    checked("run");
+    assert_ne!(selected().manifest().comptime.as_ref().unwrap().result_root, previous.result_root);
+    assert_eq!(order(), b"[14,10]\n[14,10]\n");
+    checked("build");
+    assert_eq!(order(), b"[14,10]\n[14,10]\n");
+    assert_eq!(fs::read(root.join("evaluator-builds")).unwrap(), b"build\nbuild\n");
 }

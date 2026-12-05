@@ -284,7 +284,7 @@ pub(crate) fn execute_selected_closed_wasip1(
     })?;
     write_private_manifest(file.create_manifest()?, file.module_path())?;
     wosy_project::packages::execute_observed_comptime_set(project, scope, expected_config, attempt, watches,
-        &evaluator_stages(std::slice::from_ref(&file), max_module_bytes, wosy_compiler::OrderedClosedWasip1::MAX_STDOUT),
+        &evaluator_stages(std::slice::from_ref(&file), max_module_bytes, evaluator.max_stdout()),
         deadline, cancelled)
 }
 

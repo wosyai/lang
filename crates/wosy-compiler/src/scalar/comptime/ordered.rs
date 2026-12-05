@@ -24,6 +24,7 @@ pub struct OrderedClosedWasip1Site {
     initializer: SyntaxNodePtr<WosyLanguage>,
     source_span: SourceSpan,
     result_type: ScalarType,
+    typed_output: Option<super::PreparedComptimeStdout>,
     ir: Vec<u8>,
 }
 
@@ -33,7 +34,18 @@ impl OrderedClosedWasip1Site {
     pub fn ir(&self) -> &[u8] { &self.ir }
     pub fn result_type(&self) -> &ScalarType { &self.result_type }
     pub fn read_stdout(&self, stdout: &[u8]) -> Result<ScalarExpression, super::ComptimeStdoutError> {
-        super::stdout::parse_scalar(&self.result_type, self.source_span.range, stdout, OrderedClosedWasip1::MAX_STDOUT)
+        match &self.typed_output {
+            Some(output) => output.parse_stdout(stdout, self.max_stdout()),
+            None => super::stdout::parse_scalar(&self.result_type, self.source_span.range, stdout, self.max_stdout()),
+        }
+    }
+    pub fn max_stdout(&self) -> usize {
+        if self.typed_output.is_some() { usize::MAX } else { OrderedClosedWasip1::MAX_STDOUT }
+    }
+    pub fn write_typed_shape(&self, out: &mut impl std::io::Write) -> std::io::Result<bool> {
+        let Some(output) = &self.typed_output else { return Ok(false); };
+        output.write_resolved_shape(out)?;
+        Ok(true)
     }
 }
 
@@ -98,7 +110,6 @@ pub fn prepare_ordered_closed_wasip1(
         let root = root_receiver_and_initializer(&node)
             .ok_or_else(|| unsupported(site.span, "expected a complete explicitly typed root initializer"))?;
         let result_type = derive_type(&root.declaration);
-        if !supported_type(&result_type) { return Err(unsupported(site.span, "unsupported closed scalar result type")); }
         for child in site.block.descendants() {
             match child.kind() {
                 SyntaxKind::ComptimeExpr => return Err(unsupported(byte_span(&child), "nested comptime")),
@@ -113,8 +124,10 @@ pub fn prepare_ordered_closed_wasip1(
         );
         if !diagnostics.is_empty() { return Err(Refusal::OrdinaryDiagnostics(diagnostics)); }
         let mut body = derive_block(&site.block);
-        let inputs = rewrite_body(&mut body, &result_type, &scope, &|_| None)?;
-        debug_assert!(inputs.is_empty(), "closed site has no parameter authority");
+        if supported_type(&result_type) {
+            let inputs = rewrite_body(&mut body, &result_type, &scope, &|_| None)?;
+            debug_assert!(inputs.is_empty(), "closed site has no parameter authority");
+        }
         authored.push((id.to_owned(), node, root.initializer, scope(site.span),
             super::super::token_span(&site.id), result_type, ScalarExpression::Block(body)));
     }
@@ -135,14 +148,22 @@ pub fn prepare_ordered_closed_wasip1(
     let mut remaining = max_ir_bytes;
     for (id, site, initializer, source_span, name, result_type, value) in authored {
         let ScalarExpression::Block(body) = value else { unreachable!("retained authored comptime block"); };
-        let fragment = emit_closed_evaluator(&id, source_span.clone(), name,
-            ScalarTargetLayout::WASM32, result_type.clone(), Vec::new(), body, Some(OrderedClosedWasip1::MAX_STDOUT))?;
-        let ir = fragment.llvm().to_bounded_text_bytes(remaining)
-            .map_err(|error| Refusal::Emitter(error.to_string()))?;
+        let (typed_output, ir) = if supported_type(&result_type) {
+            let fragment = emit_closed_evaluator(&id, source_span.clone(), name, ScalarTargetLayout::WASM32,
+                result_type.clone(), Vec::new(), body, Some(OrderedClosedWasip1::MAX_STDOUT))?;
+            (None, fragment.llvm().to_bounded_text_bytes(remaining))
+        } else {
+            let evaluator = super::prepare_comptime_wasip1_stdout_evaluator(
+                vec![(fresh, Vec::new())], vec![source.clone()], &id, usize::MAX, usize::MAX,
+            )?;
+            let (output, llvm) = evaluator.into_parts();
+            (Some(output), llvm.to_bounded_text_bytes(remaining))
+        };
+        let ir = ir.map_err(|error| Refusal::Emitter(error.to_string()))?;
         remaining -= ir.len();
         evaluators.push(OrderedClosedWasip1Site {
             id, site: SyntaxNodePtr::new(&site), initializer: SyntaxNodePtr::new(&initializer), source_span,
-            result_type, ir,
+            result_type, typed_output, ir,
         });
     }
     Ok(OrderedClosedWasip1 { source: source.clone(), tree: parsed.root.green().into_owned(), evaluators })
