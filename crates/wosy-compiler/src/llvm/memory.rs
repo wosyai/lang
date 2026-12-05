@@ -611,8 +611,19 @@ pub(super) fn place_pointer<'ctx, 'module>(
                     .and_then(|(slot, _)| state.local_runtime_extents.get(slot))
                     .is_some_and(|(_, extent, checked)| *checked
                         && matches!(extent, LocalRuntimeExtent::ManagedReplacementLengthSlot(_))));
-            let checked_lexical_descriptor = local_extent.is_some_and(|(_, extent, _)| matches!(extent,
-                LocalRuntimeExtent::OrdinaryDescriptor { .. } | LocalRuntimeExtent::WidenedLiteral { .. }));
+            let moved_extent = match base.as_ref() {
+                crate::ScalarPlace::Name { name, .. } => state.storage.get(name)
+                    .and_then(|(slot, _)| state.local_runtime_extents.get(slot))
+                    .and_then(|(_, extent, checked)| match extent {
+                        LocalRuntimeExtent::MovedDescriptor { portable, .. } if *checked && runtime_extent.is_some() =>
+                            Some(portable.is_some()),
+                        _ => None,
+                    }),
+                _ => None,
+            };
+            let checked_lexical_descriptor = moved_extent.is_some()
+                || local_extent.is_some_and(|(_, extent, _)| matches!(extent,
+                    LocalRuntimeExtent::OrdinaryDescriptor { .. } | LocalRuntimeExtent::WidenedLiteral { .. }));
             let runtime_offset = matches!(base_type, ScalarType::RuntimeArray { .. }).then(||
                 state.aggregate.as_ref().and_then(|aggregate| aggregate.plan().replacement_index_observation.as_ref())
             ).flatten();
@@ -648,7 +659,8 @@ pub(super) fn place_pointer<'ctx, 'module>(
                 crate::scalar::ReturnedArrayAddress::Signed(maximum) => Some(maximum),
                 crate::scalar::ReturnedArrayAddress::PortableDefault => None,
             });
-            let portable_local = matches!(local_extent, Some((_, LocalRuntimeExtent::PortableConstruction { .. }, true)));
+            let portable_local = moved_extent == Some(true)
+                || matches!(local_extent, Some((_, LocalRuntimeExtent::PortableConstruction { .. }, true)));
             let portable_wasm_offset = state.target_layout == ScalarTargetLayout::WASM32
                 && (portable_local || portable_formal || portable_reborrow || module_extent.is_some()
                     || (indexed_owning_formal && state.aggregate.as_ref().is_some_and(|aggregate|
@@ -1158,6 +1170,16 @@ fn capture_paired_runtime_extent<'ctx>(
             Ok(Some(*length))
         }
 
+        LocalRuntimeExtent::MovedDescriptor { length, signed, portable }
+            if state.runtime_array_allocations.get(name) == Some(&false)
+                && (!for_index || loaded_from_slot(address, *storage)) =>
+        {
+            if for_index
+                && !(signed.is_some_and(|domain| domain.matches_consumer(state.target_layout, element))
+                    || portable.is_some_and(|domain| domain.matches_consumer(state.target_layout, element)))
+            { return Err("moved runtime array changed its original construction domain".into()); }
+            Ok(Some(*length))
+        }
         LocalRuntimeExtent::OwningFormal(length) if state.runtime_array_allocations.get(name) == Some(&false) => {
             // Extent observation uses the slot; address formation uses its exact
             // loaded backing. Only the sealed route enables the latter use.

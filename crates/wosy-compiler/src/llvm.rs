@@ -241,6 +241,11 @@ enum LocalRuntimeExtent<'ctx> {
         length: inkwell::values::IntValue<'ctx>,
         signed: Option<memory::SignedRuntimeAddressDomain>,
     },
+    MovedDescriptor {
+        length: inkwell::values::IntValue<'ctx>,
+        signed: Option<memory::SignedRuntimeAddressDomain>,
+        portable: Option<memory::PortableRuntimeAddressDomain>,
+    },
     OwningFormal(inkwell::values::IntValue<'ctx>),
     ManagedLengthSlot(PointerValue<'ctx>),
     ManagedReplacementLengthSlot(PointerValue<'ctx>),
@@ -2943,7 +2948,7 @@ fn store_binding_outputs<'ctx, 'module>(
     if store_widened_move(state, binding, &value)? {
         return Ok(());
     }
-    if bind_direct_local_array_move(state, binding, &value)? {
+    if bind_direct_local_array_move(context, state, binding, &value)? {
         return Ok(());
     }
     let receivers = binding_receivers(binding);
@@ -3552,7 +3557,7 @@ fn release_automatic_return_address<'ctx>(
 }
 
 fn bind_direct_local_array_move<'ctx>(
-    state: &mut EmitState<'ctx, '_>, binding: &ScalarBinding, value: &EmitValue<'ctx>,
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, binding: &crate::ScalarBinding, value: &EmitValue<'ctx>,
 ) -> Result<bool, String> {
     let Some(nodes) = state.body_call_nodes else { return Ok(false); };
     let Some(position) = nodes.binding_position(binding) else { return Ok(false); };
@@ -3566,8 +3571,11 @@ fn bind_direct_local_array_move<'ctx>(
     let (backing, source_type) = state.storage.get(source).ok_or("direct local array move has no source storage")?;
     let &(actual, extent, checked) = state.local_runtime_extents.get(backing)
         .ok_or("direct local array move has no authenticated source extent")?;
-    if !checked || state.runtime_array_allocations.get(source) != Some(&true) {
-        return Err("direct local array move lost its checked direct backing".into());
+    let EmitValue::Basic(BasicValueEnum::PointerValue(address)) = value
+        else { return Err("direct local array move lost its pointer".into()); };
+    let direct = state.runtime_array_allocations.get(source) == Some(&true);
+    if !checked || if direct { address != backing } else { !memory::loaded_from_slot(*address, *backing) } {
+        return Err("direct local array move lost its checked backing".into());
     }
     let (ScalarType::RuntimeArray { element: source_element, .. }, ScalarType::RuntimeArray { element, .. })
         = (source_type, &receiver.ty) else { return Err("direct local array move changed its nominal type".into()); };
@@ -3575,12 +3583,19 @@ fn bind_direct_local_array_move<'ctx>(
         || nodes.lexical_expression_declaration(&binding.value) != Some(from)
         || actual != from || receiver.name_span != to
         || state.runtime_array_owners.get(source) != Some(&true)
-        || !matches!(value, EmitValue::Basic(BasicValueEnum::PointerValue(value)) if value == backing)
     { return Err("direct local array move lost its authenticated lexical pair".into()); }
-    let backing = *backing;
-    state.storage.insert(receiver.name.clone(), (backing, receiver.ty.clone()));
-    state.local_runtime_extents.insert(backing, (to, extent, checked));
-    install_runtime_array_binding_owner(state, &receiver.name, true, true, Some(source));
+    let (length, signed, portable) = match extent {
+        LocalRuntimeExtent::Construction { length, signed }
+            | LocalRuntimeExtent::OrdinaryDescriptor { length, signed } => (length, signed, None),
+        LocalRuntimeExtent::PortableConstruction { length, domain } => (length, None, Some(domain)),
+        LocalRuntimeExtent::MovedDescriptor { length, signed, portable } => (length, signed, portable),
+        _ => return Err("direct local array move lost its construction domain".into()),
+    };
+    let slot = entry_storage_alloca(context, state, &receiver.ty, &receiver.name)?;
+    store_value(context, state, slot, &receiver.ty, value.clone())?;
+    state.storage.insert(receiver.name.clone(), (slot, receiver.ty.clone()));
+    state.local_runtime_extents.insert(slot, (to, LocalRuntimeExtent::MovedDescriptor { length, signed, portable }, checked));
+    install_runtime_array_binding_owner(state, &receiver.name, true, false, Some(source));
     Ok(true)
 }
 
