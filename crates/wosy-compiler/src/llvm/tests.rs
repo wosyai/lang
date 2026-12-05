@@ -4253,7 +4253,7 @@ fn runtime_array_group_captures_previous_releases_before_installs_on_both_routes
                         .filter(|(index, line)| {
                             *index > installs[1]
                                 && line.contains("runtime_array_owner")
-                                && line.contains(&format!("load ptr, ptr {slot},"))
+                                && line.contains(&format!("load {{ ptr, i64 }}, ptr {slot},"))
                         })
                         .collect::<Vec<_>>();
                     assert_eq!(
@@ -4261,7 +4261,11 @@ fn runtime_array_group_captures_previous_releases_before_installs_on_both_routes
                         1,
                         "scope owner {slot} in {case} {route}: {llvm}"
                     );
-                    let pointer = remaining[0].1.split_whitespace().next().unwrap();
+                    let descriptor = remaining[0].1.split_whitespace().next().unwrap();
+                    let pointer = lines.iter().skip(remaining[0].0 + 1)
+                        .find(|line| line.contains(&format!("extractvalue {{ ptr, i64 }} {descriptor}, 0")))
+                        .expect("extract the scope owner's data pointer")
+                        .split_whitespace().next().unwrap();
                     assert_eq!(
                         lines
                             .iter()
@@ -4277,7 +4281,7 @@ fn runtime_array_group_captures_previous_releases_before_installs_on_both_routes
                         !lines[..installs[0]]
                             .iter()
                             .any(|line| line.contains("runtime_array_owner")
-                                && line.contains(&format!("load ptr, ptr {},", slots[1]))),
+                                && line.contains(&format!("load {{ ptr, i64 }}, ptr {},", slots[1]))),
                         "transferred right released: {llvm}"
                     );
                 }
