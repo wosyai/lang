@@ -4,7 +4,7 @@ use crate::scalar::{
     ScalarBinding, ScalarBindingOutputOrigin, ScalarExpression, ScalarItem,
     ScalarNamespaceBinding, ScalarSourceDeclarations, ScalarType, UnaryOperator,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use wosy_syntax::{ByteSpan, SourceIdentity};
 
 /// Exact typed scalar read by a selected imported-binding evaluator.
@@ -64,8 +64,8 @@ pub(super) fn prove(
         return Err("invalid initialized namespace graph for comptime capture");
     }
     let ordinals = modules.iter().enumerate()
-        .map(|(index, (module, _))| (&module.source, index)).collect::<BTreeMap<_, _>>();
-    let order_set = order.iter().collect::<BTreeSet<_>>();
+        .map(|(index, (module, _))| (&module.source, index)).collect::<HashMap<_, _>>();
+    let order_set = order.iter().collect::<HashSet<_>>();
     if ordinals.len() != modules.len() || order_set.len() != modules.len()
         || !ordinals.keys().all(|source| order_set.contains(*source))
     {
