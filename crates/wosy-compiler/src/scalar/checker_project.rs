@@ -4732,7 +4732,7 @@ enum PassiveLiteral<'a> {
 fn prepared_closed_float_initializer(
     syntax:&ScalarExpression,root:OccurrenceOrdinal,structure:&super::reference::OccurrenceStructure,ty:&ScalarType,
 )->Option<(ranked_float::Atom,usize)> {
-    prepared_float_initializer(syntax,root,structure,ty,|_,_|None,|_|None,|_|None,|_,_,_|None)
+    prepared_float_initializer(syntax,root,structure,ty,None,|_,_|None,|_|None,|_|None,|_,_,_|None)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -4741,6 +4741,7 @@ type StartupLexicalFloats = HashMap<(ByteSpan, ByteSpan), ranked_float::Atom>;
 #[cfg(feature = "internal-checker")]
 fn prepared_float_initializer(
     syntax:&ScalarExpression,root:OccurrenceOrdinal,structure:&super::reference::OccurrenceStructure,ty:&ScalarType,
+    assignments:Option<&HashMap<(super::reference::BlockOrdinal,usize),super::control::AssignmentGroup>>,
     read:impl Fn(&ScalarExpression,OccurrenceOrdinal)->Option<(ranked_float::Atom,usize)>,
     lexical:impl Fn(OccurrenceOrdinal)->Option<(ByteSpan,ByteSpan)>,
     assigned_lexical:impl Fn(OccurrenceOrdinal)->Option<(ByteSpan,ByteSpan)>,
@@ -4811,7 +4812,7 @@ fn prepared_float_initializer(
                                     statements.push((Task::Bind(identity),&authored.value,outputs.primary));
                                 }
                                 (BlockItemKind::Assignment {group},ScalarBlockItem::Assignment(authored))=>{
-                                    let assignment=structure.assignments.get(&(group.block,group.item))?;
+                                    let assignment=assignments?.get(&(group.block,group.item))?;
                                     let [value]=authored.values.as_slice() else {return None;};
                                     let [target]=authored.targets.as_slice() else {return None;};
                                     let super::ScalarPlace::Name {..}=target.place else {return None;};
@@ -4892,7 +4893,7 @@ fn initialized_float_expression(
     topology:&ModuleInitializationTopology,source:&SourceIdentity,expression:&ScalarExpression,at:OccurrenceOrdinal,
     storage:&HashMap<ByteSpan,InitializerValue<'_>>,generation:usize,ty:&ScalarType,reads:QualifiedStartupReads<'_,'_>,
 )->Option<(ranked_float::Atom,usize)> {
-    prepared_float_initializer(expression,at,&topology.structure,ty,|syntax,at| {
+    prepared_float_initializer(expression,at,&topology.structure,ty,Some(&topology.assignments),|syntax,at| {
         match syntax {
             ScalarExpression::Name { .. } => {
                 let InitializationName::Storage(InitializationStorage::Module(span))=topology.identities.names.get(&at)?
