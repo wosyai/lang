@@ -196,7 +196,6 @@ struct EmitState<'ctx, 'module> {
     return_owner_slots: BTreeMap<usize, PointerValue<'ctx>>,
     runtime_array_owners: BTreeMap<String, bool>,
     runtime_array_allocations: BTreeMap<String, bool>,
-    runtime_array_lengths: BTreeMap<String, PointerValue<'ctx>>,
     runtime_array_live: BTreeMap<String, PointerValue<'ctx>>,
     mutable_runtime_allocations: BTreeSet<(u32, u32)>,
     invalidations: BTreeMap<
@@ -2352,7 +2351,6 @@ fn emit_function<'ctx, 'module>(
         return_owner_slots: BTreeMap::new(),
         runtime_array_owners: BTreeMap::new(),
         runtime_array_allocations: BTreeMap::new(),
-        runtime_array_lengths: BTreeMap::new(),
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations: mutable_runtime_allocations(reference_cfg),
         invalidations: resolved_invalidations(reference_cfg)?,
@@ -2522,7 +2520,6 @@ fn emit_main<'ctx, 'module>(
         return_owner_slots: BTreeMap::new(),
         runtime_array_owners: BTreeMap::new(),
         runtime_array_allocations: BTreeMap::new(),
-        runtime_array_lengths: BTreeMap::new(),
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations: BTreeSet::new(),
         invalidations: BTreeMap::new(),
@@ -2668,7 +2665,6 @@ fn emit_project_function<'ctx, 'module>(
         return_owner_slots: BTreeMap::new(),
         runtime_array_owners: BTreeMap::new(),
         runtime_array_allocations: BTreeMap::new(),
-        runtime_array_lengths: BTreeMap::new(),
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations: mutable_runtime_allocations(reference_cfg),
         invalidations: resolved_invalidations(reference_cfg)?,
@@ -2864,7 +2860,6 @@ fn emit_project_main<'ctx, 'module>(
         return_owner_slots: BTreeMap::new(),
         runtime_array_owners: BTreeMap::new(),
         runtime_array_allocations: BTreeMap::new(),
-        runtime_array_lengths: BTreeMap::new(),
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations: BTreeSet::new(),
         invalidations: BTreeMap::new(),
@@ -2961,7 +2956,6 @@ fn initialize_project_module<'ctx, 'module>(
     let storage = std::mem::take(&mut state.storage);
     let runtime_array_owners = std::mem::take(&mut state.runtime_array_owners);
     let runtime_array_allocations = std::mem::take(&mut state.runtime_array_allocations);
-    let runtime_array_lengths = std::mem::take(&mut state.runtime_array_lengths);
     let runtime_array_live = std::mem::take(&mut state.runtime_array_live);
     let automatic_return_result_owners = std::mem::take(&mut state.automatic_return_result_owners);
     let checked_owner_flags = std::mem::take(&mut state.checked_owner_flags);
@@ -3078,13 +3072,6 @@ fn initialize_project_module<'ctx, 'module>(
             }),
     );
     state.runtime_array_allocations = retained_allocations;
-    let mut retained_lengths = runtime_array_lengths;
-    retained_lengths.extend(
-        std::mem::take(&mut state.runtime_array_lengths)
-            .into_iter()
-            .map(|(name, slot)| (project_runtime_array_name(&module.source, &name), slot)),
-    );
-    state.runtime_array_lengths = retained_lengths;
     let mut retained_live = runtime_array_live;
     retained_live.extend(
         std::mem::take(&mut state.runtime_array_live)
@@ -3209,7 +3196,6 @@ fn emit_block_at<'ctx, 'module>(
     let values = state.values.clone();
     let runtime_array_owners = state.runtime_array_owners.clone();
     let runtime_array_allocations = state.runtime_array_allocations.clone();
-    let runtime_array_lengths = state.runtime_array_lengths.clone();
     let runtime_array_live = state.runtime_array_live.clone();
     let automatic_return_result_owners = state.automatic_return_result_owners.clone();
     let checked_owner_flags = state.checked_owner_flags.clone();
@@ -3246,7 +3232,6 @@ fn emit_block_at<'ctx, 'module>(
         })
         .collect();
     state.runtime_array_allocations = runtime_array_allocations;
-    state.runtime_array_lengths = runtime_array_lengths;
     state.runtime_array_live = runtime_array_live;
     state.automatic_return_result_owners = automatic_return_result_owners;
     state.checked_owner_flags = checked_owner_flags;
@@ -3282,7 +3267,6 @@ fn emit_project_block_at<'ctx, 'module>(
     let values = state.values.clone();
     let runtime_array_owners = state.runtime_array_owners.clone();
     let runtime_array_allocations = state.runtime_array_allocations.clone();
-    let runtime_array_lengths = state.runtime_array_lengths.clone();
     let runtime_array_live = state.runtime_array_live.clone();
     let automatic_return_result_owners = state.automatic_return_result_owners.clone();
     let checked_owner_flags = state.checked_owner_flags.clone();
@@ -3330,7 +3314,6 @@ fn emit_project_block_at<'ctx, 'module>(
         })
         .collect();
     state.runtime_array_allocations = runtime_array_allocations;
-    state.runtime_array_lengths = runtime_array_lengths;
     state.runtime_array_live = runtime_array_live;
     state.automatic_return_result_owners = automatic_return_result_owners;
     state.checked_owner_flags = checked_owner_flags;
@@ -4336,8 +4319,10 @@ fn transition_runtime_array_assignment<'ctx, 'module>(
     if let Some(previous) = staged.previous {
         ownership::consume_runtime_array_release(context, state, previous)?;
     }
-    state.runtime_array_owners.insert(name.clone(), staged.owns);
-    state.runtime_array_allocations.insert(name.clone(), false);
+    if state.storage.get(name).is_some() {
+        state.runtime_array_owners.insert(name.clone(), staged.owns);
+        state.runtime_array_allocations.insert(name.clone(), false);
+    }
     Ok(())
 }
 
