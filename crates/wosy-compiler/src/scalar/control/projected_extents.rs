@@ -379,6 +379,7 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) borrows: HashMap<usize, EmittableProjectedBorrow>,
     pub(crate) elements: BTreeMap<ScalarStructFieldId, ScalarType>,
     pub(crate) releases: Vec<ProjectedFieldLane>,
+    pub(crate) record_block_releases: BTreeMap<usize, Vec<ProjectedFieldLane>>,
     pub(crate) returning: Option<EmittableProjectedReturn>,
     pub(crate) returning_record: Option<EmittableProjectedRecordReturn>,
     pub(crate) received_record_fields: BTreeMap<(usize, usize, usize),
@@ -725,6 +726,23 @@ impl<'a> ProjectedExtents<'a> {
         Some((structure, [first, second]))
     }
 
+    fn ordinary_owner_exit(&self, owner: &ReferenceBindingId) -> Option<(CfgPointId, usize)> {
+        use CfgPointKind as K;
+        let declarations = self.facts.definitions.iter().filter_map(|(&(block, _, _), def)| {
+            let bind = match *def { BindingDefinition::Allocation { bind } | BindingDefinition::Initialized { bind, .. } => bind };
+            let node = self.cfg.points.get(bind.0)?;
+            matches!(&node.kind, K::Bind { binding } if binding == owner).then_some((block, node))
+        }).collect::<Vec<_>>();
+        let [(block, declaration)] = declarations.as_slice() else { return None; };
+        let mut endpoints = self.facts.scope_exit_bindings.as_ref()?.iter().filter_map(|(&end, leaving)| {
+            let scope = self.cfg.points.get(end.0)?;
+            (end > declaration.id && scope.scope == declaration.scope && matches!(scope.kind, K::ScopeExit)
+                && leaving.contains(owner)).then_some(end)
+        });
+        let end = endpoints.next()?;
+        endpoints.next().is_none().then_some((end, block.0))
+    }
+
     // Follow only exact whole-value binding moves of this nominal struct.
     // The same aggregate before and after relocation identifies one
     // retirement, while different aggregates keep separate field lanes.
@@ -774,7 +792,7 @@ impl<'a> ProjectedExtents<'a> {
             }
             if let Some(end) = returned_scope_exits.get(owner) {
                 if !self.facts.scope_exit_bindings.as_ref()?.get(end)?.contains(owner) { return None; }
-            } else if !leaving.contains(owner) { return None; }
+            } else if !leaving.contains(owner) { self.ordinary_owner_exit(owner)?; }
             terminals.insert((structure, owner));
             memo.extend(pending.into_iter().map(|source| ((structure, source), owner)));
         }
@@ -2810,6 +2828,8 @@ impl<'a> ProjectedExtents<'a> {
         let mut bindings: HashMap<_, Vec<EmittableProjectedBindingEvent>> = HashMap::new();
         let mut replacements = HashMap::new();
         let mut releases = Vec::new();
+        let mut record_block_releases = BTreeMap::<usize, Vec<ProjectedFieldLane>>::new();
+        let mut local_record_exits = BTreeMap::<CfgPointId, Vec<ProjectedFieldLane>>::new();
         let mut owners = BTreeSet::new();
         let mut transfers = BTreeSet::new();
         let mut installs = BTreeSet::new();
@@ -3034,8 +3054,17 @@ impl<'a> ProjectedExtents<'a> {
                         transfers.insert(output.moved);
                     }
                 } else {
-                    roots.push(Probe::Before(exit, terminal, path));
-                    releases.push((terminal.clone(), field.clone()));
+                    let lane = (terminal.clone(), field.clone());
+                    let leaves_callable = self.facts.scope_exit_bindings.as_ref()?.get(&exit)?.contains(terminal);
+                    if leaves_callable {
+                        roots.push(Probe::Before(exit, terminal, path));
+                        releases.push(lane);
+                    } else {
+                        let (endpoint, block) = self.ordinary_owner_exit(terminal)?;
+                        roots.push(Probe::Before(endpoint, terminal, path));
+                        local_record_exits.entry(endpoint).or_default().push(lane.clone());
+                        record_block_releases.entry(block).or_default().push(lane);
+                    }
                 }
             }
         }
@@ -3057,7 +3086,7 @@ impl<'a> ProjectedExtents<'a> {
         let transitions = self.closed_lineage(roots, &neutral, &mut crossed_births, &mut crossed_detaches)?;
         let mut carrier_flow = IndexedCarrierFlow::default();
         let (retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children, branch_children,
-            absent_join_points, explicit_roots, conditional_root_releases) = self.verify_closed_owner_flow(&transitions, exit, &releases, &indexed_plain_releases, &borrows, &indexed_loans, (&index_release_at, &indexed_releases),
+            absent_join_points, explicit_roots, conditional_root_releases) = self.verify_closed_owner_flow(&transitions, exit, &releases, &local_record_exits, &indexed_plain_releases, &borrows, &indexed_loans, (&index_release_at, &indexed_releases),
                 (&root_release_at, &mut indexed_root_releases), returning.as_ref(), returning_record.as_ref(), tree_output.as_ref(), checked_indexed_alternatives.as_ref(), &indexed_branch_exits, &branch_roots, &scoped_inventory, &local_accesses, &mut carrier_flow)?;
         // These are compile-time inventory keys for mutually exclusive
         // physical roots, never an authority to use a second lexical owner.
@@ -3376,12 +3405,13 @@ impl<'a> ProjectedExtents<'a> {
             indexed_root_release_points: root_release_at.into_keys().collect(), conditional_root_releases, conditional_children, branch_children, initially_absent_children, absent_child_joins,
             indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
             indexed_accesses: indexed_loans.reads, replacements, root_replacements, accesses, borrows,
-            elements: lanes.clone(), releases, returning, returning_record, received_record_fields, returning_tree, inline_tree_abi: None, forwarded_tree: None, forwarded_checked: BTreeSet::new(), forwarded_other_checked: BTreeSet::new(), checked_indexed_alternatives, received_trees: BTreeMap::new(), formal_trees: BTreeMap::new(), tree_handoffs: BTreeMap::new(), tree_handoff_inputs: BTreeSet::new(), conditional_handoff_inputs: BTreeMap::new(), received_block_releases: BTreeMap::new(), indexed_branch_releases, recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
+            elements: lanes.clone(), releases, record_block_releases, returning, returning_record, received_record_fields, returning_tree, inline_tree_abi: None, forwarded_tree: None, forwarded_checked: BTreeSet::new(), forwarded_other_checked: BTreeSet::new(), checked_indexed_alternatives, received_trees: BTreeMap::new(), formal_trees: BTreeMap::new(), tree_handoffs: BTreeMap::new(), tree_handoff_inputs: BTreeSet::new(), conditional_handoff_inputs: BTreeMap::new(), received_block_releases: BTreeMap::new(), indexed_branch_releases, recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
     }
 
     fn verify_closed_owner_flow<'b>(
         &'b self, transitions: &BTreeMap<CfgPointId, Vec<ProjectedOwnerTransition<'b>>>,
         release: CfgPointId, releases: &'b [ProjectedFieldLane],
+        local_record_exits: &'b BTreeMap<CfgPointId, Vec<ProjectedFieldLane>>,
         indexed_plain_releases: &'b BTreeMap<ReferenceBindingId, ScalarType>,
         borrows: &'b HashMap<usize, EmittableProjectedBorrow>,
         indexed_loans: &'b IndexedLoans,
@@ -4093,8 +4123,14 @@ impl<'a> ProjectedExtents<'a> {
                         if !live.owners.remove(&(owner, None)) && !live.maybe_root_retired.remove(owner) { return None; }
                         for (root, rows) in drain(root, &mut live.children, &mut live.nested, &mut live.nested_owners)? { retirement(root, rows); }
                     }
-                    for (owner, field) in releases {
+                }
+                let record_releases = if point.id == release { Some(releases) }
+                    else { local_record_exits.get(&point.id).map(Vec::as_slice) };
+                if let Some(record_releases) = record_releases {
+                    let leaving = leaving?;
+                    for (owner, field) in record_releases {
                         let lane = (owner, Some(field));
+                        if !leaving.contains(owner) || live.loans.contains_key(&lane) { return None; }
                         if live.owners.remove(&lane) {
                             if let Some(root) = live.carried.remove(&lane) {
                                 carrier_flow.terminal.insert((owner.clone(), field.clone()), root.clone());

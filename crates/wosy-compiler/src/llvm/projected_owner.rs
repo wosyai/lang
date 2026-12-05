@@ -2109,7 +2109,10 @@ pub(super) fn release_root<'ctx>(
     } else {
         frame.plan.indexed_branch_releases.get(&block)
     });
-    if !root_block && local.is_none() { return Ok(()); }
+    let local_records = nodes.block_ordinal(block).and_then(|at| frame.plan.record_block_releases.get(&at));
+    if !root_block && local.is_none() && local_records.is_none() { return Ok(()); }
+    let releases = if root_block { frame.plan.releases.clone() }
+        else { local_records.cloned().unwrap_or_default() };
     let direct = if received || !root_block { local.cloned().unwrap_or_default() } else {
         frame.plan.indexed_plain_releases.iter().map(|(owner, element)| (owner.clone(), element.clone())).collect()
     };
@@ -2152,11 +2155,6 @@ pub(super) fn release_root<'ctx>(
             state.builder.position_at_end(resume);
         }
     }
-    if !root_block {
-        state.projected_owner = Some(frame);
-        return Ok(());
-    }
-    let releases = frame.plan.releases.clone();
     for release in releases {
         let slot = frame.fields.remove(&release)
             .ok_or("root cleanup lacks a selected projected owner")?;
@@ -2193,6 +2191,10 @@ pub(super) fn release_root<'ctx>(
             _ => return Err("projected cleanup disagrees with detached ownership".into()),
         };
         release_pair(context, state, pair)?;
+    }
+    if !root_block {
+        state.projected_owner = Some(frame);
+        return Ok(());
     }
     for (_, (slot, presence)) in std::mem::take(&mut frame.selected_cleanup_slots) {
         // This bit records the authored arm, not a check of a pointer or
