@@ -2622,7 +2622,8 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     { return Err(ProjectCheck::Unsupported); }
                     if matches!(ty,ScalarType::F32|ScalarType::F64) {
                         let (atom,work)=initialized_float_replacement(module,step.item,topology,rhs.expression,
-                            storage,frame.passive_generation,projected_storage,ty)?;
+                            storage,frame.passive_generation,ty,
+                            QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:Some(&assignment_live)})?;
                         let effects=failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?;
                         super::checker_flow::charge_call_work(&mut effects.passive_literal_work,work)
                             .ok_or(ProjectCheck::Unsupported)?;
@@ -2684,7 +2685,8 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                             .ok_or(ProjectCheck::Unsupported)?),
                     (ty @ (ScalarType::F32|ScalarType::F64),Some(InitializerValue::PassiveFloat { .. })) => {
                         let (atom,work)=initialized_float_replacement(module,step.item,topology,rhs.expression,
-                            storage,frame.passive_generation,projected_storage,ty)?;
+                            storage,frame.passive_generation,ty,
+                            QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:Some(&assignment_live)})?;
                         let effects=failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?;
                         super::checker_flow::charge_call_work(&mut effects.passive_literal_work,work)
                             .ok_or(ProjectCheck::Unsupported)?;
@@ -4473,6 +4475,14 @@ enum PassiveLiteral<'a> {
 fn prepared_closed_float_initializer(
     syntax:&ScalarExpression,root:OccurrenceOrdinal,structure:&super::reference::OccurrenceStructure,ty:&ScalarType,
 )->Option<(ranked_float::Atom,usize)> {
+    prepared_float_initializer(syntax,root,structure,ty,|_,_|None)
+}
+
+#[cfg(feature = "internal-checker")]
+fn prepared_float_initializer(
+    syntax:&ScalarExpression,root:OccurrenceOrdinal,structure:&super::reference::OccurrenceStructure,ty:&ScalarType,
+    read:impl Fn(&ScalarExpression,OccurrenceOrdinal)->Option<(ranked_float::Atom,usize)>,
+)->Option<(ranked_float::Atom,usize)> {
     use super::checker_flow::projected_f32::ExactF32;
     use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent};
     enum Task<'a> {Visit(&'a ScalarExpression,OccurrenceOrdinal),Binary(&'a BinaryOperator),Negate}
@@ -4488,6 +4498,11 @@ fn prepared_closed_float_initializer(
             Task::Visit(syntax,at)=>{
                 if structure.checked_types.expressions.get(&at)!=Some(ty) {return None;}
                 if let Some(atom)=ranked_float::Atom::literal(syntax,ty) {values.push(atom);continue;}
+                if let Some((atom,steps))=read(syntax,at) {
+                    work=work.checked_add(steps)?;
+                    values.push(atom);
+                    continue;
+                }
                 match syntax {
                     ScalarExpression::Unary {operator:UnaryOperator::Negate,operand,..}=>{
                         tasks.push(Task::Negate);
@@ -4528,8 +4543,8 @@ fn prepared_closed_float_initializer(
 #[cfg(feature = "internal-checker")]
 fn initialized_float_replacement(
     module:&ScalarModule,item:usize,topology:&ModuleInitializationTopology,at:OccurrenceOrdinal,
-    storage:&HashMap<ByteSpan,InitializerValue<'_>>,generation:usize,
-    projected:&super::checker_flow::ProjectedStorage,ty:&ScalarType,
+    storage:&HashMap<ByteSpan,InitializerValue<'_>>,generation:usize,ty:&ScalarType,
+    reads:QualifiedStartupReads<'_,'_>,
 )->Result<(ObservedFloatAtom,usize),ProjectCheck> {
     let Some(ScalarItem::Executable(super::ScalarBlockItem::Assignment(syntax))) = module.items.get(item)
         else { return Err(ProjectCheck::MissingRootOccurrences); };
@@ -4537,20 +4552,32 @@ fn initialized_float_replacement(
     if topology.occurrences.get(at.0).map(|site| site.span)!=Some(super::typecheck::expression_span(expression))
         || topology.structure.checked_types.expressions.get(&at)!=Some(ty)
     { return Err(ProjectCheck::MissingRootOccurrences); }
-    let (atom,work)=match expression {
-        ScalarExpression::Name { .. } => {
-            let Some(InitializationName::Storage(InitializationStorage::Module(span)))=topology.identities.names.get(&at)
-                else { return Err(ProjectCheck::Unsupported); };
-            let Some(InitializerValue::PassiveFloat { _atom })=storage.get(span)
-                else { return Err(ProjectCheck::Unsupported); };
-            (*_atom,1)
+    let (atom,work)=prepared_float_initializer(expression,at,&topology.structure,ty,|syntax,at| {
+        match syntax {
+            ScalarExpression::Name { .. } => {
+                let InitializationName::Storage(InitializationStorage::Module(span))=topology.identities.names.get(&at)?
+                    else {return None;};
+                let InitializerValue::PassiveFloat { _atom }=storage.get(span)? else {return None;};
+                Some((*_atom,0))
+            }
+            ScalarExpression::Member { .. } => {
+                match topology.identities.members.get(&at)? {
+                    super::control::InitializationMember::Module {qualifier,declaration,..} =>
+                        match reads.observed_member(*qualifier,declaration,ty)? {
+                            ObservedExactValue::F32(value)=>Some((ranked_float::Atom::Single(value.0),0)),
+                            ObservedExactValue::F64(value)=>Some((ranked_float::Atom::Double(value),0)),
+                            _=>None,
+                        },
+                    super::control::InitializationMember::Field { .. } =>
+                        current_passive_float_projection(topology,storage,at,syntax,ty,generation,&module.source,reads.storage),
+                    _=>None,
+                }
+            }
+            ScalarExpression::IndexedRead { .. } =>
+                current_passive_float_projection(topology,storage,at,syntax,ty,generation,&module.source,reads.storage),
+            _=>None,
         }
-        ScalarExpression::Member { .. } | ScalarExpression::IndexedRead { .. } =>
-            current_passive_float_projection(topology,storage,at,expression,ty,generation,&module.source,projected)
-                .ok_or(ProjectCheck::Unsupported)?,
-        _ => prepared_closed_float_initializer(expression,at,&topology.structure,ty)
-                .ok_or(ProjectCheck::Unsupported)?,
-    };
+    }).ok_or(ProjectCheck::Unsupported)?;
     let atom=match atom {
         ranked_float::Atom::Single(bits)=>ObservedFloatAtom::Single(bits),
         ranked_float::Atom::Double(bits)=>ObservedFloatAtom::Double(bits),
