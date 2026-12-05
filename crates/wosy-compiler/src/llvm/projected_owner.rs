@@ -1337,10 +1337,34 @@ pub(super) fn capture_borrow<'ctx>(
     place: &crate::ScalarPlace, element: &ScalarType, declaration: wosy_syntax::ByteSpan,
 ) -> Result<ProjectedArrayPair<'ctx>, String> {
     let nodes = state.body_call_nodes.ok_or("projected loan lacks its authored occurrence")?;
-    let crate::ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. } = place
-        else { return Err("projected loan lost its exact field".into()); };
     let mut frame = state.projected_owner.take().ok_or("projected loan lacks closed owner")?;
     let loan = frame.plan.borrows.get(&call).ok_or("unplanned projected loan")?;
+    if let Some(reborrow) = &loan.reborrow {
+        let crate::ScalarPlace::Dereference { pointer, .. } = place
+        else { return Err("projected call reborrow lost its dereference".into()); };
+        let ScalarExpression::Name { name, .. } = pointer.as_ref()
+        else { return Err("projected call reborrow lost its lexical reference".into()); };
+        let indexed = loan.indexed.as_ref().ok_or("projected call reborrow lost its indexed parent")?;
+        if loan.call != call || loan.owner.declaration_span != declaration || loan.field != indexed.field
+            || &indexed.element != element || nodes.place_ordinal(place) != Some(loan.place)
+            || nodes.expression_ordinal(pointer) != Some(reborrow.pointer)
+            || nodes.lexical_expression_binding(pointer) != Some(&reborrow.holder)
+            || !matches!(nodes.checked_place_type(place), Some(ScalarType::RuntimeArray { element: actual, .. })
+                if actual.as_ref() == element)
+            || !matches!(state.storage.get(name), Some((_, ScalarType::CheckedReference {
+                mutability: crate::scalar::ScalarReferenceMutability::Mutable, inner,
+            })) if matches!(inner.as_ref(), ScalarType::RuntimeArray { element: actual, .. } if actual.as_ref() == element))
+            || !frame.indexed_borrows.contains(&indexed.address) || !frame.borrows.insert(call)
+        { return Err("projected call reborrow changed its authenticated lexical parent".into()); }
+        let pair = borrow_child(&frame, state.target_layout, indexed)?.current(context, state)?;
+        if !pair.matches(state.target_layout, element) {
+            return Err("projected call reborrow changed the original address domain".into());
+        }
+        state.projected_owner = Some(frame);
+        return Ok(pair);
+    }
+    let crate::ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. } = place
+        else { return Err("projected loan lost its exact field".into()); };
     if loan.call != call || loan.field != *field || loan.owner.declaration_span != declaration
         || nodes.place_ordinal(place) != Some(loan.place)
         || !matches!(nodes.checked_place_type(place), Some(ScalarType::RuntimeArray { element: actual, .. })
