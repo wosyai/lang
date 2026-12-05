@@ -5143,10 +5143,22 @@ main_artifact = "main"
                         clean();
                     }
                 }
-                let unsupported = exact_typed.replace("if (ready)", "if (ready || false)");
-                fs::write(&source, unsupported).unwrap();
-                let refused = terminal(&selected(8), scope, false);
-                assert!(refused.0.is_err() && refused.1.is_empty() && refused.2.is_empty() && !state.exists());
+                // A Boolean expression may use the exact returned value
+                // without authorizing the opposite branch or its effects.
+                for (flag, stream, status, value) in [(true, "yes", 5, 7), (false, "no", 6, 8)] {
+                    let composed = exact_typed.replace("bool initialized = true;", &format!("bool initialized = {flag};"))
+                        .replace("if (ready)", "if (ready || false)");
+                    fs::write(&source, composed).unwrap();
+                    assert_eq!(terminal(&selected(1), scope, false), (Ok(0), b"producer".to_vec(), Vec::new()));
+                    assert!(!state.exists());
+                    assert_eq!(terminal(&selected(2), scope, false),
+                        (Ok(status), format!("producer{stream}").into_bytes(), Vec::new()));
+                    assert!(!state.exists());
+                    assert_eq!(terminal(&selected(8), scope, false),
+                        (Ok(status), format!("producer{stream}after").into_bytes(), Vec::new()));
+                    assert_eq!(files()["typed.json"], format!("{{\"type\":{{\"kind\":\"i8\"}},\"value\":{value}}}\n").as_bytes());
+                    clean();
+                }
 
                 let nullary = r#"%%start
                     i8() code = fn {
