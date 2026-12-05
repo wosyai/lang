@@ -2652,6 +2652,41 @@ fn qualified_startup_condition_selects_only_the_actual_branch_and_preserves_read
 }
 
 #[test]
+fn qualified_startup_value_uses_the_original_selected_arm_and_current_owner() {
+    let app=format!(r#"%%start
+        lib=namespace foreign "source.w";
+        i8 selected=if (lib.flag) {{ {} lib.value }} else {{ 3 }};
+        {}
+        {}
+    %%end"#,require("branch",51,"branch.txt"),
+        require("selected",52,"selected.txt").replacen("false","selected == 7",1),
+        require("later",53,"later.txt").replacen("false","lib.value == 6",1));
+    for layout in ["native","wasm-wasip1"] {
+        for flag in [false,true] {
+            let project=Fixture::new();
+            project.package("",layout,"dev","[dependencies.foreign]\npath = \"foreign\"",&app);
+            project.package("foreign",layout,"dev","","%%start\n%%end");
+            fs::write(project.0.join("foreign/src/source.w"),format!(
+                "%%start bool flag={flag}; i8 value=2; value=7; %%end")).unwrap();
+            let selected=if flag {"branch"} else {"selected"};
+            let status=if flag {51} else {52};
+            for scope in ["--main-flow-only","--declared-package"] {
+                for (budget,all) in [("--max-errors=1",false),("--all-errors",true)] {
+                    let observed=project.run(&[scope,budget]);
+                    let stdout=format!("{selected}{}",if all {"later"}else{""});
+                    let stderr=format!("[{selected}]{}",if all {"[later]"}else{""});
+                    assert_terminal(&observed,status,stdout.as_bytes(),stderr.as_bytes());
+                    assert_eq!(project.output().join("branch.txt").exists(),flag);
+                    assert_eq!(project.output().join("selected.txt").exists(),!flag);
+                    assert_eq!(project.output().join("later.txt").exists(),all);
+                    project.clear();
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn check_cap_process_preserves_exact_values_beyond_former_passive_nesting_ceiling() {
     let layers = 20;
     let ty = format!("f32{}", "[1]".repeat(layers));

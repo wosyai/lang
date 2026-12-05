@@ -2246,6 +2246,13 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 prepared_passive_enum_tag(topology, outputs.primary, expected).map(|tag| (expected, tag))
             });
             #[cfg(feature = "internal-checker")]
+            let binding_live=std::cell::Cell::new(true);
+            #[cfg(feature = "internal-checker")]
+            let prepared_selected_value=passive_receiver.is_some_and(|receiver|
+                matches!(&binding.value,ScalarExpression::If { .. })
+                    && (receiver.ty==ScalarType::Bool || is_integer_type(&receiver.ty)))
+                && actual.permits_authored_startup_scalars();
+            #[cfg(feature = "internal-checker")]
             let (passive_boolean, boolean_called) = if let Some(ObservedExactValue::Boolean(value)) = qualified_scalar {
                 (Some(value),false)
             } else if let Some(predicate) = passive_receiver
@@ -2257,11 +2264,11 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 if let Some(nodes) = actual_initializer_logic(predicate) {
                     let (value,called) = run_actual_initializer_logic(topology,actual,source,
                         outputs.primary,nodes,storage,failures,visits,
-                        Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:None}))?;
+                        Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:Some(&binding_live)}))?;
                     let Some(value) = value else { return Ok(StartupLane::Empty); };
                     (Some(value),called)
                 } else { (evaluate_initializer_predicate(predicate,storage,true,
-                    Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:None})),false) }
+                    Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:Some(&binding_live)})),false) }
             } else { (None,false) };
             #[cfg(feature = "internal-checker")]
             let passive_callable=passive_receiver.filter(|receiver|matches!(receiver.ty,ScalarType::Callable {..}))
@@ -2310,7 +2317,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 } else { None }
             } else { None };
             #[cfg(feature = "internal-checker")]
-            if boolean_called || (!passive_literal && !passive_scalar && observed_f64_return.is_none()
+            if boolean_called || (!prepared_selected_value && !passive_literal && !passive_scalar && observed_f64_return.is_none()
                 && passive_return.is_none() && passive_import.is_none()) {
                 frame.passive_generation = generation + 1;
                 // Namespace completion alone does not guarantee a value is
@@ -2456,8 +2463,14 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 {
                     let Some(value) = selected_startup_scalar(
                         topology, actual, source, expression, outputs.primary, ty, storage, failures, visits,
-                        Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:None}),
+                        Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:Some(&binding_live)}),
                     )? else { return Ok(StartupLane::Empty); };
+                    if !binding_live.get() {
+                        frame.passive_generation=generation+1;
+                        completed_passive.clear();
+                        completed_arrays.clear();
+                        projected_storage.forget();
+                    }
                     value
                 }
                 #[cfg(feature = "internal-checker")]
@@ -2614,6 +2627,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     || !topology.structure.checked_types.expressions.get(&rhs.expression)
                         .is_some_and(|actual| super::scalar_type_equal(actual,ty))
                 { return Err(ProjectCheck::Unsupported); }
+                let assignment_live=std::cell::Cell::new(true);
                 if let Some((qualifier,declaration)) = topology.identities.qualified_destinations.get(&destination.destination) {
                     if topology.structure.checked_types.places.get(&destination.destination)!=Some(ty)
                         || frame.completed_qualifiers.get(qualifier).copied()!=Some(&declaration.source)
@@ -2634,7 +2648,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     }
                     let value=if *ty == ScalarType::Bool {
                         let allowed=actual.permits_authored_startup_scalars();
-                        let Some(value)=reached_startup_condition(topology,actual,source,rhs.expression,storage,failures,visits,allowed,Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:None}))?
+                        let Some(value)=reached_startup_condition(topology,actual,source,rhs.expression,storage,failures,visits,allowed,Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:Some(&assignment_live)}))?
                             else { return Ok(StartupLane::Empty); };
                         BigInt::from(u8::from(value))
                     } else if is_integer_type(ty) {
@@ -2644,9 +2658,17 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     } else {
                         return Err(ProjectCheck::Unsupported);
                     };
-                    projected_storage.overwrite_scalar(declaration,ty,&value).ok_or(ProjectCheck::Unsupported)?;
-                    projected_storage.settle(|slot,index,_| (slot==declaration && index.is_none()).then_some(()))
-                        .ok_or(ProjectCheck::Unsupported)?;
+                    if assignment_live.get() {
+                        projected_storage.overwrite_scalar(declaration,ty,&value).ok_or(ProjectCheck::Unsupported)?;
+                        projected_storage.settle(|slot,index,_| (slot==declaration && index.is_none()).then_some(()))
+                            .ok_or(ProjectCheck::Unsupported)?;
+                    } else {
+                        // The actual replacement establishes only the addressed
+                        // slot, not earlier observations across the call.
+                        completed_arrays.clear();
+                        projected_storage.forget();
+                        projected_storage.observe_scalar(declaration.clone(),ty,&value);
+                    }
                     frame.passive_generation=generation+1;
                     completed_passive.clear();
                     continue;
@@ -2658,8 +2680,12 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 let replacement = match (ty,storage.get(place)) {
                     (ScalarType::Bool,Some(InitializerValue::Boolean(_))) => {
                         let allowed=actual.permits_authored_startup_scalars();
-                        let Some(value) = reached_startup_condition(topology,actual,source,rhs.expression,storage,failures,visits,allowed,Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:None}))?
+                        let Some(value) = reached_startup_condition(topology,actual,source,rhs.expression,storage,failures,visits,allowed,Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:Some(&assignment_live)}))?
                             else { return Ok(StartupLane::Empty); };
+                        if !assignment_live.get() {
+                            completed_arrays.clear();
+                            projected_storage.forget();
+                        }
                         projected_storage.observe_boolean(identity,value);
                         InitializerValue::Boolean(value)
                     }
@@ -3462,10 +3488,14 @@ impl QualifiedStartupReads<'_,'_> {
     }
 
     fn observed(self,slot:&super::checker_directive::QualifiedInitializerSlot)->Option<ObservedExactValue> {
-        if self.live.is_some_and(|live|!live.get()) || self.aliases.get(&slot.qualifier).copied()!=Some(&slot.declaration.source)
+        self.observed_member(slot.qualifier,&slot.declaration,&slot.ty)
+    }
+
+    fn observed_member(self,qualifier:ByteSpan,declaration:&wosy_syntax::SourceSpan,ty:&ScalarType)->Option<ObservedExactValue> {
+        if self.live.is_some_and(|live|!live.get()) || self.aliases.get(&qualifier).copied()!=Some(&declaration.source)
         {return None;}
-        let value=self.storage.observed_atom(&slot.declaration)?;
-        (value.ty()==slot.ty).then_some(value)
+        let value=self.storage.observed_atom(declaration)?;
+        (&value.ty()==ty).then_some(value)
     }
 }
 
@@ -3866,7 +3896,19 @@ fn selected_startup_scalar<'a>(
                 _ => return Err(ProjectCheck::Unsupported),
             }
         }
+        ScalarExpression::Member { .. } => {
+            let Some(super::control::InitializationMember::Module {qualifier,declaration,..}) =
+                topology.identities.members.get(&occurrence) else { return Err(ProjectCheck::Unsupported); };
+            let value=reads.and_then(|reads|reads.observed_member(*qualifier,declaration,expected))
+                .ok_or(ProjectCheck::Unsupported)?;
+            match value {
+                ObservedExactValue::Boolean(value)=>InitializerValue::Boolean(value),
+                ObservedExactValue::Integer(_,value)=>InitializerValue::Integer {ty:expected,value:Cow::Owned(value)},
+                _=>return Err(ProjectCheck::Unsupported),
+            }
+        }
         ScalarExpression::Call { .. } => {
+            if let Some(reads)=reads {reads.invalidate_after_unprojected_call();}
             let value = match run_scalar_initializer_call(
                 topology, actual, source, occurrence, expected, None, storage, failures, visits, false, None,
             )? {
