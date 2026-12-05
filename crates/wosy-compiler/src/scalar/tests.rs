@@ -2145,6 +2145,27 @@ fn returned_reborrow_of_field_preserves_disjoint_caller_place() {
 }
 
 #[test]
+fn reborrow_joins_all_actual_parent_origins_after_conditional() {
+    for second in ["other", "null"] {
+        let text = format!("%%start\nunit(*u8,*u8,bool) alike = fn(first,other,flag) {{ other; *u8 current=first; if(flag) {{ current={second}; }}; *u8 child=&(*current); child; }};\n%%end");
+        let (single, project) = both_reference_functions(&text);
+        for (items, diagnostics) in [
+            (&single.program.items, &single.diagnostics),
+            (&project.project.modules[0].items, &project.diagnostics),
+        ] {
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            let ScalarItem::Function(function) = &items[0] else { panic!("function") };
+            let at = text.find("*current").unwrap() as u32 + 1;
+            let parent = function.reference_cfg.points.iter().find(|point| {
+                matches!(&point.kind, CfgPointKind::Read { .. })
+                    && point.source_span.range.start == at
+            }).expect("read of reborrow parent");
+            assert_eq!(parent.possible_origins.as_ref().map(BTreeSet::len), Some(2));
+        }
+    }
+}
+
+#[test]
 fn branch_reference_facts_merge_at_fallthrough_in_both_validators() {
     let text = "%%start\nunit(bool) repeat = fn(flag) { u8 first = 1; u8 second = 2; *u8 alias = &first; if (flag) { *u8 local = &second; local; alias = &second; alias = &first; }; alias; };\n%%end";
     let (single, project) = both_reference_functions(text);

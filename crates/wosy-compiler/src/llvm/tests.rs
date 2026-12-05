@@ -4184,7 +4184,7 @@ fn runtime_array_group_captures_previous_releases_before_installs_on_both_routes
                 let lines = llvm.lines().collect::<Vec<_>>();
                 let slots = ["left", "right"].map(|name| {
                     if case == "local_live" {
-                        format!("%{name}_backing")
+                        format!("%{name}")
                     } else if route == "standalone" {
                         format!("@{name}")
                     } else {

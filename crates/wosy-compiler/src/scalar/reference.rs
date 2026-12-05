@@ -925,7 +925,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         // Only bindings live before the conditional can flow out of either arm.
         // Retain the exact union when both arms computed provenance; leave any
         // missing fact for the CFG solver, never replace it with an assumption.
-        let mut joined_origins = BTreeMap::new();
+        let mut joined_origins = HashMap::new();
         for binding in incoming_names.values() {
             if let (Some(left), Some(right)) = (then_origins.get(binding), self.origins.get(binding)) {
                 joined_origins.insert(binding.clone(), left.union(right).copied().collect());
