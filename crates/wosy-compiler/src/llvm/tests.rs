@@ -9959,3 +9959,34 @@ u64() moved_count = fn { u8[] values = [1, 2]; count(values) };
         }
     }
 }
+
+#[test]
+fn replacing_runtime_array_field_retires_previous_backing_before_install() {
+    let text = "%%start
+struct Record { u8[] values; }
+u64() measure = fn {
+    mut Record record = { .values = [1, 2]; };
+    record.values = [3, 4, 5];
+    core.array_len(&record.values)
+};
+%%end";
+    for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
+        let prepared = prepare_initializer_test(text, layout);
+        let source = &prepared.project().modules[0].source;
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for (llvm, name) in [
+            (emit_scalar_build_single_module_llvm(&build), "measure".into()),
+            (emit_scalar_build_project_llvm(&build), project_function_name(source, "measure")),
+        ] {
+            let llvm = llvm.expect("runtime-array field replacement").to_text();
+            let signature = format!("@{name}(");
+            let definition = llvm.lines().find(|line| line.starts_with("define ") && line.contains(&signature)).expect("field check");
+            let body = llvm.split_once(definition).unwrap().1.split_once("\n}").unwrap().0;
+            let capture = body.find("runtime_array_field_previous = load").expect("captured old descriptor");
+            let release = body.find("call void @__wosy_core_free").expect("retired old data");
+            let install = body.rfind("store { ptr, i64 }").expect("installed replacement");
+            assert!(capture < release && release < install, "{body}");
+        }
+    }
+}

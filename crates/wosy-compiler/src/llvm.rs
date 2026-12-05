@@ -3729,7 +3729,7 @@ fn stage_runtime_array_assignments<'ctx>(
         .enumerate()
     {
         if !matches!(value.ty, ScalarType::RuntimeArray { .. })
-            || !matches!(target.place, crate::ScalarPlace::Name { .. })
+            || !matches!(target.place, crate::ScalarPlace::Name { .. } | crate::ScalarPlace::Field { .. })
         {
             continue;
         }
@@ -3758,6 +3758,10 @@ fn stage_runtime_array_assignments<'ctx>(
         retains_storage[position] = true;
     }
     let mut staged = Vec::with_capacity(values.len());
+    let installed_array_data = values.iter()
+        .filter(|value| matches!(value.ty, ScalarType::RuntimeArray { .. }))
+        .map(|value| runtime_array::data(state.builder, take_basic(value.value.clone())?))
+        .collect::<Result<Vec<_>, String>>()?;
     for (position, ((target, value), destination)) in assignment
         .targets
         .iter()
@@ -3765,6 +3769,31 @@ fn stage_runtime_array_assignments<'ctx>(
         .zip(destinations)
         .enumerate()
     {
+        if matches!(target.place, crate::ScalarPlace::Field { .. })
+            && matches!(value.ty, ScalarType::RuntimeArray { .. })
+        {
+            let AssignmentDestination::Existing(slot) = destination else {
+                return Err("runtime array field assignment requires existing storage".into());
+            };
+            let previous = if transferred.contains(slot) || retains_storage[position] {
+                None
+            } else {
+                let mut previous = ownership::capture_runtime_array_slot_release(context, state, *slot)?;
+                for installed in &installed_array_data {
+                    let distinct = state.builder.build_int_compare(
+                        IntPredicate::NE, previous.pointer.into_pointer_value(), *installed,
+                        "field_previous_not_transferred",
+                    ).map_err(builder_error)?;
+                    previous.live = Some(state.builder.build_and(
+                        previous.live.expect("field receipt liveness"), distinct,
+                        "field_previous_eligible",
+                    ).map_err(builder_error)?);
+                }
+                Some(previous)
+            };
+            staged.push(Some(RuntimeArrayAssignment { owns: owns[position], previous, same_array_rebind: false }));
+            continue;
+        }
         let crate::ScalarPlace::Name { name, .. } = &target.place else {
             staged.push(None);
             continue;
@@ -4331,15 +4360,15 @@ fn transition_runtime_array_assignment<'ctx, 'module>(
     staged: Option<RuntimeArrayAssignment<'ctx>>,
 ) -> Result<(), String> {
     let Some(staged) = staged else { return Ok(()) };
-    let crate::ScalarPlace::Name { name, .. } = &target.place else {
-        return Ok(());
-    };
     if staged.same_array_rebind {
         return Ok(());
     }
     if let Some(previous) = staged.previous {
         ownership::consume_runtime_array_release(context, state, previous)?;
     }
+    let crate::ScalarPlace::Name { name, .. } = &target.place else {
+        return Ok(());
+    };
     if state.storage.get(name).is_some() {
         state.runtime_array_owners.insert(name.clone(), staged.owns);
         state.runtime_array_allocations.insert(name.clone(), false);

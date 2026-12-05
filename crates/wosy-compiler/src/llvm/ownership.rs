@@ -652,6 +652,21 @@ pub(super) struct RuntimeArrayRelease<'ctx> {
     pub(super) live: Option<inkwell::values::IntValue<'ctx>>,
 }
 
+pub(super) fn capture_runtime_array_slot_release<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    slot: PointerValue<'ctx>,
+) -> Result<RuntimeArrayRelease<'ctx>, String> {
+    declare_core_runtime(context, state.module);
+    let descriptor = state.builder.build_load(
+        runtime_array::descriptor_type(context), slot, "runtime_array_field_previous",
+    ).map_err(builder_error)?;
+    let pointer = runtime_array::data(state.builder, descriptor)?;
+    let live = state.builder.build_is_not_null(pointer, "runtime_array_field_has_backing")
+        .map_err(builder_error)?;
+    Ok(RuntimeArrayRelease { pointer: pointer.into(), live: Some(live) })
+}
+
 pub(super) fn capture_runtime_array_release<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
