@@ -13347,5 +13347,8 @@ fn is_candidate_retained_requirement_predicate(root:&ScalarExpression,
     // A resolved finite float may supply an exact projected operand. Keep only
     // its call-free tree; actual type, order and values remain obligations
     // of the provider, not facts established by this retention sieve.
-    uses_storage || scalar_tree || (uses_float_local && !calls)
+    // Direct scalar calls in a predicate also need their original operand
+    // occurrences. Retention is not permission to evaluate them: call target,
+    // arguments, purity, and result are still checked by the consumer.
+    uses_storage || scalar_tree || calls || uses_float_local
 }

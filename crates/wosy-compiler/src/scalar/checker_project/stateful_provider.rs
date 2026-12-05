@@ -176,7 +176,7 @@ fn requirement_condition(body:&FunctionCallSites,at:OccurrenceOrdinal) -> Option
         if let Some(cut)=body.short_circuits.get(&at) {
             if *ty!=ScalarType::Bool { return None; }
             pending.extend([cut.right,cut.left]);
-        } else if let Some((left,_,right))=st.prepared_range_binary.get(&at) {
+        } else if let Some((left,_,right))=st.prepared_range_binary.get(&at).or_else(||st.prepared_machine_integer_binary.get(&at)) {
             if *ty!=ScalarType::Bool && !is_integer_type(ty) { return None; }
             pending.extend([*right,*left]);
         } else if let Some((left,_,right))=st.projected_f32_comparisons.get(&at).or_else(||st.projected_f32_math.get(&at)) {
