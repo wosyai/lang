@@ -301,7 +301,7 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
     }
 
     pub(super) fn finish(self) -> Result<(), String> {
-        if !self.released || self.returned != (self.plan.returning.is_some() || self.plan.returning_tree.is_some() || self.plan.checked_indexed_alternatives.is_some())
+        if !self.released || self.returned != (self.plan.returning.is_some() || self.plan.returning_record.is_some() || self.plan.returning_tree.is_some() || self.plan.checked_indexed_alternatives.is_some())
             || !self.pending_records.is_empty() || self.received_records.len() != self.record_calls.len()
             || !self.pending_trees.is_empty() || self.received_trees.len() != self.plan.received_trees.len() || !self.generated.is_empty() || !self.fixed_arrays.is_empty() || !self.fields.is_empty() || !self.vacant.is_empty()
             || self.tree_formals.len() != self.plan.formal_trees.len()
