@@ -1391,6 +1391,59 @@ pub(super) fn capture_return<'ctx>(
     Ok(pair)
 }
 
+pub(super) fn record_return_sidecar_type<'ctx>(
+    context: &'ctx Context, fields: &BTreeSet<ScalarStructFieldId>,
+) -> inkwell::types::StructType<'ctx> {
+    let pair = super::aggregate_transfer::array_descriptor_type(context);
+    context.struct_type(&fields.iter().map(|_| pair.into()).collect::<Vec<BasicTypeEnum<'ctx>>>(), false)
+}
+
+pub(super) fn publish_record_return<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, block: &ScalarBlock,
+    result: &EmitValue<'ctx>, outputs: &crate::ScalarOutputSequence, sidecar: PointerValue<'ctx>,
+) -> Result<(), String> {
+    let nodes = state.body_call_nodes.ok_or("owning record return lacks authored occurrences")?;
+    let mut frame = state.projected_owner.take().ok_or("owning record return lacks a closed ownership plan")?;
+    let returned = frame.plan.returning_record.as_ref().ok_or("missing owning record result proof")?;
+    let mut expressions = block.final_expressions();
+    let (expression, _) = expressions.next().ok_or("missing owning record returned expression")?;
+    let ScalarExpression::Name { name, .. } = expression else { return Err("owning record returned a different expression".into()); };
+    let [output] = outputs.outputs.as_slice() else { return Err("owning record changed output arity".into()); };
+    let ScalarType::Struct(structure) = &output.ty else { return Err("owning record changed nominal type".into()); };
+    if !nodes.is_root_block(block) || expressions.next().is_some() || frame.returned
+        || nodes.expression_ordinal(expression) != Some(returned.ordinal)
+        || nodes.lexical_expression_binding(expression) != Some(&returned.owner)
+        || returned.fields.is_empty() || returned.fields.iter().any(|field| &field.structure != structure)
+        || !matches!(state.storage.get(name), Some((base, ty)) if ty == &output.ty
+            && matches!(result, EmitValue::Basic(BasicValueEnum::PointerValue(value)) if value == base))
+    { return Err("owning record return changed its exact moved declaration".into()); }
+    let descriptor = super::aggregate_transfer::array_descriptor_type(context);
+    let mut sidecar_value = record_return_sidecar_type(context, &returned.fields).get_undef();
+    for (index, field) in returned.fields.iter().enumerate() {
+        let key = (returned.owner.clone(), field.clone());
+        if frame.vacant.contains(&key) || frame.plan.indexed_carrier_roots.contains_key(&key) {
+            return Err("owning record result includes a lane outside its proved inventory".into());
+        }
+        let element = frame.plan.elements.get(field).ok_or("owning record result lost its field type")?;
+        let pair = frame.fields.remove(&key).ok_or("owning record result lost the transferred field")?
+            .current(context, state)?;
+        if !pair.matches(state.target_layout, element) {
+            return Err("owning record result changed its construction domain".into());
+        }
+        let value = state.builder.build_insert_value(descriptor.get_undef(), pair.backing(), 0, "record_return_backing")
+            .map_err(builder_error)?.into_struct_value();
+        let value = state.builder.build_insert_value(value, pair.extent(), 1, "record_return_extent")
+            .map_err(builder_error)?.into_struct_value();
+        let index = u32::try_from(index).map_err(|_| "owning record sidecar index nonrepresentable")?;
+        sidecar_value = state.builder.build_insert_value(sidecar_value, value, index, "record_return_lane")
+            .map_err(builder_error)?.into_struct_value();
+    }
+    state.builder.build_store(sidecar, sidecar_value).map_err(builder_error)?;
+    frame.returned = true;
+    state.projected_owner = Some(frame);
+    Ok(())
+}
+
 pub(super) fn expected_tree_input(
     state: &EmitState<'_, '_>, occurrence: usize,
 ) -> Result<crate::scalar::control::projected_tree::IndexedTreeInput, String> {
