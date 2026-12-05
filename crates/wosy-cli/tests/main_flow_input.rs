@@ -1602,7 +1602,21 @@ else:
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(!refused.status.success(), "corrupt Native64 selection must not be replaced: {stderr}");
     assert!(stderr.contains("cannot read retained compiler generation"), "{stderr}");
-    assert_eq!(fs::read(pointer).unwrap(), malformed);
+    assert_eq!(fs::read(&pointer).unwrap(), malformed);
+    assert_eq!(fs::read_to_string(root.join("ordinary-builder-order")).unwrap(), "builder executed\n".repeat(8));
+
+    fs::write(&pointer, &selected).unwrap();
+    let store = root.join(".wosy/client.sqlite");
+    assert!(fs::read(&store).unwrap().starts_with(b"SQLite format 3"));
+    let malformed_store = b"not an sqlite database".repeat(64);
+    fs::write(&store, &malformed_store).unwrap();
+    let refused = Command::new(env!("CARGO_BIN_EXE_wosy")).current_dir(root).env_remove("LD_PRELOAD")
+        .env("WOSY_INCREMENTAL", "1").args(["build", "app"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "storage failure must not launch an ordinary builder: {stderr}");
+    assert!(stderr.contains("file is not a database"), "{stderr}");
+    assert_eq!(fs::read(pointer).unwrap(), selected);
+    assert_eq!(fs::read(store).unwrap(), malformed_store);
     assert_eq!(fs::read_to_string(root.join("ordinary-builder-order")).unwrap(), "builder executed\n".repeat(8));
 }
 

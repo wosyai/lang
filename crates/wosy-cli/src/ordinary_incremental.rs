@@ -57,13 +57,8 @@ pub(super) fn build(
     llvm.write_text(&mut partition).map_err(|e| e.to_string())?;
     let pending = pending_builder_inputs(config, config_identity.into(), target, profile, artifact,
         artifact_profile, observations.to_vec(), blake3::hash(&partition).to_hex().to_string(), &ordinary_paths.output)?;
-    let comparison = match selected_source(root, target, profile, Some(&pending), false) {
-        Ok(comparison) => comparison,
-        Err(error) => {
-            eprintln!("incremental comparison unavailable; running ordinary builder: {error}");
-            None
-        }
-    };
+    let comparison = selected_source(root, target, profile, Some(&pending), false)
+        .map_err(|error| format!("cannot compare the selected incremental compiler input: {error}"))?;
     publish_generation(root, target, profile, ordinary_paths, pending, Some(&partition), comparison, false, None)
 }
 
@@ -89,24 +84,28 @@ pub(super) fn try_retained_partition(
     let mut attempted = None;
     for refresh in [false, true] {
         if !refresh && configuration_changed { continue; }
-        let Ok(Some(mut selected)) = selected_source(root, target, profile, None, refresh) else { continue; };
+        let Some(mut selected) = selected_source(root, target, profile, None, refresh)
+            .map_err(|error| format!("cannot read the selected incremental compiler input: {error}"))?
+        else { continue; };
         let Some(cut) = selected.cut.take() else { continue; };
         let current = (selected.acknowledged.selection().root, selected.acknowledged.generation());
         if attempted == Some(current) { break; }
         attempted = Some(current);
         let historical;
-        let (certified, manifest) = match cut.retained(&previous).ok().flatten() {
+        let (certified, manifest) = match cut.retained(&previous).map_err(|error| error.to_string())? {
             Some(certified) => (certified, previous_manifest),
             None => {
-                let Ok(Some((certified, prior))) = cut.retained_history(&sibling_store(&paths.output)) else { continue; };
+                let Some((certified, prior)) = cut.retained_history(&sibling_store(&paths.output))
+                    .map_err(|error| error.to_string())? else { continue; };
                 historical = prior;
                 (certified, historical.manifest())
             }
         };
         selected.verified = Some(certified);
         let pending = if refresh {
-            let Ok(Some(pending)) = selected.state.prepare_retained_ordinary_inputs(&selected.acknowledged,
+            let Some(pending) = selected.state.prepare_retained_ordinary_inputs(&selected.acknowledged,
                 profile, &manifest.identity.llvm_input_identity, &paths.output, Duration::from_secs(120))
+                .map_err(|error| error.to_string())?
             else { continue; };
             if pending.manifest.identity.configuration_identity != config_identity
                 || pending.manifest.identity.artifact_identity != format!("{target}:{profile}:{}", artifact.artifact)
@@ -354,7 +353,7 @@ fn selected_source(
             // The selected immutable graph never grants permission to use
             // stale workspace files. Publication still matches the live
             // selected generation and current manifest/builder configuration.
-            let cut = OrdinaryCompilerCut::observe(&store, &source, profile).ok().flatten();
+            let cut = OrdinaryCompilerCut::observe(&store, &source, profile)?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Some((source, cut)))
         }.await;
         // SurrealKV's owner moves to the private child serially. Nothing
@@ -372,10 +371,10 @@ fn selected_source(
         if cut.is_none() && replayed {
             // The exact graph did not exist when the source cut was staged.
             // Replay has closed; read its immutable root, never a newer cut.
-            if let Ok(store) = custody.open_store() {
-                cut = OrdinaryCompilerCut::observe(&store, &source, profile).ok().flatten();
-                store.close().await?;
-            }
+            let store = custody.open_store()?;
+            let observed = OrdinaryCompilerCut::observe(&store, &source, profile);
+            store.close().await?;
+            cut = observed?;
         }
         eprintln!("incremental compiler LLVM compared over local Unix socket for {target}:{profile} in an owned compiler process{} (source store {} us; owned comparison {} us)",
             if replayed { " after source replay" } else { "" },
