@@ -3049,10 +3049,10 @@ fn observed_float_unit_graph(
         if !members.insert(target) { continue; }
         let body = calls.function_body(target.0, target.1, None)?;
         // The startup statement itself must return Unit. A descendant
-        // may instead produce a Boolean used by its caller; the observed
+        // may instead produce a typed scalar used by its caller; the observed
         // machine checks the authenticated call's result type on return.
         let allowed_result = body.checker_returns_unit() || (target != root
-            && matches!(body.boundary.results.as_slice(), [result] if result.ty == ScalarType::Bool));
+            && matches!(body.boundary.results.as_slice(), [result] if matches!(result.ty, ScalarType::Bool | ScalarType::F32 | ScalarType::F64)));
         if !allowed_result
             || (target == root && !body.boundary.parameters.iter().any(|parameter|
                 matches!(parameter.ty, ScalarType::F32 | ScalarType::F64)))
