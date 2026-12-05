@@ -312,6 +312,27 @@ pub(super) fn emit_expression<'ctx, 'module>(
     }
 }
 
+pub(super) fn emit_contextual_array<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    expression: &ScalarExpression,
+    expected: &ScalarType,
+    path: ExpressionPath<'_>,
+) -> Result<EmitValue<'ctx>, String> {
+    match expression {
+        ScalarExpression::If { condition, then_branch, else_branch, .. } => {
+            let condition = take_basic(path.emit(context, state, condition)?)?.into_int_value();
+            emit_if_value(context, state, condition, then_branch, else_branch, |state, block| {
+                path.emit_block(context, state, block, BlockEmission::ContextualArray(expected))
+            })
+        }
+        ScalarExpression::Block(block) => {
+            path.emit_block(context, state, block, BlockEmission::ContextualArray(expected))
+        }
+        _ => path.emit(context, state, expression),
+    }
+}
+
 pub(super) fn emit_project_typed_expression<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -321,6 +342,12 @@ pub(super) fn emit_project_typed_expression<'ctx, 'module>(
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
     match expression {
+        ScalarExpression::If { .. } | ScalarExpression::Block(_)
+            if matches!(expected, ScalarType::RuntimeArray { .. }) =>
+        {
+            emit_contextual_array(context, state, expression, expected, ExpressionPath::Project { module, modules })
+        }
+
         ScalarExpression::Utf8 { value, .. } => emit_utf8_literal(context, state, value, expected),
         ScalarExpression::Unary {
             operator, operand, ..

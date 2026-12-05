@@ -792,6 +792,10 @@ pub(super) fn emit_typed_expression<'ctx, 'module>(
     expected: &ScalarType,
 ) -> Result<EmitValue<'ctx>, String> {
     match (expression, expected) {
+        (ScalarExpression::If { .. } | ScalarExpression::Block(_), ty @ ScalarType::RuntimeArray { .. }) => {
+            emit_contextual_array(context, state, expression, ty, ExpressionPath::Single)
+        }
+
         (ScalarExpression::Utf8 { value, .. }, ScalarType::Struct(_)) => {
             emit_utf8_literal(context, state, value, expected)
         }

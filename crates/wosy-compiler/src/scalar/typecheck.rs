@@ -4590,6 +4590,9 @@ fn check_expression_type_in_module_expected(
             overloads,
             inference,
         );
+        if let Some(joined) = runtime_array_join(expected, &then_type, &else_type) {
+            return joined;
+        }
         if !is_error_type(&then_type)
             && !is_error_type(&else_type)
             && !scalar_type_equal(&then_type, &else_type)
@@ -5076,6 +5079,11 @@ fn utf8_type_from_context(
 
 // A literal always has an exact fixed extent, even when the receiving
 // context erases the extent. Preserve that evidence for storage lowering.
+fn runtime_array_join(expected: Option<&ScalarType>, left: &ScalarType, right: &ScalarType) -> Option<ScalarType> {
+    let expected = expected.filter(|ty| matches!(ty, ScalarType::RuntimeArray { .. }))?;
+    (scalar_type_equal(expected, left) && scalar_type_equal(expected, right)).then(|| expected.clone())
+}
+
 fn array_literal_type(expected: &ScalarType, length: usize, span: ByteSpan) -> Option<ScalarType> {
     match expected {
         ScalarType::Array { .. } => Some(expected.clone()),
@@ -9214,6 +9222,9 @@ fn check_expression_type_expected(
                 overloads,
                 inference,
             );
+            if let Some(joined) = runtime_array_join(Some(expected), &then_type, &else_type) {
+                return joined;
+            }
             if !is_error_type(&then_type)
                 && !is_error_type(&else_type)
                 && !scalar_type_equal(&then_type, &else_type)

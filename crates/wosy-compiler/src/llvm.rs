@@ -2204,6 +2204,12 @@ fn runtime_array_assignment_provenance(
                 source_name: None,
             }
         }
+        expression if ownership::constructs_runtime_array_literal(expression) => {
+            RuntimeArrayAssignmentProvenance {
+                result: RuntimeArrayResultProvenance::FreshCall,
+                source_name: None,
+            }
+        }
         ScalarExpression::Member { .. } | ScalarExpression::ArrayLiteral { .. } => RuntimeArrayAssignmentProvenance {
             result: RuntimeArrayResultProvenance::FreshCall,
             source_name: None,
@@ -3090,18 +3096,19 @@ fn initialize_project_module<'ctx, 'module>(
 enum BlockEmission<'a> {
     Ordinary,
     ContextualNumeric(&'a ScalarType),
+    ContextualArray(&'a ScalarType),
     Return(&'a crate::ScalarOutputSequence),
     TailArm(&'a crate::ScalarOutputSequence),
 }
 
 impl<'a> BlockEmission<'a> {
-    fn expected_numeric(self) -> Option<&'a ScalarType> {
+    fn contextual_value_type(self) -> Option<&'a ScalarType> {
         match self {
-            Self::ContextualNumeric(ty) => Some(ty),
+            Self::ContextualNumeric(ty) | Self::ContextualArray(ty) => Some(ty),
             Self::Return(outputs) | Self::TailArm(outputs) => match outputs.outputs.as_slice() {
                 [output]
                     if integer_width(&output.ty).is_some()
-                        || matches!(output.ty, ScalarType::F32 | ScalarType::F64) =>
+                        || matches!(output.ty, ScalarType::F32 | ScalarType::F64 | ScalarType::RuntimeArray { .. }) =>
                 {
                     Some(&output.ty)
                 }
@@ -3380,7 +3387,7 @@ fn emit_final_outputs<'ctx, 'module>(
             };
             &declared.ty
         } else {
-            emission.expected_numeric().unwrap_or(&output.ty)
+            emission.contextual_value_type().unwrap_or(&output.ty)
         };
         let snapshot = if matches!(expression, ScalarExpression::IndexedRead { .. }) {
             aggregate_transfer::emit_checked_ordinary_snapshot(context, state, expression, None)?
@@ -3509,7 +3516,7 @@ fn emit_project_final_outputs<'ctx, 'module>(
             };
             &declared.ty
         } else {
-            emission.expected_numeric().unwrap_or(&output.ty)
+            emission.contextual_value_type().unwrap_or(&output.ty)
         };
         let value = match aggregate_transfer::emit_checked_ordinary_snapshot(
             context, state, expression, Some(ProjectCallScope { module, modules }),
@@ -4855,7 +4862,7 @@ fn emit_project_block_item<'ctx, 'module>(
 mod expression;
 mod self_tail;
 use expression::{
-    emit_expression, emit_if_value, emit_project_expression, emit_project_typed_expression,
+    emit_contextual_array, emit_expression, emit_if_value, emit_project_expression, emit_project_typed_expression,
 };
 mod return_memory;
 use return_memory::{

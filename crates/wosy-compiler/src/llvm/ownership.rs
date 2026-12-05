@@ -581,6 +581,22 @@ pub(super) fn checked_call_owners(
     Ok(owners)
 }
 
+// This recognizes only fresh storage created by contextual literal lowering.
+pub(super) fn constructs_runtime_array_literal(expression: &ScalarExpression) -> bool {
+    fn block_constructs(block: &ScalarBlock) -> bool {
+        block.final_output_values.len() == 1
+            && constructs_runtime_array_literal(final_output_expression(block, 0))
+    }
+    match expression {
+        ScalarExpression::ArrayLiteral { .. } => true,
+        ScalarExpression::Block(block) => block_constructs(block),
+        ScalarExpression::If { then_branch, else_branch, .. } => {
+            block_constructs(then_branch) && block_constructs(else_branch)
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn function_runtime_array_result_provenance(
     function: &ScalarFunction,
 ) -> Option<RuntimeArrayResultProvenance> {
@@ -592,7 +608,10 @@ pub(super) fn function_runtime_array_result_provenance(
     }
     let expression = function.body.final_output_values.first()?.value.clone();
     match expression {
-        ScalarExpression::Call { .. } | ScalarExpression::ArrayLiteral { .. } => {
+        ref expression if constructs_runtime_array_literal(expression) => {
+            Some(RuntimeArrayResultProvenance::FreshCall)
+        }
+        ScalarExpression::Call { .. } => {
             Some(RuntimeArrayResultProvenance::FreshCall)
         }
         ScalarExpression::Name { name, .. } => {
@@ -609,10 +628,9 @@ pub(super) fn function_runtime_array_result_provenance(
                         Some(RuntimeArrayResultProvenance::LocalOwner)
                     } else if matches!(binding.declared_type, ScalarType::Array { .. }) {
                         Some(RuntimeArrayResultProvenance::FixedWidening)
-                    } else if matches!(
-                        binding.value,
-                        ScalarExpression::Call { .. } | ScalarExpression::ArrayLiteral { .. }
-                    ) {
+                    } else if matches!(binding.value, ScalarExpression::Call { .. })
+                        || constructs_runtime_array_literal(&binding.value)
+                    {
                         Some(RuntimeArrayResultProvenance::FreshCall)
                     } else {
                         Some(RuntimeArrayResultProvenance::ParameterAlias)
