@@ -3359,20 +3359,27 @@ main_artifact = "main"
                                 None
                             }
                             ("nested-binary-unit", ScalarCheckerScope::CurrentPackage) => {
-                                let [old] = incumbent[0].outcome.as_ref().unwrap().directives.as_slice()
-                                    else { panic!("incumbent merges the two histories"); };
+                                let old = &incumbent[0].outcome.as_ref().unwrap().directives;
                                 let records = &candidate[0].outcome.as_ref().unwrap().directives;
+                                // The ordinary Check now keeps both structural
+                                // histories. Verify its witness too, rather than
+                                // treating the previous merge as an oracle.
+                                assert_eq!(old.len(), 2);
                                 assert_eq!(records.len(), if cap == 1 { 1 } else { 2 });
-                                assert_eq!(baseline, (Ok(7), b"after".to_vec(), Vec::new(), BTreeMap::new()));
+                                assert_eq!(baseline, (Ok(7), b"afterafter".to_vec(), Vec::new(), BTreeMap::new()));
                                 assert_eq!(observed, (Ok(7), b"after".repeat(records.len()), Vec::new(), BTreeMap::new()));
-                                for (row, (lo, hi)) in records.iter().zip([(0, 127), (128, 255)]) {
-                                    assert_eq!((&row.source, row.directive, row.condition), (&old.source, old.directive, old.condition));
-                                    assert_eq!(&program[row.condition.start as usize..row.condition.end as usize], "b != 3");
-                                    assert_eq!(row.witness.row_count(), 1);
-                                    assert!(row.witness.intervals_at(0, 0).unwrap().eq([(&lo.into(), &hi.into())]));
-                                    assert!(row.witness.intervals_at(0, 1).unwrap().eq([(&3.into(), &3.into())]));
+                                for rows in [old, records] {
+                                    for (row, (lo, hi)) in rows.iter().zip([(0, 127), (128, 255)]) {
+                                        assert_eq!((&row.source, row.directive, row.condition),
+                                            (&old[0].source, old[0].directive, old[0].condition));
+                                        assert_eq!(&program[row.condition.start as usize..row.condition.end as usize], "b != 3");
+                                        assert_eq!(row.witness.row_count(), 1);
+                                        assert!(row.witness.intervals_at(0, 0).unwrap().eq([(&lo.into(), &hi.into())]));
+                                        assert!(row.witness.intervals_at(0, 1).unwrap().eq([(&3.into(), &3.into())]));
+                                    }
                                 }
-                                (cap != 1).then_some("verified-distinct-second-history")
+                                Some(if cap == 1 { "verified-first-structural-history" }
+                                    else { "verified-distinct-second-history" })
                             }
                             ("affine-snapshot-symbolic", ScalarCheckerScope::CurrentPackage) => {
                                 let path = Path::new(".wosy/outputs/check/state.json");
@@ -3739,7 +3746,9 @@ main_artifact = "main"
                 let invalid=selected(8);
                 assert!(matches!(invalid[0].outcome,Err(wosy_compiler::ScalarOrderedCheckerOutcome::Invalid(_))));
                 let rejected=terminal(&invalid,scope,false);
-                assert!(rejected.0.is_err() && rejected.1.is_empty());
+                assert_eq!(rejected.0,Ok(2));
+                assert!(rejected.1.is_empty());
+                assert!(String::from_utf8_lossy(&rejected.2).contains("relay.w"));
                 assert!(!state.exists());
                 fs::remove_file(relay_source).unwrap();
 
