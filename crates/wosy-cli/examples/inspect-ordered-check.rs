@@ -18,7 +18,7 @@ use configured_check::{
 fn load_error(error: ConfiguredCheckLoadError) -> &'static str {
     match error {
         ConfiguredCheckLoadError::Root => "invalid project root",
-        ConfiguredCheckLoadError::Manifest => "invalid manifest",
+        ConfiguredCheckLoadError::Manifest(_) => "invalid manifest",
         ConfiguredCheckLoadError::Target => "invalid target",
         ConfiguredCheckLoadError::Profile => "invalid target profile",
         ConfiguredCheckLoadError::PackageSourceRoot(_) => "invalid declared package source root",

@@ -463,7 +463,7 @@ fn prepare_configured_proof_scope(
     }
     let dormant = load_explicit_dormant_proof_sources(root, project, configuration, paths, &mut loaded.texts, checkout)
         .map_err(LoadError::Dormant)?;
-    let selected_root = loaded.graph.nodes.first().map(|entry| crate::compiler_source_identity(&entry.source, &entry.content_revision));
+    let selected_root = loaded.graph.nodes.first().map(|entry| crate::canonical_loader::compiler_source_identity(&entry.source, &entry.content_revision));
     let check = prepare_loaded_scalar_ordered_local_proof_contexts(
         loaded.declarations, loaded.proofs.into_values(), loaded.initialization_order,
         ScalarPreparationInputs { target_layout }, scope, dormant,
