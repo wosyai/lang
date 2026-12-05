@@ -15,7 +15,7 @@ pub struct LocalSourceRetirement {
 impl SqliteSourceState {
     /// Run only in the project owner. Additional roots are borrowed owners'
     /// exact selected cuts, e.g. the last delivered and the active request.
-    /// Selected/pending generations for all targets and active named pins
+    /// Selected/pending generations for all targets and live source or semantic pins
     /// are read in the same SQLite write transaction as the deletion.
     pub fn retire_unreferenced_local_source(&mut self, keep: &[NodeId]) -> Result<LocalSourceRetirement> {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -29,7 +29,8 @@ impl SqliteSourceState {
              INSERT OR IGNORE INTO temp.source_retained_nodes (digest, root)
                  SELECT selected, 1 FROM source_targets WHERE selected IS NOT NULL
                  UNION ALL SELECT pending, 1 FROM source_targets WHERE pending IS NOT NULL
-                 UNION ALL SELECT root, 1 FROM source_pins WHERE root IS NOT NULL;",
+                 UNION ALL SELECT root, 1 FROM source_pins WHERE root IS NOT NULL
+                 UNION ALL SELECT source, 1 FROM semantic_pin_intents WHERE retained=1;",
         )?;
         {
             let mut mark_root = tx.prepare("INSERT OR IGNORE INTO temp.source_retained_nodes VALUES (?1, 1)")?;

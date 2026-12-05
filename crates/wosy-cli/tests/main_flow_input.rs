@@ -1259,6 +1259,12 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
         assert_eq!(historical.read_semantic_snapshot(newer).unwrap().unwrap().root, newer);
         fs::write(&cas, &report).unwrap();
         assert_eq!(historical.read_semantic_snapshot(old).unwrap().unwrap().root, old);
+        // Re-establish the actual current source while retaining the old
+        // revision only through its semantic pin.
+        fs::write(root.join("library.w"), "%%start\ni32 value = 9;\n%%end\n").unwrap();
+        select(&mut client, &historical).await;
+        assert_eq!(client.acknowledged_build_source("app").unwrap().unwrap().root, new.root);
+        assert!(client.retire_unreferenced_local_source(&[]).unwrap().retained_roots >= 2);
         assert_eq!(historical.evict_inactive_owned_semantic_snapshot(&new, selected.root, old).await.unwrap(), None);
         drop(client);
         let mut reopened = self::client(root);
@@ -1266,6 +1272,7 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
         assert!(!released.retained);
         assert_eq!(historical.reflect_semantic_pin(&released).await.unwrap(), SemanticPinReflection::Durable);
         assert_eq!(historical.reflect_semantic_pin(&pin).await.unwrap(), SemanticPinReflection::Superseded);
+        assert_eq!(reopened.retire_unreferenced_local_source(&[]).unwrap().retained_roots, 1);
         assert!(historical.evict_inactive_owned_semantic_snapshot(&new, selected.root, old).await.unwrap().is_some());
         assert!(historical.read_semantic_snapshot(old).unwrap().is_none());
         assert!(historical.read_semantic_snapshot(newer).unwrap().is_some());
