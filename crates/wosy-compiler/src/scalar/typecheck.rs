@@ -1723,6 +1723,20 @@ fn type_core_memory_in_module(
             };
             (parameters, ScalarType::Unit)
         }
+        "array_len" => {
+            let [argument] = arguments else {
+                diagnostics.push(module_diagnostic(module, "B0004", "core.array_len requires one checked array reference", span));
+                return ScalarType::Error;
+            };
+            let actual = expression_type_in_module(argument, scope, visible_names, folded_names, module, modules, diagnostics, unsafe_context, overloads, inference);
+            if !matches!(&actual, ScalarType::CheckedReference { inner, .. }
+                if matches!(inner.as_ref(), ScalarType::Array { .. } | ScalarType::RuntimeArray { .. }))
+            {
+                diagnostics.push(module_diagnostic(module, "B0003", "core.array_len requires a checked array reference", expression_span(argument)));
+                return ScalarType::Error;
+            }
+            (vec![actual], ScalarType::U64)
+        }
         "system_panic" => {
             if !arguments.is_empty() {
                 diagnostics.push(module_diagnostic(
@@ -1929,6 +1943,20 @@ fn type_core_memory(
                 vec![actual]
             };
             (parameters, ScalarType::Unit)
+        }
+        "array_len" => {
+            let [argument] = arguments else {
+                diagnostics.push(diagnostic(program, "B0004", "core.array_len requires one checked array reference", span));
+                return ScalarType::Error;
+            };
+            let actual = expression_type(argument, scope, visible_names, folded_names, program, diagnostics, unsafe_context, overloads, inference);
+            if !matches!(&actual, ScalarType::CheckedReference { inner, .. }
+                if matches!(inner.as_ref(), ScalarType::Array { .. } | ScalarType::RuntimeArray { .. }))
+            {
+                diagnostics.push(diagnostic(program, "B0003", "core.array_len requires a checked array reference", expression_span(argument)));
+                return ScalarType::Error;
+            }
+            (vec![actual], ScalarType::U64)
         }
         "system_panic" => {
             if !arguments.is_empty() {
@@ -3826,7 +3854,7 @@ fn check_expression_type_in_module(
             if receiver.as_deref() == Some("core")
                 && matches!(
                     name.as_str(),
-                    "alloc" | "free" | "invalidate" | "rebind" | "system_panic"
+                    "array_len" | "alloc" | "free" | "invalidate" | "rebind" | "system_panic"
                 )
             {
                 return type_core_memory_in_module(
@@ -5310,17 +5338,16 @@ fn checked_address_type_in_module(
     }
 }
 
-fn is_direct_fixed_array_element(
-    place: &ScalarPlace,
-    scope: &BTreeMap<String, ScalarType>,
-) -> bool {
-    let ScalarPlace::Index { base, .. } = place else {
-        return false;
-    };
-    let ScalarPlace::Name { name, .. } = base.as_ref() else {
-        return false;
-    };
-    !is_const_binding_name(name) && matches!(scope.get(name), Some(ScalarType::Array { .. }))
+fn is_writable_array_element(place: &ScalarPlace) -> bool {
+    let ScalarPlace::Index { base, .. } = place else { return false };
+    let mut root = base.as_ref();
+    loop {
+        match root {
+            ScalarPlace::Name { name, .. } => return !is_const_binding_name(name),
+            ScalarPlace::Dereference { .. } => return true, // writable path checked mutability
+            ScalarPlace::Field { base, .. } | ScalarPlace::Index { base, .. } => root = base,
+        }
+    }
 }
 
 fn writable_place_type(
@@ -5350,7 +5377,7 @@ fn writable_place_type(
     }
     let ty = projected_path_type(ProjectedAccess::Write, place, scope, program, diagnostics, overloads, inference);
     if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. })
-        && !(is_direct_fixed_array_element(place, scope)
+        && !(is_writable_array_element(place)
             && copy_policy(&ty, program.structs, program.enums, &BTreeSet::new())
                 == Ok(CopyPolicy::Copy))
     {
@@ -5402,7 +5429,7 @@ fn writable_place_type_in_module(
         inference,
     );
     if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. })
-        && !(is_direct_fixed_array_element(place, scope)
+        && !(is_writable_array_element(place)
             && copy_policy_with(
                 &ty,
                 &BTreeSet::new(),
@@ -8422,7 +8449,7 @@ fn check_expression_type(
             if receiver.as_deref() == Some("core")
                 && matches!(
                     name.as_str(),
-                    "alloc" | "free" | "invalidate" | "rebind" | "system_panic"
+                    "array_len" | "alloc" | "free" | "invalidate" | "rebind" | "system_panic"
                 )
             {
                 return type_core_memory(

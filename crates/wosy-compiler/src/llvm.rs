@@ -1883,6 +1883,7 @@ fn legacy_definition_function_type<'ctx>(
 mod exclusive_alias;
 mod aggregate_transfer;
 mod memory;
+mod runtime_array;
 use memory::{
     aggregate_type, align_storage_alloca, allocation_layout, basic_type, build_aggregate, builder_error,
     emit_array_literal, emit_place_value, emit_place_value_in_project, emit_struct_literal,
@@ -1921,6 +1922,31 @@ fn emit_binding_value<'ctx, 'module>(
     }
 }
 
+fn install_local_runtime_array<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    binding: &crate::ScalarBinding,
+    receiver: &crate::scalar::ScalarOutputReceiver,
+    element: &ScalarType,
+    length: inkwell::values::IntValue<'ctx>,
+) -> Result<(), String> {
+    let data = emit_runtime_array_allocation(context, state, element, length)?;
+    aggregate_transfer::record_allocation(state, binding, &receiver.name, data)?;
+    let slot = entry_storage_alloca(context, state, &receiver.ty, &receiver.name)?;
+    let value = runtime_array::descriptor(context, state.builder, data, length)?;
+    state.builder.build_store(slot, value).map_err(builder_error)?;
+    let live = entry_alloca(state, context.bool_type().into(), &format!("{}_live", receiver.name))?;
+    state.builder.build_store(live, context.bool_type().const_int(1, false)).map_err(builder_error)?;
+    if state.mutable_runtime_allocations.contains(&(receiver.name_span.start, receiver.name_span.end)) {
+        aggregate_transfer::record_failure_allocation(state, binding, &receiver.name, data, live)?;
+    }
+    state.runtime_array_live.insert(receiver.name.clone(), live);
+    state.storage.insert(receiver.name.clone(), (slot, receiver.ty.clone()));
+    state.runtime_array_owners.insert(receiver.name.clone(), true);
+    state.runtime_array_allocations.insert(receiver.name.clone(), false);
+    Ok(())
+}
+
 fn store_binding_outputs<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -1946,64 +1972,7 @@ fn store_binding_outputs<'ctx, 'module>(
             &ScalarType::U64,
         )?)?
         .into_int_value();
-        let slot = emit_runtime_array_allocation(context, state, element, length)?;
-        aggregate_transfer::record_allocation(state, binding, &receiver.name, slot)?;
-        if !state
-            .mutable_runtime_allocations
-            .contains(&(receiver.name_span.start, receiver.name_span.end))
-        {
-            state
-                .storage
-                .insert(receiver.name.clone(), (slot, receiver.ty.clone()));
-            state
-                .runtime_array_owners
-                .insert(receiver.name.clone(), true);
-            state
-                .runtime_array_allocations
-                .insert(receiver.name.clone(), true);
-            return Ok(());
-        }
-        let backing = entry_alloca(
-            state,
-            context.ptr_type(AddressSpace::default()).into(),
-            &format!("{}_backing", receiver.name),
-        )?;
-        state
-            .builder
-            .build_store(backing, slot)
-            .map_err(builder_error)?;
-        let length_slot = entry_alloca(
-            state,
-            context.i64_type().into(),
-            &format!("{}_length", receiver.name),
-        )?;
-        state
-            .builder
-            .build_store(length_slot, length)
-            .map_err(builder_error)?;
-        state
-            .runtime_array_lengths
-            .insert(receiver.name.clone(), length_slot);
-        let live = entry_alloca(
-            state,
-            context.bool_type().into(),
-            &format!("{}_live", receiver.name),
-        )?;
-        state
-            .builder
-            .build_store(live, context.bool_type().const_int(1, false))
-            .map_err(builder_error)?;
-        aggregate_transfer::record_failure_allocation(state, binding, &receiver.name, slot, live)?;
-        state.runtime_array_live.insert(receiver.name.clone(), live);
-        state
-            .storage
-            .insert(receiver.name.clone(), (backing, receiver.ty.clone()));
-        state
-            .runtime_array_owners
-            .insert(receiver.name.clone(), true);
-        state
-            .runtime_array_allocations
-            .insert(receiver.name.clone(), false);
+        install_local_runtime_array(context, state, binding, receiver, element, length)?;
         return Ok(());
     }
     if aggregate_transfer::store_received_binding(state, binding, &value)? {
@@ -2236,6 +2205,10 @@ fn runtime_array_assignment_provenance(
                 source_name: None,
             }
         }
+        ScalarExpression::Member { .. } | ScalarExpression::ArrayLiteral { .. } => RuntimeArrayAssignmentProvenance {
+            result: RuntimeArrayResultProvenance::FreshCall,
+            source_name: None,
+        },
         _ => RuntimeArrayAssignmentProvenance {
             result: RuntimeArrayResultProvenance::FixedWidening,
             source_name: None,
@@ -2952,7 +2925,8 @@ fn initialize_runtime_array_global<'ctx, 'module>(
         .get(&receiver.name)
         .ok_or_else(|| format!("unknown LLVM global {}", receiver.name))?;
     let storage = global.as_pointer_value();
-    state.builder.build_store(storage, pointer).map_err(builder_error)?;
+    let descriptor = runtime_array::descriptor(context, state.builder, pointer, length)?;
+    state.builder.build_store(storage, descriptor).map_err(builder_error)?;
     state.storage.insert(receiver.name.clone(), (storage, receiver.ty.clone()));
     state.runtime_array_owners.insert(receiver.name.clone(), true);
     state.runtime_array_allocations.insert(receiver.name.clone(), false);
@@ -3813,7 +3787,14 @@ fn stage_runtime_array_assignments<'ctx>(
         let previous = if protected {
             None
         } else {
-            ownership::capture_runtime_array_release(context, state, name)?
+            if let Some((global, ScalarType::RuntimeArray { .. })) = state.globals.get(name) {
+                let descriptor = state.builder.build_load(
+                    runtime_array::descriptor_type(context), global.as_pointer_value(), "global_runtime_array_previous",
+                ).map_err(builder_error)?;
+                Some(ownership::RuntimeArrayRelease { pointer: runtime_array::data(state.builder, descriptor)?.into(), live: None })
+            } else {
+                ownership::capture_runtime_array_release(context, state, name)?
+            }
         };
         staged.push(Some(RuntimeArrayAssignment {
             owns: owns[position],
@@ -3824,6 +3805,19 @@ fn stage_runtime_array_assignments<'ctx>(
     for (name, slot) in sources {
         if state.storage.get(name).map(|(storage, _)| *storage) == Some(slot) {
             state.runtime_array_owners.insert(name.clone(), false);
+        }
+    }
+    for (expression, value) in assignment.values.iter().zip(values) {
+        if !matches!(value.ty, ScalarType::RuntimeArray { .. }) {
+            continue;
+        }
+        let ScalarExpression::Member { receiver, name, .. } = expression else { continue };
+        let Some(place) = struct_member_place(state, receiver, name)? else { continue };
+        let field = place_pointer(context, state, &place, None)?;
+        if !destinations.iter().any(|destination|
+            matches!(destination, AssignmentDestination::Existing(pointer) if *pointer == field))
+        {
+            state.builder.build_store(field, runtime_array::descriptor_type(context).const_zero()).map_err(builder_error)?;
         }
     }
     Ok(staged)
@@ -3936,14 +3930,15 @@ fn retain_assignment_destination<'ctx>(
             }
         }
         crate::ScalarPlace::Index { base, index, .. }
-            if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. }) =>
+            if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. })
+                && matches!(assignment_place_type(state, base), Some(ScalarType::Array { .. })) =>
         {
             Ok(AssignmentDestination::Existing(
                 memory::checked_fixed_assignment_element_pointer(context, state, base, index, project)?,
             ))
         }
         place => Ok(AssignmentDestination::Existing(place_pointer(
-            context, state, place, None,
+            context, state, place, project,
         )?)),
     }
 }
@@ -4425,7 +4420,7 @@ fn pointer_target_type<'ctx, 'module>(
                 }
                 _ => None,
             }),
-        ScalarExpression::RawAddress { place, .. } => assignment_place_type(state, place),
+        ScalarExpression::RawAddress { place, .. } | ScalarExpression::CheckedAddress { place, .. } => assignment_place_type(state, place),
         ScalarExpression::Call { .. } if state.has_prepared_calls() => {
             match state.prepared_call_output(expression).ok().flatten()? {
                 ScalarType::RawPointer(inner) | ScalarType::CheckedReference { inner, .. } => {
@@ -4559,6 +4554,7 @@ fn dereference_requires_null_guard<'ctx, 'module>(
 }
 
 const CHECKED_NON_NULL: &str = "__wosy_std_check_non_null_address";
+const CHECKED_IN_EXTENT: &str = "__wosy_std_check_index_in_extent";
 
 fn emit_checked_access_call<'ctx>(
     state: &EmitState<'ctx, '_>,
@@ -4583,6 +4579,7 @@ fn link_checked_access_stdlib<'ctx>(
 ) -> Result<(), String> {
     let helpers = [
         (CHECKED_NON_NULL, "check_non_null_address"),
+        (CHECKED_IN_EXTENT, "check_index_in_extent"),
     ];
     if !helpers.iter().any(|(symbol, _)| module.get_function(symbol).is_some()) {
         return Ok(());
@@ -4847,62 +4844,7 @@ fn emit_project_block_item<'ctx, 'module>(
                     modules,
                 )?)?
                 .into_int_value();
-                let slot = emit_runtime_array_allocation(context, state, element, length)?;
-                if !state
-                    .mutable_runtime_allocations
-                    .contains(&(receiver.name_span.start, receiver.name_span.end))
-                {
-                    state
-                        .storage
-                        .insert(receiver.name.clone(), (slot, receiver.ty.clone()));
-                    state
-                        .runtime_array_owners
-                        .insert(receiver.name.clone(), true);
-                    state
-                        .runtime_array_allocations
-                        .insert(receiver.name.clone(), true);
-                    return Ok(EmitValue::Unit);
-                }
-                let backing = entry_alloca(
-                    state,
-                    context.ptr_type(AddressSpace::default()).into(),
-                    &format!("{}_backing", receiver.name),
-                )?;
-                state
-                    .builder
-                    .build_store(backing, slot)
-                    .map_err(builder_error)?;
-                let length_slot = entry_alloca(
-                    state,
-                    context.i64_type().into(),
-                    &format!("{}_length", receiver.name),
-                )?;
-                state
-                    .builder
-                    .build_store(length_slot, length)
-                    .map_err(builder_error)?;
-                state
-                    .runtime_array_lengths
-                    .insert(receiver.name.clone(), length_slot);
-                let live = entry_alloca(
-                    state,
-                    context.bool_type().into(),
-                    &format!("{}_live", receiver.name),
-                )?;
-                state
-                    .builder
-                    .build_store(live, context.bool_type().const_int(1, false))
-                    .map_err(builder_error)?;
-                state.runtime_array_live.insert(receiver.name.clone(), live);
-                state
-                    .storage
-                    .insert(receiver.name.clone(), (backing, receiver.ty.clone()));
-                state
-                    .runtime_array_owners
-                    .insert(receiver.name.clone(), true);
-                state
-                    .runtime_array_allocations
-                    .insert(receiver.name.clone(), false);
+                install_local_runtime_array(context, state, binding, receiver, element, length)?;
                 return Ok(EmitValue::Unit);
             }
             let value = emit_project_typed_expression(

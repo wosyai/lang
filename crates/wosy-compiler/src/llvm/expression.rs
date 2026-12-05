@@ -101,15 +101,6 @@ pub(super) fn emit_expression<'ctx, 'module>(
                 if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. }) {
                     return Ok(EmitValue::Basic(slot.into()));
                 }
-                if matches!(ty, ScalarType::RuntimeArray { .. })
-                    && state
-                        .runtime_array_allocations
-                        .get(name)
-                        .copied()
-                        .unwrap_or(false)
-                {
-                    return Ok(EmitValue::Basic(slot.into()));
-                }
                 return Ok(EmitValue::Basic(
                     state
                         .builder
@@ -248,6 +239,9 @@ pub(super) fn emit_expression<'ctx, 'module>(
             }
             if receiver == Some("core") && name == "free" {
                 return emit_core_free(context, state, arguments);
+            }
+            if receiver == Some("core") && name == "array_len" {
+                return emit_core_array_len(context, state, arguments, None);
             }
             if receiver == Some("core") && name == "system_panic" {
                 return emit_core_system_panic(context, state, arguments);
@@ -472,6 +466,9 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             }
             if receiver == Some("core") && name == "free" {
                 return emit_core_free_project(context, state, arguments, module, modules);
+            }
+            if receiver == Some("core") && name == "array_len" {
+                return emit_core_array_len(context, state, arguments, Some(ProjectCallScope { module, modules }));
             }
             if receiver == Some("core") && name == "system_panic" {
                 return emit_core_system_panic(context, state, arguments);
@@ -705,6 +702,7 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
 fn initializer_core_name(operation: CoreOperationId) -> &'static str {
     use CoreOperationId::*;
     match operation {
+        ArrayLen => "array_len",
         Alloc => "alloc",
         Free => "free",
         Invalidate => "invalidate",
@@ -1010,11 +1008,12 @@ fn emit_core_invalidation<'ctx, 'module>(
                 let backing = state
                     .builder
                     .build_load(
-                        context.ptr_type(AddressSpace::default()),
+                        super::runtime_array::descriptor_type(context),
                         slot,
-                        "checked_release_backing",
+                        "checked_release_descriptor",
                     )
                     .map_err(builder_error)?;
+                let backing = super::runtime_array::data(state.builder, backing)?;
                 state
                     .builder
                     .build_call(deallocator, &[backing.into()], "checked_release")
@@ -1032,11 +1031,12 @@ fn emit_core_invalidation<'ctx, 'module>(
                 let backing = state
                     .builder
                     .build_load(
-                        context.ptr_type(AddressSpace::default()),
+                        super::runtime_array::descriptor_type(context),
                         slot,
-                        "checked_release_backing",
+                        "checked_release_descriptor",
                     )
                     .map_err(builder_error)?;
+                let backing = super::runtime_array::data(state.builder, backing)?;
                 state
                     .builder
                     .build_call(deallocator, &[backing.into()], "checked_release")
@@ -1099,10 +1099,7 @@ fn emit_core_invalidation<'ctx, 'module>(
                 "core.rebind requires writable runtime allocation {name}"
             ));
         }
-        let length_slot = *state
-            .runtime_array_lengths
-            .get(&name)
-            .ok_or_else(|| format!("missing runtime length for {name}"))?;
+        let descriptor = super::runtime_array::descriptor(context, state.builder, pointer, length)?;
         if multiple {
             let current = state
                 .builder
@@ -1120,11 +1117,7 @@ fn emit_core_invalidation<'ctx, 'module>(
             state.builder.position_at_end(update);
             state
                 .builder
-                .build_store(slot, pointer)
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_store(length_slot, length)
+                .build_store(slot, descriptor)
                 .map_err(builder_error)?;
             state
                 .builder
@@ -1134,11 +1127,7 @@ fn emit_core_invalidation<'ctx, 'module>(
         } else {
             state
                 .builder
-                .build_store(slot, pointer)
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_store(length_slot, length)
+                .build_store(slot, descriptor)
                 .map_err(builder_error)?;
         }
     }
@@ -1266,6 +1255,35 @@ fn emit_core_free_value<'ctx, 'module>(
         .build_call(deallocator, &[pointer.into()], "free")
         .map_err(builder_error)?;
     Ok(EmitValue::Unit)
+}
+
+fn emit_core_array_len<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    arguments: &[ScalarExpression],
+    project: Option<ProjectCallScope<'_>>,
+) -> Result<EmitValue<'ctx>, String> {
+    let [reference] = arguments else { return Err("invalid array_len argument count".into()) };
+    let target = pointer_target_type(state, reference, project)
+        .ok_or("missing typed array_len reference")?;
+    let address = take_basic(match project {
+        Some(scope) => emit_project_expression(context, state, reference, scope.module, scope.modules)?,
+        None => emit_expression(context, state, reference)?,
+    })?.into_pointer_value();
+    if !matches!(reference, ScalarExpression::CheckedAddress { .. }) {
+        emit_checked_access_call(state, CHECKED_NON_NULL, &[address.into()], &[address.get_type().into()])?;
+    }
+    let extent = match target {
+        ScalarType::Array { length, .. } => context.i64_type().const_int(length, false),
+        ScalarType::RuntimeArray { .. } => {
+            let descriptor = state.builder.build_load(
+                super::runtime_array::descriptor_type(context), address, "len_array",
+            ).map_err(builder_error)?;
+            super::runtime_array::extent(state.builder, descriptor)?
+        }
+        _ => return Err("array_len reference has no array target".into()),
+    };
+    Ok(EmitValue::Basic(extent.into()))
 }
 
 fn emit_core_system_panic<'ctx, 'module>(

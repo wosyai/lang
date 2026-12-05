@@ -418,6 +418,7 @@ pub struct ReferenceScopeId(pub usize);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CoreOperationId {
+    ArrayLen,
     Alloc,
     Free,
     Invalidate,
@@ -442,6 +443,7 @@ pub enum CoreOperationId {
 impl CoreOperationId {
     fn from_name(name: &str) -> Option<Self> {
         Some(match name {
+            "array_len" => Self::ArrayLen,
             "alloc" => Self::Alloc,
             "free" => Self::Free,
             "invalidate" => Self::Invalidate,
@@ -3422,6 +3424,13 @@ enum LayoutError {
     InvalidType,
 }
 
+pub(crate) fn runtime_array_descriptor_layout(target: ScalarTargetLayout) -> ScalarLayout {
+    let alignment = target.pointer_alignment.max(8);
+    let extent_offset = (target.pointer_size + 7) & !7;
+    let size = (extent_offset + 8 + alignment - 1) & !(alignment - 1);
+    ScalarLayout { size, alignment }
+}
+
 fn layout_for_type(
     ty: &ScalarType,
     target_layout: ScalarTargetLayout,
@@ -3461,6 +3470,7 @@ fn layout_for_type(
             size: target_layout.pointer_size,
             alignment: target_layout.pointer_alignment,
         },
+        ScalarType::RuntimeArray { .. } => runtime_array_descriptor_layout(target_layout),
         ScalarType::Array {
             element,
             length,

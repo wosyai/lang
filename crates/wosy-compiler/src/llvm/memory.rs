@@ -69,7 +69,8 @@ pub(super) fn basic_type<'ctx>(
         ScalarType::RawPointer(_) | ScalarType::CheckedReference { .. } => {
             Ok(context.ptr_type(AddressSpace::default()).into())
         }
-        ScalarType::Struct(_) | ScalarType::Array { .. } | ScalarType::RuntimeArray { .. } => {
+        ScalarType::RuntimeArray { .. } => Ok(super::runtime_array::descriptor_type(context).into()),
+        ScalarType::Struct(_) | ScalarType::Array { .. } => {
             Ok(context.ptr_type(AddressSpace::default()).into())
         }
         _ => Err("unit is only valid as a function result".into()),
@@ -134,13 +135,14 @@ fn storage_representation<'ctx>(
             };
             (storage.into(), Some(layout.alignment), native.then_some(layout.size))
         }
+        ScalarType::RuntimeArray { .. } => {
+            let layout = crate::scalar::runtime_array_descriptor_layout(target_layout);
+            (super::runtime_array::descriptor_type(context).into(), Some(layout.alignment), native.then_some(layout.size))
+        }
         _ => {
             let storage = basic_type(context, leaf, target_layout)?;
             let bytes = if !native {
                 None
-            } else if matches!(leaf, ScalarType::RuntimeArray { .. }) {
-                // basic_type represents an erased runtime extent as a pointer.
-                Some(target_layout.pointer_size)
             } else {
                 Some(allocation_leaf_layout(leaf, layouts, target_layout)?.0)
             };
@@ -247,9 +249,8 @@ pub(super) fn value_type(ty: &ScalarType) -> Result<LlvmValueType, String> {
             Ok(LlvmValueType::Pointer)
         }
         ScalarType::Enum(_) => Ok(LlvmValueType::I32),
-        ScalarType::Struct(_) | ScalarType::Array { .. } | ScalarType::RuntimeArray { .. } => {
-            Ok(LlvmValueType::Pointer)
-        }
+        ScalarType::RuntimeArray { .. } => Ok(LlvmValueType::Aggregate(vec![LlvmValueType::Pointer, LlvmValueType::I64])),
+        ScalarType::Struct(_) | ScalarType::Array { .. } => Ok(LlvmValueType::Pointer),
         _ => Err("unsupported LLVM scalar type".into()),
     }
 }
@@ -385,43 +386,10 @@ pub(super) fn place_pointer<'ctx, 'module>(
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<PointerValue<'ctx>, String> {
     match place {
-        crate::ScalarPlace::Name { name, .. } => {
-            if let Some((slot, ty)) = state.storage.get(name).cloned() {
-                if matches!(ty, ScalarType::RuntimeArray { .. }) {
-                    if state
-                        .runtime_array_allocations
-                        .get(name)
-                        .copied()
-                        .unwrap_or(false)
-                    {
-                        return Ok(slot);
-                    }
-                    return state
-                        .builder
-                        .build_load(basic_type(context, &ty, state.target_layout)?, slot, name)
-                        .map_err(builder_error)
-                        .map(BasicValueEnum::into_pointer_value);
-                }
-                return Ok(slot);
-            }
-            let (global, ty) = state
-                .globals
-                .get(name)
-                .cloned()
-                .ok_or_else(|| format!("unknown LLVM place {name}"))?;
-            if matches!(ty, ScalarType::RuntimeArray { .. }) {
-                return state
-                    .builder
-                    .build_load(
-                        basic_type(context, &ty, state.target_layout)?,
-                        global.as_pointer_value(),
-                        name,
-                    )
-                    .map_err(builder_error)
-                    .map(BasicValueEnum::into_pointer_value);
-            }
-            Ok(global.as_pointer_value())
-        }
+        crate::ScalarPlace::Name { name, .. } => state.storage.get(name)
+            .map(|(slot, _)| *slot)
+            .or_else(|| state.globals.get(name).map(|(storage, _)| storage.as_pointer_value()))
+            .ok_or_else(|| format!("unknown LLVM place {name}")),
         crate::ScalarPlace::Dereference { pointer, .. } => {
             let pointer_value = take_basic(match project {
                 Some(project) => emit_project_expression(
@@ -462,6 +430,17 @@ pub(super) fn place_pointer<'ctx, 'module>(
             }
             let index = emit_place_index(context, state, index, project)?;
             if let ScalarType::RuntimeArray { element, .. } = base_type {
+                let value = state.builder.build_load(
+                    super::runtime_array::descriptor_type(context), base_pointer, "runtime_array",
+                ).map_err(builder_error)?;
+                let base_pointer = super::runtime_array::data(state.builder, value)?;
+                let extent = super::runtime_array::extent(state.builder, value)?;
+                let u64 = context.i64_type();
+                emit_checked_access_call(state, CHECKED_IN_EXTENT,
+                    &[index.into(), extent.into()], &[u64.into(), u64.into()])?;
+                let index = if state.target_layout == ScalarTargetLayout::WASM32 {
+                    state.builder.build_int_truncate(index, pointer_integer_type(context, state.target_layout), "array_address_index").map_err(builder_error)?
+                } else { index };
                 let element = storage_type(context, &element, state.layouts, state.target_layout)?;
                 return unsafe {
                     state.builder.build_in_bounds_gep(
@@ -529,9 +508,6 @@ pub(super) fn checked_fixed_assignment_element_pointer<'ctx>(
     index: &ScalarExpression,
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<PointerValue<'ctx>, String> {
-    let ScalarPlace::Name { .. } = base else {
-        return Err("checked fixed assignment requires a directly named array".to_owned());
-    };
     let Some(ty @ ScalarType::Array { length, .. }) = assignment_place_type(state, base) else {
         return Err("checked fixed assignment requires a fixed array extent".to_owned());
     };
@@ -657,7 +633,7 @@ pub(super) fn load_place_value<'ctx>(
 ) -> Result<EmitValue<'ctx>, String> {
     if matches!(
         ty,
-        ScalarType::Struct(_) | ScalarType::Array { .. } | ScalarType::RuntimeArray { .. }
+        ScalarType::Struct(_) | ScalarType::Array { .. }
     ) {
         return Ok(EmitValue::Basic(pointer.into()));
     }
@@ -724,6 +700,20 @@ pub(super) fn emit_struct_literal<'ctx, 'module>(
             .get_mut(field.name.as_str())
             .expect("validated struct field");
         *value = Some(emit_typed_expression(context, state, &field.value, ty)?);
+        // Moving an erased allocation into a record transfers the backing
+        // allocation, not just the descriptor's two words.
+        if matches!(ty, ScalarType::RuntimeArray { .. }) {
+            if let ScalarExpression::Name { name, .. } = &field.value {
+                if let Some((slot, source_type)) = state.storage.get(name).cloned() {
+                    if matches!(source_type, ScalarType::RuntimeArray { .. })
+                        && state.runtime_array_owners.get(name) == Some(&true)
+                    {
+                        state.builder.build_store(slot, super::runtime_array::descriptor_type(context).const_zero()).map_err(builder_error)?;
+                        state.runtime_array_owners.insert(name.clone(), false);
+                    }
+                }
+            }
+        }
     }
     for field in &structure.fields {
         let value = values
@@ -748,6 +738,21 @@ pub(super) fn emit_array_literal<'ctx, 'module>(
     expected: &ScalarType,
     elements: &[ScalarExpression],
 ) -> Result<EmitValue<'ctx>, String> {
+    if let ScalarType::RuntimeArray { element, .. } = expected {
+        let extent = context.i64_type().const_int(elements.len() as u64, false);
+        let data = emit_runtime_array_allocation(context, state, element, extent)?;
+        for (index, expression) in elements.iter().enumerate() {
+            let storage = storage_type(context, element, state.layouts, state.target_layout)?;
+            let place = unsafe {
+                state.builder.build_in_bounds_gep(
+                    storage, data, &[pointer_integer_type(context, state.target_layout).const_int(index as u64, false)], "array_element",
+                )
+            }.map_err(builder_error)?;
+            let value = emit_typed_expression(context, state, expression, element)?;
+            store_value(context, state, place, element, value)?;
+        }
+        return Ok(EmitValue::Basic(super::runtime_array::descriptor(context, state.builder, data, extent)?.into()));
+    }
     let ScalarType::Array {
         element, length, ..
     } = expected
@@ -793,7 +798,7 @@ pub(super) fn emit_typed_expression<'ctx, 'module>(
         (ScalarExpression::StructLiteral { fields, .. }, ScalarType::Struct(_)) => {
             emit_struct_literal(context, state, expected, fields)
         }
-        (ScalarExpression::ArrayLiteral { elements, .. }, ScalarType::Array { .. }) => {
+        (ScalarExpression::ArrayLiteral { elements, .. }, ScalarType::Array { .. } | ScalarType::RuntimeArray { .. }) => {
             emit_array_literal(context, state, expected, elements)
         }
         (

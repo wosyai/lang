@@ -1244,6 +1244,25 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 for (position, argument) in arguments.iter().enumerate() {
                     let ordinal =
                         self.expression_ordinal(parent, OccurrenceEdge::CallArgument(position));
+                    // array_len observes a descriptor synchronously; a direct
+                    // module storage operand is not an escaping lexical loan.
+                    if target == ResolvedCallTarget::Core(CoreOperationId::ArrayLen)
+                        && let ScalarExpression::CheckedAddress { place, .. } = argument
+                    {
+                        let place_ordinal = self.place_ordinal(
+                            OccurrenceParent::Expression(ordinal), OccurrenceEdge::ExpressionPlace,
+                        );
+                        let root = self.place_root(place, place_ordinal);
+                        if matches!(self.prepared_read_root(&root)?, Some(PreparedPlaceRoot::NonLexical))
+                            || matches!(root.place, ScalarPlace::Name { name, .. }
+                                if self.module_names.contains(name) && !self.names.contains_key(name))
+                        {
+                            self.place_indices(place, scope, place_ordinal)?;
+                            self.point(CfgPointKind::Evaluate(argument.clone()), expression_span(argument), scope, BTreeSet::new());
+                            argument_points.push(self.cursor.expect("evaluated array extent argument"));
+                            continue;
+                        }
+                    }
                     self.expression(argument, scope, ordinal)?;
                     argument_points.push(self.cursor.expect("evaluated call argument"));
                     if position == 0 && target == ResolvedCallTarget::Core(CoreOperationId::Free) {
