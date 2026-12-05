@@ -173,27 +173,6 @@ impl SelectedPairComptimeOwner<'_> {
         }
     }
 
-    pub fn retained_pair_results(&self, observed: &wosy_project::packages::OwnedLocalComptimeInputs)
-        -> Result<Option<SelectedComptimeContinuation<'_>>> {
-        let Some(plan) = self.plan() else { return Ok(None); };
-        let output = plan.wasip1_output().ok_or("selected pair is not ordinary WASIp1")?;
-        let tools = observed.declarations().tools();
-        if observed.project() != std::path::Path::new(&plan.evidence().site().source.project)
-            || observed.site() != plan.id() || tools.target() != plan.target() || tools.profile() != plan.profile()
-            || observed.configuration_identity() != self.configuration_inputs.0 || !observed.declarations().parameters().is_empty() {
-            return Err("observed evaluator inputs differ from the selected pair".into());
-        }
-        let shapes = super::source_proposal::pair_evaluator_shapes(plan).ok_or("incomplete selected pair evaluator roster")?;
-        let inputs = super::source_proposal::concrete_comptime_input_roster(plan.authored_cst(), plan.id(), plan.compiler_image(),
-            plan.target(), plan.profile(), observed, &shapes)?;
-        let keys = inputs.iter().map(|input| input.clone().key().map(|key| key.identity()))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let Some(records) = self.store.read_comptime_members(self.lease, &keys)? else { return Ok(None); };
-        let Some(decoded) = super::source_proposal::replay_concrete_members(plan.source_root(), plan.target(), plan.profile(),
-            plan.id(), output.evaluators(), output.max_stdout(), inputs, records)? else { return Ok(None); };
-        self.continue_pair(plan, decoded)
-    }
-
     pub async fn retain_owned_pair_results(&self, generation: i64, execution: &wosy_project::packages::OwnedLocalComptimeExecution)
         -> Result<Option<SelectedComptimeContinuation<'_>>> {
         let Some(plan) = self.plan() else { return Ok(None); };

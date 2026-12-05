@@ -1042,20 +1042,18 @@ impl SqliteSourceState {
         };
         let tool_started = Instant::now();
         let observed = observe_owned_local_comptime_inputs(&self.project, watch_scope(), owner.configuration_inputs().0)?;
-        let (ready, evaluator_reused) = if let Some(ready) = owner.retained_pair_results(&observed)? {
-            (ready, true)
-        } else {
-            let execution = crate::comptime_fragment::execute_selected_pair_wasip1(
-                evaluators, &self.project, watch_scope(), owner.configuration_inputs().0,
-                ComptimeExecutionAttempt {
-                    seal: owner.execution_seal().clone(), root: plan.source_root().0,
-                    generation: source.generation(), authored_cst: plan.authored_cst().0,
-                }, private_parent, budget.evaluator_ir_bytes, budget.evaluator_module_bytes, deadline.map(Instant::into_std), &cancelled,
-            )?;
-            if execution.observed().watches() != observed.watches() { return Ok(None); }
-            let Some(ready) = owner.retain_owned_pair_results(source.generation(), &execution).await? else { return Ok(None); };
-            (ready, false)
-        };
+        // The configured tools are selected but their executable closure
+        // is not authenticated. Run this pair on its original selected route;
+        // an old terminal is not eligible, even at an exact declared key.
+        let execution = crate::comptime_fragment::execute_selected_pair_wasip1(
+            evaluators, &self.project, watch_scope(), owner.configuration_inputs().0,
+            ComptimeExecutionAttempt {
+                seal: owner.execution_seal().clone(), root: plan.source_root().0,
+                generation: source.generation(), authored_cst: plan.authored_cst().0,
+            }, private_parent, budget.evaluator_ir_bytes, budget.evaluator_module_bytes, deadline.map(Instant::into_std), &cancelled,
+        )?;
+        if execution.observed().watches() != observed.watches() { return Ok(None); }
+        let Some(ready) = owner.retain_owned_pair_results(source.generation(), &execution).await? else { return Ok(None); };
         let tool_elapsed = tool_started.elapsed();
         let Ok(current) = self.capture_live(plan.target(), plan.profile(), deadline, usize::MAX, true)? else { return Ok(None); };
         if current.captured.selection() != source.selection()
@@ -1075,7 +1073,7 @@ impl SqliteSourceState {
             configuration_inputs: owner.configuration_inputs().0, site: plan.id().to_owned(),
             watches: watches.watches().to_vec(), additional_sites: Vec::new(), observed_evaluators: Vec::new(),
         };
-        prepare_comptime_builder_inputs(source, current.builder, plan.target(), plan.profile(), output, observation, ready, deadline, tool_elapsed, evaluator_reused)
+        prepare_comptime_builder_inputs(source, current.builder, plan.target(), plan.profile(), output, observation, ready, deadline, tool_elapsed, false)
     }
 
     /// Execute only the distinct concrete tuples in the verified explicit

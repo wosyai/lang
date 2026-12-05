@@ -1502,17 +1502,18 @@ u32 different = solve(7, 13);
             assert_eq!(fs::read_dir(&stage).unwrap().count(), 0);
             assert!(!project.join("artifact").exists());
             // The two specializations are distinct retained members, not one
-            // row for the entire command. An exact hit must not add rows.
+            // row for the entire command. Repeating the same actual observations
+            // does not add rows or grant authority to skip the tools.
             assert_eq!(owner.retained_evidence_count().unwrap(), Some(2));
             let unchanged = client.prepare_selected_pair_ordinary_inputs(
                 &owner, &stage, &project.join("artifact"), wosy_cli::source_state::SelectedPairToolBudget {
                     watch_limits: wosy_project::packages::ComptimeWatchLimits::default(),
                     evaluator_ir_bytes: 1 << 20, evaluator_module_bytes: 1 << 20, timeout: None,
                 }, || false,
-            ).await.unwrap().expect("unchanged source and observations replay the retained members");
+            ).await.unwrap().expect("fresh tools over unchanged authored inputs");
             assert_eq!(unchanged.result_root(), selected.result_root());
             assert_eq!(unchanged.partition(), selected.partition());
-            assert!(unchanged.into_builder_inputs().4.evaluator_reused());
+            assert!(!unchanged.into_builder_inputs().4.evaluator_reused());
             assert_eq!(owner.retained_evidence_count().unwrap(), Some(2));
             let old_result = selected.result_root();
             let old_watches = &selected.inputs().manifest.comptime.as_ref().unwrap().watches;
@@ -1665,7 +1666,7 @@ u32 different = solve(7, 13);
     let signed = chosen();
     let warm = command("build");
     assert!(warm.status.success());
-    assert!(String::from_utf8_lossy(&warm.stderr).contains("reused compiler LLVM after reusing current comptime"));
+    assert!(String::from_utf8_lossy(&warm.stderr).contains("reused compiler LLVM after executing current comptime"));
     check("run");
     let refreshed = chosen();
     assert_ne!(signed.manifest_path(), refreshed.manifest_path());
@@ -1683,7 +1684,7 @@ u32 different = solve(7, 13);
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "known tool identity gap; requires clang, wasm-ld, python3 and wasmtime"]
+#[ignore = "requires clang, wasm-ld, python3 and wasmtime"]
 fn changed_configured_runner_cannot_replay_previous_comptime_terminal() {
     use std::process::Command;
     use wosy_project::SelectedArtifactGeneration;
@@ -1691,7 +1692,7 @@ fn changed_configured_runner_cannot_replay_previous_comptime_terminal() {
     let fixture = Scratch::new();
     let root = &fixture.0;
     let manifest = MANIFEST.replace("output = \"native\"", "output = \"wasm-wasip1\"")
-        .replace(r#""fixture-must-not-build""#, r#""python3", "ordinary_wasip1_pair.py", "artifact-build""#)
+        .replace(r#""fixture-must-not-build""#, r#""python3", "artifact_builder.py", "artifact-build""#)
         .replace(r#""fixture-must-not-run""#, r#""python3", "ordinary_wasip1_pair.py", "artifact-run""#)
         .replace("[targets.app.profiles.dev]", "[targets.app.profiles.dev]\ncomptime_builder = \"pair\"\ncomptime_runner = \"pair\"\nbuild_permissions = []\nbuild_mounts = []")
         + r#"
@@ -1699,7 +1700,7 @@ fn changed_configured_runner_cannot_replay_previous_comptime_terminal() {
 command = ["python3", "ordinary_wasip1_pair.py", "build"]
 toolchain_identity = "ordinary WASI fixture"
 [runners.pair]
-command = ["python3", "ordinary_wasip1_pair.py", "run"]
+command = ["python3", "configured_runner.py", "run"]
 [comptime.prepare]
 watch = ["watch.txt"]
 "#;
@@ -1717,8 +1718,17 @@ u32 different = solve(7, 13);
 %%end
 "#).unwrap();
     let script = include_str!("fixtures/ordinary_wasip1_pair.py");
-    let selected_tool = root.join("ordinary_wasip1_pair.py");
+    fs::write(root.join("ordinary_wasip1_pair.py"), script).unwrap();
+    let selected_tool = root.join("configured_runner.py");
     fs::write(&selected_tool, script).unwrap();
+    fs::write(root.join("artifact_builder.py"), r#"
+import os
+import sys
+
+with open("final-builder-calls", "ab") as log:
+    log.write(b"build\n")
+os.execv(sys.executable, [sys.executable, "ordinary_wasip1_pair.py", *sys.argv[1:]])
+"#).unwrap();
     let build = || Command::new(env!("CARGO_BIN_EXE_wosy"))
         .current_dir(root).env("WOSY_INCREMENTAL", "1").args(["build", "app"]).output().unwrap();
     for _ in 0..2 {
@@ -1728,6 +1738,7 @@ u32 different = solve(7, 13);
     let store = root.join(".wosy/artifacts/app/dev/main/incremental");
     let current = || SelectedArtifactGeneration::open(&store).unwrap().unwrap();
     let published = current();
+    assert_eq!(fs::read(root.join("final-builder-calls")).unwrap(), b"build\nbuild\n");
     // The selected command, declared watches and all WOSY source stay fixed.
     // Changing the actual selected runner must not publish an old terminal.
     let entry = "elif operation == \"run\":";
@@ -1739,6 +1750,7 @@ u32 different = solve(7, 13);
     assert!(!changed.status.success(), "stale evaluator terminal accepted: {stderr}");
     assert!(stderr.contains("changed configured runner executed") && stderr.contains("73"), "{stderr}");
     assert_eq!(current().manifest_path(), published.manifest_path());
+    assert_eq!(fs::read(root.join("final-builder-calls")).unwrap(), b"build\nbuild\n");
 }
 
 #[cfg(target_os = "linux")]
