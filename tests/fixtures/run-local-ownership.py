@@ -1,0 +1,206 @@
+"""Run public build/run regressions with a Linux wosy CLI, clang, wasm-ld and wasmtime on PATH."""
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+# Reuse the project's two-target LLVM builders and runners.
+PROJECT = Path(__file__).resolve().parent / "build/checked_access_release/project"
+TYPES = """
+struct Cell { u8 value; }
+struct Pair { Cell left; Cell right; }
+struct copy Point { u8 value; }
+"""
+
+# Each positive case runs with both values of its control-flow input.
+VALID = {
+    "scalar and opt-in struct copy": ("""
+        u8 value = 2;
+        u8 copy_value = value;
+        Point point = { .value = 3; };
+        Point copied = point;
+        value = 5;
+        point.value = 7;
+        value + copy_value + point.value + copied.value
+    """, 17, 17),
+    "whole move and replacement": ("""
+        Cell first = { .value = 2; };
+        Cell next = first;
+        first = { .value = 7; };
+        next.value + first.value
+    """, 9, 9),
+    "shared copies and last use": ("""
+        u8 value = 3;
+        *u8 a = &value;
+        *u8 b = a;
+        u8 observed = *a + *b;
+        value = 5;
+        observed + value
+    """, 11, 11),
+    "exclusive transfer and last use": ("""
+        u8 value = 3;
+        *!u8 first = &!value;
+        *!u8 next = first;
+        *next = 7;
+        u8 seen = *next;
+        value = 8;
+        value + seen
+    """, 15, 15),
+    "disjoint fields": ("""
+        Pair pair = { .left = { .value = 2; }; .right = { .value = 3; }; };
+        *u8 reader = &pair.left.value;
+        *!u8 writer = &!pair.right.value;
+        *writer = 7;
+        *reader + *writer
+    """, 9, 9),
+    "move in one branch and restore at join": ("""
+        Cell first = { .value = 2; };
+        Cell next = { .value = 3; };
+        if (flag) { next = first; };
+        first = { .value = 5; };
+        next.value + first.value
+    """, 7, 8),
+    "loan live in sibling only": ("""
+        u8 value = 2;
+        *u8 reader = &value;
+        u8 seen = 0;
+        if (flag) { value = 3; } else { seen = *reader; };
+        value = 5;
+        seen + value
+    """, 5, 7),
+    "joined exclusive reference": ("""
+        u8 left = 2;
+        u8 right = 3;
+        *!u8 writer = null;
+        if (flag) { writer = &!left; } else { writer = &!right; };
+        u8 seen = *writer;
+        left = 5;
+        right = 7;
+        left + right + seen
+    """, 14, 15),
+    "overwriting a reference kills its old loan": ("""
+        u8 left = 2;
+        u8 right = 3;
+        *u8 reader = &left;
+        reader = &right;
+        left = 5;
+        *reader + left
+    """, 8, 8),
+}
+
+# Each rejection has a single ownership violation. Artifact construction must
+# fail with an ownership diagnostic identifying the conflicting place or loan.
+INVALID = {
+    "read moved owner": """
+        Cell first = { .value = 1; };
+        Cell next = first;
+        next.value + first.value
+    """,
+    "borrow moved owner": """
+        Cell first = { .value = 1; };
+        Cell next = first;
+        *Cell observer = &first;
+        next.value
+    """,
+    "borrow moved field exclusively": """
+        Pair pair = { .left = { .value = 1; }; .right = { .value = 2; }; };
+        Cell saved = pair.left;
+        *!u8 observer = &!pair.left.value;
+        pair.right.value + saved.value
+    """,
+    "move with shared loan": """
+        Cell first = { .value = 1; };
+        *u8 observer = &first.value;
+        Cell next = first;
+        *observer + next.value
+    """,
+    "write during shared loan": """
+        u8 value = 1;
+        *u8 observer = &value;
+        value = 2;
+        *observer
+    """,
+    "read during exclusive loan": """
+        u8 value = 1;
+        *!u8 writer = &!value;
+        u8 seen = value;
+        *writer + seen
+    """,
+    "shared loan overlaps exclusive loan": """
+        u8 value = 1;
+        *u8 reader = &value;
+        *!u8 writer = &!value;
+        *reader + *writer
+    """,
+    "two exclusive loans": """
+        u8 value = 1;
+        *!u8 first = &!value;
+        *!u8 second = &!value;
+        *first + *second
+    """,
+    "reuse moved exclusive reference": """
+        u8 value = 1;
+        *!u8 first = &!value;
+        *!u8 next = first;
+        *first + *next
+    """,
+    "conditional move reaches join": """
+        Cell first = { .value = 1; };
+        if (flag) { Cell next = first; };
+        first.value
+    """,
+    "borrow after conditional move": """
+        Cell first = { .value = 1; };
+        if (flag) { Cell next = first; };
+        *Cell reader = &first;
+        1
+    """,
+    "joined loan may still access left": """
+        u8 left = 2;
+        u8 right = 3;
+        *u8 reader = null;
+        if (flag) { reader = &left; } else { reader = &right; };
+        left = 5;
+        *reader
+    """,
+}
+
+
+def check(cli, target, name, body, expected):
+    with tempfile.TemporaryDirectory(prefix="wosy-local-ownership-") as tmp:
+        project = Path(tmp)
+        shutil.copyfile(PROJECT / "wosy.toml", project / "wosy.toml")
+        shutil.copytree(PROJECT / "scripts", project / "scripts")
+        (project / "src").mkdir()
+        source = f"%%start\n{TYPES}\nu8(bool) inspect = fn(flag) {{\n{body}\n}};\n"
+        if expected is None:
+            source += "inspect(true);\n"
+        else:
+            first, second = expected
+            source += f"if (inspect(true) != {first} || inspect(false) != {second}) {{ core.system_panic(); }};\n"
+        (project / "src/main.w").write_text(source + "%%end\n")
+        build = subprocess.run([cli, "build", target], cwd=project, text=True, capture_output=True)
+        if expected is None:
+            ok = (build.returncode == 1 and "B0003" in build.stderr
+                  and "origin of conflicting place or loan" in build.stderr)
+        else:
+            ok = build.returncode == 0
+            if ok:
+                run = subprocess.run([cli, "run", target], cwd=project, text=True, capture_output=True)
+                if run.returncode:
+                    print(run.stdout, run.stderr, file=sys.stderr)
+                    ok = False
+        print(f"{'PASS' if ok else 'FAIL'} {target}: {name}", flush=True)
+        if not ok:
+            print(f"build exit {build.returncode}\n{build.stdout}{build.stderr}", file=sys.stderr)
+        return ok
+
+
+if __name__ == "__main__":
+    cli = str(Path(sys.argv[1]).resolve())
+    cases = [(name, body, (a, b)) for name, (body, a, b) in VALID.items()]
+    cases.extend((name, body, None) for name, body in INVALID.items())
+    results = [check(cli, target, *case) for target in ("host", "wasi") for case in cases]
+    print(f"{sum(results)}/{len(results)} passed")
+    sys.exit(0 if all(results) else 1)
