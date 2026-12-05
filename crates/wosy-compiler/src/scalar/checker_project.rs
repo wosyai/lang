@@ -4738,7 +4738,7 @@ enum PassiveLiteral<'a> {
 fn prepared_closed_float_initializer(
     syntax:&ScalarExpression,root:OccurrenceOrdinal,structure:&super::reference::OccurrenceStructure,ty:&ScalarType,
 )->Option<(ranked_float::Atom,usize)> {
-    prepared_float_initializer(syntax,root,structure,ty,None,|_,_|None,|_|None,|_|None,|_,_,_|None,|_,_,_|None)
+    prepared_float_initializer(syntax,root,structure,ty,None,|_,_,_|None,|_|None,|_|None,|_,_,_|None,|_,_,_|None)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -4752,7 +4752,7 @@ enum StartupLexicalValue { Float(ranked_float::Atom), Boolean(bool), Integer(Sca
 fn prepared_float_initializer(
     syntax:&ScalarExpression,root:OccurrenceOrdinal,structure:&super::reference::OccurrenceStructure,ty:&ScalarType,
     assignments:Option<&HashMap<(super::reference::BlockOrdinal,usize),super::control::AssignmentGroup>>,
-    read:impl Fn(&ScalarExpression,OccurrenceOrdinal)->Option<(ranked_float::Atom,usize)>,
+    read:impl Fn(&ScalarExpression,OccurrenceOrdinal,&ScalarType)->Option<(ranked_float::Atom,usize)>,
     lexical:impl Fn(OccurrenceOrdinal)->Option<(ByteSpan,ByteSpan)>,
     assigned_lexical:impl Fn(OccurrenceOrdinal)->Option<(ByteSpan,ByteSpan)>,
     select:impl Fn(OccurrenceOrdinal,OccurrenceOrdinal,&StartupLexicalValues)->Option<(super::reference::BlockOrdinal,bool)>,
@@ -4767,6 +4767,11 @@ fn prepared_float_initializer(
     let child=|parent,edge| match structure.edges.get(&(OccurrenceParent::Expression(parent),edge))? {
         OccurrenceNode::Expression(at)=>Some(*at),_=>None,
     };
+    let is_float = |ty: &ScalarType| matches!(ty, ScalarType::F32 | ScalarType::F64);
+    let is_local_type = |ty: &ScalarType| is_float(ty) || ty == &ScalarType::Bool || is_integer_type(ty);
+    let atom_matches = |value: ranked_float::Atom, ty: &ScalarType| matches!((value, ty),
+        (ranked_float::Atom::Single(_), ScalarType::F32) | (ranked_float::Atom::Double(_), ScalarType::F64));
+    if !is_float(ty) || structure.checked_types.expressions.get(&root) != Some(ty) { return None; }
     let mut tasks=vec![Task::Visit(syntax,root)];
     let mut locals=StartupLexicalValues::new();
     let mut values=Vec::<StartupLexicalValue>::new();
@@ -4780,13 +4785,16 @@ fn prepared_float_initializer(
                     values.push(evaluate_scalar(at,actual,&locals)?);
                     continue;
                 }
-                if actual!=ty {return None;}
-                if let Some(atom)=ranked_float::Atom::literal(syntax,ty) {values.push(StartupLexicalValue::Float(atom));continue;}
+                if !is_float(actual) {return None;}
+                if let Some(atom)=ranked_float::Atom::literal(syntax,actual) {values.push(StartupLexicalValue::Float(atom));continue;}
                 if let Some(identity)=lexical(at) {
-                    values.push(locals.get(&identity)?.clone());
+                    let StartupLexicalValue::Float(atom)=locals.get(&identity)? else { return None; };
+                    if !atom_matches(*atom,actual) {return None;}
+                    values.push(StartupLexicalValue::Float(*atom));
                     continue;
                 }
-                if let Some((atom,steps))=read(syntax,at) {
+                if let Some((atom,steps))=read(syntax,at,actual) {
+                    if !atom_matches(atom,actual) {return None;}
                     work=work.checked_add(steps)?;
                     values.push(StartupLexicalValue::Float(atom));
                     continue;
@@ -4826,7 +4834,7 @@ fn prepared_float_initializer(
                                     for (position,receiver) in receivers.iter().enumerate() {
                                         let span=if position==0 {authored.name_span}
                                             else {authored.receivers.get(position)?.name_span};
-                                        if receiver.position!=position || (receiver.ty!=*ty && receiver.ty!=ScalarType::Bool && !is_integer_type(&receiver.ty))
+                                        if receiver.position!=position || !is_local_type(&receiver.ty)
                                             || receiver.contextual_storage.is_some() || receiver.span!=span {return None;}
                                         let ordinal=if position==0 {outputs.primary} else {
                                             let super::control::BindingOutput::Evaluate {position:slot,expression}=
@@ -4835,6 +4843,7 @@ fn prepared_float_initializer(
                                                 {return None;}
                                             *expression
                                         };
+                                        if structure.checked_types.expressions.get(&ordinal)!=Some(&receiver.ty) {return None;}
                                         let super::ScalarBindingOutput::Evaluate(value)=authored.output_source(position)
                                             else {return None;};
                                         let identity=(block.span,receiver.span);
@@ -4860,7 +4869,8 @@ fn prepared_float_initializer(
                                         if !matches!(target.place,super::ScalarPlace::Name {..})
                                             || destination.position!=position || evaluation.position!=position
                                             || destination.target_span!=target.target_span
-                                            || !matches!(&destination.replacement,AssignmentReplacement::Resolved(t) if t==ty || *t==ScalarType::Bool || is_integer_type(t))
+                                            || !matches!(&destination.replacement, AssignmentReplacement::Resolved(t)
+                                                if is_local_type(t) && structure.checked_types.expressions.get(&evaluation.expression)==Some(t))
                                         {return None;}
                                         identities.push(assigned_lexical(destination.destination)?);
                                         statements.push(Task::Visit(&authored.values[position],evaluation.expression));
@@ -4909,7 +4919,7 @@ fn prepared_float_initializer(
             }
         }
     }
-    match values.as_slice() { [StartupLexicalValue::Float(value)]=>Some((*value,work)),_=>None }
+    match values.as_slice() { [StartupLexicalValue::Float(value)] if atom_matches(*value,ty)=>Some((*value,work)),_=>None }
 }
 
 #[cfg(feature = "internal-checker")]
@@ -4938,7 +4948,7 @@ fn initialized_float_expression(
     topology:&ModuleInitializationTopology,source:&SourceIdentity,expression:&ScalarExpression,at:OccurrenceOrdinal,
     storage:&HashMap<ByteSpan,InitializerValue<'_>>,generation:usize,ty:&ScalarType,reads:QualifiedStartupReads<'_,'_>,
 )->Option<(ranked_float::Atom,usize)> {
-    prepared_float_initializer(expression,at,&topology.structure,ty,Some(&topology.assignments),|syntax,at| {
+    prepared_float_initializer(expression,at,&topology.structure,ty,Some(&topology.assignments),|syntax,at,ty| {
         match syntax {
             ScalarExpression::Name { .. } => {
                 let InitializationName::Storage(InitializationStorage::Module(span))=topology.identities.names.get(&at)?

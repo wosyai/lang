@@ -6609,3 +6609,11 @@ fn startup_integer_comparison_uses_each_qualified_source_identity() {
         }
     }
 }
+
+#[test]
+fn startup_mixed_float_widths_preserve_each_lexical_rounding_rule() {
+    check_startup_selected_lexical_pair(
+        "f32 quantized=1.00000001; f64 precise=1.00000001; \
+         f64 q=if (quantized==1.0 && precise!=1.0 && seed>0.0) { -2.0 } else { 2.0 }; f64 r=0.0;",
+    );
+}
