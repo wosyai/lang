@@ -2121,6 +2121,40 @@ fn hypothetical_call_reads_current_callable_without_changing_its_prior_copy() {
 }
 
 #[test]
+fn actual_startup_calls_the_live_typed_callable_after_reassignment() {
+    let source = r#"%%start
+        i32(i32) inc=fn(input){input+1};
+        i32(i32) dec=fn(input){input-1};
+        i32(i32) selected=inc;
+        i32 before=selected(4);
+        selected=dec;
+        i32 after=selected(4);
+        core.require(before==5,{.stdout="";.stderr="original call";.code=61;.files=[];});
+        PREDICATE
+    %%end"#;
+    for layout in ["native","wasm-wasip1"] {
+        for (condition,status) in [("after==3",0),("after==5",62)] {
+            let project=Fixture::new();
+            let terminal=require("reassigned real call",62,"selected-actual.txt");
+            project.package("",layout,"dev","",&source.replace("PREDICATE",&terminal.replacen("false",condition,1)));
+            for scope in ["--main-flow-only","--declared-package"] {
+                for budget in ["--max-errors=1","--all-errors"] {
+                    let result=project.run(&[scope,budget]);
+                    if status==0 {
+                        assert_terminal(&result,0,b"",b"");
+                        assert!(!project.output().exists());
+                    } else {
+                        assert_terminal(&result,62,b"reassigned real call",b"[reassigned real call]");
+                        assert_eq!(fs::read(project.output().join("selected-actual.txt")).unwrap(),b"reassigned real call");
+                        project.clear();
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn check_cap_process_preserves_exact_values_beyond_former_passive_nesting_ceiling() {
     let layers = 20;
     let ty = format!("f32{}", "[1]".repeat(layers));

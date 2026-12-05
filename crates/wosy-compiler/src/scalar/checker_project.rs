@@ -3507,7 +3507,8 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
         } else {
             None
         }
-    }, collection, None, #[cfg(feature = "internal-checker")] proof_site)? {
+    }, collection, None, #[cfg(feature = "internal-checker")] proof_site,
+        #[cfg(feature = "internal-checker")] Some((source,storage)))? {
         ActualCallResult::Unit => Ok(InitializerStep::Continue),
         ActualCallResult::EmptyUnit if COLLECT => Ok(InitializerStep::Empty),
         _ => Err(ProjectCheck::Unsupported),
@@ -3887,6 +3888,7 @@ fn run_scalar_initializer_call(
         collection, binding_expression,
         #[cfg(feature = "internal-checker")]
         proof_site,
+        #[cfg(feature = "internal-checker")] Some((source,storage)),
     )
 }
 
@@ -3900,16 +3902,33 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
     collection: Option<(&SourceIdentity, OrderedCallCollection<'_, '_>)>,
     #[cfg_attr(not(feature = "internal-checker"), allow(unused_variables))] binding_expression: Option<&'a ScalarExpression>,
     #[cfg(feature = "internal-checker")] proof_site: Option<InitializerProofSite<'_>>,
+    #[cfg(feature = "internal-checker")] initialized_callables: Option<(&SourceIdentity,&HashMap<ByteSpan,InitializerValue<'_>>)>,
 ) -> Result<ActualCallResult, ProjectCheck> {
-    let Some(ModuleInitializationCallTarget::Direct {
-        declaration,
-        concrete: ConcreteCallSelection::Declaration,
-    }) = topology.call_targets.get(&occurrence) else {
-        return Err(ProjectCheck::Unsupported);
-    };
     let signature = topology.checked_call_signatures.get(&occurrence).ok_or(ProjectCheck::MissingRootOccurrences)?;
+    let (declaration,selected) = match topology.call_targets.get(&occurrence) {
+        Some(ModuleInitializationCallTarget::Direct {
+            declaration,
+            concrete: ConcreteCallSelection::Declaration,
+        }) => (declaration,None),
+        #[cfg(feature = "internal-checker")]
+        Some(ModuleInitializationCallTarget::CallableBinding(cell)) => {
+            let (source,storage) = initialized_callables.ok_or(ProjectCheck::MissingRootOccurrences)?;
+            if source != &cell.source || signature.overload.is_some() || signature.overload_origin.is_some() {
+                return Err(ProjectCheck::MissingRootOccurrences);
+            }
+            let Some(InitializerValue::Callable(value))=storage.get(&cell.range) else {
+                return Err(ProjectCheck::MissingRootOccurrences);
+            };
+            let ScalarType::Callable { parameters,outputs }=value.ty else { return Err(ProjectCheck::MissingRootOccurrences); };
+            if *parameters != signature.parameters || !outputs.outputs.iter().map(|output|&output.ty).eq(signature.outputs.outputs.iter().map(|output|&output.ty)) {
+                return Err(ProjectCheck::MissingRootOccurrences);
+            }
+            (&value.declaration,Some(value.target))
+        }
+        _ => return Err(ProjectCheck::Unsupported),
+    };
     #[cfg(feature = "internal-checker")]
-    if *expected == ScalarType::Unit && pair_receivers.is_none() && proof_site.is_none() {
+    if selected.is_none() && *expected == ScalarType::Unit && pair_receivers.is_none() && proof_site.is_none() {
         if let Some((forwarder,value)) =
             actual.exact_startup_callable_forwarder(topology, occurrence, declaration, signature, &initialized_argument)
         {
@@ -4051,7 +4070,7 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
     };
     actual.run(
         &topology.structure, occurrence, signature, arguments, &declaration.source, declaration.range,
-        expected, pair_receivers, module_bool_initializer, collection, #[cfg(feature = "internal-checker")] proof_site,
+        expected, pair_receivers, module_bool_initializer, collection, selected, #[cfg(feature = "internal-checker")] proof_site,
     )
 }
 
@@ -7402,9 +7421,15 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         pair_receivers: Option<&[BindingReceiverSlot]>,
         module_bool_initializer: bool,
         collection: Option<(&SourceIdentity, OrderedCallCollection<'_, '_>)>,
+        selected: Option<(usize,usize)>,
         #[cfg(feature = "internal-checker")] mut proof_site: Option<InitializerProofSite<'_>>,
     ) -> Result<ActualCallResult, ProjectCheck> {
-        let (target, owner, function, body) = self.validated_direct_body(structure, call, target_source, target_span)?;
+        // A cell-call has only the observed callable identity, not an alternate
+        // static target. Verify its original source before entering the frame.
+        let (target, owner, function, body) = match selected {
+            Some(target) => self.validated_prepared_body(target,target_source,target_span),
+            None => self.validated_direct_body(structure, call, target_source, target_span),
+        }?;
         #[cfg(feature = "internal-checker")]
         let (startup_named, startup_plain_scalar, startup_ranked, startup_cited, startup_wide_rank, plain_unit_root) = if let Some((caller, ordered)) = collection.filter(|(_, ordered)| ordered.failures.borrow().startup_search.is_some()) {
             let effects = ordered.failures.borrow();
@@ -44654,7 +44679,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
             let mut failures = OrderedFailures::default();
             let sink = RefCell::new(&mut failures);
             let result = run_initializer_call(topology, &mut actual, occurrence, &ScalarType::Bool, None, |_, _| None,
-                Some((caller, OrderedCallCollection::new(&sink, Some(&visits)))), None, None);
+                Some((caller, OrderedCallCollection::new(&sink, Some(&visits)))), None, None, None);
             assert!(matches!(result, Err(ProjectCheck::Unsupported)));
             assert!(sink.borrow().records.is_empty());
         }
@@ -44739,7 +44764,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
             let mut failures = OrderedFailures::default();
             let sink = RefCell::new(&mut failures);
             let result = run_initializer_call(topology, &mut actual, occurrence, &ScalarType::I8, None, |_, _| None,
-                Some((caller, OrderedCallCollection::new(&sink, Some(&visits)))), None, None);
+                Some((caller, OrderedCallCollection::new(&sink, Some(&visits)))), None, None, None);
             assert!(matches!(result, Err(ProjectCheck::Unsupported)));
             assert!(sink.borrow().records.is_empty());
             assert!(actual.active.is_empty());
