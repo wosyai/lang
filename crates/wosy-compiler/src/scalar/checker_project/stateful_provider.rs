@@ -182,6 +182,12 @@ fn requirement_condition(body:&FunctionCallSites,at:OccurrenceOrdinal) -> Option
         } else if let Some((left,_,right))=st.projected_f32_comparisons.get(&at).or_else(||st.projected_f32_math.get(&at)) {
             if !matches!(ty,ScalarType::Bool|ScalarType::F32) { return None; }
             pending.extend([*right,*left]);
+        } else if let Some((left,_,right))=st.observed_f64_binary.get(&at) {
+            if !matches!(ty,ScalarType::Bool|ScalarType::F64) { return None; }
+            pending.extend([*right,*left]);
+        } else if let Some(leaf)=st.observed_f64_negations.get(&at) {
+            if *ty!=ScalarType::F64 { return None; }
+            pending.push(*leaf);
         } else if let Some(leaf)=st.observed_f32_negations.get(&at) {
             if *ty!=ScalarType::F32 { return None; }
             pending.push(*leaf);
@@ -189,10 +195,12 @@ fn requirement_condition(body:&FunctionCallSites,at:OccurrenceOrdinal) -> Option
             if *ty!=ScalarType::Bool { return None; }
             pending.push(*leaf);
         } else if let Some(identity)=body.prepared_plain_name(at) {
-            if !matches!(ty,ScalarType::Bool|ScalarType::F32) && !is_integer_type(ty) { return None; }
+            if !matches!(ty,ScalarType::Bool|ScalarType::F32|ScalarType::F64) && !is_integer_type(ty) { return None; }
             module_state |= matches!(identity,PlainNameIdentity::ModuleValue(_));
         } else if st.projected_f32_literals.contains_key(&at) {
             if *ty!=ScalarType::F32 { return None; }
+        } else if st.observed_f64_literals.contains_key(&at) {
+            if *ty!=ScalarType::F64 { return None; }
         } else if st.prepared_range_literals.contains_key(&at) || st.observed_bool_literals.contains_key(&at) {
             if *ty!=ScalarType::Bool && !is_integer_type(ty) { return None; }
         } else if let Some(OccurrenceNode::Place(place))=st.edges.get(&(OccurrenceParent::Expression(at),OccurrenceEdge::ExpressionPlace)) {

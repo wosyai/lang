@@ -24652,6 +24652,51 @@ unit(i32,f32) frame = fn(mail_status,wreck_alpha) {
 
     #[cfg(feature = "internal-checker")]
     #[test]
+    fn startup_float_provider_preserves_width_and_original_require_effect() {
+        let app = source("src/main.w", "observed-float-input-width");
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            for (ty, value, refuted) in [
+                ("f32", ObservedExactValue::F32(super::super::checker_flow::projected_f32::ExactF32(1.0f32.to_bits())), false),
+                ("f64", ObservedExactValue::F64(1.0f64.to_bits()), true),
+            ] {
+                let text = format!(r#"%%start
+                    unit({ty}) observe=fn(input) {{
+                        core.require(input+0.000000059604644775390625 == 1.0,
+                            {{ .stdout=""; .stderr="width"; .code=65; .files=[]; }});
+                    }};
+                %%end"#);
+                let prepared=prepare_checker_project(vec![(declarations(&app,&text),Vec::new())],
+                    vec![app.clone()],ScalarPreparationInputs { target_layout }).unwrap();
+                let (project,calls)=prepared.parts();
+                let index=project.modules[0].items.iter().position(|item|
+                    matches!(item,ScalarItem::Function(f) if f.name=="observe")).unwrap();
+                let target=(0,index);
+                let body=calls.function_body(0,index,None).unwrap();
+                assert!(stateful_provider::has_supported_observed_requirements(body,|indexed,module_state| !indexed && !module_state));
+                let mut state=super::super::checker_flow::ProjectedStorage::default();
+                let mut dispatch=stateful_provider::Dispatch::default();
+                dispatch.collect_completed_refutations();
+                let reached=std::cell::Cell::new(false);
+                let (returned,complete,_,first)=stateful_provider::run(project,calls,target,
+                    vec![value],&mut state,true,&mut dispatch,&HashMap::new(),&[InitializationVisit::Started],
+                    false,&reached,|_,_,_|None,|_,_,_|None).expect("the actual float activation returns");
+                assert!(returned.is_none() && first.is_none() && complete.is_some() && reached.get());
+                assert!(dispatch.take_stop().is_none());
+                let failures=dispatch.take_completed_refutations();
+                if refuted {
+                    let [failure]=failures.as_slice() else { panic!("single actual F64 refutation"); };
+                    assert_eq!(failure.target,target);
+                    assert_eq!(body.occurrences[failure.site.0].span.start as usize,text.find("core.require").unwrap());
+                } else {
+                    assert!(failures.is_empty());
+                }
+                assert_eq!(state,super::super::checker_flow::ProjectedStorage::default());
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
     fn completed_ranked_scalar_retains_distinct_false_requirements_in_order() {
         use super::super::checker_flow::ProjectedStorage;
         let app = source("src/main.w", "completed-ranked-scalar-refutations");
