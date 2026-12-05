@@ -197,6 +197,18 @@ impl StartUpSearch {
         self.select(FailurePath { steps: self.prefix.clone(), directive })
     }
 
+    pub(super) fn admit_observed_startup_call(
+        &mut self, call: &SourceSpan, history: Rc<super::ordered_float_prefix::ObservedTrace>,
+        directive: SourceSpan,
+    ) -> Option<Admission> {
+        let cost = self.prefix.len().checked_add(history.physical_cost)?.checked_add(2)?;
+        super::super::checker_flow::charge_call_work(&mut self.work, cost)?;
+        let mut steps = self.prefix.clone();
+        steps.push(PathStep::Call(call.clone()));
+        steps.push(PathStep::ObservedPrefix(history));
+        self.select(FailurePath {steps, directive})
+    }
+
     pub(super) fn admit_concrete_initializer(&mut self, call:&SourceSpan, position:usize,
         directive:SourceSpan) -> Option<Admission> {
         super::super::checker_flow::charge_call_work(&mut self.work,self.prefix.len().checked_add(1)?)?;

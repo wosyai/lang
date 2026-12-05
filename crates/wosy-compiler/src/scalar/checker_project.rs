@@ -2753,6 +2753,13 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     }
                 }
             }
+            if COLLECT && try_closed_float_startup_arguments(
+                module, step.item, actual, topology, *expression, storage, frame.passive_generation,
+                QualifiedStartupReads { aliases: &frame.completed_qualifiers, storage: projected_storage, live: None },
+                visits, failures,
+            )? {
+                continue;
+            }
             if COLLECT && try_observed_projected_storage_call(actual, topology, source, *expression,
                 visits, projected_storage, storage, completed_arrays, ordinals, failures)? {
                 projected_storage.settle(|declaration, index, observed| {
@@ -3029,6 +3036,119 @@ fn try_indexed_f64_initializer(
     *storage = next;
     actual.note_reached(target);
     Ok(bits)
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_observed_float_unit_frame(body: &FunctionCallSites) -> bool {
+    body.checker_returns_unit()
+        && !body.boundary.parameters.is_empty()
+        && body.boundary.parameters.iter().all(|parameter| matches!(parameter.ty, ScalarType::F32 | ScalarType::F64))
+        && body.structure.module_storage_uses.is_empty()
+        && body.callable_escapes.is_empty() && body.call_occurrences.is_empty()
+        && body.assignments.is_empty() && body.allocation_length_calls.is_empty()
+        && body.structure.blocks.iter().all(|block| !block.unsafe_context)
+        && stateful_provider::has_supported_observed_requirements(body, |indexed, module_state| !indexed && !module_state)
+}
+
+#[cfg(feature = "internal-checker")]
+fn try_closed_float_startup_arguments(
+    module: &ScalarModule, item: usize, actual: &mut CheckedCalls<'_, impl ActualIntegerObserver>,
+    topology: &ModuleInitializationTopology, site: OccurrenceOrdinal,
+    initialized: &HashMap<ByteSpan, InitializerValue<'_>>, generation: usize,
+    reads: QualifiedStartupReads<'_, '_>, visits: &[InitializationVisit],
+    failures: &mut Option<&mut OrderedFailures>,
+) -> Result<bool, ProjectCheck> {
+    use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent};
+    use failure_search::{Admission, PathStep};
+    let source = &module.source;
+    if !actual.permits_authored_startup_scalars() { return Ok(false); }
+    let Some(signature) = topology.checked_call_signatures.get(&site) else { return Ok(false); };
+    if signature.parameters.is_empty()
+        || !signature.parameters.iter().all(|ty| matches!(ty, ScalarType::F32 | ScalarType::F64))
+        || !matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit)
+    { return Ok(false); }
+    let Some(ModuleInitializationCallTarget::Direct { declaration, concrete: ConcreteCallSelection::Declaration }) =
+        topology.call_targets.get(&site) else { return Ok(false); };
+    if &declaration.source != source { return Ok(false); }
+    let (target, _, _, body) = actual.validated_direct_body(&topology.structure, site, source, declaration.range)?;
+    if !closed_observed_float_unit_frame(body) { return Ok(false); }
+    if visits.get(target.0) != Some(&InitializationVisit::Started) { return Err(ProjectCheck::MissingRootOccurrences); }
+    let Some(ScalarItem::Executable(super::ScalarBlockItem::Expression(expression @ ScalarExpression::Call { arguments, .. }))) =
+        module.items.get(item) else { return Err(ProjectCheck::MissingRootOccurrences); };
+    let location = topology.occurrences.get(site.0).ok_or(ProjectCheck::MissingRootOccurrences)?;
+    if location.span != super::typecheck::expression_span(expression) || arguments.len() != signature.parameters.len() {
+        return Err(ProjectCheck::MissingRootOccurrences);
+    }
+    let effects = failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?;
+    let mut exact = Vec::with_capacity(arguments.len());
+    for (position, (argument, ty)) in arguments.iter().zip(&signature.parameters).enumerate() {
+        let Some(OccurrenceNode::Expression(at)) = topology.structure.edges.get(&(
+            OccurrenceParent::Expression(site), OccurrenceEdge::CallArgument(position),
+        )) else { return Err(ProjectCheck::MissingRootOccurrences); };
+        if topology.structure.checked_types.expressions.get(at) != Some(ty)
+            || topology.occurrences.get(at.0).map(|metadata| metadata.span) != Some(super::typecheck::expression_span(argument)) {
+            return Err(ProjectCheck::MissingRootOccurrences);
+        }
+        let (atom, work) = initialized_float_expression(
+            topology, source, argument, *at, initialized, generation, ty, reads,
+        ).ok_or(ProjectCheck::Unsupported)?;
+        let value = match atom {
+            ranked_float::Atom::Single(bits) => ObservedExactValue::F32(
+                super::checker_flow::projected_f32::ExactF32::checked_bits(bits).ok_or(ProjectCheck::Unsupported)?),
+            ranked_float::Atom::Double(bits) => ObservedExactValue::F64(bits),
+        };
+        if &value.ty() != ty { return Err(ProjectCheck::MissingRootOccurrences); }
+        super::checker_flow::charge_call_work(&mut effects.passive_literal_work, work)
+            .ok_or(ProjectCheck::Unsupported)?;
+        exact.push(value);
+    }
+    let mut dispatch = stateful_provider::Dispatch::default();
+    let can_cut = effects.startup_search.as_ref().is_some_and(|search| {
+        let search = search.borrow();
+        search.remaining() == 1 && !search.proof_only_continuation() && !search.pending_named_startup_observation()
+    });
+    if !can_cut { dispatch.collect_completed_refutations(); }
+    // This frame has no captures or writes. Only its externally evaluated,
+    // correctly rounded input atoms may enter the observed machine.
+    let mut state = super::checker_flow::ProjectedStorage::default();
+    let reached = std::cell::Cell::new(false);
+    let (None, completed, work, open) = stateful_provider::run(
+        actual.project, actual.calls, target, exact, &mut state, true, &mut dispatch,
+        &HashMap::new(), visits, can_cut, &reached, |_,_,_| None, |_,_,_| None,
+    ).ok_or(ProjectCheck::Unsupported)? else { return Err(ProjectCheck::MissingRootOccurrences); };
+    if dispatch.take_stop().is_some() { return Err(ProjectCheck::Unsupported); }
+    super::checker_flow::charge_call_work(&mut effects.passive_literal_work, work).ok_or(ProjectCheck::Unsupported)?;
+    actual.note_reached(target);
+    actual.had_obligations |= reached.get();
+    let call = wosy_syntax::SourceSpan::new(source.clone(), location.span);
+    let open_activation = open.is_some();
+    let reports = open.into_iter().chain(dispatch.take_completed_refutations());
+    for report in reports {
+        if report.target != target { return Err(ProjectCheck::MissingRootOccurrences); }
+        let directive = body.structure.checker_directives.get(&report.site).ok_or(ProjectCheck::MissingRootOccurrences)?;
+        let at = body.occurrences.get(report.site.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
+        let stop = if let Some(search) = &effects.startup_search {
+            let mut search = search.borrow_mut();
+            match search.admit_observed_startup_call(
+                &call, Rc::new(report.history), wosy_syntax::SourceSpan::new(source.clone(), at),
+            ).ok_or(ProjectCheck::Unsupported)? {
+                Admission::Duplicate => continue,
+                Admission::Selected => false,
+                Admission::SelectedAndStop => search.cannot_continue(),
+            }
+        } else { false };
+        effects.push(source, directive, at, IntegerInputs::closed(), Vec::new(), Vec::new());
+        if stop { return Err(ProjectCheck::StartupAuthoredLimitReached); }
+    }
+    if open_activation { return Err(ProjectCheck::MissingRootOccurrences); }
+    let complete = completed.ok_or(ProjectCheck::MissingRootOccurrences)?;
+    if let Some(search) = &effects.startup_search {
+        let mut search = search.borrow_mut();
+        search.append(PathStep::Call(call.clone())).ok_or(ProjectCheck::Unsupported)?;
+        search.append(PathStep::ObservedPrefix(Rc::new(complete))).ok_or(ProjectCheck::Unsupported)?;
+        search.append(PathStep::Return(call)).ok_or(ProjectCheck::Unsupported)?;
+    }
+    Ok(true)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -15325,7 +15445,8 @@ fn plan_closed_authored_roots(
             }
             let retain_for_actual_order = allow_startup_scalars
                 && (pure_exact_unit_graph(project,calls,(module,item)).is_some()
-                    || closed_actual_unit_with_scalar_history_frame(body));
+                    || closed_actual_unit_with_scalar_history_frame(body)
+                    || closed_observed_float_unit_frame(body));
             if retain_for_actual_order {
                 // Retain exact Unit history roots in declared order even when
                 // their bound scalar calls preclude a finite symbolic history
