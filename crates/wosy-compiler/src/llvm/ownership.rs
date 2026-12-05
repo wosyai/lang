@@ -820,6 +820,29 @@ pub(super) fn transfer_runtime_array_argument<'ctx, 'module>(
     Ok(())
 }
 
+pub(super) fn transfer_contextual_runtime_array_output<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    block: &ScalarBlock,
+    expression: &ScalarExpression,
+    project: Option<ProjectCallScope<'_>>,
+) -> Result<(), String> {
+    transfer_runtime_array_argument(context, state, expression, project)?;
+    if let ScalarExpression::Name { name, .. } = expression {
+        let locally_declared = block.items.iter().any(|item| match item {
+            ScalarBlockItem::LocalBinding(binding) =>
+                binding_receivers(binding).iter().any(|(receiver, _)| receiver == name),
+            _ => false,
+        });
+        if locally_declared && state.runtime_array_owners.contains_key(name) {
+            // There is no following path within this scope. Outer owners must
+            // retain their cleanup and use the actual moved receipt at the join.
+            state.runtime_array_owners.insert(name.clone(), false);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn transfer_runtime_array_return(
     state: &mut EmitState<'_, '_>,
     block: &ScalarBlock,

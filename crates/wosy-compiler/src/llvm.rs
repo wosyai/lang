@@ -3431,7 +3431,11 @@ fn emit_final_outputs<'ctx, 'module>(
         // The authenticated inline result captures bytes, not a backing owner.
         // Keep local array cleanup live until finish_block_return takes the value.
         if !inline {
-            transfer_runtime_array_return(state, block, expression, &output.ty);
+            if matches!(ty, ScalarType::RuntimeArray { .. }) {
+                ownership::transfer_contextual_runtime_array_output(context, state, block, expression, None)?;
+            } else {
+                transfer_runtime_array_return(state, block, expression, &output.ty);
+            }
         }
         transfer_automatic_return_result(state, expression);
         return Ok(value);
@@ -3557,7 +3561,11 @@ fn emit_project_final_outputs<'ctx, 'module>(
         // The authenticated inline result captures bytes, not a backing owner.
         // Keep local array cleanup live until finish_block_return takes the value.
         if !inline {
-            transfer_runtime_array_return(state, block, expression, &output.ty);
+            if matches!(ty, ScalarType::RuntimeArray { .. }) {
+                ownership::transfer_contextual_runtime_array_output(context, state, block, expression, Some(ProjectCallScope { module, modules }))?;
+            } else {
+                transfer_runtime_array_return(state, block, expression, &output.ty);
+            }
         }
         transfer_automatic_return_result(state, expression);
         return Ok(value);
