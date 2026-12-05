@@ -2197,7 +2197,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
             } else { None };
             #[cfg(feature = "internal-checker")]
             let observed_scalar_getter = passive_receiver.filter(|receiver|
-                (is_integer_type(&receiver.ty) || receiver.ty == ScalarType::Bool)
+                (is_integer_type(&receiver.ty) || matches!(receiver.ty,ScalarType::Bool|ScalarType::F32|ScalarType::F64))
                     && matches!(&binding.value, ScalarExpression::Call { receiver: Some(_), arguments, .. }
                         if arguments.is_empty())
                     && actual.initializer_proof_site(topology,source,outputs.primary,failures.as_deref()).is_none())
@@ -2302,7 +2302,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
             let observed_f64_return = if let (Some(receiver), ScalarExpression::Call { arguments, .. }) =
                 (passive_receiver, &binding.value)
             {
-                if receiver.ty == ScalarType::F64 && passive_float.is_none() {
+                if receiver.ty == ScalarType::F64 && passive_float.is_none() && observed_scalar_getter.is_none() {
                     Some(try_indexed_f64_initializer(actual, topology, source, outputs.primary, arguments, visits,
                         storage, projected_storage, failures, frame.passive_generation)?)
                 } else { None }
@@ -2519,6 +2519,8 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     match value {
                         ObservedExactValue::Integer(_,value) => InitializerValue::Integer {ty,value:Cow::Owned(value)},
                         ObservedExactValue::Boolean(value) => InitializerValue::Boolean(value),
+                        ObservedExactValue::F32(value) => InitializerValue::PassiveFloat { _atom:ranked_float::Atom::Single(value.0) },
+                        ObservedExactValue::F64(value) => InitializerValue::PassiveFloat { _atom:ranked_float::Atom::Double(value) },
                         _ => return Err(ProjectCheck::Unsupported),
                     }
                 },
@@ -2810,7 +2812,8 @@ impl<'a> PreparedScalarGetter<'a> {
                 != Some(&OccurrenceNode::Expression(at))
         { return None; }
         let negated = if *ty == ScalarType::Bool { body.structure.observed_bool_negations.get(&at).copied() }
-            else if is_integer_type(ty) { None } else { return None; };
+            else if is_integer_type(ty) || matches!(ty,ScalarType::F32|ScalarType::F64) { None }
+            else { return None; };
         let place = negated.unwrap_or(at);
         if body.structure.checked_types.expressions.get(&place)? != ty { return None; }
         let PlainNameIdentity::ModuleValue(declaration) = body.prepared_plain_name(place)? else { return None; };

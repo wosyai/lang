@@ -2502,13 +2502,16 @@ fn qualified_float_state_reads_both_exact_widths_after_actual_replacement() {
     let check_unconditional=require("last",43,"last.txt");
     for layout in ["native","wasm-wasip1"] {
         for ty in ["f32","f64"] {
-            for value in ["0.25 + 0.5","0.5 + 0.5"] {
+            for (getter, value) in [
+                (false,"0.25 + 0.5"),(false,"0.5 + 0.5"),(true,"0.25 + 0.5"),(true,"0.5 + 0.5"),
+            ] {
+                let cell=if getter { "read()" } else { "value" };
                 let app=format!(r#"%%start
                     first=namespace foreign "source.w";
-                    {ty} old=first.value;
+                    {ty} old=first.{cell};
                     first.value = {value};
                     second=namespace foreign "source.w";
-                    {ty} current=second.value;
+                    {ty} current=second.{cell};
                     {check_old}
                     {check_current}
                     {check_unconditional}
@@ -2517,7 +2520,9 @@ fn qualified_float_state_reads_both_exact_widths_after_actual_replacement() {
                 let project=Fixture::new();
                 project.package("",layout,"dev","[dependencies.foreign]\npath = \"foreign\"",&app);
                 project.package("foreign",layout,"dev","","%%start\n%%end");
-                fs::write(project.0.join("foreign/src/source.w"),format!("%%start {ty} value=0.25; %%end")).unwrap();
+                let provider=if getter { format!("%%start {ty} value=0.25; {ty}() read=fn{{value}}; %%end") }
+                    else { format!("%%start {ty} value=0.25; %%end") };
+                fs::write(project.0.join("foreign/src/source.w"),provider).unwrap();
                 for scope in ["--main-flow-only","--declared-package"] {
                     for (budget,all) in [("--max-errors=1",false),("--all-errors",true)] {
                         let observed=project.run(&[scope,budget]);
