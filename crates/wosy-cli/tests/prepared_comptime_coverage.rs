@@ -2656,10 +2656,10 @@ fn imported_comptime_capture_tracks_initialization_through_a_distinct_alias() {
             let alpha = fixture.0.join("alpha");
             let manifest = alpha.join("wosy.toml");
             fs::write(&manifest, fs::read_to_string(&manifest).unwrap()
-                + "
+                + r#"
 [dependencies.beta]
 path = "../beta"
-").unwrap();
+"#).unwrap();
             fs::write(alpha.join("src/library.w"),
                 r#"%%start
 child = namespace beta "library.w";
