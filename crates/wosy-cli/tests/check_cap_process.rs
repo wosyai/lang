@@ -1993,7 +1993,7 @@ fn check_cap_process_uses_the_reached_atoms_of_large_startup_predicates() {
             ("false || identity(seed)", 0, false),
             ("true || identity(seed)", 0, true),
             ("false && identity(seed)", 13, true),
-            ("false || identity(seed)", 2, true),
+            ("false || identity(seed)", 0, true),
         ] {
             fs::write(project.0.join("src/main.w"), program(last, bind)).unwrap();
             for scope in ["--main-flow-only", "--declared-package"] {

@@ -52,6 +52,7 @@ pub(super) enum InitializerPredicate {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum InitializerLogic {
     Opaque,
+    ActualCall,
     HypotheticalCall {
         declaration: wosy_syntax::SourceSpan,
         target: (usize, usize),

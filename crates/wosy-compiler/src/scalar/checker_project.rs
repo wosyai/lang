@@ -2207,12 +2207,19 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 prepared_passive_enum_tag(topology, outputs.primary, expected).map(|tag| (expected, tag))
             });
             #[cfg(feature = "internal-checker")]
-            let passive_boolean = passive_receiver
+            let (passive_boolean, boolean_called) = if let Some(predicate) = passive_receiver
                 .filter(|receiver| receiver.ty == ScalarType::Bool
                     && actual.permits_authored_startup_scalars()
                     && structure.checked_types.expressions.get(&outputs.primary) == Some(&ScalarType::Bool))
                 .and_then(|_| topology.initializer_predicates.get(&outputs.primary))
-                .and_then(|predicate| evaluate_initializer_predicate(predicate, storage, true));
+            {
+                if let Some(nodes) = actual_initializer_logic(predicate) {
+                    let (value,called) = run_actual_initializer_logic(topology,actual,source,
+                        outputs.primary,nodes,storage,failures,visits)?;
+                    let Some(value) = value else { return Ok(StartupLane::Empty); };
+                    (Some(value),called)
+                } else { (evaluate_initializer_predicate(predicate,storage,true),false) }
+            } else { (None,false) };
             #[cfg(feature = "internal-checker")]
             let passive_scalar = passive_integer.is_some() || passive_float.is_some() || passive_enum.is_some()
                 || passive_boolean.is_some() || passive_receiver.is_some_and(|receiver| matches!((&receiver.ty, &binding.value),
@@ -2256,7 +2263,8 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 } else { None }
             } else { None };
             #[cfg(feature = "internal-checker")]
-            if !passive_literal && !passive_scalar && observed_f64_return.is_none() && passive_return.is_none() && passive_import.is_none() {
+            if boolean_called || (!passive_literal && !passive_scalar && observed_f64_return.is_none()
+                && passive_return.is_none() && passive_import.is_none()) {
                 frame.passive_generation = generation + 1;
                 // Namespace completion alone does not guarantee a value is
                 // unchanged across a later executable initializer.
@@ -3561,6 +3569,12 @@ fn reached_startup_condition(
         return Err(ProjectCheck::Unsupported);
     }
     if let Some(predicate) = topology.initializer_predicates.get(&condition) {
+        #[cfg(feature = "internal-checker")]
+        if let Some(nodes) = actual_initializer_logic(predicate) {
+            if !allow_authored_startup { return Err(ProjectCheck::Unsupported); }
+            return run_actual_initializer_logic(topology,actual,source,condition,nodes,storage,failures,visits)
+                .map(|(value,_)| value);
+        }
         return evaluate_initializer_predicate(predicate, storage, allow_authored_startup)
             .map(Some).ok_or(ProjectCheck::Unsupported);
     }
@@ -4747,28 +4761,77 @@ fn evaluate_initializer_logic(
     nodes: &[super::checker_directive::InitializerLogic], storage: &HashMap<ByteSpan, InitializerValue<'_>>,
     mut evaluate_call: impl FnMut(&super::checker_directive::InitializerLogic) -> Option<bool>,
 ) -> Option<bool> {
+    walk_initializer_logic(nodes,storage,(),|(),_| Ok(()),|(),call|
+        evaluate_call(call).map(Some).ok_or(ProjectCheck::Unsupported))
+        .ok().flatten()
+}
+
+#[cfg(feature = "internal-checker")]
+fn walk_initializer_logic<S:Copy>(
+    nodes: &[super::checker_directive::InitializerLogic], storage: &HashMap<ByteSpan, InitializerValue<'_>>,
+    root:S,child:impl Fn(S,super::reference::OccurrenceEdge)->Result<S,ProjectCheck>,
+    mut evaluate_call:impl FnMut(S,&super::checker_directive::InitializerLogic)->Result<Option<bool>,ProjectCheck>,
+) -> Result<Option<bool>,ProjectCheck> {
     use super::checker_directive::InitializerLogic as Logic;
-    enum Work { Visit(usize), Not, Then { on: bool, next: usize } }
-    let mut work = vec![Work::Visit(0)];
-    let mut value = false;
-    while let Some(step) = work.pop() {
+    use super::reference::OccurrenceEdge as Edge;
+    enum Work<S> { Visit(usize,S),Not,Then(bool,usize,S) }
+    let mut work=vec![Work::Visit(0,root)];
+    let mut value=false;
+    while let Some(step)=work.pop() {
         match step {
-            Work::Visit(index) => match nodes.get(index)? {
-                Logic::Opaque => return None,
-                call @ Logic::HypotheticalCall { .. } => value = evaluate_call(call)?,
-                Logic::Atom(atom) => value = evaluate_initializer_predicate(atom, storage, false)?,
-                Logic::And(left, right) | Logic::Or(left, right) => {
-                    let on = matches!(nodes[index], Logic::And(..));
-                    work.extend([Work::Then { on, next: *right }, Work::Visit(*left)]);
+            Work::Visit(index,at)=> match nodes.get(index).ok_or(ProjectCheck::MissingRootOccurrences)? {
+                Logic::Opaque => return Err(ProjectCheck::Unsupported),
+                call @ (Logic::ActualCall | Logic::HypotheticalCall {..}) => {
+                    let Some(result)=evaluate_call(at,call)? else { return Ok(None); };
+                    value=result;
                 }
-                Logic::Not(child) => work.extend([Work::Not, Work::Visit(*child)]),
+                Logic::Atom(atom) => value=evaluate_initializer_predicate(atom,storage,false).ok_or(ProjectCheck::Unsupported)?,
+                Logic::And(left,right) | Logic::Or(left,right) => work.extend([
+                    Work::Then(matches!(nodes[index],Logic::And(..)),*right,at),
+                    Work::Visit(*left,child(at,Edge::BinaryLeft)?),
+                ]),
+                Logic::Not(node) => work.extend([Work::Not,Work::Visit(*node,child(at,Edge::UnaryOperand)?)]),
             },
-            Work::Not => value = !value,
-            Work::Then { on, next } if value == on => work.push(Work::Visit(next)),
-            Work::Then { .. } => {},
+            Work::Not => value=!value,
+            Work::Then(on,next,at) if value==on => work.push(Work::Visit(next,child(at,Edge::BinaryRight)?)),
+            Work::Then(..) => {}
         }
     }
-    Some(value)
+    Ok(Some(value))
+}
+
+#[cfg(feature = "internal-checker")]
+fn actual_initializer_logic(predicate:&InitializerPredicate)->Option<&[super::checker_directive::InitializerLogic]> {
+    use super::checker_directive::InitializerLogic as Logic;
+    let InitializerPredicate::Logic(nodes)=predicate else { return None; };
+    nodes.iter().any(|node| matches!(node,Logic::ActualCall)).then_some(nodes.as_slice())
+}
+
+#[cfg(feature = "internal-checker")]
+fn run_actual_initializer_logic(
+    topology:&ModuleInitializationTopology,actual:&mut CheckedCalls<'_,impl ActualIntegerObserver>,source:&SourceIdentity,
+    root:OccurrenceOrdinal,nodes:&[super::checker_directive::InitializerLogic],
+    storage:&HashMap<ByteSpan,InitializerValue<'_>>,failures:&mut Option<&mut OrderedFailures>,visits:&[InitializationVisit],
+)->Result<(Option<bool>,bool),ProjectCheck> {
+    use super::reference::{OccurrenceNode,OccurrenceParent};
+    let mut called=false;
+    let result=walk_initializer_logic(nodes,storage,root,|at,edge| {
+        let Some(OccurrenceNode::Expression(site))=topology.structure.edges.get(&(OccurrenceParent::Expression(at),edge))
+            else { return Err(ProjectCheck::MissingRootOccurrences); };
+        Ok(*site)
+    },|at,node| {
+        if !matches!(node,super::checker_directive::InitializerLogic::ActualCall)
+            || topology.structure.checked_types.expressions.get(&at)!=Some(&ScalarType::Bool)
+        { return Err(ProjectCheck::MissingRootOccurrences); }
+        called=true;
+        match run_scalar_initializer_call(topology,actual,source,at,&ScalarType::Bool,None,storage,failures,visits,false,None)? {
+            ActualCallResult::Integer(value)=>super::checker_flow::bool_result_lane(&value)
+                .map(|lane|Some(lane==1)).ok_or(ProjectCheck::Unsupported),
+            ActualCallResult::EmptyScalar=>Ok(None),
+            _=>Err(ProjectCheck::Unsupported),
+        }
+    })?;
+    Ok((result,called))
 }
 
 #[cfg(feature = "internal-checker")]

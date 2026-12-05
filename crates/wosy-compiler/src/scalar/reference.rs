@@ -8740,6 +8740,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                     };
                     prepare().unwrap_or(Logic::Opaque)
                 }
+                ScalarExpression::Call { .. } => Logic::ActualCall,
                 _ => self.checked_initializer_predicate_atom(expression, names)
                     .map_or(Logic::Opaque, Logic::Atom),
             };
