@@ -82,3 +82,11 @@ exit = 0
 stdout = "expected/empty"
 stderr = "expected/empty"
 exact = true
+
+[[assert]]
+source = "project/src/direct_runtime_array_return_local_size.w"
+command = ["wosy", "run", "app"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
