@@ -1,5 +1,5 @@
 //! Shared semantic-grammar contract for authored MainFlow queries.
-use super::{FreshParseResult, SourceIdentity, SyntaxKind as Kind};
+use super::{CanonicalCstRoot, FreshParseResult, SourceIdentity, SourceSpan, SyntaxKind as Kind};
 
 pub const MAIN_FLOW_SOURCE_CONTRACT: &str = "Wosy common MainFlowOnly semantic occurrences v1";
 
@@ -103,4 +103,97 @@ pub fn local_main_flow_role_stamp(root: &super::CstNode, authored: &str) -> Opti
     }
     if cursor!=authored.len(){return None}
     Some(*roles.finalize().as_bytes())
+}
+
+/// A selected authored module as supplied by the local source store. Role
+/// stamps are checked against this compiler's parser before exposing any CST.
+#[doc(hidden)]
+pub struct SelectedNativeGraphModule<'a> {
+    pub source: &'a SourceIdentity,
+    pub text: &'a str,
+    pub roles: [u8; 32],
+}
+
+/// Exact local parser receipts for a selected graph's authored modules.
+/// This does not resolve imports, install checkpoints or grant proof authority.
+#[doc(hidden)]
+pub struct VerifiedNativeGraphSources {
+    modules: Box<[FreshParseResult]>,
+}
+
+impl VerifiedNativeGraphSources {
+    pub fn verify(entries: &[SelectedNativeGraphModule<'_>], categories: &[String]) -> Option<Self> {
+        if entries.is_empty() { return None; }
+        let mut owners = std::collections::HashSet::with_capacity(entries.len());
+        let mut modules = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let source = entry.source;
+            if !owners.insert((&source.project, &source.package, &source.path))
+                || blake3::hash(entry.text.as_bytes()).to_hex().as_str() != source.revision
+            { return None; }
+            let fresh = super::parse_with_snapshot(source.clone(), entry.text.to_owned(), categories);
+            let parsed = fresh.result();
+            if !parsed.is_valid() || local_main_flow_role_stamp(
+                &parsed.canonical_cst().root, &parsed.text,
+            )? != entry.roles { return None; }
+            modules.push(fresh);
+        }
+        Some(Self { modules: modules.into_boxed_slice() })
+    }
+
+    /// Preserve the selected order, with the configured entry at index zero.
+    pub fn canonical_modules(&self) -> impl ExactSizeIterator<Item = &CanonicalCstRoot> {
+        self.modules.iter().map(|module| module.result().canonical_cst())
+    }
+
+    pub fn owns_span(&self, span: &SourceSpan) -> bool {
+        self.modules.iter().any(|module| {
+            let parsed = module.result();
+            parsed.canonical_cst().source == span.source
+                && parsed.text.get(span.range.start as usize..span.range.end as usize).is_some()
+        })
+    }
+}
+
+#[cfg(test)]
+mod verified_native_graph_tests {
+    use super::*;
+    use crate::ByteSpan;
+
+    fn authored(path: &str, text: &str) -> (SourceIdentity, [u8; 32]) {
+        let source = SourceIdentity::new("test-project".into(), "test-package".into(),
+            path.into(), blake3::hash(text.as_bytes()).to_hex().to_string());
+        let fresh = crate::parse_with_snapshot(source.clone(), text.into(), &[]);
+        let roles = local_main_flow_role_stamp(&fresh.result().canonical_cst().root, text).unwrap();
+        (source, roles)
+    }
+
+    #[test]
+    fn native_graph_sources_bind_order_revision_roles_and_exact_spans() {
+        let root = "%%start\nn = namespace local \"src/helper.w\";\n%%end";
+        let helper = "%%start\n%%end";
+        let (entry, entry_roles) = authored("src/main.w", root);
+        let (module, module_roles) = authored("src/helper.w", helper);
+        fn make<'a>(source: &'a SourceIdentity, text: &'a str, roles: [u8; 32]) -> SelectedNativeGraphModule<'a> {
+            SelectedNativeGraphModule { source, text, roles }
+        }
+        let verified = VerifiedNativeGraphSources::verify(&[
+            make(&entry, root, entry_roles), make(&module, helper, module_roles),
+        ], &[]).unwrap();
+        assert_eq!(verified.canonical_modules().map(|module| &module.source).collect::<Vec<_>>(), [&entry, &module]);
+        assert!(verified.owns_span(&SourceSpan::new(module.clone(), ByteSpan::new(0, 1))));
+        assert!(!verified.owns_span(&SourceSpan::new(module.clone(), ByteSpan::new(0, 999))));
+        let mut stale = module.clone();
+        stale.revision.push('X');
+        assert!(!verified.owns_span(&SourceSpan::new(stale.clone(), ByteSpan::new(0, 1))));
+        assert!(VerifiedNativeGraphSources::verify(&[
+            make(&entry, root, entry_roles), make(&stale, helper, module_roles),
+        ], &[]).is_none());
+        assert!(VerifiedNativeGraphSources::verify(&[
+            make(&entry, root, entry_roles), make(&module, helper, entry_roles),
+        ], &[]).is_none());
+        assert!(VerifiedNativeGraphSources::verify(&[
+            make(&entry, root, entry_roles), make(&entry, root, entry_roles),
+        ], &[]).is_none());
+    }
 }
