@@ -2563,6 +2563,73 @@ u32 tied = first ^ second;
     assert_eq!(fs::read(root.join("evaluator-order")).unwrap(), b"[14,10,true,true,true]\n");
 }
 
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires clang, wasm-ld, python3 and wasmtime"]
+fn imported_comptime_capture_distinguishes_same_named_bindings_across_packages() {
+    let fixture = Scratch::new();
+    let root = &fixture.0.join("app");
+    fs::create_dir(root).unwrap();
+    typed_aggregate_project(root);
+    let manifest = root.join("wosy.toml");
+    fs::write(&manifest, fs::read_to_string(&manifest).unwrap()
+        .replace(r#""artifact-build-ordered""#, r#""artifact-build-ordered-project""#)
+        + "\n[dependencies.alpha]\npath = \"../alpha\"\n[dependencies.beta]\npath = \"../beta\"\n"
+    ).unwrap();
+    for package in ["alpha", "beta"] {
+        let dependency = fixture.0.join(package);
+        fs::create_dir_all(dependency.join("src")).unwrap();
+        fs::write(dependency.join("wosy.toml"), format!(
+            "[package]\nname = \"{package}\"\nsource_root = \"src\"\n"
+        )).unwrap();
+    }
+    let set_capture = |package: &str, value| fs::write(fixture.0.join(package).join("src/library.w"),
+        format!("%%start\nu32 constant = {value};\n%%end\n")).unwrap();
+    let main = root.join("main.w");
+    fs::write(&main, fs::read_to_string(&main).unwrap().replace("%%start\n",
+        "%%start\nother = namespace alpha \"library.w\";\nselected = namespace beta \"library.w\";\n")
+        .replace("u32 left = 14;", "u32 left = selected.constant;")).unwrap();
+    let selected = || wosy_project::SelectedArtifactGeneration::open(
+        &root.join(".wosy/artifacts/app/dev/main/incremental"),
+    ).unwrap().unwrap().manifest().comptime.clone().unwrap();
+
+    set_capture("alpha", 29);
+    set_capture("beta", 14);
+    typed_aggregate_success(root, "build");
+    typed_aggregate_success(root, "run");
+    let first = selected();
+    let warm = typed_aggregate_success(root, "build");
+    assert!(String::from_utf8_lossy(&warm.stderr).contains("reused compiler LLVM after executing current comptime"));
+    assert_eq!(selected().result_root, first.result_root);
+
+    set_capture("alpha", 31);
+    typed_aggregate_success(root, "build");
+    typed_aggregate_success(root, "run");
+    let other_changed = selected();
+    assert_ne!(first.source_root, other_changed.source_root);
+    assert_ne!(first.result_root, other_changed.result_root);
+    let a = &first.observed_evaluators[0];
+    let b = &other_changed.observed_evaluators[0];
+    assert_eq!((a.key, a.result, a.fragment_ir, a.terminal), (b.key, b.result, b.fragment_ir, b.terminal));
+
+    // The two packages now exchange numbers, without moving either import
+    // or rewriting the comptime block. Only the selected slot reaches it.
+    set_capture("alpha", 14);
+    set_capture("beta", 31);
+    fs::write(root.join("expected-project-capture"), "31").unwrap();
+    typed_aggregate_success(root, "build");
+    typed_aggregate_success(root, "run");
+    let swapped = selected();
+    let c = &swapped.observed_evaluators[0];
+    assert_ne!(b.key, c.key);
+    assert_ne!(b.result, c.result);
+    assert_ne!(b.terminal, c.terminal);
+    assert_eq!(first.configuration_inputs, swapped.configuration_inputs);
+    assert_eq!(first.watches, swapped.watches);
+    assert_eq!(fs::read(root.join("evaluator-order")).unwrap(), b"[14,10]\n[14,10]\n[14,10]\n[31,27]\n");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires clang, wasm-ld, python3 and wasmtime if an invalid capture reaches tools"]
