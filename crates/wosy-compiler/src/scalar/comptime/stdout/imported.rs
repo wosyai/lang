@@ -4,7 +4,7 @@ use crate::scalar::{
     ScalarBinding, ScalarBindingOutputOrigin, ScalarExpression, ScalarItem,
     ScalarNamespaceBinding, ScalarSourceDeclarations, ScalarType, UnaryOperator,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::{borrow::Cow, collections::{BTreeMap, BTreeSet, HashMap, HashSet}};
 use wosy_syntax::{ByteSpan, SourceIdentity};
 
 /// Exact typed scalar read by a selected imported-binding evaluator.
@@ -43,24 +43,23 @@ fn literal(binding: &ScalarBinding) -> Option<ComptimeCapturedScalar> {
     {
         return None;
     }
-    match (&binding.declared_type, &binding.value) {
-        (ScalarType::Bool, ScalarExpression::Boolean { value, .. }) => Some(ComptimeCapturedScalar::Bool(*value)),
-        (ScalarType::U32, ScalarExpression::Integer { value, .. }) =>
-            u32::try_from(value).ok().map(ComptimeCapturedScalar::U32),
-        (ScalarType::U64, ScalarExpression::Integer { value, .. }) =>
-            u64::try_from(value).ok().map(ComptimeCapturedScalar::U64),
-        (ScalarType::I64, ScalarExpression::Integer { value, .. }) =>
-            i64::try_from(value).ok().map(ComptimeCapturedScalar::I64),
-        (ScalarType::I32, ScalarExpression::Integer { value, .. }) =>
-            i32::try_from(value).ok().map(ComptimeCapturedScalar::I32),
-        (ScalarType::I32, ScalarExpression::Unary { operator: UnaryOperator::Negate, operand, .. }) => {
+    let value = match &binding.value {
+        ScalarExpression::Boolean { value, .. } if binding.declared_type == ScalarType::Bool =>
+            return Some(ComptimeCapturedScalar::Bool(*value)),
+        ScalarExpression::Integer { value, .. } => Cow::Borrowed(value),
+        ScalarExpression::Unary { operator: UnaryOperator::Negate, operand, .. } => {
             let ScalarExpression::Integer { value, .. } = operand.as_ref() else { return None; };
-            i32::try_from(-value).ok().map(ComptimeCapturedScalar::I32)
+            Cow::Owned(-value)
         }
-        (ScalarType::I64, ScalarExpression::Unary { operator: UnaryOperator::Negate, operand, .. }) => {
-            let ScalarExpression::Integer { value, .. } = operand.as_ref() else { return None; };
-            i64::try_from(-value).ok().map(ComptimeCapturedScalar::I64)
-        }
+        _ => return None,
+    };
+    // Convert at the declared width only after applying the authored sign.
+    // In particular, -0 is representable as unsigned; a true negative is not.
+    match &binding.declared_type {
+        ScalarType::I32 => i32::try_from(value.as_ref()).ok().map(ComptimeCapturedScalar::I32),
+        ScalarType::I64 => i64::try_from(value.as_ref()).ok().map(ComptimeCapturedScalar::I64),
+        ScalarType::U32 => u32::try_from(value.as_ref()).ok().map(ComptimeCapturedScalar::U32),
+        ScalarType::U64 => u64::try_from(value.as_ref()).ok().map(ComptimeCapturedScalar::U64),
         _ => None,
     }
 }

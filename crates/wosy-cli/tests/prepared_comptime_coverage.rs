@@ -2540,7 +2540,7 @@ fn imported_comptime_capture_observes_exact_wide_integer_values() {
     fs::write(&manifest, fs::read_to_string(&manifest).unwrap()
         .replace(r#""artifact-build-ordered""#, r#""artifact-build-ordered-project""#)).unwrap();
     fs::write(root.join("library.w"),
-        "%%start\ni64 signed_value = -9223372036854775808;\nu64 unsigned_value = 18446744073709551615;\n%%end\n").unwrap();
+        "%%start\ni64 signed_value = -9223372036854775808;\nu64 unsigned_value = 18446744073709551615;\nu32 zero_value = -0;\n%%end\n").unwrap();
     fs::write(root.join("main.w"), r#"%%start
 lib = namespace app "library.w";
 struct copy Pair { u32 left; u32 right; bool low_correct; bool high_correct; bool zero_correct; }
@@ -2549,7 +2549,7 @@ Pair result = comptime solve {
     u64 high = lib.unsigned_value;
     bool low_correct = low == -9223372036854775808;
     bool high_correct = high == 18446744073709551615;
-    u32 zero = 0;
+    u32 zero = lib.zero_value;
     bool zero_correct = zero == -0;
     { .left = 14; .right = 10; .low_correct = low_correct; .high_correct = high_correct; .zero_correct = zero_correct; }
 };
