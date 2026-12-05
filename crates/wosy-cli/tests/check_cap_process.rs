@@ -6022,3 +6022,32 @@ fn qualified_float_input_crosses_a_real_nested_call_before_its_caller_resumes() 
         }
     }
 }
+
+#[test]
+fn observed_float_call_preserves_a_zero_argument_child_and_its_caller_continuation() {
+    let leaf = require("leaf", 73, "leaf.txt");
+    let outer = require("outer", 74, "outer.txt").replacen("false", "x == 1.0", 1);
+    for output in ["native", "wasm-wasip1"] {
+        for ty in ["f32", "f64"] {
+            let project = Fixture::new();
+            project.package("", output, "dev", "[dependencies.dep]\npath=\"dep\"",
+                "%%start service=namespace dep \"service.w\"; service.outer(2.0); %%end");
+            project.package("dep", output, "dev", "", "%%start %%end");
+            fs::write(project.0.join("dep/src/service.w"), format!(
+                "%%start unit() leaf=fn(){{ {leaf} }}; unit({ty}) outer=fn(x){{ leaf(); {outer} }}; %%end"
+            )).unwrap();
+            for scope in ["--main-flow-only", "--declared-package"] {
+                for (budget, out, err) in [
+                    ("--max-errors=1", "leaf", "[leaf]"),
+                    ("--all-errors", "leafouter", "[leaf][outer]"),
+                ] {
+                    let result = project.run(&[scope, budget]);
+                    assert_terminal(&result, 73, out.as_bytes(), err.as_bytes());
+                    assert_eq!(fs::read(project.output().join("leaf.txt")).unwrap(), b"leaf");
+                    assert_eq!(project.output().join("outer.txt").exists(), budget == "--all-errors");
+                    project.clear();
+                }
+            }
+        }
+    }
+}
