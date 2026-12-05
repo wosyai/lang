@@ -6265,7 +6265,7 @@ fn mixed_float_startup_uses_real_boolean_helper_inside_short_circuit() {
                 %%end"#.replace("INTEGER", integer)).unwrap();
             for scope in ["--main-flow-only","--declared-package"] {
                 assert_terminal(&project.run(&[scope,"--max-errors=1"]),73,b"integer",b"");
-                assert_terminal(&project.run(&[scope,"--all-errors"]),73,b"integerfloat",b"");
+                assert_terminal(&project.run(&[scope,"--all-errors"]),73,b"integerfloatinteger",b"");
             }
         }
     }
