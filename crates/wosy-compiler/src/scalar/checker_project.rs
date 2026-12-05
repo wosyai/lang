@@ -3048,7 +3048,10 @@ fn observed_float_unit_graph(
     while let Some(target) = pending.pop() {
         if !members.insert(target) { continue; }
         let body = calls.function_body(target.0, target.1, None)?;
-        if !body.checker_returns_unit() || body.boundary.parameters.is_empty()
+        // The startup route is selected by its typed floating-point arguments.
+        // Descendants are selected by real, authenticated call edges instead:
+        // an empty parameter list there simply binds no argument values.
+        if !body.checker_returns_unit() || (target == root && body.boundary.parameters.is_empty())
             || body.boundary.parameters.iter().any(|parameter| !matches!(parameter.ty, ScalarType::F32 | ScalarType::F64))
             || !body.structure.module_storage_uses.is_empty() || !body.callable_escapes.is_empty()
             || !body.assignments.is_empty() || !body.allocation_length_calls.is_empty()
