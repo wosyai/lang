@@ -2621,6 +2621,37 @@ fn direct_qualified_atoms_keep_typed_owners_and_reached_short_circuit_conditions
 }
 
 #[test]
+fn qualified_startup_condition_selects_only_the_actual_branch_and_preserves_read_state() {
+    let app=format!(r#"%%start
+        lib=namespace foreign "source.w";
+        if (lib.flag) {{ {} }} else {{ {} }};
+        {}
+    %%end"#,require("yes",51,"yes.txt"),require("no",52,"no.txt"),
+        require("later",53,"later.txt").replacen("false","lib.count == 7",1));
+    for layout in ["native","wasm-wasip1"] {
+        for (flag,branch,status) in [(true,"yes",51),(false,"no",52)] {
+            let project=Fixture::new();
+            project.package("",layout,"dev","[dependencies.foreign]\npath = \"foreign\"",&app);
+            project.package("foreign",layout,"dev","","%%start\n%%end");
+            fs::write(project.0.join("foreign/src/source.w"),format!(
+                "%%start bool flag={flag}; i8 count=7; count=6; %%end")).unwrap();
+            for scope in ["--main-flow-only","--declared-package"] {
+                for (budget,all) in [("--max-errors=1",false),("--all-errors",true)] {
+                    let observed=project.run(&[scope,budget]);
+                    let stdout=format!("{branch}{}",if all {"later"}else{""});
+                    let stderr=format!("[{branch}]{}",if all {"[later]"}else{""});
+                    assert_terminal(&observed,status,stdout.as_bytes(),stderr.as_bytes());
+                    assert_eq!(project.output().join("yes.txt").exists(),flag);
+                    assert_eq!(project.output().join("no.txt").exists(),!flag);
+                    assert_eq!(project.output().join("later.txt").exists(),all);
+                    project.clear();
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn check_cap_process_preserves_exact_values_beyond_former_passive_nesting_ceiling() {
     let layers = 20;
     let ty = format!("f32{}", "[1]".repeat(layers));
