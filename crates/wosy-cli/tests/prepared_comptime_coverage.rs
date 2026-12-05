@@ -2370,9 +2370,9 @@ fn ordinary_cli_typed_project_reuses_partition_with_import_in_final_artifact() {
     // project backend does not expose source-local LLVM global names.
     let manifest = root.join("wosy.toml");
     let configured = fs::read_to_string(&manifest).unwrap().replace("artifact-build-ordered", "artifact-build-footprint");
-    let runner_declaration = r#"command = ["python3", "ordinary_wasip1_pair.py", "run"]"#;
+    let runner_declaration = r#"command = ["python3", "ordinary_wasip1_pair.py", "ordered-run"]"#;
     assert_eq!(configured.matches(runner_declaration).count(), 1);
-    let configured = configured.replace(runner_declaration, r#"command = ["python3", "configured_runner.py", "run"]"#);
+    let configured = configured.replace(runner_declaration, r#"command = ["python3", "configured_runner.py", "ordered-run"]"#);
     let runner = root.join("configured_runner.py");
     let runner_source = fs::read(root.join("ordinary_wasip1_pair.py")).unwrap();
     fs::write(&runner, &runner_source).unwrap();
@@ -2402,11 +2402,11 @@ read_tied = "probe_tied"
     // are unchanged. Replacing only the runner's script must not be masked by
     // the retained compiler partition or presented as an evaluator hit.
     let published = selected();
-    let entry = "elif operation == \"run\":";
+    let entry = "elif operation == \"ordered-run\":";
     let runner_source = std::str::from_utf8(&runner_source).unwrap();
     assert_eq!(runner_source.matches(entry).count(), 1);
     fs::write(&runner, runner_source.replace(entry,
-        "elif operation == \"run\":\n    print(\"replacement generic runner executed\", file=sys.stderr)\n    sys.exit(73)")).unwrap();
+        "elif operation == \"ordered-run\":\n    print(\"replacement generic runner executed\", file=sys.stderr)\n    sys.exit(73)")).unwrap();
     let refused = typed_aggregate_command(root, "build");
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(!refused.status.success(), "an opaque replaced runner cannot replay its predecessor's terminal: {stderr}");
