@@ -627,7 +627,7 @@ pub(super) fn function_runtime_array_result_provenance(
                     if binding.is_allocation {
                         Some(RuntimeArrayResultProvenance::LocalOwner)
                     } else if matches!(binding.declared_type, ScalarType::Array { .. }) {
-                        Some(RuntimeArrayResultProvenance::FixedWidening)
+                        Some(RuntimeArrayResultProvenance::FreshCall)
                     } else if matches!(binding.value, ScalarExpression::Call { .. })
                         || constructs_runtime_array_literal(&binding.value)
                     {

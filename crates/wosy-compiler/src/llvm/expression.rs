@@ -342,6 +342,14 @@ pub(super) fn emit_project_typed_expression<'ctx, 'module>(
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
     match expression {
+        ScalarExpression::Name { name, .. }
+            if matches!(expected, ScalarType::RuntimeArray { .. }) =>
+        {
+            match memory::named_fixed_array_type(state, name) {
+                Some(fixed_type) => memory::emit_named_fixed_array_widening(context, state, expression, &fixed_type),
+                None => emit_project_expression(context, state, expression, module, modules),
+            }
+        }
         ScalarExpression::If { .. } | ScalarExpression::Block(_)
             if matches!(expected, ScalarType::RuntimeArray { .. }) =>
         {

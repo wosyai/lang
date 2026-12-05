@@ -2160,6 +2160,12 @@ fn runtime_array_assignment_provenance(
     expression: &ScalarExpression,
 ) -> Result<RuntimeArrayAssignmentProvenance, String> {
     Ok(match expression {
+        ScalarExpression::Name { name, .. } if memory::named_fixed_array_type(state, name).is_some() => {
+            RuntimeArrayAssignmentProvenance {
+                result: RuntimeArrayResultProvenance::FreshCall,
+                source_name: None,
+            }
+        }
         ScalarExpression::Name { name, .. } => RuntimeArrayAssignmentProvenance {
             result: if state
                 .runtime_array_owners

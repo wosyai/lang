@@ -9899,3 +9899,34 @@ u64(bool) count = fn(short) { u8[] values = make(short); core.array_len(&values)
         }
     }
 }
+
+#[test]
+fn named_fixed_array_widens_to_owned_runtime_descriptor() {
+    let text = "%%start
+u8[]() make = fn { u8[3] values = [7, 8, 9]; values };
+u64() count = fn { u8[] values = make(); core.array_len(&values) };
+u64() local_count = fn { u8[2] fixed = [4, 5]; u8[] erased = fixed; core.array_len(&erased) };
+%%end";
+    for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
+        let prepared = prepare_initializer_test(text, layout);
+        let source = &prepared.project().modules[0].source;
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for (llvm, symbol) in [
+            (emit_scalar_build_single_module_llvm(&build), ["make".into(), "count".into(), "local_count".into()]),
+            (emit_scalar_build_project_llvm(&build), ["make", "count", "local_count"].map(|name| project_function_name(source, name))),
+        ] {
+            let llvm = llvm.expect("fixed source with dynamic destination").to_text();
+            for ((name, release), extent) in symbol.iter().zip([0, 1, 1]).zip([Some(3), None, Some(2)]) {
+                let signature = format!("@{name}(");
+                let definition = llvm.lines().find(|line| line.starts_with("define ") && line.contains(&signature)).expect("descriptor function definition");
+                let body = llvm.split_once(definition).unwrap().1.split_once("\n}").unwrap().0;
+                assert_eq!(body.matches("call void @__wosy_core_free").count(), release, "{name}: {body}");
+                if let Some(extent) = extent {
+                    assert!(body.contains(&format!("i64 {extent}, 1")), "{name}: {body}");
+                    assert_eq!(body.matches("call ptr @__wosy_core_alloc").count(), 1, "{name}: {body}");
+                }
+            }
+        }
+    }
+}

@@ -785,6 +785,34 @@ pub(super) fn emit_array_literal<'ctx, 'module>(
     Ok(EmitValue::Basic(destination.into()))
 }
 
+pub(super) fn named_fixed_array_type(
+    state: &EmitState<'_, '_>,
+    name: &str,
+) -> Option<ScalarType> {
+    state.storage.get(name).map(|(_, ty)| ty)
+        .or_else(|| state.globals.get(name).map(|(_, ty)| ty))
+        .filter(|ty| matches!(ty, ScalarType::Array { .. }))
+        .cloned()
+}
+
+pub(super) fn emit_named_fixed_array_widening<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    expression: &ScalarExpression,
+    fixed_type: &ScalarType,
+) -> Result<EmitValue<'ctx>, String> {
+    let ScalarType::Array { element, length, .. } = fixed_type else {
+        return Err("runtime array widening requires a fixed source type".into());
+    };
+    let source = take_basic(emit_expression(context, state, expression)?)?.into_pointer_value();
+    let extent = context.i64_type().const_int(*length, false);
+    let data = emit_runtime_array_allocation(context, state, element, extent)?;
+    // Fixed contents follow element copy/move policy; source-level move validation
+    // owns invalidation of a move-only binding. The new storage receives its bytes.
+    copy_fixed_aggregate(context, state, data, source, fixed_type)?;
+    Ok(EmitValue::Basic(runtime_array::descriptor(context, state.builder, data, extent)?.into()))
+}
+
 pub(super) fn emit_typed_expression<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -792,6 +820,12 @@ pub(super) fn emit_typed_expression<'ctx, 'module>(
     expected: &ScalarType,
 ) -> Result<EmitValue<'ctx>, String> {
     match (expression, expected) {
+        (ScalarExpression::Name { name, .. }, ScalarType::RuntimeArray { .. }) => {
+            match named_fixed_array_type(state, name) {
+                Some(fixed_type) => emit_named_fixed_array_widening(context, state, expression, &fixed_type),
+                None => emit_expression(context, state, expression),
+            }
+        }
         (ScalarExpression::If { .. } | ScalarExpression::Block(_), ty @ ScalarType::RuntimeArray { .. }) => {
             emit_contextual_array(context, state, expression, ty, ExpressionPath::Single)
         }
