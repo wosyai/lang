@@ -6580,3 +6580,29 @@ fn startup_nested_arm_retains_typed_updates_to_its_parent_binding() {
          f64 r=if (marker==5) { 0.0 } else { -4.0 };",
     );
 }
+
+#[test]
+fn startup_integer_comparison_uses_each_qualified_source_identity() {
+    for target in ["native", "wasm-wasip1"] {
+        let app = r#"%%start
+            east=namespace app "east.w";
+            west=namespace app "west.w";
+            service=namespace app "service.w";
+            service.outer(if (east.limit+1==west.limit) { -2.0 } else { 2.0 });
+        %%end"#;
+        let project = Fixture::new();
+        project.package("", target, "dev", "", app);
+        fs::write(project.0.join("src/east.w"), "%%start i32 limit=2; %%end").unwrap();
+        fs::write(project.0.join("src/service.w"), r#"%%start
+            unit(f64) outer=fn(x){
+                core.require(x>0.0,{.stdout="different sources";.stderr="";.code=73;.files=[];});
+            };
+        %%end"#).unwrap();
+        for (limit, code, stdout) in [(3, 73, b"different sources".as_slice()), (2, 0, b"".as_slice())] {
+            fs::write(project.0.join("src/west.w"), format!("%%start i32 limit={limit}; %%end")).unwrap();
+            for scope in ["--main-flow-only", "--declared-package"] {
+                assert_terminal(&project.run(&[scope, "--all-errors"]), code, stdout, b"");
+            }
+        }
+    }
+}
