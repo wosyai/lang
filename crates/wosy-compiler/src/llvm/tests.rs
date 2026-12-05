@@ -4225,7 +4225,12 @@ fn runtime_array_group_captures_previous_releases_before_installs_on_both_routes
                 }
                 for (index, line) in captures {
                     assert!(index < first_release, "{case} {route}: {llvm}");
-                    let pointer = line.split_whitespace().next().unwrap();
+                    let descriptor = line.split_whitespace().next().unwrap();
+                    let (extract_index, extract) = lines.iter().enumerate().find(|(_, line)|
+                        line.contains(&format!("extractvalue {{ ptr, i64 }} {descriptor}, 0")))
+                        .expect("extract the previous allocation's data pointer");
+                    assert!(index < extract_index && extract_index < first_release, "{case} {route}: {llvm}");
+                    let pointer = extract.split_whitespace().next().unwrap();
                     assert_eq!(
                         lines
                             .iter()
