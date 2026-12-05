@@ -2500,7 +2500,15 @@ impl<'a> ProjectedExtents<'a> {
             roots.push(Probe::Before(receipt.rhs, &receipt.child, &[]));
         }
         let installed_children = self.facts.indexed_owner_installs.values()
-            .map(|receipt| &receipt.child).collect::<BTreeSet<_>>();
+            .map(|receipt| &receipt.child)
+            .chain(self.facts.projected_array_inputs.values().flatten().filter_map(|input| {
+                if !lanes.contains_key(&input.field)
+                    || input.transfer? != point_of_exact_move(self.cfg, input.value)?
+                { return None; }
+                let K::Read { binding } = &self.cfg.points.get(input.value.0)?.kind else { return None; };
+                Some(binding)
+            }))
+            .collect::<BTreeSet<_>>();
         let mut local_accesses = BTreeMap::new();
         for (&point, access) in &self.facts.local_indexed_scalar_accesses {
             if !installed_children.contains(&access.owner) { continue; }
