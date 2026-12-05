@@ -2283,9 +2283,11 @@ fn check_cap_process_continues_across_more_than_sixty_four_exact_call_frames() {
         }
         if layout=="wasm-wasip1" {
             let export=format!("{DEV_EXPORTS}browser_entry = \"descend\"\n");
-            project.package("",layout,"dev",&export,&render("n <= 1",2));
-            // Declaring a genuine independent entry must not let its full
-            // u8 domain inherit n=0 and n=1 from the source-only launch.
+            let exported_recursion=render("n <= 1",2).replace("unit(u8) descend","unit(i32) descend");
+            project.package("",layout,"dev",&export,&exported_recursion);
+            // Wasm exports require an i32/i64/f32/f64 ABI type. This is a
+            // genuine independent entry, not an invalid wrapper silently
+            // rejected before checking the outside argument domain.
             assert!(!project.run(&["--declared-package","--all-errors"]).status.success());
 
             // Use the very same exported callable with a good concrete
@@ -2293,7 +2295,7 @@ fn check_cap_process_continues_across_more_than_sixty_four_exact_call_frames() {
             let independent=require("independent entry",14,"independent-entry.txt")
                 .replacen("false","n<=1",1);
             let host_program=render("n <= 1",2).replace("%%end",&format!(
-                "unit(u8) host_entry=fn(n) {{ {independent} }};\nhost_entry(1);\n%%end"));
+                "unit(i32) host_entry=fn(n) {{ {independent} }};\nhost_entry(1);\n%%end"));
             let wrapper=format!("{DEV_EXPORTS}browser_entry = \"host_entry\"\n");
             project.package("",layout,"dev",&wrapper,&host_program);
             assert_terminal(&project.run(&["--main-flow-only"]),0,b"",b"");
