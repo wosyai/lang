@@ -146,6 +146,10 @@ impl VerifiedNativeGraphSources {
         self.modules.iter().map(|module| module.result().canonical_cst())
     }
 
+    pub fn entry_text(&self) -> &str {
+        &self.modules[0].result().text
+    }
+
     pub fn owns_span(&self, span: &SourceSpan) -> bool {
         self.modules.iter().any(|module| {
             let parsed = module.result();

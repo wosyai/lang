@@ -6,7 +6,7 @@ use super::{
 };
 use std::sync::Arc;
 use wosy_compiler::{
-    NativeCheckProgress, NativeCheckReport, NativeMainFlowChecker, NativeMainFlowSource, ScalarTargetLayout,
+    NativeCheckProgress, NativeCheckReport, NativeMainFlowChecker, NativeMainFlowEdge, NativeMainFlowSource, ScalarTargetLayout, SelectedNativeGraphModule,
 };
 use wosy_protocol::NodeId;
 
@@ -25,11 +25,27 @@ pub struct NativeMainFlowBinding<C> {
     checker: C,
 }
 
-fn verify_source(input: &MainFlowSourceInput) -> Option<NativeMainFlowSource> {
+fn verify_source(input: &MainFlowSourceInput, local_graphs: bool) -> Option<NativeMainFlowSource> {
     let layout = ScalarTargetLayout {
         pointer_size: input.layout().pointer_size,
         pointer_alignment: input.layout().pointer_alignment,
     };
+    if let Some(modules) = input.modules() {
+        if !local_graphs { return None; }
+        let entries = modules.iter().map(|module| SelectedNativeGraphModule {
+            source: module.source(), text: module.text(), roles: module.role_stamp().0,
+        }).collect::<Vec<_>>();
+        let edges = modules.iter().map(|module| module.edges().iter().map(|edge| {
+            let import = edge.import();
+            Some(NativeMainFlowEdge {
+                origin: import.origin.clone(), path: import.path.as_path().to_str()?.to_owned(),
+                binding: import.binding.clone(), span: import.span, target: edge.target(),
+            })
+        }).collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>()?;
+        return NativeMainFlowSource::verify_local_graph(
+            input.source(), &entries, edges, input.categories(), input.shape().0, input.profile(), layout,
+        );
+    }
     NativeMainFlowSource::verify(
         input.source(), input.text(), input.categories(), input.shape().0, input.profile(), layout,
     )
@@ -38,12 +54,18 @@ fn verify_source(input: &MainFlowSourceInput) -> Option<NativeMainFlowSource> {
 impl<C: NativeMainFlowChecker> EmbeddedMainFlowChecker for NativeMainFlowBinding<C> {
     type Report = NativeCheckReport<C::Evidence>;
 
+    fn accepts_local_graphs(&self) -> bool { self.checker.accepts_verified_local_graphs() }
+
     fn semantic_epoch(&self) -> MainFlowSemanticEpoch {
         let version = self.checker.version();
         let mut semantic = blake3::Hasher::new_derive_key("Wosy native MainFlow binding policy v1");
         semantic.update(wosy_syntax::MAIN_FLOW_SOURCE_CONTRACT.as_bytes())
             .update(wosy_syntax::base_cst_schema())
             .update(&version.semantics);
+        if self.checker.accepts_verified_local_graphs() {
+            semantic.update(b"\0verified native graph contract\0")
+                .update(wosy_syntax::LOCAL_MAIN_FLOW_ROLES.as_bytes());
+        }
         let mut schema = blake3::Hasher::new_derive_key("Wosy rooted native MainFlow ordered report ABI v1");
         schema.update(&version.evidence_schema);
         // The native extent of an owned partial includes its codec. Treat
@@ -70,7 +92,7 @@ impl<C: NativeMainFlowChecker> EmbeddedMainFlowChecker for NativeMainFlowBinding
 
     fn decode_partial(&self, input: &MainFlowSourceInput, bytes: &[u8]) -> Result<Option<Self::Report>> {
         if self.checker.exact_checkpoint_codec().is_none() { return Ok(None); }
-        let Some(source) = verify_source(input) else { return Ok(None); };
+        let Some(source) = verify_source(input, self.checker.accepts_verified_local_graphs()) else { return Ok(None); };
         let Some(previous) = self.checker.decode_exact_checkpoint(&source, bytes)? else { return Ok(None); };
         if !source.admits(&previous) {
             return Err("native Check checkpoint contains locations outside its exact authored source".into());
@@ -81,7 +103,7 @@ impl<C: NativeMainFlowChecker> EmbeddedMainFlowChecker for NativeMainFlowBinding
     fn evaluate(
         &self, input: &MainFlowSourceInput, previous: Option<&Self::Report>,
     ) -> Result<MainFlowEvaluation<Self::Report>> {
-        let Some(source) = verify_source(input) else { return Ok(MainFlowEvaluation::Unavailable); };
+        let Some(source) = verify_source(input, self.checker.accepts_verified_local_graphs()) else { return Ok(MainFlowEvaluation::Unavailable); };
         let progress = self.checker.check(&source, previous)?;
         let report = match &progress {
             NativeCheckProgress::Complete(report) | NativeCheckProgress::Partial(report)

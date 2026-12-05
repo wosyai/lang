@@ -1,7 +1,7 @@
 //! The native compiler side of the common authored MainFlow boundary.
 //! No default checker is installed and this module performs no effects.
 use super::{Diagnostic, ScalarTargetLayout};
-use wosy_syntax::{CanonicalCstRoot, FreshParseResult, SourceIdentity, SourceSpan};
+use wosy_syntax::{ByteSpan, CanonicalCstRoot, FreshParseResult, SelectedNativeGraphModule, SourceIdentity, SourceSpan, VerifiedNativeGraphSources};
 
 /// Semantic identities owned by the native checker, not by a command or
 /// environment variable. A backend must change them if its analysis policy
@@ -17,11 +17,27 @@ pub struct NativeMainFlowVersion {
 /// profile and layout. The receiver can derive its own typed Check graph
 /// here, without accepting another compiler's declaration IDs.
 pub struct NativeMainFlowSource {
-    parsed: FreshParseResult,
+    authored: NativeMainFlowAuthored,
     layout: ScalarTargetLayout,
     profile: String,
     categories: Box<[String]>,
     shape: [u8; 32],
+}
+
+enum NativeMainFlowAuthored {
+    Root(FreshParseResult),
+    Graph { sources: VerifiedNativeGraphSources, edges: Box<[Vec<NativeMainFlowEdge>]> },
+}
+
+/// Resolved import selected by the source store, matched with this parser's
+/// exact written namespace declaration before the evaluator can use it.
+#[derive(Debug, Eq, PartialEq)]
+pub struct NativeMainFlowEdge {
+    pub origin: String,
+    pub path: String,
+    pub binding: String,
+    pub span: ByteSpan,
+    pub target: usize,
 }
 
 impl NativeMainFlowSource {
@@ -33,20 +49,70 @@ impl NativeMainFlowSource {
             return None;
         }
         let parsed = wosy_syntax::verify_main_flow_source(owner, authored, categories, shape)?;
-        Some(Self { parsed, profile: profile.to_owned(), layout, categories: categories.into(), shape })
+        Some(Self { authored: NativeMainFlowAuthored::Root(parsed), profile: profile.to_owned(), layout, categories: categories.into(), shape })
+    }
+
+    #[doc(hidden)]
+    pub fn verify_local_graph(
+        root: &SourceIdentity, entries: &[SelectedNativeGraphModule<'_>], edges: Vec<Vec<NativeMainFlowEdge>>,
+        categories: &[String], shape: [u8; 32], profile: &str, layout: ScalarTargetLayout,
+    ) -> Option<Self> {
+        if profile.is_empty() || !matches!(layout, ScalarTargetLayout::NATIVE64 | ScalarTargetLayout::WASM32)
+            || entries.first()?.source != root || entries.len() != edges.len()
+        { return None; }
+        let sources = VerifiedNativeGraphSources::verify(entries, categories)?;
+        for (module, routes) in sources.canonical_modules().zip(&edges) {
+            let mut written = wosy_syntax::namespace_nodes(&module.root);
+            for route in routes {
+                let authored = wosy_syntax::NamespaceCst::from_node(&written.next()?)?;
+                let path: String = serde_json::from_str(authored.path.text()).ok()?;
+                if authored.package.text() != route.origin || authored.binding.text() != route.binding
+                    || authored.span != route.span || path != route.path
+                    || entries.get(route.target)?.source.path != path
+                { return None; }
+            }
+            if written.next().is_some() { return None; }
+        }
+        let mut seen = vec![false; entries.len()];
+        let mut pending = vec![0];
+        while let Some(module) = pending.pop() {
+            if std::mem::replace(&mut seen[module], true) { continue; }
+            pending.extend(edges[module].iter().map(|edge| edge.target));
+        }
+        if seen.contains(&false) { return None; }
+        Some(Self { authored: NativeMainFlowAuthored::Graph { sources, edges: edges.into_boxed_slice() },
+            profile: profile.to_owned(), layout, categories: categories.into(), shape })
+    }
+
+    pub fn local_graph(&self) -> Option<(&VerifiedNativeGraphSources, &[Vec<NativeMainFlowEdge>])> {
+        let NativeMainFlowAuthored::Graph { sources, edges } = &self.authored else { return None; };
+        Some((sources, edges))
     }
 
     /// Exact configuration used to verify this authored input.
     pub fn categories(&self) -> &[String] { &self.categories }
     pub fn shape(&self) -> [u8; 32] { self.shape }
-    pub fn canonical(&self) -> &CanonicalCstRoot { self.parsed.result().canonical_cst() }
+    pub fn canonical(&self) -> &CanonicalCstRoot {
+        match &self.authored {
+            NativeMainFlowAuthored::Root(parsed) => parsed.result().canonical_cst(),
+            NativeMainFlowAuthored::Graph { sources, .. } => sources.canonical_modules().next().unwrap(),
+        }
+    }
     pub fn profile(&self) -> &str { &self.profile }
     pub fn layout(&self) -> ScalarTargetLayout { self.layout }
-    pub fn source_text(&self) -> &str { &self.parsed.result().text }
+    pub fn source_text(&self) -> &str {
+        match &self.authored {
+            NativeMainFlowAuthored::Root(parsed) => &parsed.result().text,
+            NativeMainFlowAuthored::Graph { sources, .. } => sources.entry_text(),
+        }
+    }
 
     fn owns(&self, span: &SourceSpan) -> bool {
-        span.source == self.canonical().source
-            && self.source_text().get(span.range.start as usize..span.range.end as usize).is_some()
+        match &self.authored {
+            NativeMainFlowAuthored::Graph { sources, .. } => sources.owns_span(span),
+            NativeMainFlowAuthored::Root(_) => span.source == self.canonical().source
+                && self.source_text().get(span.range.start as usize..span.range.end as usize).is_some(),
+        }
     }
 
     /// Validate projected authored locations, without normalizing, sorting,
@@ -121,6 +187,11 @@ pub trait NativeMainFlowChecker: Send + Sync + 'static {
     /// Cheap and non-reentrant. A native binding observes this before
     /// querying or returning a report from cache.
     fn version(&self) -> NativeMainFlowVersion;
+
+    /// Explicit opt-in: this evaluator consumes the verified authored graph
+    /// including resolved edges and rechecks graph-owned checkpoint state.
+    /// Existing single-file providers are never given a multi-file input.
+    fn accepts_verified_local_graphs(&self) -> bool { false }
 
     /// Optional codec identity for an exact-revision checkpoint. Updating
     /// its format or call-frame derivation must change this identity.
