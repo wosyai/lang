@@ -3442,7 +3442,7 @@ fn check_expression_type_in_module(
             diagnostics.push(module_diagnostic(
                 module,
                 "B0003",
-                "array literal requires a fixed array context",
+                "array literal requires an array context",
                 *span,
             ));
             ScalarType::Error
@@ -4604,14 +4604,12 @@ fn check_expression_type_in_module_expected(
         return ScalarType::Error;
     }
     if let ScalarExpression::ArrayLiteral { elements, span } = expression {
-        let Some(ScalarType::Array {
-            element, length, ..
-        }) = expected
-        else {
+        let literal = expected.and_then(|ty| array_literal_type(ty, elements.len(), *span));
+        let Some(ScalarType::Array { element, length, .. }) = literal.as_ref() else {
             diagnostics.push(module_diagnostic(
                 module,
                 "B0003",
-                "array literal requires a fixed array context",
+                "array literal requires an array context",
                 *span,
             ));
             return ScalarType::Error;
@@ -4646,7 +4644,7 @@ fn check_expression_type_in_module_expected(
                 diagnostics,
             );
         }
-        return expected.cloned().expect("array context");
+        return literal.expect("validated array literal type");
     }
     if let ScalarExpression::StructLiteral { fields, span } = expression {
         let Some(ScalarType::Struct(id)) = expected else {
@@ -5040,6 +5038,21 @@ fn utf8_type_from_context(
         .flat_map(|target| target.structs.iter())
         .find(|structure| structure.id == *expected_id && structure.name == "utf8")
         .map(|structure| ScalarType::Struct(structure.id.clone()))
+}
+
+// A literal always has an exact fixed extent, even when the receiving
+// context erases the extent. Preserve that evidence for storage lowering.
+fn array_literal_type(expected: &ScalarType, length: usize, span: ByteSpan) -> Option<ScalarType> {
+    match expected {
+        ScalarType::Array { .. } => Some(expected.clone()),
+        ScalarType::RuntimeArray { element, .. } => Some(ScalarType::Array {
+            element: element.clone(),
+            length: length as u64,
+            length_span: span,
+            span,
+        }),
+        _ => None,
+    }
 }
 
 fn checked_value_field<'a>(
@@ -8053,7 +8066,7 @@ fn check_expression_type(
             diagnostics.push(diagnostic(
                 program,
                 "B0003",
-                "array literal requires a fixed array context",
+                "array literal requires an array context",
                 *span,
             ));
             ScalarType::Error
@@ -9457,14 +9470,12 @@ fn check_expression_type_expected(
             return ScalarType::I32;
         }
         if let ScalarExpression::ArrayLiteral { elements, span } = expression {
-            let ScalarType::Array {
-                element, length, ..
-            } = expected
-            else {
+            let literal = array_literal_type(expected, elements.len(), *span);
+            let Some(ScalarType::Array { element, length, .. }) = literal.as_ref() else {
                 diagnostics.push(diagnostic(
                     program,
                     "B0003",
-                    "array literal requires a fixed array context",
+                    "array literal requires an array context",
                     *span,
                 ));
                 return ScalarType::Error;
@@ -9498,7 +9509,7 @@ fn check_expression_type_expected(
                     diagnostics,
                 );
             }
-            return expected.clone();
+            return literal.expect("validated array literal type");
         }
         if let ScalarExpression::StructLiteral { fields, span } = expression {
             let ScalarType::Struct(id) = expected else {

@@ -1123,6 +1123,19 @@ fn copyable_checked_dereference_remains_a_read_in_both_validators() {
 }
 
 #[test]
+fn array_literals_have_exact_extent_in_runtime_length_contexts() {
+    let text = "%%start\nstruct copy Sample { u8 value; }\nSample[] empty = [];\nu64[] values = [1,2,3];\n%%end";
+    let standalone = validate_text(text);
+    assert!(standalone.diagnostics.is_empty(), "{:?}", standalone.diagnostics);
+    let parsed = parse_source(source(), text.to_owned(), &[]);
+    let project = validate_scalar_project(ScalarProject::new(
+        vec![ScalarModule::from_program(derive_scalar_program(&parsed.result).program, Vec::new())],
+        vec![source()],
+    ));
+    assert!(project.diagnostics.is_empty(), "{:?}", project.diagnostics);
+}
+
+#[test]
 fn raw_address_of_indexed_field_preserves_checked_reference_base() {
     let text = "%%start\nstruct Row { f64[4] values; }\n*?u8(*Row,u64) address = fn(record,index) { unsafe { core.pointer_cast<*?u8>(&?(*record).values[index]) } };\n%%end";
     let parsed = parse_source(source(), text.to_owned(), &[]);
