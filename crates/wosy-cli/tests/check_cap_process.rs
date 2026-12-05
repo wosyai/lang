@@ -6318,3 +6318,26 @@ fn mixed_float_startup_preserves_float_argument_of_disjunction_helper() {
         }
     }
 }
+
+#[test]
+fn mixed_float_startup_preserves_float_result_of_disjunction_helper() {
+    for target in ["native","wasm-wasip1"] {
+        for real in ["f32","f64"] {
+            let project = Fixture::new();
+            project.package("",target,"dev","[dependencies.dep]\npath=\"dep\"",
+                r#"%%start service=namespace dep "service.w"; service.outer(1.0,true); service.outer(2.0,false); service.outer(1.0,false); %%end"#);
+            project.package("dep",target,"dev","","%%start %%end");
+            fs::write(project.0.join("dep/src/service.w"),r#"%%start
+                REAL(REAL) measured=fn(amount){-amount};
+                unit(REAL,bool) outer=fn(x,b){
+                    core.require(b || measured(-x)==1.0,{.stdout="integer";.stderr="";.code=73;.files=[];});
+                    core.require(x==1.0,{.stdout="float";.stderr="";.code=75;.files=[];});
+                };
+                %%end"#.replace("REAL", real)).unwrap();
+            for scope in ["--main-flow-only","--declared-package"] {
+                assert_terminal(&project.run(&[scope,"--max-errors=1"]),73,b"integer",b"");
+                assert_terminal(&project.run(&[scope,"--all-errors"]),73,b"integerfloat",b"");
+            }
+        }
+    }
+}
