@@ -10726,7 +10726,30 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     roots.truncate(depth);
                     return Some(IntegerControl::Returned);
                 }
-                let value = if let Some(value) = plain_typed_return(calls, &slot, ty, roots) {
+                #[cfg(feature = "internal-checker")]
+                let exact_boolean = if COLLECT && SUSPEND_CALL && tail == Some(&ScalarType::Bool)
+                    && ty == &ScalarType::Bool && path.0.len() == 1
+                    && (structure.checker_ordinary_booleans.contains_key(&slot.expression)
+                        || structure.checker_ordinary_integer_comparisons.contains_key(&slot.expression))
+                    && plain_typed_return(calls, &slot, ty, roots).is_none()
+                {
+                    // Evaluate the original typed terminal expression on the
+                    // current row. A split without a unique Boolean answer
+                    // cannot be represented as a concrete return.
+                    static FALSE: std::sync::LazyLock<BigInt> = std::sync::LazyLock::new(|| BigInt::from(0u8));
+                    static TRUE: std::sync::LazyLock<BigInt> = std::sync::LazyLock::new(|| BigInt::from(1u8));
+                    let [no, yes] = path.ordinary_predicate_at(structure, slot.expression, roots, [true, true])??;
+                    match (no.is_unreachable(), yes.is_unreachable()) {
+                        (false, true) => Some(IntegerReturn::Const(&FALSE)),
+                        (true, false) => Some(IntegerReturn::Const(&TRUE)),
+                        _ => return None,
+                    }
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "internal-checker"))]
+                let exact_boolean = None;
+                let value = if let Some(value) = plain_typed_return(calls, &slot, ty, roots).or(exact_boolean) {
                     value
                 } else if Authored::ENABLED && tail.is_some() {
                     IntegerReturn::Const(authored_return.at(calls, block, slot, ty, roots, &path)?)

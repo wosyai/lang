@@ -9490,6 +9490,15 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             && matches!(edge, OccurrenceEdge::FinalOutput { .. })
         {
             self.record_integer_final_operation(ordinal, expression);
+            if self.structure.checked_types.expressions.get(&ordinal) == Some(&ScalarType::Bool) {
+                if let Some(compound) = self.ordinary_compound(expression, names, Some(ordinal)) {
+                    if !compound.call_guard_shape().0 {
+                        self.structure.checker_ordinary_booleans.insert(ordinal, compound);
+                    }
+                } else if let Some(comparison) = self.ordinary_integer_comparison(expression, names, Some(ordinal), false) {
+                    self.structure.checker_ordinary_integer_comparisons.insert(ordinal, comparison);
+                }
+            }
         }
         #[cfg(feature = "internal-checker")]
         if checker_enabled && matches!(self.mode, WalkMode::Callable(_))
