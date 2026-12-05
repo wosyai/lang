@@ -6101,3 +6101,31 @@ fn observed_float_startup_binds_mixed_arguments_from_initialized_packages() {
         }
     }
 }
+
+#[test]
+fn observed_float_startup_feeds_real_boolean_return_into_nested_call() {
+    for target in ["native", "wasm-wasip1"] {
+        for width in ["f32", "f64"] {
+            let project = Fixture::new();
+            project.package("", target, "dev", "[dependencies.dep]\npath=\"dep\"",
+                r#"%%start service=namespace dep "service.w"; service.outer(1.0); service.outer(2.0); %%end"#);
+            project.package("dep", target, "dev", "", "%%start %%end");
+            fs::write(project.0.join("dep/src/service.w"), format!(
+                r#"%%start
+                   bool({width}) is_one=fn(x){{ x==1.0 }};
+                   unit(bool) leaf=fn(ok){{
+                       core.require(ok, {{.stdout="leaf";.stderr="";.code=73;.files=[];}});
+                   }};
+                   unit({width}) outer=fn(x){{
+                       leaf(is_one(x));
+                       core.require(x==1.0, {{.stdout="outer";.stderr="";.code=74;.files=[];}});
+                   }};
+                   %%end"#
+            )).unwrap();
+            for scope in ["--main-flow-only", "--declared-package"] {
+                assert_terminal(&project.run(&[scope,"--max-errors=1"]),73,b"leaf",b"");
+                assert_terminal(&project.run(&[scope,"--all-errors"]),73,b"leafouter",b"");
+            }
+        }
+    }
+}

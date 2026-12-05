@@ -3048,10 +3048,12 @@ fn observed_float_unit_graph(
     while let Some(target) = pending.pop() {
         if !members.insert(target) { continue; }
         let body = calls.function_body(target.0, target.1, None)?;
-        // A Float formal distinguishes this entry route from the existing
-        // integer/Boolean startup route. Descendants are discovered by
-        // authenticated call edges and can have no formals or only Bool formals.
-        if !body.checker_returns_unit()
+        // The startup statement itself must return Unit. A descendant
+        // may instead produce a Boolean used by its caller; the observed
+        // machine checks the authenticated call's result type on return.
+        let allowed_result = body.checker_returns_unit() || (target != root
+            && matches!(body.boundary.results.as_slice(), [result] if result.ty == ScalarType::Bool));
+        if !allowed_result
             || (target == root && !body.boundary.parameters.iter().any(|parameter|
                 matches!(parameter.ty, ScalarType::F32 | ScalarType::F64)))
             || body.boundary.parameters.iter().any(|parameter|
