@@ -684,6 +684,30 @@ impl<'a> ScalarBuildValidation<'a> {
     pub(crate) fn aggregate(&self, reservations: &AggregateReservations) -> Result<ClosedAggregates, String> {
         let mut result = self.results.closed_aggregates(&self.prepared.project, &self.prepared.calls, reservations, self.projected_owner_lowering_enabled(), &self.private_runtime_reads.projected)?;
         result.install_private_runtime_reads(&self.private_runtime_reads, reservations)?;
+        if self.projected_owner_lowering_enabled() {
+            let producers = reservations.bodies.iter().filter_map(|(&(module, item, arm), &eligible)|
+                (eligible && arm.is_none()).then(|| self.closed_projected_record_return(module, item)
+                    .map(|plan| ((module, item, arm), plan))).flatten()).collect();
+            result.install_projected_record_returns(&self.prepared.project, &self.prepared.calls, reservations, &producers,
+                |(module, item, arm), receipts| {
+                    let cfg = self.results.reference_cfg(module, item, arm)?;
+                    let mut query = self.results.projected_array_extents(module, item, arm)?;
+                    let mut lanes = BTreeMap::new();
+                    for (ordinal, producer) in receipts {
+                        let point = cfg.primary_call_point(*ordinal)?;
+                        query = query.with_owning_record_input(point, producer)?;
+                        let returned = producer.returning_record.as_ref()?;
+                        for field in &returned.fields {
+                            let element = producer.elements.get(field)?;
+                            if lanes.insert(field.clone(), element.clone()).is_some_and(|prior| &prior != element) {
+                                return None;
+                            }
+                        }
+                    }
+                    query.closed_plain_scalar_owner(&lanes, &BTreeSet::new())
+                })?;
+        }
+
         result.install_generic_projected_receivers(&self.generic_checked_receivers, &self.generic_checked_relays,
             &self.mixed_checked_producers, reservations)?;
         result.install_inline_checked_receivers(&self.prepared.project, &self.prepared.calls,

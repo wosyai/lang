@@ -3588,6 +3588,7 @@ pub(crate) struct ClosedBody {
     pub(crate) array_descriptor_return: bool,
     pub(crate) projected_array_return: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_record_return: Option<crate::scalar::control::ClosedProjectedOwner>,
+    pub(crate) projected_record_receiver: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_tree: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_checked_return: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_checked_receivers: BTreeMap<usize, CheckedProjectedReceiver>,
@@ -6819,6 +6820,73 @@ struct CheckedBackingUseCensus {
     exact_external_uses: BTreeSet<BodyKey>,
     consumers: BTreeMap<BodyKey, Vec<CheckedBackingUse>>,
     opaque: bool,
+}
+
+impl ClosedAggregates {
+    pub(in crate::scalar) fn install_projected_record_returns(
+        &mut self, project: &ScalarProject, calls: &ProjectCallSiteResults,
+        reservations: &AggregateReservations,
+        producers: &BTreeMap<BodyKey, crate::scalar::control::ClosedProjectedOwner>,
+        close_receiver: impl Fn(BodyKey, &[(OccurrenceOrdinal, &crate::scalar::control::ClosedProjectedOwner)])
+            -> Option<crate::scalar::control::ClosedProjectedOwner>,
+    ) -> Result<(), String> {
+        if producers.is_empty() { return Ok(()); }
+        let module_at = |module: usize| {
+            let row = project.modules.get(module)?;
+            let sites = calls.modules.get(module)?.as_ref().ok()?;
+            Some(ModuleInput { source: &row.source, items: &row.items, structs: &row.structs, calls: sites })
+        };
+        let declarations = producers.keys().map(|&(module, item, arm)| {
+            let input = module_at(module)?;
+            let ScalarItem::Function(function) = input.items.get(item)? else { return None };
+            if arm.is_some() { return None; }
+            Some(((input.source, function.name_span), (module, item)))
+        }).collect::<Option<HashMap<_, _>>>().ok_or("missing owning record producer declaration")?;
+        let initializers = reservations.modules.iter().map(|&module|
+            module_at(module).map(|row| &row.calls.initialization)).collect::<Option<Vec<_>>>()
+            .ok_or("owning record call census lacks module initialization")?;
+        let census = CheckedBackingUseCensus::collect(reservations, &module_at, &declarations, initializers.into_iter())?;
+        let mut by_receiver = BTreeMap::<BodyKey, Vec<_>>::new();
+        let mut activated = BTreeSet::new();
+        for (&producer, proof) in producers {
+            let Some(uses) = census.consumers.get(&producer) else { continue; };
+            if census.opaque || census.excluded.contains(&(producer.0, producer.1))
+                || census.exact_external_uses.contains(&producer)
+                || uses.iter().any(|site| !site.closed || site.body.2.is_some() || producers.contains_key(&site.body))
+            { return Err("owning record result requires a complete typed call inventory".into()); }
+            let (&(source, span), _) = declarations.iter().find(|(_, key)| **key == (producer.0, producer.1))
+                .ok_or("owning record declaration absent from census")?;
+            for site in uses {
+                by_receiver.entry(site.body).or_default().push((site.occurrence, proof, SourceSpan::new(source.clone(), span)));
+            }
+            activated.insert(producer);
+        }
+        let mut closed_receivers = BTreeMap::new();
+        for (&receiver, sites) in &by_receiver {
+            let receipts: Vec<_> = sites.iter().map(|(call, proof, _)| (*call, *proof)).collect();
+            let plan = close_receiver(receiver, &receipts).ok_or("owning record lacks an exact receiver lifecycle")?;
+            closed_receivers.insert(receiver, plan);
+        }
+        for producer in activated {
+            let plan = self.bodies.entry(producer).or_default();
+            if plan.ordinary_result || plan.returning.is_some() || plan.projected_tree.is_some()
+                || plan.projected_record_return.replace(producers[&producer].clone()).is_some()
+            { return Err("owning record producer claims a competing result ABI".into()); }
+            plan.ordinary_result = true;
+        }
+        for (receiver, projected) in closed_receivers {
+            let plan = self.bodies.entry(receiver).or_default();
+            if plan.projected_tree.is_some() || plan.projected_record_receiver.replace(projected).is_some() {
+                return Err("owning record receiver claims a competing lifecycle".into());
+            }
+            for (ordinal, _, declaration) in by_receiver.remove(&receiver).ok_or("missing owning record receipt sites")? {
+                if plan.ordinary_calls.insert(ordinal.0, declaration).is_some() {
+                    return Err("owning record call has another ownership route".into());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl CheckedBackingUseCensus {
