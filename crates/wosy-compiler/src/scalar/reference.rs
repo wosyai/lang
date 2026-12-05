@@ -7311,6 +7311,18 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     (point, primary_ordinal, receiver.ty.clone()));
             }
         }
+        if ordinary_runtime_receive && self.capture_projected_owners
+            && matches!(primary, ScalarExpression::Call { .. })
+            && !calls.declared_unsafe_calls.contains(&primary_ordinal.0)
+        {
+            if let Some(call) = call_producer.filter(|point| Some(*point) == initializer
+                && matches!(&self.cfg.points[point.0].kind, CfgPointKind::Call { output: 0,
+                    target: ResolvedCallTarget::ModuleCallable { concrete: ConcreteCallSelection::Declaration, .. }, .. }))
+            {
+                self.proof_points.direct_array_call_receivers.insert(primary_ordinal,
+                    (call, id.clone(), receiver.ty.clone()));
+            }
+        }
         if let Some(paths) = ordinary_array_receive {
             self.proof_points.ordinary_array_receivers.insert(id.clone(), primary_ordinal);
             self.aggregate_result.ordinary_array_receivers.push((
