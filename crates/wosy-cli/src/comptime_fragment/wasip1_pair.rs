@@ -178,7 +178,9 @@ fn typed_terminal_identity(
         ComptimeValue::Scalar(match capture {
             Capture::Bool(value) => Scalar::Bool(*value),
             Capture::I32(value) => Scalar::Signed { width: 32, value: i64::from(*value) },
+            Capture::I64(value) => Scalar::Signed { width: 64, value: *value },
             Capture::U32(value) => Scalar::Unsigned { width: 32, value: u64::from(*value) },
+            Capture::U64(value) => Scalar::Unsigned { width: 64, value: *value },
         })
     }).collect::<Vec<_>>();
     let key = ComptimeInputs {

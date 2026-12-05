@@ -12,7 +12,9 @@ use wosy_syntax::{ByteSpan, SourceIdentity};
 pub enum ComptimeCapturedScalar {
     Bool(bool),
     I32(i32),
+    I64(i64),
     U32(u32),
+    U64(u64),
 }
 
 impl ComptimeCapturedScalar {
@@ -20,7 +22,9 @@ impl ComptimeCapturedScalar {
         match self {
             Self::Bool(value) => (ScalarType::Bool, u64::from(value)),
             Self::I32(value) => (ScalarType::I32, u64::from(value as u32)),
+            Self::I64(value) => (ScalarType::I64, value as u64),
             Self::U32(value) => (ScalarType::U32, u64::from(value)),
+            Self::U64(value) => (ScalarType::U64, value),
         }
     }
 }
@@ -43,11 +47,19 @@ fn literal(binding: &ScalarBinding) -> Option<ComptimeCapturedScalar> {
         (ScalarType::Bool, ScalarExpression::Boolean { value, .. }) => Some(ComptimeCapturedScalar::Bool(*value)),
         (ScalarType::U32, ScalarExpression::Integer { value, .. }) =>
             u32::try_from(value).ok().map(ComptimeCapturedScalar::U32),
+        (ScalarType::U64, ScalarExpression::Integer { value, .. }) =>
+            u64::try_from(value).ok().map(ComptimeCapturedScalar::U64),
+        (ScalarType::I64, ScalarExpression::Integer { value, .. }) =>
+            i64::try_from(value).ok().map(ComptimeCapturedScalar::I64),
         (ScalarType::I32, ScalarExpression::Integer { value, .. }) =>
             i32::try_from(value).ok().map(ComptimeCapturedScalar::I32),
         (ScalarType::I32, ScalarExpression::Unary { operator: UnaryOperator::Negate, operand, .. }) => {
             let ScalarExpression::Integer { value, .. } = operand.as_ref() else { return None; };
             i32::try_from(-value).ok().map(ComptimeCapturedScalar::I32)
+        }
+        (ScalarType::I64, ScalarExpression::Unary { operator: UnaryOperator::Negate, operand, .. }) => {
+            let ScalarExpression::Integer { value, .. } = operand.as_ref() else { return None; };
+            i64::try_from(-value).ok().map(ComptimeCapturedScalar::I64)
         }
         _ => None,
     }
