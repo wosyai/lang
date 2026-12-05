@@ -2851,6 +2851,43 @@ fn computed_bindings_and_assignments_share_the_real_qualified_numeric_values() {
 }
 
 #[test]
+fn startup_call_evaluates_qualified_integer_arguments_before_the_real_call() {
+    let first=require("argument",48,"argument.txt").replacen("false","data == 7",1);
+    let last=require("last",49,"last.txt");
+    for layout in ["native","wasm-wasip1"] {
+        for (initial,write,passes) in [("6","",true),("2","",false),
+            ("2","lib.value=6;",true),("6","lib.value=2;",false)] {
+            let app=format!(r#"%%start
+                lib=namespace foreign "source.w";
+                unit(i8) observe=fn(data) {{ {first} }};
+                {write}
+                observe(lib.value+1);
+                {last}
+            %%end"#);
+            let project=Fixture::new();
+            project.package("",layout,"dev","[dependencies.foreign]\npath = \"foreign\"",&app);
+            project.package("foreign",layout,"dev","","%%start\n%%end");
+            fs::write(project.0.join("foreign/src/source.w"),
+                format!("%%start i8 value={initial}; %%end")).unwrap();
+            for scope in ["--main-flow-only","--declared-package"] {
+                for (budget,all) in [("--max-errors=1",false),("--all-errors",true)] {
+                    let observed=project.run(&[scope,budget]);
+                    let (status,out,err)=match(passes,all) {
+                        (true,_) => (49,"last","[last]"),
+                        (false,true) => (48,"argumentlast","[argument][last]"),
+                        (false,false) => (48,"argument","[argument]"),
+                    };
+                    assert_terminal(&observed,status,out.as_bytes(),err.as_bytes());
+                    assert_eq!(project.output().join("argument.txt").exists(),!passes);
+                    assert_eq!(project.output().join("last.txt").exists(),all||passes);
+                    project.clear();
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn check_cap_process_preserves_exact_values_beyond_former_passive_nesting_ceiling() {
     let layers = 20;
     let ty = format!("f32{}", "[1]".repeat(layers));

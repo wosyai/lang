@@ -2791,6 +2791,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
             }
             if !topology.structure.checker_directives.contains_key(expression)
                 && !topology.conditionals.contains_key(expression)
+                && !topology.call_targets.contains_key(expression)
             {
                 completed_arrays.clear();
                 projected_storage.forget();
@@ -3726,8 +3727,36 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
         }))
     } else { None };
     #[cfg(feature = "internal-checker")]
+    let prepared_arguments = {
+        use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent};
+        let mut arguments = HashMap::new();
+        if allow_authored_startup {
+            if let Some(signature) = topology.checked_call_signatures.get(&expression) {
+                for (slot, ty) in signature.parameters.iter().enumerate() {
+                    let Some(OccurrenceNode::Expression(argument)) = structure.edges.get(&(
+                        OccurrenceParent::Expression(expression), OccurrenceEdge::CallArgument(slot),
+                    )) else { continue; };
+                    let Some(tape) = structure.checker_initializer_integer_tapes.get(argument) else { continue; };
+                    if !is_integer_type(ty) || structure.checked_types.expressions.get(argument) != Some(ty) {
+                        return Err(ProjectCheck::MissingRootOccurrences);
+                    }
+                    let value = evaluate_startup_integer_expression(tape, storage, reads)
+                        .ok_or(ProjectCheck::Unsupported)?;
+                    arguments.insert(*argument, (ty, value));
+                }
+            }
+        }
+        arguments
+    };
+    // Argument evaluation precedes execution of the call, which may mutate an
+    // owner not represented in the exact projected state.
+    #[cfg(feature = "internal-checker")]
     if let Some(reads)=reads {reads.invalidate_after_unprojected_call();}
     match run_initializer_call(topology, actual, expression, &ScalarType::Unit, None, |argument, ty| {
+        #[cfg(feature = "internal-checker")]
+        if let Some((prepared_ty, value)) = prepared_arguments.get(&argument) {
+            return (*prepared_ty == ty).then_some(value);
+        }
         if allow_authored_startup {
             initialized_scalar_initializer_argument(topology, storage, argument, ty)
         } else if COLLECT {
