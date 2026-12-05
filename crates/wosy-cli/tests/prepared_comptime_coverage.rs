@@ -2632,6 +2632,50 @@ fn imported_comptime_capture_distinguishes_same_named_bindings_across_packages()
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "requires clang, wasm-ld, python3 and wasmtime"]
+fn imported_comptime_capture_tracks_initialization_through_a_distinct_alias() {
+    for (early, should_build) in [("beta", true), ("alpha", false)] {
+        let fixture = Scratch::new();
+        let root = &fixture.0.join("app");
+        fs::create_dir(root).unwrap();
+        typed_aggregate_project(root);
+        let manifest = root.join("wosy.toml");
+        fs::write(&manifest, fs::read_to_string(&manifest).unwrap()
+            .replace(r#""artifact-build-ordered""#, r#""artifact-build-ordered-project""#)
+            + "\n[dependencies.alpha]\npath = \"../alpha\"\n[dependencies.beta]\npath = \"../beta\"\n").unwrap();
+        for package in ["alpha", "beta"] {
+            let dependency = fixture.0.join(package);
+            fs::create_dir_all(dependency.join("src")).unwrap();
+            fs::write(dependency.join("wosy.toml"),
+                format!("[package]\nname = \"{package}\"\nsource_root = \"src\"\n")).unwrap();
+            // Both actual packages export the same name and same value. Only
+            // the exact owner, not spelling or value, can prove readiness.
+            fs::write(dependency.join("src/library.w"), "%%start\nu32 constant = 14;\n%%end\n").unwrap();
+        }
+        let main = root.join("main.w");
+        fs::write(&main, fs::read_to_string(&main).unwrap().replace("%%start\n",
+            &format!("%%start\nfirst_load = namespace {early} \"library.w\";\n"))
+            .replace("u32 left = 14;", "u32 left = selected.constant;")
+            .replace("u32 first = result.left;",
+                "selected = namespace beta \"library.w\";\nu32 first = result.left;")).unwrap();
+        let built = typed_aggregate_command(root, "build");
+        let diagnostic = String::from_utf8_lossy(&built.stderr);
+        if should_build {
+            assert!(built.status.success(), "{diagnostic}");
+            typed_aggregate_success(root, "run");
+            assert_eq!(fs::read(root.join("evaluator-order")).unwrap(), b"[14,10]\n");
+        } else {
+            assert!(!built.status.success());
+            assert!(diagnostic.contains("imported comptime binding is not initialized"), "{diagnostic}");
+            assert!(!root.join("evaluator-builds").exists());
+            assert!(!root.join("evaluator-order").exists());
+            assert!(!root.join(".wosy/artifacts/app/dev/main/incremental/artifact-manifest.json").exists());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 #[ignore = "requires clang, wasm-ld, python3 and wasmtime if an invalid capture reaches tools"]
 fn imported_comptime_capture_refuses_unproved_initialization_before_tools() {
     let namespace = "lib = namespace app \"library.w\";\n";
