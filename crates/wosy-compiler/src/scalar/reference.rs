@@ -7588,30 +7588,37 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 self.proof_points.standard_projected_births.insert(birth.bind, birth);
             }
         }
+        // Receiving a typed whole record is a statement-local receipt.
+        // Branches can receive and transfer distinct allocations before
+        // their lexical exit; later analyses validate the complete scope.
+        if self.capture_call_points && self.capture_projected_owners && outputs.secondary.is_empty()
+            && !binding.is_allocation && binding.fallible_assignment.is_none()
+            && !block.unsafe_context && matches!(primary, ScalarExpression::Call { .. })
+            && !calls.declared_unsafe_calls.contains(&primary_ordinal.0)
+        {
+            if let (ScalarType::Struct(structure), Some((value, bind))) = (&receiver.ty, initializer.zip(self.cursor)) {
+                let producer = self.cfg.points.get(value.0);
+                if call_producer == Some(value)
+                    && producer.is_some_and(|point| point.successors.as_slice() == [bind]
+                        && matches!(point.kind, CfgPointKind::Call { output: 0,
+                            target: ResolvedCallTarget::ModuleCallable { concrete: ConcreteCallSelection::Declaration, .. }, .. }))
+                {
+                    if let Some(CfgPointKind::Bind { binding: carrier }) = self.cfg.points.get(bind.0).map(|point| &point.kind) {
+                        self.proof_points.owning_record_call_receivers.insert(carrier.clone(),
+                            (value, bind, primary_ordinal, structure.clone()));
+                    }
+                }
+            }
+        }
         if self.capture_call_points && self.capture_projected_owners && scope == ReferenceScopeId(0)
             && outputs.secondary.is_empty() && matches!(&receiver.ty, ScalarType::Struct(_))
             && !binding.is_allocation
         {
-            // Only nominate whole, named storage transfers. The owner
-            // solver still has to prove the authored enclosing field and
-            // its full transfer to any later binding or retirement.
+            // Indexed roots still require their existing root-specific
+            // inventory proof independently of ordinary record receipts.
             if let Some((value, bind)) = initializer.zip(self.cursor) {
                 if let Some(CfgPointKind::Bind { binding: carrier }) = self.cfg.points.get(bind.0).map(|point| &point.kind) {
                     let carrier = carrier.clone();
-                    if let ScalarType::Struct(structure) = &receiver.ty {
-                        let producer = self.cfg.points.get(value.0);
-                        if binding.fallible_assignment.is_none()
-                            && matches!(primary, ScalarExpression::Call { .. })
-                            && !calls.declared_unsafe_calls.contains(&primary_ordinal.0)
-                            && call_producer == Some(value)
-                            && producer.is_some_and(|point| point.successors.as_slice() == [bind]
-                                && matches!(point.kind, CfgPointKind::Call { output: 0,
-                                    target: ResolvedCallTarget::ModuleCallable { concrete: ConcreteCallSelection::Declaration, .. }, .. }))
-                        {
-                            self.proof_points.owning_record_call_receivers.insert(carrier.clone(),
-                                (value, bind, primary_ordinal, structure.clone()));
-                        }
-                    }
                     let mut roots = Vec::new();
                     if let Some(inputs) = self.proof_points.projected_array_inputs.get(&value) {
                         if inputs.iter().any(|input| input.transfer.is_some()) {
