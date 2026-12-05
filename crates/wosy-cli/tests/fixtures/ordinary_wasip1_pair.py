@@ -145,7 +145,11 @@ elif operation in ("artifact-check", "artifact-build", "artifact-build-min", "ar
         expected = -2147483648 if operation == "artifact-build-min" else 10
         if Path("refuse-final-builder").is_file():
             sys.exit(72)
-    if operation in ("artifact-build-ordered", "artifact-build-ordered-project"):
+    if operation == "artifact-build-ordered-project":
+        expectation = Path("expected-project-capture")
+        captured = int(expectation.read_text()) if expectation.exists() else 14
+        checks = [("first", captured), ("second", captured ^ 4), ("tied", 4)]
+    elif operation == "artifact-build-ordered":
         checks = [("first", 14), ("second", 10), ("tied", 4)]
     elif operation == "artifact-build-exported":
         if Path("audit-compiler-reuse").exists():

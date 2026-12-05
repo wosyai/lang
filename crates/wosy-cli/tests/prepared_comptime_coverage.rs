@@ -2505,6 +2505,27 @@ fn exact_comptime_capture_of_concrete_imported_namespace_binding() {
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     typed_aggregate_success(root, "run");
     assert_eq!(fs::read(root.join("evaluator-order")).unwrap(), b"[14,10]\n");
+    let selected = || wosy_project::SelectedArtifactGeneration::open(
+        &root.join(".wosy/artifacts/app/dev/main/incremental"),
+    ).unwrap().unwrap();
+    let first = selected().manifest().comptime.clone().unwrap();
+    fs::write(root.join("library.w"), "%%start\nu32 constant = 15;\n%%end\n").unwrap();
+    assert!(!typed_aggregate_command(root, "run").status.success());
+    // Only the test observer's expected value changes. The authored block,
+    // configured tool commands, and declared watch remain unchanged.
+    fs::write(root.join("expected-project-capture"), "15").unwrap();
+    typed_aggregate_success(root, "build");
+    typed_aggregate_success(root, "run");
+    let second = selected().manifest().comptime.clone().unwrap();
+    assert_ne!(first.observed_evaluators[0].key, second.observed_evaluators[0].key);
+    assert_ne!(first.result_root, second.result_root);
+    assert_eq!(first.configuration_inputs, second.configuration_inputs);
+    assert_eq!(first.watches, second.watches);
+    assert_eq!(fs::read(root.join("evaluator-order")).unwrap(), b"[14,10]\n[15,11]\n");
+    let warm = typed_aggregate_success(root, "build");
+    assert!(String::from_utf8_lossy(&warm.stderr).contains("reused compiler LLVM after executing current comptime"));
+    assert_eq!(selected().manifest().comptime.as_ref().unwrap().result_root, second.result_root);
+    assert_eq!(fs::read(root.join("evaluator-order")).unwrap(), b"[14,10]\n[15,11]\n[15,11]\n");
 }
 
 #[cfg(target_os = "linux")]
