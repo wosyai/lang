@@ -43,6 +43,27 @@ fn prepare_initializer_test(
 }
 
 #[test]
+fn reborrow_after_scalar_conditional_preserves_typed_parent() {
+    let text = r#"%%start
+struct Row { f64[4] values; }
+u64(*!Row,i32) capture = fn(record,lane) {
+ if (lane >= 4) { 0 } else {
+  (*record).values[core.int_extend<u64>(lane)] = 1.0;
+  u64 bit=if(lane<0){1}else{0};
+  bit | capture(&!(*record),lane+1)
+ }
+};
+%%end"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        emit_scalar_build_single_module_llvm(&build).unwrap();
+        emit_scalar_build_project_llvm(&build).unwrap();
+    }
+}
+
+#[test]
 fn erased_extent_crosses_storage_and_move_without_changing_scalar_entry_abi() {
     let text = r#"%%start
 struct copy Sample { u64 value; }

@@ -904,8 +904,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
             end: self.cursor.expect("then branch terminal"),
         };
         let then_checked = self.checked.clone();
+        let then_origins = self.origins.clone();
 
-        self.names = incoming_names;
+        self.names = incoming_names.clone();
         self.origins = incoming_origins.clone();
         self.checked = incoming_checked.clone();
         self.cursor = Some(branch);
@@ -921,7 +922,16 @@ impl<'a> ReferenceFlowBuilder<'a> {
             _ => unreachable!("conditional syntax and region disagree on else arm"),
         };
         self.checked.extend(then_checked);
-        self.origins.clear();
+        // Only bindings live before the conditional can flow out of either arm.
+        // Retain the exact union when both arms computed provenance; leave any
+        // missing fact for the CFG solver, never replace it with an assumption.
+        let mut joined_origins = BTreeMap::new();
+        for binding in incoming_names.values() {
+            if let (Some(left), Some(right)) = (then_origins.get(binding), self.origins.get(binding)) {
+                joined_origins.insert(binding.clone(), left.union(right).copied().collect());
+            }
+        }
+        self.origins = joined_origins;
         self.cursor = None;
         Ok([then_arm, else_arm])
     }
