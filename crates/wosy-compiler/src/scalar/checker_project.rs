@@ -2278,7 +2278,8 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
             #[cfg(feature = "internal-checker")]
             if startup_trace_requested(failures) && !passive_literal && passive_return.is_none() && passive_import.is_none()
                 && external_integer.is_none() && symbolic_return.is_none() && passive_float.is_none() && observed_f64_return.is_none() && passive_integer.is_none() && passive_enum.is_none()
-                && passive_boolean.is_none() && !matches!(binding.value, ScalarExpression::Boolean { .. } | ScalarExpression::Char { .. })
+                && passive_boolean.is_none() && passive_callable.is_none()
+                && !matches!(binding.value, ScalarExpression::Boolean { .. } | ScalarExpression::Char { .. })
                 && !(matches!(binding.value, ScalarExpression::If { .. }) && startup_ordinary_scalars_requested(failures))
                 && !(matches!(binding.value, ScalarExpression::Call { .. }) && failures.as_ref()
                     .and_then(|effects| effects.startup_search.as_ref())
