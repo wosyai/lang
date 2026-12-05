@@ -1123,6 +1123,23 @@ fn copyable_checked_dereference_remains_a_read_in_both_validators() {
 }
 
 #[test]
+fn typed_unsigned_arithmetic_inside_comparison_keeps_operand_width() {
+    let valid = "%%start\nbool(u64,u64) same = fn(lo,hi) { hi-lo==1 };\n%%end";
+    let invalid = valid.replace("bool(u64,u64)", "bool(u32,u64)");
+    for (text, reject) in [(valid, false), (&invalid, true)] {
+        let standalone = validate_text(text);
+        let parsed = parse_source(source(), text.to_owned(), &[]);
+        let project = validate_scalar_project(ScalarProject::new(
+            vec![ScalarModule::from_program(derive_scalar_program(&parsed.result).program, Vec::new())],
+            vec![source()],
+        ));
+        for diagnostics in [&standalone.diagnostics, &project.diagnostics] {
+            assert_eq!(diagnostics.iter().any(|d| d.code == "B0003"), reject, "{diagnostics:?}");
+        }
+    }
+}
+
+#[test]
 fn array_literals_have_exact_extent_in_runtime_length_contexts() {
     let text = "%%start\nstruct copy Sample { u8 value; }\nSample[] empty = [];\nu64[] values = [1,2,3];\n%%end";
     let standalone = validate_text(text);

@@ -3265,9 +3265,15 @@ fn infer_float_literal_arithmetic(
 
 fn required_binary_arithmetic_type<'a>(
     expected: Option<&'a ScalarType>,
-    left: &ScalarType,
+    left: &'a ScalarType,
 ) -> Option<&'a ScalarType> {
-    expected.or_else(|| (!is_float_type(left)).then_some(&ScalarType::I32))
+    expected.or_else(|| {
+        if integer_width(left).is_some() || is_float_type(left) {
+            Some(left)
+        } else {
+            Some(&ScalarType::I32)
+        }
+    })
 }
 
 fn float_conversion_source_context(
@@ -9479,22 +9485,12 @@ fn check_expression_type_expected(
                 expect_type(program, &left_type, &right_type, *span, diagnostics);
                 return left_type;
             }
-            expect_type(
-                program,
-                if arithmetic_context {
-                    expected
-                } else {
-                    &ScalarType::I32
-                },
-                &left_type,
-                *span,
-                diagnostics,
-            );
-            expect_type(program, &left_type, &right_type, *span, diagnostics);
-            if arithmetic_context {
-                return expected.clone();
+            let required = required_binary_arithmetic_type(arithmetic_context.then_some(expected), &left_type);
+            if let Some(required) = required {
+                expect_type(program, required, &left_type, *span, diagnostics);
             }
-            return ScalarType::I32;
+            expect_type(program, &left_type, &right_type, *span, diagnostics);
+            return required.cloned().unwrap_or(left_type);
         }
         if let ScalarExpression::ArrayLiteral { elements, span } = expression {
             let literal = array_literal_type(expected, elements.len(), *span);
