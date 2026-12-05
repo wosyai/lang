@@ -270,3 +270,11 @@ exit = 0
 stdout = "expected/empty"
 stderr = "expected/empty"
 exact = true
+
+[[assert]]
+source = "project/src/owning_record_move_in_lexical_block.w"
+command = ["wosy", "run", "app"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
