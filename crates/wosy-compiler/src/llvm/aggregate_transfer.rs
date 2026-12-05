@@ -94,6 +94,7 @@ pub(super) struct AggregateEmitter<'ctx, 'plan> {
     pub(super) private_runtime_access_pair: Option<(inkwell::values::IntValue<'ctx>, inkwell::values::IntValue<'ctx>)>,
     destination: Option<PointerValue<'ctx>>,
     ordinary_destination: Option<PointerValue<'ctx>>,
+    record_return_sidecar: Option<PointerValue<'ctx>>,
     local_choice_destination: Option<PointerValue<'ctx>>,
     local_choice_committed: usize,
     local_choice_visited: usize,
@@ -201,8 +202,12 @@ impl<'ctx, 'plan> AggregateEmitter<'ctx, 'plan> {
         {
             return Err("overlapping ordinary and checked aggregate conventions".into());
         }
+        if plan.projected_record_return.is_some() && (!plan.ordinary_result || plan.fixed_view_backing.is_some()) {
+            return Err("owning record result overlaps another result convention".into());
+        }
         let ordinary_destination = if plan.ordinary_result {
-            let sidecars = 1 + usize::from(plan.fixed_view_backing.is_some());
+            let sidecars = 1 + usize::from(plan.fixed_view_backing.is_some())
+                + usize::from(plan.projected_record_return.is_some());
             if destination.is_some() || !plan.inputs.is_empty() || definition.count_params() as usize != parameter_count + sidecars {
                 return Err("overlapping ordinary aggregate destination".into());
             }
@@ -214,6 +219,12 @@ impl<'ctx, 'plan> AggregateEmitter<'ctx, 'plan> {
         } else {
             None
         };
+        let record_return_sidecar = plan.projected_record_return.as_ref().map(|projected| {
+            let returned = projected.returning_record.as_ref().ok_or("missing owning record ABI proof")?;
+            if returned.fields.is_empty() { return Err("empty owning record ABI inventory"); }
+            definition.get_last_param().map(|value| value.into_pointer_value())
+                .ok_or("missing owning record result sidecar")
+        }).transpose()?;
         let inputs = plan.inputs.keys().copied().enumerate().map(|(offset, slot)| {
             let position = (definition.count_params() as usize).checked_sub(plan.inputs.len())
                 .and_then(|first| u32::try_from(first + offset).ok())
@@ -272,6 +283,7 @@ impl<'ctx, 'plan> AggregateEmitter<'ctx, 'plan> {
             inputs,
             destination,
             ordinary_destination,
+            record_return_sidecar,
             local_choice_destination: None,
             local_choice_committed: 0,
             local_choice_visited: 0,
@@ -1092,7 +1104,7 @@ pub(super) fn definition_type<'ctx>(
             .collect::<Vec<BasicMetadataTypeEnum<'ctx>>>();
         let pointer = context.ptr_type(AddressSpace::default());
         arguments.push(pointer.into());
-        if plan.is_some_and(|body| body.fixed_view_backing.is_some()) {
+        if plan.is_some_and(|body| body.fixed_view_backing.is_some() || body.projected_record_return.is_some()) {
             arguments.push(pointer.into());
         }
         return Ok(context.void_type().fn_type(&arguments, false));
@@ -3296,6 +3308,7 @@ pub(super) fn commit_return<'ctx>(
         return Ok(());
     }
     if let Some(destination) = aggregate.ordinary_destination {
+        let record_return_sidecar = aggregate.record_return_sidecar;
         let [output] = outputs.outputs.as_slice() else {
             return Err("invalid ordinary aggregate returned value".into());
         };
@@ -3310,6 +3323,9 @@ pub(super) fn commit_return<'ctx>(
             }
         } else {
             store_value(context, state, destination, &output.ty, result.clone())?;
+        }
+        if let Some(sidecar) = record_return_sidecar {
+            super::projected_owner::publish_record_return(context, state, block, result, outputs, sidecar)?;
         }
         state.aggregate.as_mut().expect("ordinary aggregate frame").ordinary_committed = true;
         return Ok(());
