@@ -76,7 +76,7 @@ pub(crate) enum EmittableProjectedBinding {
     FixedArrayMove { source: ReferenceBindingId, rhs: usize },
     Literal { field: ScalarStructFieldId, source: ReferenceBindingId, rhs: usize },
     Move { field: ScalarStructFieldId, source: ReferenceBindingId, choice: Option<[usize; 2]> },
-    SelectRecord { field: ScalarStructFieldId, arms: [(ReferenceBindingId, usize, bool); 2] },
+    SelectRecord { field: ScalarStructFieldId, arms: [(ReferenceBindingId, usize, bool); 2], cleanup_block: Option<usize> },
     Detach { field: ScalarStructFieldId, source: ReferenceBindingId, rhs: usize },
 }
 
@@ -714,13 +714,13 @@ impl<'a> ProjectedExtents<'a> {
             || (first.owner == second.owner && (first.local || second.local))
         { return None; }
         if first.owner != second.owner && (!first.local || !second.local) {
-            // Both preexisting owners must share the function cleanup
-            // endpoint. Branch-local choices have no unselected allocation.
-            let root = crate::scalar::ReferenceScopeId(0);
-            if self.cfg.points.get(bind.0)?.scope != root
-                || [first, second].into_iter().filter(|arm| !arm.local).any(|arm|
-                    !self.cfg.points.iter().any(|point| point.id < join && point.scope == root
-                        && matches!(&point.kind, K::Bind { binding } if binding == arm.owner)))
+            // The surviving cleanup has the exact common authored
+            // endpoint; neither unselected backing may be released at the
+            // inner choice join. Branch-local choices have no complement.
+            let K::Bind { binding } = &self.cfg.points.get(bind.0)?.kind else { return None; };
+            let endpoint = self.ordinary_owner_exit(binding)?;
+            if [first, second].into_iter().filter(|arm| !arm.local)
+                .any(|arm| self.ordinary_owner_exit(arm.owner) != Some(endpoint))
             { return None; }
         }
         Some((structure, [first, second]))
@@ -3277,8 +3277,13 @@ impl<'a> ProjectedExtents<'a> {
                     }
                     T::SelectRecord { owner, field, arms, .. } => {
                         transfers.extend(arms.iter().map(|arm| arm.moved));
+                        let cleanup_block = if arms.iter().any(|arm| !arm.local) {
+                            let (endpoint, block) = self.ordinary_owner_exit(owner)?;
+                            (endpoint != exit).then_some(block)
+                        } else { None };
                         (*owner, lanes.get(field)?, EmittableProjectedBinding::SelectRecord {
                             field: (*field).clone(), arms: arms.map(|arm| (arm.owner.clone(), arm.ordinal, arm.local)),
+                            cleanup_block,
                         })
                     }
                     T::DetachField { owner, field, source, transfer, rhs } => {
@@ -3526,11 +3531,12 @@ impl<'a> ProjectedExtents<'a> {
         }
         let mut moves = BTreeMap::<_, Vec<(Owner<'b>, Option<&'b ScalarStructFieldId>, Vacancy<'b>)>>::new();
         let mut selected_record_moves = BTreeMap::<CfgPointId, Vec<(Owner<'b>, CfgPointId, Option<Owner<'b>>, bool)>>::new();
-        let mut expected_selected_cleanup = BTreeSet::new();
+        let mut expected_selected_cleanup = BTreeMap::<CfgPointId, BTreeSet<(CfgPointId, Option<&'b ScalarStructFieldId>)>>::new();
         if let Some(record) = returning_record.filter(|record| record.movements.first()
             .is_some_and(|movement| record.complementary_cleanup(movement.ordinal).is_some()))
         {
-            expected_selected_cleanup.extend(record.fields.iter().map(|field| (record.output, Some(field))));
+            expected_selected_cleanup.entry(release).or_default()
+                .extend(record.fields.iter().map(|field| (record.output, Some(field))));
         }
         let mut selected_record_exits = BTreeMap::<CfgPointId, BTreeSet<(CfgPointId, Option<&'b ScalarStructFieldId>)>>::new();
         let mut retirements = BTreeMap::new();
@@ -3567,9 +3573,12 @@ impl<'a> ProjectedExtents<'a> {
                     ((*source, Some(*field)), None, *transfer, Vacancy::Transferred),
                 T::WholeMove { source, field, transfer, .. } =>
                     ((*source, Some(*field)), Some(*field), *transfer, Vacancy::Unchanged),
-                T::SelectRecord { field, join, arms, .. } => {
+                T::SelectRecord { owner, field, join, arms } => {
                     let retain = arms.iter().any(|arm| !arm.local);
-                    if retain && !expected_selected_cleanup.insert((*join, Some(*field))) { return None; }
+                    if retain {
+                        let (end, _) = self.ordinary_owner_exit(owner)?;
+                        if !expected_selected_cleanup.entry(end).or_default().insert((*join, Some(*field))) { return None; }
+                    }
                     for (i, arm) in arms.iter().enumerate() {
                         let complement = (!arms[1 - i].local).then_some((arms[1 - i].owner, Some(*field)));
                         selected_record_moves.entry(arm.moved).or_default()
@@ -4092,10 +4101,15 @@ impl<'a> ProjectedExtents<'a> {
                         live.aliases.remove(owner);
                     }
                 }
+                if let Some(cleanup) = expected_selected_cleanup.get(&point.id) {
+                    for owned in cleanup {
+                        if !live.selected_cleanup.remove(owned) { return None; }
+                    }
+                }
                 if point.id == release {
                     if (returning.is_some() || returning_record.is_some() || checked_indexed_alternatives.is_some()) && !live.transferred_result { return None; }
                     if !live.loans.is_empty() || !live.indexed_loans.is_empty()
-                        || std::mem::take(&mut live.selected_cleanup) != expected_selected_cleanup
+                        || !live.selected_cleanup.is_empty()
                     { return None; }
                     let leaving = leaving?;
                     for (owner, former) in std::mem::take(&mut live.standalone) {

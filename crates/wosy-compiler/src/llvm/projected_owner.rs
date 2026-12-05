@@ -240,6 +240,7 @@ struct SelectedRecordField {
     from: ReferenceBindingId,
     complement: Option<ReferenceBindingId>,
     conditional_cleanup: bool,
+    cleanup_block: Option<usize>,
     destination: ReferenceBindingId,
     field: ScalarStructFieldId,
     element: ScalarType,
@@ -277,7 +278,7 @@ pub(super) struct ProjectedOwnerEmitter<'ctx> {
     selected_record_arms: BTreeMap<usize, Vec<SelectedRecordField>>,
     used_selected_record_arms: BTreeSet<usize>,
     selected_record_slots: BTreeMap<(ReferenceBindingId, ScalarStructFieldId), ProjectedPairSlot<'ctx>>,
-    selected_cleanup_slots: BTreeMap<(Option<ReferenceBindingId>, ScalarStructFieldId), (ProjectedPairSlot<'ctx>, Option<PointerValue<'ctx>>)>,
+    selected_cleanup_slots: BTreeMap<(Option<usize>, Option<ReferenceBindingId>, ScalarStructFieldId), (ProjectedPairSlot<'ctx>, Option<PointerValue<'ctx>>)>,
     tree_formals: BTreeSet<usize>,
     handoff_sidecars: BTreeMap<IndexedTreeInputKey, PointerValue<'ctx>>,
     handed_off_trees: BTreeSet<usize>,
@@ -304,12 +305,12 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
             .map(|(_, call, fields)| (*call, fields.keys().cloned().collect())).collect();
         let mut selected_record_arms: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for event in plan.bindings.values().flatten() {
-            if let EmittableProjectedBinding::SelectRecord { field, arms } = &event.kind {
+            if let EmittableProjectedBinding::SelectRecord { field, arms, cleanup_block } = &event.kind {
                 let conditional_cleanup = arms[0].2 != arms[1].2;
                 for (i, (source, ordinal, _)) in arms.iter().enumerate() {
                     selected_record_arms.entry(*ordinal).or_default().push(SelectedRecordField {
                         from: source.clone(), complement: (!arms[1 - i].2).then(|| arms[1 - i].0.clone()),
-                        conditional_cleanup,
+                        conditional_cleanup, cleanup_block: *cleanup_block,
                         destination: event.owner.clone(), field: field.clone(), element: event.element.clone(),
                     });
                 }
@@ -1551,7 +1552,7 @@ pub(super) fn publish_local_record_arm<'ctx>(
             .current(context, state)?;
         let destination = (event.destination, event.field);
         if event.complement.is_some() || event.conditional_cleanup {
-            publish_record_cleanup(context, state, &mut frame, (Some(destination.0.clone()), destination.1.clone()),
+            publish_record_cleanup(context, state, &mut frame, (event.cleanup_block, Some(destination.0.clone()), destination.1.clone()),
                 &event.element, event.complement, event.conditional_cleanup)?;
         }
         let slot = match frame.selected_record_slots.entry(destination) {
@@ -1567,10 +1568,10 @@ pub(super) fn publish_local_record_arm<'ctx>(
 
 fn publish_record_cleanup<'ctx>(
     context: &'ctx Context, state: &mut EmitState<'ctx, '_>, frame: &mut ProjectedOwnerEmitter<'ctx>,
-    receipt: (Option<ReferenceBindingId>, ScalarStructFieldId), element: &ScalarType,
+    receipt: (Option<usize>, Option<ReferenceBindingId>, ScalarStructFieldId), element: &ScalarType,
     complement: Option<ReferenceBindingId>, conditional: bool,
 ) -> Result<(), String> {
-    let field = receipt.1.clone();
+    let field = receipt.2.clone();
     let (slot, presence) = match frame.selected_cleanup_slots.entry(receipt) {
         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
         std::collections::btree_map::Entry::Vacant(entry) => {
@@ -1622,7 +1623,7 @@ pub(super) fn publish_record_return_arm<'ctx>(
     if let Some((complement, conditional)) = cleanup {
         for field in &fields {
             let element = frame.plan.elements.get(field).ok_or("unselected return lane lost its type")?.clone();
-            publish_record_cleanup(context, state, &mut frame, (None, field.clone()),
+            publish_record_cleanup(context, state, &mut frame, (None, None, field.clone()),
                 &element, complement.clone(), conditional)?;
         }
     }
@@ -2109,8 +2110,11 @@ pub(super) fn release_root<'ctx>(
     } else {
         frame.plan.indexed_branch_releases.get(&block)
     });
-    let local_records = nodes.block_ordinal(block).and_then(|at| frame.plan.record_block_releases.get(&at));
-    if !root_block && local.is_none() && local_records.is_none() { return Ok(()); }
+    let block_ordinal = if root_block { None } else { nodes.block_ordinal(block) };
+    let local_records = block_ordinal.and_then(|at| frame.plan.record_block_releases.get(&at));
+    let complementary = frame.selected_cleanup_slots.keys().filter(|(scope, _, _)|
+        *scope == block_ordinal && (root_block || block_ordinal.is_some())).cloned().collect::<Vec<_>>();
+    if !root_block && local.is_none() && local_records.is_none() && complementary.is_empty() { return Ok(()); }
     let releases = if root_block { frame.plan.releases.clone() }
         else { local_records.cloned().unwrap_or_default() };
     let direct = if received || !root_block { local.cloned().unwrap_or_default() } else {
@@ -2192,11 +2196,9 @@ pub(super) fn release_root<'ctx>(
         };
         release_pair(context, state, pair)?;
     }
-    if !root_block {
-        state.projected_owner = Some(frame);
-        return Ok(());
-    }
-    for (_, (slot, presence)) in std::mem::take(&mut frame.selected_cleanup_slots) {
+    for complement in complementary {
+        let (slot, presence) = frame.selected_cleanup_slots.remove(&complement)
+            .ok_or("record cleanup lost its exact scoped complement")?;
         // This bit records the authored arm, not a check of a pointer or
         // extent. The inactive arm does not have a descriptor to read.
         let resume = if let Some(flag) = presence {
@@ -2217,7 +2219,7 @@ pub(super) fn release_root<'ctx>(
             state.builder.position_at_end(resume);
         }
     }
-    frame.released = true;
+    if root_block { frame.released = true; }
     state.projected_owner = Some(frame);
     Ok(())
 }
