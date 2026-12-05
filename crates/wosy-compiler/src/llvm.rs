@@ -2943,6 +2943,9 @@ fn store_binding_outputs<'ctx, 'module>(
     if store_widened_move(state, binding, &value)? {
         return Ok(());
     }
+    if bind_direct_local_array_move(state, binding, &value)? {
+        return Ok(());
+    }
     let receivers = binding_receivers(binding);
     for (position, (name, ty)) in receivers.iter().enumerate() {
         let value = extract_output(state, &value, position)?;
@@ -3145,7 +3148,9 @@ fn store_runtime_allocation<'ctx, 'module>(
         && state.initializer_nodes.is_some_and(|nodes| nodes.checked_local_array(binding));
     let projected_standard = projected_owner::standard_construction(state, binding)?;
     let direct_array_return = aggregate_transfer::direct_array_return_construction(state, binding);
-    let checked_extent = direct_array_return || projected_standard.is_some() || widened || generated || checked_initializer || state.aggregate.as_ref().is_some_and(|aggregate| aggregate.plan().guarded_array_descriptor_leaf)
+    let local_move_root = state.aggregate.as_ref().is_some_and(|frame|
+        frame.plan().direct_local_array_roots.contains(&receiver.name_span));
+    let checked_extent = local_move_root || direct_array_return || projected_standard.is_some() || widened || generated || checked_initializer || state.aggregate.as_ref().is_some_and(|aggregate| aggregate.plan().guarded_array_descriptor_leaf)
         || (prepared && (state.require_release_checked_access || grouped_extent)
             && state.indexed_runtime_allocations.contains(&declaration));
     let tracked_extent = checked_extent || (prepared && state.observed_runtime_allocations.as_deref()
@@ -3544,6 +3549,39 @@ fn release_automatic_return_address<'ctx>(
         .map_err(builder_error)?;
     state.builder.position_at_end(next);
     Ok(())
+}
+
+fn bind_direct_local_array_move<'ctx>(
+    state: &mut EmitState<'ctx, '_>, binding: &ScalarBinding, value: &EmitValue<'ctx>,
+) -> Result<bool, String> {
+    let Some(nodes) = state.body_call_nodes else { return Ok(false); };
+    let Some(position) = nodes.binding_position(binding) else { return Ok(false); };
+    let Some(&(occurrence, from, to)) = state.aggregate.as_ref()
+        .and_then(|frame| frame.plan().direct_local_array_moves.get(&position))
+    else { return Ok(false); };
+    let ScalarExpression::Name { name: source, .. } = &binding.value else {
+        return Err("direct local array move lost its lexical source".into());
+    };
+    let [receiver] = binding.receivers.as_slice() else { return Err("direct local array move changed arity".into()); };
+    let (backing, source_type) = state.storage.get(source).ok_or("direct local array move has no source storage")?;
+    let &(actual, extent, checked) = state.local_runtime_extents.get(backing)
+        .ok_or("direct local array move has no authenticated source extent")?;
+    if !checked || state.runtime_array_allocations.get(source) != Some(&true) {
+        return Err("direct local array move lost its checked direct backing".into());
+    }
+    let (ScalarType::RuntimeArray { element: source_element, .. }, ScalarType::RuntimeArray { element, .. })
+        = (source_type, &receiver.ty) else { return Err("direct local array move changed its nominal type".into()); };
+    if source_element != element || nodes.expression_ordinal(&binding.value) != Some(occurrence)
+        || nodes.lexical_expression_declaration(&binding.value) != Some(from)
+        || actual != from || receiver.name_span != to
+        || state.runtime_array_owners.get(source) != Some(&true)
+        || !matches!(value, EmitValue::Basic(BasicValueEnum::PointerValue(value)) if value == backing)
+    { return Err("direct local array move lost its authenticated lexical pair".into()); }
+    let backing = *backing;
+    state.storage.insert(receiver.name.clone(), (backing, receiver.ty.clone()));
+    state.local_runtime_extents.insert(backing, (to, extent, checked));
+    install_runtime_array_binding_owner(state, &receiver.name, true, true, Some(source));
+    Ok(true)
 }
 
 fn transition_runtime_array_binding_initialization(

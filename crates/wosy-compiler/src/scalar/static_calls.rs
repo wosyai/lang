@@ -708,6 +708,14 @@ impl<'a> ScalarBuildValidation<'a> {
                     } else { None };
                     Some((receiver.declaration_span, argument))
                 })?;
+            for (&key @ (module, item, arm), &eligible) in &reservations.bodies {
+                if !eligible { continue; }
+                if let (Some(cfg), Some(facts)) = (self.results.reference_cfg(module, item, arm),
+                    self.results.callable_point_facts(module, item, arm))
+                {
+                    result.install_direct_local_array_moves(key, cfg, facts);
+                }
+            }
             let producers = reservations.bodies.iter().filter_map(|(&(module, item, arm), &eligible)|
                 (eligible && arm.is_none()).then(|| self.closed_projected_record_return(module, item)
                     .map(|plan| ((module, item, arm), plan))).flatten()).collect();

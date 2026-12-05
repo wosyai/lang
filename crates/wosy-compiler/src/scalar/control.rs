@@ -73,6 +73,8 @@ pub(crate) struct CallablePointFacts {
     pub(super) standard_projected_births: HashMap<super::CfgPointId, StandardProjectedBirth>,
     // A nomination is not a receipt: the concrete producer and its
     // exact fields still have to be sealed before this binding owns a pair.
+    pub(super) direct_local_array_moves: BTreeMap<(usize, usize),
+        (OccurrenceOrdinal, super::ReferenceBindingId, super::ReferenceBindingId)>,
     pub(super) direct_array_call_receivers: HashMap<OccurrenceOrdinal,
         (super::CfgPointId, super::ReferenceBindingId, ScalarType)>,
     pub(super) owning_record_call_receivers: HashMap<super::ReferenceBindingId,

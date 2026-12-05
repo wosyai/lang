@@ -3589,6 +3589,8 @@ pub(crate) struct ClosedBody {
     pub(crate) projected_array_return: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) direct_array_return: Option<crate::scalar::control::projected_extents::ClosedDirectArrayReturn>,
     pub(crate) direct_array_descriptor_arguments: BTreeMap<usize, (ByteSpan, ScalarType)>,
+    pub(crate) direct_local_array_moves: BTreeMap<(usize, usize), (usize, ByteSpan, ByteSpan)>,
+    pub(crate) direct_local_array_roots: BTreeSet<ByteSpan>,
     pub(crate) projected_record_return: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_record_receiver: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_tree: Option<crate::scalar::control::ClosedProjectedOwner>,
@@ -6842,6 +6844,38 @@ struct CheckedBackingUseCensus {
 }
 
 impl ClosedAggregates {
+    pub(in crate::scalar) fn install_direct_local_array_moves(
+        &mut self, key: BodyKey, cfg: &ScalarReferenceCfg, facts: &crate::scalar::control::CallablePointFacts,
+    ) {
+        if facts.direct_local_array_moves.is_empty() { return; }
+        let plan = self.bodies.entry(key).or_default();
+        let rebound: BTreeSet<_> = cfg.points.iter().filter_map(|point| match &point.kind {
+            CfgPointKind::Assign { target, .. } if target.projections.is_empty() => Some(&target.binding),
+            _ => None,
+        }).collect();
+        let receipts: BTreeSet<_> = plan.ordinary_array_descriptor_receivers.values().copied().collect();
+        let mut edges = BTreeMap::<_, Vec<_>>::new();
+        let mut roots = Vec::new();
+        for (&position, (occurrence, source, destination)) in &facts.direct_local_array_moves {
+            if rebound.contains(source) || rebound.contains(destination) { continue; }
+            edges.entry(source).or_default().push((position, occurrence, destination));
+            if cfg.allocations.contains(source) || receipts.contains(&source.declaration_span) {
+                roots.push(source);
+            }
+        }
+        while let Some(source) = roots.pop() {
+            let Some(transfers) = edges.remove(source) else { continue; };
+            if cfg.allocations.contains(source) {
+                plan.direct_local_array_roots.insert(source.declaration_span);
+            }
+            for (position, occurrence, destination) in transfers {
+                plan.direct_local_array_moves.insert(position,
+                    (occurrence.0, source.declaration_span, destination.declaration_span));
+                roots.push(destination);
+            }
+        }
+    }
+
     pub(in crate::scalar) fn install_direct_array_returns(
         &mut self, project: &ScalarProject, calls: &ProjectCallSiteResults,
         reservations: &AggregateReservations,

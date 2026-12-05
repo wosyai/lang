@@ -7636,6 +7636,31 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 }
             }
         }
+        if self.capture_call_points && self.capture_projected_owners && outputs.secondary.is_empty()
+            && !binding.is_allocation && binding.fallible_assignment.is_none()
+            && matches!(&receiver.ty, ScalarType::RuntimeArray { element, .. } if aggregate::ordinary_value(element))
+        {
+            let moved = (|| {
+                let value = initializer?;
+                let bind = self.cursor?;
+                let read = self.cfg.points.get(value.0)?;
+                let CfgPointKind::Read { binding: source } = &read.kind else { return None; };
+                let Some(PlainNameIdentity::Lexical(resolved)) = calls.prepared_plain_name(primary_ordinal)
+                    else { return None; };
+                let [next] = read.successors.as_slice() else { return None; };
+                let transfer = self.cfg.points.get(next.0)?;
+                let CfgPointKind::Bind { binding: destination } = &self.cfg.points.get(bind.0)?.kind else { return None; };
+                if resolved != source || source == destination || transfer.successors.as_slice() != [bind]
+                    || !matches!(&transfer.kind, CfgPointKind::Move { owner, place, ty }
+                        if owner == source && place.binding == *source && place.projections.is_empty()
+                            && aggregate::same_runtime_array_type(ty, &receiver.ty))
+                { return None; }
+                Some((primary_ordinal, source.clone(), destination.clone()))
+            })();
+            if let Some(receipt) = moved {
+                self.proof_points.direct_local_array_moves.insert((position.block.0, position.item), receipt);
+            }
+        }
         if self.capture_call_points && self.capture_projected_owners && outputs.secondary.is_empty() {
             let moved_owner = (|| {
                 let ScalarType::RuntimeArray { element, .. } = &receiver.ty else { return None; };
