@@ -395,6 +395,42 @@ args = ["--typed"]
         .replace("[targets.app.profiles.dev]", selected) + tools
 }
 
+#[test]
+fn owned_consumer_watch_authority_rejects_changed_resolved_package_with_same_consumer_manifest() {
+    use wosy_project::packages::{
+        compiler_source_configuration_identity, observe_owned_local_comptime_inputs,
+        observe_local_comptime_inputs, LocalComptimeInputScope,
+    };
+
+    let fixture = Fixture::new();
+    let app = fixture.app();
+    let raw = with_evaluator_tools();
+    fixture.put("app/wosy.toml", &raw);
+    let identity = || {
+        let (configuration, manifest) = ProjectConfiguration::load_with_manifest(&app).unwrap();
+        assert_eq!(manifest.raw(), raw);
+        compiler_source_configuration_identity(manifest.raw(), &configuration.resolved_packages).unwrap()
+    };
+    let scope = || LocalComptimeInputScope {
+        target: "app", profile: "dev", site: "prepare", watch_limits: ComptimeWatchLimits::default(),
+    };
+    let before = identity();
+    let first = observe_owned_local_comptime_inputs(&app, scope(), before).unwrap();
+    assert!(first.watches().iter().all(|watch| watch.root == WatchRoot::OwningPackage));
+    assert!(observe_local_comptime_inputs(&app, scope(), |_| Ok(())).err().unwrap()
+        .contains("requires a dependency-free consumer"));
+
+    fixture.put("assets/new-source/main.w", PACKAGE_SOURCE);
+    fixture.put("assets/wosy.toml", PACKAGE.replace("source_root = \"src\"", "source_root = \"new-source\""));
+    let after = identity();
+    assert_ne!(before, after);
+    let stale = observe_owned_local_comptime_inputs(&app, scope(), before).err().unwrap();
+    assert_eq!(stale, "local comptime configuration changed after source staging");
+    let fresh = observe_owned_local_comptime_inputs(&app, scope(), after).unwrap();
+    assert_eq!(first.watches(), fresh.watches());
+    assert!(!app.join(".wosy").exists());
+}
+
 fn closed_scope() -> ClosedComptimeInputSelection<'static> {
     ClosedComptimeInputSelection {
         target: "app", profile: "dev", owner: "assets", id: "prepare",
