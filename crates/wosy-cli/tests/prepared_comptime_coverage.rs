@@ -2493,7 +2493,7 @@ fn exact_comptime_capture_of_concrete_imported_namespace_binding() {
     typed_aggregate_project(root);
     let manifest = root.join("wosy.toml");
     fs::write(&manifest, fs::read_to_string(&manifest).unwrap()
-        .replace(""artifact-build-ordered"", ""artifact-build-ordered-project"")).unwrap();
+        .replace(r#""artifact-build-ordered""#, r#""artifact-build-ordered-project""#)).unwrap();
     let main = root.join("main.w");
     let previous = fs::read_to_string(&main).unwrap();
     fs::write(root.join("library.w"), "%%start\nu32 constant = 14;\n%%end\n").unwrap();
