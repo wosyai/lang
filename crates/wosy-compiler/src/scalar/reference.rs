@@ -22789,7 +22789,9 @@ fn build_function_reference_cfg(
             && (selected_tree || builder.cfg.points.iter().any(|point| matches!(&point.kind, CfgPointKind::Call {
                     target: ResolvedCallTarget::ModuleCallable { .. }, argument_points, ..
                 } if argument_points.first().is_some_and(|first|
-                    builder.proof_points.indexed_owner_borrows.contains_key(first)))));
+                    builder.proof_points.indexed_owner_borrows.contains_key(first)
+                    || matches!(&builder.cfg.points[first.0].kind, CfgPointKind::Borrow { place, loan }
+                        if loan.parent.is_some() && matches!(place.place, ScalarPlace::Dereference { .. }))))));
         if sealed_indexed.is_none() {
             let mut releases: Vec<_> = builder.proof_points.indexed_owner_releases.values().map(|release| (release.release, false))
                 .chain(builder.proof_points.indexed_owner_root_releases.values().map(|release| (release.release, true))).collect();

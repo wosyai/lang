@@ -15166,6 +15166,46 @@ impl ProjectReferenceResults {
                     }
                 }
                 let CfgPointKind::Borrow { place, loan } = &cfg.points.get(borrow.0)?.kind else { return None };
+                if indexed_call && !generic_access && !child_return && mutable && loan.mode == mode
+                    && matches!(routes[&target], PrivateRuntimeAccessRoute::Write(_))
+                    && matches!(call_site.kind, CfgPointKind::Call { output: 0, .. })
+                    && matches!(place.place, ScalarPlace::Dereference { .. }) && loan.parent.is_some()
+                {
+                    let OccurrenceNode::Expression(address) = *sites.structure.edges.get(&(
+                        OccurrenceParent::Expression(ordinal), OccurrenceEdge::CallArgument(0)))? else { return None; };
+                    let OccurrenceNode::Place(authored) = *sites.structure.edges.get(&(
+                        OccurrenceParent::Expression(address), OccurrenceEdge::ExpressionPlace))? else { return None; };
+                    let OccurrenceNode::Expression(pointer) = *sites.structure.edges.get(&(
+                        OccurrenceParent::Place(authored), OccurrenceEdge::DereferencePointer))? else { return None; };
+                    let ScalarExpression::Call { arguments, .. } = expression else { return None; };
+                    let declaration = function(caller.0, caller.1)?;
+                    let body = match caller.2 {
+                        Some(arm) => declaration.overload_arms.get(arm)?, None => declaration,
+                    };
+                    let ScalarType::Callable { outputs, .. } = &body.signature else { return None; };
+                    if !normal(body) || body.body.unsafe_context
+                        || !matches!(outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit || ordinary_value(&output.ty))
+                        || !matches!(arguments.first(), Some(ScalarExpression::CheckedAddress { mutability, place: actual, .. })
+                            if *mutability == mode && actual == &place.place)
+                        || cfg.points.get(borrow.0)?.source_span.range != sites.occurrences.get(address.0)?.span
+                        || !signature.parameters.first().is_some_and(|parameter|
+                            matches!(parameter, ScalarType::CheckedReference { inner, .. }
+                                if sites.structure.checked_types.places.get(&authored).is_some_and(|actual|
+                                    scalar_type_identity(actual) == scalar_type_identity(inner.as_ref()))))
+                    { return None; }
+                    let (reborrow, indexed) = self.projected_array_extents(caller.0, caller.1, caller.2)?
+                        .indexed_call_reborrow(borrow, pointer)?;
+                    let owner = indexed.owner.clone();
+                    let field = indexed.field.clone();
+                    projected_candidates.entry(caller).or_default().insert(occurrence, (PrivateRuntimePairCall {
+                        owner: owner.declaration_span, target, inherited: false,
+                        projected: true, phase_root: false, portable_birth: None,
+                    }, EmittableProjectedBorrow { owner, field, call: occurrence, place: authored.0,
+                        issuance: borrow, invocation: call, retirement: call, result_reads: Vec::new(),
+                        indexed: Some(indexed), reborrow: Some(reborrow) }));
+                    return None;
+                }
+
                 if projected_owners && (indexed.is_some() || (caller.0 == target.0 && (exclusive_relay
                     || (matches!(routes[&target], PrivateRuntimeAccessRoute::Write(_)) && copy_fields)))
                     || generic_access || child_return)

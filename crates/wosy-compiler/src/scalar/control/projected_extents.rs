@@ -2367,7 +2367,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut origins = HashMap::new();
         let mut handles = BTreeMap::new();
         let mut used_holders = BTreeSet::new();
-        let direct: BTreeMap<_, _> = transient.values().filter_map(|borrow|
+        let direct: BTreeMap<_, _> = transient.values().filter(|borrow| borrow.reborrow.is_none()).filter_map(|borrow|
             borrow.indexed.as_ref().map(|indexed| (borrow.issuance, (borrow, indexed)))).collect();
         for (&issue, receipt) in &self.facts.indexed_owner_borrows {
             if let Some(&(borrow, indexed)) = direct.get(&issue) {
@@ -2443,6 +2443,25 @@ impl<'a> ProjectedExtents<'a> {
                 || handles.insert(destination, issue).is_some()
                 || !used_holders.insert(value)
             { return None; }
+        }
+        for borrow in transient.values().filter(|borrow| borrow.reborrow.is_some()) {
+            let reborrow = borrow.reborrow.as_ref()?;
+            let original = borrow.indexed.as_ref()?;
+            if borrow.retirement != borrow.invocation || !borrow.result_reads.is_empty()
+                || handles.get(&reborrow.holder) != Some(&reborrow.parent)
+                || loans.issuances.get(&reborrow.parent) != Some(&original.address)
+                || !used_holders.insert(reborrow.holder_read)
+                || loans.uses.insert(borrow.invocation, reborrow.parent).is_some()
+            { return None; }
+            let needed = loans.region.entry(reborrow.parent).or_default();
+            let mut work = vec![borrow.invocation];
+            while let Some(edge) = work.pop() {
+                if edge < reborrow.parent { return None; }
+                if !needed.insert(edge) || edge == reborrow.parent { continue; }
+                let incoming = self.predecessors.get(edge.0)?;
+                if incoming.is_empty() || incoming.iter().any(|prior| *prior >= edge) { return None; }
+                work.extend(incoming);
+            }
         }
         for (&point, read) in &self.facts.indexed_owner_accesses {
             let candidate = self.cfg.points.get(point.0)?;
