@@ -687,17 +687,26 @@ impl<'a> ScalarBuildValidation<'a> {
         if self.projected_owner_lowering_enabled() {
             let direct = reservations.bodies.iter().filter_map(|(&(module, item, arm), &eligible)| {
                 if !eligible || arm.is_some() { return None; }
-                self.closed_direct_array_return(module, item).map(|plan| ((module, item, arm), plan))
+                self.closed_direct_array_return(module, item)
+                    .map(reference::aggregate::DirectArrayDescriptorProducer::Local)
+                    .or_else(|| self.closed_direct_array_formal(module, item)
+                        .map(reference::aggregate::DirectArrayDescriptorProducer::Formal))
+                    .map(|plan| ((module, item, arm), plan))
             }).collect();
             result.install_direct_array_returns(&self.prepared.project, &self.prepared.calls, reservations, &direct,
-                |(module, item, arm), ordinal, element| {
+                |(module, item, arm), ordinal, element, formal| {
                     let facts = self.results.callable_point_facts(module, item, arm)?;
                     let cfg = self.results.reference_cfg(module, item, arm)?;
                     let (call, receiver, ty) = facts.direct_array_call_receivers.get(&ordinal)?;
                     if cfg.primary_call_point(ordinal)? != *call
                         || !matches!(ty, ScalarType::RuntimeArray { element: actual, .. } if actual.as_ref() == element)
                     { return None; }
-                    Some(receiver.declaration_span)
+                    let argument = if formal {
+                        let source = self.results.projected_array_extents(module, item, arm)?
+                            .direct_owned_array_argument(*call, element)?;
+                        Some(source.declaration_span)
+                    } else { None };
+                    Some((receiver.declaration_span, argument))
                 })?;
             let producers = reservations.bodies.iter().filter_map(|(&(module, item, arm), &eligible)|
                 (eligible && arm.is_none()).then(|| self.closed_projected_record_return(module, item)
@@ -1242,6 +1251,23 @@ impl<'a> ScalarBuildValidation<'a> {
     pub(crate) fn owning_record_receiver_count(&self, module: usize, item: usize) -> Option<usize> {
         let facts = self.results.callable_point_facts(module, item, None)?;
         Some(facts.owning_record_call_receivers.len())
+    }
+
+    fn closed_direct_array_formal(&self, module: usize, item: usize) -> Option<ScalarType> {
+        let ScalarItem::Function(function) = self.prepared.project.modules.get(module)?.items.get(item)? else { return None; };
+        if function.body.unsafe_context || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty() { return None; }
+        let ScalarType::Callable { parameters, outputs } = &function.signature else { return None; };
+        let ([ScalarType::RuntimeArray { element: input, .. }], [output]) = (parameters.as_slice(), outputs.outputs.as_slice())
+            else { return None; };
+        if !matches!(&output.ty, ScalarType::RuntimeArray { element, .. } if input == element) { return None; }
+        let sites = self.prepared.calls.function_body(module, item, None)?;
+        let [parameter] = sites.boundary.parameters.as_slice() else { return None; };
+        let mut values = sites.structure.blocks.get(sites.structure.root.0)?.final_outputs();
+        let value = values.next()?;
+        if value.output != 0 || values.next().is_some() { return None; }
+        self.results.projected_array_extents(module, item, None)?
+            .direct_array_formal_return(value.expression, parameter.span, input)?;
+        Some(input.as_ref().clone())
     }
 
     pub(crate) fn closed_direct_array_return(

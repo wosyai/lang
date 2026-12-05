@@ -699,7 +699,38 @@ pub(super) fn emit_array_descriptor_call<'ctx>(
     let rebind = plan.array_descriptor_rebinds.get(&ordinal).map(|&(declaration, _)| declaration);
     let fresh = plan.widened_owning_receives.get(&ordinal).map(|&(declaration, _, _)| declaration);
     let owning = rebind.or(fresh);
-    let args = if let Some(declaration) = owning {
+    let direct_argument = plan.direct_array_descriptor_arguments.get(&ordinal).copied();
+    let args = if let Some(declaration) = direct_argument {
+        let [argument @ ScalarExpression::Name { name, .. }] = arguments else {
+            return Err("array descriptor relay changed its exact argument".into());
+        };
+        let [EmitValue::Basic(BasicValueEnum::PointerValue(backing))] = values else {
+            return Err("array descriptor relay lost its original pointer".into());
+        };
+        if owning.is_some()
+            || state.body_call_nodes.and_then(|nodes| nodes.lexical_expression_declaration(argument)) != Some(declaration)
+            || state.storage.get(name).is_none_or(|(slot, _)| slot != backing)
+            || state.runtime_array_owners.get(name) != Some(&true)
+        { return Err("array descriptor relay changed its live lexical owner".into()); }
+        let Some((actual, extent, true)) = state.local_runtime_extents.get(backing) else {
+            return Err("array descriptor relay lacks an authenticated extent".into());
+        };
+        let (length, signed) = match *extent {
+            LocalRuntimeExtent::Construction { length, signed }
+                | LocalRuntimeExtent::OrdinaryDescriptor { length, signed } => (length, signed),
+            _ => return Err("array descriptor relay lacks a construction or call receipt".into()),
+        };
+        let (target, element) = plan.signed_array_descriptor_calls.get(&ordinal)
+            .ok_or("array descriptor relay lacks its result domain")?;
+        if *actual != declaration || *target != state.target_layout
+            || !signed.is_some_and(|domain| domain.matches_consumer(*target, element))
+        { return Err("array descriptor relay changed its original address domain".into()); }
+        let pair = state.builder.build_insert_value(array_descriptor_type(context).get_undef(), *backing,
+            0, "direct_array_argument_backing").map_err(builder_error)?.into_struct_value();
+        let pair = state.builder.build_insert_value(pair, length, 1, "direct_array_argument")
+            .map_err(builder_error)?.into_struct_value();
+        vec![pair.into()]
+    } else if let Some(declaration) = owning {
         let [argument @ ScalarExpression::Name { name, .. }] = arguments else {
             return Err("checked array rebind has no exact lexical argument".into());
         };
@@ -746,7 +777,7 @@ pub(super) fn emit_array_descriptor_call<'ctx>(
     }).collect::<Result<Vec<BasicMetadataValueEnum<'ctx>>, _>>()? };
     if function.get_linkage() != Linkage::Internal || function.count_params() as usize != args.len()
         || function.get_type().get_return_type() != Some(array_descriptor_type(context).into())
-        || (owning.is_some() && function.get_type().get_param_types().as_slice() != [array_descriptor_type(context).into()])
+        || ((owning.is_some() || direct_argument.is_some()) && function.get_type().get_param_types().as_slice() != [array_descriptor_type(context).into()])
     {
         return Err("checked array descriptor transport differs from prepared call".into());
     }

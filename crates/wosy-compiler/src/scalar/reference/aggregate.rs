@@ -3588,6 +3588,7 @@ pub(crate) struct ClosedBody {
     pub(crate) array_descriptor_return: bool,
     pub(crate) projected_array_return: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) direct_array_return: Option<crate::scalar::control::projected_extents::ClosedDirectArrayReturn>,
+    pub(crate) direct_array_descriptor_arguments: BTreeMap<usize, ByteSpan>,
     pub(crate) projected_record_return: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_record_receiver: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_tree: Option<crate::scalar::control::ClosedProjectedOwner>,
@@ -3693,6 +3694,17 @@ pub(crate) struct PrivateRuntimePairCall {
 }
 
 pub(crate) type BodyKey = (usize, usize, Option<usize>);
+pub(in crate::scalar) enum DirectArrayDescriptorProducer {
+    Local(crate::scalar::control::projected_extents::ClosedDirectArrayReturn),
+    Formal(ScalarType),
+}
+
+impl DirectArrayDescriptorProducer {
+    fn element(&self) -> &ScalarType {
+        match self { Self::Local(proof) => &proof.element, Self::Formal(element) => element }
+    }
+}
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClosedInitializerInput {
@@ -6827,8 +6839,8 @@ impl ClosedAggregates {
     pub(in crate::scalar) fn install_direct_array_returns(
         &mut self, project: &ScalarProject, calls: &ProjectCallSiteResults,
         reservations: &AggregateReservations,
-        producers: &BTreeMap<BodyKey, crate::scalar::control::projected_extents::ClosedDirectArrayReturn>,
-        exact_receiver: impl Fn(BodyKey, OccurrenceOrdinal, &ScalarType) -> Option<ByteSpan>,
+        producers: &BTreeMap<BodyKey, DirectArrayDescriptorProducer>,
+        exact_receiver: impl Fn(BodyKey, OccurrenceOrdinal, &ScalarType, bool) -> Option<(ByteSpan, Option<ByteSpan>)>,
     ) -> Result<(), String> {
         if producers.is_empty() { return Ok(()); }
         let layout = reservations.target_layout.ok_or("direct array ownership requires a target layout")?;
@@ -6854,19 +6866,32 @@ impl ClosedAggregates {
                 || census.exact_external_uses.contains(&producer)
             { continue; }
             let Some(uses) = census.consumers.get(&producer) else { continue; };
+            let formal = matches!(proof, DirectArrayDescriptorProducer::Formal(_));
             let Some(sites) = uses.iter().map(|site| {
                 if !site.closed { return None; }
-                Some((site.body, site.occurrence, exact_receiver(site.body, site.occurrence, &proof.element)?))
+                let (receiver, argument) = exact_receiver(site.body, site.occurrence, proof.element(), formal)?;
+                if argument.is_some() != formal { return None; }
+                Some((site.body, site.occurrence, receiver, argument))
             }).collect::<Option<Vec<_>>>() else { continue; };
-            let result_domain = (layout, proof.element.clone());
+            let result_domain = (layout, proof.element().clone());
             let plan = self.bodies.entry(producer).or_default();
-            if plan.direct_array_return.replace(proof.clone()).is_some() {
-                return Err("duplicate direct array transfer proof".into());
+            match proof {
+                DirectArrayDescriptorProducer::Local(proof) => {
+                    if plan.direct_array_return.replace(proof.clone()).is_some() {
+                        return Err("duplicate direct array transfer proof".into());
+                    }
+                    plan.array_descriptor_return = true;
+                }
+                DirectArrayDescriptorProducer::Formal(_) => plan.array_descriptor_identity = true,
             }
-            plan.array_descriptor_return = true;
             plan.signed_array_descriptor_result = Some(result_domain.clone());
-            for (caller, ordinal, receiver) in sites {
+            for (caller, ordinal, receiver, argument) in sites {
                 let plan = self.bodies.entry(caller).or_default();
+                if let Some(argument) = argument {
+                    if plan.direct_array_descriptor_arguments.insert(ordinal.0, argument).is_some() {
+                        return Err("duplicate direct array argument proof".into());
+                    }
+                }
                 if !plan.array_descriptor_calls.insert(ordinal.0)
                     || plan.ordinary_array_descriptor_receivers.insert(ordinal.0, receiver).is_some()
                     || plan.signed_array_descriptor_calls.insert(ordinal.0, result_domain.clone()).is_some()
