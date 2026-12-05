@@ -2582,6 +2582,45 @@ fn qualified_reads_observe_local_float_replacement_and_rounding_in_original_widt
 }
 
 #[test]
+fn direct_qualified_atoms_keep_typed_owners_and_reached_short_circuit_conditions() {
+    let guard=require("first",46,"first.txt").replacen("false",
+        "left.flag && (right.count == 7 && left.sample == 0.75)",1);
+    let tail=require("last",47,"last.txt");
+    let app=format!(r#"%%start
+        left=namespace foreign "left.w";
+        right=namespace foreign "right.w";
+        {guard}
+        {tail}
+    %%end"#);
+    for layout in ["native","wasm-wasip1"] {
+        for (flag,count,sample) in [(true,7,"0.75"),(false,7,"0.75"),(true,5,"0.75"),(true,7,"0.5")] {
+            let project=Fixture::new();
+            project.package("",layout,"dev","[dependencies.foreign]\npath = \"foreign\"",&app);
+            project.package("foreign",layout,"dev","","%%start\n%%end");
+            let provider=project.0.join("foreign/src");
+            fs::write(provider.join("left.w"),format!(
+                "%%start bool flag={flag}; i8 count=1; f64 sample=0.5; sample={sample}; %%end")).unwrap();
+            fs::write(provider.join("right.w"),format!("%%start i8 count={count}; %%end")).unwrap();
+            let passes=flag&&count==7&&sample=="0.75";
+            for scope in ["--main-flow-only","--declared-package"] {
+                for (budget,all) in [("--max-errors=1",false),("--all-errors",true)] {
+                    let observed=project.run(&[scope,budget]);
+                    let (status,out,err)=match(passes,all) {
+                        (true,_) => (47,"last","[last]"),
+                        (false,true) => (46,"firstlast","[first][last]"),
+                        (false,false) => (46,"first","[first]"),
+                    };
+                    assert_terminal(&observed,status,out.as_bytes(),err.as_bytes());
+                    assert_eq!(project.output().join("first.txt").exists(),!passes);
+                    assert_eq!(project.output().join("last.txt").exists(),all||passes);
+                    project.clear();
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn check_cap_process_preserves_exact_values_beyond_former_passive_nesting_ceiling() {
     let layers = 20;
     let ty = format!("f32{}", "[1]".repeat(layers));
