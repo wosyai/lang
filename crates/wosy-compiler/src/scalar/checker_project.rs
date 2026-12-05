@@ -3039,15 +3039,31 @@ fn try_indexed_f64_initializer(
 }
 
 #[cfg(feature = "internal-checker")]
-fn closed_observed_float_unit_frame(body: &FunctionCallSites) -> bool {
-    body.checker_returns_unit()
-        && !body.boundary.parameters.is_empty()
-        && body.boundary.parameters.iter().all(|parameter| matches!(parameter.ty, ScalarType::F32 | ScalarType::F64))
-        && body.structure.module_storage_uses.is_empty()
-        && body.callable_escapes.is_empty() && body.call_occurrences.is_empty()
-        && body.assignments.is_empty() && body.allocation_length_calls.is_empty()
-        && body.structure.blocks.iter().all(|block| !block.unsafe_context)
-        && stateful_provider::has_supported_observed_requirements(body, |indexed, module_state| !indexed && !module_state)
+fn observed_float_unit_graph(
+    project: &ScalarProject, calls: &ProjectCallSiteResults, root: PreparedCallable,
+) -> Option<HashSet<PreparedCallable>> {
+    let mut pending = vec![root];
+    let mut members = HashSet::new();
+    while let Some(target) = pending.pop() {
+        if !members.insert(target) { continue; }
+        let body = calls.function_body(target.0, target.1, None)?;
+        if !body.checker_returns_unit() || body.boundary.parameters.is_empty()
+            || body.boundary.parameters.iter().any(|parameter| !matches!(parameter.ty, ScalarType::F32 | ScalarType::F64))
+            || !body.structure.module_storage_uses.is_empty() || !body.callable_escapes.is_empty()
+            || !body.assignments.is_empty() || !body.allocation_length_calls.is_empty()
+            || body.structure.blocks.iter().any(|block| block.unsafe_context)
+            || !body.arms.is_empty()
+            || (!body.structure.checker_directives.is_empty() && !stateful_provider::has_supported_observed_requirements(
+                body, |indexed, module_state| !indexed && !module_state,
+            ))
+        { return None; }
+        for call in &body.call_occurrences {
+            let site = call.ordinal;
+            let signature = body.checked_call_signatures.get(&site)?;
+            pending.push(authenticate_prepared_direct_edge(project, calls, target.0, body, site, signature)?);
+        }
+    }
+    Some(members)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -3069,10 +3085,10 @@ fn try_closed_float_startup_arguments(
     { return Ok(false); }
     let Some(ModuleInitializationCallTarget::Direct { declaration, concrete: ConcreteCallSelection::Declaration }) =
         topology.call_targets.get(&site) else { return Ok(false); };
-    let (target, owner, _, body) = actual.validated_direct_body(
+    let (target, owner, _, _) = actual.validated_direct_body(
         &topology.structure, site, &declaration.source, declaration.range,
     )?;
-    if !closed_observed_float_unit_frame(body) { return Ok(false); }
+    let Some(members) = observed_float_unit_graph(actual.project, actual.calls, target) else { return Ok(false); };
     // A local call executes during the caller's initialization; an imported call
     // executes on the exact prepared target after its own initialization.
     let expected_visit = if &owner.source == source { InitializationVisit::Started }
@@ -3115,6 +3131,7 @@ fn try_closed_float_startup_arguments(
         search.remaining() == 1 && !search.proof_only_continuation() && !search.pending_named_startup_observation()
     });
     if !can_cut { dispatch.collect_completed_refutations(); }
+    dispatch.record_actual_entries();
     // This frame has no captures or writes. Only its externally evaluated,
     // correctly rounded input atoms may enter the observed machine.
     let mut state = super::checker_flow::ProjectedStorage::default();
@@ -3125,13 +3142,18 @@ fn try_closed_float_startup_arguments(
     ).ok_or(ProjectCheck::Unsupported)? else { return Err(ProjectCheck::MissingRootOccurrences); };
     if dispatch.take_stop().is_some() { return Err(ProjectCheck::Unsupported); }
     super::checker_flow::charge_call_work(&mut effects.passive_literal_work, work).ok_or(ProjectCheck::Unsupported)?;
-    actual.note_reached(target);
+    for entered in dispatch.take_actual_entries() {
+        if !members.contains(&entered) { return Err(ProjectCheck::MissingRootOccurrences); }
+        actual.note_reached(entered);
+    }
     actual.had_obligations |= reached.get();
     let call = wosy_syntax::SourceSpan::new(source.clone(), location.span);
     let open_activation = open.is_some();
     let reports = open.into_iter().chain(dispatch.take_completed_refutations());
     for report in reports {
-        if report.target != target { return Err(ProjectCheck::MissingRootOccurrences); }
+        if !members.contains(&report.target) { return Err(ProjectCheck::MissingRootOccurrences); }
+        let body = actual.calls.function_body(report.target.0, report.target.1, None).ok_or(ProjectCheck::MissingRootOccurrences)?;
+        let owner = actual.project.modules.get(report.target.0).ok_or(ProjectCheck::MissingRootOccurrences)?;
         let directive = body.structure.checker_directives.get(&report.site).ok_or(ProjectCheck::MissingRootOccurrences)?;
         let at = body.occurrences.get(report.site.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
         let stop = if let Some(search) = &effects.startup_search {
@@ -15453,7 +15475,7 @@ fn plan_closed_authored_roots(
             let retain_for_actual_order = allow_startup_scalars
                 && (pure_exact_unit_graph(project,calls,(module,item)).is_some()
                     || closed_actual_unit_with_scalar_history_frame(body)
-                    || closed_observed_float_unit_frame(body));
+                    || observed_float_unit_graph(project, calls, (module,item)).is_some());
             if retain_for_actual_order {
                 // Retain exact Unit history roots in declared order even when
                 // their bound scalar calls preclude a finite symbolic history
