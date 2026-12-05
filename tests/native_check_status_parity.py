@@ -54,7 +54,7 @@ def main():
         (root / "wosy.toml").write_text(MANIFEST, encoding="utf-8")
         source = root / "main.w"
         source.write_text(SOURCE, encoding="utf-8")
-        produced = root / "check-status.txt"
+        produced = root / ".wosy" / "outputs" / "check" / "check-status.txt"
         result = subprocess.run(
             [executable, "check", "app", "--main-flow-only", "--all-errors"],
             cwd=root, capture_output=True, timeout=15,
