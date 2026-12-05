@@ -234,12 +234,16 @@ pub fn checked_typed_artifact_compiler_identity(
 pub fn revalidated_artifact_compiler_identity(
     manifest: &ArtifactManifest, target: &str, profile: &str,
 ) -> Result<String, String> {
-    if manifest.identity.compiler_identity.contains(TYPED_RECEIPT_MARKER) {
+    if let Some((recorded_compiler, recorded_commitment)) = manifest.identity.compiler_identity.split_once(TYPED_RECEIPT_MARKER) {
         let observation = manifest.comptime.as_ref().ok_or("retained typed evaluator observation is missing")?;
         let expected = checked_typed_artifact_compiler_identity(observation, &manifest.identity.llvm_input_identity, target, profile)?;
-        if expected != manifest.identity.compiler_identity {
+        let (_, expected_commitment) = expected.split_once(TYPED_RECEIPT_MARKER)
+            .ok_or("expected typed evaluator commitment is missing")?;
+        if recorded_compiler.is_empty() || recorded_commitment != expected_commitment {
             return Err("retained typed evaluator commitment does not match its generation".into());
         }
+        // Validate the record independently of whether its compiler is current.
+        // The caller compares the full recomputed identity before reuse or Run.
         return Ok(expected);
     }
     // Generations published by the earlier typed frontdoor did not commit

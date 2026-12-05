@@ -2309,7 +2309,14 @@ fn ordinary_cli_replays_exact_typed_aggregate_terminal_after_restart() {
     let previous = first.manifest().comptime.as_ref().unwrap();
     assert_eq!(previous.site, "solve");
     assert!(previous.observed_evaluators[0].typed_scalar.is_none());
-    assert!(first.manifest().identity.compiler_identity.contains(":typed-terminal-receipt-v1:"));
+    let marker = ":typed-terminal-receipt-v1:";
+    let original_identity = &first.manifest().identity.compiler_identity;
+    let (_, commitment) = original_identity.split_once(marker).unwrap();
+    let mut older = first.manifest().clone();
+    older.identity.compiler_identity = format!("older-compiler-image{marker}{commitment}");
+    let live_identity = wosy_cli::artifact_inputs::revalidated_artifact_compiler_identity(&older, "app", "dev").unwrap();
+    assert_eq!(&live_identity, original_identity);
+    assert_ne!(live_identity, older.identity.compiler_identity);
     let mut tampered = first.manifest().clone();
     tampered.comptime.as_mut().unwrap().observed_evaluators[0].terminal[0] ^= 1;
     assert!(wosy_cli::artifact_inputs::revalidated_artifact_compiler_identity(&tampered, "app", "dev").is_err());
@@ -2329,6 +2336,21 @@ fn ordinary_cli_replays_exact_typed_aggregate_terminal_after_restart() {
     checked("build");
     assert_eq!(order(), b"[14,10]\n[14,10]\n");
     assert_eq!(fs::read(root.join("evaluator-builds")).unwrap(), b"build\nbuild\n");
+
+    let generation = selected();
+    let mut broken = generation.manifest().clone();
+    let commitment = &mut broken.identity.compiler_identity;
+    let last = commitment.pop().unwrap();
+    commitment.push(if last == '0' { '1' } else { '0' });
+    let bytes = serde_json::to_vec(&broken).unwrap();
+    fs::write(generation.manifest_path(), &bytes).unwrap();
+    let pointer = root.join(".wosy/artifacts/app/dev/main/incremental/artifact-manifest.json");
+    fs::write(&pointer, &bytes).unwrap();
+    let refused = command("build");
+    assert!(!refused.status.success(), "broken commitment must not be treated as an older compiler image");
+    let debug = String::from_utf8_lossy(&refused.stderr);
+    assert!(debug.contains("retained typed evaluator commitment does not match its generation"), "{debug}");
+    assert_eq!(fs::read(pointer).unwrap(), bytes);
 }
 
 #[cfg(target_os = "linux")]
