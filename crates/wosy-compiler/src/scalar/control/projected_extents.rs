@@ -2447,7 +2447,7 @@ impl<'a> ProjectedExtents<'a> {
         for borrow in transient.values().filter(|borrow| borrow.reborrow.is_some()) {
             let reborrow = borrow.reborrow.as_ref()?;
             let original = borrow.indexed.as_ref()?;
-            if borrow.retirement != borrow.invocation || !borrow.result_reads.is_empty()
+            if borrow.result_reads.last().copied().unwrap_or(borrow.invocation) != borrow.retirement
                 || handles.get(&reborrow.holder) != Some(&reborrow.parent)
                 || loans.issuances.get(&reborrow.parent) != Some(&original.address)
                 || !used_holders.insert(reborrow.holder_read)
@@ -2458,6 +2458,15 @@ impl<'a> ProjectedExtents<'a> {
             { return None; }
             let needed = loans.region.entry(reborrow.parent).or_default();
             let mut work = vec![borrow.invocation];
+            // The returned reference remains a child of this exact loan.
+            // Treat every authenticated read as a use of the same backing,
+            // so retirement cannot cross a reaching path to a later read.
+            for &read in &borrow.result_reads {
+                if read <= borrow.invocation || !matches!(self.cfg.points.get(read.0)?.kind, K::ReadPlace { .. })
+                    || loans.uses.insert(read, reborrow.parent).is_some()
+                { return None; }
+                work.push(read);
+            }
             while let Some(edge) = work.pop() {
                 if edge < reborrow.parent { return None; }
                 if !needed.insert(edge) || edge == reborrow.parent { continue; }

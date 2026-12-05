@@ -15128,7 +15128,7 @@ impl ProjectReferenceResults {
                 let borrow = argument_points[0];
                 let record_variant = |type_arguments: &[crate::scalar::ScalarTypeArgument],
                     generic_instances: &mut BTreeMap<BodyKey, Vec<Vec<ScalarType>>>| -> Option<()> {
-                if generic_access {
+                    if generic_access {
                         if type_arguments.len() != target_function.generic_parameters.len() { return None; }
                         let arguments: Vec<_> = type_arguments.iter().map(|argument| argument.ty.clone()).collect();
                         let substitutions = target_function.generic_parameters.iter().zip(&arguments)
@@ -15189,10 +15189,11 @@ impl ProjectReferenceResults {
                     }
                 }
                 let CfgPointKind::Borrow { place, loan } = &cfg.points.get(borrow.0)?.kind else { return None };
-                if whole_reborrow && !child_return && loan.mode == mode
-                    && matches!((mode, &routes[&target]),
+                if whole_reborrow && loan.mode == mode
+                    && (matches!((mode, &routes[&target]),
                         (ScalarReferenceMutability::Mutable, PrivateRuntimeAccessRoute::Write(_))
                         | (ScalarReferenceMutability::Shared, PrivateRuntimeAccessRoute::Read(_)))
+                        || (child_return && mode == ScalarReferenceMutability::Shared))
                     && matches!(call_site.kind, CfgPointKind::Call { output: 0, .. })
                 {
                     let OccurrenceNode::Expression(address) = *sites.structure.edges.get(&(
@@ -15219,6 +15220,8 @@ impl ProjectReferenceResults {
                     { return None; }
                     let (reborrow, indexed) = self.projected_array_extents(caller.0, caller.1, caller.2)?
                         .indexed_call_reborrow(borrow, pointer)?;
+                    let result_reads = if child_return { projected_child_result_reads(cfg, borrow, call)? } else { Vec::new() };
+                    let retirement = result_reads.last().copied().unwrap_or(call);
                     record_variant(type_arguments, &mut generic_instances)?;
                     let owner = indexed.owner.clone();
                     let field = indexed.field.clone();
@@ -15226,7 +15229,7 @@ impl ProjectReferenceResults {
                         owner: owner.declaration_span, target, inherited: false,
                         projected: true, phase_root: false, portable_birth: None,
                     }, EmittableProjectedBorrow { owner, field, call: occurrence, place: authored.0,
-                        issuance: borrow, invocation: call, retirement: call, result_reads: Vec::new(),
+                        issuance: borrow, invocation: call, retirement, result_reads,
                         indexed: Some(indexed), reborrow: Some(reborrow) }));
                     return None;
                 }
