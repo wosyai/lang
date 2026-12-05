@@ -6476,3 +6476,32 @@ fn startup_nested_float_guard_uses_the_enclosing_selected_binding() {
         }
     }
 }
+
+#[test]
+fn startup_assignment_replaces_only_the_selected_lexical_binding() {
+    for target in ["native", "wasm-wasip1"] {
+        for (seed, code, diagnostic) in [("2.0", 74, b"positive".as_slice()), ("-2.0", 73, b"negative".as_slice())] {
+            let project = Fixture::new();
+            project.package("", target, "dev", "[dependencies.dep]\npath=\"dep\"",
+                &format!(r#"%%start
+                    service=namespace dep "service.w";
+                    f64 seed={seed};
+                    service.outer(if (true) {{
+                        f64 q=seed;
+                        q=-q;
+                        if (q<0.0) {{ -q }} else {{ -q-1.0 }}
+                    }} else {{ 0.0 }});
+                    %%end"#));
+            project.package("dep", target, "dev", "", "%%start %%end");
+            fs::write(project.0.join("dep/src/service.w"), r#"%%start
+                unit(f64) outer=fn(x){
+                    core.require(x>0.0,{.stdout="negative";.stderr="";.code=73;.files=[];});
+                    core.require(x<0.0,{.stdout="positive";.stderr="";.code=74;.files=[];});
+                };
+                %%end"#).unwrap();
+            for scope in ["--main-flow-only", "--declared-package"] {
+                assert_terminal(&project.run(&[scope, "--all-errors"]), code, diagnostic, b"");
+            }
+        }
+    }
+}

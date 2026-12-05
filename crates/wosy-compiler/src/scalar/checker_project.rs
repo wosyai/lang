@@ -4732,7 +4732,7 @@ enum PassiveLiteral<'a> {
 fn prepared_closed_float_initializer(
     syntax:&ScalarExpression,root:OccurrenceOrdinal,structure:&super::reference::OccurrenceStructure,ty:&ScalarType,
 )->Option<(ranked_float::Atom,usize)> {
-    prepared_float_initializer(syntax,root,structure,ty,|_,_|None,|_|None,|_,_,_|None)
+    prepared_float_initializer(syntax,root,structure,ty,|_,_|None,|_|None,|_|None,|_,_,_|None)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -4743,11 +4743,15 @@ fn prepared_float_initializer(
     syntax:&ScalarExpression,root:OccurrenceOrdinal,structure:&super::reference::OccurrenceStructure,ty:&ScalarType,
     read:impl Fn(&ScalarExpression,OccurrenceOrdinal)->Option<(ranked_float::Atom,usize)>,
     lexical:impl Fn(OccurrenceOrdinal)->Option<(ByteSpan,ByteSpan)>,
+    assigned_lexical:impl Fn(OccurrenceOrdinal)->Option<(ByteSpan,ByteSpan)>,
     select:impl Fn(OccurrenceOrdinal,OccurrenceOrdinal,&StartupLexicalFloats)->Option<(super::reference::BlockOrdinal,bool)>,
 )->Option<(ranked_float::Atom,usize)> {
     use super::checker_flow::projected_f32::ExactF32;
     use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent};
-    enum Task<'a> {Visit(&'a ScalarExpression,OccurrenceOrdinal),Binary(&'a BinaryOperator),Negate,Bind((ByteSpan,ByteSpan)),Leave((ByteSpan,ByteSpan))}
+    enum Task<'a> {
+        Visit(&'a ScalarExpression,OccurrenceOrdinal),Binary(&'a BinaryOperator),Negate,
+        Bind((ByteSpan,ByteSpan)),Replace((ByteSpan,ByteSpan)),Leave((ByteSpan,ByteSpan)),
+    }
     let child=|parent,edge| match structure.edges.get(&(OccurrenceParent::Expression(parent),edge))? {
         OccurrenceNode::Expression(at)=>Some(*at),_=>None,
     };
@@ -4793,21 +4797,42 @@ fn prepared_float_initializer(
                         if block.unsafe_context || output.output!=0 || syntax.items.len()!=block.items.len()
                             || syntax.final_output_values.len()!=1 {return None;}
                         let (value,_)=syntax.final_expressions().next()?;
-                        let mut bindings=Vec::with_capacity(prefix.len());
+                        use super::control::AssignmentReplacement;
+                        let mut statements=Vec::with_capacity(prefix.len());
                         for (item,syntax_item) in prefix.iter().zip(&syntax.items) {
-                            let BlockItemKind::Binding(binding)=&item.kind else {return None;};
-                            let BindingInitialization::Outputs(outputs)=&binding.initialization else {return None;};
-                            let ScalarBlockItem::LocalBinding(authored)=syntax_item else {return None;};
-                            let [receiver]=binding.receivers() else {return None;};
-                            if receiver.ty!=*ty || receiver.contextual_storage.is_some() || !outputs.secondary.is_empty()
-                                || receiver.span!=authored.name_span {return None;}
-                            let identity=(block.span,receiver.span);
-                            tasks.push(Task::Leave(identity));
-                            bindings.push((identity,&authored.value,outputs.primary));
+                            match (&item.kind,syntax_item) {
+                                (BlockItemKind::Binding(binding),ScalarBlockItem::LocalBinding(authored))=>{
+                                    let BindingInitialization::Outputs(outputs)=&binding.initialization else {return None;};
+                                    let [receiver]=binding.receivers() else {return None;};
+                                    if receiver.ty!=*ty || receiver.contextual_storage.is_some() || !outputs.secondary.is_empty()
+                                        || receiver.span!=authored.name_span {return None;}
+                                    let identity=(block.span,receiver.span);
+                                    tasks.push(Task::Leave(identity));
+                                    statements.push((Task::Bind(identity),&authored.value,outputs.primary));
+                                }
+                                (BlockItemKind::Assignment {group},ScalarBlockItem::Assignment(authored))=>{
+                                    let assignment=structure.assignments.get(&(group.block,group.item))?;
+                                    let [value]=authored.values.as_slice() else {return None;};
+                                    let [target]=authored.targets.as_slice() else {return None;};
+                                    let super::ScalarPlace::Name {..}=target.place else {return None;};
+                                    let mut destinations=assignment.destinations();
+                                    let mut evaluations=assignment.rhs_evaluations();
+                                    let destination=destinations.next()?;
+                                    let evaluation=evaluations.next()?;
+                                    if destinations.next().is_some() || evaluations.next().is_some()
+                                        || assignment.projected_outputs().len()!=0 || destination.position!=evaluation.position
+                                        || destination.target_span!=target.target_span
+                                        || destination.replacement!=AssignmentReplacement::Resolved(ty.clone())
+                                    {return None;}
+                                    let identity=assigned_lexical(destination.destination)?;
+                                    statements.push((Task::Replace(identity),value,evaluation.expression));
+                                }
+                                _=>return None,
+                            }
                         }
                         tasks.push(Task::Visit(value,output.expression));
-                        for (identity,expr,ordinal) in bindings.into_iter().rev() {
-                            tasks.push(Task::Bind(identity));
+                        for (store,expr,ordinal) in statements.into_iter().rev() {
+                            tasks.push(store);
                             tasks.push(Task::Visit(expr,ordinal));
                         }
                     }
@@ -4817,6 +4842,7 @@ fn prepared_float_initializer(
             Task::Bind(identity)=>{
                 if locals.insert(identity,values.pop()?).is_some() {return None;}
             }
+            Task::Replace(identity)=>{*locals.get_mut(&identity)?=values.pop()?;}
             Task::Leave(identity)=>{locals.remove(&identity)?;}
             Task::Binary(operator)=>{
                 let right=values.pop()?;
@@ -4895,6 +4921,10 @@ fn initialized_float_expression(
         let InitializationName::Storage(InitializationStorage::Lexical(local))=topology.identities.names.get(&at)?
             else {return None;};
         Some((local.block_span, local.declaration_span))
+    }, |at| {
+        let super::control::InitializationDestination::Existing(InitializationStorage::Lexical(local))=
+            topology.identities.destinations.get(&at)? else {return None;};
+        Some((local.block_span,local.declaration_span))
     }, |at,test,locals| {
         let ConditionalRegion::Value {condition,then_block,else_block,resume,..}=topology.conditionals.get(&at)? else {return None;};
         if *condition!=test || *resume!=at {return None;}
