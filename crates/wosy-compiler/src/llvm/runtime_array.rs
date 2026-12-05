@@ -154,3 +154,81 @@ fn for_elements<'ctx, 'module>(
     state.builder.position_at_end(end);
     Ok(())
 }
+
+pub(super) fn drop_inline_owners<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    ptr: PointerValue<'ctx>,
+    ty: &ScalarType,
+) -> Result<(), String> {
+    visit_inline_owners(context, state, ptr, ty, &mut |state, slot, ty| {
+        let drop = runtime_array_drop_function(context, state, ty)?;
+        state.builder.build_call(drop, &[slot.into()], "drop_runtime_array")
+            .map_err(builder_error)?;
+        Ok(())
+    })
+}
+
+// A nominal structure may contain T[] of its own type. Declare drop glue
+// before rendering the body so a recursively contained array calls that glue
+// rather than recursively emitting an unbounded amount of compiler IR.
+fn runtime_array_drop_function<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    ty: &ScalarType,
+) -> Result<FunctionValue<'ctx>, String> {
+    fn key(ty: &ScalarType, out: &mut String) {
+        match ty {
+            ScalarType::RuntimeArray { element, .. } => {
+                out.push('d');
+                key(element, out);
+            }
+            ScalarType::Array { element, length, .. } => {
+                out.push_str(&format!("n{length}_"));
+                key(element, out);
+            }
+            ty => {
+                for byte in format!("{ty:?}").bytes() {
+                    use std::fmt::Write;
+                    write!(out, "{byte:02x}").expect("write into String");
+                }
+            }
+        }
+    }
+    let ScalarType::RuntimeArray { element, .. } = ty else {
+        return Err("runtime array drop requires descriptor type".into());
+    };
+    let mut symbol = "__wosy_internal_array_drop_".to_owned();
+    key(ty, &mut symbol);
+    if let Some(drop) = state.module.get_function(&symbol) {
+        return Ok(drop);
+    }
+    let pointer = context.ptr_type(AddressSpace::default());
+    let drop = state.module.add_function(&symbol, context.void_type().fn_type(&[pointer.into()], false), Some(inkwell::module::Linkage::Internal));
+    let previous = state.builder.get_insert_block().ok_or("drop glue requested without insertion block")?;
+    let entry = context.append_basic_block(drop, "entry");
+    let live = context.append_basic_block(drop, "live");
+    let end = context.append_basic_block(drop, "end");
+    state.builder.position_at_end(entry);
+    let slot = drop.get_first_param().ok_or("drop glue missing descriptor slot")?.into_pointer_value();
+    let receipt = state.builder.build_load(descriptor_type(context), slot, "array.owner.receipt").map_err(builder_error)?;
+    let data = data(state.builder, receipt)?;
+    let occupied = state.builder.build_is_not_null(data, "array.owner.occupied").map_err(builder_error)?;
+    state.builder.build_conditional_branch(occupied, live, end).map_err(builder_error)?;
+    state.builder.position_at_end(live);
+    if has_inline_owner(state, element)? {
+        let extent = extent(state.builder, receipt)?;
+        for_elements(context, state, data, extent, element, |state, address| {
+            drop_inline_owners(context, state, address, element)
+        })?;
+    }
+    declare_core_runtime(context, state.module);
+    let free = state.module.get_function(CORE_FREE_SYMBOL).ok_or("drop glue missing core release declaration")?;
+    state.builder.build_call(free, &[data.into()], "drop_array_storage").map_err(builder_error)?;
+    state.builder.build_store(slot, descriptor_type(context).const_zero()).map_err(builder_error)?;
+    state.builder.build_unconditional_branch(end).map_err(builder_error)?;
+    state.builder.position_at_end(end);
+    state.builder.build_return(None).map_err(builder_error)?;
+    state.builder.position_at_end(previous);
+    Ok(drop)
+}

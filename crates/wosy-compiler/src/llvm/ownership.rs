@@ -776,6 +776,16 @@ pub(super) fn release_runtime_array_owner<'ctx, 'module>(
     state: &mut EmitState<'ctx, 'module>,
     name: &str,
 ) -> Result<(), String> {
+    if state.runtime_array_owners.get(name) == Some(&true) {
+        if let Some((slot, ty @ ScalarType::RuntimeArray { .. })) = state.storage.get(name).cloned() {
+            let ScalarType::RuntimeArray { element, .. } = &ty else { unreachable!() };
+            if runtime_array::has_inline_owner(state, element)? && !state.runtime_array_live.contains_key(name) {
+                runtime_array::drop_inline_owners(context, state, slot, &ty)?;
+                state.runtime_array_owners.insert(name.to_owned(), false);
+                return Ok(());
+            }
+        }
+    }
     if let Some(handle) = capture_runtime_array_release(context, state, name)? {
         consume_runtime_array_release(context, state, handle)?;
         state.runtime_array_owners.insert(name.to_owned(), false);
@@ -796,6 +806,34 @@ pub(super) fn release_scope_runtime_array_owners<'ctx, 'module>(
         .collect::<Vec<_>>();
     for name in owners {
         release_runtime_array_owner(context, state, &name)?;
+    }
+    Ok(())
+}
+
+pub(super) fn release_scope_inline_array_owners<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    block: &ScalarBlock,
+    scope: &StorageScope,
+) -> Result<(), String> {
+    let mut escaped = BTreeSet::new();
+    let mut bindings = state.return_bindings.clone();
+    bindings.extend(return_bindings(block));
+    for output in &block.final_output_values {
+        if matches!(output.ty, ScalarType::Struct(_) | ScalarType::Array { .. } |
+            ScalarType::CheckedReference { .. } | ScalarType::RawPointer(_))
+        {
+            let expression = &output.value;
+            if let ScalarExpression::Name { name, .. } = expression {
+                escaped.insert(name.clone());
+            }
+            escaped.extend(escaped_runtime_array_owners(expression, &bindings, &mut BTreeSet::new()));
+        }
+    }
+    for (name, (pointer, ty)) in state.storage.introduced_in(scope) {
+        if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. }) && !escaped.contains(&name) {
+            runtime_array::drop_inline_owners(context, state, pointer, &ty)?;
+        }
     }
     Ok(())
 }

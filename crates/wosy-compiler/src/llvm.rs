@@ -154,6 +154,17 @@ impl<'ctx> StorageBindings<'ctx> {
         }
     }
 
+    fn introduced_in(&self, scope: &StorageScope) -> Vec<(String, StorageBinding<'ctx>)> {
+        let mut names = BTreeSet::new();
+        self.undo[scope.undo_start..].iter().rev().filter_map(|(name, _)| {
+            if names.insert(name.clone()) {
+                self.entries.get(name).cloned().map(|binding| (name.clone(), binding))
+            } else {
+                None
+            }
+        }).collect()
+    }
+
     fn leave_scope(&mut self, scope: StorageScope) {
         while self.undo.len() > scope.undo_start {
             let (name, previous) = self.undo.pop().expect("pending storage change");
@@ -3235,6 +3246,7 @@ fn emit_block_at<'ctx, 'module>(
     }
     aggregate_transfer::release_scope(context, state, block)?;
     release_scope_runtime_array_owners(context, state, &runtime_array_owners)?;
+    ownership::release_scope_inline_array_owners(context, state, block, &storage_scope)?;
     if matches!(emission, BlockEmission::Return(_)) {
         aggregate_transfer::release_checked_backing(context, state)?;
     }
@@ -3317,6 +3329,7 @@ fn emit_project_block_at<'ctx, 'module>(
     }
     aggregate_transfer::release_scope(context, state, block)?;
     release_scope_runtime_array_owners(context, state, &runtime_array_owners)?;
+    ownership::release_scope_inline_array_owners(context, state, block, &storage_scope)?;
     if matches!(emission, BlockEmission::Return(_)) {
         aggregate_transfer::release_checked_backing(context, state)?;
     }

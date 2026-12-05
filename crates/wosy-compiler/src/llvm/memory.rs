@@ -973,7 +973,11 @@ pub(super) fn store_value<'ctx, 'module>(
 ) -> Result<(), String> {
     if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. }) {
         let source = take_basic(value)?.into_pointer_value();
-        copy_fixed_aggregate(context, state, destination, source, ty)
+        copy_fixed_aggregate(context, state, destination, source, ty)?;
+        if destination != source {
+            runtime_array::clear_inline_owners(context, state, source, ty)?;
+        }
+        Ok(())
     } else {
         state
             .builder
