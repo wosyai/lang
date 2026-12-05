@@ -5971,7 +5971,9 @@ fn declared_package_checked_snapshot_reads_group_the_same_real_refutations() {
 }
 #[test]
 fn qualified_float_input_crosses_a_real_nested_call_before_its_caller_resumes() {
-    let inner=require("inner",75,"inner.txt").replacen("false","input==1.0",1);
+    // Two calls fail at the same source site. Repeated stream output is allowed;
+    // repeated file destinations are separately checked below (no partial publication).
+    let inner = r#"core.require(input==1.0, { .stdout = "inner"; .stderr = "[inner]"; .code = 75; .files = []; });"#;
     let tail=require("tail",76,"tail.txt");
     let end=require("end",77,"end.txt");
     for output in ["native","wasm-wasip1"] {
@@ -5999,6 +6001,19 @@ fn qualified_float_input_crosses_a_real_nested_call_before_its_caller_resumes() 
                     assert_eq!(project.output().join("end.txt").exists(),budget=="--all-errors");
                     project.clear();
                 }
+            }
+            let service_path = project.0.join("dep/src/service.w");
+            let with_file = require("inner",75,"inner.txt").replacen("false","input==1.0",1);
+            let with_conflict = fs::read_to_string(&service_path).unwrap().replace(inner,&with_file);
+            fs::write(&service_path,with_conflict).unwrap();
+            for scope in ["--main-flow-only","--declared-package"] {
+                let one = project.run(&[scope,"--max-errors=1"]);
+                assert_terminal(&one,75,b"inner",b"[inner]");
+                assert_eq!(fs::read(project.output().join("inner.txt")).unwrap(),b"inner");
+                project.clear();
+                let two = project.run(&[scope,"--max-errors=2"]);
+                assert_terminal(&two,2,b"",b"wosy: check: result requires unsupported output; no result published\n");
+                assert!(!project.output().exists());
             }
         }
     }
