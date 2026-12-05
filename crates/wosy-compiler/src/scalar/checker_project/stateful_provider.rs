@@ -176,6 +176,16 @@ fn requirement_condition(body:&FunctionCallSites,at:OccurrenceOrdinal) -> Option
         if let Some(cut)=body.short_circuits.get(&at) {
             if *ty!=ScalarType::Bool { return None; }
             pending.extend([cut.right,cut.left]);
+        } else if let Some(ConditionalRegion::Value {condition,then_block,else_block,resume,..})=body.conditionals.get(&at) {
+            if *resume!=at || st.checked_types.expressions.get(condition)?!=&ScalarType::Bool { return None; }
+            pending.push(*condition);
+            for block in [then_block,else_block] {
+                let block=st.blocks.get(block.0)?;
+                let [item]=block.items.as_slice() else { return None; };
+                let BlockItemKind::FinalOutput(slot)=item.kind else { return None; };
+                if block.unsafe_context || slot.output!=0 || st.checked_types.expressions.get(&slot.expression)?!=ty { return None; }
+                pending.push(slot.expression);
+            }
         } else if let Some((left,_,right))=st.prepared_range_binary.get(&at).or_else(||st.prepared_machine_integer_binary.get(&at)) {
             if *ty!=ScalarType::Bool && !is_integer_type(ty) { return None; }
             pending.extend([*right,*left]);
