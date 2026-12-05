@@ -4732,13 +4732,14 @@ enum PassiveLiteral<'a> {
 fn prepared_closed_float_initializer(
     syntax:&ScalarExpression,root:OccurrenceOrdinal,structure:&super::reference::OccurrenceStructure,ty:&ScalarType,
 )->Option<(ranked_float::Atom,usize)> {
-    prepared_float_initializer(syntax,root,structure,ty,|_,_|None)
+    prepared_float_initializer(syntax,root,structure,ty,|_,_|None,|_,_|None)
 }
 
 #[cfg(feature = "internal-checker")]
 fn prepared_float_initializer(
     syntax:&ScalarExpression,root:OccurrenceOrdinal,structure:&super::reference::OccurrenceStructure,ty:&ScalarType,
     read:impl Fn(&ScalarExpression,OccurrenceOrdinal)->Option<(ranked_float::Atom,usize)>,
+    select:impl Fn(OccurrenceOrdinal,OccurrenceOrdinal)->Option<(super::reference::BlockOrdinal,bool)>,
 )->Option<(ranked_float::Atom,usize)> {
     use super::checker_flow::projected_f32::ExactF32;
     use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent};
@@ -4771,6 +4772,20 @@ fn prepared_float_initializer(
                         tasks.push(Task::Binary(operator));
                         tasks.push(Task::Visit(right,child(at,OccurrenceEdge::BinaryRight)?));
                         tasks.push(Task::Visit(left,child(at,OccurrenceEdge::BinaryLeft)?));
+                    }
+                    ScalarExpression::If {condition:_,then_branch,else_branch,..}=>{
+                        let test=child(at,OccurrenceEdge::Condition)?;
+                        if structure.checked_types.expressions.get(&test)!=Some(&ScalarType::Bool) {return None;}
+                        let (block,accepted)=select(at,test)?;
+                        let syntax=if accepted {then_branch} else {else_branch};
+                        let block=structure.blocks.get(block.0)?;
+                        let [item]=block.items.as_slice() else {return None;};
+                        let BlockItemKind::FinalOutput(slot)=item.kind else {return None;};
+                        if block.unsafe_context || slot.output!=0
+                            || syntax.items.len()!=1 || syntax.final_output_values.len()!=1
+                        {return None;}
+                        let (value,_)=syntax.final_expressions().next()?;
+                        tasks.push(Task::Visit(value,slot.expression));
                     }
                     _=>return None,
                 }
@@ -4848,6 +4863,11 @@ fn initialized_float_expression(
                 current_passive_float_projection(topology,storage,at,syntax,ty,generation,source,reads.storage),
             _=>None,
         }
+    }, |at,test| {
+        let ConditionalRegion::Value {condition,then_block,else_block,resume,..}=topology.conditionals.get(&at)? else {return None;};
+        if *condition!=test || *resume!=at {return None;}
+        let accepted=evaluate_initializer_predicate(topology.initializer_predicates.get(&test)?,storage,true,Some(reads))?;
+        Some((if accepted {*then_block} else {*else_block},accepted))
     })
 }
 
