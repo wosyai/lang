@@ -87,6 +87,7 @@ pub(super) enum HypotheticalArgument {
 pub(super) enum StartupIntegerStep {
     Operand(ScalarType, StartupIntegerOperand),
     Operation(ScalarType, super::BinaryOperator),
+    Negate(ScalarType),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

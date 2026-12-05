@@ -8784,6 +8784,15 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                     tape.push(Step::Operation(ty.clone(),operator.clone())),
                 ScalarExpression::Binary { left,right,.. } =>
                     pending.extend([(expression,true),(right.as_ref(),false),(left.as_ref(),false)]),
+                ScalarExpression::Unary { operator: super::UnaryOperator::Negate, operand, .. }
+                    if !matches!(operand.as_ref(), ScalarExpression::Integer { .. }) =>
+                {
+                    if post {
+                        tape.push(Step::Negate(ty.clone()));
+                    } else {
+                        pending.extend([(expression,true),(operand.as_ref(),false)]);
+                    }
+                }
                 ScalarExpression::Name { name,.. } => {
                     let storage = initializer_storage(name,names,source,declarations)?;
                     let operand = match storage {
@@ -8904,7 +8913,9 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 }
             }
             #[cfg(feature = "internal-checker")]
-            if matches!(expression, ScalarExpression::Binary { .. }) {
+            if matches!(expression, ScalarExpression::Binary { .. }
+                | ScalarExpression::Unary { operator: super::UnaryOperator::Negate, .. })
+            {
                 let ty = self.occurrence_typing.checked_expression_type(expression)?;
                 return self.prepare_startup_integer_operand(expression, names, ty)
                     .map(InitializerIntegerOperand::Expression);

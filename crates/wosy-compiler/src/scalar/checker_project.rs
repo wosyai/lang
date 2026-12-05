@@ -5750,6 +5750,13 @@ fn evaluate_startup_integer_expression_in_scope(
                 if &actual!=ty {return None;}
                 values.push(value);
             }
+            Step::Negate(ty) => {
+                let (min, _) = super::typecheck::integer_bounds(ty)?;
+                if min.sign()!=num_bigint::Sign::Minus { return None; }
+                let value=values.pop()?;
+                values.push(super::checker_flow::apply_observed_integer_operator(
+                    ty,&BinaryOperator::Subtract,BigInt::from(0),value)?);
+            }
             Step::Operation(ty,op) => {
                 let right=values.pop()?;
                 let left=values.pop()?;

@@ -6626,3 +6626,11 @@ fn startup_typed_boolean_and_integer_branch_outputs_reach_the_float_caller() {
          f64 q=if (side==3) { -2.0 } else { 2.0 }; f64 r=0.0;",
     );
 }
+
+#[test]
+fn startup_negates_checked_lexical_operands_in_bindings_and_conditions() {
+    check_startup_selected_lexical_pair(
+        "i32 count=2; i32 next=-count; \
+         f64 q=if (-next==count && seed>0.0) { -2.0 } else { 2.0 }; f64 r=0.0;",
+    );
+}
