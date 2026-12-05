@@ -1177,6 +1177,12 @@ impl<'a> ScalarBuildValidation<'a> {
         self.private_runtime_reads.projected.contains_key(&(module, item, arm))
     }
 
+    #[cfg(test)]
+    pub(crate) fn owning_record_receiver_count(&self, module: usize, item: usize) -> Option<usize> {
+        let facts = self.results.callable_point_facts(module, item, None)?;
+        Some(facts.owning_record_call_receivers.len())
+    }
+
     pub(crate) fn closed_projected_record_return(
         &self, module: usize, item: usize,
     ) -> Option<control::ClosedProjectedOwner> {

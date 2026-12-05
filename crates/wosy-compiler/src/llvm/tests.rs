@@ -24375,6 +24375,10 @@ fn returned_owning_record_proves_the_exact_field_move_without_releasing_it() {
         let producer = prepared.project().modules[0].items.iter()
             .position(|item| matches!(item, crate::ScalarItem::Function(function) if function.name == "make"))
             .expect("declared producer");
+        let consumer = prepared.project().modules[0].items.iter()
+            .position(|item| matches!(item, crate::ScalarItem::Function(function) if function.name == "consume"))
+            .expect("declared consumer");
+        assert_eq!(checked.owning_record_receiver_count(0, consumer), Some(1));
         let plan = checked.closed_projected_record_return(0, producer).expect("exact owning record transfer");
         let returning = plan.returning_record.expect("resolved transferred lanes");
         assert_eq!(returning.fields.len(), 1);
