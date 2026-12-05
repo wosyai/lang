@@ -3069,10 +3069,17 @@ fn try_closed_float_startup_arguments(
     { return Ok(false); }
     let Some(ModuleInitializationCallTarget::Direct { declaration, concrete: ConcreteCallSelection::Declaration }) =
         topology.call_targets.get(&site) else { return Ok(false); };
-    if &declaration.source != source { return Ok(false); }
-    let (target, _, _, body) = actual.validated_direct_body(&topology.structure, site, source, declaration.range)?;
+    let (target, owner, _, body) = actual.validated_direct_body(
+        &topology.structure, site, &declaration.source, declaration.range,
+    )?;
     if !closed_observed_float_unit_frame(body) { return Ok(false); }
-    if visits.get(target.0) != Some(&InitializationVisit::Started) { return Err(ProjectCheck::MissingRootOccurrences); }
+    // A local call executes during the caller's initialization; an imported call
+    // executes on the exact prepared target after its own initialization.
+    let expected_visit = if &owner.source == source { InitializationVisit::Started }
+        else { InitializationVisit::Completed };
+    if visits.get(target.0) != Some(&expected_visit)
+        || !actual.calls.initialization_region(target.0).is_some_and(|region| region.source == owner.source)
+    { return Err(ProjectCheck::MissingRootOccurrences); }
     let Some(ScalarItem::Executable(super::ScalarBlockItem::Expression(expression @ ScalarExpression::Call { arguments, .. }))) =
         module.items.get(item) else { return Err(ProjectCheck::MissingRootOccurrences); };
     let location = topology.occurrences.get(site.0).ok_or(ProjectCheck::MissingRootOccurrences)?;
@@ -3130,14 +3137,14 @@ fn try_closed_float_startup_arguments(
         let stop = if let Some(search) = &effects.startup_search {
             let mut search = search.borrow_mut();
             match search.admit_observed_startup_call(
-                &call, Rc::new(report.history), wosy_syntax::SourceSpan::new(source.clone(), at),
+                &call, Rc::new(report.history), wosy_syntax::SourceSpan::new(owner.source.clone(), at),
             ).ok_or(ProjectCheck::Unsupported)? {
                 Admission::Duplicate => continue,
                 Admission::Selected => false,
                 Admission::SelectedAndStop => search.cannot_continue(),
             }
         } else { false };
-        effects.push(source, directive, at, IntegerInputs::closed(), Vec::new(), Vec::new());
+        effects.push(&owner.source, directive, at, IntegerInputs::closed(), Vec::new(), Vec::new());
         if stop { return Err(ProjectCheck::StartupAuthoredLimitReached); }
     }
     if open_activation { return Err(ProjectCheck::MissingRootOccurrences); }

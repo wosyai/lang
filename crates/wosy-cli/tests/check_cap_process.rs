@@ -3078,6 +3078,46 @@ fn startup_unit_with_real_boolean_arguments_preserves_authored_failure_prefix() 
 }
 
 #[test]
+fn startup_qualified_float_call_preserves_caller_and_selected_owner() {
+    let first=require("first",71,"first.txt");
+    let second=require("second",72,"second.txt");
+    let last=require("last",73,"last.txt");
+    for output in ["native","wasm-wasip1"] {
+        for ty in ["f32","f64"] {
+            let project=Fixture::new();
+            let source=format!(r#"%%start
+                selected=namespace foreign "selected.w";
+                other=namespace foreign "other.w";
+                selected.observe(1.0);
+                {last}
+            %%end"#);
+            project.package("",output,"dev","[dependencies.foreign]\npath = \"foreign\"",&source);
+            project.package("foreign",output,"dev","","%%start %%end");
+            fs::write(project.0.join("foreign/src/selected.w"),format!(
+                "%%start unit({ty}) observe=fn(input){{ {first} {second} }}; %%end"
+            )).unwrap();
+            fs::write(project.0.join("foreign/src/other.w"),format!(
+                "%%start unit({ty}) observe=fn(input){{ {} }}; %%end",require("wrong",74,"wrong.txt")
+            )).unwrap();
+            for scope in ["--main-flow-only","--declared-package"] {
+                for (budget,out,err) in [
+                    ("--max-errors=1","first","[first]"),
+                    ("--max-errors=2","firstsecond","[first][second]"),
+                    ("--all-errors","firstsecondlast","[first][second][last]"),
+                ] {
+                    let got=project.run(&[scope,budget]);
+                    assert_terminal(&got,71,out.as_bytes(),err.as_bytes());
+                    assert!(!project.output().join("wrong.txt").exists());
+                    assert_eq!(project.output().join("second.txt").exists(),budget!="--max-errors=1");
+                    assert_eq!(project.output().join("last.txt").exists(),budget=="--all-errors");
+                    project.clear();
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn startup_float_arguments_preserve_real_ieee_width_and_authored_cap() {
     let predicate=require("width",65,"width.txt")
         .replacen("false","input+0.000000059604644775390625 == 1.0",1);
