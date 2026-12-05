@@ -9104,9 +9104,8 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         #[cfg(feature = "internal-checker")]
         if self.occurrence_typing.checker_directives_enabled()
             && matches!(self.mode, WalkMode::ModuleInitialization { .. })
-            && (parent == OccurrenceParent::Block(self.structure.root)
-                && matches!(edge, OccurrenceEdge::AssignmentRhs { output: 0, .. } | OccurrenceEdge::BindingRoot { output: 0, .. })
-                || matches!(edge, OccurrenceEdge::CallArgument(_)))
+            && matches!(edge, OccurrenceEdge::AssignmentRhs { .. }
+                | OccurrenceEdge::BindingRoot { .. } | OccurrenceEdge::CallArgument(_))
             && self.structure.checked_types.expressions.get(&ordinal).is_some_and(is_integer_type)
         {
             let root_ty = &self.structure.checked_types.expressions[&ordinal];
