@@ -6360,3 +6360,22 @@ fn requirement_selects_value_before_calling_predicate() {
         }
     }
 }
+
+#[test]
+fn requirement_tracks_local_values_in_selected_branch() {
+    for target in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("",target,"dev","[dependencies.dep]\npath=\"dep\"",
+            r#"%%start service=namespace dep "service.w"; service.outer(1.0,true); service.outer(2.0,false); %%end"#);
+        project.package("dep",target,"dev","","%%start %%end");
+        fs::write(project.0.join("dep/src/service.w"),r#"%%start
+            bool(f64) positive=fn(v){v>0.0};
+            unit(f64,bool) outer=fn(x,b){
+                core.require(positive(if (b) { f64 selected = x; selected } else { f64 selected = -x; selected }),{.stdout="selected";.stderr="";.code=73;.files=[];});
+            };
+            %%end"#).unwrap();
+        for scope in ["--main-flow-only", "--declared-package"] {
+            assert_terminal(&project.run(&[scope,"--all-errors"]),73,b"selected",b"");
+        }
+    }
+}

@@ -181,7 +181,16 @@ fn requirement_condition(body:&FunctionCallSites,at:OccurrenceOrdinal) -> Option
             pending.push(*condition);
             for block in [then_block,else_block] {
                 let block=st.blocks.get(block.0)?;
-                let [item]=block.items.as_slice() else { return None; };
+                let (item,prefix)=block.items.split_last()?;
+                for item in prefix {
+                    let BlockItemKind::Binding(binding)=&item.kind else { return None; };
+                    let BindingInitialization::Outputs(outputs)=&binding.initialization else { return None; };
+                    let [slot]=binding.receivers() else { return None; };
+                    if !outputs.secondary.is_empty() || slot.contextual_storage.is_some()
+                        || !(is_integer_type(&slot.ty) || matches!(slot.ty,ScalarType::Bool|ScalarType::F32|ScalarType::F64))
+                        || st.checked_types.expressions.get(&outputs.primary)?!=&slot.ty { return None; }
+                    pending.push(outputs.primary);
+                }
                 let BlockItemKind::FinalOutput(slot)=item.kind else { return None; };
                 if block.unsafe_context || slot.output!=0 || st.checked_types.expressions.get(&slot.expression)?!=ty { return None; }
                 pending.push(slot.expression);

@@ -13332,7 +13332,13 @@ fn is_candidate_retained_requirement_predicate(root:&ScalarExpression,
             ScalarExpression::If {condition,then_branch,else_branch,..}=>{
                 pending.push(condition);
                 for block in [then_branch,else_branch] {
-                    if block.unsafe_context || block.items.len()!=1 || block.final_output_values.len()!=1 { return false; }
+                    if block.unsafe_context || block.final_output_values.len()!=1 { return false; }
+                    let Some((_,prefix))=block.items.split_last() else { return false; };
+                    for item in prefix {
+                        let super::ScalarBlockItem::LocalBinding(binding)=item else { return false; };
+                        if binding.is_allocation || binding.receivers.len()!=1 || binding.contextual_storage().is_some() { return false; }
+                        pending.push(&binding.value);
+                    }
                     let Some((value,_))=block.final_expressions().next() else { return false; };
                     pending.push(value);
                 }
