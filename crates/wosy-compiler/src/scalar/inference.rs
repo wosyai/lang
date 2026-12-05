@@ -206,6 +206,11 @@ impl PreparationOccurrenceTyping {
         self.value_fields.remove(&std::ptr::from_ref(value))
     }
 
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn checked_member(&self, expression: &ScalarExpression) -> Option<&CheckedMember> {
+        self.members.get(&std::ptr::from_ref(expression))
+    }
+
     pub(super) fn take_member(&mut self, expression: &ScalarExpression) -> Option<CheckedMember> {
         self.members.remove(&std::ptr::from_ref(expression))
     }

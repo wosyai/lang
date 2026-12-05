@@ -37,6 +37,8 @@ pub(super) enum InitializerPredicate {
     Logic(Vec<InitializerLogic>),
     Boolean(bool),
     BooleanStorage(ByteSpan),
+    #[cfg(feature = "internal-checker")]
+    QualifiedBoolean(QualifiedInitializerSlot),
     IntegerComparison {
         relation: IntegerRelation,
         operands: Box<[InitializerIntegerOperand; 2]>,
@@ -81,7 +83,7 @@ pub(super) enum HypotheticalArgument {
 #[cfg(feature = "internal-checker")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum StartupIntegerStep {
-    Operand(ScalarType, InitializerIntegerOperand),
+    Operand(ScalarType, StartupIntegerOperand),
     Operation(ScalarType, super::BinaryOperator),
 }
 
@@ -89,6 +91,23 @@ pub(super) enum StartupIntegerStep {
 pub(super) enum InitializerIntegerOperand {
     Storage(ByteSpan),
     Literal(BigInt),
+    #[cfg(feature = "internal-checker")]
+    Qualified(QualifiedInitializerSlot),
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum StartupIntegerOperand {
+    Storage(ByteSpan),
+    Literal(BigInt),
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct QualifiedInitializerSlot {
+    pub(super) qualifier: ByteSpan,
+    pub(super) declaration: wosy_syntax::SourceSpan,
+    pub(super) ty: ScalarType,
 }
 
 #[cfg(feature = "internal-checker")]
@@ -96,6 +115,7 @@ pub(super) enum InitializerIntegerOperand {
 pub(super) enum InitializerFloatOperand {
     Storage(ByteSpan),
     Literal(super::checker_project::ranked_float::Atom),
+    Qualified(QualifiedInitializerSlot),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

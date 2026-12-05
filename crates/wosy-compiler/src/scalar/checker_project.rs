@@ -2256,10 +2256,12 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
             {
                 if let Some(nodes) = actual_initializer_logic(predicate) {
                     let (value,called) = run_actual_initializer_logic(topology,actual,source,
-                        outputs.primary,nodes,storage,failures,visits)?;
+                        outputs.primary,nodes,storage,failures,visits,
+                        Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage}))?;
                     let Some(value) = value else { return Ok(StartupLane::Empty); };
                     (Some(value),called)
-                } else { (evaluate_initializer_predicate(predicate,storage,true),false) }
+                } else { (evaluate_initializer_predicate(predicate,storage,true,
+                    Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage})),false) }
             } else { (None,false) };
             #[cfg(feature = "internal-checker")]
             let passive_callable=passive_receiver.filter(|receiver|matches!(receiver.ty,ScalarType::Callable {..}))
@@ -2454,6 +2456,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 {
                     let Some(value) = selected_startup_scalar(
                         topology, actual, source, expression, outputs.primary, ty, storage, failures, visits,
+                        Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage}),
                     )? else { return Ok(StartupLane::Empty); };
                     value
                 }
@@ -2631,7 +2634,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     }
                     let value=if *ty == ScalarType::Bool {
                         let allowed=actual.permits_authored_startup_scalars();
-                        let Some(value)=reached_startup_condition(topology,actual,source,rhs.expression,storage,failures,visits,allowed)?
+                        let Some(value)=reached_startup_condition(topology,actual,source,rhs.expression,storage,failures,visits,allowed,Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage}))?
                             else { return Ok(StartupLane::Empty); };
                         BigInt::from(u8::from(value))
                     } else if is_integer_type(ty) {
@@ -2655,7 +2658,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 let replacement = match (ty,storage.get(place)) {
                     (ScalarType::Bool,Some(InitializerValue::Boolean(_))) => {
                         let allowed=actual.permits_authored_startup_scalars();
-                        let Some(value) = reached_startup_condition(topology,actual,source,rhs.expression,storage,failures,visits,allowed)?
+                        let Some(value) = reached_startup_condition(topology,actual,source,rhs.expression,storage,failures,visits,allowed,Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage}))?
                             else { return Ok(StartupLane::Empty); };
                         projected_storage.observe_boolean(identity,value);
                         InitializerValue::Boolean(value)
@@ -2774,7 +2777,8 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 projected_storage.forget();
             }
         }
-        if check_initializer_expression::<COLLECT, PRIVATE_NESTED_SCALAR>(topology, actual, source, storage, *expression, failures, visits)? == StartupLane::Empty {
+        if check_initializer_expression::<COLLECT, PRIVATE_NESTED_SCALAR>(topology, actual, source, storage, *expression, failures, visits,
+            #[cfg(feature = "internal-checker")] Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage}))? == StartupLane::Empty {
             return Ok(StartupLane::Empty);
         }
     }
@@ -3435,6 +3439,22 @@ fn try_observed_projected_storage_call(
     Ok(true)
 }
 
+#[cfg(feature = "internal-checker")]
+#[derive(Clone,Copy)]
+struct QualifiedStartupReads<'a,'source> {
+    aliases:&'a HashMap<ByteSpan,&'source SourceIdentity>,
+    storage:&'a super::checker_flow::ProjectedStorage,
+}
+
+#[cfg(feature = "internal-checker")]
+impl QualifiedStartupReads<'_,'_> {
+    fn observed(self,slot:&super::checker_directive::QualifiedInitializerSlot)->Option<ObservedExactValue> {
+        if self.aliases.get(&slot.qualifier).copied()!=Some(&slot.declaration.source) {return None;}
+        let value=self.storage.observed_atom(&slot.declaration)?;
+        (value.ty()==slot.ty).then_some(value)
+    }
+}
+
 enum InitializerStep {
     Continue,
     Empty,
@@ -3450,6 +3470,7 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
     at_root: bool,
     failures: &mut Option<&mut OrderedFailures>,
     visits: &[InitializationVisit],
+    #[cfg(feature = "internal-checker")] reads: Option<QualifiedStartupReads<'_,'_>>,
 ) -> Result<InitializerStep, ProjectCheck> {
     let structure = &topology.structure;
     #[cfg(feature = "internal-checker")]
@@ -3468,7 +3489,7 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
             return Ok(InitializerStep::Continue);
         }
         #[cfg(feature = "internal-checker")]
-        let symbolic = split_symbolic_initializer_integer(predicate, storage);
+        let symbolic = split_symbolic_initializer_integer(predicate, storage, reads);
         #[cfg(feature = "internal-checker")]
         let (passing, failing) = if let Some(split) = &symbolic {
             (!split.accepted.is_empty(), split.witness.is_some())
@@ -3476,7 +3497,7 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
             let value = if let InitializerPredicate::Logic(nodes) = predicate {
                 if !allow_authored_startup { return Err(ProjectCheck::Unsupported); }
                 let mut plans = HashMap::new();
-                evaluate_initializer_logic(nodes, storage, |node, values| {
+                evaluate_initializer_logic(nodes, storage, reads, |node, values| {
                     use super::checker_directive::{HypotheticalTarget as Target,InitializerLogic};
                     let InitializerLogic::HypotheticalCall { target, arguments } = node else { return None; };
                     let (declaration,target) = match target {
@@ -3519,13 +3540,15 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
                     let [ObservedExactValue::Boolean(value)] = result.as_slice() else { return None; };
                     trace.is_none().then_some(*value)
                 })
-            } else { evaluate_initializer_predicate(predicate, storage, allow_authored_startup) }
+            } else { evaluate_initializer_predicate(predicate, storage, allow_authored_startup,
+                    #[cfg(feature = "internal-checker")] reads) }
                 .ok_or(ProjectCheck::Unsupported)?;
             (value, !value)
         };
         #[cfg(not(feature = "internal-checker"))]
         let (passing, failing) = {
-            let value = evaluate_initializer_predicate(predicate, storage, allow_authored_startup)
+            let value = evaluate_initializer_predicate(predicate, storage, allow_authored_startup,
+                    #[cfg(feature = "internal-checker")] reads)
                 .ok_or(ProjectCheck::Unsupported)?;
             (value, !value)
         };
@@ -3610,6 +3633,7 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
         };
         let Some(value) = reached_startup_condition(
             topology, actual, source, *condition, storage, failures, visits, allow_authored_startup,
+            #[cfg(feature = "internal-checker")] reads,
         )? else { return Ok(InitializerStep::Empty); };
         #[cfg(feature = "internal-checker")]
         if let Some(search) = failures.as_deref_mut().and_then(|effects| effects.startup_search.as_mut()) {
@@ -3660,9 +3684,11 @@ fn check_initializer_expression<const COLLECT: bool, const PRIVATE_NESTED_SCALAR
     expression: OccurrenceOrdinal,
     failures: &mut Option<&mut OrderedFailures>,
     visits: &[InitializationVisit],
+    #[cfg(feature = "internal-checker")] reads: Option<QualifiedStartupReads<'_,'_>>,
 ) -> Result<StartupLane, ProjectCheck> {
     check_initializer_sequence::<COLLECT,PRIVATE_NESTED_SCALAR>(
         topology,actual,source,storage,Some(expression),&[],failures,visits,
+        #[cfg(feature = "internal-checker")] reads,
     )
 }
 
@@ -3675,6 +3701,7 @@ fn check_initializer_sequence<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: 
     statements: &[BlockItem],
     failures: &mut Option<&mut OrderedFailures>,
     visits: &[InitializationVisit],
+    #[cfg(feature = "internal-checker")] reads: Option<QualifiedStartupReads<'_,'_>>,
 ) -> Result<StartupLane, ProjectCheck> {
     let mut current = statements.iter();
     let mut pending = Vec::new();
@@ -3689,6 +3716,7 @@ fn check_initializer_sequence<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: 
         } else { return Ok(StartupLane::Feasible); };
         match check_initializer_step::<COLLECT,PRIVATE_NESTED_SCALAR>(
             topology,actual,source,storage,expression,at_root,failures,visits,
+            #[cfg(feature = "internal-checker")] reads,
         )? {
             InitializerStep::Continue => {}
             InitializerStep::Empty => return Ok(StartupLane::Empty),
@@ -3722,6 +3750,7 @@ fn reached_startup_condition(
     #[cfg_attr(not(feature = "internal-checker"), allow(unused_variables))] failures: &mut Option<&mut OrderedFailures>,
     #[cfg_attr(not(feature = "internal-checker"), allow(unused_variables))] visits: &[InitializationVisit],
     allow_authored_startup: bool,
+    #[cfg(feature = "internal-checker")] reads: Option<QualifiedStartupReads<'_,'_>>,
 ) -> Result<Option<bool>, ProjectCheck> {
     #[cfg(feature = "internal-checker")]
     if startup_trace_requested(failures) && !topology.initializer_predicates.contains_key(&condition)
@@ -3735,10 +3764,11 @@ fn reached_startup_condition(
         #[cfg(feature = "internal-checker")]
         if let Some(nodes) = actual_initializer_logic(predicate) {
             if !allow_authored_startup { return Err(ProjectCheck::Unsupported); }
-            return run_actual_initializer_logic(topology,actual,source,condition,nodes,storage,failures,visits)
+            return run_actual_initializer_logic(topology,actual,source,condition,nodes,storage,failures,visits,reads)
                 .map(|(value,_)| value);
         }
-        return evaluate_initializer_predicate(predicate, storage, allow_authored_startup)
+        return evaluate_initializer_predicate(predicate, storage, allow_authored_startup,
+                    #[cfg(feature = "internal-checker")] reads)
             .map(Some).ok_or(ProjectCheck::Unsupported);
     }
     #[cfg(feature = "internal-checker")]
@@ -3768,6 +3798,7 @@ fn selected_startup_scalar<'a>(
     storage: &HashMap<ByteSpan, InitializerValue<'_>>,
     failures: &mut Option<&mut OrderedFailures>,
     visits: &[InitializationVisit],
+    #[cfg(feature = "internal-checker")] reads: Option<QualifiedStartupReads<'_,'_>>,
 ) -> Result<Option<InitializerValue<'a>>, ProjectCheck> {
     // Follow only the reached scalar arm. Its statement prefix uses the
     // startup Unit evaluator; only its checked final output produces a value.
@@ -3780,7 +3811,7 @@ fn selected_startup_scalar<'a>(
             return Err(ProjectCheck::Unsupported);
         }
         let Some(taken) = reached_startup_condition(topology, actual, source, *condition,
-            storage, failures, visits, true)? else { return Ok(None); };
+            storage, failures, visits, true,reads)? else { return Ok(None); };
         if let Some(trace) = failures.as_ref().and_then(|effects| effects.startup_search.as_ref()) {
             let site = topology.occurrences.get(condition.0).ok_or(ProjectCheck::MissingRootOccurrences)?;
             trace.borrow_mut().branch(wosy_syntax::SourceSpan::new(source.clone(), site.span), taken)
@@ -3800,7 +3831,7 @@ fn selected_startup_scalar<'a>(
             return Err(ProjectCheck::Unsupported);
         }
         if check_initializer_sequence::<true,false>(
-            topology,actual,source,storage,None,statements,failures,visits,
+            topology,actual,source,storage,None,statements,failures,visits,reads,
         )? == StartupLane::Empty {
             return Ok(None);
         }
@@ -4916,21 +4947,16 @@ struct SymbolicInitializerSplit<'a> {
 #[cfg(feature = "internal-checker")]
 fn split_symbolic_initializer_integer<'a>(
     predicate: &'a InitializerPredicate, storage: &'a HashMap<ByteSpan, InitializerValue<'_>>,
+    reads:Option<QualifiedStartupReads<'_,'_>>,
 ) -> Option<SymbolicInitializerSplit<'a>> {
-    use InitializerIntegerOperand::{Literal, Storage};
+    use InitializerIntegerOperand::Storage;
     let InitializerPredicate::IntegerComparison { relation, operands } = predicate else { return None; };
-    let operand = |other: &'a InitializerIntegerOperand| match other {
-        Literal(value) => Some(value),
-        Storage(span) => match storage.get(span)? {
-            InitializerValue::Integer { value, .. } => Some(value.as_ref()),
-            _ => None,
-        },
-    };
     let [left, right] = operands.as_ref();
     for (symbolic, exact, relation) in [(left, right, *relation), (right, left, relation.reversed())] {
         if let Storage(binding) = symbolic {
             if let Some(InitializerValue::SymbolicInteger { ty, view }) = storage.get(binding) {
-                let (accepted, witness) = view.partition(relation, operand(exact)?)?;
+                let boundary=startup_integer_operand(exact,storage,reads)?;
+                let (accepted, witness) = view.partition(relation,boundary.as_ref())?;
                 return Some(SymbolicInitializerSplit { binding: *binding, ty, view, accepted, witness });
             }
         }
@@ -5001,9 +5027,10 @@ fn try_symbolic_integer_initializer_call<'a, Observer: ActualIntegerObserver>(
 #[cfg(feature = "internal-checker")]
 fn evaluate_initializer_logic(
     nodes: &[super::checker_directive::InitializerLogic], storage: &HashMap<ByteSpan, InitializerValue<'_>>,
+    reads:Option<QualifiedStartupReads<'_,'_>>,
     mut evaluate_call: impl FnMut(&super::checker_directive::InitializerLogic,&[ObservedExactValue]) -> Option<bool>,
 ) -> Option<bool> {
-    walk_initializer_logic(nodes,storage,(),|(),_| Ok(()),|(),call,arguments|
+    walk_initializer_logic(nodes,storage,reads,(),|(),_| Ok(()),|(),call,arguments|
         evaluate_call(call,arguments).map(Some).ok_or(ProjectCheck::Unsupported))
         .ok().flatten()
 }
@@ -5011,6 +5038,7 @@ fn evaluate_initializer_logic(
 #[cfg(feature = "internal-checker")]
 fn walk_initializer_logic<S:Copy>(
     nodes: &[super::checker_directive::InitializerLogic], storage: &HashMap<ByteSpan, InitializerValue<'_>>,
+    reads:Option<QualifiedStartupReads<'_,'_>>,
     root:S,child:impl Fn(S,super::reference::OccurrenceEdge)->Result<S,ProjectCheck>,
     mut evaluate_call:impl FnMut(S,&super::checker_directive::InitializerLogic,&[ObservedExactValue])->Result<Option<bool>,ProjectCheck>,
 ) -> Result<Option<bool>,ProjectCheck> {
@@ -5032,7 +5060,7 @@ fn walk_initializer_logic<S:Copy>(
                     value=result;
                 }
                 Logic::HypotheticalCall {..} => work.push(Work::Arguments {call:index,at,next:0,base:values.len(),collect:false}),
-                Logic::Atom(atom) => value=evaluate_initializer_predicate(atom,storage,false).ok_or(ProjectCheck::Unsupported)?,
+                Logic::Atom(atom) => value=evaluate_initializer_predicate(atom,storage,false,reads).ok_or(ProjectCheck::Unsupported)?,
                 Logic::And(left,right) | Logic::Or(left,right) => work.extend([
                     Work::Then(matches!(nodes[index],Logic::And(..)),*right,at),
                     Work::Visit(*left,child(at,Edge::BinaryLeft)?),
@@ -5051,7 +5079,7 @@ fn walk_initializer_logic<S:Copy>(
                         work.push(Work::Arguments {call,at,next:next+1,base,collect:true});
                         work.push(Work::Visit(*child,at));
                     } else {
-                        values.push(exact_hypothetical_argument(argument,ty,storage).ok_or(ProjectCheck::Unsupported)?);
+                        values.push(exact_hypothetical_argument(argument,ty,storage,reads).ok_or(ProjectCheck::Unsupported)?);
                         work.push(Work::Arguments {call,at,next:next+1,base,collect:false});
                     }
                 } else {
@@ -5077,10 +5105,11 @@ fn run_actual_initializer_logic(
     topology:&ModuleInitializationTopology,actual:&mut CheckedCalls<'_,impl ActualIntegerObserver>,source:&SourceIdentity,
     root:OccurrenceOrdinal,nodes:&[super::checker_directive::InitializerLogic],
     storage:&HashMap<ByteSpan,InitializerValue<'_>>,failures:&mut Option<&mut OrderedFailures>,visits:&[InitializationVisit],
+    #[cfg(feature = "internal-checker")] reads: Option<QualifiedStartupReads<'_,'_>>,
 )->Result<(Option<bool>,bool),ProjectCheck> {
     use super::reference::{OccurrenceNode,OccurrenceParent};
     let mut called=false;
-    let result=walk_initializer_logic(nodes,storage,root,|at,edge| {
+    let result=walk_initializer_logic(nodes,storage,reads,root,|at,edge| {
         let Some(OccurrenceNode::Expression(site))=topology.structure.edges.get(&(OccurrenceParent::Expression(at),edge))
             else { return Err(ProjectCheck::MissingRootOccurrences); };
         Ok(*site)
@@ -5117,6 +5146,7 @@ fn exact_hypothetical_cell(value: &InitializerValue<'_>) -> Option<ObservedExact
 fn exact_hypothetical_argument(
     input: &super::checker_directive::HypotheticalArgument, ty: &ScalarType,
     storage: &HashMap<ByteSpan, InitializerValue<'_>>,
+    reads:Option<QualifiedStartupReads<'_,'_>>,
 ) -> Option<ObservedExactValue> {
     use super::checker_directive::{HypotheticalArgument as Argument, InitializerFloatOperand as Float};
     use ranked_float::Atom;
@@ -5129,6 +5159,7 @@ fn exact_hypothetical_argument(
             ObservedExactValue::F64(*bits),
         Argument::Float(Float::Storage(span)) =>
             exact_hypothetical_cell(storage.get(span)?)?,
+        Argument::Float(Float::Qualified(slot))=>reads?.observed(slot)?,
         _ => return None,
     };
     (&value.ty() == ty).then_some(value)
@@ -5138,7 +5169,7 @@ fn exact_hypothetical_argument(
 fn evaluate_startup_integer_expression(
     tape: &[super::checker_directive::StartupIntegerStep], storage: &HashMap<ByteSpan, InitializerValue<'_>>,
 ) -> Option<BigInt> {
-    use super::checker_directive::{InitializerIntegerOperand as Operand,StartupIntegerStep as Step};
+    use super::checker_directive::{StartupIntegerOperand as Operand,StartupIntegerStep as Step};
     let mut values = Vec::new();
     for step in tape {
         match step {
@@ -5158,18 +5189,42 @@ fn evaluate_startup_integer_expression(
     if values.len()==1 { values.pop() } else { None }
 }
 
+fn startup_integer_operand<'a>(
+    operand:&'a InitializerIntegerOperand,storage:&'a HashMap<ByteSpan,InitializerValue<'_>>,
+    #[cfg(feature = "internal-checker")] reads:Option<QualifiedStartupReads<'_,'_>>,
+)->Option<Cow<'a,BigInt>> {
+    match operand {
+        InitializerIntegerOperand::Literal(value)=>Some(Cow::Borrowed(value)),
+        InitializerIntegerOperand::Storage(span)=>match storage.get(span)? {
+            InitializerValue::Integer {value,..}=>Some(Cow::Borrowed(value.as_ref())),
+            _=>None,
+        },
+        #[cfg(feature = "internal-checker")]
+        InitializerIntegerOperand::Qualified(slot)=>match reads?.observed(slot)? {
+            ObservedExactValue::Integer(_,value)=>Some(Cow::Owned(value)),
+            _=>None,
+        },
+    }
+}
+
 fn evaluate_initializer_predicate(
     predicate: &InitializerPredicate,
     storage: &HashMap<ByteSpan, InitializerValue<'_>>,
     #[cfg_attr(not(feature = "internal-checker"), allow(unused_variables))] allow_logic: bool,
+    #[cfg(feature = "internal-checker")] reads:Option<QualifiedStartupReads<'_,'_>>,
 ) -> Option<bool> {
     match predicate {
         #[cfg(feature = "internal-checker")]
         InitializerPredicate::Logic(nodes) => {
             if !allow_logic { return None; }
-            evaluate_initializer_logic(nodes, storage, |_,_| None)
+            evaluate_initializer_logic(nodes, storage, reads, |_,_| None)
         }
         InitializerPredicate::Boolean(value) => Some(*value),
+        #[cfg(feature = "internal-checker")]
+        InitializerPredicate::QualifiedBoolean(slot)=>match reads?.observed(slot)? {
+            ObservedExactValue::Boolean(value)=>Some(value),
+            _=>None,
+        },
         InitializerPredicate::BooleanStorage(span) => match storage.get(span)? {
             InitializerValue::Boolean(value) => Some(*value),
             _ => None,
@@ -5179,6 +5234,11 @@ fn evaluate_initializer_predicate(
             use super::checker_directive::InitializerFloatOperand as Operand;
             let atom = |operand: &Operand| match operand {
                 Operand::Literal(atom) => Some(*atom),
+                Operand::Qualified(slot)=>match reads?.observed(slot)? {
+                    ObservedExactValue::F32(value)=>Some(ranked_float::Atom::Single(value.0)),
+                    ObservedExactValue::F64(value)=>Some(ranked_float::Atom::Double(value)),
+                    _=>None,
+                },
                 Operand::Storage(span) => match storage.get(span)? {
                     InitializerValue::PassiveFloat { _atom } => Some(*_atom),
                     _ => None,
@@ -5188,20 +5248,10 @@ fn evaluate_initializer_predicate(
             Some(relation.accepts(atom(left)?.compare(atom(right)?)?))
         }
         InitializerPredicate::IntegerComparison { relation, operands } => {
-            fn integer<'a>(
-                operand: &'a InitializerIntegerOperand,
-                storage: &'a HashMap<ByteSpan, InitializerValue<'_>>,
-            ) -> Option<&'a BigInt> {
-                match operand {
-                    InitializerIntegerOperand::Literal(value) => Some(value),
-                    InitializerIntegerOperand::Storage(span) => match storage.get(span)? {
-                        InitializerValue::Integer { value, .. } => Some(value.as_ref()),
-                        _ => None,
-                    },
-                }
-            }
-            let [left, right] = operands.as_ref();
-            Some(relation.accepts(integer(left, storage)?.cmp(integer(right, storage)?)))
+            let [left,right]=operands.as_ref();
+            let left=startup_integer_operand(left,storage,#[cfg(feature = "internal-checker")] reads)?;
+            let right=startup_integer_operand(right,storage,#[cfg(feature = "internal-checker")] reads)?;
+            Some(relation.accepts(left.as_ref().cmp(right.as_ref())))
         }
     }
 }
@@ -33263,7 +33313,8 @@ unit(u8) parent = fn(a) {
         let mut effects = OrderedFailures::default();
         let mut failures = Some(&mut effects);
         assert!(matches!(check_initializer_expression::<true, true>(topology, &mut actual, &app,
-            &HashMap::new(), narrow, &mut failures, &[InitializationVisit::Started]),
+            &HashMap::new(), narrow, &mut failures, &[InitializationVisit::Started],
+            #[cfg(feature = "internal-checker")] None),
             Err(ProjectCheck::Unsupported)));
         assert!(effects.records.is_empty());
     }
@@ -42924,6 +42975,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
             let mut output = OrderedFailures::default();
             let result = check_initializer_expression::<true, false>(
                 topology, &mut actual, &app, &HashMap::new(), outer_call, &mut Some(&mut output), &visits,
+                #[cfg(feature = "internal-checker")] None,
             );
             assert!(matches!(result, Err(ProjectCheck::Unsupported)));
             assert!(output.records.is_empty());

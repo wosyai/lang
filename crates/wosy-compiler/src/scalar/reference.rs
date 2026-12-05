@@ -8767,7 +8767,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
     fn prepare_startup_integer_operand(
         &self, expression: &ScalarExpression, names: &BTreeMap<String, WalkBinding>, root_ty: &ScalarType,
     ) -> Option<Vec<super::checker_directive::StartupIntegerStep>> {
-        use super::checker_directive::{InitializerIntegerOperand as Operand,StartupIntegerStep as Step};
+        use super::checker_directive::{StartupIntegerOperand as Operand,StartupIntegerStep as Step};
         let WalkMode::ModuleInitialization { source,declarations } = &self.mode else { return None; };
         let mut tape = Vec::new();
         let mut pending = vec![(expression,false)];
@@ -8790,6 +8790,19 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             }
         }
         Some(tape)
+    }
+
+    #[cfg(feature = "internal-checker")]
+    fn checked_qualified_initializer_slot(&self,expression:&ScalarExpression)
+        ->Option<super::checker_directive::QualifiedInitializerSlot>
+    {
+        let (ScalarExpression::Member {receiver,name,..},WalkMode::ModuleInitialization {source,declarations})=
+            (expression,&self.mode) else {return None;};
+        let CheckedMember::Module(owner)=self.occurrence_typing.checked_member(expression)? else {return None;};
+        let qualifier=declarations.value_token(source,receiver)?;
+        let declaration=SourceSpan::new(owner.clone(),declarations.value_token(owner,name)?);
+        let ty=self.occurrence_typing.checked_expression_type(expression)?.clone();
+        Some(super::checker_directive::QualifiedInitializerSlot {qualifier,declaration,ty})
     }
 
     #[cfg(any(test, feature = "internal-checker"))]
@@ -8816,6 +8829,10 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             return Some(InitializerPredicate::BooleanStorage(span));
         }
         #[cfg(feature = "internal-checker")]
+        if let Some(slot) = self.checked_qualified_initializer_slot(expression).filter(|slot|slot.ty==ScalarType::Bool) {
+            return Some(InitializerPredicate::QualifiedBoolean(slot));
+        }
+        #[cfg(feature = "internal-checker")]
         if let ScalarExpression::Binary { operator, left, right, .. } = expression {
             let ty = self.occurrence_typing.checked_expression_type(left)?;
             if matches!(ty, ScalarType::F32 | ScalarType::F64) {
@@ -8830,7 +8847,8 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                     if let Some(value) = Atom::literal(expression, ty) {
                         Some(Operand::Literal(value))
                     } else {
-                        storage(expression).map(Operand::Storage)
+                        storage(expression).map(Operand::Storage).or_else(||
+                            self.checked_qualified_initializer_slot(expression).filter(|slot|&slot.ty==ty).map(Operand::Qualified))
                     }
                 };
                 let operands = Box::new([operand(left)?, operand(right)?]);
@@ -8846,6 +8864,10 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         let operand = |expression: &ScalarExpression, literal: Option<std::borrow::Cow<'_, BigInt>>| {
             if let Some(value) = literal {
                 return Some(InitializerIntegerOperand::Literal(value.into_owned()));
+            }
+            #[cfg(feature = "internal-checker")]
+            if let Some(slot)=self.checked_qualified_initializer_slot(expression).filter(|slot|is_integer_type(&slot.ty)) {
+                return Some(InitializerIntegerOperand::Qualified(slot));
             }
             storage(expression).map(InitializerIntegerOperand::Storage)
         };
