@@ -2272,7 +2272,7 @@ read_first = "probe_first"
 read_second = "probe_second"
 read_tied = "probe_tied"
 "#).unwrap();
-    fs::write(root.join("expected-exports.json"), r#"[["read_first",14],["read_second",10],["read_tied",4]]"#).unwrap();
+    fs::write(root.join("expected-exports.json"), r#"{"read_first":14,"read_second":10,"read_tied":4}"#).unwrap();
     let cold = typed_aggregate_success(root, "build");
     assert!(String::from_utf8_lossy(&cold.stderr).contains("compiled compiler LLVM after executing current comptime"));
     typed_aggregate_success(root, "run");
