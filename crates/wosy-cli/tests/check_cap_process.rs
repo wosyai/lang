@@ -5985,12 +5985,13 @@ fn qualified_float_input_crosses_a_real_nested_call_before_its_caller_resumes() 
             project.package("",output,"dev","[dependencies.dep]\npath=\"dep\"",&source);
             project.package("dep",output,"dev","","%%start %%end");
             fs::write(project.0.join("dep/src/service.w"),format!(
-                "%%start unit({ty}) inner=fn(input){{ {inner} }}; unit({ty}) outer=fn(value){{ inner(value); {tail} }}; %%end"
+                "%%start unit({ty}) inner=fn(input){{ {inner} }}; unit({ty}) outer=fn(value){{ inner(1.0); inner(value); inner(value); {tail} }}; %%end"
             )).unwrap();
             for scope in ["--main-flow-only","--declared-package"] {
                 for (budget,out,err) in [
                     ("--max-errors=1","inner","[inner]"),
-                    ("--all-errors","innertailend","[inner][tail][end]"),
+                    ("--max-errors=2","innerinner","[inner][inner]"),
+                    ("--all-errors","innerinnertailend","[inner][inner][tail][end]"),
                 ] {
                     let result=project.run(&[scope,budget]);
                     assert_terminal(&result,75,out.as_bytes(),err.as_bytes());

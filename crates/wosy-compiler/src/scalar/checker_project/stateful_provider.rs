@@ -946,7 +946,7 @@ pub(super) struct Dispatch<'a> {
     collect_completed_refutations: bool,
     completed_refutations: Vec<SelectedRequirement>,
     collect_concrete_startup: bool,
-    actual_entries: Option<HashSet<PreparedCallable>>,
+    actual_entries: Option<Vec<PreparedCallable>>,
     completed_concrete_startup: Option<ConcreteStartup>,
     declarations:HashMap<PreparedCallable,(&'a ScalarFunction,&'a FunctionCallSites,ScalarType)>,
     pure_plans:HashMap<PreparedCallable,Option<ordered_float_prefix::ReadonlyValuePlan>>,
@@ -969,7 +969,7 @@ pub(super) struct ConcreteStartup {
 
 impl Dispatch<'_> {
     pub(super) fn record_actual_entries(&mut self) {
-        self.actual_entries = Some(HashSet::new());
+        self.actual_entries = Some(Vec::new());
     }
     pub(super) fn take_actual_entries(&mut self) -> impl Iterator<Item=PreparedCallable> {
         self.actual_entries.take().into_iter().flatten()
@@ -1062,7 +1062,7 @@ pub(super) fn run<'a>(
     dispatch.completed_concrete_startup = None;
     let mut concrete = std::mem::take(&mut dispatch.collect_concrete_startup).then(ConcreteStartup::default);
     if let Some(batch)=&mut concrete { batch.reached.insert(target); }
-    if let Some(entries)=&mut dispatch.actual_entries { entries.insert(target); }
+    if let Some(entries)=&mut dispatch.actual_entries { entries.push(target); }
     let mut next_storage=caller_storage.clone();
     let storage=&mut next_storage;
     let mut active=HashSet::new();
@@ -1685,7 +1685,7 @@ pub(super) fn run<'a>(
                     .as_ref().and_then(|rank|rank.track(&mut field_populations,storage,&read_nominal_backing,&mut work)));
                 if let Some(batch)=&mut concrete { batch.reached.insert(child); }
                 if !evaluating_requirement {
-                    if let Some(entries)=&mut dispatch.actual_entries { entries.insert(child); }
+                    if let Some(entries)=&mut dispatch.actual_entries { entries.push(child); }
                 }
                 stack.push(enter(callee,child,args,rank,counter_entry,field_rank_entry,values.len(),Some(entered))?);
             }

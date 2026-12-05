@@ -3044,6 +3044,7 @@ fn observed_float_unit_graph(
 ) -> Option<HashSet<PreparedCallable>> {
     let mut pending = vec![root];
     let mut members = HashSet::new();
+    let mut has_requirement = false;
     while let Some(target) = pending.pop() {
         if !members.insert(target) { continue; }
         let body = calls.function_body(target.0, target.1, None)?;
@@ -3057,13 +3058,14 @@ fn observed_float_unit_graph(
                 body, |indexed, module_state| !indexed && !module_state,
             ))
         { return None; }
+        has_requirement |= !body.structure.checker_directives.is_empty();
         for call in &body.call_occurrences {
             let site = call.ordinal;
             let signature = body.checked_call_signatures.get(&site)?;
             pending.push(authenticate_prepared_direct_edge(project, calls, target.0, body, site, signature)?);
         }
     }
-    Some(members)
+    has_requirement.then_some(members)
 }
 
 #[cfg(feature = "internal-checker")]
