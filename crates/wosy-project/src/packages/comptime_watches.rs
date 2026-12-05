@@ -31,7 +31,7 @@ impl Default for ComptimeWatchLimits {
     }
 }
 
-/// Exact client-minted declared inputs for the dependency-free local
+/// Exact client-minted declared inputs for the consumer-owned local
 /// comptime corridor. Not a statement about undeclared tool inputs.
 pub struct OwnedLocalComptimeInputs {
     project: std::path::PathBuf,
@@ -58,23 +58,24 @@ pub fn compiler_source_configuration_identity(
 
 /// Uses the existing anchored path/watch observer; no caller-supplied
 /// command, watch list or source-input digest is accepted.
+#[cfg(target_os = "linux")]
 pub fn observe_owned_local_comptime_inputs(
     root: &Path, scope: LocalComptimeInputScope<'_>, expected: [u8; 32],
 ) -> Result<OwnedLocalComptimeInputs, String> {
-    let site = scope.site.to_owned();
-    let (declarations, watches) = observe_local_comptime_inputs(root, scope, |manifest| {
-        authorize_local_input_manifest(manifest, expected)
-    })?;
+    let (declarations, mut watches) = observe_owned_local_comptime_watch_batch(
+        root, scope.target, scope.profile, &[scope.site], scope.watch_limits, expected,
+    )?;
     Ok(OwnedLocalComptimeInputs {
-        project: root.to_owned(), site, configuration_identity: expected, declarations: declarations.into(), watches,
+        project: root.to_owned(), site: scope.site.to_owned(), configuration_identity: expected,
+        declarations: declarations.into(), watches: watches.pop().expect("one requested watch list"),
     })
 }
 
-fn authorize_local_input_manifest(manifest: &str, expected: [u8; 32]) -> Result<(), String> {
-    if compiler_source_configuration_identity(manifest, &std::collections::BTreeMap::new())? != expected {
-        return Err("local comptime configuration changed after source staging".into());
-    }
-    Ok(())
+#[cfg(not(target_os = "linux"))]
+pub fn observe_owned_local_comptime_inputs(
+    _: &Path, _: LocalComptimeInputScope<'_>, _: [u8; 32],
+) -> Result<OwnedLocalComptimeInputs, String> {
+    Err("local comptime input observation requires Linux anchored reads".into())
 }
 
 /// Determine whether the exact declared watch automaton can enter the
@@ -88,7 +89,7 @@ pub fn observe_owned_comptime_inputs_with_scratch(
     let relative = scratch.strip_prefix(&root).ok();
     let (declarations, mut selected) = linux::observe_local_comptime_sites_with_scratch(
         &root, scope.target, scope.profile, &[scope.site], scope.watch_limits, relative,
-        |manifest| authorize_local_input_manifest(manifest, expected),
+        linux::LocalInputAuthority::StagedConfiguration(expected),
     )?;
     let (watches, may_watch_scratch) = selected.pop().expect("one requested watch list");
     Ok((OwnedLocalComptimeInputs {
@@ -103,9 +104,9 @@ pub fn observe_owned_local_comptime_watch_batch(
     root: &Path, target: &str, profile: &str, sites: &[&str],
     limits: ComptimeWatchLimits, expected: [u8; 32],
 ) -> Result<(ObservedClosedComptimeProfile, Vec<Vec<WatchedComptimeFile>>), String> {
-    linux::observe_local_comptime_sites(root, target, profile, sites, limits, |manifest| {
-        authorize_local_input_manifest(manifest, expected)
-    })
+    linux::observe_local_comptime_sites(
+        root, target, profile, sites, limits, linux::LocalInputAuthority::StagedConfiguration(expected),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -170,17 +171,23 @@ mod linux {
         root: &Path, scope: LocalComptimeInputScope<'_>, authorize_manifest: impl FnOnce(&str) -> Result<(), String>,
     ) -> Result<(ObservedClosedComptimeProfile, Vec<WatchedComptimeFile>), String> {
         let (profile, mut watches) = observe_local_comptime_sites(
-            root, scope.target, scope.profile, &[scope.site], scope.watch_limits, authorize_manifest,
+            root, scope.target, scope.profile, &[scope.site], scope.watch_limits,
+            LocalInputAuthority::DependencyFree(Box::new(authorize_manifest)),
         )?;
         Ok((profile, watches.pop().expect("one requested watch list")))
     }
 
+    pub(super) enum LocalInputAuthority<'a> {
+        DependencyFree(Box<dyn FnOnce(&str) -> Result<(), String> + 'a>),
+        StagedConfiguration([u8; 32]),
+    }
+
     pub(super) fn observe_local_comptime_sites(
         root: &Path, target: &str, profile: &str, sites: &[&str], limits: ComptimeWatchLimits,
-        authorize_manifest: impl FnOnce(&str) -> Result<(), String>,
+        authority: LocalInputAuthority<'_>,
     ) -> Result<(ObservedClosedComptimeProfile, Vec<Vec<WatchedComptimeFile>>), String> {
         let (profile, results) = observe_local_comptime_sites_with_scratch(
-            root, target, profile, sites, limits, None, authorize_manifest,
+            root, target, profile, sites, limits, None, authority,
         )?;
         Ok((profile, results.into_iter().map(|(watches, _)| watches).collect()))
     }
@@ -189,19 +196,33 @@ mod linux {
 
     pub(super) fn observe_local_comptime_sites_with_scratch(
         root: &Path, target: &str, profile: &str, sites: &[&str], limits: ComptimeWatchLimits,
-        scratch_relative: Option<&Path>, authorize_manifest: impl FnOnce(&str) -> Result<(), String>,
+        scratch_relative: Option<&Path>, authority: LocalInputAuthority<'_>,
     ) -> Result<(ObservedClosedComptimeProfile, ScopedWatchObservations), String> {
         use super::super::{snapshot::MANIFEST, ProjectSnapshot, LOCKFILE};
         let (mut snapshot, directory) = ProjectSnapshot::anchored_compiler_reader(root)?;
         let bytes = observed_metadata(&directory, MANIFEST)?.ok_or("watched-project manifest is missing")?;
         let text = String::from_utf8(bytes).map_err(|_| "watched-project manifest is not UTF-8")?;
-        authorize_manifest(&text)?;
+        let expected = match authority {
+            LocalInputAuthority::DependencyFree(authorize_manifest) => {
+                authorize_manifest(&text)?;
+                None
+            }
+            LocalInputAuthority::StagedConfiguration(expected) => Some(expected),
+        };
         let document = ImDocument::parse(text).map_err(|_| "invalid watched-project manifest")?;
-        if document.get("dependencies").is_some_and(|item| item.as_table_like().is_none_or(|table| !table.is_empty())) {
+        if expected.is_none() && document.get("dependencies")
+            .is_some_and(|item| item.as_table_like().is_none_or(|table| !table.is_empty()))
+        {
             return Err("local comptime input observation requires a dependency-free consumer".into());
         }
         snapshot.set_observed_lock(observed_metadata(&directory, LOCKFILE)?);
         let (configuration, document) = ProjectConfiguration::from_snapshot_manifest(root, &snapshot, document)?;
+        if let Some(expected) = expected {
+            let current = compiler_source_configuration_identity(document.raw(), &configuration.resolved_packages)?;
+            if current != expected {
+                return Err("local comptime configuration changed after source staging".into());
+            }
+        }
         let selected = ObservedClosedComptimeProfile::observe_input_declarations(
             &configuration, &document, target, profile,
         )?;
