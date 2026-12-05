@@ -17,11 +17,13 @@ use crate::{
     emit_scalar_build_project_artifact_llvm, emit_scalar_build_single_module_artifact_llvm, LlvmPartition,
     ScalarBlock, ScalarFunction, ScalarOutput, ScalarOutputSequence, UnaryOperator,
 };
-use std::{collections::HashMap, fmt, io::{self, Write}, sync::Arc};
+use std::{collections::{BTreeSet, HashMap}, fmt, io::{self, Write}, sync::Arc};
 use wosy_syntax::{ByteSpan, CanonicalCstRoot, ComptimeCst, CstNode, FreshParseResult, SourceIdentity, SourceSpan, SyntaxKind};
 
 mod literal;
+mod imported;
 use literal::LiteralStdout;
+pub use imported::ComptimeCapturedScalar;
 
 #[derive(Debug)]
 pub struct PreparedComptimeStdout {
@@ -29,6 +31,7 @@ pub struct PreparedComptimeStdout {
     result_type: ScalarType,
     shape: ShapePlan,
     literal: Option<LiteralStdout>,
+    captures: Vec<ComptimeCapturedScalar>,
 }
 
 #[derive(Debug)]
@@ -314,14 +317,14 @@ fn prepare(
         return Err(unsupported("expected one final comptime value"));
     }
     let body_facts = if emit {
-        Some(closed_evaluator_body(&block).ok_or_else(||
+        Some(closed_evaluator_body(&block, retain_occurrence && matches!(delivery, Delivery::Wasip1 { .. })).ok_or_else(||
             unsupported("not a closed authored scalar/aggregate evaluator body"))?)
     } else { None };
     let block_span = block.span;
     let value = ScalarExpression::Block(block);
-    let modules = sources.into_iter().enumerate().map(|(index, (fresh, namespaces))| {
+    let mut modules = sources.into_iter().enumerate().map(|(index, (fresh, namespaces))| {
         let source = fresh.result().canonical_cst();
-        let mut declarations = if index == 0 {
+        let declarations = if index == 0 {
             let siblings: Vec<_> = if retain_occurrence {
                 parsed.root.descendants().filter_map(|candidate| {
                     let other = ComptimeCst::from_node(&candidate)?;
@@ -337,7 +340,15 @@ fn prepare(
         } else {
             derive_scalar_declarations_from_cst(source)
         };
-        if emit {
+        (declarations, namespaces)
+    }).collect::<Vec<_>>();
+    let captures = match body_facts.as_ref() {
+        Some(facts) if !facts.imports.is_empty() =>
+            imported::prove(&modules, &initialization_order, block_span, &facts.imports).map_err(unsupported)?,
+        _ => Vec::new(),
+    };
+    if emit {
+        for (index, (declarations, _)) in modules.iter_mut().enumerate() {
             // Retain the ordinary declaration context, moving the selected
             // body out of the exact binding rather than retaining another
             // project/AST copy or compiling arbitrary ambient runtime code.
@@ -345,6 +356,9 @@ fn prepare(
             for item in std::mem::take(&mut declarations.items) {
                 match item {
                     ScalarItem::Namespace(_) => declarations.items.push(item),
+                    ScalarItem::Binding(ref binding) if index != 0 && captures.iter().any(|capture|
+                        capture.source == declarations.source && capture.name == binding.name
+                    ) => declarations.items.push(item),
                     ScalarItem::Binding(binding) if index == 0 && span_of(&binding.value) == block_span => {
                         if root.replace(binding).is_some() {
                             return Err(unsupported("ordinary comptime result binding is not unique"));
@@ -372,8 +386,7 @@ fn prepare(
                 }));
             }
         }
-        Ok((declarations, namespaces))
-    }).collect::<Result<Vec<_>, _>>()?;
+    }
     drop(value);
     let prepared = prepare_scalar_project(modules, initialization_order, ScalarPreparationInputs { target_layout: layout })
         .map_err(|error| Error::OrdinaryDiagnostics(error.into_ordered_diagnostics()))?;
@@ -429,14 +442,21 @@ fn prepare(
             if !text_fields.is_empty() && (facts.allocates || facts.has_null) {
                 return Err(unsupported("WASI text results require literal-backed closed values"));
             }
+            let imported_scalars = captures.iter().map(|capture| {
+                let (ty, bits) = capture.value.typed_bits();
+                (&capture.source, capture.name.as_str(), ty, bits)
+            }).collect::<Vec<_>>();
             Some(emit_scalar_build_wasip1_comptime_stdout(&build, Wasip1ComptimeOutput {
                 site: &scope, ty: result_type, max_stdout, text_fields: &text_fields,
                 max_text_bytes: facts.max_text_bytes,
+                imported_scalars: &imported_scalars,
             }).map_err(Error::Emitter)?)
         }
     };
     let occurrence = retain_occurrence.then_some(OrdinaryOccurrence { site: node, initializer });
-    Ok((PreparedComptimeStdout { site: scope, result_type: result_type.clone(), shape, literal }, llvm, occurrence))
+    Ok((PreparedComptimeStdout { site: scope, result_type: result_type.clone(), shape, literal,
+        captures: captures.into_iter().map(|capture| capture.value).collect(),
+    }, llvm, occurrence))
 }
 
 #[derive(Default)]
@@ -444,16 +464,19 @@ struct ClosedBodyFacts {
     allocates: bool,
     has_null: bool,
     max_text_bytes: u32,
+    imports: BTreeSet<(String, String)>,
 }
 
-fn closed_evaluator_body(body: &ScalarBlock) -> Option<ClosedBodyFacts> {
+fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<ClosedBodyFacts> {
     if body.unsafe_context { return None; }
     let (ScalarBlockItem::Expression(tail), locals) = body.items.split_last()? else { return None; };
     let mut facts = ClosedBodyFacts::default();
     let mut values = vec![tail];
+    let mut local_names = BTreeSet::new();
     for item in locals {
         let ScalarBlockItem::LocalBinding(binding) = item else { return None; };
         facts.allocates |= binding.is_allocation;
+        local_names.extend(binding.receivers.iter().map(|receiver| receiver.name.as_str()));
         values.push(&binding.value);
     }
     while let Some(value) = values.pop() {
@@ -461,6 +484,10 @@ fn closed_evaluator_body(body: &ScalarBlock) -> Option<ClosedBodyFacts> {
             ScalarExpression::Name { .. } if is_null_expression(value) => facts.has_null = true,
             ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. } |
             ScalarExpression::Name { .. } => {},
+            ScalarExpression::Member { receiver, name, .. }
+                if allow_imports && !local_names.contains(receiver.as_str()) => {
+                    facts.imports.insert((receiver.clone(), name.clone()));
+                }
             ScalarExpression::Utf8 { value, .. } =>
                 facts.max_text_bytes = facts.max_text_bytes.max(u32::try_from(value.len()).ok()?),
             ScalarExpression::Unary { operator, operand, .. }
@@ -634,6 +661,7 @@ impl std::error::Error for ComptimeStdoutError {}
 impl PreparedComptimeStdout {
     pub fn site(&self) -> &SourceSpan { &self.site }
     pub fn result_type(&self) -> &ScalarType { &self.result_type }
+    pub fn captured_scalars(&self) -> &[ComptimeCapturedScalar] { &self.captures }
 
     /// Write the exact compiler-observed ordinary literal when the whole
     /// selected body is that value. A computed body still needs the evaluator.

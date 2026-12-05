@@ -172,11 +172,20 @@ fn typed_terminal_identity(
     };
     let tools = preparation.declared_tools();
     let (_, builder) = tools.builder();
+    let captures = preparation.continuation().evaluator().output().captured_scalars().iter().map(|capture| {
+        use wosy_compiler::ComptimeCapturedScalar as Capture;
+        use wosy_protocol::{ComptimeScalarValue as Scalar, ComptimeValue};
+        ComptimeValue::Scalar(match capture {
+            Capture::Bool(value) => Scalar::Bool(*value),
+            Capture::I32(value) => Scalar::Signed { width: 32, value: i64::from(*value) },
+            Capture::U32(value) => Scalar::Unsigned { width: 32, value: u64::from(*value) },
+        })
+    }).collect::<Vec<_>>();
     let key = ComptimeInputs {
         fragment_ir: NodeId(*fragment_ir.as_bytes()),
         function: hash("Wosy authored comptime function v1", &(preparation.authored_cst(), &watched.id))?,
-        specialization: hash("Wosy concrete comptime specialization v1", &Vec::<wosy_protocol::ComptimeScalarValue>::new())?,
-        concrete_values: Vec::new(), target: watched.target.clone(), profile: watched.profile.clone(), compiler_image,
+        specialization: hash("Wosy concrete comptime specialization v1", &captures)?,
+        concrete_values: captures, target: watched.target.clone(), profile: watched.profile.clone(), compiler_image,
         builder: hash("Wosy declared comptime builder v1", &tools.builder())?,
         runner: hash("Wosy declared comptime runner v1", &tools.runner())?,
         toolchain: hash("Wosy declared comptime toolchain v1", &builder.toolchain_identity)?,

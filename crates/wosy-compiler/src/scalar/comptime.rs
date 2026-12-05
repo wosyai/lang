@@ -18,7 +18,7 @@ pub use ordered::{prepare_ordered_closed_wasip1, OrderedClosedWasip1, OrderedClo
 mod stdout;
 pub use stdout::{
     prepare_comptime_stdout, prepare_comptime_stdout_evaluator, prepare_comptime_wasip1_stdout_evaluator,
-    prepare_wasip1_comptime_continuation, ComptimeStdoutError,
+    prepare_wasip1_comptime_continuation, ComptimeCapturedScalar, ComptimeStdoutError,
     PreparedComptimeStdout, PreparedComptimeStdoutEvaluator, PreparedWasip1ComptimeContinuation,
 };
 pub use direct::{prepare_exported_pair_wasip1, ExportedPairWasip1};
@@ -237,7 +237,7 @@ fn emit_closed_evaluator(
     }
     let llvm = match max_wasip1_stdout {
         Some(max_stdout) => crate::llvm::emit_scalar_build_wasip1_comptime_stdout(&build, crate::llvm::Wasip1ComptimeOutput {
-            site: &site, ty: &result_type, max_stdout, text_fields: &std::collections::HashMap::new(), max_text_bytes: 0,
+            site: &site, ty: &result_type, max_stdout, text_fields: &std::collections::HashMap::new(), max_text_bytes: 0, imported_scalars: &[],
         }),
         None => emit_scalar_build_single_module_artifact_llvm(&build),
     }.map_err(ClosedComptimeRejection::Emitter)?;

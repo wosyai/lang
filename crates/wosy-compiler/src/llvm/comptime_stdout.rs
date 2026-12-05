@@ -21,6 +21,7 @@ pub(crate) struct Wasip1ComptimeOutput<'a> {
     pub(crate) max_stdout: usize,
     pub(crate) text_fields: &'a HashMap<ScalarStructId, [&'a ScalarStructFieldId; 2]>,
     pub(crate) max_text_bytes: u32,
+    pub(crate) imported_scalars: &'a [(&'a SourceIdentity, &'a str, ScalarType, u64)],
 }
 
 impl Wasip1ComptimeOutput<'_> {
@@ -525,7 +526,7 @@ mod tests {
         let ty = ScalarType::Struct(top.id.clone());
         let site = SourceSpan::new(source, ByteSpan { start: 0, end: 0 });
         let output = Wasip1ComptimeOutput { site: &site, ty: &ty, max_stdout: 314,
-            text_fields: &HashMap::new(), max_text_bytes: 0 };
+            text_fields: &HashMap::new(), max_text_bytes: 0, imported_scalars: &[] };
         let plan = wire(&ty, &layouts, &structs, output).unwrap();
         assert_eq!((plan.nodes.len(), plan.bound), (75, 313));
         let Wire::Struct(fields) = &plan.nodes[plan.root] else { panic!("nominal outer type"); };

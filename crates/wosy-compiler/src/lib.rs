@@ -34,7 +34,7 @@ pub use scalar::{
 };
 pub use scalar::{
     prepare_comptime_stdout, prepare_comptime_stdout_evaluator, prepare_comptime_wasip1_stdout_evaluator,
-    prepare_wasip1_comptime_continuation, ComptimeStdoutError,
+    prepare_wasip1_comptime_continuation, ComptimeCapturedScalar, ComptimeStdoutError,
     PreparedComptimeStdout, PreparedComptimeStdoutEvaluator, PreparedWasip1ComptimeContinuation,
 };
 pub use scalar::{prepare_ordered_closed_wasip1, OrderedClosedWasip1, OrderedClosedWasip1Site};

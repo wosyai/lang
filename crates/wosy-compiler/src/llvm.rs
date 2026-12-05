@@ -1145,6 +1145,8 @@ fn emit_project_llvm<'a>(
     }
     let mut declarations = Vec::new();
     let mut definitions = Vec::new();
+    let imported_scalars = comptime_result.as_ref().map_or(&[][..], |output| output.imported_scalars);
+    let mut remaining_captures = imported_scalars.len();
     for &(module_ordinal, source_module) in &ordered_modules {
         for (item_ordinal, item) in source_module.items.iter().enumerate() {
             if let ScalarItem::Binding(binding) = item {
@@ -1155,6 +1157,8 @@ fn emit_project_llvm<'a>(
                     if *ty == ScalarType::Unit {
                         continue;
                     }
+                    let captured = imported_scalars.iter().find(|(source, binding, ..)|
+                        *source == &source_module.source && *binding == name);
                     let name = project_global_name(&source_module.source, name);
                     let (llvm_ty, alignment) =
                         storage_type_and_alignment(&context, ty, &layouts, target_layout)?;
@@ -1163,7 +1167,18 @@ fn emit_project_llvm<'a>(
                         global.set_alignment(alignment);
                     }
                     global.set_linkage(Linkage::Internal);
-                    global.set_initializer(&llvm_ty.const_zero());
+                    if let Some((_, _, expected, bits)) = captured {
+                        let BasicTypeEnum::IntType(integer) = llvm_ty else {
+                            return Err("captured comptime slot has non-scalar storage".into());
+                        };
+                        if expected != ty { return Err("captured comptime slot type differs from resolved binding".into()); }
+                        global.set_initializer(&integer.const_int(*bits, false));
+                        global.set_constant(true);
+                        remaining_captures = remaining_captures.checked_sub(1)
+                            .ok_or("captured comptime slot occurs more than once")?;
+                    } else {
+                        global.set_initializer(&llvm_ty.const_zero());
+                    }
                     globals.insert(name, (global, ty.clone()));
                 }
             }
@@ -1490,6 +1505,7 @@ fn emit_project_llvm<'a>(
             target_layout,
         )?;
     }
+    if remaining_captures != 0 { return Err("missing resolved imported comptime slot".into()); }
     if let Some(output) = comptime_result {
         let root = project.modules.first().ok_or("missing selected comptime module")?;
         let symbol = project_function_name(&root.source, "evaluate");
