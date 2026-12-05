@@ -237,7 +237,6 @@ unit() wrapper = fn { u8[1] scratch = [0]; step(&!scratch[0]); };
             .points
             .iter()
             .any(|point| matches!(point.kind, CfgPointKind::ReadPlace { .. })));
-        let width = layout.pointer_size * 8;
         for (project, partition) in [
             (false, emit_scalar_build_single_module_llvm(&build)),
             (true, emit_scalar_build_project_llvm(&build)),
@@ -248,14 +247,14 @@ unit() wrapper = fn { u8[1] scratch = [0]; step(&!scratch[0]); };
             for (name, checked) in [("step", true), ("raw", false)] {
                 let body = self_tail_test_body(&ir, "void", &symbol(name));
                 assert_eq!(body.contains("icmp eq"), checked, "{body}");
-                assert!(body.contains(&format!("inttoptr i{width}")), "{body}");
+                assert!(!body.contains("inttoptr"), "{body}");
                 assert!(
-                    body.contains(&format!("%address = ptrtoint ptr %deref to i{width}")),
+                    !body.contains("ptrtoint"),
                     "{body}"
                 );
                 assert!(
                     body.contains(&format!(
-                        "call void @{}(i{width} %address)",
+                        "call void @{}(ptr %",
                         symbol("read_into")
                     )),
                     "{body}"
@@ -518,13 +517,12 @@ i32(*!u8, i32) ordinary = fn(view, outcome) {
         let (entry, repeated) = drive
             .split_once("self_tail.header:")
             .unwrap_or_else(|| panic!("{drive}"));
-        let width = layout.pointer_size * 8;
         assert!(
-            drive.starts_with(&format!("i{width} %view, i32 %outcome)")),
+            drive.starts_with("ptr %view, i32 %outcome)"),
             "{drive}"
         );
         assert!(
-            entry.contains(&format!("%view1 = alloca i{width}")),
+            entry.contains("%view1 = alloca ptr"),
             "{drive}"
         );
         assert!(entry.contains("%outcome2 = alloca i32"), "{drive}");
@@ -549,22 +547,22 @@ i32(*!u8, i32) ordinary = fn(view, outcome) {
         let (carried, first_load) = first.split_once(" = ").unwrap();
         let (stepped, second_load) = second.split_once(" = ").unwrap();
         let (outcome, step_call) = call.split_once(" = ").unwrap();
-        let load = format!("load i{width}, ptr %view1, align ");
+        let load = "load ptr, ptr %view1, align ";
         assert_ne!(carried, stepped);
         assert!(
-            first_load.starts_with(&load) && second_load.starts_with(&load),
+            first_load.starts_with(load) && second_load.starts_with(load),
             "{drive}"
         );
         assert_eq!(
             step_call,
-            format!("call i32 @{}(i{width} {stepped})", symbol("step"))
+            format!("call i32 @{}(ptr {stepped})", symbol("step"))
         );
         assert!(
             lines
                 .next()
                 .unwrap()
                 .trim()
-                .starts_with(&format!("store i{width} {carried}, ptr %view1, align ")),
+                .starts_with(&format!("store ptr {carried}, ptr %view1, align ")),
             "{drive}"
         );
         assert!(
@@ -1423,10 +1421,7 @@ fn checked_aggregate_reads_materialize_sized_values_on_both_targets_and_pipeline
         "r1".into(),
     );
     let text = "%%start\nstruct copy Point { u8 first; u32 second; }\n*Point(*Point) forward = fn(value) { value };\nu32(*Point) read = fn(value) { u32 field = (*value).second; Point copied_point = *value; copied_point.second + field };\nu8(*(u8[2])) read_array = fn(value) { u8[2] copied_bytes = *value; u8 item = copied_bytes[0]; copied_bytes[1] + item };\nPoint sample = { .first = 3; .second = 8; };\n*Point checked = &sample;\nu32 result = read(forward(checked));\nu8[2] bytes = [4, 5];\n*(u8[2]) array = &bytes;\nu8 array_result = read_array(array);\n%%end";
-    for (layout, pointer_width) in [
-        (ScalarTargetLayout::WASM32, "i32"),
-        (ScalarTargetLayout::NATIVE64, "i64"),
-    ] {
+    for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
         let parsed = parse_source(source.clone(), text.to_owned(), &[]);
         let single = derive_scalar_program_with_layout(&parsed.result, layout);
         assert!(single.diagnostics.is_empty(), "{:?}", single.diagnostics);
@@ -1444,14 +1439,14 @@ fn checked_aggregate_reads_materialize_sized_values_on_both_targets_and_pipeline
                 .expect("project LLVM")
                 .to_text(),
         ] {
-            assert!(fixed_aggregate_move_count(&llvm, "%deref", 8) != 0, "{llvm}");
-            assert!(fixed_aggregate_move_count(&llvm, "%deref", 2) != 0, "{llvm}");
+            assert!(fixed_aggregate_move_count(&llvm, "%value3", 8) != 0, "{llvm}");
+            assert!(fixed_aggregate_move_count(&llvm, "%value2", 2) != 0, "{llvm}");
             assert!(
-                llvm.contains("getelementptr inbounds i8, ptr %deref, i8 4"),
+                llvm.contains("getelementptr inbounds i8, ptr %value2, i8 4"),
                 "{llvm}"
             );
             assert!(
-                llvm.contains(&format!("inttoptr {pointer_width}")),
+                !llvm.contains("inttoptr"),
                 "{llvm}"
             );
             assert!(
@@ -1490,10 +1485,10 @@ fn checked_aggregate_return_reads_in_caller_on_both_targets_and_pipelines() {
                 .expect("project LLVM")
                 .to_text(),
         ] {
-            assert!(fixed_aggregate_move_count(&llvm, "%deref", 8) != 0, "{llvm}");
-            assert!(fixed_aggregate_move_count(&llvm, "%deref", 2) != 0, "{llvm}");
+            assert!(fixed_aggregate_move_count(&llvm, "%result2", 8) != 0, "{llvm}");
+            assert!(fixed_aggregate_move_count(&llvm, "%result1", 2) != 0, "{llvm}");
             assert!(
-                fixed_aggregate_move_count(&llvm, "%return_result_source", 2) != 0,
+                return_result_move_count(&llvm, 2) != 0,
                 "{llvm}"
             );
         }
@@ -1528,10 +1523,10 @@ fn validated_return_origins_materialize_local_pointees_and_forward_existing_owne
                 .to_text(),
         ] {
             assert!(llvm.contains("return_result_value = load i8"), "{llvm}");
-            assert_eq!(fixed_aggregate_move_count(&llvm, "%return_result_source", 1), 3, "{llvm}");
-            assert_eq!(fixed_aggregate_move_count(&llvm, "%return_result_source", 2), 2, "{llvm}");
+            assert_eq!(return_result_move_count(&llvm, 1), 3, "{llvm}");
+            assert_eq!(return_result_move_count(&llvm, 2), 2, "{llvm}");
             assert_eq!(
-                llvm.matches("call void @__wosy_core_free(ptr %return_result_release)")
+                llvm.matches("call void @__wosy_core_free(ptr %return_result_owner)")
                     .count(),
                 1,
                 "{llvm}"
@@ -1639,7 +1634,7 @@ fn mixed_fresh_and_borrowed_return_materializes_only_fresh_branch() {
                 .to_text(),
         ] {
             assert_eq!(
-                fixed_aggregate_move_count(&llvm, "%return_result_source", 1),
+                return_result_move_count(&llvm, 1),
                 1,
                 "{llvm}"
             );
@@ -1698,7 +1693,7 @@ fn mixed_multi_output_checked_returns_transfer_each_owner_independently() {
                 "{llvm}"
             );
             assert_eq!(
-                llvm.matches("call void @__wosy_core_free(ptr %return_result_release")
+                llvm.matches("call void @__wosy_core_free(ptr %return_result_owner")
                     .count(),
                 6,
                 "{llvm}"
@@ -1749,10 +1744,7 @@ fn joined_assignment_previous_values_are_captured_before_group_writes_on_both_ta
         "r1".into(),
     );
     let text = "%%start\nstruct copy Point { u8 value; }\n(*Point, *Point)(*Point, bool, bool) choose = fn(input, local, borrowed) { *Point left = null; *Point right = null; u8 marker = 0; *!u8 marker_writer = &!marker; if (local) { Point first = { .value = 11; }; Point second = { .value = 22; }; left, right, *marker_writer = &first, &second, 3; }; if (borrowed) { left, right, *marker_writer = input, input, 4; }; marker_writer; left, right };\n%%end";
-    for (layout, width) in [
-        (ScalarTargetLayout::WASM32, "i32"),
-        (ScalarTargetLayout::NATIVE64, "i64"),
-    ] {
+    for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
         let parsed = parse_source(source.clone(), text.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let single = derive_scalar_program_with_layout(&parsed.result, layout);
@@ -1782,7 +1774,7 @@ fn joined_assignment_previous_values_are_captured_before_group_writes_on_both_ta
                 .enumerate()
                 .filter(|(_, line)| {
                     line.contains("joined_previous_address")
-                        && line.contains(&format!(" = load {width},"))
+                        && line.contains(" = load ptr,")
                 })
                 .collect::<Vec<_>>();
             assert_eq!(owners.len(), 4, "{llvm}");
@@ -1791,12 +1783,12 @@ fn joined_assignment_previous_values_are_captured_before_group_writes_on_both_ta
                 .iter()
                 .enumerate()
                 .filter(|(_, line)| {
-                    if !line.contains(&format!(" = load {width}, ptr %marker_writer,")) {
+                    if !line.contains(" = load ptr, ptr %marker_writer,") {
                         return false;
                     }
                     let value = line.split_whitespace().next().unwrap();
                     lines.iter().any(|candidate| {
-                        candidate.contains(&format!("inttoptr {width} {value} to ptr"))
+                        candidate.contains(&format!("icmp eq ptr {value}, null"))
                     })
                 })
                 .collect::<Vec<_>>();
@@ -1809,7 +1801,7 @@ fn joined_assignment_previous_values_are_captured_before_group_writes_on_both_ta
                     .enumerate()
                     .filter(|(index, line)| {
                         *index < first_capture
-                            && line.contains(&format!(" = load {width}, ptr %assignment_value"))
+                            && line.contains(" = load ptr, ptr %assignment_value")
                     })
                     .collect::<Vec<_>>();
                 assert!(rhs_loads.len() >= 2, "{llvm}");
@@ -1820,7 +1812,7 @@ fn joined_assignment_previous_values_are_captured_before_group_writes_on_both_ta
                     .iter()
                     .enumerate()
                     .find(|(_, line)| {
-                        line.contains(&format!("inttoptr {width} {selector_value} to ptr"))
+                        line.contains(&format!("icmp eq ptr {selector_value}, null"))
                     })
                     .expect("retained projected destination");
                 assert!(rhs_loads[rhs_loads.len() - 1].0 < selector_index, "{llvm}");
@@ -1847,7 +1839,7 @@ fn joined_assignment_previous_values_are_captured_before_group_writes_on_both_ta
                         .enumerate()
                         .find(|(_, line)| {
                             line.contains("joined_owner_replaced")
-                                && line.contains(&format!("icmp ne {width} {address},"))
+                                && line.contains(&format!("icmp ne ptr {address},"))
                         })
                         .expect("replacement predicate");
                     let live = lines
@@ -1855,7 +1847,7 @@ fn joined_assignment_previous_values_are_captured_before_group_writes_on_both_ta
                         .enumerate()
                         .find(|(_, line)| {
                             line.contains("joined_previous_live")
-                                && line.contains(&format!("icmp ne {width} {address}, 0"))
+                                && line.contains(&format!("icmp ne ptr {address}, null"))
                         })
                         .expect("previous live predicate");
                     assert!(last_capture < different.0, "{llvm}");
@@ -1888,15 +1880,7 @@ fn joined_assignment_previous_values_are_captured_before_group_writes_on_both_ta
                         .find(|(_, line)| line.contains(&format!("br i1 {release_value},")))
                         .expect("conditional release");
                     assert!(last_capture < branch.0, "{llvm}");
-                    let pointer = lines
-                        .iter()
-                        .enumerate()
-                        .find(|(_, line)| {
-                            line.contains("joined_previous_pointer")
-                                && line.contains(&format!("inttoptr {width} {address} to ptr"))
-                        })
-                        .expect("released previous address");
-                    let pointer_value = pointer.1.split_whitespace().next().unwrap();
+                    let pointer_value = address;
                     let free = lines
                         .iter()
                         .enumerate()
@@ -1906,7 +1890,7 @@ fn joined_assignment_previous_values_are_captured_before_group_writes_on_both_ta
                             ))
                         })
                         .expect("previous owner free");
-                    assert!(branch.0 < pointer.0 && pointer.0 < free.0, "{llvm}");
+                    assert!(branch.0 < free.0, "{llvm}");
                     let owner_write = lines
                         .iter()
                         .enumerate()
@@ -1921,7 +1905,7 @@ fn joined_assignment_previous_values_are_captured_before_group_writes_on_both_ta
                         .enumerate()
                         .find(|(index, line)| {
                             *index > owner_write.0
-                                && line.contains(&format!("store {width} "))
+                                && line.contains("store ptr ")
                                 && line.contains(&format!(", ptr %{name},"))
                         })
                         .expect("ordered checked-address install");
@@ -1963,10 +1947,10 @@ fn move_only_checked_aggregate_is_consumed_as_one_sized_value() {
                 .expect("project LLVM")
                 .to_text(),
         ] {
-            assert!(fixed_aggregate_move_count(&llvm, "%deref", 1) != 0, "{llvm}");
-            assert!(fixed_aggregate_move_count(&llvm, "%deref", 2) != 0, "{llvm}");
+            assert!(fixed_aggregate_move_count(&llvm, "%writer3", 1) != 0, "{llvm}");
+            assert!(fixed_aggregate_move_count(&llvm, "%writer2", 2) != 0, "{llvm}");
             assert!(
-                !llvm.contains("call void @__wosy_core_free(ptr %deref"),
+                !llvm.contains("call void @__wosy_core_free(ptr %writer"),
                 "{llvm}"
             );
         }
@@ -2041,10 +2025,7 @@ fn joined_group_transfer_does_not_release_the_address_transferred_to_left() {
     );
     let text = "%%start\nstruct copy Point { u8 value; }\n(*Point, *Point)(*Point, bool, bool, bool) choose = fn(input, local, borrowed, transfer) { *Point left = null; *Point right = null; if (local) { Point first = { .value = 11; }; Point second = { .value = 22; }; left, right = &first, &second; }; if (borrowed) { left, right = input, input; }; if (transfer) { left, right = right, input; }; left, right };\nunit() caller = fn { Point outside = { .value = 33; }; *Point first, *Point second = choose(&outside, true, false, true); Point one = *first; Point two = *second; one; two; };\ncaller();\n%%end";
     let mut unsafe_routes = Vec::new();
-    for (layout, width) in [
-        (ScalarTargetLayout::WASM32, "i32"),
-        (ScalarTargetLayout::NATIVE64, "i64"),
-    ] {
+    for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
         let parsed = parse_source(source.clone(), text.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let single = derive_scalar_program_with_layout(&parsed.result, layout);
@@ -2073,7 +2054,7 @@ fn joined_group_transfer_does_not_release_the_address_transferred_to_left() {
         ] {
             let lines = llvm
                 .lines()
-                .skip_while(|line| !line.starts_with(&format!("define {{ {width}, {width} }} @")))
+                .skip_while(|line| !line.starts_with("define { ptr, ptr } @"))
                 .take_while(|line| *line != "}")
                 .collect::<Vec<_>>();
             assert!(!lines.is_empty(), "{llvm}");
@@ -2102,7 +2083,7 @@ fn joined_group_transfer_does_not_release_the_address_transferred_to_left() {
                 .enumerate()
                 .filter(|(_, line)| {
                     line.contains("joined_previous_address")
-                        && line.contains(&format!(" = load {width}, ptr %right,"))
+                        && line.contains(" = load ptr, ptr %right,")
                 })
                 .last()
                 .expect("captured previous right address");
@@ -2112,19 +2093,19 @@ fn joined_group_transfer_does_not_release_the_address_transferred_to_left() {
                 .iter()
                 .enumerate()
                 .filter(|(_, line)| {
-                    line.contains(&format!("store {width} ")) && line.contains(", ptr %left,")
+                    line.contains("store ptr ") && line.contains(", ptr %left,")
                 })
                 .last()
                 .expect("transferred right payload installed in left");
             let replacement_value = left_store
-                .split_once(&format!("store {width} "))
+                .split_once("store ptr ")
                 .unwrap()
                 .1
                 .split(',')
                 .next()
                 .unwrap();
             let replacement_slot = definitions[replacement_value]
-                .strip_prefix(&format!("load {width}, ptr "))
+                .strip_prefix("load ptr, ptr ")
                 .unwrap()
                 .split(',')
                 .next()
@@ -2134,20 +2115,20 @@ fn joined_group_transfer_does_not_release_the_address_transferred_to_left() {
                 .enumerate()
                 .filter(|(index, line)| {
                     *index < owner_index
-                        && line.contains(&format!("store {width} "))
+                        && line.contains("store ptr ")
                         && line.contains(&format!(", ptr {replacement_slot},"))
                 })
                 .last()
                 .expect("staged right payload");
             let right_value = rhs_line
-                .split_once(&format!("store {width} "))
+                .split_once("store ptr ")
                 .unwrap()
                 .1
                 .split(',')
                 .next()
                 .unwrap();
             assert!(
-                definitions[right_value].starts_with(&format!("load {width}, ptr %right,")),
+                definitions[right_value].starts_with("load ptr, ptr %right,"),
                 "{llvm}"
             );
             assert!(
@@ -2206,16 +2187,16 @@ fn joined_group_transfer_does_not_release_the_address_transferred_to_left() {
                 .iter()
                 .find(|line| {
                     line.contains("joined_owner_replaced")
-                        && line.contains(&format!("icmp ne {width} {address},"))
+                        && line.contains(&format!("icmp ne ptr {address},"))
                 })
                 .expect("old right versus distinct input comparison");
             let different_value = different.split_whitespace().next().unwrap();
             let new_right = different
-                .split_once(&format!("icmp ne {width} {address}, "))
+                .split_once(&format!("icmp ne ptr {address}, "))
                 .unwrap()
                 .1;
             let input_slot = definitions[new_right]
-                .strip_prefix(&format!("load {width}, ptr "))
+                .strip_prefix("load ptr, ptr ")
                 .unwrap()
                 .split(',')
                 .next()
@@ -2226,27 +2207,27 @@ fn joined_group_transfer_does_not_release_the_address_transferred_to_left() {
                 .filter(|(index, line)| {
                     *index < owner_index
                         && line.contains(&format!(", ptr {input_slot},"))
-                        && line.contains(&format!("store {width} "))
+                        && line.contains("store ptr ")
                 })
                 .last()
                 .expect("staged distinct input")
                 .1;
             let input_value = input_store
-                .split_once(&format!("store {width} "))
+                .split_once("store ptr ")
                 .unwrap()
                 .1
                 .split(',')
                 .next()
                 .unwrap();
             assert!(
-                definitions[input_value].starts_with(&format!("load {width}, ptr %input")),
+                definitions[input_value].starts_with("load ptr, ptr %input"),
                 "{llvm}"
             );
             let live = lines
                 .iter()
                 .find(|line| {
                     line.contains("joined_previous_live")
-                        && line.contains(&format!("icmp ne {width} {address}, 0"))
+                        && line.contains(&format!("icmp ne ptr {address}, null"))
                 })
                 .expect("old right live predicate");
             let live_value = live.split_whitespace().next().unwrap();
@@ -2267,14 +2248,7 @@ fn joined_group_transfer_does_not_release_the_address_transferred_to_left() {
                 .position(|line| line.contains(&format!("br i1 {release_value},")))
                 .expect("right release branch");
             assert!(source_clear < left_write && left_write < branch, "{llvm}");
-            let pointer = lines
-                .iter()
-                .find(|line| {
-                    line.contains("joined_previous_pointer")
-                        && line.contains(&format!("inttoptr {width} {address} to ptr"))
-                })
-                .expect("old right release address");
-            let pointer_value = pointer.split_whitespace().next().unwrap();
+            let pointer_value = address;
             assert!(
                 lines.iter().any(|line| line
                     .contains(&format!("call void @__wosy_core_free(ptr {pointer_value})"))),
@@ -2369,10 +2343,7 @@ fn joined_group_crossed_self_and_ordinary_replacements_preserve_owner_authority(
             "r1".into(),
         );
         let text = format!("%%start\nstruct copy Point {{ u8 value; }}\n(*Point, *Point)(*Point, bool, bool, bool) choose = fn(input, local, borrowed, replace) {{ *Point left = null; *Point right = null; if (local) {{ Point first = {{ .value = 11; }}; Point second = {{ .value = 22; }}; left, right = &first, &second; }}; if (borrowed) {{ left, right = input, input; }}; if (replace) {{ {group} }}; left, right }};\n%%end");
-        for (layout, width) in [
-            (ScalarTargetLayout::WASM32, "i32"),
-            (ScalarTargetLayout::NATIVE64, "i64"),
-        ] {
+        for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
             let parsed = parse_source(source.clone(), text.clone(), &[]);
             assert!(
                 parsed.diagnostics.is_empty(),
@@ -2407,7 +2378,7 @@ fn joined_group_crossed_self_and_ordinary_replacements_preserve_owner_authority(
                 let lines = llvm
                     .lines()
                     .skip_while(|line| {
-                        !line.starts_with(&format!("define {{ {width}, {width} }} @"))
+                        !line.starts_with("define { ptr, ptr } @")
                     })
                     .take_while(|line| *line != "}")
                     .collect::<Vec<_>>();
@@ -2437,7 +2408,7 @@ fn joined_group_crossed_self_and_ordinary_replacements_preserve_owner_authority(
                         .enumerate()
                         .filter(|(_, line)| {
                             line.contains("joined_previous_address")
-                                && line.contains(&format!(" = load {width}, ptr %{name},"))
+                                && line.contains(&format!(" = load ptr, ptr %{name},"))
                         })
                         .last()
                         .unwrap();
@@ -2474,20 +2445,20 @@ fn joined_group_crossed_self_and_ordinary_replacements_preserve_owner_authority(
                         .iter()
                         .enumerate()
                         .filter(|(_, line)| {
-                            line.contains(&format!("store {width} "))
+                            line.contains("store ptr ")
                                 && line.contains(&format!(", ptr %{name},"))
                         })
                         .last()
                         .unwrap();
                     let payload = write
-                        .split_once(&format!("store {width} "))
+                        .split_once("store ptr ")
                         .unwrap()
                         .1
                         .split(',')
                         .next()
                         .unwrap();
                     let temporary = definitions[payload]
-                        .strip_prefix(&format!("load {width}, ptr "))
+                        .strip_prefix("load ptr, ptr ")
                         .unwrap()
                         .split(',')
                         .next()
@@ -2497,13 +2468,13 @@ fn joined_group_crossed_self_and_ordinary_replacements_preserve_owner_authority(
                         .enumerate()
                         .filter(|(index, line)| {
                             *index < owner_index
-                                && line.contains(&format!("store {width} "))
+                                && line.contains("store ptr ")
                                 && line.contains(&format!(", ptr {temporary},"))
                         })
                         .last()
                         .unwrap();
                     let source_payload = rhs
-                        .split_once(&format!("store {width} "))
+                        .split_once("store ptr ")
                         .unwrap()
                         .1
                         .split(',')
@@ -2511,7 +2482,7 @@ fn joined_group_crossed_self_and_ordinary_replacements_preserve_owner_authority(
                         .unwrap();
                     assert!(
                         definitions[source_payload]
-                            .starts_with(&format!("load {width}, ptr %{source_name}")),
+                            .starts_with(&format!("load ptr, ptr %{source_name}")),
                         "{case}: {llvm}"
                     );
                     assert!(
@@ -2604,7 +2575,7 @@ fn joined_group_crossed_self_and_ordinary_replacements_preserve_owner_authority(
                         .iter()
                         .find(|line| {
                             line.contains("joined_owner_replaced")
-                                && line.contains(&format!("icmp ne {width} {address},"))
+                                && line.contains(&format!("icmp ne ptr {address},"))
                         })
                         .unwrap();
                     let different_value = different.split_whitespace().next().unwrap();
@@ -2612,7 +2583,7 @@ fn joined_group_crossed_self_and_ordinary_replacements_preserve_owner_authority(
                         .iter()
                         .find(|line| {
                             line.contains("joined_previous_live")
-                                && line.contains(&format!("icmp ne {width} {address}, 0"))
+                                && line.contains(&format!("icmp ne ptr {address}, null"))
                         })
                         .unwrap();
                     let live_value = live.split_whitespace().next().unwrap();
@@ -2640,14 +2611,7 @@ fn joined_group_crossed_self_and_ordinary_replacements_preserve_owner_authority(
                         "{case} release {name}: {llvm}"
                     );
                     released += usize::from(release_bit);
-                    let pointer = lines
-                        .iter()
-                        .find(|line| {
-                            line.contains("joined_previous_pointer")
-                                && line.contains(&format!("inttoptr {width} {address} to ptr"))
-                        })
-                        .unwrap();
-                    let pointer_value = pointer.split_whitespace().next().unwrap();
+                    let pointer_value = address;
                     assert_eq!(
                         lines
                             .iter()
@@ -2678,10 +2642,7 @@ fn checked_core_free_releases_backing_once_and_preserves_raw_abi_on_both_targets
         "r1".into(),
     );
     let text = "%%start\nunit(u64) checked = fn(count) { u8[count] bytes; *u8 reader = &bytes[0]; reader; unsafe { core.free(&bytes); } };\nunit() raw = fn { unsafe { *?u8 pointer = core.alloc(1, 1); core.free(pointer); core.free(core.alloc(1, 1)); } };\n%%end";
-    for (layout, width) in [
-        (ScalarTargetLayout::WASM32, "i32"),
-        (ScalarTargetLayout::NATIVE64, "i64"),
-    ] {
+    for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
         let parsed = parse_source(source.clone(), text.to_owned(), &[]);
         let single = derive_scalar_program_with_layout(&parsed.result, layout);
         assert!(single.diagnostics.is_empty(), "{:?}", single.diagnostics);
@@ -2729,9 +2690,9 @@ fn checked_core_free_releases_backing_once_and_preserves_raw_abi_on_both_targets
             assert!(!checked.contains("@core.free"), "{llvm}");
             let raw = &llvm[llvm.find(&format!("@{raw_name}(")).unwrap()..];
             let raw = &raw[..raw.find("\n}").unwrap()];
-            assert!(raw.contains(&format!("inttoptr {width}")), "{llvm}");
+            assert!(!raw.contains("inttoptr"), "{llvm}");
             assert_eq!(
-                raw.matches("call void @__wosy_core_free(ptr %free_pointer")
+                raw.matches("call void @__wosy_core_free(ptr ")
                     .count(),
                 2,
                 "{llvm}"
@@ -2887,7 +2848,7 @@ fn joined_projections_of_one_owner_apply_each_core_effect_once() {
             );
             assert_eq!(
                 bodies[1]
-                    .matches("store ptr %rebound_address, ptr %bytes_backing")
+                    .matches("store ptr %raw10, ptr %bytes_backing")
                     .count(),
                 1,
                 "{llvm}"
@@ -3046,11 +3007,8 @@ fn detached_single_module_llvm_matches_legacy_on_both_targets() {
         "src/main.w".into(),
         "r1".into(),
     );
-    for (target_layout, pointer_width) in [
-        (ScalarTargetLayout::WASM32, "i32"),
-        (ScalarTargetLayout::NATIVE64, "i64"),
-    ] {
-        let dereference = format!("inttoptr {pointer_width}");
+    for target_layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
+        let dereference = "icmp eq ptr";
         for (text, ir_witnesses, main_stores) in [
             (
                 "%%start
@@ -3073,7 +3031,7 @@ bool use_fresh = true;
                 [
                     "store i1 false, ptr %bytes_live",
                     "ptr %checked_return_owner_0",
-                    dereference.as_str(),
+                    dereference,
                 ]
                 .as_slice(),
                 [
@@ -3228,10 +3186,7 @@ fn emits_typed_invalidation_and_rebind_effects_in_both_pipelines_and_targets() {
         "r1".into(),
     );
     let text = "%%start\nunit(u64) discard = fn(count) { u8[count] bytes; bytes[0] = 3; unsafe { core.invalidate(&bytes); } };\nu8(u64, *?u8, u64) replace = fn(count, raw, next) { u8[count] bytes; unsafe { core.rebind(&bytes, raw, next); }; bytes[0] = 9; bytes[0] };\n%%end";
-    for (layout, width) in [
-        (ScalarTargetLayout::WASM32, "i32"),
-        (ScalarTargetLayout::NATIVE64, "i64"),
-    ] {
+    for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
         let parsed = parse_source(source.clone(), text.to_owned(), &[]);
         let single = derive_scalar_program_with_layout(&parsed.result, layout);
         assert!(single.diagnostics.is_empty(), "{:?}", single.diagnostics);
@@ -3278,9 +3233,9 @@ fn emits_typed_invalidation_and_rebind_effects_in_both_pipelines_and_targets() {
             let replace = &replace[..replace.find("\n}").unwrap()];
             assert!(replace.contains("%bytes_backing = alloca ptr"), "{llvm}");
             assert!(replace.contains("%bytes_length = alloca i64"), "{llvm}");
-            assert!(replace.contains(&format!("inttoptr {width}")), "{llvm}");
+            assert!(!replace.contains("inttoptr"), "{llvm}");
             assert!(
-                replace.contains("store ptr %rebound_address, ptr %bytes_backing"),
+                replace.contains("store ptr %raw5, ptr %bytes_backing"),
                 "{llvm}"
             );
             assert!(
@@ -3658,6 +3613,15 @@ fn fixed_aggregate_move_count(ir: &str, source: &str, bytes: u64) -> usize {
         .count()
 }
 
+fn return_result_move_count(ir: &str, bytes: u64) -> usize {
+    let size = format!(" {bytes}, i1 false)");
+    ir.lines()
+        .filter(|line| line.contains("call void @llvm.memmove")
+            && line.contains("(ptr align 1 %allocation")
+            && line.ends_with(&size))
+        .count()
+}
+
 #[test]
 fn emits_bulk_transfer_for_large_fixed_array_literals_on_both_targets() {
     let source = SourceIdentity::new(
@@ -3731,7 +3695,7 @@ fn emits_recursive_fixed_array_index_reads_and_addresses_for_both_targets() {
             "{llvm}"
         );
         assert!(llvm.contains("getelementptr inbounds [2 x i8]"), "{llvm}");
-        assert!(llvm.contains("ptrtoint"), "{llvm}");
+        assert!(!llvm.contains("ptrtoint"), "{llvm}");
         assert!(!llvm.contains("icmp ult"), "{llvm}");
     }
 }
@@ -4087,7 +4051,7 @@ struct Packet { *?u8 data; u64 length; }
             (false, emit_scalar_llvm(&single).unwrap().to_text()),
             (true, emit_scalar_project_llvm(&project).unwrap().to_text()),
         ] {
-            let pointer = if layout == ScalarTargetLayout::WASM32 { "i32" } else { "i64" };
+            let pointer = "ptr";
             for (name, shape) in [
                 ("scalar_first", format!("{{ i8, {pointer} }}")),
                 ("pointer_first", format!("{{ {pointer}, i8 }}")),
@@ -4292,10 +4256,7 @@ fn emits_shared_core_allocation_release_and_panic_abi_for_both_targets() {
         "r1".into(),
     );
     let text = "%%start\nunit() release = fn { unsafe { *?u8 storage = core.alloc(16, 8); core.free(storage); }; };\nunit() panic = fn { core.system_panic(); };\ni64(u64) allocate = fn(length) { i64[length] values; values[0] = 7; values[0] };\n%%end";
-    for (layout, pointer_width) in [
-        (ScalarTargetLayout::WASM32, 32),
-        (ScalarTargetLayout::NATIVE64, 64),
-    ] {
+    for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
         let parsed = parse_source(source.clone(), text.to_owned(), &[]);
         let validation = crate::derive_scalar_program_with_layout(&parsed.result, layout);
         assert!(
@@ -4323,15 +4284,15 @@ fn emits_shared_core_allocation_release_and_panic_abi_for_both_targets() {
             "{llvm}"
         );
         assert!(
-            llvm.contains(&format!("ptrtoint ptr %allocation to i{pointer_width}")),
+            llvm.contains("store ptr %allocation, ptr %storage"),
             "{llvm}"
         );
         assert!(
-            llvm.contains(&format!("inttoptr i{pointer_width}")),
+            llvm.contains("load ptr, ptr %storage"),
             "{llvm}"
         );
         assert!(
-            llvm.contains("call void @__wosy_core_free(ptr %free_pointer)"),
+            llvm.contains("call void @__wosy_core_free(ptr %storage1)"),
             "{llvm}"
         );
         assert!(
@@ -4400,7 +4361,7 @@ fn emits_mutable_typed_place_writes_for_wasm32_and_native64() {
             .expect("mutable place LLVM")
             .to_text();
         assert!(llvm.contains("getelementptr inbounds [3 x i8]"), "{llvm}");
-        assert!(llvm.contains("inttoptr"), "{llvm}");
+        assert!(!llvm.contains("inttoptr"), "{llvm}");
         assert!(!llvm.contains("icmp ult"), "{llvm}");
     }
 }
@@ -5140,14 +5101,9 @@ count, complete = read_into(buffer, requested_capacity);
         let llvm = emit_scalar_llvm(&validation)
             .expect("read_into LLVM")
             .to_text();
-        let pointer_width = layout.pointer_size * 8;
         assert!(llvm.contains("wasm-import-name\"=\"fd_read"), "{llvm}");
         assert!(
-            llvm.contains(&format!("i32 0, i{pointer_width} %address")),
-            "{llvm}"
-        );
-        assert!(
-            llvm.contains(&format!("i32 1, i{pointer_width} %count_address")),
+            llvm.contains("i32 %descriptor4, ptr %iovec_address5, i32 1, ptr %count_address6"),
             "{llvm}"
         );
         assert!(
@@ -5501,17 +5457,17 @@ fn emits_pointer_cast_for_single_file_and_project() {
         .expect("single-file pointer cast LLVM")
         .to_text();
     assert!(
-        single.contains("define i32 @ident(i32 %pointer)"),
+        single.contains("define ptr @ident(ptr %pointer)"),
         "{single}"
     );
-    assert!(single.contains("ret i32 %pointer"), "{single}");
+    assert!(single.contains("ret ptr %pointer2"), "{single}");
     assert!(
-        single.contains("store i32 %base, ptr @roundtrip"),
+        single.contains("store ptr %base, ptr @roundtrip"),
         "{single}"
     );
-    assert!(single.contains("store i32 %base4, ptr @shared"), "{single}");
+    assert!(single.contains("store ptr %base4, ptr @shared"), "{single}");
     assert!(
-        single.contains("store i32 %base5, ptr @exclusive"),
+        single.contains("store ptr %base5, ptr @exclusive"),
         "{single}"
     );
     assert!(!single.contains("inttoptr"), "{single}");
@@ -5529,11 +5485,11 @@ fn emits_pointer_cast_for_single_file_and_project() {
     let project = emit_scalar_project_llvm(&validation)
         .expect("project pointer cast LLVM")
         .to_text();
-    assert!(project.contains("(i32 %pointer)"), "{project}");
-    assert!(project.contains("ret i32 %pointer"), "{project}");
-    assert!(project.contains("store i32 %base, ptr @"), "{project}");
-    assert!(project.contains("store i32 %base4, ptr @"), "{project}");
-    assert!(project.contains("store i32 %base5, ptr @"), "{project}");
+    assert!(project.contains("(ptr %pointer)"), "{project}");
+    assert!(project.contains("ret ptr %pointer2"), "{project}");
+    assert!(project.contains("store ptr %base, ptr @"), "{project}");
+    assert!(project.contains("store ptr %base4, ptr @"), "{project}");
+    assert!(project.contains("store ptr %base5, ptr @"), "{project}");
     assert!(!project.contains("inttoptr"), "{project}");
     assert!(!project.contains("deref_null"), "{project}");
 }
@@ -5589,7 +5545,7 @@ fn emits_guard_for_direct_pointer_cast_dereference_in_single_file_and_project() 
             single.contains("call void @__wosy_core_system_panic()"),
             "{destination}: {single}"
         );
-        assert!(single.contains("inttoptr"), "{destination}: {single}");
+        assert!(!single.contains("inttoptr"), "{destination}: {single}");
         assert!(single.contains("load i8"), "{destination}: {single}");
         if field {
             assert!(
@@ -5626,7 +5582,7 @@ fn emits_guard_for_direct_pointer_cast_dereference_in_single_file_and_project() 
             project.contains("call void @__wosy_core_system_panic()"),
             "{destination}: {project}"
         );
-        assert!(project.contains("inttoptr"), "{destination}: {project}");
+        assert!(!project.contains("inttoptr"), "{destination}: {project}");
         assert!(project.contains("load i8"), "{destination}: {project}");
         if field {
             assert!(
@@ -5657,9 +5613,9 @@ fn emits_raw_offset_and_load_for_single_file_and_project() {
     let single = emit_scalar_llvm(&program)
         .expect("single-file offset and load LLVM")
         .to_text();
-    assert!(single.contains("inttoptr"), "{single}");
+    assert!(!single.contains("inttoptr"), "{single}");
     assert!(single.contains("getelementptr inbounds i8"), "{single}");
-    assert!(single.contains("ptrtoint"), "{single}");
+    assert!(!single.contains("ptrtoint"), "{single}");
     assert!(single.contains("load i8"), "{single}");
 
     let validation = validate_scalar_project(ScalarProject::new(
@@ -5674,9 +5630,9 @@ fn emits_raw_offset_and_load_for_single_file_and_project() {
     let project = emit_scalar_project_llvm(&validation)
         .expect("project offset and load LLVM")
         .to_text();
-    assert!(project.contains("inttoptr"), "{project}");
+    assert!(!project.contains("inttoptr"), "{project}");
     assert!(project.contains("getelementptr inbounds i8"), "{project}");
-    assert!(project.contains("ptrtoint"), "{project}");
+    assert!(!project.contains("ptrtoint"), "{project}");
     assert!(project.contains("load i8"), "{project}");
 }
 
@@ -6332,10 +6288,7 @@ fn assignment_destinations_are_retained_before_any_write_on_both_targets() {
         "r1".into(),
     );
     let text = "%%start\nunit() check = fn { u8 first = 1; u8 second = 2; *!u8 selected = &!first; selected, *selected = &!second, 9; u8 observed = *selected; u8 first_expected = 9; u8 observed_expected = 2; if (first != first_expected || observed != observed_expected) { core.system_panic(); }; };\ncheck();\n%%end";
-    for (layout, pointer_width) in [
-        (ScalarTargetLayout::WASM32, "i32"),
-        (ScalarTargetLayout::NATIVE64, "i64"),
-    ] {
+    for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
         let parsed = parse_source(source.clone(), text.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let single = derive_scalar_program_with_layout(&parsed.result, layout);
@@ -6357,7 +6310,7 @@ fn assignment_destinations_are_retained_before_any_write_on_both_targets() {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, line)| {
-                    (line.contains(&format!("store {pointer_width} "))
+                    (line.contains("store ptr ")
                         && line.contains(", ptr %selected,"))
                     .then_some(index)
                 })
@@ -6365,7 +6318,8 @@ fn assignment_destinations_are_retained_before_any_write_on_both_targets() {
             assert_eq!(selected_stores.len(), 2, "{llvm}");
             let byte_write = lines
                 .iter()
-                .position(|line| line.contains("store i8 ") && line.contains(", ptr %deref,"))
+                .enumerate()
+                .find_map(|(index, line)| (index > selected_stores[1] && line.contains("store i8 ") && !line.contains("ptr %assignment_value")).then_some(index))
                 .unwrap_or_else(|| panic!("retained byte destination: {llvm}"));
             let selector_loads = lines
                 .iter()
@@ -6373,7 +6327,7 @@ fn assignment_destinations_are_retained_before_any_write_on_both_targets() {
                 .filter(|(index, line)| {
                     *index > selected_stores[0]
                         && *index < byte_write
-                        && line.contains(&format!("load {pointer_width}, ptr %selected,"))
+                        && line.contains("load ptr, ptr %selected,")
                 })
                 .collect::<Vec<_>>();
             assert_eq!(selector_loads.len(), 1, "{llvm}");
@@ -6382,16 +6336,16 @@ fn assignment_destinations_are_retained_before_any_write_on_both_targets() {
             assert!(selector_index < selected_stores[1], "{llvm}");
             assert!(selected_stores[1] < byte_write, "{llvm}");
             let selector_value = selector_line.split_whitespace().next().unwrap();
-            let conversion = lines
+            let null_test = lines
                 .iter()
                 .enumerate()
                 .find(|(_, line)| {
-                    line.contains(&format!("inttoptr {pointer_width} {selector_value} to ptr"))
+                    line.contains(&format!("icmp eq ptr {selector_value}, null"))
                 })
                 .expect("retained selector pointer");
-            assert!(selector_index < conversion.0, "{llvm}");
-            assert!(conversion.0 < selected_stores[1], "{llvm}");
-            let retained_pointer = conversion.1.split_whitespace().next().unwrap();
+            assert!(selector_index < null_test.0, "{llvm}");
+            assert!(null_test.0 < selected_stores[1], "{llvm}");
+            let retained_pointer = selector_value;
             let staged_nine = lines
                 .iter()
                 .position(|line| line.contains("store i8 9, ptr %assignment_value"))
@@ -6568,19 +6522,12 @@ fn assignment_selector_effects_execute_once_after_rhs_on_both_targets() {
         if let Some(narrowed) = narrowed_at {
             assert!(selector < narrowed && narrowed < element, "{body}");
         }
-        let (address, checked_address) = once(&format!(
-            "ptrtoint ptr {} to {pointer_type}",
-            value(element_address)
-        ));
-        let (retain, retained_item) = once(&format!("call {pointer_type} @retain_item("));
+        let (retain, retained_item) = once("call ptr @retain_item(");
         assert!(
-            retained_item.contains(&format!("{pointer_type} {}", value(checked_address))),
+            retained_item.contains(&format!("ptr {}", value(element_address))),
             "{body}"
         );
-        let (freeze, destination) = once(&format!(
-            "inttoptr {pointer_type} {} to ptr",
-            value(retained_item)
-        ));
+        let (freeze, _) = once(&format!("icmp eq ptr {}, null", value(retained_item)));
         let index_stores = lines
             .iter()
             .enumerate()
@@ -6590,7 +6537,7 @@ fn assignment_selector_effects_execute_once_after_rhs_on_both_targets() {
         let [index_init, index_write] = index_stores.as_slice() else {
             panic!("expected initialized index and one assignment write: {body}");
         };
-        let (item_write, store) = once(&format!(", ptr {},", value(destination)));
+        let (item_write, store) = once(&format!(", ptr {},", value(retained_item)));
         assert!(store.contains("store i8 "), "{body}");
         let sequence = [
             *index_init,
@@ -6598,7 +6545,6 @@ fn assignment_selector_effects_execute_once_after_rhs_on_both_targets() {
             index_read,
             selector,
             element,
-            address,
             retain,
             freeze,
             *index_write,
@@ -7554,7 +7500,7 @@ unit() use = fn {
     assert_eq!(text.matches("call void @touch()").count(), 5);
     assert!(!text.contains("declare i32 @fd_write("));
     assert!(
-        text.contains("source_filename = \"src/main.w\"\n\ndefine void @touch()"),
+        text.contains("source_filename = \"src/main.w\"") && text.contains("define void @touch()"),
         "{text}"
     );
     assert!(!text.contains("global"), "{text}");
@@ -7866,7 +7812,7 @@ u8() read_local = fn { Packet local = { .tag = 9; .data = null; }; local.tag };
                 "{llvm}"
             );
             assert!(
-                llvm.lines().any(|line| line.contains("getelementptr inbounds i8, ptr %deref")
+                llvm.lines().any(|line| line.contains("getelementptr inbounds i8, ptr %view2")
                     && line.ends_with(&format!(", i8 {alignment}"))),
                 "{llvm}"
             );
@@ -7887,10 +7833,7 @@ fn preserves_large_aggregate_byte_offsets_in_literals_and_resolved_accesses() {
         "src/main.w".into(),
         "r1".into(),
     );
-    for (layout, width) in [
-        (ScalarTargetLayout::WASM32, "i32"),
-        (ScalarTargetLayout::NATIVE64, "i64"),
-    ] {
+    for (layout, width) in [(ScalarTargetLayout::WASM32, "i32"), (ScalarTargetLayout::NATIVE64, "i64")] {
         let parsed = parse_source(source.clone(), text.clone(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let single = derive_scalar_program_with_layout(&parsed.result, layout);
@@ -7906,7 +7849,7 @@ fn preserves_large_aggregate_byte_offsets_in_literals_and_resolved_accesses() {
         ] {
             for (offset, index_width) in [(127, "i8"), (128, width), (255, width), (256, width)] {
                 let position = format!(", {index_width} {offset}");
-                for base in ["%struct_literal", "%deref"] {
+                for base in ["%struct_literal", "%view"] {
                     assert!(
                         llvm.lines().any(|line| {
                             line.contains(&format!("getelementptr inbounds i8, ptr {base}"))
@@ -7955,7 +7898,7 @@ fn emits_wasm32_struct_layout_literals_and_field_addresses() {
         text.contains("getelementptr inbounds i8, ptr %struct_literal, i8 4"),
         "{text}"
     );
-    assert!(text.contains("ptrtoint"), "{text}");
+    assert!(!text.contains("ptrtoint"), "{text}");
 }
 
 #[test]
@@ -7987,7 +7930,8 @@ fn emits_wasm32_pointer_struct_layout_for_wasi_iovec() {
         text.contains("@iovec = internal global [8 x i8] zeroinitializer"),
         "{text}"
     );
-    assert!(text.contains("store i32 0"), "{text}");
+    assert!(text.contains("store ptr null, ptr %buf, align 4"), "{text}");
+    assert!(text.contains("store i32 2, ptr %len, align 4"), "{text}");
     assert!(
         text.contains("getelementptr inbounds i8, ptr %struct_literal, i8 4"),
         "{text}"
@@ -8022,22 +7966,22 @@ fn emits_native64_pointer_struct_layout_literals_and_field_addresses() {
         text.contains("@item = internal global [16 x i8] zeroinitializer"),
         "{text}"
     );
-    assert!(text.contains("store i64 0"), "{text}");
+    assert!(text.contains("store ptr null, ptr %address, align 8"), "{text}");
     assert!(
         text.contains("getelementptr inbounds i8, ptr %struct_literal, i8 8"),
         "{text}"
     );
     assert!(
-        text.contains("ptrtoint (ptr getelementptr inbounds (i8, ptr @item, i8 8) to i64)"),
+        text.contains("ptr getelementptr inbounds (i8, ptr @item, i8 8)"),
         "{text}"
     );
 }
 
 #[test]
 fn lowers_checked_reference_field_addresses_and_callable_transport_at_target_width() {
-    for (layout, pointer_type, field_offset) in [
-        (ScalarTargetLayout::WASM32, "i32", 4),
-        (ScalarTargetLayout::NATIVE64, "i64", 8),
+    for (layout, field_offset) in [
+        (ScalarTargetLayout::WASM32, 4),
+        (ScalarTargetLayout::NATIVE64, 8),
     ] {
         let source = SourceIdentity::new(
             "project".into(),
@@ -8084,23 +8028,23 @@ mutable_forwarded;
 
         assert!(
             text.contains(&format!(
-                "define {pointer_type} @transport({pointer_type} %value)"
+                "define ptr @transport(ptr %value)"
             )),
             "{text}"
         );
         assert!(
             text.contains(&format!(
-                "define {pointer_type} @transport_mutable({pointer_type} %value)"
+                "define ptr @transport_mutable(ptr %value)"
             )),
             "{text}"
         );
         assert!(
-            text.contains(&format!("call {pointer_type} @transport({pointer_type}")),
+            text.contains("call ptr @transport(ptr"),
             "{text}"
         );
         assert!(
             text.contains(&format!(
-                "call {pointer_type} @transport_mutable({pointer_type}"
+                "call ptr @transport_mutable(ptr"
             )),
             "{text}"
         );
@@ -8112,20 +8056,20 @@ mutable_forwarded;
         );
         assert!(
                 text.contains(&format!(
-                    "ptrtoint (ptr getelementptr inbounds (i8, ptr @item, i8 {field_offset}) to {pointer_type})"
+                    "ptr getelementptr inbounds (i8, ptr @item, i8 {field_offset})"
                 )),
                 "{text}"
             );
-        assert!(text.contains(&format!("inttoptr {pointer_type}")), "{text}");
+        assert!(!text.contains("inttoptr"), "{text}");
         assert!(text.contains("load i32"), "{text}");
     }
 }
 
 #[test]
 fn emits_imported_callable_result_field_read_for_target_layouts() {
-    for (layout, pointer_type, field_offset) in [
-        (ScalarTargetLayout::WASM32, "i32", 4),
-        (ScalarTargetLayout::NATIVE64, "i64", 4),
+    for (layout, field_offset) in [
+        (ScalarTargetLayout::WASM32, 4),
+        (ScalarTargetLayout::NATIVE64, 4),
     ] {
         let child_source = SourceIdentity::new(
             "project".into(),
@@ -8184,15 +8128,15 @@ fn emits_imported_callable_result_field_read_for_target_layouts() {
         assert!(text.contains("[8 x i8]"), "{text}");
         assert!(
             text.contains(&format!(
-                "getelementptr inbounds i8, ptr %deref, i8 {field_offset}"
+                "getelementptr inbounds i8, ptr %call, i8 {field_offset}"
             )),
             "{text}"
         );
         assert!(
-            text.contains(&format!("call {pointer_type} @{forward}({pointer_type}")),
+            text.contains(&format!("call ptr @{forward}(ptr")),
             "{text}"
         );
-        assert!(text.contains(&format!("inttoptr {pointer_type}")), "{text}");
+        assert!(!text.contains("inttoptr"), "{text}");
     }
 }
 
@@ -8243,14 +8187,14 @@ fn emits_direct_local_struct_addresses_and_loaded_pointer_bindings_for_externs()
         forward.contains("ptr align 1 %local, ptr align 1 %struct_literal"),
         "{forward}"
     );
-    assert!(forward.contains("ptrtoint ptr %pair"), "{forward}");
+    assert!(forward.contains("store ptr %pair5"), "{forward}");
     assert!(
-        forward.contains("getelementptr inbounds i8, ptr %deref") && forward.contains("i8 4"),
+        forward.contains("getelementptr inbounds i8, ptr %pointer7, i8 4"),
         "{forward}"
     );
-    assert!(forward.contains("load i32, ptr %pointer"), "{forward}");
+    assert!(forward.contains("load ptr, ptr %pointer"), "{forward}");
     assert!(forward.contains("call void @wosy_extern__"), "{forward}");
-    assert!(forward.contains("load i32, ptr %field"), "{forward}");
+    assert!(forward.contains("load ptr, ptr %field"), "{forward}");
     assert!(forward.contains("call void @wosy_extern__"), "{forward}");
 }
 
@@ -8294,10 +8238,10 @@ fn emits_project_struct_storage_address_for_generic_extern() {
         "{text}"
     );
     assert!(
-        main.contains(&format!("ptrtoint (ptr @{value} to i32)")),
+        main.contains(&format!("store ptr @{value}")),
         "{main}"
     );
-    assert!(main.contains("load i32, ptr %pointer"), "{main}");
+    assert!(main.contains("load ptr, ptr %pointer"), "{main}");
     assert!(main.contains("call void @wosy_extern__"), "{main}");
 }
 
@@ -8497,7 +8441,7 @@ unit(*?Grid) marker_address = fn(pointer) {
 
     assert!(text.contains("alloca [10 x i8]"), "{text}");
     assert!(
-        text.contains("getelementptr inbounds i8, ptr %deref, i8 8"),
+        text.contains("getelementptr inbounds i8, ptr %pointer2, i8 8"),
         "{text}"
     );
 }
@@ -9175,10 +9119,7 @@ struct copy Cell { u8 value; }
     let source = SourceIdentity::new(
         "project".into(), "package".into(), "src/main.w".into(), "r1".into(),
     );
-    for (layout, pointer) in [
-        (ScalarTargetLayout::WASM32, "i32"),
-        (ScalarTargetLayout::NATIVE64, "i64"),
-    ] {
+    for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
         let parsed = parse_source(source.clone(), text.into(), &[]);
         let single = derive_scalar_program_with_layout(&parsed.result, layout);
         assert!(single.diagnostics.is_empty(), "{:?}", single.diagnostics);
@@ -9197,7 +9138,7 @@ struct copy Cell { u8 value; }
                 } else {
                     name.to_owned()
                 };
-                llvm.split_once(&format!("define {{ {pointer}, i8 }} @{symbol}("))
+                llvm.split_once(&format!("define {{ ptr, i8 }} @{symbol}("))
                     .and_then(|(_, rest)| rest.split_once("\n}"))
                     .map(|(body, _)| body)
                     .expect("wrapper definition")
@@ -9601,6 +9542,33 @@ Sample(u64) read_sample = fn(length) {
 }
 
 #[test]
+fn exclusive_formals_emit_scoped_llvm_alias_facts_on_both_targets() {
+    let text = "%%start
+f32(*!f32, *f32) update = fn(a,b) {
+    f32 before = *b;
+    *a = *a + before;
+    *b
+};
+f32(*f32, *f32) read_pair = fn(a,b) { *a + *b };
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let validation = analyze_scalar_build(&prepared);
+        assert!(validation.diagnostics().is_empty(), "{:?}", validation.diagnostics());
+        let ir = emit_scalar_build_single_module_llvm(&validation).unwrap().to_text();
+        let body = |name: &str| -> &str {
+            let (_, rest) = ir.split_once(&format!("@{name}(")).unwrap();
+            rest.split_once("\n}").unwrap().0
+        };
+        let update = body("update");
+        assert_eq!(update.matches("!alias.scope").count(), 4, "{update}");
+        assert_eq!(update.matches("!noalias").count(), 4, "{update}");
+        assert!(update.contains("@llvm.experimental.noalias.scope.decl"), "{update}");
+        assert!(!body("read_pair").contains("!alias.scope"), "{ir}");
+    }
+}
+
+#[test]
 fn inline_copy_results_contain_values_not_callee_addresses() {
     let text = "%%start
 struct copy Leaf { u8 tag; u32 number; }
@@ -9743,7 +9711,7 @@ run(4);
         let checked = analyze_scalar_build(&prepared);
         assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
         let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
-        let ty = if layout == ScalarTargetLayout::WASM32 { "i32" } else { "i64" };
+        let ty = "ptr";
         assert_eq!(ir.matches(&format!("define {ty} @wosy_generic__")).count(), 2, "{ir}");
         assert_eq!(ir.matches(&format!("call {ty} @wosy_generic__")).count(), 2, "{ir}");
         let incompatible = text.replace("forward<u64>(&words)", "forward<u8>(&words)");
@@ -9754,5 +9722,38 @@ run(4);
             vec![source], ScalarPreparationInputs { target_layout: layout },
         );
         assert!(result.err().is_some_and(|r| r.diagnostics.iter().any(|d| d.code == "B0003")));
+    }
+}
+
+#[test]
+fn adjacent_pointer_fields_use_target_alignment_and_transport_null_without_casts() {
+    let text = "%%start
+struct Pair { *?u8 first; *?u8 second; }
+*?u8(*?u8) roundtrip = fn(input) {
+    Pair pair = { .first = null; .second = input; };
+    pair.second
+};
+%%end";
+    for (layout, width) in [(ScalarTargetLayout::WASM32, 4), (ScalarTargetLayout::NATIVE64, 8)] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{layout:?}: {:?}", build.diagnostics());
+        let source = &prepared.project().modules[0].source;
+        for (definition, emitted) in [
+            ("roundtrip".to_owned(), emit_scalar_build_single_module_llvm(&build)),
+            (project_function_name(source, "roundtrip"), emit_scalar_build_project_llvm(&build)),
+        ] {
+            let ir = emitted.unwrap().to_text();
+            let body = self_tail_test_body(&ir, "ptr", &definition);
+            assert!(body.starts_with("ptr %input)"), "{body}");
+            assert!(body.contains(&format!(" = alloca [{} x i8], align {width}", width * 2)), "{body}");
+            assert!(body.contains(&format!("store ptr null, ptr %first, align {width}")), "{body}");
+            assert!(body.lines().any(|line| line.contains("getelementptr inbounds i8, ptr %pair,")
+                && line.ends_with(&format!(" i8 {width}"))), "{body}");
+            assert!(body.lines().any(|line| line.contains(" = load ptr, ptr %second")
+                && line.ends_with(&format!(", align {width}"))), "{body}");
+            assert!(body.contains("ret ptr"), "{body}");
+            assert!(!body.contains("inttoptr") && !body.contains("ptrtoint"), "{body}");
+        }
     }
 }

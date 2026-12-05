@@ -682,7 +682,28 @@ fn build_parenthesized_primary(
         return;
     };
     let mut suffix = suffix.into_inner();
-    let field = suffix.next().expect("parenthesized field suffix");
+    let field = suffix.next().expect("parenthesized projection");
+    if field.as_rule() == Rule::parenthesized_index_suffix {
+        let span = head.as_span();
+        if !is_dereference_primary(head.clone()) {
+            builder.start_node(WosyLanguage::kind_to_raw(SyntaxKind::InvalidTemporaryPlace));
+            build_pair(builder, head, text, comments, errors);
+            build_pair(builder, field, text, comments, errors);
+            builder.finish_node();
+            errors.push(SyntaxError {
+                span: ByteSpan::new(span.start() as u32, span.end() as u32),
+                message: "indexed place requires a place receiver".to_owned(),
+            });
+            return;
+        }
+        builder.start_node(WosyLanguage::kind_to_raw(SyntaxKind::IndexedPlace));
+        builder.start_node(WosyLanguage::kind_to_raw(SyntaxKind::ParenthesizedDereferencePlace));
+        build_pair(builder, head, text, comments, errors);
+        builder.finish_node();
+        build_pair(builder, field, text, comments, errors);
+        builder.finish_node();
+        return;
+    }
     let indices = suffix.next();
     if !is_dereference_primary(head.clone()) {
         build_value_field(builder, head, field, indices, text, comments, errors);

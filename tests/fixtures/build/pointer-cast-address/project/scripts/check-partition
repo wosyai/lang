@@ -11,8 +11,8 @@ This script:
 1. Verifies the properties the golden carries, on the single project
    `run` function slice (package `pointer-cast-address`):
      - the `&?bytes` place address reaches the bound `base` slot with a
-       plain `store i32` line: the `core.pointer_cast<*?u8>` emits no
-       conversion instruction (`bitcast` is absent);
+       plain `store ptr` line: the `core.pointer_cast<*?u8>` emits no
+       conversion instruction (no pointer-to-integer round trip or bitcast);
      - element reads lower mechanically: three
        `getelementptr inbounds i8` offset sites and eight
        `load i8` read sites (four element reads plus their format reloads);
@@ -62,9 +62,9 @@ def main():
         body = bodies[0]
     if "676c6f62616c5f6279746573" not in body:
         failures.append("missing address formation from the bytes global")
-    if "ptr %base" not in body:
+    if not re.search(r"store ptr @\w*676c6f62616c5f6279746573, ptr %base,", body):
         failures.append("missing pass-through store into the cast address")
-    offsets = re.findall(r"getelementptr inbounds i8, ptr %offset_base", body)
+    offsets = re.findall(r"getelementptr inbounds i8, ptr %base\d*, i64", body)
     if len(offsets) != 3:
         failures.append(f"expected 3 offset sites, found {len(offsets)}")
     loads = re.findall(r"load i8", body)
@@ -72,8 +72,8 @@ def main():
         failures.append(f"expected at least 8 raw read sites, found {len(loads)}")
     if "deref_null" in body:
         failures.append("unexpected guard code on the pure raw path")
-    if "bitcast" in body:
-        failures.append("unexpected bitcast conversion in project function")
+    if re.search(r"\b(?:bitcast|inttoptr|ptrtoint)\b", body):
+        failures.append("unexpected pointer conversion in project function")
     if failures:
         for failure in failures:
             print(f"check-partition: {failure}")
@@ -86,7 +86,7 @@ def main():
     print(
         "check-partition: place address pass-through present "
         f"({len(offsets)} offsets, {len(loads)} raw reads), "
-        "no guards, no bitcast"
+        "no guards, no pointer conversion"
     )
     return 0
 

@@ -4644,8 +4644,7 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
 fn derive_place(node: &CstNode) -> ScalarPlace {
     match node.kind() {
         SyntaxKind::ParenthesizedDereferencePlace => derive_place(
-            &direct_nodes(node)
-                .into_iter()
+            &node.descendants()
                 .find(|child| child.kind() == SyntaxKind::Dereference)
                 .expect("parenthesized dereference place"),
         ),

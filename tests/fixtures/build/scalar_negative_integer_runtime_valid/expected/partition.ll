@@ -1,5 +1,6 @@
 ; ModuleID = 'src/main.w'
 source_filename = "src/main.w"
+target datalayout = "e-p:64:64-i64:64-i128:128"
 
 @pair = internal global [16 x i8] zeroinitializer, align 8
 @quotient = internal global i32 0
@@ -20,7 +21,7 @@ define i32 @main() {
 entry:
   %struct_literal = alloca [16 x i8], align 8
   %address = getelementptr inbounds i8, ptr %struct_literal, i8 0
-  store i64 0, ptr %address, align 4
+  store ptr null, ptr %address, align 8
   %count = getelementptr inbounds i8, ptr %struct_literal, i8 8
   store i32 42, ptr %count, align 4
   call void @llvm.memmove.p0.p0.i64(ptr align 1 @pair, ptr align 1 %struct_literal, i64 16, i1 false)
