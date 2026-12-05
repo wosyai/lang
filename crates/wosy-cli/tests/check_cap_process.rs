@@ -217,9 +217,8 @@ fn check_cap_process_keeps_late_formal_analysis_and_never_falls_back() {
             assert_terminal(&project.run(&[scope, "--max-errors", "8"]), 6, b"producernoafter", b"");
             let live = opposite.replace("ready || false", "ready || choose(false, 3)");
             fs::write(project.0.join("src/main.w"), live).unwrap();
-            assert_terminal(&project.run(&[scope, "--max-errors", "8"]), 2, b"",
-                b"wosy: check: unsupported analysis; no result published\n");
-            assert!(!project.output().exists());
+            assert_terminal(&project.run(&[scope, "--max-errors", "8"]), 6, b"producerproducernoafter", b"");
+            assert_terminal(&project.run(&[scope, "--all-errors"]), 6, b"producerproducernoafter", b"");
         }
     }
 }

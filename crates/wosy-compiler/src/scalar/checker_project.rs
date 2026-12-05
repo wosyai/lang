@@ -14448,7 +14448,11 @@ fn plan_closed_authored_roots(
         if !candidates.is_empty() {
             let sources = project.initialization_order.iter().collect::<Vec<_>>();
             if let Some(uses) = calls.owned_direct_startup_callable_uses_in(root,&sources,candidates.iter().map(|(_,span)| (root,*span)),None) {
-                singleton.extend(candidates.into_iter().filter_map(|(item,span)| (uses.get(&(root,span)).map(Vec::len) == Some(1)).then_some((root_module,item))));
+                // An authenticated closed census may contain several
+                // original call sites. Count the invocations on reached
+                // source paths, not the number of declarations in the census.
+                singleton.extend(candidates.into_iter().filter_map(|(item,span)|
+                    uses.get(&(root,span)).is_some_and(|sites|!sites.is_empty()).then_some((root_module,item))));
             }
         }
     }
