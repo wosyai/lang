@@ -66,7 +66,7 @@ i32(i32)(i32) make = fn(outer) {
     let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
     let [ScalarItem::Function(make)] = declarations.items.as_slice() else { panic!("outer declaration"); };
     let inventory = super::typecheck::local_callable_lexical_inventory(&declarations.source, make);
-    let span = |token| { let start = text.find(token).unwrap() as u32; ByteSpan::new(start, start + token.len() as u32) };
+    let span = |token: &str| { let start = text.find(token).unwrap() as u32; ByteSpan::new(start, start + token.len() as u32) };
     let captures = |declaration| inventory.captures.iter().find(|(binding, _)|
         binding.declaration_span == declaration).expect("local lexical declaration").1;
     let relay = captures(span("relay"));

@@ -24363,7 +24363,7 @@ fn returned_owning_record_proves_the_exact_field_move_without_releasing_it() {
         "project".into(), "workbench".into(), "src/record-return.w".into(), "r1".into(),
     );
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-        let parsed = parse_source(source.clone(), include_str!("../../tests/fixtures/projected-owner-record-return.w"), &[]);
+        let parsed = parse_source(source.clone(), include_str!("../../tests/fixtures/projected-owner-record-return.w").to_owned(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let prepared = crate::prepare_scalar_project_with_access(
             vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
