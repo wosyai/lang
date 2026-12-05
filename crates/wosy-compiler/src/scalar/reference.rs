@@ -8800,9 +8800,12 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             (expression,&self.mode) else {return None;};
         let CheckedMember::Module(owner)=self.occurrence_typing.checked_member(expression)? else {return None;};
         let qualifier=declarations.value_token(source,receiver)?;
-        let declaration=SourceSpan::new(owner.clone(),declarations.value_token(owner,name)?);
-        let ty=self.occurrence_typing.checked_expression_type(expression)?.clone();
-        Some(super::checker_directive::QualifiedInitializerSlot {qualifier,declaration,ty})
+        // This occurrence may already have published its checked result
+        // while a parent guard prepared its predicate. The exact selected
+        // module binding supplies the same type without consuming it twice.
+        let (name_span,ty)=declarations.binding(owner,name)?;
+        let declaration=SourceSpan::new(owner.clone(),name_span);
+        Some(super::checker_directive::QualifiedInitializerSlot {qualifier,declaration,ty:ty.clone()})
     }
 
     #[cfg(any(test, feature = "internal-checker"))]
