@@ -277,7 +277,7 @@ pub(super) struct ProjectedOwnerEmitter<'ctx> {
     selected_record_arms: BTreeMap<usize, Vec<SelectedRecordField>>,
     used_selected_record_arms: BTreeSet<usize>,
     selected_record_slots: BTreeMap<(ReferenceBindingId, ScalarStructFieldId), ProjectedPairSlot<'ctx>>,
-    selected_cleanup_slots: BTreeMap<(ReferenceBindingId, ScalarStructFieldId), (ProjectedPairSlot<'ctx>, Option<PointerValue<'ctx>>)>,
+    selected_cleanup_slots: BTreeMap<(Option<ReferenceBindingId>, ScalarStructFieldId), (ProjectedPairSlot<'ctx>, Option<PointerValue<'ctx>>)>,
     tree_formals: BTreeSet<usize>,
     handoff_sidecars: BTreeMap<IndexedTreeInputKey, PointerValue<'ctx>>,
     handed_off_trees: BTreeSet<usize>,
@@ -1551,27 +1551,8 @@ pub(super) fn publish_local_record_arm<'ctx>(
             .current(context, state)?;
         let destination = (event.destination, event.field);
         if event.complement.is_some() || event.conditional_cleanup {
-            let (slot, presence) = match frame.selected_cleanup_slots.entry(destination.clone()) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    let presence = if event.conditional_cleanup {
-                        Some(entry_alloca(state, context.bool_type().into(), "record_complement_present")?)
-                    } else { None };
-                    entry.insert((ProjectedPairSlot::reserve(context, state, state.target_layout, &event.element)?, presence))
-                }
-            };
-            if let Some(flag) = *presence {
-                set_indexed_live(context, state, flag, event.complement.is_some())?;
-            }
-            if let Some(complement) = event.complement {
-                let lane = (complement, destination.1.clone());
-                if frame.vacant.contains(&lane) || frame.plan.indexed_carrier_roots.contains_key(&lane) {
-                    return Err("unselected local record arm has an unproved cleanup lane".into());
-                }
-                let descriptor = frame.fields.remove(&lane).ok_or("unselected local record lost its checked pair")?
-                    .current(context, state)?;
-                slot.publish(context, state, descriptor)?;
-            }
+            publish_record_cleanup(context, state, &mut frame, (Some(destination.0.clone()), destination.1.clone()),
+                &event.element, event.complement, event.conditional_cleanup)?;
         }
         let slot = match frame.selected_record_slots.entry(destination) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -1581,6 +1562,36 @@ pub(super) fn publish_local_record_arm<'ctx>(
         slot.publish(context, state, pair)?;
     }
     state.projected_owner = Some(frame);
+    Ok(())
+}
+
+fn publish_record_cleanup<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, frame: &mut ProjectedOwnerEmitter<'ctx>,
+    receipt: (Option<ReferenceBindingId>, ScalarStructFieldId), element: &ScalarType,
+    complement: Option<ReferenceBindingId>, conditional: bool,
+) -> Result<(), String> {
+    let field = receipt.1.clone();
+    let (slot, presence) = match frame.selected_cleanup_slots.entry(receipt) {
+        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            let presence = if conditional {
+                Some(entry_alloca(state, context.bool_type().into(), "record_complement_present")?)
+            } else { None };
+            entry.insert((ProjectedPairSlot::reserve(context, state, state.target_layout, element)?, presence))
+        }
+    };
+    if let Some(flag) = *presence {
+        set_indexed_live(context, state, flag, complement.is_some())?;
+    }
+    if let Some(complement) = complement {
+        let lane = (complement, field);
+        if frame.vacant.contains(&lane) || frame.plan.indexed_carrier_roots.contains_key(&lane) {
+            return Err("unselected record arm has an unproved cleanup lane".into());
+        }
+        let descriptor = frame.fields.remove(&lane).ok_or("unselected record lost its checked pair")?
+            .current(context, state)?;
+        slot.publish(context, state, descriptor)?;
+    }
     Ok(())
 }
 
@@ -1601,12 +1612,20 @@ pub(super) fn publish_record_return_arm<'ctx>(
     };
     if expressions.next().is_some() { return Err("owning record arm changed its tail arity".into()); }
     let owner = arm.owner.clone();
+    let cleanup = returned.complementary_cleanup(at).map(|(owner, conditional)| (owner.cloned(), conditional));
     let fields = returned.fields.clone();
     let mut frame = state.projected_owner.take().ok_or("record result arm lost its prepared ownership")?;
     if !frame.record_return_arms.insert(at) {
         return Err("owning record result arm published its backing twice".into());
     }
     write_record_return_sidecar(context, state, &mut frame, expression, result, sidecar, &owner, &fields)?;
+    if let Some((complement, conditional)) = cleanup {
+        for field in &fields {
+            let element = frame.plan.elements.get(field).ok_or("unselected return lane lost its type")?.clone();
+            publish_record_cleanup(context, state, &mut frame, (None, field.clone()),
+                &element, complement.clone(), conditional)?;
+        }
+    }
     state.projected_owner = Some(frame);
     Ok(())
 }

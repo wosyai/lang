@@ -169,11 +169,23 @@ pub(crate) struct EmittableProjectedRecordReturn {
     output: CfgPointId,
 }
 
+impl EmittableProjectedRecordReturn {
+    pub(crate) fn complementary_cleanup(&self, ordinal: usize) -> Option<(Option<&ReferenceBindingId>, bool)> {
+        let [first, second] = self.movements.as_slice() else { return None; };
+        if first.owner == second.owner || !(first.preexisting || second.preexisting) { return None; }
+        let other = if first.ordinal == ordinal { second }
+            else if second.ordinal == ordinal { first }
+            else { return None; };
+        Some((other.preexisting.then_some(&other.owner), first.preexisting != second.preexisting))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct EmittableProjectedRecordMove {
     pub(crate) owner: ReferenceBindingId,
     pub(crate) ordinal: usize,
     pub(crate) scope_exit: Option<CfgPointId>,
+    preexisting: bool,
     read: CfgPointId,
     moved: CfgPointId,
 }
@@ -982,7 +994,7 @@ impl<'a> ProjectedExtents<'a> {
                 || self.facts.evaluations.get(&expression) != Some(&value)
             { return None; }
             let [next] = transfer.successors.as_slice() else { return None; };
-            if let Some(end) = end {
+            let preexisting = if let Some(end) = end {
                 let endpoint = self.cfg.points.get(end.0)?;
                 let exits = self.facts.scope_exit_bindings.as_ref()?;
                 let ends_here = exits.get(&end).is_some_and(|leaving| leaving.contains(binding));
@@ -992,9 +1004,10 @@ impl<'a> ProjectedExtents<'a> {
                 if *next != end || transfer.scope != endpoint.scope || !matches!(endpoint.kind, K::ScopeExit)
                     || !(ends_here || ends_at_callable)
                 { return None; }
-            }
+                !ends_here
+            } else { false };
             Some((EmittableProjectedRecordMove {
-                owner: binding.clone(), ordinal: expression.0, scope_exit: end, read: value, moved,
+                owner: binding.clone(), ordinal: expression.0, scope_exit: end, preexisting, read: value, moved,
             }, *next))
         };
         let (movements, output) = if let Some(&arms) = self.facts.conditional_record_arms.get(&root) {
@@ -3484,6 +3497,11 @@ impl<'a> ProjectedExtents<'a> {
         let mut moves = BTreeMap::<_, Vec<(Owner<'b>, Option<&'b ScalarStructFieldId>, Vacancy<'b>)>>::new();
         let mut selected_record_moves = BTreeMap::<CfgPointId, Vec<(Owner<'b>, CfgPointId, Option<Owner<'b>>, bool)>>::new();
         let mut expected_selected_cleanup = BTreeSet::new();
+        if let Some(record) = returning_record.filter(|record| record.movements.first()
+            .is_some_and(|movement| record.complementary_cleanup(movement.ordinal).is_some()))
+        {
+            expected_selected_cleanup.extend(record.fields.iter().map(|field| (record.output, Some(field))));
+        }
         let mut selected_record_exits = BTreeMap::<CfgPointId, BTreeSet<(CfgPointId, Option<&'b ScalarStructFieldId>)>>::new();
         let mut retirements = BTreeMap::new();
         let mut indexed_replacements = BTreeMap::new();
@@ -3643,6 +3661,15 @@ impl<'a> ProjectedExtents<'a> {
                     if live.carried.contains_key(&key) || live.vacant.contains_key(&key)
                         || !live.owners.remove(&key)
                     { return None; }
+                    if let Some((complement, _)) = record.complementary_cleanup(movement.ordinal) {
+                        if let Some(owner) = complement {
+                            let lane = (owner, Some(field));
+                            if live.carried.contains_key(&lane) || live.vacant.contains_key(&lane)
+                                || !live.owners.remove(&lane)
+                            { return None; }
+                        }
+                        if !live.selected_cleanup.insert((record.output, Some(field))) { return None; }
+                    }
                 }
                 live.transferred_result = true;
             }
