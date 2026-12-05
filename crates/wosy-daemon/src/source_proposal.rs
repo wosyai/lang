@@ -308,13 +308,45 @@ pub(super) struct PairDecodedResults {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn ordered_closed_input_key(
+    plan: &super::RootedOrderedComptime, evaluator: &wosy_compiler::OrderedClosedWasip1Site,
+    scope: &wosy_project::packages::OwnedLocalComptimeInputs,
+) -> Result<wosy_protocol::ComptimeKey> {
+    use wosy_project::packages::WatchRoot;
+    use wosy_protocol::{ComptimeInputs, ComptimeWatchIdentity};
+    let tools = scope.declarations().tools();
+    let (_, builder) = tools.builder();
+    let fragment_ir = NodeId(*blake3::hash(evaluator.ir()).as_bytes());
+    let mut watches = Vec::with_capacity(scope.watches().len());
+    for watch in scope.watches() {
+        let root_tag = match watch.root { WatchRoot::OwningPackage => 0u8, WatchRoot::ConsumingProject => 1 };
+        watches.push(ComptimeWatchIdentity {
+            input: comptime_digest("Wosy resolved comptime watch v1", &(root_tag, &watch.path))?,
+            content: NodeId::parse_hex(&watch.revision.0)?,
+        });
+    }
+    Ok(ComptimeInputs {
+        fragment_ir,
+        function: comptime_digest("Wosy authored comptime function v1", &(plan.authored_cst(), evaluator.id()))?,
+        specialization: comptime_digest("Wosy concrete comptime specialization v1", &Vec::<wosy_protocol::ComptimeScalarValue>::new())?,
+        concrete_values: Vec::new(),
+        target: plan.target().to_owned(), profile: plan.profile().to_owned(), compiler_image: plan.compiler_image(),
+        builder: comptime_digest("Wosy declared comptime builder v1", &tools.builder())?,
+        runner: comptime_digest("Wosy declared comptime runner v1", &tools.runner())?,
+        toolchain: comptime_digest("Wosy declared comptime toolchain v1", &builder.toolchain_identity)?,
+        params: comptime_digest("Wosy empty comptime parameters v1", &())?,
+        permissions: comptime_digest("Wosy empty comptime permissions v1", &())?,
+        watches,
+    }.key()?)
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn decode_ordered_closed_result(
     plan: &super::RootedOrderedComptime, evaluator: &wosy_compiler::OrderedClosedWasip1Site,
     config: NodeId, generation: i64, seal: &wosy_project::packages::PreparedComptimeExecutionSeal,
     executed: &wosy_project::packages::OwnedLocalComptimeExecution,
 ) -> Result<(wosy_protocol::ComptimeResult, wosy_compiler::ScalarExpression, wosy_project::ObservedArtifactEvaluator)> {
-    use wosy_project::packages::WatchRoot;
-    use wosy_protocol::{ComptimeInputs, ComptimeValue, ComptimeWatchIdentity};
+    use wosy_protocol::ComptimeValue;
     let attempt = executed.attempt();
     let scope = executed.observed();
     let declarations = scope.declarations();
@@ -341,27 +373,7 @@ pub(super) fn decode_ordered_closed_result(
     let stdout = receipt.runner().stdout();
     let decoded = evaluator.read_stdout(stdout)?;
     let (type_name, value) = canonical_comptime_scalar(evaluator.result_type(), &decoded)?;
-    let mut watches = Vec::with_capacity(scope.watches().len());
-    for watch in scope.watches() {
-        let root_tag = match watch.root { WatchRoot::OwningPackage => 0u8, WatchRoot::ConsumingProject => 1 };
-        watches.push(ComptimeWatchIdentity {
-            input: comptime_digest("Wosy resolved comptime watch v1", &(root_tag, &watch.path))?,
-            content: NodeId::parse_hex(&watch.revision.0)?,
-        });
-    }
-    let key = ComptimeInputs {
-        fragment_ir,
-        function: comptime_digest("Wosy authored comptime function v1", &(plan.authored_cst(), evaluator.id()))?,
-        specialization: comptime_digest("Wosy concrete comptime specialization v1", &Vec::<wosy_protocol::ComptimeScalarValue>::new())?,
-        concrete_values: Vec::new(),
-        target: plan.target().to_owned(), profile: plan.profile().to_owned(), compiler_image: plan.compiler_image(),
-        builder: comptime_digest("Wosy declared comptime builder v1", &tools.builder())?,
-        runner: comptime_digest("Wosy declared comptime runner v1", &tools.runner())?,
-        toolchain: comptime_digest("Wosy declared comptime toolchain v1", &builder.toolchain_identity)?,
-        params: comptime_digest("Wosy empty comptime parameters v1", &())?,
-        permissions: comptime_digest("Wosy empty comptime permissions v1", &())?,
-        watches,
-    }.key()?;
+    let key = ordered_closed_input_key(plan, evaluator, scope)?;
     let resolved_type = comptime_digest("Wosy resolved comptime scalar type v1", &type_name)?;
     let result = key.identify_result(resolved_type, &ComptimeValue::Scalar(value.clone()))?;
     Ok((result, decoded, evaluator_observation(key, result, receipt, evaluator.id(), resolved_type, value)))
@@ -1343,5 +1355,66 @@ pub(super) fn same_cst(expected: &CstNode, actual: &CstNode) -> Option<bool> {
             | (Some(WalkEvent::Leave(NodeOrToken::Token(_))), Some(WalkEvent::Leave(NodeOrToken::Token(_)))) => {}
             _ => return None,
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct CachedComptimeMember {
+    observation: wosy_project::ObservedArtifactEvaluator,
+    stdout: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+impl CachedComptimeMember {
+    const TAG: &'static [u8] = b"WOSY-EXPORT-COMPTIME-V1\0";
+
+    pub(super) fn encode(observation: &wosy_project::ObservedArtifactEvaluator,
+        receipt: &wosy_project::packages::OwnedStagedComptimePair) -> Result<Vec<u8>> {
+        let module = receipt.verified_module_bytes()?;
+        let member = Self { observation: observation.clone(), stdout: receipt.runner().stdout().to_vec() };
+        if blake3::hash(&module).as_bytes() != &observation.module
+            || blake3::hash(&member.stdout).as_bytes() != &observation.terminal {
+            return Err("completed evaluation differs from its authenticated receipt".into());
+        }
+        let metadata = serde_json::to_vec(&member)?;
+        let mut bytes = Self::TAG.to_vec();
+        bytes.extend_from_slice(&observation.key);
+        bytes.extend_from_slice(&u64::try_from(metadata.len())?.to_be_bytes());
+        bytes.extend(metadata);
+        bytes.extend(module);
+        Ok(bytes)
+    }
+
+    pub(super) fn read(bytes: &[u8], wanted: &std::collections::BTreeSet<NodeId>) -> Result<Option<(NodeId, Self)>> {
+        let Some(payload) = bytes.strip_prefix(Self::TAG) else { return Ok(None); };
+        let (key, tail) = payload.split_first_chunk::<32>().ok_or("truncated evaluation key")?;
+        let key = NodeId(*key);
+        if !wanted.contains(&key) { return Ok(None); }
+        let (len, tail) = tail.split_first_chunk::<8>().ok_or("truncated evaluation metadata size")?;
+        let (metadata, module) = tail.split_at_checked(usize::try_from(u64::from_be_bytes(*len))?)
+            .ok_or("truncated evaluation payload")?;
+        let member: Self = serde_json::from_slice(metadata)?;
+        if member.observation.key != key.0 || module.is_empty()
+            || blake3::hash(module).as_bytes() != &member.observation.module
+            || blake3::hash(&member.stdout).as_bytes() != &member.observation.terminal {
+            return Err("retained evaluator module or terminal differs from its record".into());
+        }
+        Ok(Some((key, member)))
+    }
+
+    pub(super) fn replay_ordered(self, key: wosy_protocol::ComptimeKey, evaluator: &wosy_compiler::OrderedClosedWasip1Site)
+        -> Result<(wosy_protocol::ComptimeResult, wosy_compiler::ScalarExpression, wosy_project::ObservedArtifactEvaluator)> {
+        let decoded = evaluator.read_stdout(&self.stdout)?;
+        let (ty, value) = canonical_comptime_scalar(evaluator.result_type(), &decoded)?;
+        let resolved = comptime_digest("Wosy resolved comptime scalar type v1", &ty)?;
+        let result = key.identify_result(resolved, &wosy_protocol::ComptimeValue::Scalar(value.clone()))?;
+        let scalar = self.observation.typed_scalar.as_ref().ok_or("missing retained ordered scalar")?;
+        if self.observation.key != key.identity().0 || self.observation.result != result.identity().0
+            || self.observation.fragment_ir != *blake3::hash(evaluator.ir()).as_bytes()
+            || scalar.site != evaluator.id() || scalar.resolved_type != resolved.0 || scalar.value != value {
+            return Err("retained value is not for the exact selected ordered evaluator".into());
+        }
+        Ok((result, decoded, self.observation))
     }
 }
