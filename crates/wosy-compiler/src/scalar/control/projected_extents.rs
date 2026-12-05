@@ -124,6 +124,16 @@ pub(crate) struct EmittableProjectedReturn {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct EmittableProjectedRecordReturn {
+    pub(crate) owner: ReferenceBindingId,
+    pub(crate) ordinal: usize,
+    pub(crate) fields: BTreeSet<ScalarStructFieldId>,
+    read: CfgPointId,
+    moved: CfgPointId,
+    output: CfgPointId,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct CheckedIndexedAlternatives {
     pub(crate) ordinal: usize,
     output: CfgPointId,
@@ -313,6 +323,7 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) elements: BTreeMap<ScalarStructFieldId, ScalarType>,
     pub(crate) releases: Vec<ProjectedFieldLane>,
     pub(crate) returning: Option<EmittableProjectedReturn>,
+    pub(crate) returning_record: Option<EmittableProjectedRecordReturn>,
     pub(crate) returning_tree: Option<(ReferenceBindingId, usize, super::projected_tree::IndexedTreeShape)>,
     pub(crate) inline_tree_abi: Option<super::projected_tree::IndexedTreeAbiProjection>,
     pub(crate) forwarded_tree: Option<super::projected_tree::IndexedTreeForward>,
@@ -660,7 +671,7 @@ impl<'a> ProjectedExtents<'a> {
         &self, lanes: &BTreeMap<ScalarStructFieldId, ScalarType>,
         borrows: HashMap<usize, EmittableProjectedBorrow>,
     ) -> Option<ClosedProjectedOwner> {
-        self.closed_owners_with_return(lanes, borrows, None, None, None, None, &BTreeSet::new())
+        self.closed_owners_with_return(lanes, borrows, None, None, None, None, None, &BTreeSet::new())
     }
 
     // A reference returned into a projected array does not own the
@@ -733,7 +744,30 @@ impl<'a> ProjectedExtents<'a> {
         self.closed_owners_with_return(lanes, HashMap::new(), Some(EmittableProjectedReturn {
             owner: binding.clone(), source: source.clone(), field: field.clone(),
             ordinal: ordinal.0, checked_reference: false, indexed: None, read, moved, output: *output,
-        }), None, None, None, &BTreeSet::new())
+        }), None, None, None, None, &BTreeSet::new())
+    }
+
+    pub(in crate::scalar) fn closed_owning_record_return(
+        &self, lanes: &BTreeMap<ScalarStructFieldId, ScalarType>, ordinal: OccurrenceOrdinal,
+        structure: &ScalarStructId,
+    ) -> Option<ClosedProjectedOwner> {
+        use CfgPointKind as K;
+        let fields: BTreeSet<_> = lanes.keys().filter(|field| &field.structure == structure).cloned().collect();
+        if fields.is_empty() { return None; }
+        let &read = self.facts.evaluations.get(&ordinal)?;
+        let K::Read { binding } = &self.cfg.points.get(read.0)?.kind else { return None; };
+        let moved = point_of_exact_move(self.cfg, read)?;
+        let point = self.cfg.points.get(moved.0)?;
+        if !matches!(&point.kind, K::Move { ty: ScalarType::Struct(actual), .. } if actual == structure) {
+            return None;
+        }
+        let [output] = point.successors.as_slice() else { return None; };
+        if !matches!(self.cfg.points.get(output.0)?.kind,
+            K::ReturnOutput { output: 0, value_point, checked: false } if value_point == read)
+        { return None; }
+        self.closed_owners_with_return(lanes, HashMap::new(), None, None, None, None,
+            Some(EmittableProjectedRecordReturn { owner: binding.clone(), ordinal: ordinal.0,
+                fields, read, moved, output: *output }), &BTreeSet::new())
     }
 
     pub(in crate::scalar) fn closed_indexed_tree_return(
@@ -757,7 +791,7 @@ impl<'a> ProjectedExtents<'a> {
         { return None; }
         self.closed_owners_with_return(lanes, HashMap::new(), None, Some(IndexedTreeOutput {
             owner: binding.clone(), element: element.clone(), ordinal: ordinal.0, read, moved, output: *output,
-        }), None, None, &BTreeSet::new())
+        }), None, None, None, &BTreeSet::new())
     }
 
     fn indexed_tree_forward_path(
@@ -2007,7 +2041,7 @@ impl<'a> ProjectedExtents<'a> {
         self.closed_owners_with_return(lanes, HashMap::new(), Some(EmittableProjectedReturn {
             owner: owner.clone(), source: source.clone(), field: field.clone(),
             ordinal: ordinal.0, checked_reference: true, indexed, read, moved: output, output,
-        }), None, None, None, &BTreeSet::new())
+        }), None, None, None, None, &BTreeSet::new())
     }
 
     fn indexed_checked_alternatives(
@@ -2069,7 +2103,7 @@ impl<'a> ProjectedExtents<'a> {
                 }
             }
         }
-        self.closed_owners_with_return(&lanes, HashMap::new(), None, None, Some(choice), None, &BTreeSet::new())
+        self.closed_owners_with_return(&lanes, HashMap::new(), None, None, Some(choice), None, None, &BTreeSet::new())
     }
 
     // The caller has matched an ordinary non-owning scalar output against
@@ -2095,7 +2129,7 @@ impl<'a> ProjectedExtents<'a> {
             || !matches!(end.kind, K::Return)
             || !end.successors.is_empty()
         { return None; }
-        self.closed_owners_with_return(lanes, borrows, None, None, None, Some((output.id, exit.id)), scalar_calls)
+        self.closed_owners_with_return(lanes, borrows, None, None, None, Some((output.id, exit.id)), None, scalar_calls)
     }
 
     fn indexed_loans(
@@ -2244,11 +2278,13 @@ impl<'a> ProjectedExtents<'a> {
         &self, lanes: &BTreeMap<ScalarStructFieldId, ScalarType>,
         borrows: HashMap<usize, EmittableProjectedBorrow>, returning: Option<EmittableProjectedReturn>,
         tree_output: Option<IndexedTreeOutput>, checked_indexed_alternatives: Option<CheckedIndexedAlternatives>, plain_scalar_tail: Option<(CfgPointId, CfgPointId)>,
+        returning_record: Option<EmittableProjectedRecordReturn>,
         scalar_calls: &BTreeSet<CfgPointId>,
     ) -> Option<ClosedProjectedOwner> {
         use CfgPointKind as K;
         use ProjectedOwnerTransition as T;
         let exit = if let Some(output) = returning.as_ref().map(|returned| returned.output)
+            .or(returning_record.as_ref().map(|returned| returned.output))
             .or(tree_output.as_ref().map(|returned| returned.output))
             .or(checked_indexed_alternatives.as_ref().map(|returned| returned.output)) {
             let [exit] = self.cfg.points.get(output.0)?.successors.as_slice() else { return None; };
@@ -2481,6 +2517,8 @@ impl<'a> ProjectedExtents<'a> {
             .chain(self.facts.indexed_carrier_roots.keys().map(|(owner, field)| (&field.structure, owner)))
             .chain(self.facts.indexed_carrier_installs.values().map(|((owner, field), _)| (&field.structure, owner)))
             .chain(returning.as_ref().map(|output| (&output.field.structure, &output.source)))
+            .chain(returning_record.iter().flat_map(|record|
+                record.fields.iter().map(move |field| (&field.structure, &record.owner))))
             .collect::<BTreeSet<_>>();
         let terminals = if !anchors.is_empty() { self.retirement_owners(exit, anchors)? }
             else if !indexed_plain_releases.is_empty() { BTreeSet::new() }
@@ -2621,7 +2659,12 @@ impl<'a> ProjectedExtents<'a> {
         for (structure, terminal) in terminals {
             for &field in groups.get(structure)? {
                 let path = std::slice::from_ref(field);
-                if let Some(output) = returning.as_ref().filter(|output| &output.field == field && terminal == &output.source) {
+                if let Some(record) = returning_record.as_ref().filter(|record|
+                    terminal == &record.owner && record.fields.contains(field))
+                {
+                    roots.push(Probe::Before(record.read, terminal, path));
+                    transfers.insert(record.moved);
+                } else if let Some(output) = returning.as_ref().filter(|output| &output.field == field && terminal == &output.source) {
                     if !output.checked_reference {
                         roots.push(Probe::Before(output.read, &output.owner, &[]));
                         transfers.insert(output.moved);
@@ -2651,7 +2694,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut carrier_flow = IndexedCarrierFlow::default();
         let (retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children, branch_children,
             absent_join_points, explicit_roots, conditional_root_releases) = self.verify_closed_owner_flow(&transitions, exit, &releases, &indexed_plain_releases, &borrows, &indexed_loans, (&index_release_at, &indexed_releases),
-                (&root_release_at, &mut indexed_root_releases), returning.as_ref(), tree_output.as_ref(), checked_indexed_alternatives.as_ref(), &indexed_branch_exits, &branch_roots, &scoped_inventory, &local_accesses, &mut carrier_flow)?;
+                (&root_release_at, &mut indexed_root_releases), returning.as_ref(), returning_record.as_ref(), tree_output.as_ref(), checked_indexed_alternatives.as_ref(), &indexed_branch_exits, &branch_roots, &scoped_inventory, &local_accesses, &mut carrier_flow)?;
         // These are compile-time inventory keys for mutually exclusive
         // physical roots, never an authority to use a second lexical owner.
         let mut subtree_choices = BTreeMap::<ReferenceBindingId, ReferenceBindingId>::new();
@@ -2915,10 +2958,11 @@ impl<'a> ProjectedExtents<'a> {
                         && !point_of_exact_move(self.cfg, point.id).is_some_and(|moved| exact_detaches.contains(&moved))
                     { return None; },
                 K::ReturnOutput { .. } if returning.as_ref().is_some_and(|result| result.output == point.id) => {},
+                K::ReturnOutput { .. } if returning_record.as_ref().is_some_and(|result| result.output == point.id) => {},
                 K::ReturnOutput { .. } if tree_output.as_ref().is_some_and(|result| result.output == point.id) => {},
                 K::ReturnOutput { .. } if checked_indexed_alternatives.as_ref().is_some_and(|result| result.output == point.id) => {},
                 K::ReturnOutput { .. } if plain_scalar_tail.is_some_and(|(output, _)| output == point.id) => {},
-                K::Return if (returning.is_some() || tree_output.is_some() || checked_indexed_alternatives.is_some() || plain_scalar_tail.is_some()) && point.successors.is_empty() => {},
+                K::Return if (returning.is_some() || returning_record.is_some() || tree_output.is_some() || checked_indexed_alternatives.is_some() || plain_scalar_tail.is_some()) && point.successors.is_empty() => {},
                 K::Call { .. } | K::Borrow { .. } | K::Release { .. } | K::AssignThrough { .. } if typed_effects.contains(&point.id) => {},
                 K::Call { .. } | K::AssignThrough { .. } | K::MoveThrough { .. }
                 | K::DeferredMoveThrough { .. } | K::DeferredArrayElement { .. }
@@ -2943,7 +2987,7 @@ impl<'a> ProjectedExtents<'a> {
             indexed_root_release_points: root_release_at.into_keys().collect(), conditional_root_releases, conditional_children, branch_children, initially_absent_children, absent_child_joins,
             indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
             indexed_accesses: indexed_loans.reads, replacements, root_replacements, accesses, borrows,
-            elements: lanes.clone(), releases, returning, returning_tree, inline_tree_abi: None, forwarded_tree: None, forwarded_checked: BTreeSet::new(), forwarded_other_checked: BTreeSet::new(), checked_indexed_alternatives, received_trees: BTreeMap::new(), formal_trees: BTreeMap::new(), tree_handoffs: BTreeMap::new(), tree_handoff_inputs: BTreeSet::new(), conditional_handoff_inputs: BTreeMap::new(), received_block_releases: BTreeMap::new(), indexed_branch_releases, recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
+            elements: lanes.clone(), releases, returning, returning_record, returning_tree, inline_tree_abi: None, forwarded_tree: None, forwarded_checked: BTreeSet::new(), forwarded_other_checked: BTreeSet::new(), checked_indexed_alternatives, received_trees: BTreeMap::new(), formal_trees: BTreeMap::new(), tree_handoffs: BTreeMap::new(), tree_handoff_inputs: BTreeSet::new(), conditional_handoff_inputs: BTreeMap::new(), received_block_releases: BTreeMap::new(), indexed_branch_releases, recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
     }
 
     fn verify_closed_owner_flow<'b>(
@@ -2955,6 +2999,7 @@ impl<'a> ProjectedExtents<'a> {
         indexed_releases: (&'b BTreeMap<CfgPointId, usize>, &'b HashMap<usize, EmittableIndexedOwnerRelease>),
         root_releases: (&BTreeMap<CfgPointId, usize>, &mut HashMap<usize, EmittableIndexedRootRelease>),
         returning: Option<&'b EmittableProjectedReturn>,
+        returning_record: Option<&'b EmittableProjectedRecordReturn>,
         tree_output: Option<&'b IndexedTreeOutput>,
         checked_indexed_alternatives: Option<&'b CheckedIndexedAlternatives>,
         indexed_branch_exits: &'b BTreeMap<CfgPointId, Vec<&'b ReferenceBindingId>>,
@@ -3193,6 +3238,18 @@ impl<'a> ProjectedExtents<'a> {
                 if *state != IndexedChildPresence::Live { return None; }
                 *state = IndexedChildPresence::Released;
                 conditional_children.insert((parent.clone(), backing.row.clone(), backing.field.clone()), IndexedChildPresence::Conditional);
+                live.transferred_result = true;
+            }
+            if let Some(record) = returning_record.filter(|record| record.moved == point.id) {
+                if !live.loans.is_empty() || !live.pending.is_empty() || live.transferred_result
+                    || !live.indexed_loans.is_empty()
+                { return None; }
+                for field in &record.fields {
+                    let key = (&record.owner, Some(field));
+                    if live.carried.contains_key(&key) || live.vacant.contains_key(&key)
+                        || !live.owners.remove(&key)
+                    { return None; }
+                }
                 live.transferred_result = true;
             }
             if let Some(result) = returning.filter(|result| result.moved == point.id) {
@@ -3562,7 +3619,7 @@ impl<'a> ProjectedExtents<'a> {
                     }
                 }
                 if point.id == release {
-                    if (returning.is_some() || checked_indexed_alternatives.is_some()) && !live.transferred_result { return None; }
+                    if (returning.is_some() || returning_record.is_some() || checked_indexed_alternatives.is_some()) && !live.transferred_result { return None; }
                     if !live.loans.is_empty() || !live.indexed_loans.is_empty() { return None; }
                     let leaving = leaving?;
                     for (owner, former) in std::mem::take(&mut live.standalone) {

@@ -24355,3 +24355,30 @@ define i64 @wosy_indexed_move_row(i64 %rows, i64 %extent, i64 %i, i64 %value) {{
         }
     }
 }
+
+
+#[test]
+fn returned_owning_record_proves_the_exact_field_move_without_releasing_it() {
+    let source = SourceIdentity::new(
+        "project".into(), "workbench".into(), "src/record-return.w".into(), "r1".into(),
+    );
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let parsed = parse_source(source.clone(), include_str!("../../tests/fixtures/projected-owner-record-return.w"), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = crate::prepare_scalar_project_with_access(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+        let checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        let producer = prepared.project().modules[0].items.iter()
+            .position(|item| matches!(item, crate::ScalarItem::Function(function) if function.name == "make"))
+            .expect("declared producer");
+        let plan = checked.closed_projected_record_return(0, producer).expect("exact owning record transfer");
+        let returning = plan.returning_record.expect("resolved transferred lanes");
+        assert_eq!(returning.fields.len(), 1);
+        assert!(!plan.releases.iter().any(|(owner, field)|
+            *owner == returning.owner && returning.fields.contains(field)));
+    }
+}

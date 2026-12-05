@@ -1177,6 +1177,31 @@ impl<'a> ScalarBuildValidation<'a> {
         self.private_runtime_reads.projected.contains_key(&(module, item, arm))
     }
 
+    pub(crate) fn closed_projected_record_return(
+        &self, module: usize, item: usize,
+    ) -> Option<control::ClosedProjectedOwner> {
+        if !self.diagnostics.is_empty() || self.prepared.checked_access().is_none() {
+            return None;
+        }
+        let ScalarItem::Function(function) = self.prepared.project.modules.get(module)?.items.get(item)? else { return None; };
+        if function.body.unsafe_context || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty() {
+            return None;
+        }
+        let ScalarType::Callable { outputs, .. } = &function.signature else { return None; };
+        let [output] = outputs.outputs.as_slice() else { return None; };
+        let ScalarType::Struct(structure) = &output.ty else { return None; };
+        let facts = self.results.callable_point_facts(module, item, None)?;
+        let fields = facts.projected_array_inputs.values().flatten().map(|input| &input.field)
+            .chain(facts.projected_array_accesses.values().map(|access| &access.field));
+        let lanes = projected_field_lanes(&self.prepared.project, fields)?;
+        let sites = self.prepared.calls.function_body(module, item, None)?;
+        let mut outputs = sites.structure.blocks.get(sites.structure.root.0)?.final_outputs();
+        let output = outputs.next()?;
+        if output.output != 0 || outputs.next().is_some() { return None; }
+        self.results.projected_array_extents(module, item, None)?
+            .closed_owning_record_return(&lanes, output.expression, structure)
+    }
+
     pub(crate) fn closed_projected_owner(
         &self, module: usize, item: usize, arm: Option<usize>, nodes: &control::CallableBodyCallNodes<'_>,
     ) -> Option<control::ClosedProjectedOwner> {
