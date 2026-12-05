@@ -9098,9 +9098,14 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 || matches!(edge, OccurrenceEdge::AssignmentRhs { output: 0, .. }));
         #[cfg(all(test, not(feature = "internal-checker")))]
         let prepare_initializer_bool_binding = false;
+        #[cfg(feature = "internal-checker")]
+        let prepare_initializer_bool_argument = matches!(self.mode, WalkMode::ModuleInitialization { .. })
+            && matches!(edge, OccurrenceEdge::CallArgument(_));
+        #[cfg(all(test, not(feature = "internal-checker")))]
+        let prepare_initializer_bool_argument = false;
         #[cfg(any(test, feature = "internal-checker"))]
         if self.occurrence_typing.checker_directives_enabled()
-            && (matches!(edge, OccurrenceEdge::Condition) || prepare_initializer_bool_binding)
+            && (matches!(edge, OccurrenceEdge::Condition) || prepare_initializer_bool_binding || prepare_initializer_bool_argument)
             && self.structure.checked_types.expressions.get(&ordinal) == Some(&ScalarType::Bool)
         {
             if matches!(self.mode, WalkMode::ModuleInitialization { .. }) {

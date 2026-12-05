@@ -2316,7 +2316,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 } else { None }
             } else { None };
             #[cfg(feature = "internal-checker")]
-            let prepared_binding_arguments = prepare_projected_startup_call_integers(
+            let prepared_binding_arguments = prepare_projected_startup_call_arguments(
                 topology, outputs.primary, storage,
                 Some(QualifiedStartupReads { aliases: &frame.completed_qualifiers, storage: projected_storage, live: Some(&binding_live) }),
                 COLLECT && actual.permits_authored_startup_scalars(),
@@ -3537,13 +3537,22 @@ enum InitializerStep {
 }
 
 #[cfg(feature = "internal-checker")]
-fn prepare_projected_startup_call_integers<'a>(
+fn prepare_projected_startup_call_arguments<'a>(
     topology: &'a ModuleInitializationTopology, expression: OccurrenceOrdinal,
     storage: &HashMap<ByteSpan, InitializerValue<'_>>, reads: Option<QualifiedStartupReads<'_,'_>>,
     allow_authored_startup: bool,
 ) -> Result<HashMap<OccurrenceOrdinal, (&'a ScalarType, BigInt)>, ProjectCheck> {
     let structure = &topology.structure;
+    use super::checker_directive::{InitializerFloatOperand as Float, InitializerLogic as Logic};
     use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent};
+    let qualified_atom = |predicate: &InitializerPredicate| match predicate {
+        InitializerPredicate::QualifiedBoolean(_) => true,
+        InitializerPredicate::IntegerComparison { operands, .. } =>
+            operands.iter().any(|value| matches!(value, InitializerIntegerOperand::Qualified(_))),
+        InitializerPredicate::FloatComparison { operands, .. } =>
+            operands.iter().any(|value| matches!(value, Float::Qualified(_))),
+        _ => false,
+    };
     let mut arguments = HashMap::new();
     if allow_authored_startup {
         if let Some(signature) = topology.checked_call_signatures.get(&expression) {
@@ -3551,12 +3560,28 @@ fn prepare_projected_startup_call_integers<'a>(
                 let Some(OccurrenceNode::Expression(argument)) = structure.edges.get(&(
                     OccurrenceParent::Expression(expression), OccurrenceEdge::CallArgument(slot),
                 )) else { continue; };
-                let Some(tape) = structure.checker_initializer_integer_tapes.get(argument) else { continue; };
-                if !is_integer_type(ty) || structure.checked_types.expressions.get(argument) != Some(ty) {
-                    return Err(ProjectCheck::MissingRootOccurrences);
-                }
-                let value = evaluate_startup_integer_expression(tape, storage, reads)
-                    .ok_or(ProjectCheck::Unsupported)?;
+                let value = if let Some(tape) = structure.checker_initializer_integer_tapes.get(argument) {
+                    if !is_integer_type(ty) || structure.checked_types.expressions.get(argument) != Some(ty) {
+                        return Err(ProjectCheck::MissingRootOccurrences);
+                    }
+                    evaluate_startup_integer_expression(tape, storage, reads)
+                } else if *ty == ScalarType::Bool {
+                    let Some(predicate) = topology.initializer_predicates.get(argument) else { continue; };
+                    let qualified = match predicate {
+                        InitializerPredicate::Logic(nodes) =>
+                            nodes.iter().all(|node| matches!(node, Logic::Atom(_) | Logic::And(..) | Logic::Or(..) | Logic::Not(_)))
+                                && nodes.iter().any(|node| matches!(node, Logic::Atom(atom) if qualified_atom(atom))),
+                        _ => qualified_atom(predicate),
+                    };
+                    if !qualified { continue; }
+                    if structure.checked_types.expressions.get(argument) != Some(ty) {
+                        return Err(ProjectCheck::MissingRootOccurrences);
+                    }
+                    evaluate_initializer_predicate(predicate, storage, true, reads)
+                        .map(|value| BigInt::from(u8::from(value)))
+                } else {
+                    continue;
+                }.ok_or(ProjectCheck::Unsupported)?;
                 arguments.insert(*argument, (ty, value));
             }
         }
@@ -3764,7 +3789,7 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
         }))
     } else { None };
     #[cfg(feature = "internal-checker")]
-    let prepared_arguments = prepare_projected_startup_call_integers(
+    let prepared_arguments = prepare_projected_startup_call_arguments(
         topology, expression, storage, reads, allow_authored_startup,
     )?;
     // Argument evaluation precedes execution of the call, which may mutate an
@@ -3998,7 +4023,7 @@ fn selected_startup_scalar<'a>(
                     return initialized_exact_scalar_value(value,expected).map(Some).ok_or(ProjectCheck::Unsupported);
                 }
             }
-            let arguments = prepare_projected_startup_call_integers(
+            let arguments = prepare_projected_startup_call_arguments(
                 topology, occurrence, storage, reads, actual.permits_authored_startup_scalars(),
             )?;
             if let Some(reads)=reads {reads.invalidate_after_unprojected_call();}
@@ -5312,7 +5337,7 @@ fn run_actual_initializer_logic(
             || topology.structure.checked_types.expressions.get(&at)!=Some(&ScalarType::Bool)
         { return Err(ProjectCheck::MissingRootOccurrences); }
         called=true;
-        let arguments=prepare_projected_startup_call_integers(
+        let arguments=prepare_projected_startup_call_arguments(
             topology, at, storage, reads, actual.permits_authored_startup_scalars(),
         )?;
         if let Some(reads)=reads {reads.invalidate_after_unprojected_call();}
