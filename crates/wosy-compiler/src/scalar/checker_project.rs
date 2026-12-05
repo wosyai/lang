@@ -5479,7 +5479,7 @@ fn split_symbolic_initializer_integer<'a>(
     for (symbolic, exact, relation) in [(left, right, *relation), (right, left, relation.reversed())] {
         if let Storage(binding) = symbolic {
             if let Some(InitializerValue::SymbolicInteger { ty, view }) = storage.get(binding) {
-                let boundary=startup_integer_operand(exact,storage,reads)?;
+                let boundary=startup_integer_operand(exact,storage,reads,None)?;
                 let (accepted, witness) = view.partition(relation,boundary.as_ref())?;
                 return Some(SymbolicInitializerSplit { binding: *binding, ty, view, accepted, witness });
             }
