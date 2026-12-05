@@ -8785,9 +8785,12 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 ScalarExpression::Binary { left,right,.. } =>
                     pending.extend([(expression,true),(right.as_ref(),false),(left.as_ref(),false)]),
                 ScalarExpression::Name { name,.. } => {
-                    let InitializationStorage::Module(span) = initializer_storage(name,names,source,declarations)?
-                        else { return None; };
-                    tape.push(Step::Operand(ty.clone(),Operand::Storage(span)));
+                    let storage = initializer_storage(name,names,source,declarations)?;
+                    let operand = match storage {
+                        InitializationStorage::Module(span) => Operand::Storage(span),
+                        InitializationStorage::Lexical(local) => Operand::Lexical(local),
+                    };
+                    tape.push(Step::Operand(ty.clone(),operand));
                 }
                 ScalarExpression::Member { .. } => {
                     let slot=self.checked_qualified_initializer_slot(expression)?;
@@ -8893,6 +8896,12 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             #[cfg(feature = "internal-checker")]
             if let Some(slot)=self.checked_qualified_initializer_slot(expression).filter(|slot|is_integer_type(&slot.ty)) {
                 return Some(InitializerIntegerOperand::Qualified(slot));
+            }
+            #[cfg(feature = "internal-checker")]
+            if let ScalarExpression::Name {name,..}=expression {
+                if let Some(InitializationStorage::Lexical(local))=initializer_storage(name,names,source,declarations) {
+                    return Some(InitializerIntegerOperand::Lexical(local));
+                }
             }
             storage(expression).map(InitializerIntegerOperand::Storage)
         };

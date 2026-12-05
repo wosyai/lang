@@ -4732,15 +4732,15 @@ enum PassiveLiteral<'a> {
 fn prepared_closed_float_initializer(
     syntax:&ScalarExpression,root:OccurrenceOrdinal,structure:&super::reference::OccurrenceStructure,ty:&ScalarType,
 )->Option<(ranked_float::Atom,usize)> {
-    prepared_float_initializer(syntax,root,structure,ty,None,|_,_|None,|_|None,|_|None,|_,_,_|None,|_,_|None)
+    prepared_float_initializer(syntax,root,structure,ty,None,|_,_|None,|_|None,|_|None,|_,_,_|None,|_,_,_|None)
 }
 
 #[cfg(feature = "internal-checker")]
 type StartupLexicalValues = HashMap<(ByteSpan, ByteSpan), StartupLexicalValue>;
 
 #[cfg(feature = "internal-checker")]
-#[derive(Clone, Copy)]
-enum StartupLexicalValue { Float(ranked_float::Atom), Boolean(bool) }
+#[derive(Clone)]
+enum StartupLexicalValue { Float(ranked_float::Atom), Boolean(bool), Integer(ScalarType, BigInt) }
 
 #[cfg(feature = "internal-checker")]
 fn prepared_float_initializer(
@@ -4750,7 +4750,7 @@ fn prepared_float_initializer(
     lexical:impl Fn(OccurrenceOrdinal)->Option<(ByteSpan,ByteSpan)>,
     assigned_lexical:impl Fn(OccurrenceOrdinal)->Option<(ByteSpan,ByteSpan)>,
     select:impl Fn(OccurrenceOrdinal,OccurrenceOrdinal,&StartupLexicalValues)->Option<(super::reference::BlockOrdinal,bool)>,
-    evaluate_bool:impl Fn(OccurrenceOrdinal,&StartupLexicalValues)->Option<bool>,
+    evaluate_scalar:impl Fn(OccurrenceOrdinal,&ScalarType,&StartupLexicalValues)->Option<StartupLexicalValue>,
 )->Option<(ranked_float::Atom,usize)> {
     use super::checker_flow::projected_f32::ExactF32;
     use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent};
@@ -4770,14 +4770,14 @@ fn prepared_float_initializer(
         match task {
             Task::Visit(syntax,at)=>{
                 let actual=structure.checked_types.expressions.get(&at)?;
-                if actual==&ScalarType::Bool {
-                    values.push(StartupLexicalValue::Boolean(evaluate_bool(at,&locals)?));
+                if actual==&ScalarType::Bool || is_integer_type(actual) {
+                    values.push(evaluate_scalar(at,actual,&locals)?);
                     continue;
                 }
                 if actual!=ty {return None;}
                 if let Some(atom)=ranked_float::Atom::literal(syntax,ty) {values.push(StartupLexicalValue::Float(atom));continue;}
                 if let Some(identity)=lexical(at) {
-                    values.push(*locals.get(&identity)?);
+                    values.push(locals.get(&identity)?.clone());
                     continue;
                 }
                 if let Some((atom,steps))=read(syntax,at) {
@@ -4820,7 +4820,7 @@ fn prepared_float_initializer(
                                     for (position,receiver) in receivers.iter().enumerate() {
                                         let span=if position==0 {authored.name_span}
                                             else {authored.receivers.get(position)?.name_span};
-                                        if receiver.position!=position || (receiver.ty!=*ty && receiver.ty!=ScalarType::Bool)
+                                        if receiver.position!=position || (receiver.ty!=*ty && receiver.ty!=ScalarType::Bool && !is_integer_type(&receiver.ty))
                                             || receiver.contextual_storage.is_some() || receiver.span!=span {return None;}
                                         let ordinal=if position==0 {outputs.primary} else {
                                             let super::control::BindingOutput::Evaluate {position:slot,expression}=
@@ -4854,7 +4854,7 @@ fn prepared_float_initializer(
                                         if !matches!(target.place,super::ScalarPlace::Name {..})
                                             || destination.position!=position || evaluation.position!=position
                                             || destination.target_span!=target.target_span
-                                            || !matches!(&destination.replacement,AssignmentReplacement::Resolved(t) if t==ty || *t==ScalarType::Bool)
+                                            || !matches!(&destination.replacement,AssignmentReplacement::Resolved(t) if t==ty || *t==ScalarType::Bool || is_integer_type(t))
                                         {return None;}
                                         identities.push(assigned_lexical(destination.destination)?);
                                         statements.push(Task::Visit(&authored.values[position],evaluation.expression));
@@ -4970,8 +4970,15 @@ fn initialized_float_expression(
         if *condition!=test || *resume!=at {return None;}
         let accepted=evaluate_initializer_predicate_in_scope(topology.initializer_predicates.get(&test)?,storage,true,Some(reads),Some(locals))?;
         Some((if accepted {*then_block} else {*else_block},accepted))
-    }, |at,locals| {
-        evaluate_initializer_predicate_in_scope(topology.initializer_predicates.get(&at)?,storage,true,Some(reads),Some(locals))
+    }, |at,ty,locals| {
+        if ty == &ScalarType::Bool {
+            let predicate=topology.initializer_predicates.get(&at)?;
+            return evaluate_initializer_predicate_in_scope(predicate,storage,true,Some(reads),Some(locals))
+                .map(StartupLexicalValue::Boolean);
+        }
+        let tape=topology.structure.checker_initializer_integer_tapes.get(&at)?;
+        let value=evaluate_startup_integer_expression_in_scope(tape,storage,Some(reads),Some(locals))?;
+        Some(StartupLexicalValue::Integer(ty.clone(),value))
     })
 }
 
@@ -5693,6 +5700,14 @@ fn evaluate_startup_integer_expression(
     tape: &[super::checker_directive::StartupIntegerStep], storage: &HashMap<ByteSpan, InitializerValue<'_>>,
     reads:Option<QualifiedStartupReads<'_,'_>>,
 ) -> Option<BigInt> {
+    evaluate_startup_integer_expression_in_scope(tape,storage,reads,None)
+}
+
+#[cfg(feature = "internal-checker")]
+fn evaluate_startup_integer_expression_in_scope(
+    tape: &[super::checker_directive::StartupIntegerStep], storage: &HashMap<ByteSpan, InitializerValue<'_>>,
+    reads:Option<QualifiedStartupReads<'_,'_>>, locals:Option<&StartupLexicalValues>,
+) -> Option<BigInt> {
     use super::checker_directive::{StartupIntegerOperand as Operand,StartupIntegerStep as Step};
     let mut values = Vec::new();
     for step in tape {
@@ -5702,6 +5717,12 @@ fn evaluate_startup_integer_expression(
                 let InitializerValue::Integer { ty: actual,value } = storage.get(span)? else { return None; };
                 if *actual != ty { return None; }
                 values.push(value.as_ref().clone());
+            }
+            Step::Operand(ty,Operand::Lexical(local)) => {
+                let StartupLexicalValue::Integer(actual,value)=locals?.get(&(local.block_span,local.declaration_span))?
+                    else {return None;};
+                if actual!=ty { return None; }
+                values.push(value.clone());
             }
             Step::Operand(ty,Operand::Qualified(slot)) => {
                 let ObservedExactValue::Integer(actual,value)=reads?.observed(slot)? else {return None;};
@@ -5721,11 +5742,17 @@ fn evaluate_startup_integer_expression(
 fn startup_integer_operand<'a>(
     operand:&'a InitializerIntegerOperand,storage:&'a HashMap<ByteSpan,InitializerValue<'_>>,
     #[cfg(feature = "internal-checker")] reads:Option<QualifiedStartupReads<'_,'_>>,
+    #[cfg(feature = "internal-checker")] locals:Option<&'a StartupLexicalValues>,
 )->Option<Cow<'a,BigInt>> {
     match operand {
         InitializerIntegerOperand::Literal(value)=>Some(Cow::Borrowed(value)),
         InitializerIntegerOperand::Storage(span)=>match storage.get(span)? {
             InitializerValue::Integer {value,..}=>Some(Cow::Borrowed(value.as_ref())),
+            _=>None,
+        },
+        #[cfg(feature = "internal-checker")]
+        InitializerIntegerOperand::Lexical(local)=>match locals?.get(&(local.block_span,local.declaration_span))? {
+            StartupLexicalValue::Integer(_,value)=>Some(Cow::Borrowed(value)),
             _=>None,
         },
         #[cfg(feature = "internal-checker")]
@@ -5798,8 +5825,8 @@ fn evaluate_initializer_predicate_in_scope(
         }
         InitializerPredicate::IntegerComparison { relation, operands } => {
             let [left,right]=operands.as_ref();
-            let left=startup_integer_operand(left,storage,#[cfg(feature = "internal-checker")] reads)?;
-            let right=startup_integer_operand(right,storage,#[cfg(feature = "internal-checker")] reads)?;
+            let left=startup_integer_operand(left,storage,#[cfg(feature = "internal-checker")] reads,#[cfg(feature = "internal-checker")] locals)?;
+            let right=startup_integer_operand(right,storage,#[cfg(feature = "internal-checker")] reads,#[cfg(feature = "internal-checker")] locals)?;
             Some(relation.accepts(left.as_ref().cmp(right.as_ref())))
         }
     }

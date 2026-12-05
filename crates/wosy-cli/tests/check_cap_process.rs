@@ -6555,3 +6555,11 @@ fn startup_boolean_lexical_swap_preserves_previous_values_and_short_circuits() {
          f64 q=if (first && !second) { -2.0 } else { 2.0 }; f64 r=0.0;",
     );
 }
+
+#[test]
+fn startup_integer_lexical_expression_selects_float_arm() {
+    check_startup_selected_lexical_pair(
+        "i32 count=2; i32 next=count+1; count,next=next,count; \
+         f64 q=if (count>next && seed>0.0) { -2.0 } else { 2.0 }; f64 r=0.0;",
+    );
+}

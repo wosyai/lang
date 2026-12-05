@@ -92,6 +92,8 @@ pub(super) enum StartupIntegerStep {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum InitializerIntegerOperand {
     Storage(ByteSpan),
+    #[cfg(feature = "internal-checker")]
+    Lexical(super::control::InitializationLocal),
     Literal(BigInt),
     #[cfg(feature = "internal-checker")]
     Qualified(QualifiedInitializerSlot),
@@ -101,6 +103,7 @@ pub(super) enum InitializerIntegerOperand {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum StartupIntegerOperand {
     Storage(ByteSpan),
+    Lexical(super::control::InitializationLocal),
     Literal(BigInt),
     Qualified(QualifiedInitializerSlot),
 }
