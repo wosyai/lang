@@ -648,6 +648,18 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             Err("string literal requires an expected std.utf8 type".to_owned())
         }
         ScalarExpression::Unary {
+            operator: crate::scalar::UnaryOperator::Negate, operand, ..
+        } if state.prepared_render && matches!(operand.as_ref(), ScalarExpression::Integer { .. })
+            && state.body_call_nodes.is_some() =>
+        {
+            let nodes = state.body_call_nodes.expect("prepared body occurrence table");
+            let ty = nodes.checked_expression_type(expression).filter(|ty| is_signed_integer_type(ty))
+                .ok_or_else(|| "missing checked signed integer negation type".to_owned())?;
+            emit_contextual_numeric(
+                context, state, expression, ty, ExpressionPath::Project { module, modules },
+            )
+        }
+        ScalarExpression::Unary {
             operator, operand, ..
         } => {
             let value = take_basic(emit_project_expression(
