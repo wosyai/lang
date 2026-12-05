@@ -7258,6 +7258,20 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 wosy_syntax::SourceSpan::new(parent.source.clone(), outer_range),
                 wosy_syntax::SourceSpan::new(parent.source.clone(), inner_range), values.clone()));
             Some(values)
+        } else if ACTUAL_STARTUP && !NAMED && parent.pure_unit_entry.is_some()
+            && parent.source == &owner.source && matches!(effect,ExactCallEffect::Unit(_))
+            && pure_exact_unit_body(body)
+            && signature.parameters.iter().enumerate().any(|(slot,_)| {
+                use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent};
+                matches!(caller.structure.edges.get(&(OccurrenceParent::Expression(call),OccurrenceEdge::CallArgument(slot))),
+                    Some(OccurrenceNode::Expression(at)) if caller.structure.prepared_exact_integer_binary(*at).is_some()
+                        || super::checker_flow::exact_numeric_conversion(caller,*at).is_some())
+            })
+        {
+            // Evaluate the original typed argument expressions in the current
+            // exact row, using the same machine integer tape as checked locals.
+            Some(parent.cursor.exact_integer_call_tuple(caller,call,&signature.parameters)
+                .ok_or(ProjectCheck::Unsupported)?)
         } else { None };
         #[cfg(not(feature = "internal-checker"))]
         let wide_values: Option<Vec<BigInt>> = None;

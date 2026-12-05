@@ -12585,6 +12585,20 @@ impl<'a> ExactCallCursor<'a> {
         }
     }
 
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn exact_integer_call_tuple(
+        &self, calls: &FunctionCallSites, site: OccurrenceOrdinal, parameters: &[ScalarType],
+    ) -> Option<Vec<BigInt>> {
+        let [row] = self.block.path.0.as_slice() else { return None; };
+        let mut stack=Vec::new();
+        parameters.iter().enumerate().map(|(slot,ty)| {
+            let (argument,resolved_ty)=checked_scalar_call_argument_at(&calls.structure,site,slot,false,false)?;
+            if ty!=resolved_ty { return None; }
+            let tape=exact_integer_tree(calls,&self.roots,argument,resolved_ty)?;
+            run_exact_integer_tree(&tape,row,&mut stack)
+        }).collect()
+    }
+
     pub(super) fn arguments<'borrow>(
         &'borrow mut self, calls: &'borrow FunctionCallSites, call: OccurrenceOrdinal, parameters: usize,
         collect: bool, project: bool, project_pair: bool, project_independent: bool, allow_bool: bool,
