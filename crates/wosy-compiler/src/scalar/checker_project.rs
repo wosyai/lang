@@ -14857,11 +14857,15 @@ fn plan_closed_authored_roots(
                 mandatory_startup_scalars.push((module,item));
                 continue;
             }
-            if allow_startup_scalars && pure_exact_unit_graph(project,calls,(module,item)).is_some() {
-                // The cyclic graph still has to pass the exact startup cursor.
-                // Keep its authored root in order: an unvisited or independently
-                // entered declaration still needs symbolic analysis if the
-                // reporting budget remains. Static membership is not a proof.
+            let retain_for_actual_order = allow_startup_scalars
+                && (pure_exact_unit_graph(project,calls,(module,item)).is_some()
+                    || closed_actual_unit_with_scalar_history_frame(body));
+            if retain_for_actual_order {
+                // Retain exact Unit history roots in declared order even when
+                // their bound scalar calls preclude a finite symbolic history
+                // before execution. The actual cursor must prove reached work;
+                // unvisited or independent declarations still need symbolic
+                // analysis if the reporting budget remains.
                 callable_roots.push((module,item));
                 continue;
             }
