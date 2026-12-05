@@ -28,3 +28,11 @@ exit = 1
 stdout = "expected/empty"
 stderr = "expected/empty"
 exact = true
+
+[[assert]]
+source = "project/src/ordinary_owning_record.w"
+command = ["wosy", "run", "app"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
