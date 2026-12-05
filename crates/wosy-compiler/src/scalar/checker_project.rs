@@ -2250,7 +2250,8 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
             #[cfg(feature = "internal-checker")]
             let prepared_selected_value=passive_receiver.is_some_and(|receiver|
                 matches!(&binding.value,ScalarExpression::If { .. })
-                    && (receiver.ty==ScalarType::Bool || is_integer_type(&receiver.ty)))
+                    && (matches!(receiver.ty,ScalarType::Bool|ScalarType::F32|ScalarType::F64)
+                        || is_integer_type(&receiver.ty)))
                 && actual.permits_authored_startup_scalars();
             #[cfg(feature = "internal-checker")]
             let (passive_boolean, boolean_called) = if let Some(ObservedExactValue::Boolean(value)) = qualified_scalar {
@@ -2458,8 +2459,8 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     if COLLECT && actual.observer.enables_character_initializers() =>
                     InitializerValue::Character(BigInt::from(u32::from(*value))),
                 #[cfg(feature = "internal-checker")]
-                (ty, expression @ ScalarExpression::If { .. }) if (*ty == ScalarType::Bool || is_integer_type(ty))
-                    && COLLECT && actual.permits_authored_startup_scalars() =>
+                (ty, expression @ ScalarExpression::If { .. }) if (matches!(ty,ScalarType::Bool|ScalarType::F32|ScalarType::F64)
+                    || is_integer_type(ty)) && COLLECT && actual.permits_authored_startup_scalars() =>
                 {
                     let Some(value) = selected_startup_scalar(
                         topology, actual, source, expression, outputs.primary, ty, storage, failures, visits,
@@ -3893,6 +3894,10 @@ fn selected_startup_scalar<'a>(
                 InitializerValue::Boolean(value) if *expected == ScalarType::Bool => InitializerValue::Boolean(*value),
                 InitializerValue::Integer { ty, value } if *ty == expected =>
                     InitializerValue::Integer { ty: expected, value: Cow::Owned(value.as_ref().clone()) },
+                InitializerValue::PassiveFloat { _atom:ranked_float::Atom::Single(bits) } if *expected==ScalarType::F32 =>
+                    InitializerValue::PassiveFloat { _atom:ranked_float::Atom::Single(*bits) },
+                InitializerValue::PassiveFloat { _atom:ranked_float::Atom::Double(bits) } if *expected==ScalarType::F64 =>
+                    InitializerValue::PassiveFloat { _atom:ranked_float::Atom::Double(*bits) },
                 _ => return Err(ProjectCheck::Unsupported),
             }
         }
@@ -3904,8 +3909,19 @@ fn selected_startup_scalar<'a>(
             match value {
                 ObservedExactValue::Boolean(value)=>InitializerValue::Boolean(value),
                 ObservedExactValue::Integer(_,value)=>InitializerValue::Integer {ty:expected,value:Cow::Owned(value)},
+                ObservedExactValue::F32(value)=>InitializerValue::PassiveFloat { _atom:ranked_float::Atom::Single(value.0) },
+                ObservedExactValue::F64(value)=>InitializerValue::PassiveFloat { _atom:ranked_float::Atom::Double(value) },
                 _=>return Err(ProjectCheck::Unsupported),
             }
+        }
+        syntax if matches!(expected,ScalarType::F32|ScalarType::F64)
+            && !matches!(syntax,ScalarExpression::Call { .. }) => {
+            let (atom,work)=prepared_closed_float_initializer(syntax,occurrence,&topology.structure,expected)
+                .ok_or(ProjectCheck::Unsupported)?;
+            let effects=failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?;
+            super::checker_flow::charge_call_work(&mut effects.passive_literal_work,work)
+                .ok_or(ProjectCheck::Unsupported)?;
+            InitializerValue::PassiveFloat { _atom:atom }
         }
         ScalarExpression::Call { .. } => {
             if let Some(reads)=reads {reads.invalidate_after_unprojected_call();}
