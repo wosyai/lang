@@ -6571,3 +6571,12 @@ fn startup_integer_expression_in_condition_selects_float_arm() {
          f64 q=if (count+1==next && seed>0.0) { -2.0 } else { 2.0 }; f64 r=0.0;",
     );
 }
+
+#[test]
+fn startup_nested_arm_retains_typed_updates_to_its_parent_binding() {
+    check_startup_selected_lexical_pair(
+        "i32 marker=2; \
+         f64 q=if (seed>0.0) { marker=5; -2.0 } else { marker=3; 2.0 }; \
+         f64 r=if (marker==5) { 0.0 } else { -4.0 };",
+    );
+}
