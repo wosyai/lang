@@ -10308,8 +10308,10 @@ fn closed_aggregates<'a>(
             if demanded { return Err(invalid()); }
             continue;
         };
-        let projected_index = projected_index && !projected_returns.is_empty()
-            && arms.iter().all(|(target, _)| projected_returns.contains_key(target));
+        // A typed index at the exact receiver needs the returned extent
+        // regardless of whether the producer detached a field or allocated
+        // its own array. The cohort below must still prove every producer
+        // and every call before selecting a descriptor ABI.
         if demanded || projected_index {
             ordinary_array_receivers.insert((caller, root.0), (receiver, paths));
             pending.extend(arms.into_iter().map(|(target, site)| (target, site, None)));
