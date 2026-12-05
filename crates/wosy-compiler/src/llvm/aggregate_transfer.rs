@@ -1883,12 +1883,27 @@ pub(super) fn emit_initializer_binding<'ctx, 'module>(
     Ok(true)
 }
 
-pub(super) fn requires_scoped_function_emission(plan: Option<&ClosedBody>) -> bool {
-    plan.is_some_and(|plan| plan.fixed_view_backing.is_some() || !plan.fixed_view_sinks.is_empty() || plan.fallible_allocation_leaf || plan.fallible_allocation_relay || !plan.inputs.is_empty() || plan.ordinary_result || !plan.ordinary_calls.is_empty()
+fn requires_nonordinary_scope(plan: &ClosedBody) -> bool {
+    plan.fixed_view_backing.is_some() || !plan.fixed_view_sinks.is_empty() || plan.fallible_allocation_leaf
+        || plan.fallible_allocation_relay || !plan.inputs.is_empty()
         || !plan.multi_receives.is_empty() || plan.multi_return_width() != 0
         || plan.array_descriptor_observer.is_some() || plan.private_runtime_exclusive_relay || plan.grouped_owning_extent.is_some() || plan.guarded_array_descriptor_producer_choice.is_some()
-        || matches!(plan.returning, Some(ClosedReturn::Structured { .. })))
+        || matches!(plan.returning, Some(ClosedReturn::Structured { .. }))
 }
+
+pub(super) fn requires_scoped_function_emission(plan: Option<&ClosedBody>) -> bool {
+    plan.is_some_and(|plan| requires_nonordinary_scope(plan) || plan.ordinary_result || !plan.ordinary_calls.is_empty())
+}
+
+pub(super) fn scope_composes_with_projected_record(plan: &ClosedBody) -> bool {
+    if requires_nonordinary_scope(plan) || plan.ordinary_result != plan.projected_record_return.is_some() {
+        return false;
+    }
+    let expected: BTreeSet<_> = plan.projected_record_receiver.iter()
+        .flat_map(|receiver| receiver.received_record_fields.values().map(|(_, call, _)| *call)).collect();
+    expected.iter().eq(plan.ordinary_calls.keys())
+}
+
 
 pub(super) fn extract_observing_array_formal<'ctx>(
     context: &'ctx Context,

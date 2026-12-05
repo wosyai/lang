@@ -412,7 +412,8 @@ pub(super) fn join_arms<'ctx>(
 // Two ownership emitters must never claim the same scope. A body with
 // pre-existing specialized transfer or retirement keeps its original route.
 pub(super) fn uses_ordinary_cleanup(plan: Option<&crate::scalar::ClosedBody>) -> bool {
-    !aggregate_transfer::requires_scoped_function_emission(plan)
+    (!aggregate_transfer::requires_scoped_function_emission(plan)
+        || plan.is_some_and(aggregate_transfer::scope_composes_with_projected_record))
         && plan.is_none_or(|plan| plan.literal_array.is_none() && plan.local_array_failure.is_none()
             && plan.releases.is_empty() && plan.input_releases.is_empty()
             && plan.checked_backing_producer.is_none()
