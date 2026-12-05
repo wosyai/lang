@@ -1698,8 +1698,11 @@ watch = ["watch.txt"]
     fs::write(root.join("watch.txt"), "fixed declared input").unwrap();
     fs::write(root.join("main.w"), r#"%%start
 u32(u32, u32) solve = fn(left, right) { comptime prepare { right ^ left } };
-u32 bypass = 37;
-u32 first = solve(7, bypass);
+u32(bool, u32, u32) choose = fn(select_path, left, right) {
+    if (select_path) { solve(left, right) } else { right }
+};
+u32 bypass = choose(false, 7, 37);
+u32 first = choose(true, 7, bypass);
 u32 repeated = solve(7, bypass);
 u32 different = solve(7, 13);
 %%end
