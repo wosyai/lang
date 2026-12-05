@@ -9040,7 +9040,11 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                     && matches!(output.code_value,super::checker_directive::CheckerCode::Literal(_))
                     && is_candidate_retained_requirement_predicate(condition,
                         predicate.is_none()
-                            || matches!(&predicate, Some(super::checker_flow::CheckerPredicate::Integer(_))),
+                            || matches!(&predicate, Some(super::checker_flow::CheckerPredicate::Integer(_)))
+                            // A literal Bool is still an evaluated operand. Preserve the
+                            // typed occurrence when its exact value is available in both
+                            // representations; runtime interpretation does not synthesize it.
+                            || matches!(condition, ScalarExpression::Boolean { .. }),
                         |name| {
                         let WalkMode::Callable(callable) = &self.mode else { return (false,false); };
                         match callable.target_resolver.plain_name(name, names) {
