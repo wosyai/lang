@@ -14,6 +14,8 @@ use wosy_syntax::{
     TypedComment,
 };
 
+mod semantic_pins;
+pub use semantic_pins::{SemanticPinIntent, SemanticPinKey, SemanticPinReflection};
 mod semantic_snapshot;
 pub use semantic_snapshot::StoredSemanticSnapshot;
 

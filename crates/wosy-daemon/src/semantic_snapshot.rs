@@ -785,6 +785,7 @@ impl SourceStore {
             return Err("semantic eviction crosses its selected scope".into());
         }
         let identity = id.identity();
+        if super::semantic_pins::is_retained(&tx, identity)? { return Ok(None); }
         let query = query_identity(&row.scope, row.compiler_image, row.checker_epoch, row.check_input)?;
         if tx.get_for_update(&key(SEMANTIC_QUERIES, query))?.is_none_or(|stored| stored.as_slice() != identity.0)
             || tx.get_for_update(&key(SEMANTIC_ROOTS, identity))?.is_none_or(|stored| stored.as_slice() != identity.0)
@@ -857,7 +858,7 @@ impl SourceStore {
     }
 }
 
-fn semantic_catalog_row(
+pub(super) fn semantic_catalog_row(
     tx: &Transaction, id: SemanticSnapshotRoot,
 ) -> Result<Option<(SemanticSnapshotScope, SemanticSnapshotChildren)>> {
     let identity = id.identity();

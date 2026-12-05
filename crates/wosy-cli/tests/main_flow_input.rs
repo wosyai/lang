@@ -1192,6 +1192,14 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
         // a warm request can resolve the already-held complete root.
         assert_eq!(selected_once.persist_semantic_snapshot(&mut client, &complete, limits,
             usize::MAX, true, Instant::from_std(deadline()), usize::MAX).await.unwrap(), Some(old));
+        use wosy_daemon::SemanticPinReflection;
+        let pin = client.retain_named_semantic_selection(selected_once.source(), "dev", "evidence").unwrap().unwrap();
+        assert_eq!(pin.snapshot, old.identity());
+        let mut wrong = pin.clone();
+        wrong.profile = "foreign".into();
+        assert!(store.reflect_semantic_pin(&wrong).await.is_err());
+        assert_eq!(store.reflect_semantic_pin(&pin).await.unwrap(), SemanticPinReflection::Durable);
+        assert_eq!(store.reflect_semantic_pin(&pin).await.unwrap(), SemanticPinReflection::Durable);
         let MainFlowInputPreparation::Ready(initial_input) = complete.prepare_input(selected.clone(),
             "dev".into(), None, deadline()).await.unwrap() else { panic!("historical input is verifiable"); };
         let report = serde_json::to_vec(&vec![initial_input.identity().hex(),
@@ -1251,6 +1259,16 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
         assert_eq!(historical.read_semantic_snapshot(newer).unwrap().unwrap().root, newer);
         fs::write(&cas, &report).unwrap();
         assert_eq!(historical.read_semantic_snapshot(old).unwrap().unwrap().root, old);
+        assert_eq!(historical.evict_inactive_owned_semantic_snapshot(&new, selected.root, old).await.unwrap(), None);
+        drop(client);
+        let mut reopened = self::client(root);
+        let released = reopened.release_named_semantic_selection("evidence", pin.generation).unwrap().unwrap();
+        assert!(!released.retained);
+        assert_eq!(historical.reflect_semantic_pin(&released).await.unwrap(), SemanticPinReflection::Durable);
+        assert_eq!(historical.reflect_semantic_pin(&pin).await.unwrap(), SemanticPinReflection::Superseded);
+        assert!(historical.evict_inactive_owned_semantic_snapshot(&new, selected.root, old).await.unwrap().is_some());
+        assert!(historical.read_semantic_snapshot(old).unwrap().is_none());
+        assert!(historical.read_semantic_snapshot(newer).unwrap().is_some());
         Arc::into_inner(historical).unwrap().close().await.unwrap();
         assert!(!root.join(".wosy/artifacts").exists());
     });

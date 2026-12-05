@@ -127,6 +127,66 @@ pub(super) fn release(tx: &Transaction<'_>, key: Key<'_>, expected: &Intent) -> 
     )? == 1)
 }
 
+#[cfg(target_os = "linux")]
+impl super::SqliteSourceState {
+    /// Name the exact current, already activated semantic selection. The
+    /// resulting durable local intent must be reflected after committing.
+    #[doc(hidden)]
+    pub fn retain_named_semantic_selection(
+        &mut self, source: &super::AcknowledgedSourceGeneration, profile: &str, name: &str,
+    ) -> Result<Option<wosy_daemon::SemanticPinIntent>> {
+        let selected = source.selection();
+        if self.project.to_str() != Some(&selected.project) { return Ok(None); }
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !source.matches(super::read_selection(&tx, &selected.target)?) { return Ok(None); }
+        let snapshot = tx.query_row(
+            "SELECT snapshot FROM selected_semantic_snapshots
+             WHERE target=?1 AND profile=?2 AND source=?3 AND generation=?4",
+            params![selected.target, profile, selected.root.0, source.generation()],
+            |row| row.get::<_, [u8;32]>(0),
+        ).optional()?;
+        let Some(snapshot) = snapshot else { return Ok(None); };
+        let pin = retain(&tx, Key::Named(name), Exact {
+            target: selected.target.clone(),
+            profile: profile.to_owned(),
+            source: selected.root,
+            source_generation: source.generation(),
+            snapshot: SemanticSnapshotRoot::from_identity(NodeId(snapshot)),
+        })?;
+        let reflection = named_reflection(selected.project.clone(), name, pin);
+        tx.commit()?;
+        Ok(Some(reflection))
+    }
+
+    /// The expected generation comes from an earlier exact local read; an
+    /// ABA transition to a later root cannot be released by an old command.
+    #[doc(hidden)]
+    pub fn release_named_semantic_selection(
+        &mut self, name: &str, expected_generation: i64,
+    ) -> Result<Option<wosy_daemon::SemanticPinIntent>> {
+        let project = self.project.to_str().ok_or("local project path is not UTF-8")?.to_owned();
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let key = Key::Named(name);
+        let Some(mut pin) = read(&tx, key)? else { return Ok(None); };
+        if pin.generation != expected_generation { return Ok(None); }
+        if pin.retained && !release(&tx, key, &pin)? { return Ok(None); }
+        pin.retained = false;
+        let reflection = named_reflection(project, name, pin);
+        tx.commit()?;
+        Ok(Some(reflection))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn named_reflection(project: String, name: &str, pin: Intent) -> wosy_daemon::SemanticPinIntent {
+    wosy_daemon::SemanticPinIntent {
+        key: wosy_daemon::SemanticPinKey::Named(name.to_owned()),
+        project, target: pin.exact.target, profile: pin.exact.profile,
+        source: pin.exact.source, source_generation: pin.exact.source_generation,
+        snapshot: pin.exact.snapshot.identity(), generation: pin.generation, retained: pin.retained,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
