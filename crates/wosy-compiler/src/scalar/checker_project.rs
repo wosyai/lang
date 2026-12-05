@@ -5980,7 +5980,9 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             };
             ACTUAL_STARTUP && Observer::EXACT_COMPLETED_NAMESPACE_SCALAR_RETURNS
                 && Observer::EXACT_INTEGER_CALL_CONTINUATIONS && scalar_leaf
-                && body.call_occurrences.is_empty() && body.allocation_length_calls.is_empty()
+                && (body.call_occurrences.is_empty()
+                    || (is_integer_type(expected) && closed_exact_integer_self_history(self.calls,body)))
+                && body.allocation_length_calls.is_empty()
                 && body.assignments.is_empty() && body.arms.is_empty()
                 && body.structure.checker_contextual_occurrences.is_empty()
         }
@@ -6629,7 +6631,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             && (closed_startup_qualified_scalar_wrapper(frame.body, frame.source)
                                 || (frame.plain_unit_frame && closed_actual_unit_with_scalar_history_frame(frame.body)))
                             && matches!(call, ExactCallEffect::Scalar { binding: Some(_), ty, .. } if is_integer_type(ty))
-                            && closed_startup_scalar_history(child.body)
+                            && (closed_startup_scalar_history(child.body)
+                                || closed_exact_integer_self_history(self.calls,child.body))
                             && matches!(child.body.boundary.parameters.as_slice(), [entry] if is_integer_type(&entry.ty))
                             && child.body.structure.checker_directives.is_empty()
                             && child.body.contextual_formal().is_none();
@@ -6652,7 +6655,11 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             trace.borrow_mut().charge_plain_history_frame(child.body).ok_or(ProjectCheck::Unsupported)?;
                             child.plain_unit_frame = true;
                         }
-                        if !(qualified_scalar || context_edge || cited_helper || wide_forward || plain_unit_edge || (rank_self && frame.source == child.source)) {
+                        let exact_self=trace.borrow().proof_free_scalar_initializers
+                            && frame.source==child.source && std::ptr::eq(frame.body,child.body)
+                            && closed_exact_integer_self_history(self.calls,frame.body);
+                        if !(qualified_scalar || exact_self || context_edge || cited_helper || wide_forward || plain_unit_edge
+                            || (rank_self && frame.source == child.source)) {
                             return Err(ProjectCheck::Unsupported);
                         }
                         trace.borrow_mut().append(failure_search::PathStep::Call(
@@ -6815,13 +6822,16 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                         }
                         let trace_state = trace.borrow();
                         let qualified_scalar = trace_state.proof_free_scalar_initializers && parent.source != completed.source;
+                        let exact_self = trace_state.proof_free_scalar_initializers
+                            && parent.source==completed.source && std::ptr::eq(parent.body,completed.body)
+                            && closed_exact_integer_self_history(self.calls,parent.body);
                         let cited_helper = NAMED && parent.source == completed.source
                             && self.enrolled_citation_helper(&trace_state, collection, parent.body, effect.occurrence(), target);
                         let eligible_return = if plain_unit_return {
                             matches!(&result, ActualCallResult::Unit)
                                 || (is_linked_access_source(completed.source) && matches!(&result, ActualCallResult::ProjectedUnit(_)))
                         } else {
-                            (qualified_scalar || cited_helper || trace_state.ranked_target == Some(target))
+                            (qualified_scalar || exact_self || cited_helper || trace_state.ranked_target == Some(target))
                                 && matches!(&result, ActualCallResult::Integer(_))
                         };
                         if !eligible_return {
@@ -7167,7 +7177,12 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         let traced_self = false;
         #[cfg(feature = "internal-checker")]
         if matches!(effect, ExactCallEffect::TailInteger { .. }) {
-            if collection.is_none() || (parent.source != &owner.source && forward_recipe.is_none()) || (self.active.contains(&target) && !traced_self) {
+            let ordinary_self=ACTUAL_STARTUP && !NAMED && Observer::REAL_INTEGER_TAIL_CALLS
+                && self.exact_self_reentry_allowed(expected,collection.is_some())
+                && parent.source==&owner.source && std::ptr::eq(caller,body)
+                && parent.entry.is_some() && closed_exact_integer_self_history(self.calls,body);
+            if collection.is_none() || (parent.source != &owner.source && forward_recipe.is_none())
+                || (self.active.contains(&target) && !traced_self && !ordinary_self) {
                 return Err(ProjectCheck::Unsupported);
             }
             if !ACTUAL_STARTUP {
@@ -15091,6 +15106,19 @@ pub struct PreparedStartupAuthoredCheck {
     mandatory_startup_scalars: Vec<PreparedCallable>,
     // Sealed authored occurrences, not executed startup roots.
     proven_joins: Vec<wosy_syntax::SourceSpan>,
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_exact_integer_self_history(calls: &ProjectCallSiteResults, body: &FunctionCallSites) -> bool {
+    body.checker_pure_calling_frame() && body.contextual_formal().is_none()
+        && body.structure.module_storage_uses.is_empty() && body.callable_escapes.is_empty()
+        && body.structure.blocks.iter().all(|block|!block.unsafe_context)
+        && matches!(body.boundary.parameters.as_slice(),[slot] if is_integer_type(&slot.ty))
+        && matches!(body.boundary.results.as_slice(),[slot] if is_integer_type(&slot.ty))
+        && !body.call_occurrences.is_empty()
+        && body.call_occurrences.iter().all(|site|body.self_tail_candidates.contains(&site.ordinal)
+            && body.structure.checker_direct_targets.get(&site.ordinal).is_some_and(|&(module,item)|
+                calls.function_body(module,item,None).is_some_and(|prepared|std::ptr::eq(prepared,body))))
 }
 
 #[cfg(feature = "internal-checker")]

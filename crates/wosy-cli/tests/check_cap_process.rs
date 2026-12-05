@@ -2207,14 +2207,17 @@ fn reached_qualified_scalar_result_keeps_its_original_unit_continuation() {
         visit(1);
         visit(2);
     %%end"#;
-    for layout in ["native","wasm-wasip1"] {
+    let owners=[
+        r#"%%start i8(u8) walk=fn(n){ if (n<1) { 7 } else { 7 } }; %%end"#,
+        r#"%%start i8(u8) walk=fn(n){ if (n<1) { 7 } else { walk(n-1) } }; %%end"#,
+    ];
+    for (layout,owner) in ["native","wasm-wasip1"].into_iter().flat_map(|layout|
+        owners.into_iter().map(move |owner|(layout,owner))) {
         for (predicate,status) in [("shifted==8",0),("shifted==9",98)] {
             let fixture=Fixture::new();
             let terminal=require("qualified scalar",98,"qualified-scalar.txt").replacen("false",predicate,1);
             fixture.package("",layout,"dev","",&source.replace("PREDICATE",&terminal));
-            fs::write(fixture.0.join("src/library.w"),r#"%%start
-                i8(u8) walk=fn(n){ if (n<1) { 7 } else { 7 } };
-            %%end"#).unwrap();
+            fs::write(fixture.0.join("src/library.w"),owner).unwrap();
             for scope in ["--main-flow-only","--declared-package"] {
                 for budget in ["--max-errors=1","--all-errors"] {
                     let result=fixture.run(&[scope,budget]);
