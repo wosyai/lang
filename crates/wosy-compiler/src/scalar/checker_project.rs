@@ -3998,10 +3998,12 @@ fn selected_startup_scalar<'a>(
                     return initialized_exact_scalar_value(value,expected).map(Some).ok_or(ProjectCheck::Unsupported);
                 }
             }
+            let arguments = prepare_projected_startup_call_integers(
+                topology, occurrence, storage, reads, actual.permits_authored_startup_scalars(),
+            )?;
             if let Some(reads)=reads {reads.invalidate_after_unprojected_call();}
             let value = match run_scalar_initializer_call(
-                topology, actual, source, occurrence, expected, None, storage, failures, visits, false, None,
-                #[cfg(feature = "internal-checker")] None,
+                topology, actual, source, occurrence, expected, None, storage, failures, visits, false, None, Some(&arguments),
             )? {
                 ActualCallResult::Integer(value) => value,
                 ActualCallResult::EmptyScalar => return Ok(None),
