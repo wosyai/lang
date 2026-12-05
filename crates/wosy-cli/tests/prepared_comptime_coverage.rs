@@ -1674,6 +1674,63 @@ u32 different = solve(7, 13);
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "known tool identity gap; requires clang, wasm-ld, python3 and wasmtime"]
+fn changed_configured_runner_cannot_replay_previous_comptime_terminal() {
+    use std::process::Command;
+    use wosy_project::SelectedArtifactGeneration;
+
+    let fixture = Scratch::new();
+    let root = &fixture.0;
+    let manifest = MANIFEST.replace("output = \"native\"", "output = \"wasm-wasip1\"")
+        .replace(r#""fixture-must-not-build""#, r#""python3", "ordinary_wasip1_pair.py", "artifact-build""#)
+        .replace(r#""fixture-must-not-run""#, r#""python3", "ordinary_wasip1_pair.py", "artifact-run""#)
+        .replace("[targets.app.profiles.dev]", "[targets.app.profiles.dev]\ncomptime_builder = \"pair\"\ncomptime_runner = \"pair\"\nbuild_permissions = []\nbuild_mounts = []")
+        + r#"
+[builders.pair]
+command = ["python3", "ordinary_wasip1_pair.py", "build"]
+toolchain_identity = "ordinary WASI fixture"
+[runners.pair]
+command = ["python3", "ordinary_wasip1_pair.py", "run"]
+[comptime.prepare]
+watch = ["watch.txt"]
+"#;
+    fs::write(root.join("wosy.toml"), manifest).unwrap();
+    fs::write(root.join("watch.txt"), "fixed declared input").unwrap();
+    fs::write(root.join("main.w"), r#"%%start
+u32(u32, u32) solve = fn(left, right) { comptime prepare { right ^ left } };
+u32 bypass = 37;
+u32 first = solve(7, bypass);
+u32 repeated = solve(7, bypass);
+u32 different = solve(7, 13);
+%%end
+"#).unwrap();
+    let script = include_str!("fixtures/ordinary_wasip1_pair.py");
+    let selected_tool = root.join("ordinary_wasip1_pair.py");
+    fs::write(&selected_tool, script).unwrap();
+    let build = || Command::new(env!("CARGO_BIN_EXE_wosy"))
+        .current_dir(root).env("WOSY_INCREMENTAL", "1").args(["build", "app"]).output().unwrap();
+    for _ in 0..2 {
+        let output = build();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    let store = root.join(".wosy/artifacts/app/dev/main/incremental");
+    let current = || SelectedArtifactGeneration::open(&store).unwrap().unwrap();
+    let published = current();
+    // The selected command, declared watches and all WOSY source stay fixed.
+    // Changing the actual selected runner must not publish an old terminal.
+    let entry = "elif operation == \"run\":";
+    assert_eq!(script.matches(entry).count(), 1);
+    fs::write(&selected_tool, script.replace(entry,
+        "elif operation == \"run\":\n    print(\"changed configured runner executed\", file=sys.stderr)\n    sys.exit(73)")).unwrap();
+    let changed = build();
+    let stderr = String::from_utf8_lossy(&changed.stderr);
+    assert!(!changed.status.success(), "stale evaluator terminal accepted: {stderr}");
+    assert!(stderr.contains("changed configured runner executed") && stderr.contains("73"), "{stderr}");
+    assert_eq!(current().manifest_path(), published.manifest_path());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 #[ignore = "requires ordinary clang, wasm-ld, python3 and wasmtime on PATH"]
 fn ordinary_cli_compiles_all_closed_sites_in_source_order_and_publishes_once() {
     use std::process::Command;
