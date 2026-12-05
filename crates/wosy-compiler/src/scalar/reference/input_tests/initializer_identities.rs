@@ -180,3 +180,52 @@ fn initializer_publishes_ordinal_identities_and_rejects_first_missing_row_on_bot
         assert_identities(project.modules[0].as_mut().unwrap(), &source);
     }
 }
+
+#[cfg(feature = "internal-checker")]
+#[test]
+fn qualified_initializer_replacement_requires_the_actual_owner_row() {
+    let root = source();
+    let peer = SourceIdentity::new(root.project.clone(), "foreign".into(), "child.w".into(), "r1".into());
+    let root_text = r#"%%start
+lib = namespace foreign "child.w";
+lib.value = 7;
+%%end"#;
+    let peer_text = "%%start u8 value = 2; %%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let parse = |source, text: &str| {
+            let parsed = parse_source(source, text.into(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
+        };
+        let root_decl = parse(root.clone(), root_text);
+        let peer_decl = parse(peer.clone(), peer_text);
+        let namespaces = root_decl.namespaces().map(|ns| ScalarNamespaceBinding {
+            binding: ns.binding.clone(), span: ns.span, target: peer.clone(),
+        }).collect();
+        let mut root_module=ScalarModule::new(root.clone(),root_decl.items,namespaces);
+        let mut peer_module=ScalarModule::new(peer.clone(),peer_decl.items,Vec::new());
+        root_module.target_layout=layout;
+        peer_module.target_layout=layout;
+        let (typed,occurrences)=typecheck_scalar_project_with_occurrences(ScalarProject::new(
+            vec![root_module,peer_module],vec![root.clone(),peer.clone()]));
+        assert!(typed.diagnostics.is_empty(), "{:?}", typed.diagnostics);
+        let mut project=resolve_project_call_sites_with_occurrences(&typed.project.modules,occurrences);
+        let calls=project.modules[0].as_mut().expect("prepared root");
+        occurrence_obligations::validate_module(calls).expect("actual destination satisfies obligations");
+        let ModuleInitializationDetail::Occurrences(topology)=&mut calls.initialization.detail else {
+            panic!("typed initializer");
+        };
+        let (&at,(binding,declaration))=topology.identities.qualified_destinations.iter().next()
+            .expect("one prepared qualified replacement");
+        assert_eq!(topology.identities.qualified_destinations.len(),1);
+        assert_eq!(*binding,token(root_text.find("lib").unwrap(),"lib"));
+        assert_eq!(*declaration,SourceSpan::new(peer.clone(),token(peer_text.find("value").unwrap(),"value")));
+        let metadata=topology.occurrences[at.0];
+        assert!(metadata.requires_initializer_qualified_destination);
+        assert!(topology.identities.qualified_destinations.remove(&at).is_some());
+        assert_eq!(occurrence_obligations::validate_module(calls),Err(ReferenceAnalysisError::MissingContext {
+            source_span:SourceSpan::new(root.clone(),metadata.span),
+            reason:ReferenceAnalysisErrorReason::MissingResolvedBinding,
+        }));
+    }
+}

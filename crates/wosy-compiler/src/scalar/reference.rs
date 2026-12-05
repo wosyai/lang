@@ -6848,6 +6848,8 @@ pub(super) struct OccurrenceMetadata {
     pub(super) span: ByteSpan,
     pub(super) requires_plain_name: bool,
     pub(super) requires_direct_destination: bool,
+    #[cfg(feature = "internal-checker")]
+    pub(super) requires_initializer_qualified_destination: bool,
     pub(super) requires_named_place_root: bool,
     pub(super) initializer_member: InitializerMemberRequirement,
 }
@@ -8130,6 +8132,8 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             span,
             requires_plain_name: false,
             requires_direct_destination: false,
+            #[cfg(feature = "internal-checker")]
+            requires_initializer_qualified_destination: false,
             requires_named_place_root: false,
             initializer_member: InitializerMemberRequirement::NotRequired,
         });
@@ -10412,6 +10416,7 @@ impl StructuralWalker<'_, '_> {
                     if let (Some(receiver), WalkMode::ModuleInitialization { source:caller,declarations }) =
                         (qualified_receiver, &self.mode)
                     {
+                        self.occurrences[ordinal.0].requires_initializer_qualified_destination = true;
                         if let (Some(qualifier),Some(declaration)) =
                             (declarations.value_token(caller,receiver),declarations.value_token(&source,name))
                         {
