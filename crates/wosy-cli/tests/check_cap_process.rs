@@ -2237,6 +2237,46 @@ fn reached_qualified_scalar_result_keeps_its_original_unit_continuation() {
 }
 
 #[test]
+fn reached_integer_result_from_the_imported_package_resumes_the_selected_caller() {
+    let source=r#"%%start
+        lib=namespace foreign "library.w";
+        unit(i8) visit=fn(entry){
+            i8 returned=lib.walk(80);
+            i8 shifted=returned+1;
+            if (entry==2) { PREDICATE };
+        };
+        visit(1);
+        visit(2);
+    %%end"#;
+    let actual=r#"%%start
+        i8(u8) walk=fn(n){ if(n<1){7}else{i8 cached=walk(n-1);cached} };
+    %%end"#;
+    for layout in ["native","wasm-wasip1"] {
+        for (predicate,status) in [("shifted==8",0),("shifted==9",97)] {
+            let fixture=Fixture::new();
+            let terminal=require("imported scalar",97,"imported-scalar.txt").replacen("false",predicate,1);
+            fixture.package("",layout,"dev","\n[dependencies.foreign]\npath = \"foreign\"\n",
+                &source.replace("PREDICATE",&terminal));
+            fixture.package("foreign",layout,"dev","","%%start\n%%end");
+            fs::write(fixture.0.join("foreign/src/library.w"),actual).unwrap();
+            for scope in ["--main-flow-only","--declared-package"] {
+                for budget in ["--max-errors=1","--all-errors"] {
+                    let result=fixture.run(&[scope,budget]);
+                    if status==0 {
+                        assert_terminal(&result,0,b"",b"");
+                        assert!(!fixture.output().exists());
+                    } else {
+                        assert_terminal(&result,97,b"imported scalar",b"[imported scalar]");
+                        assert_eq!(fs::read(fixture.output().join("imported-scalar.txt")).unwrap(),b"imported scalar");
+                        fixture.clear();
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn check_cap_process_preserves_exact_values_beyond_former_passive_nesting_ceiling() {
     let layers = 20;
     let ty = format!("f32{}", "[1]".repeat(layers));

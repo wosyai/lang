@@ -2111,7 +2111,15 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
             let NamespaceTarget::Bound(target) = target else { return Err(ProjectCheck::Unsupported); };
             #[cfg(feature = "internal-checker")]
             if let Some(search) = failures.as_deref_mut().and_then(|effects| effects.startup_search.as_mut()) {
-                if source.project != target.project || source.package != target.package { return Err(ProjectCheck::Unsupported); }
+                if source.project != target.project || source.package != target.package {
+                    // The exact typed namespace dispatch is part of this
+                    // startup path, independently of its package's own roots.
+                    let imported=*ordinals.get(target).ok_or(ProjectCheck::RootSourceOutsideInitOrder)?;
+                    if !search.borrow().proof_free_scalar_initializers
+                        || !definitions_only_namespace(calls,imported,target) {
+                        return Err(ProjectCheck::Unsupported);
+                    }
+                }
                 search.borrow_mut().append(failure_search::PathStep::Namespace {
                     binding:wosy_syntax::SourceSpan::new(source.clone(),*binding_span),target:target.clone(),
                 }).ok_or(ProjectCheck::Unsupported)?;
@@ -5956,10 +5964,19 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         &self, caller: &SourceIdentity, owner: &ScalarModule, target: usize, body: &FunctionCallSites,
         signature: &CheckedCallSignature, expected: &ScalarType, visits: Option<&[InitializationVisit]>,
     ) -> bool {
-        if !completed_namespace_owner(caller, &owner.source, target, visits) { return false; }
-        if *expected == ScalarType::Unit { return true; }
+        let completed_sibling=completed_namespace_owner(caller,&owner.source,target,visits);
+        if *expected == ScalarType::Unit { return completed_sibling; }
         #[cfg(feature = "internal-checker")]
         {
+            // Another package's arbitrary entry is a different proof root.
+            // The currently bound typed import, however, is an actual call
+            // in this exact history. Only a closed integer-returning body in
+            // a visited definitions-only owner acquires this authority.
+            let completed_import = (caller.project!=owner.source.project || caller.package!=owner.source.package)
+                && visits.and_then(|order|order.get(target))==Some(&InitializationVisit::Completed)
+                && definitions_only_namespace(self.calls,target,&owner.source)
+                && is_integer_type(expected) && body.structure.checker_directives.is_empty()
+                && (closed_startup_scalar_history(body) || closed_exact_integer_self_history(self.calls,body));
             // Only a real exact, proof-free startup call may cross into
             // a completed sibling module for a scalar result. The admitted
             // leaf stays closed to contextual effects and helper calls.
@@ -5978,7 +5995,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     && signature.parameters.iter().all(is_integer_type)
                     && !body.structure.checker_has_nonsimple_directive
             };
-            ACTUAL_STARTUP && Observer::EXACT_COMPLETED_NAMESPACE_SCALAR_RETURNS
+            (completed_sibling || completed_import)
+                && ACTUAL_STARTUP && Observer::EXACT_COMPLETED_NAMESPACE_SCALAR_RETURNS
                 && Observer::EXACT_INTEGER_CALL_CONTINUATIONS && scalar_leaf
                 && (body.call_occurrences.is_empty()
                     || (is_integer_type(expected) && closed_exact_integer_self_history(self.calls,body)))
@@ -8183,6 +8201,15 @@ fn authorize_direct_proof_initializer<'a>(
     }
     let span = topology.occurrences.get(call.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
     Ok((source, span))
+}
+
+#[cfg(feature = "internal-checker")]
+fn definitions_only_namespace(calls: &ProjectCallSiteResults, ordinal: usize, source: &SourceIdentity) -> bool {
+    calls.initialization_region(ordinal).is_some_and(|region|
+        region.source==*source && region.steps.is_empty()
+            && matches!(&region.detail,ModuleInitializationDetail::Occurrences(topology)
+                if topology.structure.blocks.get(topology.structure.root.0)
+                    .is_some_and(|root|root.items.is_empty())))
 }
 
 fn completed_namespace_owner(
@@ -14160,10 +14187,12 @@ impl PreparedScalarOrderedCheck {
                 => (owner.prepared, startup_count),
             _ => return Err(ScalarOrderedCheckerOutcome::Unsupported),
         };
-        let (project, _) = owner.parts();
+        let (project, calls) = owner.parts();
         let startup = project.modules.get(..startup_count).ok_or(ScalarOrderedCheckerOutcome::Unsupported)?;
         let (root, ordinals) = package_startup_order(project, startup).map_err(configured_ordered_error)?;
-        if startup.iter().any(|module| module.source.project != root.project || module.source.package != root.package)
+        if startup.iter().enumerate().any(|(ordinal,module)|
+            (module.source.project != root.project || module.source.package != root.package)
+                && !definitions_only_namespace(calls,ordinal,&module.source))
             || (self.scope != ScalarCheckerScope::CurrentPackage
                 && project.modules[startup_count..].iter().any(|module| !is_linked_access_source(&module.source)))
         { return Err(ScalarOrderedCheckerOutcome::Unsupported); }
