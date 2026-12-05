@@ -5999,7 +5999,11 @@ fn qualified_float_input_crosses_a_real_nested_call_before_its_caller_resumes() 
                     assert_terminal(&result,75,out.as_bytes(),err.as_bytes());
                     assert_eq!(project.output().join("tail.txt").exists(),budget=="--all-errors");
                     assert_eq!(project.output().join("end.txt").exists(),budget=="--all-errors");
-                    project.clear();
+                    if budget == "--all-errors" {
+                        project.clear();
+                    } else {
+                        assert!(!project.output().exists(), "stream-only diagnostics must not publish files");
+                    }
                 }
             }
             let service_path = project.0.join("dep/src/service.w");
