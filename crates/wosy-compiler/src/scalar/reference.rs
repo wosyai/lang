@@ -1246,9 +1246,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         self.expression_ordinal(parent, OccurrenceEdge::CallArgument(position));
                     // array_len observes a descriptor synchronously; a direct
                     // module storage operand is not an escaping lexical loan.
-                    if target == ResolvedCallTarget::Core(CoreOperationId::ArrayLen)
-                        && let ScalarExpression::CheckedAddress { place, .. } = argument
-                    {
+                    if let (
+                        ResolvedCallTarget::Core(CoreOperationId::ArrayLen),
+                        ScalarExpression::CheckedAddress { place, .. },
+                    ) = (&target, argument) {
                         let place_ordinal = self.place_ordinal(
                             OccurrenceParent::Expression(ordinal), OccurrenceEdge::ExpressionPlace,
                         );
