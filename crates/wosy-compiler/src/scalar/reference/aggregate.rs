@@ -3590,7 +3590,7 @@ pub(crate) struct ClosedBody {
     pub(crate) direct_array_return: Option<crate::scalar::control::projected_extents::ClosedDirectArrayReturn>,
     pub(crate) direct_array_descriptor_arguments: BTreeMap<usize, (ByteSpan, ScalarType)>,
     pub(crate) direct_local_array_moves: BTreeMap<(usize, usize), (usize, ByteSpan, ByteSpan)>,
-    pub(crate) direct_local_array_roots: BTreeSet<ByteSpan>,
+    pub(crate) direct_local_array_roots: HashSet<ByteSpan>,
     pub(crate) projected_record_return: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_record_receiver: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_tree: Option<crate::scalar::control::ClosedProjectedOwner>,
@@ -6853,7 +6853,7 @@ impl ClosedAggregates {
             CfgPointKind::Assign { target, .. } if target.projections.is_empty() => Some(&target.binding),
             _ => None,
         }).collect();
-        let receipts: BTreeSet<_> = plan.ordinary_array_descriptor_receivers.values().copied().collect();
+        let receipts: HashSet<_> = plan.ordinary_array_descriptor_receivers.values().copied().collect();
         let mut edges = BTreeMap::<_, Vec<_>>::new();
         let mut roots = Vec::new();
         for (&position, (occurrence, source, destination)) in &facts.direct_local_array_moves {
