@@ -211,6 +211,7 @@ pub enum SelectedComptimePreparation<'a> {
 #[cfg(target_os = "linux")]
 pub struct SelectedExportedComptimeOwner<'a> {
     lease: &'a SourceLease,
+    store: &'a SourceStore,
     configuration_inputs: NodeId,
     plan: super::RootedExportedComptime,
     execution_seal: wosy_project::packages::PreparedComptimeExecutionSeal,
@@ -223,6 +224,32 @@ impl SelectedExportedComptimeOwner<'_> {
     pub fn plan(&self) -> Option<&super::RootedExportedComptime> {
         self.lease.finish_current(|| &self.plan)
     }
+    pub fn retained_results(&self, observed: &wosy_project::packages::OwnedLocalComptimeInputs)
+        -> Result<Option<SelectedComptimeContinuation<'_>>> {
+        let Some(plan) = self.plan() else { return Ok(None); };
+        let inputs = super::source_proposal::rooted_export_input_roster(plan, self.configuration_inputs, observed)?;
+        let keys = inputs.iter().map(|input| input.clone().key().map(|key| key.identity()))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let Some(records) = self.store.read_comptime_members(self.lease, &keys)? else { return Ok(None); };
+        let Some(decoded) = super::source_proposal::replay_concrete_members(plan.source_root(), plan.target(),
+            plan.profile(), plan.id(), plan.evaluators(), wosy_compiler::OrderedClosedWasip1::MAX_STDOUT, inputs, records)?
+            else { return Ok(None); };
+        self.continue_export_results(plan, decoded)
+    }
+
+    pub async fn retain_owned_results(&self, generation: i64, executed: &wosy_project::packages::OwnedLocalComptimeExecution)
+        -> Result<Option<SelectedComptimeContinuation<'_>>> {
+        let Some(plan) = self.plan() else { return Ok(None); };
+        let decoded = super::source_proposal::decode_owned_exported_results(
+            plan, self.configuration_inputs, generation, &self.execution_seal, executed,
+        )?;
+        for (observation, receipt) in decoded.observed_evaluators.iter().zip(executed.pairs()) {
+            let data = super::source_proposal::CachedComptimeMember::encode(observation, receipt)?;
+            if self.store.retain_exact_typed_comptime(self.lease, data).await?.is_none() { return Ok(None); }
+        }
+        self.continue_export_results(plan, decoded)
+    }
+
     pub fn prepare_owned_results(
         &self, generation: i64, executed: &wosy_project::packages::OwnedLocalComptimeExecution,
     ) -> Result<Option<SelectedComptimeContinuation<'_>>> {
@@ -230,6 +257,12 @@ impl SelectedExportedComptimeOwner<'_> {
         let decoded = super::source_proposal::decode_owned_exported_results(
             plan, self.configuration_inputs, generation, &self.execution_seal, executed,
         )?;
+        self.continue_export_results(plan, decoded)
+    }
+
+    fn continue_export_results<'a>(&'a self, plan: &'a super::RootedExportedComptime,
+        decoded: super::source_proposal::PairDecodedResults,
+    ) -> Result<Option<SelectedComptimeContinuation<'a>>> {
         let independent_export_inputs = plan.evaluator.selected_compiler_inputs().ok().map(|material| {
             let partition = blake3::derive_key("Wosy typed selected comptime export emitter inputs v1", &material);
             (plan.authored_cst(), partition)
@@ -674,7 +707,7 @@ impl BuildDiagnosticSession<'_> {
                         lease: self.lease.as_ref(), store: self.worker.owned_source_store(), configuration_inputs, plan, execution_seal,
                     }),
                     RootedSelectedComptime::Exports(plan) => SelectedComptimePreparation::Exports(SelectedExportedComptimeOwner {
-                        lease: self.lease.as_ref(), configuration_inputs, plan, execution_seal,
+                        lease: self.lease.as_ref(), store: self.worker.owned_source_store(), configuration_inputs, plan, execution_seal,
                     }),
                 }
             }

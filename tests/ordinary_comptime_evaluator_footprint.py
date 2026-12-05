@@ -101,7 +101,7 @@ run_runner = "artifact"
             built, build_ms = call("build")
             assert (built.returncode == 0) == expected_output, built.stderr
             if expected_output:
-                assert ("reused compiler LLVM after executing current comptime" in built.stderr) == expected_warm
+                assert ("reused compiler LLVM after reusing current comptime" in built.stderr) == expected_warm
                 ran, run_ms = call("run")
                 assert ran.returncode == 0, ran.stderr
             else:
@@ -113,8 +113,9 @@ run_runner = "artifact"
             assert results == [base ^ code for _, base, code in tuples[:expected_count]], results
             samples = [tuple(map(int, line.split())) for line in metrics.read_text().splitlines()[metric_index:]]
             assert len(samples) == expected_count
-            peak_stages, peak_bytes = (max(values) for values in zip(*samples))
-            assert peak_stages == expected_stages, (label, peak_stages, expected_stages)
+            peak_stages, peak_bytes = tuple(max(values) for values in zip(*samples)) if samples else (0, 0)
+            expected_peak = expected_stages if expected_count else 0
+            assert peak_stages == expected_peak, (label, peak_stages, expected_peak)
             assert not list(stage_parent.glob("wosy-evaluator-*")), "owned stages leaked"
             print(json.dumps({"case": label, "build_ms": build_ms, "run_ms": run_ms,
                 "evaluators": len(results), "final_builders": int(expected_output),
@@ -130,15 +131,19 @@ run_runner = "artifact"
         print(json.dumps({"case": "cold_artifact_identity", "unselected": unselected,
             "llvm_sha256": hashlib.sha256(first_llvm).hexdigest(),
             "wasm_sha256": hashlib.sha256(first_wasm).hexdigest()}), flush=True)
-        sampled_cycle("warm", True, len(tuples))
+        sampled_cycle("warm", True, 0)
         current = pointer.read_bytes()
         current_output = Path(json.loads(current)["executable"])
         assert current_output != first_output
         assert current_output.with_name("partition.ll").read_bytes() == first_llvm
         (root / "refuse-evaluator-output").write_text(f"{expected['station_failover']}\n")
+        (root / "interlock.txt").write_text("changed declared watch\n")
         sampled_cycle("last_evaluator_failure", False, len(tuples), False)
         assert pointer.read_bytes() == current and Path(first["executable"]).read_bytes() == first_wasm
         (root / "refuse-evaluator-output").unlink()
+        sampled_cycle("recover_watch", False, len(tuples))
+        sampled_cycle("warm_changed_watch", True, 0)
+        current = pointer.read_bytes()
 
         # This opt-in host watch explicitly enters the scratch subtree.
         # Full staging must retain the incumbent pre-execution refusal.

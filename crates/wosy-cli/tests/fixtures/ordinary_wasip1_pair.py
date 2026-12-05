@@ -156,8 +156,8 @@ elif operation in ("artifact-check", "artifact-build", "artifact-build-min", "ar
         authored = tomllib.loads(Path("wosy.toml").read_text())["targets"][target]
         artifact_name = authored["profiles"][profile]["main_artifact"]
         roster = authored["artifacts"][artifact_name]["profiles"][profile]["exports"]
-        north = (12 if os.environ.get("WOSY_FIXTURE_ALTERNATE_EVALUATOR") == "1"
-                 else 11 if Path("different-result").exists() else 10)
+        expectation = Path("expected-north")
+        north = int(expectation.read_text()) if expectation.exists() else 10
         returns = {"first": 34, "again": 34, "other": north}
         checks = [(label, returns[declaration]) for label, declaration in roster.items()]
     elif operation == "artifact-build-footprint":

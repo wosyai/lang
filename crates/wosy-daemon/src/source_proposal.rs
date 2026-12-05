@@ -449,18 +449,108 @@ pub(super) fn decode_owned_exported_results(
     seal: &wosy_project::packages::PreparedComptimeExecutionSeal,
     executed: &wosy_project::packages::OwnedLocalComptimeExecution,
 ) -> Result<PairDecodedResults> {
-    let expected = plan.evaluators().iter().zip(plan.evaluator.tuples()).map(|(evaluator, values)| {
-        PreparedPairEvaluatorShape {
-            fragment_ir: NodeId(*blake3::hash(evaluator.bytes()).as_bytes()),
-            concrete_values: values.map(scalar_argument),
-            result_type: evaluator.result_type().clone(),
-        }
-    }).collect::<Vec<_>>();
+    let expected = export_shapes(plan);
     decode_owned_concrete_results(OwnedConcreteComptimeScope {
         project: std::path::Path::new(plan.project()), root: plan.source_root(), authored_cst: plan.authored_cst(),
         compiler_image: plan.compiler_image(), id: plan.id(), target: plan.target(), profile: plan.profile(),
         configuration_inputs, generation, seal, max_stdout: wosy_compiler::OrderedClosedWasip1::MAX_STDOUT,
     }, plan.evaluators(), &expected, executed)
+}
+
+#[cfg(target_os = "linux")]
+fn export_shapes(plan: &super::RootedExportedComptime) -> Vec<PreparedPairEvaluatorShape> {
+    plan.evaluators().iter().zip(plan.evaluator.tuples()).map(|(evaluator, values)| {
+        PreparedPairEvaluatorShape {
+            fragment_ir: NodeId(*blake3::hash(evaluator.bytes()).as_bytes()),
+            concrete_values: values.map(scalar_argument),
+            result_type: evaluator.result_type().clone(),
+        }
+    }).collect()
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn rooted_export_input_roster(
+    plan: &super::RootedExportedComptime, configuration_inputs: NodeId,
+    observed: &wosy_project::packages::OwnedLocalComptimeInputs,
+) -> Result<Vec<wosy_protocol::ComptimeInputs>> {
+    let tools = observed.declarations().tools();
+    if observed.project() != std::path::Path::new(plan.project()) || observed.site() != plan.id()
+        || observed.configuration_identity() != configuration_inputs.0
+        || tools.target() != plan.target() || tools.profile() != plan.profile()
+        || !observed.declarations().parameters().is_empty()
+    { return Err("observed inputs differ from the selected exported comptime scope".into()); }
+    concrete_comptime_input_roster(plan.authored_cst(), plan.id(), plan.compiler_image(),
+        plan.target(), plan.profile(), observed, &export_shapes(plan))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn concrete_comptime_input_roster(
+    authored_cst: NodeId, id: &str, compiler_image: NodeId, target: &str, profile: &str,
+    observed: &wosy_project::packages::OwnedLocalComptimeInputs, expected: &[PreparedPairEvaluatorShape],
+) -> Result<Vec<wosy_protocol::ComptimeInputs>> {
+    use wosy_project::packages::WatchRoot;
+    use wosy_protocol::{ComptimeInputs, ComptimeValue, ComptimeWatchIdentity};
+    let tools = observed.declarations().tools();
+    let (_, builder) = tools.builder();
+    let mut watches = Vec::with_capacity(observed.watches().len());
+    for watch in observed.watches() {
+        let root_tag = match watch.root { WatchRoot::OwningPackage => 0u8, WatchRoot::ConsumingProject => 1 };
+        watches.push(ComptimeWatchIdentity {
+            input: comptime_digest("Wosy resolved comptime watch v1", &(root_tag, &watch.path))?,
+            content: NodeId::parse_hex(&watch.revision.0)?,
+        });
+    }
+    let builder_id = comptime_digest("Wosy declared comptime builder v1", &tools.builder())?;
+    let runner_id = comptime_digest("Wosy declared comptime runner v1", &tools.runner())?;
+    let toolchain = comptime_digest("Wosy declared comptime toolchain v1", &builder.toolchain_identity)?;
+    let function = comptime_digest("Wosy authored comptime function v1", &(authored_cst, id))?;
+    let no_parameters = comptime_digest("Wosy empty comptime parameters v1", &())?;
+    let no_permissions = comptime_digest("Wosy empty comptime permissions v1", &())?;
+    expected.iter().map(|expected| Ok(ComptimeInputs {
+        fragment_ir: expected.fragment_ir, function,
+        specialization: comptime_digest("Wosy concrete comptime specialization v1", &expected.concrete_values)?,
+        concrete_values: expected.concrete_values.iter().cloned().map(ComptimeValue::Scalar).collect(),
+        target: target.to_owned(), profile: profile.to_owned(), compiler_image,
+        builder: builder_id, runner: runner_id, toolchain, params: no_parameters, permissions: no_permissions,
+        watches: watches.clone(),
+    })).collect()
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn replay_concrete_members(
+    root: NodeId, target: &str, profile: &str, site: &str,
+    evaluators: &[wosy_compiler::BoundedStartupWasip1Evaluator], max_stdout: usize,
+    inputs: Vec<wosy_protocol::ComptimeInputs>,
+    mut members: std::collections::BTreeMap<NodeId, CachedComptimeMember>,
+) -> Result<Option<PairDecodedResults>> {
+    use wosy_protocol::{ComptimeResultRoot, ComptimeValue};
+    if inputs.len() != evaluators.len() { return Err("incomplete concrete comptime roster".into()); }
+    let mut results = Vec::new();
+    let mut values = Vec::new();
+    let mut modules = Vec::new();
+    let mut observed_evaluators = Vec::new();
+    let mut evidence = Vec::new();
+    for (inputs, evaluator) in inputs.into_iter().zip(evaluators) {
+        let key = inputs.clone().key()?;
+        let Some(member) = members.remove(&key.identity()) else { return Ok(None); };
+        let decoded = evaluator.parse_stdout(&member.stdout, max_stdout)
+            .map_err(|error| format!("retained comptime stdout failed typed decoding: {error:?}"))?;
+        let (ty, value) = canonical_comptime_scalar(evaluator.result_type(), &decoded)?;
+        let resolved_type = comptime_digest("Wosy resolved comptime scalar type v1", &ty)?;
+        let result = key.identify_result(resolved_type, &ComptimeValue::Scalar(value.clone()))?;
+        let record = member.observation.typed_scalar.as_ref().ok_or("retained concrete result omitted its type")?;
+        if member.observation.result != result.identity().0 || member.observation.fragment_ir != inputs.fragment_ir.0
+            || record.site != site || record.resolved_type != resolved_type.0 || record.value != value {
+            return Err("retained concrete output differs from the selected compiler evaluator".into());
+        }
+        results.push(result);
+        values.push(decoded);
+        modules.push(NodeId(member.observation.module));
+        observed_evaluators.push(member.observation);
+        evidence.push(OwnedComptimeMemberEvidence { inputs, resolved_type, value, stdout: member.stdout });
+    }
+    let (root, members) = ComptimeResultRoot::identify_with_members(root, target, profile, results)?;
+    Ok(Some(PairDecodedResults { root, members, values, modules, observed_evaluators, evidence }))
 }
 
 #[cfg(target_os = "linux")]
@@ -483,8 +573,7 @@ fn decode_owned_concrete_results(
     selected: OwnedConcreteComptimeScope<'_>, evaluators: &[wosy_compiler::BoundedStartupWasip1Evaluator],
     expected: &[PreparedPairEvaluatorShape], executed: &wosy_project::packages::OwnedLocalComptimeExecution,
 ) -> Result<PairDecodedResults> {
-    use wosy_project::packages::WatchRoot;
-    use wosy_protocol::{ComptimeInputs, ComptimeResultRoot, ComptimeValue, ComptimeWatchIdentity};
+    use wosy_protocol::{ComptimeResultRoot, ComptimeValue};
     let observed = executed.observed();
     let executions = executed.pairs();
     let attempt = executed.attempt();
@@ -506,27 +595,14 @@ fn decode_owned_concrete_results(
 
     let (_, builder) = tools.builder();
     let (_, runner) = tools.runner();
-    let mut watches = Vec::with_capacity(observed.watches().len());
-    for watch in observed.watches() {
-        let root_tag = match watch.root { WatchRoot::OwningPackage => 0u8, WatchRoot::ConsumingProject => 1 };
-        watches.push(ComptimeWatchIdentity {
-            input: comptime_digest("Wosy resolved comptime watch v1", &(root_tag, &watch.path))?,
-            content: NodeId::parse_hex(&watch.revision.0)?,
-        });
-    }
-    let builder_id = comptime_digest("Wosy declared comptime builder v1", &tools.builder())?;
-    let runner_id = comptime_digest("Wosy declared comptime runner v1", &tools.runner())?;
-    let toolchain = comptime_digest("Wosy declared comptime toolchain v1", &builder.toolchain_identity)?;
-    let function = comptime_digest("Wosy authored comptime function v1", &(selected.authored_cst, selected.id))?;
-    let no_parameters = comptime_digest("Wosy empty comptime parameters v1", &())?;
-    let no_permissions = comptime_digest("Wosy empty comptime permissions v1", &())?;
-
+    let inputs = concrete_comptime_input_roster(selected.authored_cst, selected.id, selected.compiler_image,
+        selected.target, selected.profile, observed, expected)?;
     let mut results = Vec::with_capacity(executions.len());
     let mut values = Vec::with_capacity(executions.len());
     let mut modules = Vec::with_capacity(executions.len());
     let mut observed_evaluators = Vec::with_capacity(executions.len());
     let mut evidence = Vec::with_capacity(executions.len());
-    for ((expected, evaluator), receipt) in expected.iter().zip(evaluators).zip(executions) {
+    for (((expected, evaluator), receipt), inputs) in expected.iter().zip(evaluators).zip(executions).zip(inputs) {
         if expected.fragment_ir.0 != *receipt.ir().as_bytes()
             || !matches_owned_comptime_tool(observed.project(), receipt.builder(), &builder.command, &builder.args, 3)
             || !matches_owned_comptime_tool(observed.project(), receipt.runner(), &runner.command, &runner.args, 1)
@@ -536,14 +612,6 @@ fn decode_owned_concrete_results(
         let decoded = evaluator.parse_stdout(receipt.runner().stdout(), selected.max_stdout)
             .map_err(|error| format!("owned comptime stdout failed typed decoding: {error:?}"))?;
         let (type_name, value) = canonical_comptime_scalar(&expected.result_type, &decoded)?;
-        let specialization = comptime_digest("Wosy concrete comptime specialization v1", &expected.concrete_values)?;
-        let inputs = ComptimeInputs {
-            fragment_ir: expected.fragment_ir, function, specialization,
-            concrete_values: expected.concrete_values.iter().cloned().map(ComptimeValue::Scalar).collect(),
-            target: selected.target.to_owned(), profile: selected.profile.to_owned(), compiler_image: selected.compiler_image,
-            builder: builder_id, runner: runner_id, toolchain, params: no_parameters, permissions: no_permissions,
-            watches: watches.clone(),
-        };
         let key = inputs.clone().key()?;
         let resolved_type = comptime_digest("Wosy resolved comptime scalar type v1", &type_name)?;
         let result = key.identify_result(resolved_type, &ComptimeValue::Scalar(value.clone()))?;

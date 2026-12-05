@@ -1034,7 +1034,7 @@ impl SqliteSourceState {
 
     /// Execute only the distinct concrete tuples in the verified explicit
     /// artifact export set, and publish only normal builder inputs.
-    pub fn prepare_selected_exports_ordinary_inputs(
+    pub async fn prepare_selected_exports_ordinary_inputs(
         &mut self, owner: &wosy_daemon::SelectedExportedComptimeOwner<'_>,
         private_parent: &Path, output: &Path, budget: SelectedPairToolBudget,
         cancelled: impl Fn() -> bool,
@@ -1051,17 +1051,24 @@ impl SqliteSourceState {
         }
         let configuration_inputs = owner.configuration_inputs().0;
         let tool_started = Instant::now();
-        let execution = crate::comptime_fragment::execute_selected_concrete_wasip1(
-            plan.evaluators(), &self.project, LocalComptimeInputScope {
-                target: plan.target(), profile: plan.profile(), site: plan.id(), watch_limits: budget.watch_limits,
-            }, configuration_inputs, ComptimeExecutionAttempt {
-                seal: owner.execution_seal().clone(), root: plan.source_root().0,
-                generation: source.generation(), authored_cst: plan.authored_cst().0,
-            }, private_parent, budget.evaluator_ir_bytes, budget.evaluator_module_bytes,
-            wosy_compiler::OrderedClosedWasip1::MAX_STDOUT, deadline.map(Instant::into_std), &cancelled,
-        )?;
+        let scope = || LocalComptimeInputScope { target: plan.target(), profile: plan.profile(), site: plan.id(),
+            watch_limits: budget.watch_limits };
+        let observed = wosy_project::packages::observe_owned_local_comptime_inputs(&self.project, scope(), configuration_inputs)?;
+        let (ready, evaluator_reused) = if let Some(ready) = owner.retained_results(&observed)? {
+            (ready, true)
+        } else {
+            let execution = crate::comptime_fragment::execute_selected_concrete_wasip1(
+                plan.evaluators(), &self.project, scope(), configuration_inputs, ComptimeExecutionAttempt {
+                    seal: owner.execution_seal().clone(), root: plan.source_root().0,
+                    generation: source.generation(), authored_cst: plan.authored_cst().0,
+                }, private_parent, budget.evaluator_ir_bytes, budget.evaluator_module_bytes,
+                wosy_compiler::OrderedClosedWasip1::MAX_STDOUT, deadline.map(Instant::into_std), &cancelled,
+            )?;
+            if execution.observed().watches() != observed.watches() { return Ok(None); }
+            let Some(ready) = owner.retain_owned_results(source.generation(), &execution).await? else { return Ok(None); };
+            (ready, false)
+        };
         let tool_elapsed = tool_started.elapsed();
-        let Some(ready) = owner.prepare_owned_results(source.generation(), &execution)? else { return Ok(None); };
         let Ok(current) = self.capture_live(plan.target(), plan.profile(), deadline, usize::MAX, true)? else { return Ok(None); };
         if current.captured.selection() != source.selection()
             || current.captured.source.generation() != source.generation()
@@ -1071,14 +1078,14 @@ impl SqliteSourceState {
         }
         let observation = ArtifactComptimeObservation {
             source_root: ready.source_root().0, result_root: ready.result_root().identity().0, configuration_inputs,
-            site: plan.id().to_owned(), watches: execution.observed().watches().to_vec(), additional_sites: Vec::new(), observed_evaluators: Vec::new(),
+            site: plan.id().to_owned(), watches: observed.watches().to_vec(), additional_sites: Vec::new(), observed_evaluators: Vec::new(),
         };
         if !observation.matches_current(&self.project, plan.target(), plan.profile())
             || !current.captured.is_current(self)? || owner.plan().is_none()
         {
             return Ok(None);
         }
-        prepare_comptime_builder_inputs(source, current.builder, plan.target(), plan.profile(), output, observation, ready, deadline, tool_elapsed, false)
+        prepare_comptime_builder_inputs(source, current.builder, plan.target(), plan.profile(), output, observation, ready, deadline, tool_elapsed, evaluator_reused)
     }
 
     /// Execute all closed sites before one ordinary continuation. Observe

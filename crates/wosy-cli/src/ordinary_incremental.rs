@@ -228,7 +228,7 @@ pub(super) fn try_selected_comptime(
             }
             SelectedComptimePreparation::Exports(owner) => {
                 admitted = true;
-                state.prepare_selected_exports_ordinary_inputs(&owner, &store_path, &paths.output, budget(), || false)?
+                state.prepare_selected_exports_ordinary_inputs(&owner, &store_path, &paths.output, budget(), || false).await?
             }
             // The independently typed fallback owns an acknowledged
             // client selection, not the embedded source-store worker.
