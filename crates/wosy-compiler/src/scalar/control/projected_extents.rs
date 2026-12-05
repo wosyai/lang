@@ -4014,8 +4014,10 @@ impl<'a> ProjectedExtents<'a> {
                 }
             }
             if let Probe::After(point, owner, [field]) = probe {
-                if let Some((actual, _, call, fields)) = self.record_inputs.get(&point) {
-                    if actual != owner || !fields.contains_key(field) { return None; }
+                if let Some((_, _, call, fields)) = self.record_inputs.get(&point)
+                    .filter(|(destination, _, _, _)| destination == owner)
+                {
+                    if !fields.contains_key(field) { return None; }
                     let event = ProjectedOwnerTransition::RecordInput { owner, field, call: *call };
                     let at = transitions.entry(point).or_default();
                     if !at.contains(&event) { at.push(event); }
