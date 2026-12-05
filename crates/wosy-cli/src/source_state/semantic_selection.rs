@@ -21,6 +21,15 @@ impl SqliteSourceState {
              WHERE source <> excluded.source OR generation <> excluded.generation OR snapshot <> excluded.snapshot",
             params![chosen.target, profile, chosen.root.0, source.generation(), snapshot.identity().0],
         )?;
+        tx.execute(
+            "INSERT INTO current_semantic_selection VALUES(0,?1,?2,?3,?4,?5)
+             ON CONFLICT(singleton) DO UPDATE SET target=excluded.target,
+                profile=excluded.profile, source=excluded.source,
+                generation=excluded.generation, snapshot=excluded.snapshot
+             WHERE target<>excluded.target OR profile<>excluded.profile OR source<>excluded.source
+                OR generation<>excluded.generation OR snapshot<>excluded.snapshot",
+            params![chosen.target, profile, chosen.root.0, source.generation(), snapshot.identity().0],
+        )?;
         authorize(tx)
     }
 

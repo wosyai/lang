@@ -16,7 +16,7 @@ pub(super) enum Key<'a> {
 impl Key<'_> {
     fn coordinates(&self) -> Result<(i64, &str)> {
         match *self {
-            Self::Named(name) if !name.trim().is_empty() => Ok((0, name)),
+            Self::Named(name) if !name.trim().is_empty() && !name.chars().any(char::is_control) => Ok((0, name)),
             Self::LatestCompiledBranch(reference)
                 if reference.starts_with("refs/heads/") && reference.len() > "refs/heads/".len() =>
             {
@@ -125,6 +125,119 @@ pub(super) fn release(tx: &Transaction<'_>, key: Key<'_>, expected: &Intent) -> 
          WHERE key_kind=?1 AND key_name=?2 AND pin_generation=?3 AND retained=1",
         params![kind, name, expected.generation],
     )? == 1)
+}
+
+
+#[cfg(target_os = "linux")]
+fn current_semantic(db: &Connection) -> Result<Option<Exact>> {
+    Ok(db.query_row(
+        "SELECT current.target,current.profile,current.source,current.generation,current.snapshot
+         FROM current_semantic_selection AS current
+         JOIN source_targets AS active ON active.target=current.target
+          AND active.selected=current.source AND active.selected_generation=current.generation
+         JOIN selected_semantic_snapshots AS selected ON selected.target=current.target
+          AND selected.profile=current.profile AND selected.source=current.source
+          AND selected.generation=current.generation AND selected.snapshot=current.snapshot
+         WHERE current.singleton=0", [],
+        |row| Ok(Exact {
+            target: row.get(0)?, profile: row.get(1)?, source: NodeId(row.get::<_, [u8;32]>(2)?),
+            source_generation: row.get(3)?,
+            snapshot: SemanticSnapshotRoot::from_identity(NodeId(row.get::<_, [u8;32]>(4)?)),
+        }),
+    ).optional()?)
+}
+
+#[cfg(target_os = "linux")]
+impl super::SqliteSourceState {
+    /// Never choose a target/profile by default or by the order of rows.
+    #[doc(hidden)]
+    pub fn capture_current_semantic_selection(
+        &mut self,
+    ) -> Result<Option<(super::AcknowledgedSourceGeneration, String, SemanticSnapshotRoot)>> {
+        let Some(current) = current_semantic(&self.db)? else { return Ok(None); };
+        let Some(source) = self.capture_acknowledged_source(&current.target)? else { return Ok(None); };
+        if source.generation() != current.source_generation || source.selection().root != current.source
+            || !self.semantic_pin_source_is_live(&source, &current.profile)?
+        {
+            return Ok(None);
+        }
+        Ok(Some((source, current.profile, current.snapshot)))
+    }
+
+    #[doc(hidden)]
+    pub fn retain_current_named_semantic_selection(
+        &mut self, source: &super::AcknowledgedSourceGeneration, profile: &str,
+        snapshot: SemanticSnapshotRoot, name: &str,
+    ) -> Result<Option<wosy_daemon::SemanticPinIntent>> {
+        let selected = source.selection();
+        if self.project.to_str() != Some(selected.project.as_str())
+            || !self.semantic_pin_source_is_live(source, profile)?
+        {
+            return Ok(None);
+        }
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let exact = Exact { target: selected.target.clone(), profile: profile.to_owned(),
+            source: selected.root, source_generation: source.generation(), snapshot };
+        if current_semantic(&tx)?.as_ref() != Some(&exact) { return Ok(None); }
+        let pin = retain(&tx, Key::Named(name), exact)?;
+        let reflection = named_reflection(selected.project.clone(), name, pin);
+        tx.commit()?;
+        Ok(Some(reflection))
+    }
+
+    #[doc(hidden)]
+    pub fn read_named_semantic_generation(&self, name: &str) -> Result<Option<i64>> {
+        Ok(read(&self.db, Key::Named(name))?.map(|intent| intent.generation))
+    }
+
+    /// Listing doesn't open the daemon or create or migrate a database.
+    #[doc(hidden)]
+    pub fn readonly_semantic_pins(project: &std::path::Path) -> Result<Vec<wosy_daemon::SemanticPinIntent>> {
+        use rusqlite::OpenFlags;
+        use std::os::unix::fs::MetadataExt;
+        let root = project.canonicalize()?;
+        let owner = root.to_str().ok_or("local project path is not UTF-8")?;
+        let local = root.join(".wosy");
+        let dir = match std::fs::symlink_metadata(&local) {
+            Ok(meta) if meta.is_dir() => meta,
+            Ok(_) => return Err("redirected local semantic pin directory".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let path = local.join("client.sqlite");
+        let location = super::SqliteLocation { device: dir.dev() };
+        location.check_file(&path, true)?;
+        if !path.exists() { return Ok(Vec::new()); }
+        for suffix in ["client.sqlite-journal","client.sqlite-wal","client.sqlite-shm"] {
+            location.check_file(&local.join(suffix), true)?;
+        }
+        let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        location.check_database(&path)?;
+        let version: i64 = db.query_row("PRAGMA main.user_version", [], |row| row.get(0))?;
+        if version < 8 { return Ok(Vec::new()); }
+        if version != 8 && version != 9 { return Err("incompatible local semantic pin schema".into()); }
+        let mut statement = db.prepare(
+            "SELECT key_kind,key_name,target,profile,source,source_generation,snapshot,pin_generation
+             FROM semantic_pin_intents WHERE retained=1 ORDER BY key_kind,key_name",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let key_name = row.get::<_,String>(1)?;
+            let key = match row.get::<_,i64>(0)? {
+                0 => wosy_daemon::SemanticPinKey::Named(key_name),
+                1 => wosy_daemon::SemanticPinKey::LatestCompiledBranch(key_name),
+                2 if key_name.is_empty() => wosy_daemon::SemanticPinKey::DirtyWorktree,
+                _ => return Err("invalid persisted semantic pin key".into()),
+            };
+            result.push(wosy_daemon::SemanticPinIntent {
+                key, project: owner.to_owned(), target: row.get(2)?, profile: row.get(3)?,
+                source: NodeId(row.get::<_,[u8;32]>(4)?), source_generation: row.get(5)?,
+                snapshot: NodeId(row.get::<_,[u8;32]>(6)?), generation: row.get(7)?, retained: true,
+            });
+        }
+        Ok(result)
+    }
 }
 
 #[cfg(target_os = "linux")]

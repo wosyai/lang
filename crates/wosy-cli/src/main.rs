@@ -38,6 +38,9 @@ mod native_executable_inputs;
 #[path = "ordinary_incremental.rs"]
 mod ordinary_incremental;
 
+#[cfg(target_os = "linux")]
+mod semantic_cache_command;
+
 #[derive(Parser)]
 #[command(name = "wosy")]
 struct Arguments {
@@ -54,6 +57,9 @@ enum Command {
         #[command(subcommand)]
         command: DepCommand,
     },
+    /// Retain or inspect project-local semantic snapshots.
+    #[cfg(target_os = "linux")]
+    Cache { #[command(subcommand)] command: CacheCommand },
     Parse {
         target: Option<String>,
     },
@@ -69,6 +75,14 @@ enum Command {
         #[arg(trailing_var_arg = true)]
         arguments: Vec<String>,
     },
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Subcommand)]
+enum CacheCommand {
+    Pin { name: String },
+    Unpin { name: String },
+    List,
 }
 
 #[derive(Subcommand)]
@@ -121,6 +135,14 @@ fn main() -> ExitCode {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        Command::Cache { command } => match semantic_cache_command::run(command) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("wosy: {error}");
+                ExitCode::from(1)
+            }
+        },
         Command::Parse { target } => match parse_command(target.as_deref()) {
             Ok(valid) => {
                 if valid {

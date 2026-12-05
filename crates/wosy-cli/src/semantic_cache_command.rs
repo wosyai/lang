@@ -1,0 +1,67 @@
+//! The ordinary local cache surface. It operates on activated semantic
+//! snapshots only; there is no Build, Check, or source-only pin fallback.
+
+use super::CacheCommand;
+use std::{env, io::{self, Write}};
+use wosy_cli::{local_build_daemon::SourceStoreCustody, source_recovery::ClientSourceLimits,
+    source_state::SqliteSourceState};
+use wosy_daemon::{SemanticPinKey, SemanticPinReflection};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+pub(super) fn run(command: CacheCommand) -> Result<()> {
+    let root = wosy_project::discover_root(&env::current_dir()?)?.canonicalize()?;
+    if matches!(command, CacheCommand::List) {
+        let pins = SqliteSourceState::readonly_semantic_pins(&root)?;
+        let mut out = io::stdout().lock();
+        for pin in pins {
+            let name = match &pin.key {
+                SemanticPinKey::Named(name) => format!("named {name}"),
+                SemanticPinKey::LatestCompiledBranch(reference) => format!("branch {reference}"),
+                SemanticPinKey::DirtyWorktree => "worktree dirty".to_owned(),
+            };
+            writeln!(out, "{} {} {} {}", name, pin.target, pin.profile, pin.snapshot.hex())?;
+        }
+        return Ok(());
+    }
+
+    let custody = SourceStoreCustody::try_acquire(&root)?
+        .ok_or("local semantic cache is busy; retry the command")?;
+    let mut client = SqliteSourceState::open(&root, ClientSourceLimits {
+        nodes: usize::MAX, encoded_bytes: usize::MAX,
+    })?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+    runtime.block_on(async {
+        let store = custody.open_store()?;
+        let result: Result<()> = async {
+            let intent = match command {
+                CacheCommand::Pin { name } => {
+                    let (source, profile, snapshot) = client.capture_current_semantic_selection()?
+                        .ok_or("no active semantic SnapshotRoot to pin")?;
+                    if store.read_semantic_snapshot(snapshot)?.is_none() {
+                        return Err("the selected semantic SnapshotRoot is not retained by the local daemon".into());
+                    }
+                    client.retain_current_named_semantic_selection(&source, &profile, snapshot, &name)?
+                        .ok_or("the current semantic SnapshotRoot changed before the pin")?
+                }
+                CacheCommand::Unpin { name } => {
+                    let generation = client.read_named_semantic_generation(&name)?
+                        .ok_or("no named semantic pin with that name")?;
+                    client.release_named_semantic_selection(&name, generation)?
+                        .ok_or("the named semantic pin changed before release")?
+                }
+                CacheCommand::List => unreachable!("list is read-only"),
+            };
+            match store.reflect_semantic_pin(&intent).await? {
+                SemanticPinReflection::Durable => Ok(()),
+                SemanticPinReflection::MissingSnapshot => Err("semantic pin was not reflected: snapshot is missing".into()),
+                SemanticPinReflection::Superseded => Err("semantic pin was superseded by a newer local intent".into()),
+                SemanticPinReflection::RetryAfterConflict => Err("semantic pin has a pending reflection after a storage conflict".into()),
+            }
+        }.await;
+        let close = store.close().await;
+        result?;
+        close?;
+        Ok(())
+    })
+}

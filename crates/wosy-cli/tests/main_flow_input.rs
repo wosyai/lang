@@ -1200,6 +1200,22 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
         assert!(store.reflect_semantic_pin(&wrong).await.is_err());
         assert_eq!(store.reflect_semantic_pin(&pin).await.unwrap(), SemanticPinReflection::Durable);
         assert_eq!(store.reflect_semantic_pin(&pin).await.unwrap(), SemanticPinReflection::Durable);
+        let cli = |verb: &str, name: Option<&str>| {
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_wosy"));
+            command.current_dir(root).args(["cache",verb]);
+            if let Some(name) = name { command.arg(name); }
+            command.output().unwrap()
+        };
+        let db = root.join(".wosy/client.sqlite");
+        let before = fs::read(&db).unwrap();
+        let listed = cli("list",None);
+        assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+        assert_eq!(String::from_utf8(listed.stdout).unwrap(), format!("named evidence app dev {}\n", pin.snapshot.hex()));
+        assert_eq!(fs::read(&db).unwrap(),before,"list must not mutate local storage");
+        let (current,profile,root_identity) = client.capture_current_semantic_selection().unwrap().unwrap();
+        assert_eq!(current.generation(), selected_once.source().generation());
+        assert_eq!(profile,"dev");
+        assert_eq!(root_identity,old);
         let MainFlowInputPreparation::Ready(initial_input) = complete.prepare_input(selected.clone(),
             "dev".into(), None, deadline()).await.unwrap() else { panic!("historical input is verifiable"); };
         let report = serde_json::to_vec(&vec![initial_input.identity().hex(),
@@ -1228,6 +1244,7 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
             usize::MAX, false, Instant::from_std(deadline()), usize::MAX).await.unwrap().is_none());
         assert_eq!(reverted.persist_semantic_snapshot(&mut client, &complete, limits,
             usize::MAX, true, Instant::from_std(deadline()), usize::MAX).await.unwrap(), Some(old));
+        assert!(client.retain_current_named_semantic_selection(selected_once.source(), "dev", old, "stale").unwrap().is_none());
         let reopened = self::client(root);
         assert_eq!(reopened.acknowledged_semantic_snapshot(reverted.source(), "dev").unwrap(), Some(old));
         drop(reopened);
@@ -1272,6 +1289,8 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
         assert!(!released.retained);
         assert_eq!(historical.reflect_semantic_pin(&released).await.unwrap(), SemanticPinReflection::Durable);
         assert_eq!(historical.reflect_semantic_pin(&pin).await.unwrap(), SemanticPinReflection::Superseded);
+        let listed = cli("list",None);
+        assert!(listed.status.success() && listed.stdout.is_empty());
         assert_eq!(reopened.retire_unreferenced_local_source(&[]).unwrap().retained_roots, 1);
         assert!(historical.evict_inactive_owned_semantic_snapshot(&new, selected.root, old).await.unwrap().is_some());
         assert!(historical.read_semantic_snapshot(old).unwrap().is_none());

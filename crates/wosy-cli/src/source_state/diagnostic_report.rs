@@ -561,6 +561,18 @@ impl SqliteSourceState {
         Ok(answer)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn semantic_pin_source_is_live(
+        &mut self, expected: &AcknowledgedSourceGeneration, profile: &str,
+    ) -> Result<bool> {
+        let deadline = diagnostic_deadline(Duration::from_secs(120))?;
+        match self.capture_live(&expected.selection().target, profile, deadline, usize::MAX, false)? {
+            Ok(current) => Ok(current.captured.selection() == expected.selection()
+                && current.captured.source.generation() == expected.generation()),
+            Err(_) => Ok(false),
+        }
+    }
+
     fn capture_live(
         &mut self, target: &str, profile: &str, deadline: impl Into<Option<Instant>> + Copy, max_authored_source_bytes: usize,
         observe_builder: bool,

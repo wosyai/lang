@@ -41,7 +41,7 @@ pub enum SemanticPinReflection {
 impl SemanticPinIntent {
     fn validate(&self) -> Result<()> {
         let key = match &self.key {
-            SemanticPinKey::Named(name) => !name.trim().is_empty(),
+            SemanticPinKey::Named(name) => !name.trim().is_empty() && !name.chars().any(char::is_control),
             SemanticPinKey::LatestCompiledBranch(reference) => {
                 self.retained && reference.strip_prefix("refs/heads/").is_some_and(|name| !name.is_empty())
             }

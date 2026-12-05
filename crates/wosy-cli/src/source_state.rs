@@ -185,7 +185,7 @@ impl SqliteSourceState {
                  PRAGMA main.user_version = 1;
                  PRAGMA cst.user_version = 1;",
             )?,
-            (1..=8, 1) => {}
+            (1..=9, 1) => {}
             _ => return Err("incompatible local source state schema".into()),
         }
         if version < 2 {
@@ -235,6 +235,18 @@ impl SqliteSourceState {
             )?;
         }
         if version < 8 { semantic_pins::initialize(&tx)?; }
+        if version < 9 {
+            tx.execute_batch(
+                "CREATE TABLE current_semantic_selection (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=0),
+                    target TEXT NOT NULL, profile TEXT NOT NULL,
+                    source BLOB NOT NULL CHECK(length(source)=32),
+                    generation INTEGER NOT NULL CHECK(generation>0),
+                    snapshot BLOB NOT NULL CHECK(length(snapshot)=32)
+                 ) STRICT, WITHOUT ROWID;
+                 PRAGMA main.user_version = 9;",
+            )?;
+        }
         tx.commit()?;
         Ok(Self { project, db, limits })
     }
