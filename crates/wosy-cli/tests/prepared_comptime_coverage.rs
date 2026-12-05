@@ -2491,6 +2491,9 @@ fn exact_comptime_capture_of_concrete_imported_namespace_binding() {
     let fixture = Scratch::new();
     let root = &fixture.0;
     typed_aggregate_project(root);
+    let manifest = root.join("wosy.toml");
+    fs::write(&manifest, fs::read_to_string(&manifest).unwrap()
+        .replace(""artifact-build-ordered"", ""artifact-build-ordered-project"")).unwrap();
     let main = root.join("main.w");
     let previous = fs::read_to_string(&main).unwrap();
     fs::write(root.join("library.w"), "%%start\nu32 constant = 14;\n%%end\n").unwrap();
@@ -2499,10 +2502,6 @@ fn exact_comptime_capture_of_concrete_imported_namespace_binding() {
     // The spec permits concrete surrounding bindings. Keep this program
     // intact: the qualified read must resolve in the actual evaluator.
     let result = typed_aggregate_command(root, "build");
-    if !result.status.success() {
-        assert!(!root.join("evaluator-builds").exists());
-        assert!(!root.join("evaluator-order").exists());
-    }
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     typed_aggregate_success(root, "run");
     assert_eq!(fs::read(root.join("evaluator-order")).unwrap(), b"[14,10]\n");

@@ -132,7 +132,7 @@ attributes #0 = { noreturn "wasm-import-module"="wasi_snapshot_preview1" "wasm-i
             print(json.dumps(evaluator_import_shape(module)), file=log)
 
 elif operation in ("artifact-check", "artifact-build", "artifact-build-min", "artifact-build-ordered",
-                   "artifact-build-exported", "artifact-build-footprint"):
+                   "artifact-build-ordered-project", "artifact-build-exported", "artifact-build-footprint"):
     require_no_forensic_spool()
     if operation == "artifact-check":
         ir, runtime, output = map(Path, args[:3])
@@ -145,7 +145,7 @@ elif operation in ("artifact-check", "artifact-build", "artifact-build-min", "ar
         expected = -2147483648 if operation == "artifact-build-min" else 10
         if Path("refuse-final-builder").is_file():
             sys.exit(72)
-    if operation == "artifact-build-ordered":
+    if operation in ("artifact-build-ordered", "artifact-build-ordered-project"):
         checks = [("first", 14), ("second", 10), ("tied", 4)]
     elif operation == "artifact-build-exported":
         if Path("audit-compiler-reuse").exists():
@@ -170,6 +170,11 @@ elif operation in ("artifact-check", "artifact-build", "artifact-build-min", "ar
     checker = []
     previous = "true"
     for index, (binding, value) in enumerate(checks):
+        if operation == "artifact-build-ordered-project":
+            # Observe the actual entry-module globals, not another same-named slot.
+            binding = "wosy_global__" + "__".join(
+                part.encode().hex() for part in ("app", "main.w", binding)
+            )
         read = f"call i32 @{binding}()" if export_check else f"load i32, ptr @{binding}"
         checker.append(f"  %v{index} = {read}")
         checker.append(f"  %q{index} = icmp eq i32 %v{index}, {value}")
