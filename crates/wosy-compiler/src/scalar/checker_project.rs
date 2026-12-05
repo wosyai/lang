@@ -33918,9 +33918,24 @@ core.require(false, {leaf_output});
                 assert_eq!(failure.witness.axes().len(), 0);
                 assert_eq!(failure.files()[0].text.as_ref(), expected);
             }
-            let live = program.replace("(ready || truth", "(!ready || truth");
-            let prepared = prepare_proof_target(&app, &live).unwrap();
-            assert!(matches!(run_closed_without_named_proofs(&prepared, scope, 1), Err(ProjectCheck::Unsupported)));
+            // The right operand is reached, not a second independent root.
+            // An actual true return keeps the original Narrow output, while
+            // an actual false return reaches the next unrelated requirement.
+            for (argument, expected_code) in [("ready", 37), ("false", 9)] {
+                let live = program.replace("(ready || truth(ready))",
+                    &format!("(!ready || truth({argument}))"));
+                let prepared = prepare_proof_target(&app, &live).unwrap();
+                let receipt = run_closed_without_named_proofs(&prepared, scope, 1).unwrap();
+                let [failure] = receipt.directives.as_slice() else { panic!("one original obligation"); };
+                assert_eq!(failure.code(), &BigInt::from(expected_code));
+                assert_eq!(failure.witness.axes().len(), 0);
+                if expected_code == 37 {
+                    assert_eq!(failure.files()[0].text.as_ref(), b"{\"type\":{\"kind\":\"bool\"},\"value\":true}\n");
+                } else {
+                    assert_eq!(failure.stderr(), b"unreachable");
+                    assert!(failure.files().is_empty());
+                }
+            }
         }
     }
 
@@ -33965,9 +33980,22 @@ core.require(false, {leaf_output});
                     assert_eq!(failure.witness.axes().len(), 0);
                     assert_eq!(failure.files()[0].text.as_ref(), b"{\"type\":{\"kind\":\"bool\"},\"value\":true}\n");
 
-                    let live = program.replace("(ready || truth(ready)", "(!ready || truth(ready)");
-                    let prepared = prepare(&live);
-                    assert!(matches!(run_closed_without_named_proofs(&prepared, scope, 1), Err(ProjectCheck::Unsupported)));
+                    for (argument, expected_code) in [("ready", 37), ("false", 13)] {
+                        let live = program.replace("(ready || truth(ready))",
+                            &format!("(!ready || truth({argument}))"));
+                        let prepared = prepare(&live);
+                        let receipt = run_closed_without_named_proofs(&prepared, scope, 1).unwrap();
+                        let [failure] = receipt.directives.as_slice() else { panic!("one original obligation"); };
+                        assert_eq!(failure.code(), &BigInt::from(expected_code));
+                        assert_eq!(failure.witness.axes().len(), 0);
+                        if expected_code == 37 {
+                            assert_eq!(failure.stderr(), b"selected");
+                            assert_eq!(failure.files()[0].text.as_ref(), b"{\"type\":{\"kind\":\"bool\"},\"value\":true}\n");
+                        } else {
+                            assert_eq!(failure.stderr(), b"wrong branch");
+                            assert!(failure.files().is_empty());
+                        }
+                    }
                 }
             }
         }
