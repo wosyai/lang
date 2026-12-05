@@ -107,8 +107,7 @@ pub(super) fn emit_expression<'ctx, 'module>(
         ScalarExpression::Name { name, .. } => {
             if name == "null" {
                 return Ok(EmitValue::Basic(
-                    pointer_integer_type(context, state.target_layout)
-                        .const_zero()
+                    context.ptr_type(AddressSpace::default()).const_null()
                         .into(),
                 ));
             }
@@ -326,15 +325,7 @@ pub(super) fn emit_expression<'ctx, 'module>(
         ScalarExpression::Block(block) => emit_block(context, state, block),
         ScalarExpression::RawAddress { place, .. }
         | ScalarExpression::CheckedAddress { place, .. } => Ok(EmitValue::Basic(
-            state
-                .builder
-                .build_ptr_to_int(
-                    place_pointer(context, state, place, None)?,
-                    pointer_integer_type(context, state.target_layout),
-                    "address",
-                )
-                .map_err(builder_error)?
-                .into(),
+            place_pointer(context, state, place, None)?.into(),
         )),
         ScalarExpression::StructLiteral { .. } => {
             return Err("struct literal requires an expected struct type".to_owned())
@@ -724,20 +715,7 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
         }
         ScalarExpression::RawAddress { place, .. }
         | ScalarExpression::CheckedAddress { place, .. } => Ok(EmitValue::Basic(
-            state
-                .builder
-                .build_ptr_to_int(
-                    place_pointer(
-                        context,
-                        state,
-                        place,
-                        Some(ProjectCallScope { module, modules }),
-                    )?,
-                    pointer_integer_type(context, state.target_layout),
-                    "address",
-                )
-                .map_err(builder_error)?
-                .into(),
+            place_pointer(context, state, place, Some(ProjectCallScope { module, modules }))?.into(),
         )),
         ScalarExpression::StructLiteral { .. } => {
             return Err("struct literal requires an expected struct type".to_owned())
@@ -918,7 +896,7 @@ fn allocation_root_name(place: &crate::ScalarPlace) -> Result<&str, String> {
 fn core_effect_owners<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
-    address: inkwell::values::IntValue<'ctx>,
+    address: PointerValue<'ctx>,
     candidates: &[InvalidationCandidate],
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<Vec<(String, inkwell::values::IntValue<'ctx>)>, String> {
@@ -932,10 +910,6 @@ fn core_effect_owners<'ctx, 'module>(
         let name = allocation_root_name(&candidate.place.place)?.to_owned();
         let selected = if multiple {
             let pointer = place_pointer(context, state, &candidate.place.place, project)?;
-            let pointer = state
-                .builder
-                .build_ptr_to_int(pointer, address.get_type(), "candidate_address")
-                .map_err(builder_error)?;
             state
                 .builder
                 .build_int_compare(IntPredicate::EQ, pointer, address, "core_effect_target")
@@ -989,7 +963,7 @@ fn emit_core_invalidation<'ctx, 'module>(
         }
         None => emit_expression(context, state, &arguments[0])?,
     })?
-    .into_int_value();
+    .into_pointer_value();
     if operation == CoreOperationId::Invalidate {
         if !matches!(inputs, InvalidationInputs::Invalidate) {
             return Err("inconsistent core.invalidate inputs".to_owned());
@@ -1159,7 +1133,7 @@ fn emit_core_invalidation<'ctx, 'module>(
         }
         None => emit_expression(context, state, &arguments[1])?,
     })?
-    .into_int_value();
+    .into_pointer_value();
     let length = take_basic(match project {
         Some(scope) => emit_project_typed_expression(
             context,
@@ -1172,14 +1146,7 @@ fn emit_core_invalidation<'ctx, 'module>(
         None => emit_typed_expression(context, state, &arguments[2], &ScalarType::U64)?,
     })?
     .into_int_value();
-    let pointer = state
-        .builder
-        .build_int_to_ptr(
-            raw,
-            context.ptr_type(AddressSpace::default()),
-            "rebound_address",
-        )
-        .map_err(builder_error)?;
+    let pointer = raw;
     let owners = core_effect_owners(context, state, address, &candidates, project)?;
     let multiple = owners.len() > 1;
     for (name, selected) in owners {
@@ -1296,7 +1263,7 @@ fn emit_core_alloc_project<'ctx, 'module>(
 }
 
 fn emit_core_alloc_values<'ctx, 'module>(
-    context: &'ctx Context,
+    _context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     size: BasicValueEnum<'ctx>,
     alignment: BasicValueEnum<'ctx>,
@@ -1313,15 +1280,7 @@ fn emit_core_alloc_values<'ctx, 'module>(
         .basic()
         .ok_or_else(|| "core allocation runtime returned no pointer".to_owned())?
         .into_pointer_value();
-    let address = state
-        .builder
-        .build_ptr_to_int(
-            pointer,
-            pointer_integer_type(context, state.target_layout),
-            "allocation_address",
-        )
-        .map_err(builder_error)?;
-    Ok(EmitValue::Basic(address.into()))
+    Ok(EmitValue::Basic(pointer.into()))
 }
 
 fn emit_core_free<'ctx, 'module>(
@@ -1333,7 +1292,7 @@ fn emit_core_free<'ctx, 'module>(
     let [pointer] = arguments else {
         return Err("core.free has invalid argument arity".to_owned());
     };
-    let value = take_basic(emit_expression(context, state, pointer)?)?.into_int_value();
+    let value = take_basic(emit_expression(context, state, pointer)?)?.into_pointer_value();
     emit_core_free_value(context, state, value)
 }
 
@@ -1351,27 +1310,20 @@ fn emit_core_free_project<'ctx, 'module>(
     let value = take_basic(emit_project_expression(
         context, state, pointer, module, modules,
     )?)?
-    .into_int_value();
+    .into_pointer_value();
     emit_core_free_value(context, state, value)
 }
 
 fn emit_core_free_value<'ctx, 'module>(
-    context: &'ctx Context,
+    _context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
-    value: inkwell::values::IntValue<'ctx>,
+    value: PointerValue<'ctx>,
 ) -> Result<EmitValue<'ctx>, String> {
     let deallocator = state
         .module
         .get_function(CORE_FREE_SYMBOL)
         .ok_or_else(|| "core free runtime declaration is missing".to_owned())?;
-    let pointer = state
-        .builder
-        .build_int_to_ptr(
-            value,
-            context.ptr_type(AddressSpace::default()),
-            "free_pointer",
-        )
-        .map_err(builder_error)?;
+    let pointer = value;
     state
         .builder
         .build_call(deallocator, &[pointer.into()], "free")
@@ -1869,7 +1821,7 @@ fn emit_core_offset<'ctx, 'module>(
     let [pointer, count] = arguments else {
         return Err("core.offset has invalid argument arity".to_owned());
     };
-    let pointer = take_basic(emit_expression(context, state, pointer)?)?.into_int_value();
+    let pointer = take_basic(emit_expression(context, state, pointer)?)?.into_pointer_value();
     let count = take_basic(emit_typed_expression(
         context,
         state,
@@ -1897,7 +1849,7 @@ fn emit_core_offset_project<'ctx, 'module>(
     let pointer = take_basic(emit_project_expression(
         context, state, pointer, module, modules,
     )?)?
-    .into_int_value();
+    .into_pointer_value();
     let count = take_basic(emit_project_typed_expression(
         context,
         state,
@@ -1913,34 +1865,19 @@ fn emit_core_offset_project<'ctx, 'module>(
 fn emit_core_offset_values<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
-    pointer: inkwell::values::IntValue<'ctx>,
+    pointer: PointerValue<'ctx>,
     count: inkwell::values::IntValue<'ctx>,
     pointee: &ScalarType,
 ) -> Result<EmitValue<'ctx>, String> {
     let element = storage_type(context, pointee, state.layouts, state.target_layout)?;
-    let base = state
-        .builder
-        .build_int_to_ptr(
-            pointer,
-            context.ptr_type(AddressSpace::default()),
-            "offset_base",
-        )
-        .map_err(builder_error)?;
+    let base = pointer;
     let advanced = unsafe {
         state
             .builder
             .build_in_bounds_gep(element, base, &[count], "offset")
     }
     .map_err(builder_error)?;
-    let address = state
-        .builder
-        .build_ptr_to_int(
-            advanced,
-            pointer_integer_type(context, state.target_layout),
-            "offset_address",
-        )
-        .map_err(builder_error)?;
-    Ok(EmitValue::Basic(address.into()))
+    Ok(EmitValue::Basic(advanced.into()))
 }
 
 fn emit_core_load<'ctx, 'module>(
@@ -1955,7 +1892,7 @@ fn emit_core_load<'ctx, 'module>(
     let [pointer] = arguments else {
         return Err("core.load has invalid argument arity".to_owned());
     };
-    let pointer = take_basic(emit_expression(context, state, pointer)?)?.into_int_value();
+    let pointer = take_basic(emit_expression(context, state, pointer)?)?.into_pointer_value();
     emit_core_load_values(context, state, pointer, &type_argument.ty)
 }
 
@@ -1976,7 +1913,7 @@ fn emit_core_load_project<'ctx, 'module>(
     let pointer = take_basic(emit_project_expression(
         context, state, pointer, module, modules,
     )?)?
-    .into_int_value();
+    .into_pointer_value();
     emit_core_load_values(context, state, pointer, &type_argument.ty)
 }
 
@@ -2001,17 +1938,10 @@ fn emit_value_field<'ctx, 'module>(
 fn emit_core_load_values<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
-    pointer: inkwell::values::IntValue<'ctx>,
+    pointer: PointerValue<'ctx>,
     pointee: &ScalarType,
 ) -> Result<EmitValue<'ctx>, String> {
-    let base = state
-        .builder
-        .build_int_to_ptr(
-            pointer,
-            context.ptr_type(AddressSpace::default()),
-            "load_base",
-        )
-        .map_err(builder_error)?;
+    let base = pointer;
     if matches!(
         pointee,
         ScalarType::Struct(_) | ScalarType::Array { .. } | ScalarType::RuntimeArray { .. }
@@ -2845,6 +2775,15 @@ pub(super) fn emit_binary_values<'ctx, 'module>(
             }
         }
         .map_err(builder_error);
+    }
+    if let (BasicValueEnum::PointerValue(a), BasicValueEnum::PointerValue(b)) = (left, right) {
+        let predicate = match operator {
+            BinaryOperator::Equal => IntPredicate::EQ,
+            BinaryOperator::NotEqual => IntPredicate::NE,
+            _ => return Err("non-equality operator on pointer operands".into()),
+        };
+        return state.builder.build_int_compare(predicate, a, b, "pointer_cmp")
+            .map(|v| EmitValue::Basic(v.into())).map_err(builder_error);
     }
     let left = left.into_int_value();
     let right = right.into_int_value();

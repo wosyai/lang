@@ -572,6 +572,20 @@ fn emit_prepared_runtime_enum<'ctx>(
     Ok(())
 }
 
+/// Set the target's pointer size and ABI alignment before constructing any
+/// loads or stores: LLVM's default is a 64-bit pointer even on a WASM host
+/// interface. Other target-machine choices belong to the artifact builder.
+fn configure_pointer_layout(module: &Module<'_>, target: ScalarTargetLayout) -> Result<(), String> {
+    let layout = match target {
+        ScalarTargetLayout::WASM32 => "e-p:32:32-i64:64-i128:128",
+        ScalarTargetLayout::NATIVE64 => "e-p:64:64-i64:64-i128:128",
+        _ => return Err(format!("unsupported LLVM target layout {target:?}")),
+    };
+    let data = inkwell::targets::TargetData::create(layout);
+    module.set_data_layout(&data.get_data_layout());
+    Ok(())
+}
+
 fn emit_single_module_llvm<'a>(
     source: &'a wosy_syntax::SourceIdentity,
     items: &'a [ScalarItem],
@@ -604,6 +618,7 @@ fn emit_single_module_llvm<'a>(
     };
     let context = Context::create();
     let module = ManuallyDrop::new(context.create_module(&source.path));
+    configure_pointer_layout(&module, target_layout)?;
     let builder = context.create_builder();
     let layouts = crate::scalar::layout::ScalarLayoutIndex::program(layouts);
     let structs = structs.iter().collect::<Vec<_>>();
@@ -890,6 +905,9 @@ fn emit_single_module_llvm<'a>(
     if !exports.is_empty() {
         emit_wasm_root_export_wrappers(&context, &module, &functions, exports)?;
     }
+    if prepared_render {
+        exclusive_alias::annotate(&context, &module, &functions, &signatures)?;
+    }
     finish_partition(
         ManuallyDrop::into_inner(module),
         source.path.clone(),
@@ -1055,6 +1073,7 @@ fn emit_project_llvm<'a>(
         .first()
         .ok_or_else(|| "project has no reachable modules".to_owned())?
         .target_layout;
+    configure_pointer_layout(&module, target_layout)?;
     let mut globals = BTreeMap::new();
     let mut functions = BTreeMap::new();
     let mut signatures = BTreeMap::new();
@@ -1456,6 +1475,9 @@ fn emit_project_llvm<'a>(
     if !exports.is_empty() {
         emit_wasm_root_export_wrappers(&context, &module, &functions, exports)?;
     }
+    if prepared_render {
+        exclusive_alias::annotate(&context, &module, &functions, &signatures)?;
+    }
     finish_partition(
         ManuallyDrop::into_inner(module),
         module_name,
@@ -1526,13 +1548,19 @@ impl LlvmPartition {
                     excluded.push(index);
                 }
             }
-            let mut lines = self.text.lines();
+            let mut lines = self.text.lines().peekable();
             if let Some(first) = lines.next() {
                 output.write_all(first.as_bytes())?;
             }
             if let Some(second) = lines.next() {
                 output.write_all(b"\n")?;
                 output.write_all(second.as_bytes())?;
+            }
+            let mut header_len = 2;
+            while lines.peek().is_some_and(|line| line.starts_with("target ")) {
+                output.write_all(b"\n")?;
+                output.write_all(lines.next().expect("peeked target header").as_bytes())?;
+                header_len += 1;
             }
             output.write_all(b"\n\n")?;
             for declaration in &self.declarations {
@@ -1553,7 +1581,7 @@ impl LlvmPartition {
             let mut excluded = excluded.into_iter().peekable();
             let mut first = true;
             for (index, line) in lines.enumerate() {
-                if excluded.peek() == Some(&(index + 2)) {
+                if excluded.peek() == Some(&(index + header_len)) {
                     excluded.next();
                     continue;
                 }
@@ -1891,6 +1919,7 @@ fn legacy_definition_function_type<'ctx>(
     }
 }
 
+mod exclusive_alias;
 mod aggregate_transfer;
 mod memory;
 mod runtime_enum_match;
@@ -1899,7 +1928,7 @@ use memory::{
     emit_array_literal, emit_place_value, emit_place_value_in_project, emit_struct_literal,
     emit_typed_expression, emit_utf8_literal, entry_alloca, entry_storage_alloca, extract_output, float_constant,
     integer_constant, integer_scalar_type, integer_type, integer_width, place_pointer,
-    pointer_integer_type, storage_alignment, storage_type, storage_type_and_alignment, store_value, struct_member_place, structure, take_basic,
+    storage_alignment, storage_type, storage_type_and_alignment, store_value, struct_member_place, structure, take_basic,
     value_type,
 };
 fn emit_binding_value<'ctx, 'module>(
@@ -2140,7 +2169,7 @@ fn release_automatic_return_result_owners<'ctx, 'module>(
                 "return_result_owner",
             )
             .map_err(builder_error)?
-            .into_int_value();
+            .into_pointer_value();
         let block = state
             .builder
             .get_insert_block()
@@ -2155,7 +2184,7 @@ fn release_automatic_return_result_owners<'ctx, 'module>(
             .build_int_compare(
                 IntPredicate::NE,
                 address,
-                address.get_type().const_zero(),
+                address.get_type().const_null(),
                 "return_result_release_live",
             )
             .map_err(builder_error)?;
@@ -2170,14 +2199,7 @@ fn release_automatic_return_result_owners<'ctx, 'module>(
             .build_conditional_branch(is_live, free, next)
             .map_err(builder_error)?;
         state.builder.position_at_end(free);
-        let pointer = state
-            .builder
-            .build_int_to_ptr(
-                address,
-                context.ptr_type(AddressSpace::default()),
-                "return_result_release",
-            )
-            .map_err(builder_error)?;
+        let pointer = address;
         declare_core_runtime(context, state.module);
         let release = state
             .module
@@ -3733,7 +3755,7 @@ struct JoinedAssignmentPrevious<'ctx> {
     owner_slot: PointerValue<'ctx>,
     storage: PointerValue<'ctx>,
     owner: inkwell::values::IntValue<'ctx>,
-    address: inkwell::values::IntValue<'ctx>,
+    address: PointerValue<'ctx>,
 }
 
 fn capture_joined_assignment_previous<'ctx>(
@@ -3773,7 +3795,7 @@ fn capture_joined_assignment_previous<'ctx>(
             "joined_previous_address",
         )
         .map_err(builder_error)?
-        .into_int_value();
+        .into_pointer_value();
     Ok(Some(JoinedAssignmentPrevious {
         owner_slot,
         storage: *destination,
@@ -4347,7 +4369,7 @@ fn transition_joined_checked_assignment<'ctx, 'module>(
         }
         CheckedAssignmentOwner::Borrowed => (value, context.bool_type().const_zero()),
     };
-    let address = take_basic(value.clone())?.into_int_value();
+    let address = take_basic(value.clone())?.into_pointer_value();
     let different = state
         .builder
         .build_int_compare(
@@ -4362,7 +4384,7 @@ fn transition_joined_checked_assignment<'ctx, 'module>(
         .build_int_compare(
             IntPredicate::NE,
             previous_address,
-            previous_address.get_type().const_zero(),
+            previous_address.get_type().const_null(),
             "joined_previous_live",
         )
         .map_err(builder_error)?;
@@ -4387,14 +4409,7 @@ fn transition_joined_checked_assignment<'ctx, 'module>(
         .build_conditional_branch(release, free, next)
         .map_err(builder_error)?;
     state.builder.position_at_end(free);
-    let pointer = state
-        .builder
-        .build_int_to_ptr(
-            previous_address,
-            context.ptr_type(AddressSpace::default()),
-            "joined_previous_pointer",
-        )
-        .map_err(builder_error)?;
+    let pointer = previous_address;
     declare_core_runtime(context, state.module);
     let release = state
         .module
@@ -4654,7 +4669,7 @@ fn dereference_requires_null_guard<'ctx, 'module>(
 fn emit_checked_dereference_guard<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
-    address: inkwell::values::IntValue<'ctx>,
+    address: PointerValue<'ctx>,
 ) -> Result<(), String> {
     if let Some(access) = state.project_names.and_then(|names| names.checked_access.as_ref()) {
         return emit_checked_access_call(state, &access.non_null, &[address.into()]);
@@ -4667,7 +4682,7 @@ fn emit_checked_dereference_guard<'ctx, 'module>(
         .build_int_compare(
             IntPredicate::EQ,
             address,
-            address.get_type().const_int(0, false),
+            address.get_type().const_null(),
             "deref_is_null",
         )
         .map_err(builder_error)?;

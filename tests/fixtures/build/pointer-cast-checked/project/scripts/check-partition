@@ -10,10 +10,10 @@ This script:
 
 1. Verifies the properties the golden carries, on the single project
    `run` function slice (package `pointer-cast-checked`):
-     - both assertion directions lower as pure same-width value flow:
+     - both assertion directions lower as pure pointer value flow:
        the cast results land in the bound `shared` (`*u8`) and `writer`
-       (`*!u8`) slots with plain `store i32` lines and no conversion
-       instruction (`bitcast` is absent);
+       (`*!u8`) slots with plain `store ptr` lines and no conversion
+       instruction (no pointer-to-integer round trip or bitcast);
      - every bound checked use keeps its null guard (`deref_null`
        sites present for the shared read, the exclusive reads, and the
        exclusive writes).
@@ -62,15 +62,15 @@ def main():
         body = bodies[0]
     if "call ptr @__wosy_core_alloc(i64 2, i64 1)" not in body:
         failures.append("missing 2-byte checked storage allocation site")
-    if "ptr %shared" not in body:
+    if not re.search(r"(?m)^  (%storage\d+) = load ptr, ptr %storage,.*\n  store ptr \1, ptr %shared,", body):
         failures.append("missing pass-through store into the shared assertion")
-    if "ptr %writer" not in body:
+    if not re.search(r"(?m)^  (%storage\d+) = load ptr, ptr %storage,.*\n  store ptr \1, ptr %writer,", body):
         failures.append("missing pass-through store into the exclusive assertion")
     guards = re.findall(r"deref_null", body)
     if not guards:
         failures.append("missing null guards on the bound checked uses")
-    if "bitcast" in body:
-        failures.append("unexpected bitcast conversion in project function")
+    if re.search(r"\b(?:bitcast|inttoptr|ptrtoint)\b", body):
+        failures.append("unexpected pointer conversion in project function")
     if failures:
         for failure in failures:
             print(f"check-partition: {failure}")
@@ -82,7 +82,7 @@ def main():
         return 1
     print(
         "check-partition: shared/exclusive pass-through stores present, "
-        f"checked-use guards present (x{len(guards)}), no bitcast"
+        f"checked-use guards present (x{len(guards)}), no pointer conversion"
     )
     return 0
 

@@ -3722,8 +3722,8 @@ fn check_expression_type_in_module(
             overloads,
             inference,
         ),
-        ScalarExpression::IndexedRead { place, .. } => place_type_in_module(
-            place,
+        ScalarExpression::IndexedRead { place, .. } => projected_path_type_in_module(
+            ProjectedAccess::Read, place,
             scope,
             module,
             modules,
@@ -5697,7 +5697,7 @@ fn writable_place_type(
         ));
         return ScalarType::Error;
     }
-    let ty = writable_path_type(place, scope, program, diagnostics, overloads, inference);
+    let ty = projected_path_type(ProjectedAccess::Write, place, scope, program, diagnostics, overloads, inference);
     if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. })
         && !(is_direct_fixed_array_element(place, scope)
             && copy_policy(&ty, program.structs, program.enums, &BTreeSet::new())
@@ -5741,8 +5741,8 @@ fn writable_place_type_in_module(
         ));
         return ScalarType::Error;
     }
-    let ty = writable_path_type_in_module(
-        place,
+    let ty = projected_path_type_in_module(
+        ProjectedAccess::Write, place,
         scope,
         module,
         modules,
@@ -5851,7 +5851,11 @@ fn writable_place_contains_raw_dereference_in_module(
     }
 }
 
-fn writable_path_type(
+#[derive(Clone, Copy)]
+enum ProjectedAccess { Read, Write }
+
+fn projected_path_type(
+    access: ProjectedAccess,
     place: &ScalarPlace,
     scope: &BTreeMap<String, ScalarType>,
     program: &ScalarProgramTyping<'_>,
@@ -5881,15 +5885,14 @@ fn writable_path_type(
             inference,
         ) {
             ScalarType::CheckedReference {
-                mutability: ScalarReferenceMutability::Mutable,
-                inner,
-            } => *inner,
+                mutability, inner,
+            } if matches!(access, ProjectedAccess::Read) || mutability == ScalarReferenceMutability::Mutable => *inner,
             ScalarType::Error => ScalarType::Error,
             _ => {
                 diagnostics.push(diagnostic(
                     program,
                     "B0003",
-                    "assignment dereference requires a mutable checked reference",
+                    match access { ProjectedAccess::Read => "indexed dereference requires a checked reference", ProjectedAccess::Write => "assignment dereference requires a mutable checked reference" },
                     *span,
                 ));
                 ScalarType::Error
@@ -5897,7 +5900,7 @@ fn writable_path_type(
         },
         ScalarPlace::Field { base, field, span } => {
             let ScalarType::Struct(structure) =
-                writable_path_type(base, scope, program, diagnostics, overloads, inference)
+                projected_path_type(access, base, scope, program, diagnostics, overloads, inference)
             else {
                 diagnostics.push(diagnostic(program, "B0003", "value has no field", *span));
                 return ScalarType::Error;
@@ -5925,7 +5928,7 @@ fn writable_path_type(
             index_span,
         } => {
             let base_type =
-                writable_path_type(base, scope, program, diagnostics, overloads, inference);
+                projected_path_type(access, base, scope, program, diagnostics, overloads, inference);
             let index_type = expression_type_expected(
                 index,
                 &ScalarType::U64,
@@ -5966,7 +5969,8 @@ fn writable_path_type(
     ty
 }
 
-fn writable_path_type_in_module(
+fn projected_path_type_in_module(
+    access: ProjectedAccess,
     place: &ScalarPlace,
     scope: &BTreeMap<String, ScalarType>,
     module: &ScalarModuleTyping<'_>,
@@ -5999,23 +6003,22 @@ fn writable_path_type_in_module(
             inference,
         ) {
             ScalarType::CheckedReference {
-                mutability: ScalarReferenceMutability::Mutable,
-                inner,
-            } => *inner,
+                mutability, inner,
+            } if matches!(access, ProjectedAccess::Read) || mutability == ScalarReferenceMutability::Mutable => *inner,
             ScalarType::Error => ScalarType::Error,
             _ => {
                 diagnostics.push(module_diagnostic(
                     module,
                     "B0003",
-                    "assignment dereference requires a mutable checked reference",
+                    match access { ProjectedAccess::Read => "indexed dereference requires a checked reference", ProjectedAccess::Write => "assignment dereference requires a mutable checked reference" },
                     *span,
                 ));
                 ScalarType::Error
             }
         },
         ScalarPlace::Field { base, field, span } => {
-            let ScalarType::Struct(structure) = writable_path_type_in_module(
-                base,
+            let ScalarType::Struct(structure) = projected_path_type_in_module(
+                access, base,
                 scope,
                 module,
                 modules,
@@ -6063,8 +6066,8 @@ fn writable_path_type_in_module(
             span,
             index_span,
         } => {
-            let base_type = writable_path_type_in_module(
-                base,
+            let base_type = projected_path_type_in_module(
+                access, base,
                 scope,
                 module,
                 modules,
@@ -8426,7 +8429,7 @@ fn check_expression_type(
             inference,
         ),
         ScalarExpression::IndexedRead { place, .. } => {
-            place_type(place, scope, program, diagnostics, overloads, inference)
+            projected_path_type(ProjectedAccess::Read, place, scope, program, diagnostics, overloads, inference)
         }
         ScalarExpression::StructLiteral { .. } => ScalarType::Error,
         ScalarExpression::ArrayLiteral { span, .. } => {

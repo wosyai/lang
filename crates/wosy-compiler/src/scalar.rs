@@ -5194,8 +5194,7 @@ fn derive_expression_with_places(node: &CstNode, places: &contextual::Contextual
 fn derive_place(node: &CstNode, places: &contextual::ContextualPlaces) -> ScalarPlace {
     match node.kind() {
         SyntaxKind::ParenthesizedDereferencePlace => derive_place(
-            &direct_nodes(node)
-                .into_iter()
+            &node.descendants()
                 .find(|child| child.kind() == SyntaxKind::Dereference)
                 .expect("parenthesized dereference place"),
             places,
