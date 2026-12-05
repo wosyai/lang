@@ -77,6 +77,8 @@ pub(crate) struct CallablePointFacts {
         (OccurrenceOrdinal, super::ReferenceBindingId, super::ReferenceBindingId)>,
     pub(super) direct_array_call_receivers: HashMap<OccurrenceOrdinal,
         (super::CfgPointId, super::ReferenceBindingId, ScalarType)>,
+    pub(super) conditional_record_returns: BTreeMap<usize,
+        (super::CfgPointId, [(OccurrenceOrdinal, super::CfgPointId, super::CfgPointId); 2])>,
     pub(super) owning_record_call_receivers: HashMap<super::ReferenceBindingId,
         (super::CfgPointId, super::CfgPointId, OccurrenceOrdinal, super::ScalarStructId)>,
     pub(super) ordinary_projected_carriers: std::collections::HashSet<super::ReferenceBindingId>,

@@ -1596,6 +1596,31 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let edges = ReferenceConditionalEdges { branch, terminals: [then_arm.end, else_arm.end], join };
         self.connect_reference_conditional(&edges, region);
         self.record_conditional_inputs(&edges, expression);
+        // A nominal root return can carry a different real allocation
+        // on each edge. Record the exact authored tail and lexical exit
+        // of each arm; this is only a nomination until ownership closes.
+        if self.capture_projected_owners && scope == ReferenceScopeId(0)
+            && matches!(self.call_sites.boundary.root_outputs.as_slice(), [output]
+                if matches!(&output.ty, ScalarType::Struct(_))
+                    && self.call_sites.structure.checked_types.expressions.get(&expression) == Some(&output.ty))
+            && self.call_sites.structure.blocks[self.call_sites.structure.root.0].final_outputs()
+                .next().is_some_and(|slot| slot.output == 0 && slot.expression == expression)
+        {
+            if let ConditionalRegion::Value { then_block, else_block, .. } = region {
+                let candidate = |ordinal: BlockOrdinal, arm: &ReferenceConditionalArm| {
+                    let [value] = arm.result.output_points.as_slice() else { return None; };
+                    let mut outputs = self.call_sites.structure.blocks[ordinal.0].final_outputs();
+                    let output = outputs.next()?;
+                    if output.output != 0 || outputs.next().is_some()
+                        || self.proof_points.evaluations.get(&output.expression) != Some(value)
+                    { return None; }
+                    Some((output.expression, *value, arm.end))
+                };
+                if let (Some(then_arm), Some(else_arm)) = (candidate(*then_block, &then_arm), candidate(*else_block, &else_arm)) {
+                    self.proof_points.conditional_record_returns.insert(expression.0, (join, [then_arm, else_arm]));
+                }
+            }
+        }
         if let Some((binding, present_on_then, direct)) = guarded {
             if let Some([then, otherwise]) = edges.entries(&self.cfg.points) {
                 let condition = match region {
