@@ -1074,10 +1074,12 @@ pub(super) fn definition_type<'ctx>(
         let forward = plan.guarded_array_descriptor_forward.is_some();
         let choice = plan.guarded_array_descriptor_producer_choice.is_some();
         let projected = plan.projected_array_return.is_some();
-        if (forward && choice)
+        let direct = plan.direct_array_return.is_some();
+        if (direct && (projected || forward || choice || plan.literal_array.is_some()))
+            || (forward && choice)
             || (projected && (forward || choice || plan.literal_array.is_some()))
             || ((forward || choice) && (parameters.as_slice() != [ScalarType::U64] || plan.literal_array.is_some()))
-            || (!(forward || choice || projected) && !matches!(plan.literal_array, Some(ClosedLiteralArray::FreshLeaf { .. })))
+            || (!(forward || choice || projected || direct) && !matches!(plan.literal_array, Some(ClosedLiteralArray::FreshLeaf { .. })))
             || !matches!(outputs.outputs.as_slice(), [crate::ScalarOutput { ty: ScalarType::RuntimeArray { .. }, .. }])
             || !dynamic_return_outputs(function.span, cfg).is_empty()
         {
@@ -1195,6 +1197,15 @@ fn literal_array_u64_formal<'ctx>(
         return Err("checked array extent formal is not U64".into());
     }
     Ok(value)
+}
+
+pub(super) fn direct_array_return_construction(state: &EmitState<'_, '_>, binding: &ScalarBinding) -> bool {
+    state.aggregate.as_ref().and_then(|frame| frame.plan.direct_array_return.as_ref()).is_some_and(|returned|
+        state.body_call_nodes.and_then(|nodes| nodes.binding_position(binding))
+            == Some((returned.binding_position.0, returned.binding_position.1))
+        && matches!(binding.receivers.as_slice(), [receiver]
+            if receiver.name_span == returned.owner.declaration_span
+                && returned.binding_position.2 == 0))
 }
 
 pub(super) fn checked_array_formal_extent<'ctx>(
@@ -3225,6 +3236,34 @@ pub(super) fn commit_return<'ctx>(
             return Err("duplicate checked projected return".into());
         }
         if let Some(backing) = backing { state.builder.build_store(output, backing).map_err(builder_error)?; }
+        return Ok(());
+    }
+    if let Some(returned) = state.aggregate.as_ref().and_then(|frame| frame.plan.direct_array_return.as_ref()) {
+        let nodes = state.body_call_nodes.ok_or("direct array return lacks authored occurrences")?;
+        let mut final_values = block.final_expressions();
+        let (expression, _) = final_values.next().ok_or("direct array return lacks expression")?;
+        let ScalarExpression::Name { name, .. } = expression else { return Err("direct array result lost its declared owner".into()); };
+        if !nodes.is_root_block(block) || final_values.next().is_some()
+            || nodes.expression_ordinal(expression) != Some(returned.output)
+            || nodes.lexical_expression_binding(expression) != Some(&returned.owner)
+            || !matches!(outputs.outputs.as_slice(), [output]
+                if matches!(&output.ty, ScalarType::RuntimeArray { element, .. } if element.as_ref() == &returned.element))
+            || state.runtime_array_owners.get(name) != Some(&false)
+        { return Err("direct array return changed its exact move".into()); }
+        let Some((backing, _)) = state.storage.get(name) else { return Err("direct array return lost its lexical backing".into()); };
+        let Some((declaration, LocalRuntimeExtent::Construction { length, signed: Some(domain) }, true)) =
+            state.local_runtime_extents.get(backing)
+        else { return Err("direct array return lost its authenticated construction extent".into()); };
+        if declaration != &returned.owner.declaration_span || !domain.matches_consumer(state.target_layout, &returned.element)
+            || !matches!(result, EmitValue::Basic(BasicValueEnum::PointerValue(value)) if value == backing)
+        { return Err("direct array return changed its authentic backing".into()); }
+        let pair = array_descriptor_type(context);
+        let value = state.builder.build_insert_value(pair.get_undef(), *backing, 0, "direct_array_backing")
+            .map_err(builder_error)?.into_struct_value();
+        let value = state.builder.build_insert_value(value, *length, 1, "direct_array_extent")
+            .map_err(builder_error)?.into_struct_value();
+        let frame = state.aggregate.as_mut().ok_or("missing direct array return frame")?;
+        if frame.array_descriptor_result.replace(value).is_some() { return Err("duplicate direct array return".into()); }
         return Ok(());
     }
     if state.aggregate.as_ref().is_some_and(|frame| frame.plan.projected_array_return.is_some()) {

@@ -3587,6 +3587,7 @@ pub(crate) struct ClosedBody {
     pub(crate) observed_rebound_owner: Option<ByteSpan>,
     pub(crate) array_descriptor_return: bool,
     pub(crate) projected_array_return: Option<crate::scalar::control::ClosedProjectedOwner>,
+    pub(crate) direct_array_return: Option<crate::scalar::control::projected_extents::ClosedDirectArrayReturn>,
     pub(crate) projected_record_return: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_record_receiver: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_tree: Option<crate::scalar::control::ClosedProjectedOwner>,
@@ -6823,6 +6824,59 @@ struct CheckedBackingUseCensus {
 }
 
 impl ClosedAggregates {
+    pub(in crate::scalar) fn install_direct_array_returns(
+        &mut self, project: &ScalarProject, calls: &ProjectCallSiteResults,
+        reservations: &AggregateReservations,
+        producers: &BTreeMap<BodyKey, crate::scalar::control::projected_extents::ClosedDirectArrayReturn>,
+        exact_receiver: impl Fn(BodyKey, OccurrenceOrdinal, &ScalarType) -> Option<ByteSpan>,
+    ) -> Result<(), String> {
+        if producers.is_empty() { return Ok(()); }
+        let layout = reservations.target_layout.ok_or("direct array ownership requires a target layout")?;
+        let module_at = |module: usize| {
+            let row = project.modules.get(module)?;
+            let sites = calls.modules.get(module)?.as_ref().ok()?;
+            Some(ModuleInput { source: &row.source, items: &row.items, structs: &row.structs, calls: sites })
+        };
+        let declarations = producers.keys().map(|&(module, item, arm)| {
+            let input = module_at(module)?;
+            let ScalarItem::Function(function) = input.items.get(item)? else { return None };
+            if arm.is_some() { return None; }
+            Some(((input.source, function.name_span), (module, item)))
+        }).collect::<Option<HashMap<_, _>>>().ok_or("missing direct array producer declaration")?;
+        let initializers = reservations.modules.iter().map(|&module|
+            module_at(module).map(|row| &row.calls.initialization)).collect::<Option<Vec<_>>>()
+            .ok_or("direct array call census lacks module initialization")?;
+        let census = CheckedBackingUseCensus::collect(reservations, &module_at, &declarations, initializers.into_iter())?;
+        for (&producer, proof) in producers {
+            if self.bodies.get(&producer).is_some_and(|body|
+                body.array_descriptor_return || body.array_descriptor_identity || body.literal_array.is_some())
+                || census.opaque || census.excluded.contains(&(producer.0, producer.1))
+                || census.exact_external_uses.contains(&producer)
+            { continue; }
+            let Some(uses) = census.consumers.get(&producer) else { continue; };
+            let Some(sites) = uses.iter().map(|site| {
+                if !site.closed { return None; }
+                Some((site.body, site.occurrence, exact_receiver(site.body, site.occurrence, &proof.element)?))
+            }).collect::<Option<Vec<_>>>() else { continue; };
+            let result_domain = (layout, proof.element.clone());
+            let plan = self.bodies.entry(producer).or_default();
+            if plan.direct_array_return.replace(proof.clone()).is_some() {
+                return Err("duplicate direct array transfer proof".into());
+            }
+            plan.array_descriptor_return = true;
+            plan.signed_array_descriptor_result = Some(result_domain.clone());
+            for (caller, ordinal, receiver) in sites {
+                let plan = self.bodies.entry(caller).or_default();
+                if !plan.array_descriptor_calls.insert(ordinal.0)
+                    || plan.ordinary_array_descriptor_receivers.insert(ordinal.0, receiver).is_some()
+                    || plan.signed_array_descriptor_calls.insert(ordinal.0, result_domain.clone()).is_some()
+                    || plan.signed_ordinary_array_descriptor_receivers.insert(ordinal.0, result_domain.clone()).is_some()
+                { return Err("direct array result competes with another call receipt".into()); }
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::scalar) fn install_projected_record_returns(
         &mut self, project: &ScalarProject, calls: &ProjectCallSiteResults,
         reservations: &AggregateReservations,

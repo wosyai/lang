@@ -685,6 +685,20 @@ impl<'a> ScalarBuildValidation<'a> {
         let mut result = self.results.closed_aggregates(&self.prepared.project, &self.prepared.calls, reservations, self.projected_owner_lowering_enabled(), &self.private_runtime_reads.projected)?;
         result.install_private_runtime_reads(&self.private_runtime_reads, reservations)?;
         if self.projected_owner_lowering_enabled() {
+            let direct = reservations.bodies.iter().filter_map(|(&(module, item, arm), &eligible)| {
+                if !eligible || arm.is_some() { return None; }
+                self.closed_direct_array_return(module, item).map(|plan| ((module, item, arm), plan))
+            }).collect();
+            result.install_direct_array_returns(&self.prepared.project, &self.prepared.calls, reservations, &direct,
+                |(module, item, arm), ordinal, element| {
+                    let facts = self.results.callable_point_facts(module, item, arm)?;
+                    let cfg = self.results.reference_cfg(module, item, arm)?;
+                    let (call, receiver, ty) = facts.direct_array_call_receivers.get(&ordinal)?;
+                    if cfg.primary_call_point(ordinal)? != *call
+                        || !matches!(ty, ScalarType::RuntimeArray { element: actual, .. } if actual.as_ref() == element)
+                    { return None; }
+                    Some(receiver.declaration_span)
+                })?;
             let producers = reservations.bodies.iter().filter_map(|(&(module, item, arm), &eligible)|
                 (eligible && arm.is_none()).then(|| self.closed_projected_record_return(module, item)
                     .map(|plan| ((module, item, arm), plan))).flatten()).collect();
