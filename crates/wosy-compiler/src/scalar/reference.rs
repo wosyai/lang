@@ -6463,6 +6463,8 @@ pub(super) struct OccurrenceStructure {
     pub(super) checker_has_unsupported_boolean_narrow_body: bool,
     #[cfg(any(test, feature = "internal-checker"))]
     pub(super) checker_branches: HashMap<OccurrenceOrdinal, super::checker_flow::CheckerPredicate>,
+    #[cfg(feature = "internal-checker")]
+    pub(super) checker_simple_bool_outputs: HashMap<OccurrenceOrdinal, super::checker_flow::CheckerPredicate>,
     #[cfg(any(test, feature = "internal-checker"))]
     pub(super) checker_integer_literals: HashMap<OccurrenceOrdinal, BigInt>,
     #[cfg(feature = "internal-checker")]
@@ -6721,6 +6723,8 @@ impl OccurrenceStructure {
             checker_has_unsupported_boolean_narrow_body: false,
             #[cfg(any(test, feature = "internal-checker"))]
             checker_branches: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            checker_simple_bool_outputs: HashMap::new(),
             #[cfg(any(test, feature = "internal-checker"))]
             checker_integer_literals: HashMap::new(),
             #[cfg(feature = "internal-checker")]
@@ -9472,6 +9476,19 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 self.initialization_identities
                     .members
                     .insert(ordinal, identity);
+            }
+        }
+        #[cfg(feature = "internal-checker")]
+        if checker_enabled && matches!(self.mode, WalkMode::Callable(_))
+            && matches!(edge, OccurrenceEdge::FinalOutput { .. })
+            && self.structure.checked_types.expressions.get(&ordinal) == Some(&ScalarType::Bool)
+        {
+            // A one-operand typed comparison against a literal has the same
+            // semantics as a simple guard, without creating a branch node.
+            if let Some(predicate @ super::checker_flow::CheckerPredicate::Integer(_)) =
+                self.checker_branch_predicate(expression, names)
+            {
+                self.structure.checker_simple_bool_outputs.insert(ordinal, predicate);
             }
         }
         self.expression_children(expression, names, types, ordinal, initializer_statement)?;
