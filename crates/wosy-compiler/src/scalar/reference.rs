@@ -1596,15 +1596,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let edges = ReferenceConditionalEdges { branch, terminals: [then_arm.end, else_arm.end], join };
         self.connect_reference_conditional(&edges, region);
         self.record_conditional_inputs(&edges, expression);
-        // A nominal root return can carry a different real allocation
+        // A nominal conditional can carry a different real allocation
         // on each edge. Record the exact authored tail and lexical exit
         // of each arm; this is only a nomination until ownership closes.
-        if self.capture_projected_owners && scope == ReferenceScopeId(0)
-            && matches!(self.call_sites.boundary.root_outputs.as_slice(), [output]
-                if matches!(&output.ty, ScalarType::Struct(_))
-                    && self.call_sites.structure.checked_types.expressions.get(&expression) == Some(&output.ty))
-            && self.call_sites.structure.blocks[self.call_sites.structure.root.0].final_outputs()
-                .next().is_some_and(|slot| slot.output == 0 && slot.expression == expression)
+        if self.capture_projected_owners
+            && matches!(self.call_sites.structure.checked_types.expressions.get(&expression), Some(ScalarType::Struct(_)))
         {
             if let ConditionalRegion::Value { then_block, else_block, .. } = region {
                 let candidate = |ordinal: BlockOrdinal, arm: &ReferenceConditionalArm| {
