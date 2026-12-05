@@ -6547,3 +6547,11 @@ fn startup_independent_binding_results_keep_distinct_lexical_receivers() {
 fn startup_boolean_lexical_binding_selects_the_observed_float_arm() {
     check_startup_selected_lexical_pair("bool choose=seed>0.0; f64 q=if (choose) { -2.0 } else { 2.0 }; f64 r=0.0;");
 }
+
+#[test]
+fn startup_boolean_lexical_swap_preserves_previous_values_and_short_circuits() {
+    check_startup_selected_lexical_pair(
+        "bool first=seed<0.0; bool second=!(seed<0.0); first,second=second,first; \
+         f64 q=if (first && !second) { -2.0 } else { 2.0 }; f64 r=0.0;",
+    );
+}
