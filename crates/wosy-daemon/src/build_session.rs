@@ -250,6 +250,7 @@ impl SelectedExportedComptimeOwner<'_> {
 #[cfg(target_os = "linux")]
 pub struct SelectedOrderedComptimeOwner<'a> {
     lease: &'a SourceLease,
+    store: &'a super::SourceStore,
     configuration_inputs: NodeId,
     plan: super::RootedOrderedComptime,
     execution_seal: wosy_project::packages::PreparedComptimeExecutionSeal,
@@ -263,6 +264,61 @@ impl SelectedOrderedComptimeOwner<'_> {
         self.lease.finish_current(|| &self.plan)
     }
 
+    fn exact_inputs(&self, plan: &super::RootedOrderedComptime, observed: &[wosy_project::packages::OwnedLocalComptimeInputs])
+        -> Result<Vec<wosy_protocol::ComptimeKey>> {
+        if observed.len() != plan.evaluators().len() { return Err("incomplete ordered evaluator observation".into()); }
+        plan.evaluators().iter().zip(observed).map(|(evaluator, input)| {
+            let tools = input.declarations().tools();
+            if input.project() != std::path::Path::new(&evaluator.source_span().source.project)
+                || input.site() != evaluator.id() || input.configuration_identity() != self.configuration_inputs.0
+                || tools.target() != plan.target() || tools.profile() != plan.profile() || !input.declarations().parameters().is_empty()
+            {
+                return Err("ordered evaluator observation differs from the exact selected site".into());
+            }
+            super::source_proposal::ordered_closed_input_key(plan, evaluator, input)
+        }).collect()
+    }
+
+    pub fn ordered_hits(&self, observed: &[wosy_project::packages::OwnedLocalComptimeInputs]) -> Result<Option<Vec<bool>>> {
+        let Some(plan) = self.plan() else { return Ok(None); };
+        let keys = self.exact_inputs(plan, observed)?.into_iter().map(|key| key.identity()).collect::<Vec<_>>();
+        Ok(self.store.read_comptime_members(self.lease, &keys)?.map(|records| {
+            keys.iter().map(|key| records.contains_key(key)).collect()
+        }))
+    }
+
+    pub async fn retain_ordered_results(
+        &self, generation: i64, observed: &[wosy_project::packages::OwnedLocalComptimeInputs],
+        executed: &[Option<wosy_project::packages::OwnedLocalComptimeExecution>],
+    ) -> Result<Option<SelectedComptimeContinuation<'_>>> {
+        let Some(plan) = self.plan() else { return Ok(None); };
+        if executed.len() != observed.len() { return Err("incomplete ordered evaluation".into()); }
+        let keys = self.exact_inputs(plan, observed)?;
+        let ids = keys.iter().map(|key| key.identity()).collect::<Vec<_>>();
+        let Some(mut retained) = self.store.read_comptime_members(self.lease, &ids)? else { return Ok(None); };
+        let mut results = Vec::with_capacity(keys.len());
+        for ((key, evaluator), execution) in keys.into_iter().zip(plan.evaluators()).zip(executed) {
+            let result = match execution {
+                Some(execution) => {
+                    let result = super::source_proposal::decode_ordered_closed_result(
+                        plan, evaluator, self.configuration_inputs, generation, &self.execution_seal, execution,
+                    )?;
+                    if result.2.key != key.identity().0 { return Ok(None); }
+                    let [receipt] = execution.pairs() else { return Err("expected one exact evaluator receipt".into()); };
+                    let data = super::source_proposal::CachedComptimeMember::encode(&result.2, receipt)?;
+                    if self.store.retain_exact_typed_comptime(self.lease, data).await?.is_none() { return Ok(None); }
+                    result
+                }
+                None => {
+                    let Some(record) = retained.remove(&key.identity()) else { return Ok(None); };
+                    record.replay_ordered(key, evaluator)?
+                }
+            };
+            results.push(result);
+        }
+        self.continue_ordered(plan, results)
+    }
+
     pub fn prepare_owned_results(
         &self, generation: i64, executions: &[wosy_project::packages::OwnedLocalComptimeExecution],
     ) -> Result<Option<SelectedComptimeContinuation<'_>>> {
@@ -270,16 +326,24 @@ impl SelectedOrderedComptimeOwner<'_> {
         if plan.evaluators().len() != executions.len() {
             return Err("selected comptime set is incomplete".into());
         }
-        let mut observations = Vec::with_capacity(executions.len());
-        let mut identities = Vec::with_capacity(executions.len());
-        let mut values = Vec::with_capacity(executions.len());
-        for (evaluator, executed) in plan.evaluators().iter().zip(executions) {
-            let (identity, value, observation) = super::source_proposal::decode_ordered_closed_result(
-                plan, evaluator, self.configuration_inputs, generation, &self.execution_seal, executed,
-            )?;
-            observations.push(observation);
+        let results = plan.evaluators().iter().zip(executions).map(|(evaluator, execution)| {
+            super::source_proposal::decode_ordered_closed_result(
+                plan, evaluator, self.configuration_inputs, generation, &self.execution_seal, execution,
+            )
+        }).collect::<Result<Vec<_>>>()?;
+        self.continue_ordered(plan, results)
+    }
+
+    fn continue_ordered<'a>(&'a self, plan: &'a super::RootedOrderedComptime,
+        results: Vec<(wosy_protocol::ComptimeResult, wosy_compiler::ScalarExpression, wosy_project::ObservedArtifactEvaluator)>,
+    ) -> Result<Option<SelectedComptimeContinuation<'a>>> {
+        let mut identities = Vec::with_capacity(results.len());
+        let mut values = Vec::with_capacity(results.len());
+        let mut observations = Vec::with_capacity(results.len());
+        for (identity, value, observation) in results {
             identities.push(identity);
             values.push(value);
+            observations.push(observation);
         }
         let (result_root, result_members) = wosy_protocol::ComptimeResultRoot::identify_with_members(
             plan.source_root(), plan.target(), plan.profile(), identities,
@@ -607,7 +671,7 @@ impl BuildDiagnosticSession<'_> {
                         lease: self.lease.as_ref(), store: self.worker.owned_source_store(), configuration_inputs, plan, execution_seal,
                     }),
                     RootedSelectedComptime::Ordered(plan) => SelectedComptimePreparation::Ordered(SelectedOrderedComptimeOwner {
-                        lease: self.lease.as_ref(), configuration_inputs, plan, execution_seal,
+                        lease: self.lease.as_ref(), store: self.worker.owned_source_store(), configuration_inputs, plan, execution_seal,
                     }),
                     RootedSelectedComptime::Exports(plan) => SelectedComptimePreparation::Exports(SelectedExportedComptimeOwner {
                         lease: self.lease.as_ref(), configuration_inputs, plan, execution_seal,

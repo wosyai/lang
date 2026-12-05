@@ -1081,13 +1081,13 @@ impl SqliteSourceState {
 
     /// Execute all closed sites before one ordinary continuation. Observe
     /// every site before the first child and again after the last child.
-    pub fn prepare_selected_ordered_ordinary_inputs(
+    pub async fn prepare_selected_ordered_ordinary_inputs(
         &mut self, owner: &wosy_daemon::SelectedOrderedComptimeOwner<'_>,
         private_parent: &Path, output: &Path, budget: SelectedPairToolBudget,
         cancelled: impl Fn() -> bool,
     ) -> Result<Option<SelectedPairOrdinaryInputs>> {
         use wosy_project::{ArtifactComptimeObservation, ArtifactComptimeSiteObservation};
-        use wosy_project::packages::{observe_owned_local_comptime_watch_batch, ComptimeExecutionAttempt, LocalComptimeInputScope};
+        use wosy_project::packages::{observe_owned_local_comptime_inputs_batch, ComptimeExecutionAttempt, LocalComptimeInputScope};
         let Some(plan) = owner.plan() else { return Ok(None); };
         let deadline = budget.timeout.map(|timeout| diagnostic_deadline(timeout)).transpose()?;
         let Ok(initial) = self.capture_live(plan.target(), plan.profile(), deadline, usize::MAX, true)? else {
@@ -1110,30 +1110,29 @@ impl SqliteSourceState {
         }
         require_diagnostic_time(deadline)?;
         let sites = plan.evaluators().iter().map(|item| item.id()).collect::<Vec<_>>();
-        let (declarations, watch_sets) = observe_owned_local_comptime_watch_batch(
+        let observed = observe_owned_local_comptime_inputs_batch(
             &self.project, plan.target(), plan.profile(), &sites, budget.watch_limits, configuration_inputs,
         )?;
-        if !declarations.parameters().is_empty() {
-            // This corridor admits only closed values, not parameterized tool manifests.
-            return Ok(None);
-        }
-        let initial_watches = sites.into_iter().zip(watch_sets).map(|(site, watches)| {
-            ArtifactComptimeSiteObservation { site: site.to_owned(), watches }
+        if observed.iter().any(|input| !input.declarations().parameters().is_empty()) { return Ok(None); }
+        let Some(hits) = owner.ordered_hits(&observed)? else { return Ok(None); };
+        let initial_watches = observed.iter().map(|input| ArtifactComptimeSiteObservation {
+            site: input.site().to_owned(), watches: input.watches().to_vec(),
         }).collect::<Vec<_>>();
         let tool_started = Instant::now();
         let mut executions = Vec::with_capacity(plan.evaluators().len());
         for (ordinal, (evaluator, before)) in plan.evaluators().iter().zip(&initial_watches).enumerate() {
             if cancelled() || owner.plan().is_none() { return Ok(None); }
-            executions.push(crate::comptime_fragment::execute_selected_closed_wasip1(
+            if hits[ordinal] { executions.push(None); continue; }
+            executions.push(Some(crate::comptime_fragment::execute_selected_closed_wasip1(
                 evaluator, &self.project, scope(ordinal), configuration_inputs,
                 ComptimeExecutionAttempt {
                     seal: owner.execution_seal().clone(), root: plan.source_root().0,
                     generation: source.generation(), authored_cst: plan.authored_cst().0,
                 }, &before.watches, private_parent, budget.evaluator_module_bytes, deadline.map(Instant::into_std), &cancelled,
-            )?);
+            )?));
         }
         let tool_elapsed = tool_started.elapsed();
-        let Some(ready) = owner.prepare_owned_results(source.generation(), &executions)? else { return Ok(None); };
+        let Some(ready) = owner.retain_ordered_results(source.generation(), &observed, &executions).await? else { return Ok(None); };
         let Ok(current) = self.capture_live(plan.target(), plan.profile(), deadline, usize::MAX, true)? else { return Ok(None); };
         if current.captured.selection() != source.selection()
             || current.captured.source.generation() != source.generation()

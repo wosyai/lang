@@ -224,7 +224,7 @@ pub(super) fn try_selected_comptime(
             }
             SelectedComptimePreparation::Ordered(owner) => {
                 admitted = true;
-                state.prepare_selected_ordered_ordinary_inputs(&owner, &store_path, &paths.output, budget(), || false)?
+                state.prepare_selected_ordered_ordinary_inputs(&owner, &store_path, &paths.output, budget(), || false).await?
             }
             SelectedComptimePreparation::Exports(owner) => {
                 admitted = true;

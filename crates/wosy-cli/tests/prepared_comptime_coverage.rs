@@ -1728,7 +1728,7 @@ u32 tied = first ^ second;
                 watch_limits: wosy_project::packages::ComptimeWatchLimits::default(),
                 evaluator_ir_bytes: usize::MAX, evaluator_module_bytes: u64::MAX, timeout: Some(TTL),
             }, || false,
-        ).unwrap().is_none());
+        ).await.unwrap().is_none());
         assert!(!order.exists());
         assert!(!root.join("must-not-publish").exists());
         drop(owner);
@@ -1764,17 +1764,17 @@ u32 tied = first ^ second;
     assert!(String::from_utf8_lossy(&stale.stderr).contains("artifact comptime inputs are stale"));
 
     let refuse = root.join("refuse-second-evaluator");
-    fs::write(&refuse, b"the first evaluator succeeds; publication must not happen").unwrap();
+    fs::write(&refuse, b"first evaluator is reused; publication must not happen").unwrap();
     let failed = command("build");
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("selected comptime runner failed"));
-    assert_eq!(fs::read(&order).unwrap(), b"14\n10\n14\n10\n");
+    assert_eq!(fs::read(&order).unwrap(), b"14\n10\n10\n");
     assert_eq!(chosen().manifest_path(), first.manifest_path());
     fs::remove_file(&refuse).unwrap();
 
     checked("build");
     checked("run");
-    assert_eq!(fs::read(&order).unwrap(), b"14\n10\n14\n10\n14\n10\n");
+    assert_eq!(fs::read(&order).unwrap(), b"14\n10\n10\n10\n");
     let current = chosen();
     let observation = current.manifest().comptime.as_ref().unwrap();
     assert_ne!(current.manifest_path(), first.manifest_path());
@@ -1790,13 +1790,13 @@ u32 tied = first ^ second;
     let refreshed = chosen();
     assert_ne!(current.manifest_path(), refreshed.manifest_path());
     assert_eq!(current.manifest().identity.llvm_input_identity, refreshed.manifest().identity.llvm_input_identity);
-    assert_eq!(fs::read(&order).unwrap(), b"14\n10\n14\n10\n14\n10\n14\n10\n");
+    assert_eq!(fs::read(&order).unwrap(), b"14\n10\n10\n10\n");
 
     // A second body capturing the first is outside the closed plan; do
     // not run any of the batch or admit a result for the supported prefix.
     fs::write(&source_path, source.replace("base ^ 7", "base ^ first")).unwrap();
     assert!(!command("build").status.success());
-    assert_eq!(fs::read(&order).unwrap(), b"14\n10\n14\n10\n14\n10\n14\n10\n");
+    assert_eq!(fs::read(&order).unwrap(), b"14\n10\n10\n10\n");
     assert_eq!(chosen().manifest_path(), refreshed.manifest_path());
 }
 

@@ -37,7 +37,7 @@ pub struct OwnedLocalComptimeInputs {
     project: std::path::PathBuf,
     site: String,
     configuration_identity: [u8; 32],
-    declarations: ObservedClosedComptimeProfile,
+    declarations: std::sync::Arc<ObservedClosedComptimeProfile>,
     watches: Vec<WatchedComptimeFile>,
 }
 
@@ -66,7 +66,7 @@ pub fn observe_owned_local_comptime_inputs(
         authorize_local_input_manifest(manifest, expected)
     })?;
     Ok(OwnedLocalComptimeInputs {
-        project: root.to_owned(), site, configuration_identity: expected, declarations, watches,
+        project: root.to_owned(), site, configuration_identity: expected, declarations: declarations.into(), watches,
     })
 }
 
@@ -92,7 +92,7 @@ pub fn observe_owned_comptime_inputs_with_scratch(
     )?;
     let (watches, may_watch_scratch) = selected.pop().expect("one requested watch list");
     Ok((OwnedLocalComptimeInputs {
-        project: root, site: scope.site.to_owned(), configuration_identity: expected, declarations, watches,
+        project: root, site: scope.site.to_owned(), configuration_identity: expected, declarations: declarations.into(), watches,
     }, may_watch_scratch))
 }
 
@@ -106,6 +106,19 @@ pub fn observe_owned_local_comptime_watch_batch(
     linux::observe_local_comptime_sites(root, target, profile, sites, limits, |manifest| {
         authorize_local_input_manifest(manifest, expected)
     })
+}
+
+#[cfg(target_os = "linux")]
+pub fn observe_owned_local_comptime_inputs_batch(
+    root: &Path, target: &str, profile: &str, sites: &[&str],
+    limits: ComptimeWatchLimits, expected: [u8; 32],
+) -> Result<Vec<OwnedLocalComptimeInputs>, String> {
+    let (declarations, watches) = observe_owned_local_comptime_watch_batch(root, target, profile, sites, limits, expected)?;
+    let declarations = std::sync::Arc::new(declarations);
+    Ok(sites.iter().zip(watches).map(|(site, watches)| OwnedLocalComptimeInputs {
+        project: root.to_owned(), site: (*site).to_owned(), configuration_identity: expected,
+        declarations: declarations.clone(), watches,
+    }).collect())
 }
 
 /// The local consumer selection for read-only input observations.
