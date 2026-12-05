@@ -16,8 +16,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 mod diagnostics;
 mod diagnostic_report;
 mod publication_selection;
-#[cfg(target_os = "linux")]
 mod semantic_pins;
+#[cfg(target_os = "linux")]
 mod semantic_selection;
 mod delta;
 mod current_view;
