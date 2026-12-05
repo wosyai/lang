@@ -8959,7 +8959,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 self.structure.checker_has_nonexact_require |= marker.operation != CheckerOperation::Require || !simple;
                 (simple || ordinary, simple || boolean_binding)
             };
-            let call_signature = self.occurrence_typing.take_call(condition);
+            let call_signature = self.occurrence_typing.checked_call_signature(condition).cloned();
             #[cfg(feature = "internal-checker")]
             {
                 let ordinary_call = call_signature.as_ref()
@@ -9060,6 +9060,9 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 self.expression_at(condition, names, types, OccurrenceParent::Expression(ordinal),
                     OccurrenceEdge::CallArgument(0))?;
             }
+            // A retained root call has consumed its signature while walking its own
+            // occurrence. A non-retained call belongs only to the directive.
+            let _ = self.occurrence_typing.take_call(condition);
             self.structure.checker_directives.insert(
                 ordinal,
                 PreparedCheckerDirective {
@@ -13326,6 +13329,14 @@ fn is_candidate_retained_requirement_predicate(root:&ScalarExpression,
                 pending.extend([right.as_ref(),left.as_ref()]),
             ScalarExpression::Unary {operator,operand,..} if matches!(operator,super::UnaryOperator::LogicalNot|super::UnaryOperator::Negate)=>
                 pending.push(operand),
+            ScalarExpression::If {condition,then_branch,else_branch,..}=>{
+                pending.push(condition);
+                for block in [then_branch,else_branch] {
+                    if block.unsafe_context || block.items.len()!=1 || block.final_output_values.len()!=1 { return false; }
+                    let Some((value,_))=block.final_expressions().next() else { return false; };
+                    pending.push(value);
+                }
+            }
             ScalarExpression::Call {receiver:None,arguments,..}=>{
                 calls=true;
                 scalar_tree=false;
