@@ -7260,7 +7260,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             Some(values)
         } else if ACTUAL_STARTUP && !NAMED && parent.pure_unit_entry.is_some()
             && parent.source == &owner.source && matches!(effect,ExactCallEffect::Unit(_))
-            && pure_exact_unit_body(body)
+            && pure_exact_unit_body(body) && signature.parameters.iter().all(is_integer_type)
             && signature.parameters.iter().enumerate().any(|(slot,_)| {
                 use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent};
                 matches!(caller.structure.edges.get(&(OccurrenceParent::Expression(call),OccurrenceEdge::CallArgument(slot))),
@@ -7437,7 +7437,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             // subsequent execution repeat the already observed prefix.
             return Ok(PreparedExactChild::ProvenUnitNonreturn);
         }
-        if !first_activation && !mutual_exact_reentry && wide_values.is_none() && !matches!(
+        if !first_activation && !mutual_exact_reentry && wide_recipe.is_none() && forward_recipe.is_none() && !matches!(
             (parent.entry.as_ref(), exact),
             (Some(previous), [value]) if ranked && !parent.followed_self_edge && std::ptr::eq(caller, body)
                 && value.sign() != num_bigint::Sign::Minus && *value < previous
