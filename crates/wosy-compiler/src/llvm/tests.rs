@@ -9965,7 +9965,7 @@ fn replacing_runtime_array_field_retires_previous_backing_before_install() {
     let text = "%%start
 struct Record { u8[] values; }
 u64() measure = fn {
-    mut Record record = { .values = [1, 2]; };
+    Record record = { .values = [1, 2]; };
     record.values = [3, 4, 5];
     core.array_len(&record.values)
 };
@@ -9987,6 +9987,29 @@ u64() measure = fn {
             let release = body.find("call void @__wosy_core_free").expect("retired old data");
             let install = body.rfind("store { ptr, i64 }").expect("installed replacement");
             assert!(capture < release && release < install, "{body}");
+        }
+    }
+}
+
+#[test]
+fn widening_fixed_array_moves_contained_runtime_array_receipts() {
+    let text = "%%start
+struct Record { u8[] values; }
+u64() measure = fn {
+    Record first = { .values = [1, 2]; };
+    Record[1] fixed = [first];
+    Record[] erased = fixed;
+    core.array_len(&erased)
+};
+%%end";
+    for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for llvm in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = llvm.expect("fixed array ownership transfer").to_text();
+            assert!(llvm.contains("array.owner.place"), "{llvm}");
+            assert!(llvm.lines().any(|line| line.contains("store { ptr, i64 } zeroinitializer") && line.contains("%values")), "{llvm}");
         }
     }
 }

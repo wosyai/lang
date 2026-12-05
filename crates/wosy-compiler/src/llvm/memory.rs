@@ -810,6 +810,7 @@ pub(super) fn emit_named_fixed_array_widening<'ctx, 'module>(
     // Fixed contents follow element copy/move policy; source-level move validation
     // owns invalidation of a move-only binding. The new storage receives its bytes.
     copy_fixed_aggregate(context, state, data, source, fixed_type)?;
+    runtime_array::clear_inline_owners(context, state, source, fixed_type)?;
     Ok(EmitValue::Basic(runtime_array::descriptor(context, state.builder, data, extent)?.into()))
 }
 
