@@ -1153,7 +1153,13 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
     };
     let empty = cli("list",None);
     assert!(empty.status.success() && empty.stdout.is_empty());
-    assert!(!root.join(".wosy").exists(),"read-only cache list must not initialize a fresh project");
+    let missing_pin = cli("pin",Some("absent"));
+    assert!(!missing_pin.status.success()
+        && String::from_utf8_lossy(&missing_pin.stderr).contains("no active semantic SnapshotRoot"));
+    let missing_release = cli("unpin",Some("absent"));
+    assert!(!missing_release.status.success()
+        && String::from_utf8_lossy(&missing_release.stderr).contains("no named semantic pin"));
+    assert!(!root.join(".wosy").exists(),"cache misses must not initialize a fresh project");
     let path = root.join(".wosy/incremental-daemon");
     fs::create_dir_all(&path).unwrap();
     {
