@@ -729,6 +729,12 @@ pub(super) fn emit_array_descriptor_call<'ctx>(
             0, "direct_array_argument_backing").map_err(builder_error)?.into_struct_value();
         let pair = state.builder.build_insert_value(pair, length, 1, "direct_array_argument")
             .map_err(builder_error)?.into_struct_value();
+        // This call has no ordinary pointer-argument consumption below.
+        // The same checked move that authorizes the pair retires the old
+        // lexical holder here; the returned descriptor installs the new one.
+        state.forget_module_callable_owner(name);
+        state.runtime_array_owners.insert(name.clone(), false);
+        state.local_runtime_extents.remove(backing);
         vec![pair.into()]
     } else if let Some(declaration) = owning {
         let [argument @ ScalarExpression::Name { name, .. }] = arguments else {
