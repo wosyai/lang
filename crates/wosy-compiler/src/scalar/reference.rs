@@ -8731,7 +8731,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                                     super::checker_project::ranked_float::Atom::literal(arg,ty)
                                         .map(Float::Literal).or_else(|| cell().map(Float::Storage))?),
                                 ty if is_integer_type(ty) => Argument::Integer(
-                                    self.prepare_startup_integer_operand(arg,names)?),
+                                    self.prepare_startup_integer_operand(arg,names,ty)?),
                                 _ => return None,
                             };
                             Some((ty.clone(), value))
@@ -8749,14 +8749,15 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
 
     #[cfg(feature = "internal-checker")]
     fn prepare_startup_integer_operand(
-        &self, expression: &ScalarExpression, names: &BTreeMap<String, WalkBinding>,
+        &self, expression: &ScalarExpression, names: &BTreeMap<String, WalkBinding>, root_ty: &ScalarType,
     ) -> Option<Vec<super::checker_directive::StartupIntegerStep>> {
         use super::checker_directive::{InitializerIntegerOperand as Operand,StartupIntegerStep as Step};
         let WalkMode::ModuleInitialization { source,declarations } = &self.mode else { return None; };
         let mut tape = Vec::new();
         let mut pending = vec![(expression,false)];
-        while let Some((expression,post)) = pending.pop() {
-            let ty = self.occurrence_typing.checked_expression_type(expression)?;
+        while let Some((node,post)) = pending.pop() {
+            let ty = if std::ptr::eq(node,expression) { root_ty } else { self.occurrence_typing.checked_expression_type(node)? };
+            let expression=node;
             if !is_integer_type(ty) { return None; }
             match expression {
                 ScalarExpression::Binary { operator,left,right,.. } if post =>
@@ -9028,7 +9029,8 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             && matches!(edge, OccurrenceEdge::AssignmentRhs { output: 0, .. })
             && self.structure.checked_types.expressions.get(&ordinal).is_some_and(is_integer_type)
         {
-            if let Some(operand) = self.prepare_startup_integer_operand(expression, names) {
+            let root_ty = &self.structure.checked_types.expressions[&ordinal];
+            if let Some(operand) = self.prepare_startup_integer_operand(expression, names, root_ty) {
                 self.structure.checker_initializer_integer_rhs.insert(ordinal, operand);
             }
         }
