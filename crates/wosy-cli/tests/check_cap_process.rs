@@ -2375,8 +2375,7 @@ fn qualified_integer_reads_use_exact_initialized_owner_and_last_write() {
         require("first", 48, "first.txt").replacen("false", "copied == 7", 1),
         require("second", 49, "second.txt").replacen("false", "other == 7", 1));
     for layout in ["native", "wasm-wasip1"] {
-      for getter in [false,true] {
-        for updated in [false, true] {
+        for (getter, updated) in [(false, false), (false, true), (true, false), (true, true)] {
             let project = Fixture::new();
             let caller=if getter { app.replace("first.value", "first.read()").replace("second.value", "second.read()") }
                 else { app.clone() };
@@ -2412,7 +2411,6 @@ fn qualified_integer_reads_use_exact_initialized_owner_and_last_write() {
             }
         }
     }
-  }
 }
 
 #[test]

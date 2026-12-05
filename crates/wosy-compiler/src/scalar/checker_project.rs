@@ -2767,11 +2767,10 @@ fn initialized_qualified_integer_getter(
     let signature = topology.checked_call_signatures.get(&site)?;
     if !signature.parameters.is_empty() || !matches!(signature.outputs.outputs.as_slice(),[output] if &output.ty==expected)
         || &declaration.source==source { return None; }
-    let (target,_,_,_) = actual.validated_direct_body(&topology.structure,site,source,declaration.range).ok()?;
-    if visits.get(target.0)!=Some(&InitializationVisit::Completed)
-        || actual.project.modules.get(target.0)?.source!=declaration.source { return None; }
-    let getter=PreparedScalarGetter::from_body(actual.calls.function_body(target.0,target.1,None)?)?;
-    if getter.declaration.source!=declaration.source || getter.ty!=expected { return None; }
+    let (target,owner,_,body) = actual.validated_direct_body(&topology.structure,site,&declaration.source,declaration.range).ok()?;
+    if visits.get(target.0)!=Some(&InitializationVisit::Completed) { return None; }
+    let getter=PreparedScalarGetter::from_body(body)?;
+    if getter.declaration.source!=owner.source || getter.ty!=expected { return None; }
     let ObservedExactValue::Integer(ty,value)=getter.evaluate(storage)? else { return None; };
     (&ty==expected).then_some((target,value))
 }
