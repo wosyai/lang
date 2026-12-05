@@ -5165,17 +5165,54 @@ enum PreparedExactChild<'a> {
 }
 
 #[cfg(feature = "internal-checker")]
+fn pure_exact_unit_body(body: &FunctionCallSites) -> bool {
+    closed_actual_unit_history_frame(body) && body.assignments.is_empty()
+        && !body.structure.has_ordinary_contextual_places()
+        && body.structure.module_storage_uses.is_empty()
+        && body.callable_escapes.is_empty()
+        && body.structure.blocks.iter().all(|block| !block.unsafe_context)
+        && body.structure.checker_contextual_occurrences.is_empty()
+        && body.boundary.parameters.iter().all(|slot|is_integer_type(&slot.ty))
+}
+
+#[cfg(feature = "internal-checker")]
 fn pure_exact_unit_inputs(body: &FunctionCallSites, exact: &[&BigInt]) -> Option<Box<[BigInt]>> {
-    if !closed_actual_unit_history_frame(body) || !body.assignments.is_empty()
-        || body.structure.has_ordinary_contextual_places()
-        || !body.structure.module_storage_uses.is_empty()
-        || !body.callable_escapes.is_empty()
-        || body.boundary.parameters.len() != exact.len()
+    if !pure_exact_unit_body(body) || body.boundary.parameters.len() != exact.len()
         || !body.boundary.parameters.iter().zip(exact).all(|(slot, value)|
-            is_integer_type(&slot.ty) && integer_literal_fits_type(value,&slot.ty)) {
+            integer_literal_fits_type(value,&slot.ty)) {
         return None;
     }
     Some(exact.iter().map(|value|(*value).clone()).collect())
+}
+
+#[cfg(feature = "internal-checker")]
+fn pure_exact_unit_graph(
+    project: &ScalarProject, calls: &ProjectCallSiteResults, start: PreparedCallable,
+) -> Option<()> {
+    let mut pending=vec![start];
+    let mut proved=HashSet::new();
+    while let Some(owner)=pending.pop() {
+        if !proved.insert(owner) { continue; }
+        let source=&project.modules.get(owner.0)?.source;
+        let body=calls.function_body(owner.0,owner.1,None)?;
+        if !pure_exact_unit_body(body) { return None; }
+        for call in &body.call_occurrences {
+            let resolved=body.resolved_call_site(call.ordinal)?;
+            match &resolved.target {
+                ResolvedCallTarget::Core(super::CoreOperationId::SystemPanic) => {}
+                ResolvedCallTarget::ModuleCallable {
+                    source: callee_source, declaration_span, concrete: ConcreteCallSelection::Declaration,
+                } if callee_source==source => {
+                    let &target=body.structure.checker_direct_targets.get(&call.ordinal)?;
+                    let Some(ScalarItem::Function(function))=project.modules.get(target.0)?.items.get(target.1) else {return None;};
+                    if target.0!=owner.0 || function.name_span!=*declaration_span { return None; }
+                    pending.push(target);
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(())
 }
 
 struct CheckedCalls<'a, Observer, const ACTUAL_STARTUP: bool = true> {
@@ -7373,7 +7410,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         let mutual_exact_reentry = !first_activation && !std::ptr::eq(caller,body)
             && parent.pure_unit_entry.is_some() && pure_unit_entry.is_some()
             && ancestors.iter().rev().take_while(|frame|frame.pure_unit_entry.is_some())
-                .any(|frame| std::ptr::eq(frame.body,body) && frame.source==&owner.source);
+                .any(|frame| std::ptr::eq(frame.body,body) && frame.source==&owner.source)
+            && pure_exact_unit_graph(self.project,self.calls,target).is_some();
         #[cfg(not(feature = "internal-checker"))]
         let mutual_exact_reentry = false;
         #[cfg(feature = "internal-checker")]
