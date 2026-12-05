@@ -5312,8 +5312,11 @@ fn run_actual_initializer_logic(
             || topology.structure.checked_types.expressions.get(&at)!=Some(&ScalarType::Bool)
         { return Err(ProjectCheck::MissingRootOccurrences); }
         called=true;
+        let arguments=prepare_projected_startup_call_integers(
+            topology, at, storage, reads, actual.permits_authored_startup_scalars(),
+        )?;
         if let Some(reads)=reads {reads.invalidate_after_unprojected_call();}
-        match run_scalar_initializer_call(topology,actual,source,at,&ScalarType::Bool,None,storage,failures,visits,false,None, None)? {
+        match run_scalar_initializer_call(topology,actual,source,at,&ScalarType::Bool,None,storage,failures,visits,false,None, Some(&arguments))? {
             ActualCallResult::Integer(value)=>super::checker_flow::bool_result_lane(&value)
                 .map(|lane|Some(lane==1)).ok_or(ProjectCheck::Unsupported),
             ActualCallResult::EmptyScalar=>Ok(None),

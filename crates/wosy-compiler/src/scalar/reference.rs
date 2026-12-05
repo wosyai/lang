@@ -8666,8 +8666,8 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         #[cfg(feature = "internal-checker")]
         if matches!(expression,
             ScalarExpression::Binary { operator: BinaryOperator::And | BinaryOperator::Or, .. }
-                | ScalarExpression::Unary { operator: super::UnaryOperator::LogicalNot, .. })
-            || hypothetical_types.is_some() && matches!(expression, ScalarExpression::Call { .. })
+                | ScalarExpression::Unary { operator: super::UnaryOperator::LogicalNot, .. }
+                | ScalarExpression::Call { .. })
         {
             return Some(self.prepare_initializer_logic(expression, names, hypothetical_types));
         }
