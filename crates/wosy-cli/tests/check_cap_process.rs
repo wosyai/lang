@@ -6071,3 +6071,33 @@ fn observed_float_call_binds_an_authenticated_boolean_child_argument() {
         }
     }
 }
+
+#[test]
+fn observed_float_startup_binds_mixed_arguments_from_initialized_packages() {
+    for target in ["native", "wasm-wasip1"] {
+        for width in ["f32", "f64"] {
+            let project = Fixture::new();
+            project.package("", target, "dev", "[dependencies.dep]\npath=\"dep\"", &format!(
+                r#"%%start service=namespace dep "service.w"; values=namespace dep "values.w";
+                bool ready=true;
+                service.outer(0.25+0.75, ready && values.enabled);
+                service.outer(values.sample, !values.enabled);
+                %%end"#
+            ));
+            project.package("dep", target, "dev", "", "%%start %%end");
+            fs::write(project.0.join("dep/src/values.w"), format!(
+                "%%start bool enabled=true; {width} sample=2.0; %%end"
+            )).unwrap();
+            fs::write(project.0.join("dep/src/service.w"), format!(
+                r#"%%start unit({width}, bool) outer=fn(x,ok){{
+                    core.require(ok, {{.stdout="flag";.stderr="";.code=73;.files=[];}});
+                    core.require(x==1.0, {{.stdout="value";.stderr="";.code=74;.files=[];}});
+                }}; %%end"#
+            )).unwrap();
+            for scope in ["--main-flow-only", "--declared-package"] {
+                assert_terminal(&project.run(&[scope,"--max-errors=1"]),73,b"flag",b"");
+                assert_terminal(&project.run(&[scope,"--all-errors"]),73,b"flagvalue",b"");
+            }
+        }
+    }
+}

@@ -3048,17 +3048,14 @@ fn observed_float_unit_graph(
     while let Some(target) = pending.pop() {
         if !members.insert(target) { continue; }
         let body = calls.function_body(target.0, target.1, None)?;
-        // The startup route is selected by its typed floating-point arguments.
-        // Descendants are selected by real, authenticated call edges instead:
-        // an empty parameter list there simply binds no argument values.
-        // Only the entry arguments are decoded from startup Float expressions.
-        // On an observed edge the interpreter binds the actual typed operands,
-        // including a Boolean. Do not reinterpret Bool as a floating-point atom.
-        if !body.checker_returns_unit() || (target == root && body.boundary.parameters.is_empty())
-            || body.boundary.parameters.iter().any(|parameter| {
-                !matches!(parameter.ty, ScalarType::F32 | ScalarType::F64)
-                    && !(target != root && parameter.ty == ScalarType::Bool)
-            })
+        // A Float formal distinguishes this entry route from the existing
+        // integer/Boolean startup route. Descendants are discovered by
+        // authenticated call edges and can have no formals or only Bool formals.
+        if !body.checker_returns_unit()
+            || (target == root && !body.boundary.parameters.iter().any(|parameter|
+                matches!(parameter.ty, ScalarType::F32 | ScalarType::F64)))
+            || body.boundary.parameters.iter().any(|parameter|
+                !matches!(parameter.ty, ScalarType::F32 | ScalarType::F64 | ScalarType::Bool))
             || !body.structure.module_storage_uses.is_empty() || !body.callable_escapes.is_empty()
             || !body.assignments.is_empty() || !body.allocation_length_calls.is_empty()
             || body.structure.blocks.iter().any(|block| block.unsafe_context)
@@ -3090,8 +3087,8 @@ fn try_closed_float_startup_arguments(
     let source = &module.source;
     if !actual.permits_authored_startup_scalars() { return Ok(false); }
     let Some(signature) = topology.checked_call_signatures.get(&site) else { return Ok(false); };
-    if signature.parameters.is_empty()
-        || !signature.parameters.iter().all(|ty| matches!(ty, ScalarType::F32 | ScalarType::F64))
+    if !signature.parameters.iter().any(|ty| matches!(ty, ScalarType::F32 | ScalarType::F64))
+        || !signature.parameters.iter().all(|ty| matches!(ty, ScalarType::F32 | ScalarType::F64 | ScalarType::Bool))
         || !matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit)
     { return Ok(false); }
     let Some(ModuleInitializationCallTarget::Direct { declaration, concrete: ConcreteCallSelection::Declaration }) =
@@ -3123,13 +3120,24 @@ fn try_closed_float_startup_arguments(
             || topology.occurrences.get(at.0).map(|metadata| metadata.span) != Some(super::typecheck::expression_span(argument)) {
             return Err(ProjectCheck::MissingRootOccurrences);
         }
-        let (atom, work) = initialized_float_expression(
-            topology, source, argument, *at, initialized, generation, ty, reads,
-        ).ok_or(ProjectCheck::Unsupported)?;
-        let value = match atom {
-            ranked_float::Atom::Single(bits) => ObservedExactValue::F32(
-                super::checker_flow::projected_f32::ExactF32::checked_bits(bits).ok_or(ProjectCheck::Unsupported)?),
-            ranked_float::Atom::Double(bits) => ObservedExactValue::F64(bits),
+        let (value, work) = if *ty == ScalarType::Bool {
+            // This route consumes the typed, side-effect-free initializer
+            // predicate. Qualified reads use the same live startup values
+            // as Float arguments; logical operators preserve short circuit.
+            let predicate = topology.initializer_predicates.get(at).ok_or(ProjectCheck::Unsupported)?;
+            let value = evaluate_initializer_predicate(predicate, initialized, true, Some(reads))
+                .ok_or(ProjectCheck::Unsupported)?;
+            (ObservedExactValue::Boolean(value), 0)
+        } else {
+            let (atom, work) = initialized_float_expression(
+                topology, source, argument, *at, initialized, generation, ty, reads,
+            ).ok_or(ProjectCheck::Unsupported)?;
+            let value = match atom {
+                ranked_float::Atom::Single(bits) => ObservedExactValue::F32(
+                    super::checker_flow::projected_f32::ExactF32::checked_bits(bits).ok_or(ProjectCheck::Unsupported)?),
+                ranked_float::Atom::Double(bits) => ObservedExactValue::F64(bits),
+            };
+            (value, work)
         };
         if &value.ty() != ty { return Err(ProjectCheck::MissingRootOccurrences); }
         super::checker_flow::charge_call_work(&mut effects.passive_literal_work, work)
@@ -3143,8 +3151,8 @@ fn try_closed_float_startup_arguments(
     });
     if !can_cut { dispatch.collect_completed_refutations(); }
     dispatch.record_actual_entries();
-    // This frame has no captures or writes. Only its externally evaluated,
-    // correctly rounded input atoms may enter the observed machine.
+    // This frame has no captures or writes. Bind only its externally
+    // evaluated, correctly typed input values in the observed machine.
     let mut state = super::checker_flow::ProjectedStorage::default();
     let reached = std::cell::Cell::new(false);
     let (None, completed, work, open) = stateful_provider::run(
