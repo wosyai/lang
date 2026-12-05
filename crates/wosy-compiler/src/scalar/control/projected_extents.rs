@@ -39,7 +39,7 @@ pub(in crate::scalar) enum ProjectedOwnerTransition<'a> {
     WholeMove {
         owner: &'a ReferenceBindingId, field: &'a ScalarStructFieldId,
         source: &'a ReferenceBindingId, transfer: CfgPointId,
-        arm_moves: Option<[CfgPointId; 2]>,
+        arm_moves: Option<[(CfgPointId, usize); 2]>,
     },
     DetachField {
         owner: &'a ReferenceBindingId, field: &'a ScalarStructFieldId,
@@ -61,7 +61,7 @@ pub(crate) enum EmittableProjectedBinding {
     FixedArray { members: Vec<super::fixed_owner::FixedOwnedMember> },
     FixedArrayMove { source: ReferenceBindingId, rhs: usize },
     Literal { field: ScalarStructFieldId, source: ReferenceBindingId, rhs: usize },
-    Move { field: ScalarStructFieldId, source: ReferenceBindingId },
+    Move { field: ScalarStructFieldId, source: ReferenceBindingId, choice: Option<[usize; 2]> },
     Detach { field: ScalarStructFieldId, source: ReferenceBindingId, rhs: usize },
 }
 
@@ -656,7 +656,7 @@ impl<'a> ProjectedExtents<'a> {
     }
 
     fn same_owner_record_choice(&self, join: CfgPointId, bind: CfgPointId)
-        -> Option<(&ScalarStructId, &ReferenceBindingId, [(CfgPointId, CfgPointId); 2])>
+        -> Option<(&ScalarStructId, &ReferenceBindingId, [(CfgPointId, CfgPointId, usize); 2])>
     {
         use CfgPointKind as K;
         let node = self.cfg.points.get(join.0)?;
@@ -678,7 +678,7 @@ impl<'a> ProjectedExtents<'a> {
                 || point.successors.as_slice() != [end] || endpoint.successors.as_slice() != [join]
                 || exits.get(&end).is_some_and(|leaving| leaving.contains(owner))
             { return None; }
-            Some((structure, owner, (read, moved), end))
+            Some((structure, owner, (read, moved, ordinal.0), end))
         };
         let (structure, owner, first, left_end) = qualify(arms[0])?;
         let (right_type, right_owner, second, right_end) = qualify(arms[1])?;
@@ -3197,8 +3197,9 @@ impl<'a> ProjectedExtents<'a> {
                     }
                     T::WholeMove { owner, field, source, transfer, arm_moves } => {
                         transfers.insert(*transfer);
-                        if let Some(arms) = arm_moves { transfers.extend(arms.iter().copied()); }
-                        (*owner, lanes.get(field)?, EmittableProjectedBinding::Move { field: (*field).clone(), source: (*source).clone() })
+                        if let Some(arms) = arm_moves { transfers.extend(arms.iter().map(|(move_point, _)| *move_point)); }
+                        (*owner, lanes.get(field)?, EmittableProjectedBinding::Move { field: (*field).clone(), source: (*source).clone(),
+                            choice: arm_moves.map(|arms| arms.map(|(_, ordinal)| ordinal)) })
                     }
                     T::DetachField { owner, field, source, transfer, rhs } => {
                         if !transfers.insert(*transfer) || !exact_detaches.insert(*transfer) { return None; }
@@ -4324,10 +4325,10 @@ impl<'a> ProjectedExtents<'a> {
                         || !matches!(&self.cfg.points.get(bind.0)?.kind, CfgPointKind::Bind { binding } if binding == owner)
                     { return None; }
                     let event = ProjectedOwnerTransition::WholeMove { owner, field, source, transfer: join,
-                        arm_moves: Some(arms.map(|(_, moved)| moved)) };
+                        arm_moves: Some(arms.map(|(_, moved, ordinal)| (moved, ordinal))) };
                     let at = transitions.entry(bind).or_default();
                     if !at.contains(&event) { at.push(event); }
-                    for (read, _) in arms { pending.push(Probe::Before(read, source, fields)); }
+                    for (read, _, _) in arms { pending.push(Probe::Before(read, source, fields)); }
                     continue;
                 }
             }

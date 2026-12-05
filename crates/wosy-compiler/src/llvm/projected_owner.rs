@@ -606,10 +606,22 @@ pub(super) fn finish_binding<'ctx>(
                 slot.publish(context, state, pair)?;
                 (field, slot)
             }
-            EmittableProjectedBinding::Move { field, source } => {
-                if !matches!(receiver.ty, ScalarType::Struct(ref id) if id == &field.structure)
-                    || nodes.lexical_expression_binding(&binding.value) != Some(&source)
-                { return Err("projected whole move lost its exact source".into()); }
+            EmittableProjectedBinding::Move { field, source, choice } => {
+                let exact = if let Some([left, right]) = choice {
+                    let ScalarExpression::If { then_branch, else_branch, .. } = &binding.value
+                    else { return Err("projected conditional move lost its authored arms".into()); };
+                    [(then_branch, left), (else_branch, right)].into_iter().all(|(arm, ordinal)| {
+                        let mut values = arm.final_expressions();
+                        values.next().is_some_and(|(expression, _)| nodes.expression_ordinal(expression) == Some(ordinal)
+                            && nodes.lexical_expression_binding(expression) == Some(&source))
+                            && values.next().is_none()
+                    })
+                } else {
+                    nodes.lexical_expression_binding(&binding.value) == Some(&source)
+                };
+                if !matches!(receiver.ty, ScalarType::Struct(ref id) if id == &field.structure) || !exact {
+                    return Err("projected whole move lost its exact source".into());
+                }
                 let slot = frame.fields.remove(&(source, field.clone()))
                     .ok_or("projected whole move lacks an exclusive field slot")?;
                 (field, slot)
