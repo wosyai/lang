@@ -2451,6 +2451,9 @@ impl<'a> ProjectedExtents<'a> {
                 || handles.get(&reborrow.holder) != Some(&reborrow.parent)
                 || loans.issuances.get(&reborrow.parent) != Some(&original.address)
                 || !used_holders.insert(reborrow.holder_read)
+                // Retain the parent through both issuing and consuming the
+                // temporary loan; each point is an authenticated use.
+                || loans.uses.insert(borrow.issuance, reborrow.parent).is_some()
                 || loans.uses.insert(borrow.invocation, reborrow.parent).is_some()
             { return None; }
             let needed = loans.region.entry(reborrow.parent).or_default();
