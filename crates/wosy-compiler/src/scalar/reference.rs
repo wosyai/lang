@@ -4734,7 +4734,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 if let Ok(Some(PreparedPlaceRoot::Lexical(owner))) = self.prepared_place_root(root, *span) {
                     if types.places.get(&ordinal).is_some_and(aggregate::ordinary_value)
                         && matches!(types.places.get(&root), Some(ScalarType::Struct(id)) if id == &field.structure)
-                        && (self.proof_points.indexed_carrier_roots.keys().any(|(carrier, _)| carrier == owner)
+                        && (self.proof_points.ordinary_projected_carriers.contains(owner)
+                            || self.proof_points.indexed_carrier_roots.keys().any(|(carrier, _)| carrier == owner)
                             || self.proof_points.indexed_carrier_installs.values().any(|((carrier, _), _)| carrier == owner))
                     {
                         self.proof_points.carrier_scalar_members.insert(point, (owner.clone(), field.clone(), ordinal));
@@ -5049,7 +5050,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
             if matches!(place, ScalarPlace::Field { .. }) {
                 let canonical = self.proof_place(place, ordinal).into_owned();
                 self.record_runtime_array_field_site(point, ordinal, &canonical, None);
-                if pointer_point.is_none() && (!self.proof_points.indexed_carrier_roots.is_empty()
+                if pointer_point.is_none() && (!self.proof_points.ordinary_projected_carriers.is_empty()
+                    || !self.proof_points.indexed_carrier_roots.is_empty()
                     || !self.proof_points.indexed_carrier_installs.is_empty()
                     || matches!(place, ScalarPlace::Field { base, .. } if matches!(base.as_ref(), ScalarPlace::Index { .. })))
                 {
@@ -5064,7 +5066,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
         if let CheckedReadSource::PreparedMember { binding, ty, ordinal } = source {
             if self.capture_call_points && self.capture_projected_owners && pointer_point.is_none()
                 && aggregate::ordinary_value(ty)
-                && (self.proof_points.indexed_carrier_roots.keys().any(|(carrier, _)| carrier == binding)
+                && (self.proof_points.ordinary_projected_carriers.contains(binding)
+                    || self.proof_points.indexed_carrier_roots.keys().any(|(carrier, _)| carrier == binding)
                     || self.proof_points.indexed_carrier_installs.values().any(|((carrier, _), _)| carrier == binding))
             {
                 if let CfgPointKind::ReadPlace { place: ScalarPlace::Field {
@@ -7556,6 +7559,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     let carrier = carrier.clone();
                     let mut roots = Vec::new();
                     if let Some(inputs) = self.proof_points.projected_array_inputs.get(&value) {
+                        if inputs.iter().any(|input| input.transfer.is_some()) {
+                            self.proof_points.ordinary_projected_carriers.insert(carrier.clone());
+                        }
                         let moves = &self.proof_points.indexed_owner_moves;
                         for input in inputs {
                             let Some(CfgPointKind::Read { binding: source }) =
@@ -7568,6 +7574,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     } else if let Some(CfgPointKind::Read { binding: source }) = self.cfg.points.get(value.0).map(|point| &point.kind) {
                         if let Some(PlainNameIdentity::Lexical(actual)) = calls.prepared_plain_name(primary_ordinal) {
                             if actual == source {
+                                if self.proof_points.ordinary_projected_carriers.contains(source) {
+                                    self.proof_points.ordinary_projected_carriers.insert(carrier.clone());
+                                }
                                 roots.extend(self.proof_points.indexed_carrier_roots.iter().filter_map(|((owner, field), root)|
                                     (owner == source).then(|| (field.clone(), root.clone()))));
                             }
