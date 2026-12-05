@@ -2634,7 +2634,14 @@ fn imported_comptime_capture_distinguishes_same_named_bindings_across_packages()
 #[test]
 #[ignore = "requires clang, wasm-ld, python3 and wasmtime"]
 fn imported_comptime_capture_tracks_initialization_through_a_distinct_alias() {
-    for (early, transitive, should_build) in [("beta", false, true), ("alpha", false, false), ("alpha", true, true)] {
+    for (case, early, transitive, before_write, after_write, error) in [
+        ("direct", "beta", false, false, false, None),
+        ("other package", "alpha", false, false, false, Some("imported comptime binding is not initialized")),
+        ("transitive", "alpha", true, false, false, None),
+        ("transitive writes before cut", "alpha", true, true, false,
+            Some("comptime capture initialization has an executable effect")),
+        ("selected owner writes after cut", "alpha", true, false, true, None),
+    ] {
         let fixture = Scratch::new();
         let root = &fixture.0.join("app");
         fs::create_dir(root).unwrap();
@@ -2660,31 +2667,37 @@ fn imported_comptime_capture_tracks_initialization_through_a_distinct_alias() {
 [dependencies.beta]
 path = "../beta"
 "#).unwrap();
-            fs::write(alpha.join("src/library.w"),
-                r#"%%start
+            let alpha_init = r#"%%start
 child = namespace beta "library.w";
 u32 constant = 14;
 %%end
-"#).unwrap();
+"#;
+            let alpha_init = if before_write {
+                alpha_init.replace("%%end", "child.constant = 99;\n%%end")
+            } else {
+                alpha_init.to_owned()
+            };
+            fs::write(alpha.join("src/library.w"), alpha_init).unwrap();
         }
         let main = root.join("main.w");
+        let later = if after_write { "selected.constant = 99;\n" } else { "" };
         fs::write(&main, fs::read_to_string(&main).unwrap().replace("%%start\n",
             &format!("%%start\nfirst_load = namespace {early} \"library.w\";\n"))
             .replace("u32 left = 14;", "u32 left = selected.constant;")
             .replace("u32 first = result.left;",
-                "selected = namespace beta \"library.w\";\nu32 first = result.left;")).unwrap();
+                &format!("selected = namespace beta \"library.w\";\n{later}u32 first = result.left;"))).unwrap();
         let built = typed_aggregate_command(root, "build");
         let diagnostic = String::from_utf8_lossy(&built.stderr);
-        if should_build {
-            assert!(built.status.success(), "{diagnostic}");
-            typed_aggregate_success(root, "run");
-            assert_eq!(fs::read(root.join("evaluator-order")).unwrap(), b"[14,10]\n");
-        } else {
-            assert!(!built.status.success());
-            assert!(diagnostic.contains("imported comptime binding is not initialized"), "{diagnostic}");
+        if let Some(error) = error {
+            assert!(!built.status.success(), "{case}: {diagnostic}");
+            assert!(diagnostic.contains(error), "{case}: {diagnostic}");
             assert!(!root.join("evaluator-builds").exists());
             assert!(!root.join("evaluator-order").exists());
             assert!(!root.join(".wosy/artifacts/app/dev/main/incremental/artifact-manifest.json").exists());
+        } else {
+            assert!(built.status.success(), "{case}: {diagnostic}");
+            typed_aggregate_success(root, "run");
+            assert_eq!(fs::read(root.join("evaluator-order")).unwrap(), b"[14,10]\n");
         }
     }
 }
