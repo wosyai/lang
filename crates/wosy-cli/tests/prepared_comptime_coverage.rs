@@ -2486,7 +2486,7 @@ read_tied = "probe_tied"
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "known compiler gap: exact imported constant read in comptime; clang/wasm-ld/wasmtime required"]
+#[ignore = "requires clang, wasm-ld, python3 and wasmtime"]
 fn exact_comptime_capture_of_concrete_imported_namespace_binding() {
     let fixture = Scratch::new();
     let root = &fixture.0;
@@ -2497,7 +2497,7 @@ fn exact_comptime_capture_of_concrete_imported_namespace_binding() {
     fs::write(&main, previous.replace("%%start\n", "%%start\nlib = namespace app \"library.w\";\n")
         .replace("u32 left = 14;", "u32 left = lib.constant;")).unwrap();
     // The spec permits concrete surrounding bindings. Keep this program
-    // intact, not rewritten as a local literal to avoid the compiler gap.
+    // intact: the qualified read must resolve in the actual evaluator.
     let result = typed_aggregate_command(root, "build");
     if !result.status.success() {
         assert!(!root.join("evaluator-builds").exists());
@@ -2506,4 +2506,49 @@ fn exact_comptime_capture_of_concrete_imported_namespace_binding() {
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     typed_aggregate_success(root, "run");
     assert_eq!(fs::read(root.join("evaluator-order")).unwrap(), b"[14,10]\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires clang, wasm-ld, python3 and wasmtime if an invalid capture reaches tools"]
+fn imported_comptime_capture_refuses_unproved_initialization_before_tools() {
+    let namespace = "lib = namespace app \"library.w\";\n";
+    for (name, prefix, suffix, library, companion, diagnostic) in [
+        ("entry writes before capture", format!("{namespace}lib.constant = 99;\n"), "",
+            "u32 constant = 14;", None,
+            "comptime capture initialization has an executable effect"),
+        ("later namespace dispatch", String::new(), namespace,
+            "u32 constant = 14;", None,
+            "imported comptime binding is not initialized"),
+        ("imported module writes before capture", namespace.into(), "",
+            "u32 constant = 14;\nconstant = 99;", None,
+            "comptime capture initialization has an executable effect"),
+        ("another module writes the same slot", format!("{namespace}writer = namespace app \"writer.w\";\n"), "",
+            "u32 constant = 14;", Some("other_name = namespace app \"library.w\";\nother_name.constant = 99;"),
+            "comptime capture initialization has an executable effect"),
+        ("source type mismatch", namespace.into(), "",
+            "bool constant = true;", None, "OrdinaryDiagnostics"),
+    ] {
+        let fixture = Scratch::new();
+        let root = &fixture.0;
+        typed_aggregate_project(root);
+        let main = root.join("main.w");
+        let source = fs::read_to_string(&main).unwrap()
+            .replace("%%start\n", &format!("%%start\n{prefix}"))
+            .replace("u32 left = 14;", "u32 left = lib.constant;")
+            .replace("%%end", &format!("{suffix}%%end"));
+        fs::write(&main, source).unwrap();
+        fs::write(root.join("library.w"), format!("%%start\n{library}\n%%end\n")).unwrap();
+        if let Some(companion) = companion {
+            fs::write(root.join("writer.w"), format!("%%start\n{companion}\n%%end\n")).unwrap();
+        }
+        let result = typed_aggregate_command(root, "build");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "{name}: {stderr}");
+        assert!(stderr.contains(diagnostic), "{name}: {stderr}");
+        assert!(!root.join("evaluator-builds").exists(), "{name}: launched evaluator builder");
+        assert!(!root.join("evaluator-order").exists(), "{name}: launched evaluator runner");
+        assert!(!root.join(".wosy/artifacts/app/dev/main/incremental/artifact-manifest.json").exists(),
+            "{name}: published an artifact");
+    }
 }
