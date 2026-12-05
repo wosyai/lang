@@ -750,12 +750,16 @@ impl<'a> ScalarBuildValidation<'a> {
                             let mut outputs = sites.structure.blocks.get(sites.structure.root.0)?.final_outputs();
                             let output = outputs.next()?;
                             if output.output != 0 || outputs.next().is_some() { return None; }
-                            let fields = self.results.callable_point_facts(module, item, arm)?;
-                            let authored = fields.projected_array_inputs.values().flatten().map(|input| &input.field)
-                                .chain(fields.projected_array_accesses.values().map(|access| &access.field));
-                            for (field, element) in projected_field_lanes(&self.prepared.project, authored)? {
-                                if lanes.insert(field, element.clone()).is_some_and(|previous| previous != element) {
-                                    return None;
+                            let facts = self.results.callable_point_facts(module, item, arm)?;
+                            let mut authored = facts.projected_array_inputs.values().flatten().map(|input| &input.field)
+                                .chain(facts.projected_array_accesses.values().map(|access| &access.field)).peekable();
+                            // A pure relay does not itself construct/access a field.
+                            // Its typed incoming receipts already supplied the lanes.
+                            if authored.peek().is_some() {
+                                for (field, element) in projected_field_lanes(&self.prepared.project, authored)? {
+                                    if lanes.insert(field, element.clone()).is_some_and(|previous| previous != element) {
+                                        return None;
+                                    }
                                 }
                             }
                             query.closed_owning_record_return(&lanes, output.expression, structure)
