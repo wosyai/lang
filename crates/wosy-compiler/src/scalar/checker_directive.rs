@@ -94,6 +94,8 @@ pub(super) enum InitializerIntegerOperand {
     Storage(ByteSpan),
     #[cfg(feature = "internal-checker")]
     Lexical(super::control::InitializationLocal),
+    #[cfg(feature = "internal-checker")]
+    Expression(Vec<StartupIntegerStep>),
     Literal(BigInt),
     #[cfg(feature = "internal-checker")]
     Qualified(QualifiedInitializerSlot),

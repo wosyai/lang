@@ -8903,6 +8903,12 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                     return Some(InitializerIntegerOperand::Lexical(local));
                 }
             }
+            #[cfg(feature = "internal-checker")]
+            if matches!(expression, ScalarExpression::Binary { .. }) {
+                let ty = self.occurrence_typing.checked_expression_type(expression)?;
+                return self.prepare_startup_integer_operand(expression, names, ty)
+                    .map(InitializerIntegerOperand::Expression);
+            }
             storage(expression).map(InitializerIntegerOperand::Storage)
         };
         let operands = Box::new([operand(left, left_literal)?, operand(right, right_literal)?]);

@@ -3722,7 +3722,13 @@ fn prepare_projected_startup_call_arguments<'a>(
     let qualified_atom = |predicate: &InitializerPredicate| match predicate {
         InitializerPredicate::QualifiedBoolean(_) => true,
         InitializerPredicate::IntegerComparison { operands, .. } =>
-            operands.iter().any(|value| matches!(value, InitializerIntegerOperand::Qualified(_))),
+            operands.iter().any(|value| match value {
+                InitializerIntegerOperand::Qualified(_) => true,
+                InitializerIntegerOperand::Expression(tape) => tape.iter().any(|step|
+                    matches!(step, super::checker_directive::StartupIntegerStep::Operand(_,
+                        super::checker_directive::StartupIntegerOperand::Qualified(_)))),
+                _ => false,
+            }),
         InitializerPredicate::FloatComparison { operands, .. } =>
             operands.iter().any(|value| matches!(value, Float::Qualified(_))),
         _ => false,
@@ -5755,6 +5761,9 @@ fn startup_integer_operand<'a>(
             StartupLexicalValue::Integer(_,value)=>Some(Cow::Borrowed(value)),
             _=>None,
         },
+        #[cfg(feature = "internal-checker")]
+        InitializerIntegerOperand::Expression(tape) =>
+            evaluate_startup_integer_expression_in_scope(tape, storage, reads, locals).map(Cow::Owned),
         #[cfg(feature = "internal-checker")]
         InitializerIntegerOperand::Qualified(slot)=>match reads?.observed(slot)? {
             ObservedExactValue::Integer(_,value)=>Some(Cow::Owned(value)),

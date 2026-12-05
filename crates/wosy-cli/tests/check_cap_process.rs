@@ -6563,3 +6563,11 @@ fn startup_integer_lexical_expression_selects_float_arm() {
          f64 q=if (count>next && seed>0.0) { -2.0 } else { 2.0 }; f64 r=0.0;",
     );
 }
+
+#[test]
+fn startup_integer_expression_in_condition_selects_float_arm() {
+    check_startup_selected_lexical_pair(
+        "i32 count=2; i32 next=3; \
+         f64 q=if (count+1==next && seed>0.0) { -2.0 } else { 2.0 }; f64 r=0.0;",
+    );
+}
