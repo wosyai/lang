@@ -4732,22 +4732,24 @@ enum PassiveLiteral<'a> {
 fn prepared_closed_float_initializer(
     syntax:&ScalarExpression,root:OccurrenceOrdinal,structure:&super::reference::OccurrenceStructure,ty:&ScalarType,
 )->Option<(ranked_float::Atom,usize)> {
-    prepared_float_initializer(syntax,root,structure,ty,|_,_|None,|_,_|None)
+    prepared_float_initializer(syntax,root,structure,ty,|_,_|None,|_|None,|_,_|None)
 }
 
 #[cfg(feature = "internal-checker")]
 fn prepared_float_initializer(
     syntax:&ScalarExpression,root:OccurrenceOrdinal,structure:&super::reference::OccurrenceStructure,ty:&ScalarType,
     read:impl Fn(&ScalarExpression,OccurrenceOrdinal)->Option<(ranked_float::Atom,usize)>,
+    lexical:impl Fn(OccurrenceOrdinal)->Option<(ByteSpan,ByteSpan)>,
     select:impl Fn(OccurrenceOrdinal,OccurrenceOrdinal)->Option<(super::reference::BlockOrdinal,bool)>,
 )->Option<(ranked_float::Atom,usize)> {
     use super::checker_flow::projected_f32::ExactF32;
     use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent};
-    enum Task<'a> {Visit(&'a ScalarExpression,OccurrenceOrdinal),Binary(&'a BinaryOperator),Negate}
+    enum Task<'a> {Visit(&'a ScalarExpression,OccurrenceOrdinal),Binary(&'a BinaryOperator),Negate,Bind((ByteSpan,ByteSpan)),Leave((ByteSpan,ByteSpan))}
     let child=|parent,edge| match structure.edges.get(&(OccurrenceParent::Expression(parent),edge))? {
         OccurrenceNode::Expression(at)=>Some(*at),_=>None,
     };
     let mut tasks=vec![Task::Visit(syntax,root)];
+    let mut locals=HashMap::<(ByteSpan,ByteSpan),ranked_float::Atom>::new();
     let mut values=Vec::<ranked_float::Atom>::new();
     let mut work=0usize;
     while let Some(task)=tasks.pop() {
@@ -4756,6 +4758,10 @@ fn prepared_float_initializer(
             Task::Visit(syntax,at)=>{
                 if structure.checked_types.expressions.get(&at)!=Some(ty) {return None;}
                 if let Some(atom)=ranked_float::Atom::literal(syntax,ty) {values.push(atom);continue;}
+                if let Some(identity)=lexical(at) {
+                    values.push(*locals.get(&identity)?);
+                    continue;
+                }
                 if let Some((atom,steps))=read(syntax,at) {
                     work=work.checked_add(steps)?;
                     values.push(atom);
@@ -4779,17 +4785,36 @@ fn prepared_float_initializer(
                         let (block,accepted)=select(at,test)?;
                         let syntax=if accepted {then_branch} else {else_branch};
                         let block=structure.blocks.get(block.0)?;
-                        let [item]=block.items.as_slice() else {return None;};
-                        let BlockItemKind::FinalOutput(slot)=item.kind else {return None;};
-                        if block.unsafe_context || slot.output!=0
-                            || syntax.items.len()!=1 || syntax.final_output_values.len()!=1
-                        {return None;}
+                        let (tail,prefix)=block.items.split_last()?;
+                        let BlockItemKind::FinalOutput(output)=tail.kind else {return None;};
+                        if block.unsafe_context || output.output!=0 || syntax.items.len()!=block.items.len()
+                            || syntax.final_output_values.len()!=1 {return None;}
                         let (value,_)=syntax.final_expressions().next()?;
-                        tasks.push(Task::Visit(value,slot.expression));
+                        let mut bindings=Vec::with_capacity(prefix.len());
+                        for (item,syntax_item) in prefix.iter().zip(&syntax.items) {
+                            let BlockItemKind::Binding(binding)=&item.kind else {return None;};
+                            let BindingInitialization::Outputs(outputs)=&binding.initialization else {return None;};
+                            let ScalarBlockItem::LocalBinding(authored)=syntax_item else {return None;};
+                            let [receiver]=binding.receivers() else {return None;};
+                            if receiver.ty!=*ty || receiver.contextual_storage.is_some() || !outputs.secondary.is_empty()
+                                || receiver.span!=authored.name_span {return None;}
+                            let identity=(block.span,receiver.span);
+                            tasks.push(Task::Leave(identity));
+                            bindings.push((identity,&authored.value,outputs.primary));
+                        }
+                        tasks.push(Task::Visit(value,output.expression));
+                        for (identity,expr,ordinal) in bindings.into_iter().rev() {
+                            tasks.push(Task::Bind(identity));
+                            tasks.push(Task::Visit(expr,ordinal));
+                        }
                     }
                     _=>return None,
                 }
             }
+            Task::Bind(identity)=>{
+                if locals.insert(identity,values.pop()?).is_some() {return None;}
+            }
+            Task::Leave(identity)=>{locals.remove(&identity)?;}
             Task::Binary(operator)=>{
                 let right=values.pop()?;
                 let left=values.pop()?;
@@ -4863,6 +4888,10 @@ fn initialized_float_expression(
                 current_passive_float_projection(topology,storage,at,syntax,ty,generation,source,reads.storage),
             _=>None,
         }
+    }, |at| {
+        let InitializationName::Storage(InitializationStorage::Lexical(local))=topology.identities.names.get(&at)?
+            else {return None;};
+        Some((local.block_span, local.declaration_span))
     }, |at,test| {
         let ConditionalRegion::Value {condition,then_block,else_block,resume,..}=topology.conditionals.get(&at)? else {return None;};
         if *condition!=test || *resume!=at {return None;}

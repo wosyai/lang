@@ -6425,3 +6425,26 @@ fn startup_float_branch_compares_actual_float_state() {
         }
     }
 }
+
+#[test]
+fn startup_preserves_lexical_branch_values_in_a_qualified_argument() {
+    for target in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("", target, "dev", "[dependencies.dep]\npath=\"dep\"",
+            r#"%%start
+                service=namespace dep "service.w";
+                f64 x=2.0;
+                service.outer(if (true) { f64 q=x; f64 result=q+q; result } else { f64 q=-x; q });
+                service.outer(if (false) { f64 q=x; q } else { f64 q=-x; f64 result=q+q; result });
+                %%end"#);
+        project.package("dep", target, "dev", "", "%%start %%end");
+        fs::write(project.0.join("dep/src/service.w"), r#"%%start
+            unit(f64) outer=fn(x){
+                core.require(x>0.0,{.stdout="selected negative";.stderr="";.code=73;.files=[];});
+            };
+            %%end"#).unwrap();
+        for scope in ["--main-flow-only", "--declared-package"] {
+            assert_terminal(&project.run(&[scope, "--all-errors"]), 73, b"selected negative", b"");
+        }
+    }
+}
