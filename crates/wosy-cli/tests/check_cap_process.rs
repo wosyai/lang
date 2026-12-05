@@ -2496,6 +2496,49 @@ fn qualified_boolean_state_keeps_the_actual_value_and_branch_after_assignment() 
 }
 
 #[test]
+fn qualified_float_state_reads_both_exact_widths_after_actual_replacement() {
+    let check_old=require("old",41,"old.txt").replacen("false","old == 0.25",1);
+    let check_current=require("current",42,"current.txt").replacen("false","current == 0.75",1);
+    let check_unconditional=require("last",43,"last.txt");
+    for layout in ["native","wasm-wasip1"] {
+        for ty in ["f32","f64"] {
+            for value in ["0.25 + 0.5","0.5 + 0.5"] {
+                let app=format!(r#"%%start
+                    first=namespace foreign "source.w";
+                    {ty} old=first.value;
+                    first.value = {value};
+                    second=namespace foreign "source.w";
+                    {ty} current=second.value;
+                    {check_old}
+                    {check_current}
+                    {check_unconditional}
+                %%end"#);
+                let exact=value=="0.25 + 0.5";
+                let project=Fixture::new();
+                project.package("",layout,"dev","[dependencies.foreign]\npath = \"foreign\"",&app);
+                project.package("foreign",layout,"dev","","%%start\n%%end");
+                fs::write(project.0.join("foreign/src/source.w"),format!("%%start {ty} value=0.25; %%end")).unwrap();
+                for scope in ["--main-flow-only","--declared-package"] {
+                    for (budget,all) in [("--max-errors=1",false),("--all-errors",true)] {
+                        let observed=project.run(&[scope,budget]);
+                        let (status,out,err)=match (exact,all) {
+                            (true,_) => (43,"last","[last]"),
+                            (false,true) => (42,"currentlast","[current][last]"),
+                            (false,false) => (42,"current","[current]"),
+                        };
+                        assert_terminal(&observed,status,out.as_bytes(),err.as_bytes());
+                        assert!(!project.output().join("old.txt").exists());
+                        assert_eq!(project.output().join("current.txt").exists(),!exact);
+                        assert_eq!(project.output().join("last.txt").exists(),all||exact);
+                        project.clear();
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn check_cap_process_preserves_exact_values_beyond_former_passive_nesting_ceiling() {
     let layers = 20;
     let ty = format!("f32{}", "[1]".repeat(layers));

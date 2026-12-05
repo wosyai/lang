@@ -2196,11 +2196,6 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 )?
             } else { None };
             #[cfg(feature = "internal-checker")]
-            let passive_float = passive_receiver.and_then(|receiver|
-                prepared_closed_float_initializer(&binding.value,outputs.primary,structure,&receiver.ty)
-                    .or_else(|| current_passive_float_projection(topology,storage,outputs.primary,&binding.value,
-                        &receiver.ty,frame.passive_generation,source,projected_storage)));
-            #[cfg(feature = "internal-checker")]
             let observed_scalar_getter = passive_receiver.filter(|receiver|
                 (is_integer_type(&receiver.ty) || receiver.ty == ScalarType::Bool)
                     && matches!(&binding.value, ScalarExpression::Call { receiver: Some(_), arguments, .. }
@@ -2211,7 +2206,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
             #[cfg(feature = "internal-checker")]
             let qualified_scalar = passive_receiver.filter(|receiver|
                 matches!(&binding.value, ScalarExpression::Member { .. })
-                    && (is_integer_type(&receiver.ty) || receiver.ty == ScalarType::Bool))
+                    && (is_integer_type(&receiver.ty) || matches!(receiver.ty,ScalarType::Bool|ScalarType::F32|ScalarType::F64)))
                 .and_then(|receiver| {
                     let super::control::InitializationMember::Module { qualifier, declaration, .. } =
                         topology.identities.members.get(&outputs.primary)? else { return None; };
@@ -2224,6 +2219,17 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     let value=projected_storage.observed_atom(declaration)?;
                     (value.ty()==receiver.ty).then_some(value)
                 });
+            #[cfg(feature = "internal-checker")]
+            let passive_float = passive_receiver.and_then(|receiver| {
+                match qualified_scalar.as_ref() {
+                    Some(ObservedExactValue::F32(value)) => return Some((ranked_float::Atom::Single(value.0),1)),
+                    Some(ObservedExactValue::F64(value)) => return Some((ranked_float::Atom::Double(*value),1)),
+                    _ => {}
+                }
+                prepared_closed_float_initializer(&binding.value,outputs.primary,structure,&receiver.ty)
+                    .or_else(|| current_passive_float_projection(topology,storage,outputs.primary,&binding.value,
+                        &receiver.ty,frame.passive_generation,source,projected_storage))
+            });
             #[cfg(feature = "internal-checker")]
             let passive_integer = passive_receiver.filter(|receiver| is_integer_type(&receiver.ty)).and_then(|receiver| {
                 if matches!(&binding.value, ScalarExpression::Member { .. }) {
@@ -2608,6 +2614,30 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                         || frame.completed_qualifiers.get(qualifier).copied()!=Some(&declaration.source)
                         || ordinals.get(&declaration.source).and_then(|&owner| visits.get(owner))!=Some(&InitializationVisit::Completed)
                     { return Err(ProjectCheck::Unsupported); }
+                    if matches!(ty,ScalarType::F32|ScalarType::F64) {
+                        let Some(ScalarItem::Executable(super::ScalarBlockItem::Assignment(syntax))) = module.items.get(step.item)
+                            else { return Err(ProjectCheck::MissingRootOccurrences); };
+                        let [expression] = syntax.values.as_slice() else { return Err(ProjectCheck::Unsupported); };
+                        if topology.occurrences.get(rhs.expression.0).map(|site| site.span)
+                            !=Some(super::typecheck::expression_span(expression)) { return Err(ProjectCheck::MissingRootOccurrences); }
+                        let (atom,work)=prepared_closed_float_initializer(expression,rhs.expression,structure,ty)
+                            .or_else(|| current_passive_float_projection(topology,storage,rhs.expression,expression,
+                                ty,frame.passive_generation,source,projected_storage))
+                            .ok_or(ProjectCheck::Unsupported)?;
+                        let effects=failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?;
+                        super::checker_flow::charge_call_work(&mut effects.passive_literal_work,work)
+                            .ok_or(ProjectCheck::Unsupported)?;
+                        let atom=match atom {
+                            ranked_float::Atom::Single(bits)=>ObservedFloatAtom::Single(bits),
+                            ranked_float::Atom::Double(bits)=>ObservedFloatAtom::Double(bits),
+                        };
+                        projected_storage.overwrite_float(declaration.clone(),atom).ok_or(ProjectCheck::Unsupported)?;
+                        projected_storage.settle_float(|slot,_| (slot==declaration).then_some(()))
+                            .ok_or(ProjectCheck::Unsupported)?;
+                        frame.passive_generation=generation+1;
+                        completed_passive.clear();
+                        continue;
+                    }
                     let value=if *ty == ScalarType::Bool {
                         let allowed=actual.permits_authored_startup_scalars();
                         let Some(value)=reached_startup_condition(topology,actual,source,rhs.expression,storage,failures,visits,allowed)?
