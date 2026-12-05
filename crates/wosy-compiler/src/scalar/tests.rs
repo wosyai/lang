@@ -1123,6 +1123,20 @@ fn copyable_checked_dereference_remains_a_read_in_both_validators() {
 }
 
 #[test]
+fn raw_address_of_indexed_field_preserves_checked_reference_base() {
+    let text = "%%start\nstruct Row { f64[4] values; }\n*?f64(*Row,u64) address = fn(row,index) { unsafe { &?(*row).values[index] } };\n%%end";
+    let parsed = parse_source(source(), text.to_owned(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let single = validate_text(text);
+    assert!(single.diagnostics.is_empty(), "{:?}", single.diagnostics);
+    let project = validate_scalar_project(ScalarProject::new(
+        vec![ScalarModule::from_program(derive_scalar_program(&parsed.result).program, Vec::new())],
+        vec![source()],
+    ));
+    assert!(project.diagnostics.is_empty(), "{:?}", project.diagnostics);
+}
+
+#[test]
 fn indexed_checked_array_places_read_and_write_in_both_validators() {
     let valid = "%%start
 struct Buffer { f32[8] data; }

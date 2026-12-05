@@ -5790,7 +5790,10 @@ fn check_place_type(
         ScalarPlace::Field {
             base, field, span, ..
         } => {
-            let base_type = place_type(base, scope, program, diagnostics, overloads, inference);
+            let base_type = check_place_type(
+                base, scope, program, diagnostics, overloads, inference, raw_address,
+            );
+            inference.record_place_type(base, &base_type);
             let id = match base_type {
                 ScalarType::Struct(id) => id,
                 ScalarType::RawPointer(inner) => match inner.as_ref() {
@@ -5850,7 +5853,10 @@ fn check_place_type(
             span,
             index_span,
         } => {
-            let base_type = place_type(base, scope, program, diagnostics, overloads, inference);
+            let base_type = check_place_type(
+                base, scope, program, diagnostics, overloads, inference, raw_address,
+            );
+            inference.record_place_type(base, &base_type);
             let index_type = expression_type_expected(
                 index,
                 &ScalarType::U64,
@@ -5954,7 +5960,7 @@ fn check_place_type_in_module(
         ScalarPlace::Field {
             base, field, span, ..
         } => {
-            let base_type = place_type_in_module(
+            let base_type = check_place_type_in_module(
                 base,
                 scope,
                 module,
@@ -5962,7 +5968,9 @@ fn check_place_type_in_module(
                 diagnostics,
                 overloads,
                 inference,
+                raw_address,
             );
+            inference.record_place_type(base, &base_type);
             let id = match base_type {
                 ScalarType::Struct(id) => id,
                 ScalarType::RawPointer(inner) => match inner.as_ref() {
@@ -6031,7 +6039,7 @@ fn check_place_type_in_module(
             span,
             index_span,
         } => {
-            let base_type = place_type_in_module(
+            let base_type = check_place_type_in_module(
                 base,
                 scope,
                 module,
@@ -6039,7 +6047,9 @@ fn check_place_type_in_module(
                 diagnostics,
                 overloads,
                 inference,
+                raw_address,
             );
+            inference.record_place_type(base, &base_type);
             let index_type = expression_type_in_module_expected(
                 index,
                 Some(&ScalarType::U64),
