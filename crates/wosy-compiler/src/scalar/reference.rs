@@ -8841,11 +8841,12 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             return Some(InitializerPredicate::BooleanStorage(span));
         }
         #[cfg(feature = "internal-checker")]
-        if let ScalarExpression::Name { name, .. } = expression
-            && let Some(InitializationStorage::Lexical(local)) =
+        if let ScalarExpression::Name { name, .. } = expression {
+            if let Some(InitializationStorage::Lexical(local)) =
                 initializer_storage(name, names, source, declarations)
-        {
-            return Some(InitializerPredicate::BooleanLexical(local));
+            {
+                return Some(InitializerPredicate::BooleanLexical(local));
+            }
         }
         #[cfg(feature = "internal-checker")]
         if let Some(slot) = self.checked_qualified_initializer_slot(expression).filter(|slot|slot.ty==ScalarType::Bool) {
