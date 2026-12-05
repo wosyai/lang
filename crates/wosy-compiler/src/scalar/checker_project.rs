@@ -14841,6 +14841,14 @@ fn plan_closed_authored_roots(
                 mandatory_startup_scalars.push((module,item));
                 continue;
             }
+            if allow_startup_scalars && pure_exact_unit_graph(project,calls,(module,item)).is_some() {
+                // The cyclic graph still has to pass the exact startup cursor.
+                // Keep its authored root in order: an unvisited or independently
+                // entered declaration still needs symbolic analysis if the
+                // reporting budget remains. Static membership is not a proof.
+                callable_roots.push((module,item));
+                continue;
+            }
             return Err(ProjectCheck::Unsupported);
         }
         callable_roots.push((module, item));
