@@ -15246,7 +15246,7 @@ impl ProjectReferenceResults {
                             owner: place.binding.declaration_span, target, inherited: false,
                             projected: true, phase_root: false, portable_birth: None,
                         }, EmittableProjectedBorrow { owner: place.binding.clone(), field: field.clone(),
-                            call: occurrence, place: authored.0, issuance: borrow, invocation: call, retirement, result_reads, indexed }));
+                            call: occurrence, place: authored.0, issuance: borrow, invocation: call, retirement, result_reads, indexed, reborrow: None }));
                         return None;
                     }
                 }

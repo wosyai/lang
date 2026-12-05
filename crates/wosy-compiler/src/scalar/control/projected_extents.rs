@@ -101,6 +101,14 @@ pub(crate) struct EmittableProjectedAccess {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct EmittableIndexedCallReborrow {
+    pub(crate) parent: CfgPointId,
+    pub(crate) holder_read: CfgPointId,
+    pub(crate) holder: ReferenceBindingId,
+    pub(crate) pointer: usize,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct EmittableProjectedBorrow {
     pub(crate) owner: ReferenceBindingId,
     pub(crate) field: ScalarStructFieldId,
@@ -111,6 +119,7 @@ pub(crate) struct EmittableProjectedBorrow {
     pub(crate) retirement: CfgPointId,
     pub(crate) result_reads: Vec<CfgPointId>,
     pub(crate) indexed: Option<EmittableIndexedOwnerBorrow>,
+    pub(crate) reborrow: Option<EmittableIndexedCallReborrow>,
 }
 
 #[derive(Clone, Debug)]
@@ -2304,6 +2313,50 @@ impl<'a> ProjectedExtents<'a> {
             || !end.successors.is_empty()
         { return None; }
         self.closed_owners_with_return(lanes, borrows, None, None, None, Some((output.id, exit.id)), None, scalar_calls)
+    }
+
+    pub(in crate::scalar) fn indexed_call_reborrow(
+        &self, issue: CfgPointId, pointer_ordinal: OccurrenceOrdinal,
+    ) -> Option<(EmittableIndexedCallReborrow, EmittableIndexedOwnerBorrow)> {
+        use CfgPointKind as K;
+        use super::super::{ReferenceOrigin, ScalarPlace};
+        let child = self.cfg.points.get(issue.0)?;
+        let K::Borrow { place, loan } = &child.kind else { return None; };
+        let ScalarPlace::Dereference { pointer, .. } = &place.place else { return None; };
+        let ScalarExpression::Name { span, .. } = pointer.as_ref() else { return None; };
+        let [ReferencePlaceProjection::Dereference(projected)] = place.projections.as_slice() else { return None; };
+        let parent_loan = loan.parent.as_deref()?;
+        if projected.as_ref() != parent_loan || loan.origin_place != *place
+            || place.binding != parent_loan.origin_place.binding || parent_loan.parent.is_some()
+            || loan.mode != crate::scalar::ScalarReferenceMutability::Mutable || parent_loan.mode != loan.mode
+        { return None; }
+        let [read] = self.predecessors.get(issue.0)?.as_slice() else { return None; };
+        let read = self.cfg.points.get(read.0)?;
+        let K::Read { binding: holder } = &read.kind else { return None; };
+        if self.facts.evaluations.get(&pointer_ordinal) != Some(&read.id) || read.source_span.range != *span
+            || read.scope != child.scope || read.successors.as_slice() != [issue]
+        { return None; }
+        let parent_origin = read.possible_origins.as_ref()?.first()?;
+        let child_origin = child.possible_origins.as_ref()?.first()?;
+        if read.possible_origins.as_ref()?.len() != 1 || child.possible_origins.as_ref()?.len() != 1 {
+            return None;
+        }
+        let ReferenceOrigin::Fresh { allocation, loan: origin_loan } = self.cfg.facts.get(parent_origin.0)?
+        else { return None; };
+        if origin_loan != parent_loan || !matches!(self.cfg.facts.get(child_origin.0)?,
+            ReferenceOrigin::Fresh { allocation: same, loan: issued } if allocation == same && issued == loan)
+        { return None; }
+        let mut origins = self.facts.indexed_owner_borrows.iter()
+            .filter(|(_, receipt)| &receipt.origin == parent_origin);
+        let (&parent, source) = origins.next()?;
+        if origins.next().is_some() || source.owner != place.binding || source.mode != loan.mode {
+            return None;
+        }
+        Some((EmittableIndexedCallReborrow { parent, holder_read: read.id, holder: holder.clone(),
+            pointer: pointer_ordinal.0 },
+            EmittableIndexedOwnerBorrow { owner: source.owner.clone(), prefix: source.prefix.clone(),
+                field: source.field.clone(), element: source.element.clone(), row: source.row.clone(),
+                place: source.issuance.0, address: source.address.0, selector: source.selector.0, mode: source.mode }))
     }
 
     fn indexed_loans(
