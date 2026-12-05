@@ -112,7 +112,7 @@ impl StagedWasip1ToolPair {
         let stdout = evaluated.runner().stdout();
         preparation.continuation().evaluator().output().parse_stdout(stdout, preparation.max_stdout())?;
         let terminal = NodeId(*blake3::hash(stdout).as_bytes());
-        if evaluated.ir() != &ir.blake3 {
+        if evaluated.ir() != ir.blake3 {
             return Err("typed comptime execution did not observe the selected IR".into());
         }
         let typed = expected.key.identify_typed_stdout(expected.shape, terminal)?;
