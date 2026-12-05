@@ -210,7 +210,7 @@ fn requirement_condition(body:&FunctionCallSites,at:OccurrenceOrdinal) -> Option
             if !matches!(ty,ScalarType::I32|ScalarType::F32) { return None; }
             observed_f32_array::typed_place(body,*place,ty)?;
             indexed=true;
-        } else if is_integer_type(ty) && st.checker_direct_targets.contains_key(&at) {
+        } else if (is_integer_type(ty) || *ty==ScalarType::Bool) && st.checker_direct_targets.contains_key(&at) {
             // The expression can only enter an authenticated same-module
             // scalar helper. The interpreter separately enforces a
             // read-only lane throughout the executed nested predicate.
