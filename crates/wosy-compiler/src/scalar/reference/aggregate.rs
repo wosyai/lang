@@ -15126,6 +15126,26 @@ impl ProjectReferenceResults {
                 let CfgPointKind::Call { argument_points, expression, .. } = &call_site.kind else { return None };
                 if argument_points.len() != signature.parameters.len() { return None; }
                 let borrow = argument_points[0];
+                let record_variant = |type_arguments: &[crate::scalar::ScalarTypeArgument],
+                    generic_instances: &mut BTreeMap<BodyKey, Vec<Vec<ScalarType>>>| -> Option<()> {
+                if generic_access {
+                        if type_arguments.len() != target_function.generic_parameters.len() { return None; }
+                        let arguments: Vec<_> = type_arguments.iter().map(|argument| argument.ty.clone()).collect();
+                        let substitutions = target_function.generic_parameters.iter().zip(&arguments)
+                            .map(|(formal, concrete)| (formal.name.clone(), concrete.clone())).collect();
+                        if !target_parameters.iter().map(|parameter| scalar_type_identity(
+                            &crate::scalar::substitute_type(parameter, &substitutions)))
+                            .eq(signature.parameters.iter().map(scalar_type_identity))
+                        { return None; }
+                        let variants = generic_instances.entry(target).or_default();
+                        if !variants.iter().any(|existing|
+                            existing.iter().map(scalar_type_identity).eq(arguments.iter().map(scalar_type_identity)))
+                        {
+                            variants.push(arguments);
+                        }
+                    }
+                    Some(())
+                };
                 let indexed_call = projected_owners && !exclusive_relay
                     && (child_return || matches!(routes[&target], PrivateRuntimeAccessRoute::Read(_) | PrivateRuntimeAccessRoute::Write(_)));
                 let indexed = indexed_call.then(|| self.callable_point_facts(caller.0, caller.1, caller.2)
@@ -15169,7 +15189,7 @@ impl ProjectReferenceResults {
                     }
                 }
                 let CfgPointKind::Borrow { place, loan } = &cfg.points.get(borrow.0)?.kind else { return None };
-                if whole_reborrow && !generic_access && !child_return && loan.mode == mode
+                if whole_reborrow && !child_return && loan.mode == mode
                     && matches!((mode, &routes[&target]),
                         (ScalarReferenceMutability::Mutable, PrivateRuntimeAccessRoute::Write(_))
                         | (ScalarReferenceMutability::Shared, PrivateRuntimeAccessRoute::Read(_)))
@@ -15181,7 +15201,7 @@ impl ProjectReferenceResults {
                         OccurrenceParent::Expression(address), OccurrenceEdge::ExpressionPlace))? else { return None; };
                     let OccurrenceNode::Expression(pointer) = *sites.structure.edges.get(&(
                         OccurrenceParent::Place(authored), OccurrenceEdge::DereferencePointer))? else { return None; };
-                    let ScalarExpression::Call { arguments, .. } = expression else { return None; };
+                    let ScalarExpression::Call { arguments, type_arguments, .. } = expression else { return None; };
                     let declaration = function(caller.0, caller.1)?;
                     let body = match caller.2 {
                         Some(arm) => declaration.overload_arms.get(arm)?, None => declaration,
@@ -15199,6 +15219,7 @@ impl ProjectReferenceResults {
                     { return None; }
                     let (reborrow, indexed) = self.projected_array_extents(caller.0, caller.1, caller.2)?
                         .indexed_call_reborrow(borrow, pointer)?;
+                    record_variant(type_arguments, &mut generic_instances)?;
                     let owner = indexed.owner.clone();
                     let field = indexed.field.clone();
                     projected_candidates.entry(caller).or_default().insert(occurrence, (PrivateRuntimePairCall {
@@ -15270,22 +15291,7 @@ impl ProjectReferenceResults {
                         });
                         let result_reads = if child_return { projected_child_result_reads(cfg, borrow, call)? } else { Vec::new() };
                         let retirement = result_reads.last().copied().unwrap_or(call);
-                        if generic_access {
-                            if type_arguments.len() != target_function.generic_parameters.len() { return None; }
-                            let arguments: Vec<_> = type_arguments.iter().map(|argument| argument.ty.clone()).collect();
-                            let substitutions = target_function.generic_parameters.iter().zip(&arguments)
-                                .map(|(formal, concrete)| (formal.name.clone(), concrete.clone())).collect();
-                            if !target_parameters.iter().map(|parameter| scalar_type_identity(
-                                &crate::scalar::substitute_type(parameter, &substitutions)))
-                                .eq(signature.parameters.iter().map(scalar_type_identity))
-                            { return None; }
-                            let variants = generic_instances.entry(target).or_default();
-                            if !variants.iter().any(|existing|
-                                existing.iter().map(scalar_type_identity).eq(arguments.iter().map(scalar_type_identity)))
-                            {
-                                variants.push(arguments);
-                            }
-                        }
+                        record_variant(type_arguments, &mut generic_instances)?;
                         projected_candidates.entry(caller).or_default().insert(occurrence, (PrivateRuntimePairCall {
                             owner: place.binding.declaration_span, target, inherited: false,
                             projected: true, phase_root: false, portable_birth: None,

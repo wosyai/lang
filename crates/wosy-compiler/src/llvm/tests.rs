@@ -24386,7 +24386,7 @@ fn returned_owning_record_proves_the_exact_field_move_without_releasing_it() {
         let returning = plan.returning_record.expect("resolved transferred lanes");
         assert_eq!(returning.fields.len(), 1);
         assert!(!plan.releases.iter().any(|(owner, field)|
-            *owner == returning.owner && returning.fields.contains(field)));
+            matches!(returning.movements.as_slice(), [movement] if owner == &movement.owner) && returning.fields.contains(field)));
         use inkwell::{memory_buffer::MemoryBuffer, values::CallSiteValue};
         let ir = emit_scalar_build_project_llvm(&checked).expect("real owning record call").to_text();
         let context = Context::create();
