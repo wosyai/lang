@@ -653,8 +653,8 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             && state.body_call_nodes.is_some() =>
         {
             let nodes = state.body_call_nodes.expect("prepared body occurrence table");
-            let ty = nodes.checked_expression_type(expression).filter(|ty| is_signed_integer_type(ty))
-                .ok_or_else(|| "missing checked signed integer negation type".to_owned())?;
+            let ty = nodes.checked_expression_type(expression).filter(|ty| integer_width(ty).is_some())
+                .ok_or_else(|| "missing checked integer negation type".to_owned())?;
             emit_contextual_numeric(
                 context, state, expression, ty, ExpressionPath::Project { module, modules },
             )
