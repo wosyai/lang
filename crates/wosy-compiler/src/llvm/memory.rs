@@ -437,7 +437,9 @@ pub(super) fn place_pointer<'ctx, 'module>(
             pointer_target_type(state, pointer, project)
                 .ok_or_else(|| "unknown LLVM dereference target type".to_owned())?;
             if dereference_requires_null_guard(state, pointer, project) {
-                emit_checked_dereference_guard(context, state, pointer_value)?;
+                emit_checked_access_call(
+                    state, CHECKED_NON_NULL, &[pointer_value.into()], &[pointer_value.get_type().into()],
+                )?;
             }
             Ok(pointer_value)
         }

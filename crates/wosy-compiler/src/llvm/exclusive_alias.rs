@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::basic_block::BasicBlock;
+use inkwell::module::Linkage;
 
 use inkwell::context::Context;
 use inkwell::intrinsics::Intrinsic;
@@ -79,6 +80,45 @@ fn address_formal<'ctx>(
 // Whole-invocation noalias is stronger than an ordinary last-use loan.
 // Only infer it for a closed recurrence that carries the same two live
 // checked loans in the same roles on its only backedge.
+fn checked_helper_has_no_external_access(callee: FunctionValue<'_>) -> bool {
+    if callee.get_name().to_bytes() != super::CHECKED_NON_NULL.as_bytes()
+        || callee.get_linkage() != Linkage::Internal
+    {
+        return false;
+    }
+    let Some(entry) = callee.get_first_basic_block() else { return false };
+    for block in callee.get_basic_blocks() {
+        for inst in block.get_instructions() {
+            match inst.get_opcode() {
+                InstructionOpcode::Alloca | InstructionOpcode::ICmp | InstructionOpcode::Br
+                | InstructionOpcode::Return | InstructionOpcode::Unreachable => {}
+                InstructionOpcode::Load | InstructionOpcode::Store => {
+                    let Some(address) = operand(inst, u32::from(inst.get_opcode() == InstructionOpcode::Store)) else { return false };
+                    if !address.as_instruction_value().is_some_and(|alloca|
+                        alloca.get_opcode() == InstructionOpcode::Alloca && alloca.get_parent() == Some(entry))
+                    {
+                        return false;
+                    }
+                }
+                InstructionOpcode::Call => {
+                    let Some(panic) = CallSiteValue::try_from(inst).ok().and_then(|call| call.get_called_fn_value())
+                        else { return false };
+                    if panic.get_name().to_bytes() != super::CORE_SYSTEM_PANIC_SYMBOL.as_bytes()
+                        || panic.count_params() != 0
+                        || panic.get_enum_attribute(
+                            AttributeLoc::Function, Attribute::get_named_enum_kind_id("noreturn"),
+                        ).is_none()
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
 fn invariant_tail_loans<'ctx>(
     function: FunctionValue<'ctx>,
     formals: &[BasicValueEnum<'ctx>],
@@ -128,7 +168,7 @@ fn invariant_tail_loans<'ctx>(
                         && inst.get_next_instruction().is_some_and(|next| next.get_opcode() == InstructionOpcode::Unreachable)
                     {
                         terminal_panics.insert(block);
-                    } else {
+                    } else if !checked_helper_has_no_external_access(callee) {
                         return false;
                     }
                 }

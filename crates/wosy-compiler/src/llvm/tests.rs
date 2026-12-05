@@ -246,7 +246,7 @@ unit() wrapper = fn { u8[1] scratch = [0]; step(&!scratch[0]); };
             let symbol = |name| self_tail_test_symbol(&source, project, name);
             for (name, checked) in [("step", true), ("raw", false)] {
                 let body = self_tail_test_body(&ir, "void", &symbol(name));
-                assert_eq!(body.contains("icmp eq"), checked, "{body}");
+                assert_eq!(body.contains("call void @__wosy_std_check_non_null_address("), checked, "{body}");
                 assert!(!body.contains("inttoptr"), "{body}");
                 assert!(
                     !body.contains("ptrtoint"),
@@ -1788,7 +1788,7 @@ fn joined_assignment_previous_values_are_captured_before_group_writes_on_both_ta
                     }
                     let value = line.split_whitespace().next().unwrap();
                     lines.iter().any(|candidate| {
-                        candidate.contains(&format!("icmp eq ptr {value}, null"))
+                        candidate.contains(&format!("call void @__wosy_std_check_non_null_address(ptr {value})"))
                     })
                 })
                 .collect::<Vec<_>>();
@@ -1812,7 +1812,7 @@ fn joined_assignment_previous_values_are_captured_before_group_writes_on_both_ta
                     .iter()
                     .enumerate()
                     .find(|(_, line)| {
-                        line.contains(&format!("icmp eq ptr {selector_value}, null"))
+                        line.contains(&format!("call void @__wosy_std_check_non_null_address(ptr {selector_value})"))
                     })
                     .expect("retained projected destination");
                 assert!(rhs_loads[rhs_loads.len() - 1].0 < selector_index, "{llvm}");
@@ -5532,15 +5532,9 @@ fn emits_guard_for_direct_pointer_cast_dereference_in_single_file_and_project() 
         let single = emit_scalar_llvm(&program)
             .expect("single-file direct pointer cast dereference LLVM")
             .to_text();
-        assert!(single.contains("deref_is_null"), "{destination}: {single}");
-        assert!(
-            single.contains("deref_null_panic"),
-            "{destination}: {single}"
-        );
-        assert!(
-            single.contains("deref_null_continue"),
-            "{destination}: {single}"
-        );
+        assert!(single.contains("call void @__wosy_std_check_non_null_address("), "{single}");
+        assert!(single.contains("define internal void @__wosy_std_check_non_null_address("), "{single}");
+        assert!(!single.contains("deref_null"), "{single}");
         assert!(
             single.contains("call void @__wosy_core_system_panic()"),
             "{destination}: {single}"
@@ -5566,18 +5560,9 @@ fn emits_guard_for_direct_pointer_cast_dereference_in_single_file_and_project() 
         let project = emit_scalar_project_llvm(&validation)
             .expect("project direct pointer cast dereference LLVM")
             .to_text();
-        assert!(
-            project.contains("deref_is_null"),
-            "{destination}: {project}"
-        );
-        assert!(
-            project.contains("deref_null_panic"),
-            "{destination}: {project}"
-        );
-        assert!(
-            project.contains("deref_null_continue"),
-            "{destination}: {project}"
-        );
+        assert!(project.contains("call void @__wosy_std_check_non_null_address("), "{project}");
+        assert!(project.contains("define internal void @__wosy_std_check_non_null_address("), "{project}");
+        assert!(!project.contains("deref_null"), "{project}");
         assert!(
             project.contains("call void @__wosy_core_system_panic()"),
             "{destination}: {project}"
@@ -6340,7 +6325,7 @@ fn assignment_destinations_are_retained_before_any_write_on_both_targets() {
                 .iter()
                 .enumerate()
                 .find(|(_, line)| {
-                    line.contains(&format!("icmp eq ptr {selector_value}, null"))
+                    line.contains(&format!("call void @__wosy_std_check_non_null_address(ptr {selector_value})"))
                 })
                 .expect("retained selector pointer");
             assert!(selector_index < null_test.0, "{llvm}");
@@ -6527,7 +6512,7 @@ fn assignment_selector_effects_execute_once_after_rhs_on_both_targets() {
             retained_item.contains(&format!("ptr {}", value(element_address))),
             "{body}"
         );
-        let (freeze, _) = once(&format!("icmp eq ptr {}, null", value(retained_item)));
+        let (freeze, _) = once(&format!("call void @__wosy_std_check_non_null_address(ptr {})", value(retained_item)));
         let index_stores = lines
             .iter()
             .enumerate()
