@@ -650,7 +650,7 @@ pub(super) fn capture_runtime_array_release<'ctx, 'module>(
     let descriptor = state.builder.build_load(
         super::runtime_array::descriptor_type(context), slot, "runtime_array_owner",
     ).map_err(builder_error)?;
-    let pointer = super::runtime_array::data(state.builder, descriptor)?.into();
+    let pointer = super::runtime_array::data_named(state.builder, descriptor, "runtime_array_owner_data")?.into();
     let live = if let Some(live) = state.runtime_array_live.get(name) {
         Some(
             state

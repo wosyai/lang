@@ -1013,7 +1013,7 @@ fn emit_core_invalidation<'ctx, 'module>(
                         "checked_release_descriptor",
                     )
                     .map_err(builder_error)?;
-                let backing = super::runtime_array::data(state.builder, backing)?;
+                let backing = super::runtime_array::data_named(state.builder, backing, "checked_release_backing")?;
                 state
                     .builder
                     .build_call(deallocator, &[backing.into()], "checked_release")
@@ -1036,7 +1036,7 @@ fn emit_core_invalidation<'ctx, 'module>(
                         "checked_release_descriptor",
                     )
                     .map_err(builder_error)?;
-                let backing = super::runtime_array::data(state.builder, backing)?;
+                let backing = super::runtime_array::data_named(state.builder, backing, "checked_release_backing")?;
                 state
                     .builder
                     .build_call(deallocator, &[backing.into()], "checked_release")

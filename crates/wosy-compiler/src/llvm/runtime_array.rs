@@ -28,10 +28,18 @@ pub(super) fn data<'ctx>(
     builder: &Builder<'ctx>,
     descriptor: BasicValueEnum<'ctx>,
 ) -> Result<PointerValue<'ctx>, String> {
+    data_named(builder, descriptor, "array_data")
+}
+
+pub(super) fn data_named<'ctx>(
+    builder: &Builder<'ctx>,
+    descriptor: BasicValueEnum<'ctx>,
+    name: &str,
+) -> Result<PointerValue<'ctx>, String> {
     let BasicValueEnum::StructValue(descriptor) = descriptor else {
         return Err("runtime array value has no descriptor".to_owned());
     };
-    builder.build_extract_value(descriptor, 0, "array_data")
+    builder.build_extract_value(descriptor, 0, name)
         .map_err(builder_error)
         .map(BasicValueEnum::into_pointer_value)
 }
