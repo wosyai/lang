@@ -6588,20 +6588,23 @@ fn startup_integer_comparison_uses_each_qualified_source_identity() {
             east=namespace app "east.w";
             west=namespace app "west.w";
             service=namespace app "service.w";
-            service.outer(if (east.limit+1==west.limit) { -2.0 } else { 2.0 });
+            service.outer(if (EAST_EXPRESSION==west.limit) { -2.0 } else { 2.0 });
         %%end"#;
         let project = Fixture::new();
-        project.package("", target, "dev", "", app);
+        project.package("", target, "dev", "", &app.replace("EAST_EXPRESSION", "east.limit"));
         fs::write(project.0.join("src/east.w"), "%%start i32 limit=2; %%end").unwrap();
         fs::write(project.0.join("src/service.w"), r#"%%start
             unit(f64) outer=fn(x){
                 core.require(x>0.0,{.stdout="different sources";.stderr="";.code=73;.files=[];});
             };
         %%end"#).unwrap();
-        for (limit, code, stdout) in [(3, 73, b"different sources".as_slice()), (2, 0, b"".as_slice())] {
-            fs::write(project.0.join("src/west.w"), format!("%%start i32 limit={limit}; %%end")).unwrap();
-            for scope in ["--main-flow-only", "--declared-package"] {
-                assert_terminal(&project.run(&[scope, "--all-errors"]), code, stdout, b"");
+        for (expression, matching, other) in [("east.limit", 2, 3), ("east.limit+1", 3, 2)] {
+            fs::write(project.0.join("src/main.w"), app.replace("EAST_EXPRESSION", expression)).unwrap();
+            for (limit, code, stdout) in [(matching, 73, b"different sources".as_slice()), (other, 0, b"".as_slice())] {
+                fs::write(project.0.join("src/west.w"), format!("%%start i32 limit={limit}; %%end")).unwrap();
+                for scope in ["--main-flow-only", "--declared-package"] {
+                    assert_terminal(&project.run(&[scope, "--all-errors"]), code, stdout, b"");
+                }
             }
         }
     }
