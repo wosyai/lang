@@ -58,7 +58,7 @@ pub(in crate::scalar) enum ProjectedOwnerTransition<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RecordChoiceArm<'a> {
+pub(in crate::scalar) struct RecordChoiceArm<'a> {
     owner: &'a ReferenceBindingId,
     read: CfgPointId,
     moved: CfgPointId,
@@ -76,7 +76,7 @@ pub(crate) enum EmittableProjectedBinding {
     FixedArrayMove { source: ReferenceBindingId, rhs: usize },
     Literal { field: ScalarStructFieldId, source: ReferenceBindingId, rhs: usize },
     Move { field: ScalarStructFieldId, source: ReferenceBindingId, choice: Option<[usize; 2]> },
-    SelectRecord { field: ScalarStructFieldId, arms: [(ReferenceBindingId, usize); 2], retain_unselected: bool },
+    SelectRecord { field: ScalarStructFieldId, arms: [(ReferenceBindingId, usize, bool); 2] },
     Detach { field: ScalarStructFieldId, source: ReferenceBindingId, rhs: usize },
 }
 
@@ -698,16 +698,16 @@ impl<'a> ProjectedExtents<'a> {
         let incoming = self.predecessors.get(join.0)?;
         if first.end == second.end || incoming.len() != 2 || !incoming.contains(&first.end)
             || !incoming.contains(&second.end) || structure != right_type
-            || if first.owner == second.owner { first.local || second.local } else { first.local != second.local }
+            || (first.owner == second.owner && (first.local || second.local))
         { return None; }
-        if first.owner != second.owner && !first.local {
+        if first.owner != second.owner && (!first.local || !second.local) {
             // Both preexisting owners must share the function cleanup
             // endpoint. Branch-local choices have no unselected allocation.
             let root = crate::scalar::ReferenceScopeId(0);
             if self.cfg.points.get(bind.0)?.scope != root
-                || [first.owner, second.owner].into_iter().any(|owner| !self.cfg.points.iter().any(|point|
-                    point.id < join && point.scope == root
-                    && matches!(&point.kind, K::Bind { binding } if binding == owner)))
+                || [first, second].into_iter().filter(|arm| !arm.local).any(|arm|
+                    !self.cfg.points.iter().any(|point| point.id < join && point.scope == root
+                        && matches!(&point.kind, K::Bind { binding } if binding == arm.owner)))
             { return None; }
         }
         Some((structure, [first, second]))
@@ -3236,8 +3236,7 @@ impl<'a> ProjectedExtents<'a> {
                     T::SelectRecord { owner, field, arms, .. } => {
                         transfers.extend(arms.iter().map(|arm| arm.moved));
                         (*owner, lanes.get(field)?, EmittableProjectedBinding::SelectRecord {
-                            field: (*field).clone(), arms: arms.map(|arm| (arm.owner.clone(), arm.ordinal)),
-                            retain_unselected: arms.iter().all(|arm| !arm.local),
+                            field: (*field).clone(), arms: arms.map(|arm| (arm.owner.clone(), arm.ordinal, arm.local)),
                         })
                     }
                     T::DetachField { owner, field, source, transfer, rhs } => {
@@ -3483,7 +3482,7 @@ impl<'a> ProjectedExtents<'a> {
             Transferred,
         }
         let mut moves = BTreeMap::<_, Vec<(Owner<'b>, Option<&'b ScalarStructFieldId>, Vacancy<'b>)>>::new();
-        let mut selected_record_moves = BTreeMap::<CfgPointId, Vec<(Owner<'b>, CfgPointId, Option<Owner<'b>>)>>::new();
+        let mut selected_record_moves = BTreeMap::<CfgPointId, Vec<(Owner<'b>, CfgPointId, Option<Owner<'b>>, bool)>>::new();
         let mut expected_selected_cleanup = BTreeSet::new();
         let mut selected_record_exits = BTreeMap::<CfgPointId, BTreeSet<(CfgPointId, Option<&'b ScalarStructFieldId>)>>::new();
         let mut retirements = BTreeMap::new();
@@ -3521,12 +3520,12 @@ impl<'a> ProjectedExtents<'a> {
                 T::WholeMove { source, field, transfer, .. } =>
                     ((*source, Some(*field)), Some(*field), *transfer, Vacancy::Unchanged),
                 T::SelectRecord { field, join, arms, .. } => {
-                    let retain = arms.iter().all(|arm| !arm.local);
+                    let retain = arms.iter().any(|arm| !arm.local);
                     if retain && !expected_selected_cleanup.insert((*join, Some(*field))) { return None; }
                     for (i, arm) in arms.iter().enumerate() {
-                        let complement = retain.then_some((arms[1 - i].owner, Some(*field)));
+                        let complement = (!arms[1 - i].local).then_some((arms[1 - i].owner, Some(*field)));
                         selected_record_moves.entry(arm.moved).or_default()
-                            .push(((arm.owner, Some(*field)), *join, complement));
+                            .push(((arm.owner, Some(*field)), *join, complement, retain));
                         selected_record_exits.entry(arm.end).or_default().insert((*join, Some(*field)));
                     }
                     continue;
@@ -3679,7 +3678,7 @@ impl<'a> ProjectedExtents<'a> {
                 live.transferred_result = true;
             }
             if let Some(selected) = selected_record_moves.get(&point.id) {
-                for &(source, join, complement) in selected {
+                for &(source, join, complement, retain) in selected {
                     if live.loans.contains_key(&source) || live.carried.contains_key(&source)
                         || live.vacant.contains_key(&source) || !live.owners.remove(&source)
                         || !live.pending.insert((join, source.1))
@@ -3687,9 +3686,9 @@ impl<'a> ProjectedExtents<'a> {
                     if let Some(other) = complement {
                         if live.loans.contains_key(&other) || live.carried.contains_key(&other)
                             || live.vacant.contains_key(&other) || !live.owners.remove(&other)
-                            || !live.selected_cleanup.insert((join, source.1))
                         { return None; }
                     }
+                    if retain && !live.selected_cleanup.insert((join, source.1)) { return None; }
                 }
             }
             if let Some(moved) = moves.get(&point.id) {
