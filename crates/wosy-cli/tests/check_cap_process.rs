@@ -6643,3 +6643,32 @@ fn startup_equality_preserves_both_typed_boolean_operands_in_order() {
          f64 q=if (same && !opposite) { -2.0 } else { 2.0 }; f64 r=0.0;",
     );
 }
+
+#[test]
+fn startup_boolean_comparison_reaches_its_right_call_even_when_the_left_is_false() {
+    for target in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("dep", target, "dev", "", "%%start %%end");
+        fs::write(project.0.join("dep/src/predicates.w"), r#"%%start
+            bool() left=fn{false};
+            bool() right=fn{
+                core.require(false,{.stdout="right call";.stderr="";.code=77;.files=[];});
+                true
+            };
+        %%end"#).unwrap();
+        for (operator,code,stdout) in [
+            ("==",77,b"right call".as_slice()),
+            ("!=",77,b"right call".as_slice()),
+            ("&&",0,b"".as_slice()),
+        ] {
+            let app=format!(r#"%%start
+                predicates=namespace dep "predicates.w";
+                bool decision=predicates.left(){operator}predicates.right();
+            %%end"#);
+            project.package("", target, "dev", "[dependencies.dep]\npath=\"dep\"", &app);
+            for scope in ["--main-flow-only", "--declared-package"] {
+                assert_terminal(&project.run(&[scope,"--all-errors"]), code, stdout, b"");
+            }
+        }
+    }
+}
