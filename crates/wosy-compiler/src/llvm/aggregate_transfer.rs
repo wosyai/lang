@@ -707,22 +707,29 @@ pub(super) fn emit_array_descriptor_call<'ctx>(
         let [EmitValue::Basic(BasicValueEnum::PointerValue(backing))] = values else {
             return Err("array descriptor relay lost its original pointer".into());
         };
+        let (slot, _) = state.storage.get(name).ok_or("missing exact array argument storage")?;
         if owning.is_some()
             || state.body_call_nodes.and_then(|nodes| nodes.lexical_expression_declaration(argument)) != Some(declaration)
-            || state.storage.get(name).is_none_or(|(slot, _)| slot != backing)
             || state.runtime_array_owners.get(name) != Some(&true)
         { return Err("array descriptor relay changed its live lexical owner".into()); }
-        let Some((actual, extent, true)) = state.local_runtime_extents.get(backing) else {
+        let Some((actual, extent, true)) = state.local_runtime_extents.get(slot) else {
             return Err("array descriptor relay lacks an authenticated extent".into());
         };
-        let (length, signed) = match *extent {
+        let (length, domain_matches) = match *extent {
             LocalRuntimeExtent::Construction { length, signed }
-                | LocalRuntimeExtent::OrdinaryDescriptor { length, signed } => (length, signed),
-            _ => return Err("array descriptor relay lacks a construction or call receipt".into()),
+                | LocalRuntimeExtent::OrdinaryDescriptor { length, signed }
+                if slot == backing && state.runtime_array_allocations.get(name) == Some(&true) =>
+                (length, signed.is_some_and(|domain| domain.matches_consumer(state.target_layout, argument_element))),
+            LocalRuntimeExtent::MovedDescriptor { length, signed, portable }
+                if memory::loaded_from_slot(*backing, *slot) && state.runtime_array_allocations.get(name) == Some(&false) =>
+                (length, signed.is_some_and(|domain| domain.matches_consumer(state.target_layout, argument_element))
+                    || portable.is_some_and(|domain| domain.matches_consumer(state.target_layout, argument_element))),
+            _ => return Err("array descriptor relay lacks its original checked backing".into()),
         };
-        if *actual != declaration
-            || !signed.is_some_and(|domain| domain.matches_consumer(state.target_layout, argument_element))
-        { return Err("array descriptor relay changed its original address domain".into()); }
+        if *actual != declaration || !domain_matches {
+            return Err("array descriptor relay changed its original address domain".into());
+        }
+        let slot = *slot;
         let pair = state.builder.build_insert_value(array_descriptor_type(context).get_undef(), *backing,
             0, "direct_array_argument_backing").map_err(builder_error)?.into_struct_value();
         let pair = state.builder.build_insert_value(pair, length, 1, "direct_array_argument")
@@ -732,7 +739,7 @@ pub(super) fn emit_array_descriptor_call<'ctx>(
         // lexical holder here; the returned descriptor installs the new one.
         state.forget_module_callable_owner(name);
         state.runtime_array_owners.insert(name.clone(), false);
-        state.local_runtime_extents.remove(backing);
+        state.local_runtime_extents.remove(&slot);
         vec![pair.into()]
     } else if let Some(declaration) = owning {
         let [argument @ ScalarExpression::Name { name, .. }] = arguments else {
