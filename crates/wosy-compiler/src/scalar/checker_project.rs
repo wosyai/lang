@@ -3051,8 +3051,14 @@ fn observed_float_unit_graph(
         // The startup route is selected by its typed floating-point arguments.
         // Descendants are selected by real, authenticated call edges instead:
         // an empty parameter list there simply binds no argument values.
+        // Only the entry arguments are decoded from startup Float expressions.
+        // On an observed edge the interpreter binds the actual typed operands,
+        // including a Boolean. Do not reinterpret Bool as a floating-point atom.
         if !body.checker_returns_unit() || (target == root && body.boundary.parameters.is_empty())
-            || body.boundary.parameters.iter().any(|parameter| !matches!(parameter.ty, ScalarType::F32 | ScalarType::F64))
+            || body.boundary.parameters.iter().any(|parameter| {
+                !matches!(parameter.ty, ScalarType::F32 | ScalarType::F64)
+                    && !(target != root && parameter.ty == ScalarType::Bool)
+            })
             || !body.structure.module_storage_uses.is_empty() || !body.callable_escapes.is_empty()
             || !body.assignments.is_empty() || !body.allocation_length_calls.is_empty()
             || body.structure.blocks.iter().any(|block| block.unsafe_context)

@@ -6051,3 +6051,23 @@ fn observed_float_call_preserves_a_zero_argument_child_and_its_caller_continuati
         }
     }
 }
+
+#[test]
+fn observed_float_call_binds_an_authenticated_boolean_child_argument() {
+    for target in ["native", "wasm-wasip1"] {
+        for width in ["f32", "f64"] {
+            let project = Fixture::new();
+            project.package("", target, "dev", "[dependencies.dep]\npath=\"dep\"",
+                "%%start service=namespace dep \"service.w\"; service.outer(2.0); %%end");
+            project.package("dep", target, "dev", "", "%%start %%end");
+            fs::write(project.0.join("dep/src/service.w"), format!(
+                r#"%%start unit(bool) leaf=fn(ok){{ core.require(ok, {{.stdout="leaf";.stderr="";.code=73;.files=[];}}); }};
+                 unit({width}) outer=fn(x){{ leaf(true); leaf(false); core.require(x==1.0, {{.stdout="outer";.stderr="";.code=74;.files=[];}}); }}; %%end"#
+            )).unwrap();
+            for scope in ["--main-flow-only", "--declared-package"] {
+                assert_terminal(&project.run(&[scope,"--max-errors=1"]),73,b"leaf",b"");
+                assert_terminal(&project.run(&[scope,"--all-errors"]),73,b"leafouter",b"");
+            }
+        }
+    }
+}
