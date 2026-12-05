@@ -162,6 +162,7 @@ pub struct SelectedPairOrdinaryInputs {
 pub struct SelectedComptimePartitionReceipt {
     verified: crate::artifact_inputs::VerifiedCompilerPartition,
     reused: bool,
+    evaluator_reused: bool,
     tool_elapsed: Duration,
     llvm_elapsed: Duration,
 }
@@ -170,6 +171,7 @@ pub struct SelectedComptimePartitionReceipt {
 impl SelectedComptimePartitionReceipt {
     pub fn verified(&self) -> &crate::artifact_inputs::VerifiedCompilerPartition { &self.verified }
     pub fn reused(&self) -> bool { self.reused }
+    pub fn evaluator_reused(&self) -> bool { self.evaluator_reused }
     pub fn tools_elapsed(&self) -> Duration { self.tool_elapsed }
     pub fn llvm_elapsed(&self) -> Duration { self.llvm_elapsed }
 }
@@ -711,7 +713,7 @@ fn bind_builder_inputs(
 fn prepare_comptime_builder_inputs(
     source: AcknowledgedSourceGeneration, observed: Option<ObservedBuilderBasis>, target: &str, profile: &str,
     output: &Path, observation: wosy_project::ArtifactComptimeObservation,
-    mut ready: wosy_daemon::SelectedComptimeContinuation<'_>, deadline: Option<Instant>, tool_elapsed: Duration,
+    mut ready: wosy_daemon::SelectedComptimeContinuation<'_>, deadline: Option<Instant>, tool_elapsed: Duration, evaluator_reused: bool,
 ) -> Result<Option<SelectedPairOrdinaryInputs>> {
     require_diagnostic_time(deadline)?;
     let observed = observed.ok_or("selected comptime artifact has no live builder inputs")?;
@@ -792,7 +794,7 @@ fn prepare_comptime_builder_inputs(
     let verified = crate::artifact_inputs::VerifiedCompilerPartition::issued(source.clone(), profile, digest.clone(), key);
     inputs.manifest.identity.llvm_input_identity = digest;
     Ok(Some(SelectedPairOrdinaryInputs { source, result_root, inputs, partition, runtime,
-        compiler_partition_receipt: SelectedComptimePartitionReceipt { verified, reused, tool_elapsed, llvm_elapsed: llvm_started.elapsed() } }))
+        compiler_partition_receipt: SelectedComptimePartitionReceipt { verified, reused, evaluator_reused, tool_elapsed, llvm_elapsed: llvm_started.elapsed() } }))
 }
 
 #[cfg(target_os = "linux")]
@@ -972,7 +974,7 @@ impl SqliteSourceState {
         inputs.manifest.identity.llvm_input_identity.clone_from(&digest);
         let verified = crate::artifact_inputs::VerifiedCompilerPartition::issued(source.clone(), profile, digest, key);
         Ok(Some(SelectedPairOrdinaryInputs { source, result_root, inputs, partition, runtime,
-            compiler_partition_receipt: SelectedComptimePartitionReceipt { verified, reused, tool_elapsed, llvm_elapsed: started.elapsed() } }))
+            compiler_partition_receipt: SelectedComptimePartitionReceipt { verified, reused, evaluator_reused: false, tool_elapsed, llvm_elapsed: started.elapsed() } }))
     }
 
     pub async fn prepare_selected_pair_ordinary_inputs(
@@ -1027,7 +1029,7 @@ impl SqliteSourceState {
             configuration_inputs: owner.configuration_inputs().0, site: plan.id().to_owned(),
             watches: watches.watches().to_vec(), additional_sites: Vec::new(), observed_evaluators: Vec::new(),
         };
-        prepare_comptime_builder_inputs(source, current.builder, plan.target(), plan.profile(), output, observation, ready, deadline, tool_elapsed)
+        prepare_comptime_builder_inputs(source, current.builder, plan.target(), plan.profile(), output, observation, ready, deadline, tool_elapsed, false)
     }
 
     /// Execute only the distinct concrete tuples in the verified explicit
@@ -1076,7 +1078,7 @@ impl SqliteSourceState {
         {
             return Ok(None);
         }
-        prepare_comptime_builder_inputs(source, current.builder, plan.target(), plan.profile(), output, observation, ready, deadline, tool_elapsed)
+        prepare_comptime_builder_inputs(source, current.builder, plan.target(), plan.profile(), output, observation, ready, deadline, tool_elapsed, false)
     }
 
     /// Execute all closed sites before one ordinary continuation. Observe
@@ -1151,7 +1153,7 @@ impl SqliteSourceState {
         {
             return Ok(None);
         }
-        prepare_comptime_builder_inputs(source, current.builder, plan.target(), plan.profile(), output, observation, ready, deadline, tool_elapsed)
+        prepare_comptime_builder_inputs(source, current.builder, plan.target(), plan.profile(), output, observation, ready, deadline, tool_elapsed, hits.iter().all(|hit| *hit))
     }
 
     /// Rebind a retained compiler result to the current full authored cut.

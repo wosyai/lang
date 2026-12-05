@@ -1785,7 +1785,7 @@ u32 tied = first ^ second;
 
     let warm = command("build");
     assert!(warm.status.success());
-    assert!(String::from_utf8_lossy(&warm.stderr).contains("reused compiler LLVM after executing current comptime"));
+    assert!(String::from_utf8_lossy(&warm.stderr).contains("reused compiler LLVM after reusing current comptime"));
     checked("run");
     let refreshed = chosen();
     assert_ne!(current.manifest_path(), refreshed.manifest_path());

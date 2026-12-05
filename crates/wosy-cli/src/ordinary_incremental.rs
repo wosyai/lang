@@ -340,8 +340,9 @@ fn publish_generation(
         }
     }
     if let Some(partition) = comptime_partition {
-        eprintln!("incremental build {} compiler LLVM after executing current comptime (LLVM {} us; evaluator tools {} us; final builder {} us)",
-            if partition.reused() { "reused" } else { "compiled" }, partition.llvm_elapsed().as_micros(),
+        eprintln!("incremental build {} compiler LLVM after {} current comptime (LLVM {} us; evaluator tools {} us; final builder {} us)",
+            if partition.reused() { "reused" } else { "compiled" },
+            if partition.evaluator_reused() { "reusing" } else { "executing" }, partition.llvm_elapsed().as_micros(),
             partition.tools_elapsed().as_micros(), builder_elapsed.as_micros());
     }
     Ok(true)
