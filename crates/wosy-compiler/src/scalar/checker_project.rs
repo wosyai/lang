@@ -32045,9 +32045,18 @@ unit(u8) parent = fn(a) {
             assert!(first.witness.intervals_at(0, 0).unwrap().eq([(&entry, &entry)]));
             assert_eq!(first.witness, second.witness);
 
-            let incomplete = program.replace("core.require(input > 0", "core.narrow(input > 0")
+            let pruned = program.replace("core.require(input > 0", "core.narrow(input > 0")
                 .replace("i8 first = evaluate(-3);", &format!("core.require(false, {}); i8 first = evaluate(-3);", report(31)));
-            assert!(matches!(run(&incomplete, scope), Err(ScalarOrderedCheckerOutcome::Unsupported)));
+            let narrowed = run(&pruned, scope).unwrap();
+            let [earlier, cut] = narrowed.directives.as_slice() else {
+                panic!("the prior require and failed narrow are the only reached failures");
+            };
+            assert_eq!(earlier.operation, ScalarCheckerOperation::Require);
+            assert_eq!(earlier.code(), &BigInt::from(31));
+            assert_eq!(cut.operation, ScalarCheckerOperation::Narrow);
+            assert_eq!(cut.code(), &BigInt::from(7));
+            assert_eq!(&pruned[cut.condition.start as usize..cut.condition.end as usize], "input > 0");
+            assert!(cut.witness.intervals_at(0, 0).unwrap().eq([(&entry, &entry)]));
         }
     }
 
