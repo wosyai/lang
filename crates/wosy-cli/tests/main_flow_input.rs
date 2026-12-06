@@ -897,6 +897,28 @@ mod native_check_boundary {
             assert_eq!(run(&store, replaced, "dev", false).await.unwrap(),
                 (MainFlowCheckOrigin::Derived, MainFlowCheckCompletion::Partial));
             Arc::into_inner(store).unwrap().close().await.unwrap();
+            // The same fixture exercises the native command handoff without
+            // installing a test provider in the ordinary executable.
+            #[cfg(target_os = "linux")]
+            {
+                use wosy_cli::embedded_check::{run_native_check_command, NativeCheckCommandOutcome};
+                for profile in ["dev", "wasm"] {
+                    for expected in [
+                        NativeCheckCommandOutcome::Suspended { origin: MainFlowCheckOrigin::Derived },
+                        NativeCheckCommandOutcome::Complete { status: 0, origin: MainFlowCheckOrigin::Unconsumed },
+                    ] {
+                        let mut out = Vec::new();
+                        let mut err = Vec::new();
+                        assert_eq!(run_native_check_command(
+                            ["wosy", "check", "app", "--profile", profile, "--main-flow-only", "--all-errors"],
+                            root, GraphCodec { stale_dependency: false },
+                            ClientSourceLimits { nodes: 25_000, encoded_bytes: 16 << 20 },
+                            deadline().into(), &mut out, &mut err,
+                        ).await.unwrap(), expected);
+                        assert!(out.is_empty() && err.is_empty());
+                    }
+                }
+            }
         });
     }
 
