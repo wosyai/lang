@@ -17038,6 +17038,52 @@ impl PreparedStartupAuthoredCheck {
         self.capture_path(cap).map_err(configured_ordered_error)
     }
 
+    /// Restores a checker-produced startup checkpoint from an authenticated
+    /// transport for the same sources, target, compiler, scope, and limit.
+    /// This never walks the package initialization again. Bytes are not proof
+    /// certificates; the caller must reject entries of unknown provenance.
+    pub fn restore_checkpoint(
+        &self, cap: std::num::NonZeroUsize, key: [u8; 32], bytes: &[u8],
+    ) -> Option<StartupAuthoredContinuation<'_>> {
+        let checkpoint: OrdinaryStartupCheckpoint = serde_json::from_slice(bytes).ok()?;
+        if checkpoint.schema != ORDINARY_STARTUP_CHECKPOINT_SCHEMA
+            || checkpoint.key != key || checkpoint.cap != cap.get()
+            || self.empty_root.is_some()
+        { return None; }
+        let (project, _) = self.owner.parts();
+        let count = project.initialization_order.len();
+        let (root, ordinals) = package_startup_order(project, project.modules.get(..count)?).ok()?;
+        if checkpoint.root != *root || checkpoint.modules.len() != project.modules.len()
+            || checkpoint.modules.iter().zip(&project.modules).any(|(id, module)| *id != module.source)
+            || checkpoint.reached.windows(2).any(|pair| pair[0] >= pair[1])
+            || checkpoint.reached.iter().any(|&(module, item)|
+                module >= count || !matches!(project.modules[module].items.get(item), Some(ScalarItem::Function(_))))
+        { return None; }
+        let search = failure_search::StartUpSearch::restore_checkpoint_work(root, cap, checkpoint.search_work)?;
+        let initialization = CheckedInitialization {
+            visits: project.modules.iter().enumerate().map(|(index, _)| {
+                if index < count { InitializationVisit::Completed } else { InitializationVisit::Unseen }
+            }).collect(),
+            reached: checkpoint.reached.into_iter().collect(), ordinals,
+            had_obligations: checkpoint.had_obligations,
+            projected_storage: Default::default(), completed_arrays: Default::default(),
+        };
+        let effects = OrderedFailures {
+            startup_output_work: checkpoint.output_work,
+            passive_literal_work: checkpoint.passive_work,
+            contextual_call_work: checkpoint.contextual_work,
+            ..OrderedFailures::default()
+        };
+        Some(StartupAuthoredContinuation {
+            state: AuthoredContinuationState::AfterStartup(CapturedAuthoredStartup {
+                owner: &self.owner, cap: Some(cap), count, callable_roots: &self.callable_roots,
+                proof_free_scalars: Some(&self.mandatory_startup_scalars),
+                stop_after_qualified_authored_limit: false, outcome: Ok(initialization), search, effects,
+            }),
+            proven_join: !self.proven_joins.is_empty(),
+        })
+    }
+
     fn capture_path(&self, cap: std::num::NonZeroUsize) -> Result<StartupAuthoredContinuation<'_>, ProjectCheck> {
         let state = match &self.empty_root {
             Some(root) => AuthoredContinuationState::NoObligations(failure_search::StartUpSearch::new(root, cap)),
@@ -17063,7 +17109,65 @@ enum AuthoredContinuationState<'a> {
 }
 
 #[cfg(feature = "internal-checker")]
+const ORDINARY_STARTUP_CHECKPOINT_SCHEMA: u8 = 1;
+
+#[cfg(feature = "internal-checker")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrdinaryStartupCheckpoint {
+    schema: u8,
+    key: [u8; 32],
+    cap: usize,
+    root: SourceIdentity,
+    modules: Vec<SourceIdentity>,
+    reached: Vec<PreparedCallable>,
+    had_obligations: bool,
+    search_work: usize,
+    output_work: usize,
+    passive_work: usize,
+    contextual_work: usize,
+}
+
+#[cfg(feature = "internal-checker")]
 impl StartupAuthoredContinuation<'_> {
+    /// Encodes the exact ordinary scalar startup state when every live
+    /// field belongs to this codec. Never substitutes a completed report or
+    /// drops an unrepresentable startup failure, allocation, or observation.
+    pub fn encode_checkpoint(&self, key: [u8; 32]) -> Option<Vec<u8>> {
+        let AuthoredContinuationState::AfterStartup(captured) = &self.state else { return None; };
+        let CapturedAuthoredStartup { owner, cap, count, callable_roots: _, proof_free_scalars,
+            stop_after_qualified_authored_limit, outcome, search, effects } = captured;
+        let cap = cap.as_ref().copied()?;
+        if *stop_after_qualified_authored_limit || proof_free_scalars.is_none() { return None; }
+        let (project, _) = owner.parts();
+        let (root, canonical_ordinals) = package_startup_order(project, project.modules.get(..*count)?).ok()?;
+        let CheckedInitialization { visits, reached, ordinals, had_obligations, projected_storage, completed_arrays } =
+            outcome.as_ref().ok()?;
+        if *ordinals != canonical_ordinals || visits.len() != project.modules.len()
+            || visits.iter().enumerate().any(|(index, visit)|
+                *visit != if index < *count { InitializationVisit::Completed } else { InitializationVisit::Unseen })
+            || *projected_storage != Default::default() || !completed_arrays.is_empty()
+        { return None; }
+        let OrderedFailures { records, startup_search, payloads, has_authored_state,
+            has_selected_code, startup_output_work, passive_literal_work, contextual_call_work,
+            contextual_proofs, mixed_startup, mixed_proof_order, snapshot_records,
+            linked_checked_origins, entry_evidence } = effects;
+        if !records.is_empty() || startup_search.is_some() || !matches!(payloads, OrderedFailurePayloads::Empty)
+            || *has_authored_state || *has_selected_code || !contextual_proofs.entries.is_empty()
+            || !contextual_proofs.refutations.is_empty() || mixed_startup.is_some() || mixed_proof_order.is_some()
+            || !snapshot_records.is_empty() || !linked_checked_origins.is_empty() || entry_evidence.is_some()
+        { return None; }
+        let mut reached: Vec<_> = reached.iter().copied().collect();
+        reached.sort_unstable();
+        serde_json::to_vec(&OrdinaryStartupCheckpoint {
+            schema: ORDINARY_STARTUP_CHECKPOINT_SCHEMA, key, cap: cap.get(), root: root.clone(),
+            modules: project.modules.iter().map(|module| module.source.clone()).collect(),
+            reached, had_obligations: *had_obligations, search_work: search.checkpoint_work(root, cap)?,
+            output_work: *startup_output_work, passive_work: *passive_literal_work,
+            contextual_work: *contextual_call_work,
+        }).ok()
+    }
+
     /// Consumes the exact saved search and effects once, without invoking the
     /// module-initialization walker or publishing intermediate effects.
     pub fn resume(self) -> Result<(Vec<ScalarOrderedCheckerFailure>, StartupAuthoredCompletion, bool), ScalarOrderedCheckerOutcome> {
@@ -27438,6 +27542,44 @@ i32(i32) transform=fn(x) { x };
             assert_eq!(resumed, uninterrupted);
             assert_eq!(resumed.0.iter().map(|record| record.stdout()).collect::<Vec<_>>(),
                 vec![b"startup".as_slice(), b"dormant".as_slice()]);
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn ordinary_durable_checkpoint_restores_in_fresh_preparation_without_startup_walk() {
+        let app = source("src/main.w", "durable-startup");
+        let program = r#"%%start
+            unit(u8) dormant = fn(v) {
+                core.require(v != 5, { .stdout = "dormant"; .stderr = ""; .code = 12; .files = []; });
+            };
+            core.require(true, { .stdout = "startup"; .stderr = ""; .code = 11; .files = []; });
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let prepare = |text: &str| prepare_loaded_scalar_ordered_local_proof_contexts(
+                vec![(declarations(&app, text), Vec::new())], [], vec![app.clone()],
+                ScalarPreparationInputs { target_layout }, ScalarCheckerScope::CurrentPackage, Vec::new(),
+            ).unwrap().into_startup_authored_owner().unwrap();
+            let cap = std::num::NonZeroUsize::new(3).unwrap();
+            let key = [12; 32];
+            let expected = prepare(program).run(cap).unwrap();
+            assert_eq!(expected.0.len(), 1);
+            let paused = {
+                let owner = prepare(program);
+                let continuation = owner.suspend_after_startup(cap).unwrap();
+                let bytes = continuation.encode_checkpoint(key).unwrap();
+                assert_eq!(continuation.encode_checkpoint(key).unwrap(), bytes);
+                bytes
+            };
+            let fresh = prepare(program);
+            assert!(fresh.restore_checkpoint(cap, [13; 32], &paused).is_none());
+            assert!(fresh.restore_checkpoint(std::num::NonZeroUsize::MIN, key, &paused).is_none());
+            assert!(fresh.restore_checkpoint(cap, key, &paused[..paused.len()-1]).is_none());
+            let before = STARTUP_AUTHORED_WALKS.with(|walks| walks.get());
+            assert_eq!(fresh.restore_checkpoint(cap, key, &paused).unwrap().resume().unwrap(), expected);
+            assert_eq!(STARTUP_AUTHORED_WALKS.with(|walks| walks.get()), before);
+            let failing = prepare(&program.replace("require(true", "require(false"));
+            assert!(failing.suspend_after_startup(cap).unwrap().encode_checkpoint(key).is_none());
         }
     }
 

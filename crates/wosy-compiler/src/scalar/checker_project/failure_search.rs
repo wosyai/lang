@@ -311,6 +311,37 @@ impl StartUpSearch {
         Some(if self.remaining == 0 { Admission::SelectedAndStop } else { Admission::Selected })
     }
 
+    // The ordinary post-startup transport can represent this exact search
+    // state. Refuse any history or proof mode not represented by the codec.
+    pub(super) fn checkpoint_work(&self, root: &SourceIdentity, cap: NonZeroUsize) -> Option<usize> {
+        let Self {
+            remaining, prefix, selected, work, invalid, proof_free_scalar_initializers,
+            has_bare_startup, binary_bare, named_cross_source, named_observations,
+            required_sites, retain_after_cutoff, finish_dormant_startup, metered_frames,
+            cited_routes, pointee_route, contextual_roster, mixed_context, ranked_target,
+            ranked_observations, wide_rank_recipe, wide_rank_observations, pending_wide_forward,
+            #[cfg(test)] selected_in_order: _,
+            #[cfg(test)] plain_history_frames: _,
+            #[cfg(test)] ranked_entries: _,
+        } = self;
+        (*remaining == cap.get() && matches!(prefix.as_slice(), [PathStep::Startup(source)] if source == root)
+            && selected.is_empty() && !invalid && *proof_free_scalar_initializers
+            && !has_bare_startup && binary_bare.is_empty() && !named_cross_source
+            && named_observations.is_empty() && required_sites.is_empty()
+            && !retain_after_cutoff && !finish_dormant_startup && !metered_frames
+            && cited_routes.is_empty() && pointee_route.is_none() && contextual_roster.is_none()
+            && mixed_context.is_none() && ranked_target.is_none() && ranked_observations.is_empty()
+            && wide_rank_recipe.is_none() && wide_rank_observations.is_empty()
+            && pending_wide_forward.is_none()).then_some(*work)
+    }
+
+    pub(super) fn restore_checkpoint_work(root: &SourceIdentity, cap: NonZeroUsize, work: usize) -> Option<Self> {
+        let mut search = Self::new(root, cap);
+        search.proof_free_scalar_initializers = true;
+        super::super::checker_flow::charge_call_work(&mut search.work, work)?;
+        Some(search)
+    }
+
     pub(super) fn remaining(&self) -> usize { self.remaining }
     pub(super) fn invalidate(&mut self) { self.invalid = true; }
     pub(super) fn enroll_proof_sites(&mut self, target: PreparedCallable, role: StartupProofRole, sites: &[OccurrenceOrdinal]) -> Option<()> {
