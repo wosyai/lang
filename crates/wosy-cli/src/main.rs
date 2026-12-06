@@ -76,6 +76,9 @@ enum Command {
         #[arg(long, conflicts_with = "max_errors", help = "Check without an error limit")]
         all_errors: bool,
     },
+    #[cfg(feature = "internal-checker")]
+    #[command(hide = true)]
+    MainFlowProvider,
     Run {
         target: Option<String>,
         #[arg(long, default_value = "dev")]
@@ -184,6 +187,11 @@ fn main() -> ExitCode {
                 }
             }
         }
+        #[cfg(feature = "internal-checker")]
+        Command::MainFlowProvider => match main_flow_provider::serve(std::io::stdin().lock(), std::io::stdout().lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => { eprintln!("wosy: invalid Check provider exchange: {error}"); ExitCode::from(2) }
+        },
         Command::Run {
             target,
             profile,
@@ -511,6 +519,8 @@ mod canonical_loader;
 #[cfg(feature = "internal-checker")]
 #[allow(dead_code)]
 mod configured_check;
+#[cfg(feature = "internal-checker")]
+mod main_flow_provider;
 #[cfg(feature = "internal-checker")]
 use configured_check::{InternalCheckEffect, InternalCheckStatus, OrderedCheckEffects};
 

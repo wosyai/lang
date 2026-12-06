@@ -14981,9 +14981,15 @@ impl PreparedScalarOrderedCheck {
         if self.scope != ScalarCheckerScope::MainFlowOnly {
             return self.run().map(|receipt| (receipt, None, false));
         }
-        let PreparedConfiguredCheck::Plain { owner, startup_count } = self.owner else {
-            return run_configured_ordered_check::<true>(self.owner, self.scope)
-                .map(|receipt| (receipt, None, false)).map_err(configured_ordered_error);
+        let (owner, startup_count) = match self.owner {
+            PreparedConfiguredCheck::Plain { owner, startup_count } => (owner, startup_count),
+            // Same exact admission as the unbounded named runner when no
+            // actual catalog declaration is selected.
+            PreparedConfiguredCheck::Named { owner, startup_count } if
+                owner.context.is_none() && owner.proofs.values().all(|c| c.definitions.is_empty()) =>
+                    (owner.prepared, startup_count),
+            owner => return run_configured_ordered_check::<true>(owner, self.scope)
+                .map(|receipt| (receipt, None, false)).map_err(configured_ordered_error),
         };
         let mut exchange = MainFlowStartupExchange { key, cached, captured: None, reused: false };
         let run = run_prepared_ordered_check_profiles::<_, false, false>(
