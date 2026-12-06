@@ -5756,11 +5756,10 @@ fn rejected_entry_relation(
             // equality is impossible and the comparison changes between
             // floor(c/2) and the next integer, including negative c.
             let relation = relation.reversed();
-            let mut bound = &relative.offset / 2u8;
-            let relation = if (&relative.offset % 2u8).bits() == 0 {
+            let bound = &relative.offset >> 1usize;
+            let relation = if !relative.offset.bit(0) {
                 relation
             } else {
-                if relative.offset.sign() == num_bigint::Sign::Minus { bound -= 1u8; }
                 match (relation.accepts(Less), relation.accepts(Greater)) {
                     (true, true) => return make_entry_refutation(input, actual),
                     (false, false) => return Some(None),
@@ -5783,6 +5782,42 @@ fn make_entry_refutation(input: &Rc<IntegerSet>, actual: AxisProofValue<'_>) -> 
         AxisProofValue::Affine(transform) => transform.apply_point(first),
     };
     Some(Some((Rc::clone(input), value)))
+}
+
+#[cfg(all(test, feature = "internal-checker"))]
+#[test]
+fn ordered_entry_affine_failures_match_every_small_machine_value() {
+    let points = (-4..=4).map(BigInt::from).collect::<Vec<_>>();
+    let domain = Rc::new(IntegerSet::union(points.iter().map(IntegerSet::singleton).collect::<Vec<_>>().iter()));
+    let relations = [BinaryOperator::Equal, BinaryOperator::NotEqual, BinaryOperator::Less,
+        BinaryOperator::LessEqual, BinaryOperator::Greater, BinaryOperator::GreaterEqual];
+    for expected_flip in [false, true] {
+        for actual_flip in [false, true] {
+            for offset in -3..=3 {
+                let expected = IntegerAffineTransform::unit(expected_flip, BigInt::from(offset));
+                let actual_map = IntegerAffineTransform::unit(actual_flip, BigInt::from(2 - offset));
+                let constant = BigInt::from(offset - 1);
+                for op in &relations {
+                    let relation = IntegerRelation::from_operator(op).unwrap();
+                    for actual in [AxisProofValue::Identity, AxisProofValue::Affine(&actual_map), AxisProofValue::Literal(&constant)] {
+                        let actual_value = |point: &BigInt| match actual {
+                            AxisProofValue::Identity => point.clone(),
+                            AxisProofValue::Affine(map) => map.apply_point(point),
+                            AxisProofValue::Literal(value) => value.clone(),
+                        };
+                        let failure = rejected_entry_relation(&domain, actual, relation, &expected, &mut 0).unwrap();
+                        for point in &points {
+                            let rejects = !relation.accepts(actual_value(point).cmp(&expected.apply_point(point)));
+                            assert_eq!(failure.as_ref().is_some_and(|(set, _)| set.contains(point)), rejects);
+                        }
+                        if let Some((set, value)) = failure {
+                            assert_eq!(value, actual_value(set.extremes().unwrap().0));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(feature = "internal-checker")]
