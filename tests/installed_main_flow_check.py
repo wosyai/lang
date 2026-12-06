@@ -82,5 +82,25 @@ def main(path):
             assert c == fresh and c[0] == 19 and b"changed" in c[1], (profile, c, fresh)
 
 
+def reject_modified_install(path):
+    binary = Path(path).absolute()
+    # Use a private disposable staging prefix on the same filesystem.
+    with tempfile.TemporaryDirectory(prefix="wosy-package-negative-", dir=binary.parent.parent.parent) as work:
+        prefix = Path(work)
+        (prefix / "bin").mkdir()
+        (prefix / "libexec").mkdir()
+        staged = prefix / "bin/wosy"
+        os.link(binary, staged)
+        project = prefix / "project"
+        fixture(project, "false")
+        missing = check(staged, project, "dev")
+        assert missing[0] == 2 and not missing[1] and b"packaged companion is missing" in missing[2], missing
+        (prefix / "libexec/wosy-main-flow-owner").write_bytes(b"not the packaged Check owner")
+        corrupt = check(staged, project, "dev")
+        assert corrupt[0] == 2 and not corrupt[1] and b"packaged companion digest does not match" in corrupt[2], corrupt
+        assert not (project / ".wosy").exists(), "failed package admission created project state"
+
+
 if __name__ == "__main__":
     main(sys.argv[1])
+    reject_modified_install(sys.argv[1])
