@@ -2753,3 +2753,71 @@ fn rooted_compiler_analysis_reuses_exact_dependency_closure_after_reopen() {
     });
     assert!(!workspace.0.join(".wosy/artifacts").exists());
 }
+
+// Common CLI persistence over real official provider processes. The parent
+// and every Check owner use separate OS processes; no fixture evaluator.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires exact patched official Dev3 provider binary and hash"]
+fn official_provider_three_processes() {
+    let path = std::env::var("WOSY_OFFICIAL_CHECK_PROVIDER").unwrap();
+    let hash = std::env::var("WOSY_OFFICIAL_CHECK_PROVIDER_BLAKE3").unwrap();
+    let exe = std::env::current_exe().unwrap();
+    for profile in ["dev", "wasm"] {
+        let scratch = project();
+        let root = &scratch.0;
+        let main = "%%start\nlib = namespace app \"library.w\";\ni8 selected = lib.choose(7);\n%%end\n";
+        let leaf = |gate| format!("%%start\ni8(i8) choose = fn(entry) {{\ncore.require(entry == {gate}, {{ .stdout = \"changed\"; .stderr = \"\"; .code = 19; .files = []; }});\nentry\n}};\n%%end\n");
+        fs::write(root.join("main.w"), main).unwrap();
+        fs::write(root.join("library.w"), leaf(7)).unwrap();
+        let mut processes = std::collections::BTreeSet::new();
+        let mut run = || {
+            let child = std::process::Command::new(&exe)
+                .args(["--ignored", "--exact", "official_provider_child", "--nocapture"])
+                .env("WOSY_CHECK_OWNER_ROOT", root)
+                .env("WOSY_CHECK_OWNER_PROFILE", profile)
+                .env("WOSY_OFFICIAL_CHECK_PROVIDER", &path)
+                .env("WOSY_OFFICIAL_CHECK_PROVIDER_BLAKE3", &hash)
+                .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn();
+            let child = child.expect("start fresh Check owner");
+            assert!(processes.insert(child.id()));
+            let result = child.wait_with_output().unwrap();
+            assert!(result.status.success(), "{result:?}");
+            String::from_utf8(result.stdout).unwrap()
+        };
+        let a = run();
+        assert!(a.contains("status: 0, origin: Derived"), "{a}");
+        let b = run();
+        assert!(b.contains("status: 0, origin: Resumed"), "{b}");
+        fs::write(root.join("library.w"), leaf(8)).unwrap();
+        let c = run();
+        assert!(c.contains("status: 19, origin: Derived") && c.contains("output=changed"), "{c}");
+        assert_eq!(fs::read_to_string(root.join("main.w")).unwrap(), main);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "called by official_provider_three_processes"]
+fn official_provider_child() {
+    use wosy_cli::embedded_check::pinned_provider::run_pinned_main_flow_provider;
+    use wosy_daemon::MainFlowSemanticEpoch;
+    let path = PathBuf::from(std::env::var_os("WOSY_OFFICIAL_CHECK_PROVIDER").unwrap());
+    let hash = blake3::Hash::from_hex(std::env::var("WOSY_OFFICIAL_CHECK_PROVIDER_BLAKE3").unwrap()).unwrap();
+    let root = PathBuf::from(std::env::var_os("WOSY_CHECK_OWNER_ROOT").unwrap());
+    let profile = std::env::var("WOSY_CHECK_OWNER_PROFILE").unwrap();
+    let epoch = MainFlowSemanticEpoch {
+        checker_image: NodeId(*hash.as_bytes()),
+        semantic_policy: NodeId(*blake3::hash(b"Dev3 MainFlowOnly all-errors").as_bytes()),
+        result_schema: NodeId(*blake3::hash(b"NativeCheckReport<Value> v1").as_bytes()),
+    };
+    let codec = NodeId(*blake3::hash(b"Dev3 exact authored startup v1").as_bytes());
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let result = run_pinned_main_flow_provider(&path, epoch, codec, Some("app".into()), profile, &root,
+            ClientSourceLimits { nodes: 25_000, encoded_bytes: 16 << 20 },
+            deadline().into(), &mut out, &mut err).await.unwrap();
+        assert!(err.is_empty(), "{err:?}");
+        println!("{result:?}; output={}", String::from_utf8(out).unwrap());
+    });
+}
