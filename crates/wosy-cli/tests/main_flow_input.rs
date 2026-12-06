@@ -1291,8 +1291,12 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
     let root = &scratch.0;
     fs::write(root.join("main.w"), "%%start\nlib = namespace app \"library.w\";\ni32 selected = lib.value;\n%%end\n").unwrap();
     fs::write(root.join("library.w"), "%%start\ni32 value = 7;\n%%end\n").unwrap();
+    // The shared Cargo target can be reused after compilation. An
+    // independently pinned CLI avoids running another branch's executable.
+    let cli_path = std::env::var_os("WOSY_MAIN_FLOW_TEST_CLI")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_wosy").into());
     let cli = |verb: &str, name: Option<&str>| {
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_wosy"));
+        let mut command = std::process::Command::new(&cli_path);
         command.current_dir(root).args(["cache",verb]);
         if let Some(name) = name { command.arg(name); }
         command.output().unwrap()
