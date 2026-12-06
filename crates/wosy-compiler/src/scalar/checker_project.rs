@@ -31756,23 +31756,32 @@ unit(u8) parent = fn(a) {
 
     #[cfg(feature = "internal-checker")]
     #[test]
-    fn ordered_base_symbolic_call_returns_bound_cross_axis_transfer_work() {
-        for (count, admitted) in [(5, true), (10, false)] {
+    fn ordered_base_symbolic_call_preserves_wide_split_domains_without_a_work_cutoff() {
+        for count in [5, 10] {
             let types = vec!["i8"; count].join(", ");
             let params = (0..count).map(|index| format!("p{index}")).collect::<Vec<_>>().join(", ");
-            let locals = (0..count).map(|index| format!("i8 v{index} = classify(p{index}); core.require(v{index} <= 1, {OUTPUT});")).collect::<Vec<_>>().join("\n");
-            let text = format!(r#"%%start
-                i8(i8) classify = fn(n) {{ if (n < 0) {{ -1 }} else {{ 1 }} }};
-                unit({types}) unused = fn({params}) {{ {locals} }};
-            %%end"#);
-            let file = source("src/main.w", &format!("symbolic-returns-budget-{count}"));
-            let prepared = prepare_proof_target(&file, &text).unwrap();
-            let result = run_closed_without_named_proofs(&prepared, ScalarCheckerScope::CurrentPackage, 1);
-            if admitted {
-                let result = result.unwrap();
-                assert!(result.active && result.directives.is_empty());
-            } else {
-                assert!(matches!(result, Err(ProjectCheck::Unsupported)));
+            for falsify_last in [false, true] {
+                let locals = (0..count).map(|index| {
+                    let relation = if falsify_last && index == count - 1 { "<" } else { "<=" };
+                    format!("i8 v{index} = classify(p{index}); core.require(v{index} {relation} 1, {OUTPUT});")
+                }).collect::<Vec<_>>().join("\n");
+                let text = format!(r#"%%start
+                    i8(i8) classify = fn(n) {{ if (n < 0) {{ -1 }} else {{ 1 }} }};
+                    unit({types}) unused = fn({params}) {{ {locals} }};
+                %%end"#);
+                let file = source("src/main.w", &format!("symbolic-returns-wide-{count}-{falsify_last}"));
+                let prepared = prepare_proof_target(&file, &text).unwrap();
+                let report = run_closed_without_named_proofs(&prepared, ScalarCheckerScope::CurrentPackage, 1).unwrap();
+                assert!(report.active);
+                if falsify_last {
+                    let [failure] = report.directives.as_slice() else { panic!("only the final authored requirement fails"); };
+                    let condition = failure.condition;
+                    assert_eq!(&text[condition.start as usize..condition.end as usize], format!("v{} < 1", count-1));
+                    assert_eq!(failure.code(), &BigInt::from(1));
+                    assert_eq!(failure.stderr(), b"unexpected state");
+                } else {
+                    assert!(report.directives.is_empty());
+                }
             }
         }
     }
