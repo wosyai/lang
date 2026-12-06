@@ -89,6 +89,44 @@ impl MainFlowSourceInput {
             AuthoredInput::LocalGraph(modules) => Some(modules),
         }
     }
+    /// Project the already acknowledged authored graph onto the local Check
+    /// provider schema. Single-file ungraphed packets are not this contract.
+    pub fn provider_input(
+        &self,
+        binding: wosy_protocol::main_flow_check::MainFlowCheckBinding,
+        checkpoint_key: [u8; 32],
+        previous: Option<Vec<u8>>,
+    ) -> Option<wosy_protocol::main_flow_check::MainFlowProviderInput> {
+        use wosy_protocol::main_flow_check::{MainFlowProviderEdge, MainFlowProviderInput, MainFlowProviderModule};
+        if binding.input != self.identity() || binding.root != self.selection().root {
+            return None;
+        }
+        let modules = self.modules()?.iter().map(|module| Some(MainFlowProviderModule {
+            source: module.source().clone(),
+            text: module.text().to_owned(),
+            roles: module.role_stamp(),
+            edges: module.edges().iter().map(|edge| {
+                let import = edge.import();
+                Some(MainFlowProviderEdge {
+                    origin: import.origin.clone(),
+                    path: import.path.as_path().to_str()?.to_owned(),
+                    binding: import.binding.clone(),
+                    span: wosy_syntax::ByteSpan::new(import.span.start, import.span.end),
+                    target: edge.target(),
+                })
+            }).collect::<Option<_>>()?,
+        })).collect::<Option<_>>()?;
+        Some(MainFlowProviderInput {
+            binding,
+            profile: self.profile().to_owned(),
+            layout: self.layout(),
+            categories: self.categories().to_vec(),
+            checkpoint_key,
+            previous,
+            modules,
+        })
+    }
+
     /// Number of actual parser calls that produced a newly allocated graph
     /// packet. Reusing the whole packet preserves this receipt, not the work.
     #[doc(hidden)]

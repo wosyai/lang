@@ -47,6 +47,41 @@ pub enum MainFlowCheckReply {
     NoCompleteResult { version: u16 },
 }
 
+/// Exact selected-source packet for a separate compiler provider. The host
+/// builds it exclusively from its acknowledged graph. Provider evaluates
+/// these bytes rather than reopening a mutable checkout or a database.
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MainFlowProviderInput {
+    pub binding: MainFlowCheckBinding,
+    pub profile: String,
+    pub layout: wosy_project::TargetLayout,
+    pub categories: Vec<String>,
+    pub checkpoint_key: [u8; 32],
+    pub previous: Option<Vec<u8>>,
+    /// Entry first; edges index the same canonical module list.
+    pub modules: Vec<MainFlowProviderModule>,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MainFlowProviderModule {
+    pub source: wosy_syntax::SourceIdentity,
+    pub text: String,
+    pub roles: NodeId,
+    pub edges: Vec<MainFlowProviderEdge>,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MainFlowProviderEdge {
+    pub origin: String,
+    pub path: String,
+    pub binding: String,
+    pub span: wosy_syntax::ByteSpan,
+    pub target: usize,
+}
+
 /// Reply payload for an explicitly linked compiler provider. The existing
 /// MainFlow frame binding supplies selected-input and evaluator authority;
 /// this value cannot select a project or publish authored effects.
