@@ -1,0 +1,149 @@
+//! Exact return receipts for independent formal arguments, irrespective of arity.
+use super::*;
+pub(in super::super) struct ProductPiece {
+    inputs: Vec<Rc<IntegerSet>>, span: super::super::ByteSpan, output: IntegerPairPartitionOutput,
+}
+pub(in super::super) struct ProductReceipt(Vec<ProductPiece>);
+
+fn independent_cells(row: &IntegerRow, width: usize, work: &mut usize) -> Option<Vec<Rc<IntegerSet>>> {
+    if row.entry.is_some() || row.projected_from != 0 { return None; }
+    for i in 0..width {
+        for j in 0..i {
+            charge_call_work(work, 1)?;
+            row.charge_link_lookup(work)?;
+            if row.linked_axes(i, j) { return None; }
+        }
+    }
+    Some(row.cells.get(..width)?.to_vec())
+}
+impl ProductPiece {
+    pub(super) fn computed(row: &IntegerRow, width: usize, span: super::super::ByteSpan,
+        result: ComputedProjectedValue, work: &mut usize) -> Option<Self> {
+        Some(Self { inputs: independent_cells(row, width, work)?, span, output: match result {
+            ComputedProjectedValue::Singleton(value) => IntegerPairPartitionOutput::Singleton(value),
+            ComputedProjectedValue::Identity(axis) => IntegerPairPartitionOutput::InputAlias(axis),
+            ComputedProjectedValue::Affine(axis, t) => IntegerPairPartitionOutput::InputAffine(axis,t),
+        }})
+    }
+}
+impl ProductReceipt {
+    pub(super) fn capture(returned: &[IntegerReturningPath<'_>], computed: &mut Vec<(usize,ComputedIntegerReturn)>,
+        width: usize, work: &mut usize) -> Option<Self> {
+        let mut pieces = Vec::new();
+        let mut computed = computed.drain(..).peekable();
+        for (i, path) in returned.iter().enumerate() {
+            while computed.peek().is_some_and(|(at,_)| *at == i) {
+                let ComputedIntegerReturn::Product(piece) = computed.next()?.1 else {return None;};
+                pieces.push(piece);
+            }
+            for row in &path.state.0 {
+                let inputs = independent_cells(row,width,work)?;
+                let output = match path.value {
+                    IntegerReturn::Const(v) => IntegerPairPartitionOutput::Singleton(Rc::new(IntegerSet::singleton(v))),
+                    IntegerReturn::Alias(id) => {
+                        let axis=path.axes.iter().position(|b| *b == id)?;
+                        if row.get(axis)?.singleton_value().is_some() {
+                            IntegerPairPartitionOutput::Singleton(Rc::clone(&row[axis]))
+                        } else if let Some(slot)=(0..width).find(|slot| row.entry_alias(*slot,axis)) {
+                            IntegerPairPartitionOutput::InputAlias(slot)
+                        } else {
+                            let (slot,t)=(0..width).find_map(|slot| Some((slot,row.entry_affine(slot,axis)?)))?;
+                            IntegerPairPartitionOutput::InputAffine(slot,t)
+                        }
+                    }
+                };
+                pieces.push(ProductPiece{inputs,span:path.span,output});
+            }
+        }
+        for (at,result) in computed {
+            if at != returned.len() {return None;}
+            let ComputedIntegerReturn::Product(p)=result else {return None;};
+            pieces.push(p);
+        }
+        Some(Self(pieces))
+    }
+    pub(in super::super) fn covers(&self, inputs: &[Rc<IntegerSet>], work: &mut usize) -> Option<bool> {
+        charge_call_work(work, inputs.len().saturating_mul(self.0.len()))?;
+        let pieces = self.0.iter().map(|p| p.inputs.clone()).collect::<Vec<_>>();
+        covers_independent_integer_product(inputs,&pieces,work)
+    }
+    pub(in super::super) fn verify<'a>(&self, producer: &'a FunctionCallSites, guards: &[IntegerSet],
+        goal: PartitionedProofGoal<'_>, work: &mut usize) -> Option<PartitionedCallProof<'a>> {
+        verify_integer_product_return(producer,guards,goal,work,self.0.iter().map(|p|(p.span,0,p.inputs.as_slice(),&p.output)))
+    }
+    pub(in super::super) fn image(&self, work: &mut usize) -> Option<IntegerSet> {
+        let mut sets=Vec::with_capacity(self.0.len());
+        for p in &self.0 {
+            let domain=match &p.output {
+                IntegerPairPartitionOutput::Singleton(v) => v,
+                IntegerPairPartitionOutput::InputAlias(i) | IntegerPairPartitionOutput::InputAffine(i,_) => p.inputs.get(*i)?,
+            };
+            charge_call_work(work,domain.interval_count().saturating_add(1))?;
+            sets.push(match &p.output {
+                IntegerPairPartitionOutput::InputAffine(_,t) => t.apply(domain,false),
+                _ => domain.as_ref().clone(),
+            });
+        }
+        Some(IntegerSet::union(sets.iter()))
+    }
+    pub(super) fn attach(&self,path:&IntegerInputs,args:&[ImportedScalarArgument<'_>],types:&[&ScalarType],
+        ty:&ScalarType,affine:&mut Option<usize>,meter:&mut usize) -> Option<IntegerInputs> {
+        if args.len()!=types.len() {return None;}
+        let mut out=Vec::new();
+        let mut used=affine.is_some();
+        let work=affine.as_mut().unwrap_or(meter);
+        for before in &path.0 {
+            let mut matched=false;
+            'pieces: for piece in &self.0 {
+                if piece.inputs.len()!=args.len() {return None;}
+                charge_call_work(work,before.len().saturating_add(args.len()))?;
+                let mut row=before.clone();
+                for (arg,cell) in args.iter().zip(&piece.inputs) {
+                    match arg {
+                        ImportedScalarArgument::Literal(v) if !cell.contains(v) => continue 'pieces,
+                        ImportedScalarArgument::Literal(_) => (),
+                        ImportedScalarArgument::Axis(i) => {
+                            let set=row.get(*i)?;
+                            charge_call_work(work,set.interval_count().saturating_add(cell.interval_count()))?;
+                            match set.intersection(cell) {
+                                IntegerIntersection::Empty => continue 'pieces,
+                                IntegerIntersection::Unchanged => (),
+                                IntegerIntersection::Changed(set) => {
+                                    row.charge_affine_replacement(*i,set.interval_count(),work)?;
+                                    row.replace_domain(*i,Rc::new(set));
+                                }
+                            }
+                        }
+                    }
+                }
+                match &piece.output {
+                    IntegerPairPartitionOutput::Singleton(v) => { v.singleton_value()?; row.cells.push(Rc::clone(v)); }
+                    IntegerPairPartitionOutput::InputAlias(i) | IntegerPairPartitionOutput::InputAffine(i,_) => {
+                        if *types.get(*i)? != ty {return None;}
+                        let t=match &piece.output {IntegerPairPartitionOutput::InputAffine(_,t)=>Some(t), _=>None};
+                        match *args.get(*i)? {
+                            ImportedScalarArgument::Literal(v) => {
+                                let value=t.map_or_else(||v.clone(),|t|t.apply_point(v));
+                                if !super::super::typecheck::integer_literal_fits_type(&value,ty) {return None;}
+                                row.cells.push(Rc::new(IntegerSet::singleton(&value)));
+                            }
+                            ImportedScalarArgument::Axis(axis) => {
+                                if let Some(t)=t {
+                                    let (min,max)=super::super::typecheck::integer_bounds(ty)?;
+                                    t.fits(&row[axis],&min,&max)?;
+                                    let plan=row.prepare_affine(axis,&row[axis],t,work)?;
+                                    row.append_affine(plan);
+                                    used=true;
+                                } else {row.append_alias(axis,Rc::clone(&row[axis]));}
+                            }
+                        }
+                    }
+                }
+                matched=true; out.push(row);
+            }
+            if !matched {return None;}
+        }
+        if used {*affine=Some(*work);}
+        Some(IntegerInputs(out))
+    }
+}

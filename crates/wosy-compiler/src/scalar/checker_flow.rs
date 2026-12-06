@@ -101,6 +101,7 @@ pub(super) enum ImportedVerifiedReturn<'a> {
     EntryAffine { slot: usize, transform: &'a Rc<IntegerAffineTransform> },
     UnaryPartitions(&'a [IntegerReturnPartition]),
     PairPartitions(&'a ProjectedIntegerPair),
+    ProductPartitions(&'a ProductReceipt),
 }
 
 #[derive(Clone, Copy)]
@@ -2663,6 +2664,8 @@ struct IntegerRoots<'a> {
     #[cfg(feature = "internal-checker")]
     named_pair_rectangles: bool,
     #[cfg(feature = "internal-checker")]
+    independent_product: bool,
+    #[cfg(feature = "internal-checker")]
     named_pair_bool_axis: Option<usize>,
     #[cfg(feature = "internal-checker")]
     named_exact_bool: bool,
@@ -5162,6 +5165,8 @@ pub(super) enum ActualCallResult {
     EmptyScalar,
     PartitionedInteger(Vec<IntegerReturnPartition>),
     PartitionedIntegerPair(ProjectedIntegerPair),
+    #[cfg(feature = "internal-checker")]
+    Product(ProductReceipt),
 }
 
 pub(super) struct ProjectedUnitPair {
@@ -5208,7 +5213,14 @@ struct IntegerPairReturnPartition {
 enum ComputedIntegerReturn {
     Projected(IntegerReturnPartition),
     Pair(IntegerPairReturnPartition),
+    #[cfg(feature = "internal-checker")]
+    Product(ProductPiece),
 }
+
+#[cfg(feature = "internal-checker")]
+mod independent_product;
+#[cfg(feature = "internal-checker")]
+pub(super) use independent_product::{ProductPiece, ProductReceipt};
 
 enum IntegerPairPartitionOutput {
     Singleton(Rc<IntegerSet>),
@@ -5695,8 +5707,19 @@ pub(super) fn verify_named_pair_return<'a>(
 ) -> Option<PartitionedCallProof<'a>> {
     let ActualCallResult::PartitionedIntegerPair(pair) = returned else { return None; };
     if pair.caller_axes != [0, 1] { return None; }
-    let [first, second] = producer.boundary.checker_parameter_bindings.as_deref()? else { return None; };
-    let [left, right] = producer.boundary.parameters.as_slice() else { return None; };
+    verify_integer_product_return(producer, guards, goal, work,
+        pair.pieces.iter().map(|p| (p.span, p.anchor, p.inputs.as_slice(), &p.output)))
+}
+
+#[cfg(feature = "internal-checker")]
+fn verify_integer_product_return<'a,'p>(
+    producer: &'a FunctionCallSites, guards: &[IntegerSet], goal: PartitionedProofGoal<'_>,
+    work: &mut usize,
+    pieces: impl Iterator<Item=(super::ByteSpan, usize, &'p [Rc<IntegerSet>], &'p IntegerPairPartitionOutput)>,
+) -> Option<PartitionedCallProof<'a>> {
+    let bindings = producer.boundary.checker_parameter_bindings.as_deref()?;
+    let parameters = &producer.boundary.parameters;
+    if parameters.len() != guards.len() || bindings.len() != guards.len() { return None; }
     let [result] = producer.boundary.results.as_slice() else { return None; };
     if let PartitionedProofGoal::EntryEquality(slot) | PartitionedProofGoal::EntryAffineEquality { slot, .. } = goal {
         if producer.boundary.parameters.get(slot)?.ty != result.ty { return None; }
@@ -5709,16 +5732,17 @@ pub(super) fn verify_named_pair_return<'a>(
         transform.fits(guards.get(slot)?, &min, &max)?;
     }
     let mut applicable = false;
-    'pieces: for piece in &pair.pieces {
-        if piece.anchor != 0 { return None; }
-        if matches!(&piece.output, IntegerPairPartitionOutput::InputAlias(slot) | IntegerPairPartitionOutput::InputAffine(slot, _)
+    'pieces: for (span, anchor, inputs, output) in pieces {
+        let return_expression = output;
+        if anchor != 0 || inputs.len() != guards.len() { return None; }
+        if matches!(output, IntegerPairPartitionOutput::InputAlias(slot) | IntegerPairPartitionOutput::InputAffine(slot, _)
             if producer.boundary.parameters.get(*slot).is_none_or(|entry| entry.ty != result.ty))
         {
             return None;
         }
-        let mut cells = [Rc::clone(&piece.inputs[0]), Rc::clone(&piece.inputs[1])];
+        let mut cells = inputs.to_vec();
         let cost = |axis: usize| cells[axis].interval_count().saturating_add(guards[axis].interval_count());
-        charge_call_work(work, 4usize.saturating_add(cost(0)).saturating_add(cost(1)))?;
+        charge_call_work(work, (0..inputs.len()).fold(inputs.len().saturating_mul(2), |n, i| n.saturating_add(cost(i))))?;
         for (cell, guard) in cells.iter_mut().zip(guards) {
             match cell.intersection(guard) {
                 IntegerIntersection::Changed(clipped) => *cell = Rc::new(clipped),
@@ -5736,7 +5760,7 @@ pub(super) fn verify_named_pair_return<'a>(
             Some(Some(example))
         };
         let unequal = || IntegerRelation::from_operator(&BinaryOperator::NotEqual);
-        let returned = match (goal, &piece.output) {
+        let returned = match (goal, output) {
             (PartitionedProofGoal::Literal(relation, bound), IntegerPairPartitionOutput::Singleton(values)) => {
                 let singleton = values.singleton_value()?;
                 if relation.accepts(singleton.cmp(bound)) { continue; }
@@ -5773,7 +5797,7 @@ pub(super) fn verify_named_pair_return<'a>(
                 | IntegerPairPartitionOutput::InputAffine(output, _)) =>
             {
                 if slot == *output { continue; }
-                let evaluate = |input: &BigInt| match &piece.output {
+                let evaluate = |input: &BigInt| match return_expression {
                     IntegerPairPartitionOutput::InputAffine(_, transform) => transform.apply_point(input),
                     _ => input.clone(),
                 };
@@ -5806,9 +5830,9 @@ pub(super) fn verify_named_pair_return<'a>(
             }
         };
         return Some(PartitionedCallProof { applicable, covers_guard: false, failure: Some(SymbolicLiteralFailure {
-            output: piece.span, returned, witness_outside_domain: false,
-            state: IntegerInputs::from_cells(vec![Vec::from(cells)]),
-            axes: vec![(first, &left.ty), (second, &right.ty)],
+            output: span, returned, witness_outside_domain: false,
+            state: IntegerInputs::from_cells(vec![cells]),
+            axes: bindings.iter().zip(parameters).map(|(binding,p)| (binding,&p.ty)).collect(),
         }) });
     }
     Some(PartitionedCallProof { applicable, covers_guard: false, failure: None })
@@ -10871,7 +10895,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             if roots.named_pair_rectangles {
                                 row.require_named_pair_entry(roots.named_pair_bool_axis, work)?;
                             }
-                            let value = computed_projected_value(row, roots.projected_entry_axis,
+                            let value = computed_projected_value(row, roots.projected_entry_axis, if roots.independent_product { roots.parameters } else { 2 },
                                 operation, left, right, &min, &max)?;
                             let piece = if let Some(formal) = roots.projected_entry_axis {
                                 ComputedIntegerReturn::Projected(IntegerReturnPartition {
@@ -10882,6 +10906,8 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                         ComputedProjectedValue::Affine(_, transform) => IntegerPartitionOutput::InputAffine(transform),
                                     },
                                 })
+                            } else if roots.independent_product {
+                                ComputedIntegerReturn::Product(ProductPiece::computed(row, roots.parameters, slot.span, value, work)?)
                             } else {
                                 ComputedIntegerReturn::Pair(IntegerPairReturnPartition {
                                     span: slot.span,
@@ -11461,7 +11487,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                 return None;
                             }
                             let slot = match &result {
-                                ImportedVerifiedReturn::Constant { .. } | ImportedVerifiedReturn::PairPartitions(_) => None,
+                                ImportedVerifiedReturn::Constant { .. } | ImportedVerifiedReturn::PairPartitions(_) | ImportedVerifiedReturn::ProductPartitions(_) => None,
                                 ImportedVerifiedReturn::EntryAlias(slot) | ImportedVerifiedReturn::EntryAffine { slot, .. } => Some(*slot),
                                 ImportedVerifiedReturn::UnaryPartitions(_) => Some(0),
                             };
@@ -11517,6 +11543,11 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                         Some(roots.ordinary_local_work.get_or_insert(0)))?;
                                     let ScalarOutputRows::Bound(rows) = joined else { return None; };
                                     path = rows;
+                                }
+                                (ImportedVerifiedReturn::ProductPartitions(receipt), None) => {
+                                    let args = arguments.iter().copied().collect::<Option<Vec<_>>>()?;
+                                    let types = origin.arguments.as_slice().iter().map(|(id, _)|structure.checked_types.expressions.get(id)).collect::<Option<Vec<_>>>()?;
+                                    path = receipt.attach(&path, &args, &types, &receiver.ty, &mut roots.affine_work, roots.ordinary_local_work.get_or_insert(0))?;
                                 }
                                 (ImportedVerifiedReturn::PairPartitions(pair), None) => {
                                     let (Some(first), Some(second)) = (arguments[0], arguments[1]) else { return None; };
@@ -12674,6 +12705,14 @@ impl<'a> ExactCallCursor<'a> {
     }
 
     #[cfg(feature = "internal-checker")]
+    pub(super) fn independent_product(calls: &'a FunctionCallSites, inputs: &[Rc<IntegerSet>], expected: &ScalarType) -> Option<Self> {
+        let mut cursor = Self::with_row(calls, expected, IntegerRow::new(inputs.to_vec()), None)?;
+        cursor.roots.independent_product = true;
+        cursor.named_pure_projection_leaf = true;
+        Some(cursor)
+    }
+
+    #[cfg(feature = "internal-checker")]
     pub(super) fn observes_named_affine_partitions(&self) -> bool {
         self.named_affine_partition
     }
@@ -13194,12 +13233,15 @@ impl<'a> ExactCallCursor<'a> {
         );
         #[cfg(not(feature = "internal-checker"))]
         let serialize_affine = allow_ordinary_computed_returns;
+        let projected_return = self.projected_slot.is_some() || self.projected_pair.is_some();
+        #[cfg(feature = "internal-checker")]
+        let projected_return = projected_return || self.roots.independent_product;
         let control = drive_integer_block::<false, COLLECT, _, true>(
             calls, &mut self.roots, &mut self.block, self.tail, returns, &mut handle_call,
             &mut Some(&mut failures), &mut imports, (), suspend_integer,
-            (self.projected_slot.is_some() || self.projected_pair.is_some()).then_some(&mut self.return_capture_work),
+            projected_return.then_some(&mut self.return_capture_work),
             (allow_ordinary_computed_returns && suspend_integer && self.tail.is_some_and(is_integer_type)
-                && (self.projected_slot.is_some() || self.projected_pair.is_some()))
+                && projected_return)
                 .then_some(&mut self.computed_returns),
             self.discarded_return.as_mut(),
         )?;
@@ -13225,6 +13267,10 @@ impl<'a> ExactCallCursor<'a> {
                 ActualCallResult::Unit,
             (Some(_), IntegerControl::Continue(path)) if self.discarded_return.is_some() && path.is_unreachable() =>
                 ActualCallResult::EmptyUnit,
+            #[cfg(feature = "internal-checker")]
+            (Some(_), IntegerControl::Returned) if self.roots.independent_product => {
+                ActualCallResult::Product(ProductReceipt::capture(&self.returned, &mut self.computed_returns, self.roots.parameters, &mut self.return_capture_work)?)
+            }
             (Some(_), IntegerControl::Returned) if self.projected_pair.is_some() => {
                 let caller_axes = self.projected_pair?;
                 let piece_count = self.returned.iter().try_fold(self.computed_returns.len(), |count, path| count.checked_add(path.state.0.len()))?;
@@ -14054,7 +14100,7 @@ pub(super) fn exact_pure_integer_tree_return(
 
 #[cfg(feature = "internal-checker")]
 fn computed_projected_value(
-    row: &IntegerRow, formal: Option<usize>, operation: AuthoredIntegerOperation,
+    row: &IntegerRow, formal: Option<usize>, width: usize, operation: AuthoredIntegerOperation,
     left: IntegerCalculationOperand<'_>, right: IntegerCalculationOperand<'_>,
     min: &BigInt, max: &BigInt,
 ) -> Option<ComputedProjectedValue> {
@@ -14072,8 +14118,8 @@ fn computed_projected_value(
     };
     let (origin, inner) = match formal {
         Some(formal) => entry_relation(formal)?,
-        None => (0..2).find(|slot| row.entry_alias(*slot, axis)).map(|slot| (slot, None))
-            .or_else(|| (0..2).find_map(entry_relation))?,
+        None => (0..width).find(|slot| row.entry_alias(*slot, axis)).map(|slot| (slot, None))
+            .or_else(|| (0..width).find_map(entry_relation))?,
     };
     if let Some(inner) = inner {
         transform = transform.compose(&inner);

@@ -556,13 +556,16 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                             .ok_or(ProjectCheck::Unsupported)?;
                         (cursor, Some(pair))
                     }
-                    _ => return Err(ProjectCheck::Unsupported),
+                    [_, _, _, ..] => (ExactCallCursor::independent_product(provider_body,&supplied,&result.ty).ok_or(ProjectCheck::Unsupported)?,None),
+                    [] => return Err(ProjectCheck::Unsupported),
                 };
                 let mut isolated = OrderedFailures::default();
                 let (actual, active, dependencies) = run_named_partition_cursor::<true>(
                     provider, provider_body, &owner.source, cursor, &mut isolated, runtime, true, pair.is_some(), false,
                 )?;
-                let complete = if let Some(pair) = &pair {
+                let complete = if let ActualCallResult::Product(receipt) = &actual {
+                    receipt.covers(&supplied,&mut self.qualified.work)
+                } else if let Some(pair) = &pair {
                     covers_all_named_pair_inputs(&actual, pair, &mut self.qualified.work)
                 } else {
                     covers_all_partitioned_call_inputs(&actual, &supplied[0], &mut self.qualified.work)
@@ -601,6 +604,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                         _ => return Err(ProjectCheck::Unsupported),
                     };
                     let verdict = match domain.as_slice() {
+                        [_, _, _, ..] => match &actual { ActualCallResult::Product(r) => r.verify(provider_body,&domain,goal,&mut self.qualified.work), _ => None },
                         [axis] if repeated => verify_coincident_call_return(provider_body, &actual, axis, goal, &mut self.qualified.work),
                         [unary] => verify_partitioned_call_return(provider_body, &actual, unary, false, goal, Some(&mut self.qualified.work)),
                         [_, _] => verify_named_pair_return(provider_body, &actual,
@@ -620,6 +624,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                     let image = match &actual {
                         ActualCallResult::PartitionedInteger(pieces) => exact_unary_result_image(pieces, &mut self.qualified.work),
                         ActualCallResult::PartitionedIntegerPair(pair) => pair.exact_result_image(&mut self.qualified.work),
+                        ActualCallResult::Product(r) => r.image(&mut self.qualified.work),
                         _ => None,
                     }.ok_or(ProjectCheck::Unsupported)?;
                     if image.is_empty() || outputs.insert(&origin.binding, Rc::new(image)).is_some() {
@@ -635,6 +640,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                         (ImportedVerifiedReturn::UnaryPartitions(pieces), Some((0, supplied[0].as_ref()))),
                     ActualCallResult::PartitionedIntegerPair(pair) =>
                         (ImportedVerifiedReturn::PairPartitions(pair), None),
+                    ActualCallResult::Product(r) => (ImportedVerifiedReturn::ProductPartitions(r),None),
                     _ => return Err(ProjectCheck::Unsupported),
                 };
                 imports.push(Some(ImportedLocal {
