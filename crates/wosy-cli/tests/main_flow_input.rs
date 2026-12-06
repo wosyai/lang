@@ -889,7 +889,7 @@ mod native_check_boundary {
             assert_eq!(run(&store, selected.clone(), "wasm", false).await.unwrap(),
                 (MainFlowCheckOrigin::Derived, MainFlowCheckCompletion::Partial));
             assert_eq!(run(&store, selected.clone(), "dev", false).await.unwrap(),
-                (MainFlowCheckOrigin::Derived, MainFlowCheckCompletion::Complete));
+                (MainFlowCheckOrigin::Unconsumed, MainFlowCheckCompletion::Complete));
             fs::write(root.join("library.w"), "%%start\ni32 value = 8;\n%%end\n").unwrap();
             select(&mut client, &store).await;
             let replaced = client.acknowledged_build_source("app").unwrap().unwrap();

@@ -117,6 +117,8 @@ pub trait EmbeddedMainFlowChecker: Send + Sync + 'static {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MainFlowCheckOrigin {
     Derived,
+    /// The evaluator returned a result but did not confirm any offered state.
+    Unconsumed,
     Resumed,
     Reused,
 }
@@ -601,7 +603,11 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
             }
             let origin = if consumed_previous || consumed_modules.contains(&true) {
                 MainFlowCheckOrigin::Resumed
-            } else { MainFlowCheckOrigin::Derived };
+            } else if previous.is_some() {
+                MainFlowCheckOrigin::Unconsumed
+            } else {
+                MainFlowCheckOrigin::Derived
+            };
             let continuation = match &evaluated {
                 MainFlowEvaluation::Partial(_) | MainFlowEvaluation::Complete(_) if owner.accepts_epoch(key.epoch) => {
                     let mut artifacts = Vec::new();
