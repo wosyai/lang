@@ -2664,7 +2664,7 @@ struct IntegerRoots<'a> {
     #[cfg(feature = "internal-checker")]
     named_pair_rectangles: bool,
     #[cfg(feature = "internal-checker")]
-    independent_product: bool,
+    independent_product: Option<Vec<Rc<IntegerSet>>>,
     #[cfg(feature = "internal-checker")]
     named_pair_bool_axis: Option<usize>,
     #[cfg(feature = "internal-checker")]
@@ -10895,7 +10895,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             if roots.named_pair_rectangles {
                                 row.require_named_pair_entry(roots.named_pair_bool_axis, work)?;
                             }
-                            let value = computed_projected_value(row, roots.projected_entry_axis, if roots.independent_product { roots.parameters } else { 2 },
+                            let value = computed_projected_value(row, roots.projected_entry_axis, if roots.independent_product.is_some() { roots.parameters } else { 2 },
                                 operation, left, right, &min, &max)?;
                             let piece = if let Some(formal) = roots.projected_entry_axis {
                                 ComputedIntegerReturn::Projected(IntegerReturnPartition {
@@ -10906,7 +10906,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                         ComputedProjectedValue::Affine(_, transform) => IntegerPartitionOutput::InputAffine(transform),
                                     },
                                 })
-                            } else if roots.independent_product {
+                            } else if roots.independent_product.is_some() {
                                 ComputedIntegerReturn::Product(ProductPiece::computed(row, roots.parameters, slot.span, value, work)?)
                             } else {
                                 ComputedIntegerReturn::Pair(IntegerPairReturnPartition {
@@ -12707,7 +12707,7 @@ impl<'a> ExactCallCursor<'a> {
     #[cfg(feature = "internal-checker")]
     pub(super) fn independent_product(calls: &'a FunctionCallSites, inputs: &[Rc<IntegerSet>], expected: &ScalarType) -> Option<Self> {
         let mut cursor = Self::with_row(calls, expected, IntegerRow::new(inputs.to_vec()), None)?;
-        cursor.roots.independent_product = true;
+        cursor.roots.independent_product = Some(inputs.to_vec());
         cursor.named_pure_projection_leaf = true;
         Some(cursor)
     }
@@ -13235,7 +13235,7 @@ impl<'a> ExactCallCursor<'a> {
         let serialize_affine = allow_ordinary_computed_returns;
         let projected_return = self.projected_slot.is_some() || self.projected_pair.is_some();
         #[cfg(feature = "internal-checker")]
-        let projected_return = projected_return || self.roots.independent_product;
+        let projected_return = projected_return || self.roots.independent_product.is_some();
         let control = drive_integer_block::<false, COLLECT, _, true>(
             calls, &mut self.roots, &mut self.block, self.tail, returns, &mut handle_call,
             &mut Some(&mut failures), &mut imports, (), suspend_integer,
@@ -13268,8 +13268,8 @@ impl<'a> ExactCallCursor<'a> {
             (Some(_), IntegerControl::Continue(path)) if self.discarded_return.is_some() && path.is_unreachable() =>
                 ActualCallResult::EmptyUnit,
             #[cfg(feature = "internal-checker")]
-            (Some(_), IntegerControl::Returned) if self.roots.independent_product => {
-                ActualCallResult::Product(ProductReceipt::capture(&self.returned, &mut self.computed_returns, self.roots.parameters, &mut self.return_capture_work)?)
+            (Some(_), IntegerControl::Returned) if self.roots.independent_product.is_some() => {
+                ActualCallResult::Product(ProductReceipt::capture(&self.returned, &mut self.computed_returns, self.roots.independent_product.take()?, &mut self.return_capture_work)?)
             }
             (Some(_), IntegerControl::Returned) if self.projected_pair.is_some() => {
                 let caller_axes = self.projected_pair?;

@@ -3,7 +3,7 @@ use super::*;
 pub(in super::super) struct ProductPiece {
     inputs: Vec<Rc<IntegerSet>>, span: super::super::ByteSpan, output: IntegerPairPartitionOutput,
 }
-pub(in super::super) struct ProductReceipt(Vec<ProductPiece>);
+pub(in super::super) struct ProductReceipt { pieces: Vec<ProductPiece>, entry: Vec<Rc<IntegerSet>> }
 
 fn independent_cells(row: &IntegerRow, width: usize, work: &mut usize) -> Option<Vec<Rc<IntegerSet>>> {
     if row.entry.is_some() || row.projected_from != 0 { return None; }
@@ -28,7 +28,8 @@ impl ProductPiece {
 }
 impl ProductReceipt {
     pub(super) fn capture(returned: &[IntegerReturningPath<'_>], computed: &mut Vec<(usize,ComputedIntegerReturn)>,
-        width: usize, work: &mut usize) -> Option<Self> {
+        entry: Vec<Rc<IntegerSet>>, work: &mut usize) -> Option<Self> {
+        let width = entry.len();
         let mut pieces = Vec::new();
         let mut computed = computed.drain(..).peekable();
         for (i, path) in returned.iter().enumerate() {
@@ -60,20 +61,20 @@ impl ProductReceipt {
             let ComputedIntegerReturn::Product(p)=result else {return None;};
             pieces.push(p);
         }
-        Some(Self(pieces))
+        Some(Self { pieces, entry })
     }
     pub(in super::super) fn covers(&self, inputs: &[Rc<IntegerSet>], work: &mut usize) -> Option<bool> {
-        charge_call_work(work, inputs.len().saturating_mul(self.0.len()))?;
-        let pieces = self.0.iter().map(|p| p.inputs.clone()).collect::<Vec<_>>();
+        charge_call_work(work, inputs.len().saturating_mul(self.pieces.len()))?;
+        let pieces = self.pieces.iter().map(|p| p.inputs.clone()).collect::<Vec<_>>();
         covers_independent_integer_product(inputs,&pieces,work)
     }
     pub(in super::super) fn verify<'a>(&self, producer: &'a FunctionCallSites, guards: &[IntegerSet],
         goal: PartitionedProofGoal<'_>, work: &mut usize) -> Option<PartitionedCallProof<'a>> {
-        verify_integer_product_return(producer,guards,goal,work,self.0.iter().map(|p|(p.span,0,p.inputs.as_slice(),&p.output)))
+        verify_integer_product_return(producer,guards,goal,work,self.pieces.iter().map(|p|(p.span,0,p.inputs.as_slice(),&p.output)))
     }
     pub(in super::super) fn image(&self, work: &mut usize) -> Option<IntegerSet> {
-        let mut sets=Vec::with_capacity(self.0.len());
-        for p in &self.0 {
+        let mut sets=Vec::with_capacity(self.pieces.len());
+        for p in &self.pieces {
             let domain=match &p.output {
                 IntegerPairPartitionOutput::Singleton(v) => v,
                 IntegerPairPartitionOutput::InputAlias(i) | IntegerPairPartitionOutput::InputAffine(i,_) => p.inputs.get(*i)?,
@@ -93,8 +94,22 @@ impl ProductReceipt {
         let mut used=affine.is_some();
         let work=affine.as_mut().unwrap_or(meter);
         for before in &path.0 {
+            // A witnessed intersection alone does not authorize dropping values outside
+            // the original proved domain. Require inclusion for every actual argument.
+            if args.len() != self.entry.len() {return None;}
+            for (arg,domain) in args.iter().zip(&self.entry) {
+                match arg {
+                    ImportedScalarArgument::Literal(v) if !domain.contains(v) => return None,
+                    ImportedScalarArgument::Axis(i) => {
+                        let actual = before.get(*i)?;
+                        charge_call_work(work, actual.interval_count().saturating_add(domain.interval_count()))?;
+                        if !actual.is_subset_of(domain) {return None;}
+                    }
+                    _ => (),
+                }
+            }
             let mut matched=false;
-            'pieces: for piece in &self.0 {
+            'pieces: for piece in &self.pieces {
                 if piece.inputs.len()!=args.len() {return None;}
                 charge_call_work(work,before.len().saturating_add(args.len()))?;
                 let mut row=before.clone();
