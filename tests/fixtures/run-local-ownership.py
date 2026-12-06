@@ -13,6 +13,12 @@ struct Pair { u8 left; u8 right; }
 struct Holder { Cell cell; u8 other; }
 struct copy Point { u8 value; }
 """
+TAKE_CELL = """
+u8(*!Holder) take_cell = fn(whole) {
+    Cell taken = (*whole).cell;
+    taken.value
+};
+"""
 
 # Each positive case runs with both values of its control-flow input.
 VALID = {
@@ -317,13 +323,13 @@ INVALID = {
 }
 
 
-def check(cli, target, name, body, expected):
+def check(cli, target, name, body, expected, declarations=""):
     with tempfile.TemporaryDirectory(prefix="wosy-local-ownership-") as tmp:
         project = Path(tmp)
         shutil.copyfile(PROJECT / "wosy.toml", project / "wosy.toml")
         shutil.copytree(PROJECT / "scripts", project / "scripts")
         (project / "src").mkdir()
-        source = f"%%start\n{TYPES}\nu8(bool) inspect = fn(flag) {{\nflag;\n{body}\n}};\n"
+        source = f"%%start\n{TYPES}{declarations}\nu8(bool) inspect = fn(flag) {{\nflag;\n{body}\n}};\n"
         if expected is None:
             source += "inspect(true);\n"
         else:
@@ -356,6 +362,17 @@ if __name__ == "__main__":
     cli = str(Path(sys.argv[1]).resolve())
     cases = [(name, body, (a, b)) for name, (body, a, b) in VALID.items()]
     cases.extend((name, body, None) for name, body in INVALID.items())
+    cases.extend([
+        ("callee moves intact field through exclusive aggregate loan", """
+            Holder item = { .cell = { .value = 2; }; .other = 5; };
+            take_cell(&!item)
+        """, (2, 2), TAKE_CELL),
+        ("callee moves the same field twice through exclusive aggregate loan", """
+            Holder item = { .cell = { .value = 2; }; .other = 5; };
+            Cell saved = item.cell;
+            saved.value + take_cell(&!item)
+        """, None, TAKE_CELL),
+    ])
     results = [check(cli, target, *case) for target in ("host", "wasi") for case in cases]
     print(f"{sum(results)}/{len(results)} passed")
     sys.exit(0 if all(results) else 1)
