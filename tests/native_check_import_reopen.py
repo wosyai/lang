@@ -20,7 +20,7 @@ i8 chosen = lib.choose(7);
 '''
 LEAF = '''%%start
 i8(i8) choose = fn(entry) {
-    core.require(entry != 7, { .stdout = "TOKEN"; .stderr = ""; .code = 19;
+    core.require(entry == ADMITTED, { .stdout = "TOKEN"; .stderr = ""; .code = 19;
         .files = [{ .path = "receipt.txt"; .text = "TOKEN"; }]; });
     entry
 };
@@ -44,7 +44,8 @@ main_artifact = "main"
 
 
 def write_import(root, token):
-    (root / "leaf.w").write_text(LEAF.replace("TOKEN", token))
+    admitted = "7" if token == "before" else "8"
+    (root / "leaf.w").write_text(LEAF.replace("TOKEN", token).replace("ADMITTED", admitted))
 
 
 def observe(cli, root, profile, token):
@@ -55,7 +56,7 @@ def observe(cli, root, profile, token):
                             capture_output=True, timeout=30)
     observed = (result.returncode, result.stdout, result.stderr,
                 artifact.read_bytes() if artifact.is_file() else None)
-    expected = (19, token.encode(), b"", token.encode())
+    expected = (0, b"", b"", None) if token == "before" else (19, token.encode(), b"", token.encode())
     if observed != expected:
         raise AssertionError(f"{profile}: expected {expected!r}; received {observed!r}")
     return observed
