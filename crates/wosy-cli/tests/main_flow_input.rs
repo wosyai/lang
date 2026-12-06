@@ -191,6 +191,14 @@ struct ControlReport {
 impl EmbeddedMainFlowChecker for SchedulerControl {
     type Report = ControlReport;
     fn semantic_epoch(&self) -> MainFlowSemanticEpoch { epoch(self.current_epoch.load(Ordering::SeqCst) as u8) }
+    fn evaluate_with_receipt(
+        &self, input: &MainFlowSourceInput, previous: Option<&Self::Report>,
+        _: &[Option<Vec<u8>>],
+    ) -> Result<(MainFlowEvaluation<ControlReport>, bool, Vec<usize>), CheckError> {
+        let result = self.evaluate(input, previous)?;
+        let used = previous.is_some() && matches!(&result, MainFlowEvaluation::Complete(_));
+        Ok((result, used, Vec::new()))
+    }
     fn evaluate(
         &self, _input: &MainFlowSourceInput, previous: Option<&ControlReport>,
     ) -> Result<MainFlowEvaluation<ControlReport>, CheckError> {
@@ -881,7 +889,7 @@ mod native_check_boundary {
             assert_eq!(run(&store, selected.clone(), "wasm", false).await.unwrap(),
                 (MainFlowCheckOrigin::Derived, MainFlowCheckCompletion::Partial));
             assert_eq!(run(&store, selected.clone(), "dev", false).await.unwrap(),
-                (MainFlowCheckOrigin::Resumed, MainFlowCheckCompletion::Complete));
+                (MainFlowCheckOrigin::Derived, MainFlowCheckCompletion::Complete));
             fs::write(root.join("library.w"), "%%start\ni32 value = 8;\n%%end\n").unwrap();
             select(&mut client, &store).await;
             let replaced = client.acknowledged_build_source("app").unwrap().unwrap();
@@ -997,6 +1005,11 @@ mod native_check_boundary {
                 Ok(Some(NativeCheckReport::from_ordered(vec![NativeCheckEntry::Evidence {
                     origin: SourceSpan::new(origin, ByteSpan::new(0, 1)), owned: 71,
                 }])))
+            }
+            fn check_with_receipt(
+                &self, source: &NativeMainFlowSource, prior: Option<&NativeCheckReport<Self::Evidence>>,
+            ) -> Result<(NativeCheckProgress<Self::Evidence>, bool), CheckError> {
+                Ok((self.check(source, prior)?, prior.is_some()))
             }
             fn check(&self, source: &NativeMainFlowSource, previous: Option<&NativeCheckReport<u8>>)
                 -> Result<NativeCheckProgress<u8>, CheckError> {
@@ -1828,6 +1841,14 @@ fn fixture_provider_resumes_only_authenticated_partial_support_after_reopening()
         fn decode_partial(&self, _: &MainFlowSourceInput, bytes: &[u8]) -> Result<Option<String>, CheckError> {
             assert_eq!(bytes, b"opaque state");
             Ok(Some("opaque state".into()))
+        }
+        fn evaluate_with_receipt(
+            &self, input: &MainFlowSourceInput, previous: Option<&Self::Report>,
+            _: &[Option<Vec<u8>>],
+        ) -> Result<(MainFlowEvaluation<String>, bool, Vec<usize>), CheckError> {
+            let result = self.evaluate(input, previous)?;
+            let used = previous.is_some() && matches!(&result, MainFlowEvaluation::Complete(_));
+            Ok((result, used, Vec::new()))
         }
         fn evaluate(&self, input: &MainFlowSourceInput, prior: Option<&String>)
             -> Result<MainFlowEvaluation<String>, CheckError> {
