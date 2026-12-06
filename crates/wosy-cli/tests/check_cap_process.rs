@@ -7260,11 +7260,12 @@ fn distinct_symbolic_formals_feed_independent_imports_without_merging_their_doma
 fn imported_composition_checks_the_ordering_authored_in_the_terminal_goal() {
     for layout in ["native", "wasm-wasip1"] {
         let project = Fixture::new();
-        project.package("dep", layout, "dev", "", r#"%%start
+        let provider = r#"%%start
             i16(i16) advance = fn(value) { value + 1 };
             proof provider_claim for advance(entry) -> (out)
                 where (entry <= 100) ensures (out == core.old(entry) + 1) {}
-        %%end"#);
+        %%end"#;
+        project.package("dep", layout, "dev", "", provider);
         let source = r#"%%start
             provider = namespace dep "main.w";
             i16(i16) wrap = fn(value) {
@@ -7275,17 +7276,23 @@ fn imported_composition_checks_the_ordering_authored_in_the_terminal_goal() {
                 where (entry <= 98) ensures (out > core.old(entry)) {}
         %%end"#;
         project.package("", layout, "dev", "[dependencies.dep]\npath=\"dep\"", source);
-        for flags in [&["--declared-package"][..], &["--declared-package", "--all-errors"]] {
-            for (relation, valid) in [(">", true), (">=", true), ("!=", true), ("<", false), ("<=", false), ("==", false)] {
-                fs::write(project.0.join("src/main.w"), source.replace("out > core", &format!("out {relation} core"))).unwrap();
-                let output = project.run(flags);
-                let diagnostic = String::from_utf8_lossy(&output.stderr);
-                assert_eq!(output.status.code(), Some(if valid { 0 } else { 1 }),
-                    "{layout} {flags:?} {relation}: {diagnostic}");
-                if valid { assert_terminal(&output, 0, b"", b""); }
-                else {
-                    assert_eq!(diagnostic.matches("proof obligation failed").count(), 1, "{diagnostic}");
-                    assert!(diagnostic.contains("consumer_claim") && !diagnostic.contains("provider_claim"), "{diagnostic}");
+        for (provider, valid_goals) in [
+            (provider.to_owned(), [true, true, true, false, false, false]),
+            (provider.replace(" + 1", ""), [false, true, false, false, true, true]),
+        ] {
+            fs::write(project.0.join("dep/src/main.w"), provider).unwrap();
+            for flags in [&["--declared-package"][..], &["--declared-package", "--all-errors"]] {
+                for (relation, valid) in [">", ">=", "!=", "<", "<=", "=="].into_iter().zip(valid_goals) {
+                    fs::write(project.0.join("src/main.w"), source.replace("out > core", &format!("out {relation} core"))).unwrap();
+                    let output = project.run(flags);
+                    let diagnostic = String::from_utf8_lossy(&output.stderr);
+                    assert_eq!(output.status.code(), Some(if valid { 0 } else { 1 }),
+                        "{layout} {flags:?} {relation}: {diagnostic}");
+                    if valid { assert_terminal(&output, 0, b"", b""); }
+                    else {
+                        assert_eq!(diagnostic.matches("proof obligation failed").count(), 1, "{diagnostic}");
+                        assert!(diagnostic.contains("consumer_claim") && !diagnostic.contains("provider_claim"), "{diagnostic}");
+                    }
                 }
             }
         }
