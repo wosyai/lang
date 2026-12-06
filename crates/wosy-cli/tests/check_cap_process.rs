@@ -6897,3 +6897,33 @@ fn startup_keeps_the_exact_nested_scalar_return_from_a_completed_dependency() {
         }
     }
 }
+
+#[test]
+fn declared_package_proves_the_guarded_arbitrary_range_through_scalar_bindings() {
+    for target in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        for size in [1usize, 8, 65] {
+            let mut chain = String::from("u32(u32) leaf=fn(x){x + 1};");
+            let mut child = "leaf".to_owned();
+            for n in 0..size {
+                let next = format!("hop{n}");
+                chain.push_str(&format!("u32(u32) {next}=fn(x){{u32 y={child}(x);y}};"));
+                child=next;
+            }
+            let source = format!(r#"%%start
+                {chain}
+                unit(u32) verify=fn(input){{
+                    if(input <= 100){{
+                        u32 observed={child}(input);
+                        core.require(observed<=101,{{.stdout="range witness";.stderr="";.code=86;.files=[];}});
+                    }};
+                }};
+            %%end"#);
+            project.package("", target, "dev", "", &source);
+            assert_terminal(&project.run(&["--declared-package"]),0,b"",b"");
+            assert_terminal(&project.run(&["--declared-package","--all-errors"]),0,b"",b"");
+            fs::write(project.0.join("src/main.w"),source.replace("observed<=101","observed<=100")).unwrap();
+            assert_terminal(&project.run(&["--declared-package","--all-errors"]),86,b"range witness",b"");
+        }
+    }
+}

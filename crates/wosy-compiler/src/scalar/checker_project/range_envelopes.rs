@@ -156,7 +156,17 @@ impl<'a> Frame<'a> {
         // The normal-arrival query observes only paths that actually
         // returned. On those paths a checked by-value initializer has
         // executed. This is not a claim that its call was pure or total.
-        if !self.arrival { return self.output(root); }
+        if !self.arrival
+            && (!self.body.checker_pure_calling_frame()
+                || !self.body.structure.module_storage_uses.is_empty()
+                || !self.body.callable_escapes.is_empty()
+                || self.body.structure.blocks.iter().any(|block| block.unsafe_context))
+        {
+            return self.output(root);
+        }
+        // A closed scalar proof may follow the original immutable bindings
+        // to the returned operand. The typed initializer checks below only
+        // authorize the value flow, never any runtime effect or caller fact.
         let items=&self.body.structure.blocks.get(root.0)?.items;
         let (tail,initializers)=items.split_last()?;
         let BlockItemKind::FinalOutput(slot)=tail.kind else { return None; };
