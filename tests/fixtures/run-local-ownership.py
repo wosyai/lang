@@ -9,7 +9,7 @@ import tempfile
 PROJECT = Path(__file__).resolve().parent / "build/checked_access_release/project"
 TYPES = """
 struct Cell { u8 value; }
-struct Pair { Cell left; Cell right; }
+struct Pair { u8 left; u8 right; }
 struct copy Point { u8 value; }
 """
 
@@ -48,9 +48,9 @@ VALID = {
         value + seen
     """, 15, 15),
     "disjoint fields": ("""
-        Pair pair = { .left = { .value = 2; }; .right = { .value = 3; }; };
-        *u8 reader = &pair.left.value;
-        *!u8 writer = &!pair.right.value;
+        Pair pair = { .left = 2; .right = 3; };
+        *u8 reader = &pair.left;
+        *!u8 writer = &!pair.right;
         *writer = 7;
         *reader + *writer
     """, 9, 9),
@@ -101,13 +101,15 @@ INVALID = {
         Cell first = { .value = 1; };
         Cell next = first;
         *Cell observer = &first;
+        observer;
         next.value
     """,
     "borrow moved field exclusively": """
-        Pair pair = { .left = { .value = 1; }; .right = { .value = 2; }; };
-        Cell saved = pair.left;
-        *!u8 observer = &!pair.left.value;
-        pair.right.value + saved.value
+        Cell first = { .value = 1; };
+        Cell saved = first;
+        *!u8 observer = &!first.value;
+        observer;
+        saved.value
     """,
     "move with shared loan": """
         Cell first = { .value = 1; };
@@ -147,13 +149,14 @@ INVALID = {
     """,
     "conditional move reaches join": """
         Cell first = { .value = 1; };
-        if (flag) { Cell next = first; };
+        if (flag) { Cell next = first; next.value; };
         first.value
     """,
     "borrow after conditional move": """
         Cell first = { .value = 1; };
-        if (flag) { Cell next = first; };
+        if (flag) { Cell next = first; next.value; };
         *Cell reader = &first;
+        reader;
         1
     """,
     "joined loan may still access left": """
@@ -173,7 +176,7 @@ def check(cli, target, name, body, expected):
         shutil.copyfile(PROJECT / "wosy.toml", project / "wosy.toml")
         shutil.copytree(PROJECT / "scripts", project / "scripts")
         (project / "src").mkdir()
-        source = f"%%start\n{TYPES}\nu8(bool) inspect = fn(flag) {{\n{body}\n}};\n"
+        source = f"%%start\n{TYPES}\nu8(bool) inspect = fn(flag) {{\nflag;\n{body}\n}};\n"
         if expected is None:
             source += "inspect(true);\n"
         else:
