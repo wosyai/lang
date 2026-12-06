@@ -67,9 +67,15 @@ impl NativeMainFlowSource {
             for route in routes {
                 let authored = wosy_syntax::NamespaceCst::from_node(&written.next()?)?;
                 let path: String = serde_json::from_str(authored.path.text()).ok()?;
+                let written_path = wosy_project::PackageRelativePath::new(path.into()).ok()?;
+                let import = wosy_project::PackageRelativePath::new(route.path.clone().into()).ok()?;
+                let target = wosy_project::PackageRelativePath::new(entries.get(route.target)?.source.path.clone().into()).ok()?;
+                // Custody supplies the exact resolved module index. Its source
+                // path includes the package's selected source root, while the
+                // namespace spells only the path relative to that root.
                 if authored.package.text() != route.origin || authored.binding.text() != route.binding
-                    || authored.span != route.span || path != route.path
-                    || entries.get(route.target)?.source.path != path
+                    || authored.span != route.span || written_path != import
+                    || !target.as_path().ends_with(import.as_path())
                 { return None; }
             }
             if written.next().is_some() { return None; }
