@@ -10,6 +10,7 @@ PROJECT = Path(__file__).resolve().parent / "build/checked_access_release/projec
 TYPES = """
 struct Cell { u8 value; }
 struct Pair { u8 left; u8 right; }
+struct Holder { Cell cell; u8 other; }
 struct copy Point { u8 value; }
 """
 
@@ -79,6 +80,19 @@ VALID = {
         right = 7;
         left + right + seen
     """, 14, 15),
+    "borrow after whole reinitialization": ("""
+        Cell first = { .value = 2; };
+        Cell next = first;
+        first = { .value = 7; };
+        *u8 reader = &first.value;
+        next.value + *reader
+    """, 9, 9),
+    "borrow sibling after field move": ("""
+        Holder item = { .cell = { .value = 2; }; .other = 5; };
+        Cell next = item.cell;
+        *u8 reader = &item.other;
+        next.value + *reader
+    """, 7, 7),
     "overwriting a reference kills its old loan": ("""
         u8 left = 2;
         u8 right = 3;
@@ -110,6 +124,21 @@ INVALID = {
         *!u8 observer = &!first.value;
         observer;
         saved.value
+    """,
+    "borrow a moved exclusive reference": """
+        u8 value = 1;
+        *!u8 first = &!value;
+        *!u8 next = first;
+        observer = &first;
+        observer;
+        *next
+    """,
+    "borrow an individually moved field": """
+        Holder item = { .cell = { .value = 2; }; .other = 5; };
+        Cell next = item.cell;
+        *Cell reader = &item.cell;
+        reader;
+        next.value
     """,
     "move with shared loan": """
         Cell first = { .value = 1; };

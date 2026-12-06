@@ -3897,6 +3897,12 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         creation_span: span,
                         parent: parent_loan.map(Box::new),
                     };
+                    let local_value_borrow = parent_id.is_none()
+                        && matches!(root.place, ScalarPlace::Name { .. })
+                        && is_lexical_field_path(&loan.origin_place.projections)
+                        && self.call_sites.structure.checked_types.places.get(&place_ordinal)
+                            .is_some_and(|ty| aggregate::ordinary_value(ty) || matches!(ty,
+                                ScalarType::Struct(_) | ScalarType::CheckedReference { .. }));
                     let local_result = self.independent_checked_query && parent.is_none()
                         && *mutability == ScalarReferenceMutability::Shared
                         && loan.origin_place.projections.is_empty()
@@ -3947,6 +3953,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         scope,
                         BTreeSet::from([id]),
                     );
+                    if local_value_borrow {
+                        self.proof_points.local_value_borrows.push(borrow);
+                    }
                     if parent_id.is_none() && (*mutability == ScalarReferenceMutability::Shared || self.private_mutable_projected_result)
                         && self.projected_root_result_candidates.contains(&ordinal)
                     {
@@ -11500,6 +11509,7 @@ struct ReferenceTransferCfg<'a> {
     inline_checked_origins: &'a [(CfgPointId, std::sync::Arc<[ReferenceOrigin]>)],
     projected_result_scalar_writes: Option<&'a BTreeMap<CfgPointId, ProjectedResultSource>>,
     shared_reborrow_parents: Option<&'a BTreeMap<CfgPointId, Option<ProjectedResultSource>>>,
+    local_value_borrows: &'a [CfgPointId],
     checked_pointee_reads: &'a [CfgPointId],
     joined_reborrow_descendants: &'a [CfgPointId],
     joined_shared_aliases: &'a [(CfgPointId, CfgPointId)],
@@ -11558,6 +11568,7 @@ impl<'a> ReferenceTransferCfg<'a> {
             inline_checked_origins: &[],
             projected_result_scalar_writes: proof.map(|proof| &proof.projected_result_scalar_writes).filter(|sites| !sites.is_empty()),
             shared_reborrow_parents: proof.map(|proof| &proof.shared_reborrow_parents).filter(|sites| !sites.is_empty()),
+            local_value_borrows: proof.map_or(&[], |proof| &proof.local_value_borrows),
             checked_pointee_reads: proof.map_or(&[], |proof| &proof.checked_pointee_reads),
             joined_reborrow_descendants: proof.map_or(&[], |proof| &proof.joined_reborrow_descendants),
             joined_shared_aliases: proof.map_or(&[], |proof| &proof.joined_shared_aliases),
@@ -15043,6 +15054,27 @@ fn transfer_reference_facts(
                 | CfgPointKind::Borrow { .. }
                 | CfgPointKind::Call { .. } => 'value: {
                     if let CfgPointKind::Borrow { place, loan } = &point.kind {
+                        if (!state.moved.is_empty() || !state.moved_checked_handles.is_empty())
+                            && cfg.local_value_borrows.binary_search(&id).is_ok()
+                        {
+                            // A move of this place or an enclosing value invalidates its
+                            // address. A moved sibling leaves the borrowed field available.
+                            let mut origins: Vec<_> = state.moved.iter()
+                                .filter(|(moved, _)| exact_projected_prefix(moved, place))
+                                .map(|(_, span)| span.clone())
+                                .collect();
+                            if let Some(handles) = state.moved_checked_handles.get(&place.binding) {
+                                origins.extend(handles.iter()
+                                    .filter(|(path, _)| place.projections.starts_with(path))
+                                    .map(|(_, span)| span.clone()));
+                            }
+                            if !origins.is_empty() {
+                                errors.push(ReferenceAnalysisError::ConflictingPlace {
+                                    source_span: point.source_span.clone(),
+                                    origins,
+                                });
+                            }
+                        }
                         if exact_entry_parent_failed {
                             point.possible_origins = None;
                             break 'value None;
@@ -21613,6 +21645,7 @@ fn derive_function_specialized_copy_policies<'a>(
                     inline_checked_origins: &[],
                     projected_result_scalar_writes: None,
                     shared_reborrow_parents: None,
+                    local_value_borrows: &template_result.proof_points.local_value_borrows,
                     checked_pointee_reads: &template_result.proof_points.checked_pointee_reads,
                     joined_reborrow_descendants: &template_result.proof_points.joined_reborrow_descendants,
                     joined_shared_aliases: &template_result.proof_points.joined_shared_aliases,
