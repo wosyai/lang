@@ -345,6 +345,67 @@ INVALID = {
 }
 
 
+def sibling_field_cases():
+    declarations = "struct Siblings { Cell left; Cell right; }\n"
+    setup = """
+        Siblings item = { .left = { .value = 2; }; .right = { .value = 3; }; };
+        u8 seen = 0;
+    """
+    move_left = "Cell first = item.left; seen = first.value;"
+    move_right = "Cell second = item.right; seen = second.value;"
+    restore_left = "item.left = { .value = 7; };"
+    restore_right = "item.right = { .value = 11; };"
+    whole = """
+        *Siblings view = &item;
+        view;
+        Siblings rebuilt = item;
+        Cell first_value = rebuilt.left;
+        Cell second_value = rebuilt.right;
+        seen + first_value.value + second_value.value
+    """
+
+    def branches(left, right):
+        return setup + "if (flag) {\n" + left + "\n} else {\n" + right + "\n};\n"
+
+    split = branches(move_left, move_right)
+    tests = [
+        ("intact sibling inside either arm", branches(
+            move_left + " *Cell side = &item.right; seen = seen + (*side).value;",
+            move_right + " *Cell side = &item.left; seen = seen + (*side).value;",
+        ) + "seen", (5, 5)),
+        ("whole borrow before restoration", split + "*Siblings view = &item; view; seen", None),
+        ("restore left then right", split + restore_left + restore_right + whole, (20, 21)),
+        ("restore right then left", split + restore_right + restore_left + whole, (20, 21)),
+        ("restore moved field inside each arm", branches(
+            move_left + restore_left, move_right + restore_right,
+        ) + whole, (12, 16)),
+        ("restore wrong field in one arm", branches(
+            move_left + restore_left, move_right + restore_left,
+        ) + "*Siblings view = &item; # conflict\nview; seen", None),
+        ("replace whole value", split + """
+            item = { .left = { .value = 13; }; .right = { .value = 17; }; };
+        """ + whole, (32, 33)),
+    ]
+    for field, other, restore, value in (
+        ("left", "right", restore_left, 7), ("right", "left", restore_right, 11),
+    ):
+        partial = split + restore + "\n"
+        tests.extend([
+            (f"borrow restored {field}", partial +
+             f"*Cell view = &item.{field}; seen + (*view).value", (2 + value, 3 + value)),
+            (f"borrow unrestored {other}", partial +
+             f"*Cell view = &item.{other}; # conflict\nview; seen", None),
+            (f"shared whole borrow after restoring only {field}", partial +
+             "*Siblings view = &item; # conflict\nview; seen", None),
+            (f"exclusive whole borrow after restoring only {field}", partial +
+             "*!Siblings view = &!item; # conflict\nview; seen", None),
+            (f"whole move after restoring only {field}", partial +
+             "Siblings rebuilt = item; rebuilt; seen", None),
+        ])
+    return [("sibling join - " + name, body, expected, declarations)
+            for name, body, expected in tests]
+
+
 def check(cli, target, name, body, expected, declarations=""):
     with tempfile.TemporaryDirectory(prefix="wosy-local-ownership-") as tmp:
         project = Path(tmp)
@@ -403,6 +464,7 @@ if __name__ == "__main__":
             saved.value + take_cell(&!item)
         """, None, TAKE_CELL),
     ])
+    cases.extend(sibling_field_cases())
     results = [check(cli, target, *case) for target in ("host", "wasi") for case in cases]
     print(f"{sum(results)}/{len(results)} passed")
     sys.exit(0 if all(results) else 1)
