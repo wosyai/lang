@@ -23206,9 +23206,13 @@ fn typed_proof_postcondition<'a, const AUDIT_INDUCTION: bool, const DEFER_OUTPUT
                             // Typing alone never issues a fact. The qualified
                             // scheduler must authenticate each completed owner
                             // and check this goal on the exact imported row.
-                            matches!(body.boundary.parameters.as_slice(), [input] if input.ty == result.ty)
+                            let parameters = &body.boundary.parameters;
+                            let closed_integer_provider = parameters.iter().any(|input| input.ty == result.ty)
+                                && parameters.iter().all(|input| is_integer_type(&input.ty))
+                                && body.call_occurrences.is_empty() && body.checker_pure_calling_frame();
+                            closed_integer_provider || (matches!(parameters.as_slice(), [input] if input.ty == result.ty)
                                 && scalar_return_origins(body, true).is_some_and(|(origins, _)|
-                                    origins.iter().any(|(target, _, _, _)| target.0 != owner))
+                                    origins.iter().any(|(target, _, _, _)| target.0 != owner)))
                         })))
             {
                 checked_affine_old_output(&ensures, output, &input_names, body, &result.ty)
