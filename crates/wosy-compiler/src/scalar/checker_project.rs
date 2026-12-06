@@ -2202,7 +2202,8 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                         if arguments.is_empty())
                     && actual.initializer_proof_site(topology,source,outputs.primary,failures.as_deref()).is_none())
                 .and_then(|receiver| initialized_qualified_scalar_getter(
-                    actual,topology,source,outputs.primary,&receiver.ty,visits,projected_storage));
+                    actual,topology,source,outputs.primary,&receiver.ty,visits,projected_storage,
+                    failures.as_deref().is_some_and(|effects|effects.startup_search.is_some())));
             #[cfg(feature = "internal-checker")]
             let qualified_scalar = passive_receiver.filter(|receiver|
                 matches!(&binding.value, ScalarExpression::Member { .. })
@@ -2529,8 +2530,8 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     InitializerValue::Integer { ty, value: passive_integer.ok_or(ProjectCheck::Unsupported)? },
                 #[cfg(feature = "internal-checker")]
                 (ty, _) if observed_scalar_getter.is_some() => {
-                    let (target,value) = observed_scalar_getter.ok_or(ProjectCheck::Unsupported)?;
-                    record_observed_initializer_call(actual,topology,source,outputs.primary,target,failures)?;
+                    let (target,value,history) = observed_scalar_getter.ok_or(ProjectCheck::Unsupported)?;
+                    record_observed_initializer_call(actual,topology,source,outputs.primary,target,history,failures)?;
                     initialized_exact_scalar_value(value,ty).ok_or(ProjectCheck::Unsupported)?
                 },
                 (ty, expression) if is_integer_type(ty)
@@ -2896,13 +2897,18 @@ fn initialized_exact_scalar_value<'a>(value:ObservedExactValue,ty:&'a ScalarType
 #[cfg(feature = "internal-checker")]
 fn record_observed_initializer_call(
     actual:&mut CheckedCalls<'_,impl ActualIntegerObserver>,topology:&ModuleInitializationTopology,
-    source:&SourceIdentity,site:OccurrenceOrdinal,target:PreparedCallable,failures:&mut Option<&mut OrderedFailures>,
+    source:&SourceIdentity,site:OccurrenceOrdinal,target:PreparedCallable,
+    history:Option<ordered_float_prefix::ObservedTrace>,failures:&mut Option<&mut OrderedFailures>,
 )->Result<(),ProjectCheck> {
     if let Some(trace)=failures.as_deref().and_then(|effects|effects.startup_search.as_ref()) {
         let span=topology.occurrences.get(site.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
         let occurrence=wosy_syntax::SourceSpan::new(source.clone(),span);
         let mut trace=trace.borrow_mut();
         trace.append(failure_search::PathStep::Call(occurrence.clone())).ok_or(ProjectCheck::Unsupported)?;
+        if let Some(history)=history {
+            trace.append(failure_search::PathStep::ObservedPrefix(Rc::new(history)))
+                .ok_or(ProjectCheck::Unsupported)?;
+        }
         trace.append(failure_search::PathStep::Return(occurrence)).ok_or(ProjectCheck::Unsupported)?;
     }
     actual.note_reached(target);
@@ -2913,8 +2919,8 @@ fn record_observed_initializer_call(
 fn initialized_qualified_scalar_getter(
     actual: &CheckedCalls<'_,impl ActualIntegerObserver>, topology: &ModuleInitializationTopology,
     source: &SourceIdentity, site: OccurrenceOrdinal, expected: &ScalarType, visits: &[InitializationVisit],
-    storage: &super::checker_flow::ProjectedStorage,
-) -> Option<(PreparedCallable,ObservedExactValue)> {
+    storage: &super::checker_flow::ProjectedStorage, trace: bool,
+) -> Option<(PreparedCallable,ObservedExactValue,Option<ordered_float_prefix::ObservedTrace>)> {
     let ModuleInitializationCallTarget::Direct {declaration,concrete:ConcreteCallSelection::Declaration} =
         topology.call_targets.get(&site)? else { return None; };
     let signature = topology.checked_call_signatures.get(&site)?;
@@ -2932,13 +2938,16 @@ fn initialized_qualified_scalar_getter(
     if !plan.function.formals.is_empty() || plan.reads.iter().any(|(slot,_)|slot.source!=owner.source) {
         return None;
     }
-    let (result,_)=ordered_float_prefix::evaluate_observed_prefix(
+    let (result,history)=ordered_float_prefix::evaluate_observed_prefix(
         &plan.certificate,Some(&plan.function),HashMap::new(),|slot,index,field| {
             if index.is_some() || field.is_some() || slot.source!=owner.source { return None; }
             storage.observed_atom(slot)
-        },false,&mut 0,|_,_|None)?;
+        },trace,&mut 0,|call, at| {
+            if call!=target { return None; }
+            Some(wosy_syntax::SourceSpan::new(owner.source.clone(),body.occurrences.get(at.0)?.span))
+        })?;
     let [value]=result.as_slice() else { return None; };
-    (&value.ty()==expected).then(|| (target,value.clone()))
+    (&value.ty()==expected).then(|| (target,value.clone(),history))
 }
 
 #[cfg(feature = "internal-checker")]
@@ -4208,11 +4217,12 @@ fn selected_startup_scalar<'a>(
             if receiver.is_some() && arguments.is_empty()
                 && actual.initializer_proof_site(topology,source,occurrence,failures.as_deref()).is_none()
             {
-                if let Some((target,value))=reads.filter(|reads|reads.live.is_none_or(|live|live.get()))
+                if let Some((target,value,history))=reads.filter(|reads|reads.live.is_none_or(|live|live.get()))
                     .and_then(|reads|initialized_qualified_scalar_getter(
-                        actual,topology,source,occurrence,expected,visits,reads.storage))
+                        actual,topology,source,occurrence,expected,visits,reads.storage,
+                        failures.as_deref().is_some_and(|effects|effects.startup_search.is_some())))
                 {
-                    record_observed_initializer_call(actual,topology,source,occurrence,target,failures)?;
+                    record_observed_initializer_call(actual,topology,source,occurrence,target,history,failures)?;
                     return initialized_exact_scalar_value(value,expected).map(Some).ok_or(ProjectCheck::Unsupported);
                 }
             }
