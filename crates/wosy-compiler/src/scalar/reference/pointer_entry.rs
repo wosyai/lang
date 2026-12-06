@@ -32,7 +32,7 @@ pub(super) fn checked_effects<'a>(
 ) -> Option<Vec<EntryPointeeWrite<'a>>> {
     if !body.conditionals.is_empty() || body.structure.blocks.len() != 1 { return None; }
     let items = &body.structure.blocks.get(body.structure.root.0)?.items;
-    if items.len() != body.assignments.len() || cfg.points.len() > 64 { return None; }
+    if items.len() != body.assignments.len() { return None; }
     let path = cfg.points.iter().map(|point| point.id).collect::<Vec<_>>();
     checked_path(source, function, body, cfg, facts, items, &path, None)
 }
@@ -47,7 +47,7 @@ pub(super) fn checked_bool_effects<'a>(
     let structure = &body.structure;
     let [pointer, control] = body.boundary.parameters.as_slice() else { return None; };
     if !matches!(&pointer.ty, ScalarType::CheckedReference { .. }) || control.ty != ScalarType::Bool
-        || cfg.points.len() > 64 || body.conditionals.len() != 1 || structure.blocks.len() != 3
+        || body.conditionals.len() != 1 || structure.blocks.len() != 3
         || body.short_circuits.len() != 0
     {
         return None;
@@ -121,12 +121,12 @@ fn checked_path<'a>(
     items: &[BlockItem], path: &[CfgPointId], guard: Option<(CfgPointId, CfgPointId, CfgPointId)>,
 ) -> Option<Vec<EntryPointeeWrite<'a>>> {
     // Only successive straight-line integer load/modify/stores on exact formal loans are admitted.
-    // Cap before inspecting the path; there is no new reference analysis.
-    if cfg.points.len() > 64 || !cfg.allocations.is_empty()
+    // The finite prepared CFG bounds the inspection. No new reference analysis.
+    if !cfg.allocations.is_empty()
         || function.body.unsafe_context || !function.generic_parameters.is_empty()
         || !body.arms.is_empty() || !body.call_occurrences.is_empty()
         || !body.callable_escapes.is_empty() || !body.allocation_length_calls.is_empty()
-        || !body.short_circuits.is_empty() || !(1..=8).contains(&body.assignments.len())
+        || !body.short_circuits.is_empty() || items.is_empty()
         || !body.structure.module_storage_uses.is_empty()
         || !matches!(body.boundary.results.as_slice(), [DeclaredResultSlot { ordinal: 0, ty: ScalarType::Unit, .. }])
         || !body.boundary.root_outputs.is_empty()
@@ -188,6 +188,7 @@ fn checked_path<'a>(
     let has_only_origin = |point: &ReferenceFlowPoint, origin| {
         point.possible_origins.as_ref().is_some_and(|origins| origins.len() == 1 && origins.contains(&origin))
     };
+    let selected_points = path.iter().copied().collect::<BTreeSet<_>>();
     let mut claimed = vec![false; cfg.points.len()];
     let mut previous_write = 0;
 
@@ -283,7 +284,7 @@ fn checked_path<'a>(
             }
         }
         for point in [*reader, *writer, read.id, literal.id, rhs.id, write.id] {
-            if !path.contains(&point) || std::mem::replace(claimed.get_mut(point.0)?, true) { return None; }
+            if !selected_points.contains(&point) || std::mem::replace(claimed.get_mut(point.0)?, true) { return None; }
         }
         effect.offset = super::super::typecheck::wrapping_integer_sum(&effect.offset, offset, &effect.bounds.0, &effect.bounds.1)?;
         effect.first_reader.get_or_insert(reader.0.min(writer.0));
@@ -381,6 +382,13 @@ mod tests {
         check("*!u32", "*p = *p +@ 7;", Some(7));
         check("*!u32", "*p = *p + 1;", None);
         check("*!u32", "*p = *p +@ 1; *p = *p +@ 2;", Some(3));
+        // The same authored effect is provable past both previous fixed
+        // limits; changing a distant operation still invalidates the receipt.
+        for count in [9, 65] {
+            let sequence = "*p = *p +@ 1; ".repeat(count);
+            check("*!u32", &sequence, Some(count as u8));
+            check("*!u32", &format!("{sequence} *p = *p + 1;"), None);
+        }
         check("*!u32", "*p = *p +@ 4294967295; *p = *p +@ 2;", Some(1));
         check("*!u32", "*p = *p +@ 1; *p = *p + 2;", None);
         check("*!u32", "if (*p == 0) { *p = *p +@ 1; };", None);
