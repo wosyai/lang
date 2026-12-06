@@ -446,6 +446,7 @@ struct CheckedInitialization<'a> {
 
 #[cfg(all(test, feature = "internal-checker"))]
 thread_local! {
+    static STARTUP_AUTHORED_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LINKED_FIXED_READ_ACTIVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -17027,13 +17028,56 @@ impl PreparedStartupAuthoredCheck {
     fn run_path(
         self, cap: std::num::NonZeroUsize,
     ) -> Result<(Vec<ScalarOrderedCheckerFailure>, StartupAuthoredCompletion, failure_search::StartUpSearch, bool), ProjectCheck> {
-        if let Some(root) = &self.empty_root {
-            return Ok((Vec::new(), StartupAuthoredCompletion::Exhausted, failure_search::StartUpSearch::new(root, cap), false));
+        self.capture_path(cap)?.finish()
+    }
+
+    /// Live, single-process pause between package initialization and remaining
+    /// independent obligations. The continuation cannot outlive this owner.
+    /// This is not a persisted cache entry or a completed proof report.
+    pub fn suspend_after_startup(&self, cap: std::num::NonZeroUsize) -> Result<StartupAuthoredContinuation<'_>, ScalarOrderedCheckerOutcome> {
+        self.capture_path(cap).map_err(configured_ordered_error)
+    }
+
+    fn capture_path(&self, cap: std::num::NonZeroUsize) -> Result<StartupAuthoredContinuation<'_>, ProjectCheck> {
+        let state = match &self.empty_root {
+            Some(root) => AuthoredContinuationState::NoObligations(failure_search::StartUpSearch::new(root, cap)),
+            None => AuthoredContinuationState::AfterStartup(capture_startup_authored_path(
+                &self.owner, Some(cap), &[], false, &self.callable_roots, Some(&self.mandatory_startup_scalars),
+                None, false, None, &[], false, false, &[],
+            )?),
+        };
+        Ok(StartupAuthoredContinuation { state, proven_join: !self.proven_joins.is_empty() })
+    }
+}
+
+#[cfg(feature = "internal-checker")]
+pub struct StartupAuthoredContinuation<'a> {
+    state: AuthoredContinuationState<'a>,
+    proven_join: bool,
+}
+
+#[cfg(feature = "internal-checker")]
+enum AuthoredContinuationState<'a> {
+    NoObligations(failure_search::StartUpSearch),
+    AfterStartup(CapturedAuthoredStartup<'a>),
+}
+
+#[cfg(feature = "internal-checker")]
+impl StartupAuthoredContinuation<'_> {
+    /// Consumes the exact saved search and effects once, without invoking the
+    /// module-initialization walker or publishing intermediate effects.
+    pub fn resume(self) -> Result<(Vec<ScalarOrderedCheckerFailure>, StartupAuthoredCompletion, bool), ScalarOrderedCheckerOutcome> {
+        self.finish().map(|(records, completion, _, active)| (records, completion, active)).map_err(configured_ordered_error)
+    }
+
+    fn finish(self) -> Result<(Vec<ScalarOrderedCheckerFailure>, StartupAuthoredCompletion, failure_search::StartUpSearch, bool), ProjectCheck> {
+        match self.state {
+            AuthoredContinuationState::NoObligations(search) => Ok((Vec::new(), StartupAuthoredCompletion::Exhausted, search, false)),
+            AuthoredContinuationState::AfterStartup(captured) => {
+                let (records, completion, search, active) = captured.finish()?;
+                Ok((records, completion, search, active || self.proven_join))
+            }
         }
-        let (failures, completion, search, active) = run_startup_authored_path(
-            &self.owner, Some(cap), &[], false, &self.callable_roots, Some(&self.mandatory_startup_scalars), None, false, None,
-        )?;
-        Ok((failures, completion, search, active || !self.proven_joins.is_empty()))
     }
 }
 
@@ -17050,6 +17094,32 @@ fn run_startup_authored_path_with_binary(
     owner: &PreparedCheckerProject, cap: Option<std::num::NonZeroUsize>, named: &[(PreparedCallable, &[OccurrenceOrdinal])], qualified: bool, callable_roots: &[PreparedCallable], proof_free_scalars: Option<&[PreparedCallable]>, ranked: Option<(PreparedCallable, &[OccurrenceOrdinal])>, retain_single_bare: bool, wide_rank: Option<Rc<ranked::CappedTailRecipe>>, binary_bare: &[PreparedCallable], allow_dormant: bool, stop_after_qualified_authored_limit: bool,
     source_named: &[(PreparedCallable, &[(&SourceIdentity, OccurrenceOrdinal)])],
 ) -> Result<(Vec<ScalarOrderedCheckerFailure>, StartupAuthoredCompletion, failure_search::StartUpSearch, bool), ProjectCheck> {
+    capture_startup_authored_path(owner, cap, named, qualified, callable_roots, proof_free_scalars, ranked,
+        retain_single_bare, wide_rank, binary_bare, allow_dormant, stop_after_qualified_authored_limit,
+        source_named)?.finish()
+}
+
+// Captured *after* the real module walk. Neither preparation nor that walk is
+// repeated by finish. Values, selected diagnostics, remaining budget, and the
+// real initialization result move together; a final report is not a cursor.
+#[cfg(feature = "internal-checker")]
+struct CapturedAuthoredStartup<'owner> {
+    owner: &'owner PreparedCheckerProject,
+    cap: Option<std::num::NonZeroUsize>,
+    count: usize,
+    callable_roots: &'owner [PreparedCallable],
+    proof_free_scalars: Option<&'owner [PreparedCallable]>,
+    stop_after_qualified_authored_limit: bool,
+    outcome: Result<CheckedInitialization<'owner>, ProjectCheck>,
+    search: failure_search::StartUpSearch,
+    effects: OrderedFailures,
+}
+
+#[cfg(feature = "internal-checker")]
+fn capture_startup_authored_path<'owner>(
+    owner: &'owner PreparedCheckerProject, cap: Option<std::num::NonZeroUsize>, named: &[(PreparedCallable, &[OccurrenceOrdinal])], qualified: bool, callable_roots: &'owner [PreparedCallable], proof_free_scalars: Option<&'owner [PreparedCallable]>, ranked: Option<(PreparedCallable, &[OccurrenceOrdinal])>, retain_single_bare: bool, wide_rank: Option<Rc<ranked::CappedTailRecipe>>, binary_bare: &[PreparedCallable], allow_dormant: bool, stop_after_qualified_authored_limit: bool,
+    source_named: &[(PreparedCallable, &[(&SourceIdentity, OccurrenceOrdinal)])],
+) -> Result<CapturedAuthoredStartup<'owner>, ProjectCheck> {
     let (project, _) = owner.parts();
     let count = if proof_free_scalars.is_some() || qualified { project.initialization_order.len() }
         else { 1 };
@@ -17096,41 +17166,53 @@ fn run_startup_authored_path_with_binary(
         search.enroll_proof_sites(start, Ranked, sites).ok_or(ProjectCheck::Unsupported)?;
     }
     let mut effects = OrderedFailures { startup_search: Some(Rc::new(RefCell::new(search))), ..OrderedFailures::default() };
+    #[cfg(test)]
+    STARTUP_AUTHORED_WALKS.with(|walks| walks.set(walks.get() + 1));
     let outcome = check_package_initialization_observing_with_policy::<_, true, true>(
         owner, root, ordinals, ProofFreeOrderedEvidence, Some(&mut effects),
     );
-    let mut search = Rc::try_unwrap(effects.startup_search.take().ok_or(ProjectCheck::Unsupported)?)
+    let search = Rc::try_unwrap(effects.startup_search.take().ok_or(ProjectCheck::Unsupported)?)
         .map_err(|_| ProjectCheck::Unsupported)?.into_inner();
-    let selected_qualified_prefix = stop_after_qualified_authored_limit && search.remaining() == 0
-        && matches!(outcome, Err(ProjectCheck::StartupAuthoredLimitReached));
-    if search.invalid() || (!selected_qualified_prefix && search.pending_proof_sites())
-        || search.pending_wide_forward.is_some()
-    { return Err(ProjectCheck::Unsupported); }
-    let (completion, active) = match outcome {
-        Ok((initialization, _)) if cap.is_none() =>
-            (StartupAuthoredCompletion::LimitReached, initialization.had_obligations),
-        Ok((initialization, _)) if search.remaining() > 0 => {
-            if proof_free_scalars.is_some_and(|required| required.iter().any(|target| !initialization.reached.contains(target))) {
-                return Err(ProjectCheck::Unsupported);
-            }
-            collect_unreached_authored_paths(owner, count, &initialization, callable_roots, proof_free_scalars.is_some(),
-                &mut search, &mut effects)?
-        },
-        Err(ProjectCheck::StartupAuthoredLimitReached) if search.remaining() == 0 => (StartupAuthoredCompletion::LimitReached, true),
-        Err(error) => return Err(error),
-        _ => return Err(ProjectCheck::Unsupported),
-    };
-    if cap.map_or(0, std::num::NonZeroUsize::get).checked_sub(search.remaining()) != Some(effects.records.len()) {
-        return Err(ProjectCheck::Unsupported);
+    Ok(CapturedAuthoredStartup { owner, cap, count, callable_roots, proof_free_scalars,
+        stop_after_qualified_authored_limit, outcome: outcome.map(|(initialization, _)| initialization), search, effects })
+}
+
+#[cfg(feature = "internal-checker")]
+impl CapturedAuthoredStartup<'_> {
+    fn finish(self) -> Result<(Vec<ScalarOrderedCheckerFailure>, StartupAuthoredCompletion, failure_search::StartUpSearch, bool), ProjectCheck> {
+        let Self { owner, cap, count, callable_roots, proof_free_scalars, stop_after_qualified_authored_limit,
+            outcome, mut search, mut effects } = self;
+        let selected_qualified_prefix = stop_after_qualified_authored_limit && search.remaining() == 0
+            && matches!(outcome, Err(ProjectCheck::StartupAuthoredLimitReached));
+        if search.invalid() || (!selected_qualified_prefix && search.pending_proof_sites())
+            || search.pending_wide_forward.is_some()
+        { return Err(ProjectCheck::Unsupported); }
+        let (completion, active) = match outcome {
+            Ok(initialization) if cap.is_none() =>
+                (StartupAuthoredCompletion::LimitReached, initialization.had_obligations),
+            Ok(initialization) if search.remaining() > 0 => {
+                if proof_free_scalars.is_some_and(|required| required.iter().any(|target| !initialization.reached.contains(target))) {
+                    return Err(ProjectCheck::Unsupported);
+                }
+                collect_unreached_authored_paths(owner, count, &initialization, callable_roots, proof_free_scalars.is_some(),
+                    &mut search, &mut effects)?
+            },
+            Err(ProjectCheck::StartupAuthoredLimitReached) if search.remaining() == 0 => (StartupAuthoredCompletion::LimitReached, true),
+            Err(error) => return Err(error),
+            _ => return Err(ProjectCheck::Unsupported),
+        };
+        if cap.map_or(0, std::num::NonZeroUsize::get).checked_sub(search.remaining()) != Some(effects.records.len()) {
+            return Err(ProjectCheck::Unsupported);
+        }
+        if proof_free_scalars.is_some() || !callable_roots.is_empty() {
+            // Only admitted records reach the incumbent renderer. A projection
+            // refusal invalidates the complete transaction.
+            effects.finalize_selected_outputs(proof_free_scalars.is_some())?;
+        } else if effects.has_authored_state || effects.has_selected_code || !effects.snapshot_records.is_empty() {
+            return Err(ProjectCheck::Unsupported);
+        }
+        Ok((effects.records, completion, search, active))
     }
-    if proof_free_scalars.is_some() || !callable_roots.is_empty() {
-        // Only admitted records reach the incumbent renderer. A projection
-        // refusal invalidates the complete transaction.
-        effects.finalize_selected_outputs(proof_free_scalars.is_some())?;
-    } else if effects.has_authored_state || effects.has_selected_code || !effects.snapshot_records.is_empty() {
-        return Err(ProjectCheck::Unsupported);
-    }
-    Ok((effects.records, completion, search, active))
 }
 
 #[cfg(feature = "internal-checker")]
@@ -27327,6 +27409,35 @@ i32(i32) transform=fn(x) { x };
                 calls.function_body(command.0,command.1,None).unwrap().occurrences[seed.site.0].span.start,
                 proof[0].start);
             assert!(envelopes.close_guarded_formals(logical).is_none());
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn live_post_startup_continuation_preserves_both_failure_effects_without_replaying_startup() {
+        let app = source("src/main.w", "post-startup-with-dormant-require");
+        let program = r#"%%start
+            unit(u8) dormant = fn(v) {
+                core.require(v != 5, { .stdout = "dormant"; .stderr = ""; .code = 12; .files = []; });
+            };
+            core.require(false, { .stdout = "startup"; .stderr = ""; .code = 11; .files = []; });
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let prepare = || prepare_loaded_scalar_ordered_local_proof_contexts(
+                vec![(declarations(&app, program), Vec::new())], [], vec![app.clone()],
+                ScalarPreparationInputs { target_layout }, ScalarCheckerScope::CurrentPackage, Vec::new(),
+            ).unwrap().into_startup_authored_owner().unwrap();
+            let cap = std::num::NonZeroUsize::new(3).unwrap();
+            let uninterrupted = prepare().run(cap).unwrap();
+            let owner = prepare();
+            let before = STARTUP_AUTHORED_WALKS.with(|walks| walks.get());
+            let paused = owner.suspend_after_startup(cap).unwrap();
+            assert_eq!(STARTUP_AUTHORED_WALKS.with(|walks| walks.get()), before + 1);
+            let resumed = paused.resume().unwrap();
+            assert_eq!(STARTUP_AUTHORED_WALKS.with(|walks| walks.get()), before + 1);
+            assert_eq!(resumed, uninterrupted);
+            assert_eq!(resumed.0.iter().map(|record| record.stdout()).collect::<Vec<_>>(),
+                vec![b"startup".as_slice(), b"dormant".as_slice()]);
         }
     }
 
