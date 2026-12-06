@@ -14739,6 +14739,34 @@ fn run_configured_ordered_check<const LOCAL_CATALOGS: bool>(
         }
         PreparedConfiguredCheck::Named { owner, startup_count } => (owner, startup_count),
     };
+    run_named_configured_check::<LOCAL_CATALOGS>(&prepared, scope, startup_count)
+}
+
+#[cfg(feature = "internal-checker")]
+impl PreparedProofModule {
+    fn reached_foreign_catalog(&self, source: &SourceIdentity) -> bool {
+        let (project, _) = self.prepared.parts();
+        (source.project != self.source.project || source.package != self.source.package)
+            && project.initialization_order.contains(source)
+            && project.modules.iter().any(|module| module.namespace_bindings.iter().any(|binding| &binding.target == source))
+    }
+}
+
+#[cfg(feature = "internal-checker")]
+fn import_entry_catalog_plan(plan: &PlannedModuleProof<'_>) -> bool {
+    plan.has_no_authored_steps() && plan.typed.measure.is_none() && plan.proof_source == &plan.typed.target.source
+        && matches!(&plan.typed.goal, TypedProofGoal::EntryComparison { relation, slot: 0 }
+            | TypedProofGoal::EntryAffine { relation, slot: 0, .. }
+            if Some(*relation) == IntegerRelation::from_operator(&BinaryOperator::Equal))
+        && matches!(plan.typed.body.boundary.parameters.as_slice(), [input]
+            if &input.ty == plan.typed.result_type && is_integer_type(&input.ty))
+        && plan.typed.body.checker_pure_calling_frame()
+}
+
+#[cfg(feature = "internal-checker")]
+fn run_named_configured_check<const LOCAL_CATALOGS: bool>(
+    prepared: &PreparedProofModule, scope: ScalarCheckerScope, startup_count: usize,
+) -> Result<MainFlowProofReceipt, ProjectCheck> {
     let project = prepared.prepared.parts().0;
     let sources = if LOCAL_CATALOGS {
         project.initialization_order.as_slice()
@@ -14755,7 +14783,9 @@ fn run_configured_ordered_check<const LOCAL_CATALOGS: bool>(
         if catalog.definitions.is_empty() {
             continue;
         }
-        if LOCAL_CATALOGS && (proof_source.project != prepared.source.project || proof_source.package != prepared.source.package) {
+        if LOCAL_CATALOGS && (proof_source.project != prepared.source.project || proof_source.package != prepared.source.package)
+            && !(scope == ScalarCheckerScope::CurrentPackage && prepared.reached_foreign_catalog(proof_source))
+        {
             return Err(ProjectCheck::Unsupported);
         }
         let mut select = |index, definition, name| {
@@ -14804,6 +14834,9 @@ fn run_configured_ordered_check<const LOCAL_CATALOGS: bool>(
             let plan = prepared.plan_resolved_module_proof_with_qualified_entry::<true, false, false>(
                 source, name.text(), selected, LOCAL_CATALOGS,
             )?;
+            if prepared.reached_foreign_catalog(source) && !import_entry_catalog_plan(&plan) {
+                return Err(ProjectCheck::Unsupported);
+            }
             if first_plan.is_none() { first_plan = Some(plan); } else { plans.push(plan); }
         }
     }
@@ -17982,13 +18015,30 @@ fn run_private_named_after_startup(
         super::checker_flow::charge_call_work(&mut catalog_work, catalog.definitions.len()).ok_or(ProjectCheck::Unsupported)?;
         let is_provider = proof_source != root && ordinals.contains_key(proof_source);
         let local_dormant = dormant.iter().any(|module| &module.source == proof_source);
-        if (proof_source != &owner.source && !is_provider && !local_dormant) || proof_source.project != owner.source.project
-            || proof_source.package != owner.source.package
+        if (proof_source != &owner.source && !is_provider && !local_dormant)
+            || ((proof_source.project != owner.source.project || proof_source.package != owner.source.package)
+                && !(scope == ScalarCheckerScope::CurrentPackage && owner.reached_foreign_catalog(proof_source)))
         { return Err(ProjectCheck::Unsupported); }
         for (index, definition) in catalog.definitions.iter().enumerate() {
             let name = module_proof_name(definition).ok_or(ProjectCheck::InvalidProof)?;
             named_definitions.push((proof_source, is_provider, definition, catalog.first_query + index, name));
         }
+    }
+    if scope == ScalarCheckerScope::CurrentPackage && expected.is_none() && !has_dormant
+        && named_definitions.iter().any(|(source, ..)| owner.reached_foreign_catalog(source))
+        && !package_obligation_roots(&owner.prepared, scope, startup_count, root)?.0
+        && (0..startup_count).all(|ordinal| {
+            calls.initialization_region(ordinal).is_some_and(|region|
+                matches!(&region.detail, ModuleInitializationDetail::Occurrences(topology) if topology.call_targets.is_empty()))
+        })
+    {
+        // This catalog has no authored paths to consume the cap. Its
+        // dispatch validates the original typed obligations in either mode.
+        let report = run_named_configured_check::<true>(owner, scope, startup_count)?;
+        if !report.directives.is_empty() { return Err(ProjectCheck::Unsupported); }
+        let end = if cap.is_some() { StartupAuthoredCompletion::Exhausted }
+            else { StartupAuthoredCompletion::LimitReached };
+        return Ok((report, end));
     }
     let mut plans = Vec::with_capacity(named_definitions.len());
     let mut ranked = None;
