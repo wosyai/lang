@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const BIN: &str = env!("CARGO_BIN_EXE_wosy");
 
 fn wosy(root: &Path, args: &[&str]) -> Output {
-    Command::new(BIN).current_dir(root).env("NO_COLOR", "1").args(args).output().unwrap()
+    let binary = std::env::var_os("WOSY_CHECK_FIXTURE_CLI").unwrap_or_else(|| BIN.into());
+    Command::new(binary).current_dir(root).env("NO_COLOR", "1").args(args).output().unwrap()
 }
 
 #[test]
