@@ -7319,11 +7319,32 @@ fn imported_pair_checks_the_reached_argument_rectangle_and_preserves_its_selecte
                 where (tag >= 1 && tag <= 4 && entry <= 3) ensures (out == core.old(entry)) {}
         %%end"#;
         project.package("", layout, "dev", "[dependencies.dep]\npath=\"dep\"", source);
+        let chain_provider = provider.replace("%%end", r#"
+            i16(i16) next = fn(value) { value + 1 };
+            proof next_claim for next(entry) -> (out)
+                where (entry <= 7) ensures (out == core.old(entry) + 1) {}
+        %%end"#);
+        let chain = source.replace("                result
+", "                i16 next = depmod.next(result);
+                next
+")
+            .replace("out == core.old(entry)", "out == core.old(entry) + 1");
         for flags in [&["--declared-package"][..], &["--declared-package", "--all-errors"]] {
             fs::write(project.0.join("dep/src/main.w"), provider).unwrap();
             fs::write(project.0.join("src/main.w"), source).unwrap();
             let passed = project.run(flags);
             assert_terminal(&passed, 0, b"", b"");
+
+            fs::write(project.0.join("dep/src/main.w"), &chain_provider).unwrap();
+            fs::write(project.0.join("src/main.w"), &chain).unwrap();
+            assert_terminal(&project.run(flags), 0, b"", b"");
+            fs::write(project.0.join("src/main.w"), chain.replace("tag >= 1", "tag >= 0")).unwrap();
+            let failed = project.run(flags);
+            let diagnostic = String::from_utf8_lossy(&failed.stderr);
+            assert_eq!(failed.status.code(), Some(1), "{layout} {flags:?}: {diagnostic}");
+            assert!(diagnostic.contains("consumer_claim") && !diagnostic.contains("provider_claim")
+                && !diagnostic.contains("next_claim"), "{diagnostic}");
+            fs::write(project.0.join("dep/src/main.w"), provider).unwrap();
 
             fs::write(project.0.join("src/main.w"), source.replace("tag >= 1", "tag >= 0")).unwrap();
             let failed = project.run(flags);
