@@ -13,3 +13,13 @@ This is an integration fixture, not an alternate implementation of Check.
 * This is deliberately not proof that the installed CLI uses the adapter.
   `../installed_main_flow_check.py` exercises the packaged normal CLI, including
   output, lock custody, missing/corrupt companion, and valid/refuted source proofs.
+
+Packaged CLI v2 acceptance (distinct from the isolated probe above): apply
+`dev3-installed-v2.patch` to a pristine disposable archive of Dev3
+`5caeb472`. Build the Dev6 owner binary first; install it at
+`libexec/wosy-main-flow-owner`. Build the archived CLI with its exact BLAKE3
+digest in `WOSY_INSTALLED_MAIN_FLOW_OWNER_BLAKE3`, install at `bin/wosy`,
+then run `../installed_main_flow_check.py <bin/wosy> <unpaired-incumbent>`.
+The ordinary command keeps the canonical prepared evaluator and report
+publisher in the original process. Only the selected graph/inputs and the
+producer-owned continuation cross the project-store custody channel.
