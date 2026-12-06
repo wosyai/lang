@@ -7119,7 +7119,7 @@ fn imported_literal_result_can_select_the_earlier_verified_call_without_replacin
             u8(u8) retain = fn(x) {
                 u8 first = p.sample(x);
                 u8 second = p.sample(5);
-                first
+                if (second == 6) { first } else { second }
             };
             proof earlier_value for retain(x) -> (out) where (x <= 3) ensures (out <= 4) {}
             proof wrong_value for retain(x) -> (out) where (x <= 3) ensures (out == 6) {}
