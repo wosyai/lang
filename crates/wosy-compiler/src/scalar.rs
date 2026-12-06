@@ -4162,12 +4162,10 @@ fn derive_block_with_context(node: &CstNode, unsafe_context: bool) -> ScalarBloc
         .iter()
         .map(derive_block_item)
         .collect::<Vec<_>>();
-    let mut final_output_values = direct_nodes(node)
-        .into_iter()
+    let mut final_output_values = node.children()
         .find(|child| child.kind() == SyntaxKind::FinalOutputList)
         .map(|final_list| {
-            let output_list = direct_nodes(&final_list)
-                .into_iter()
+            let output_list = final_list.children()
                 .find(|child| child.kind() == SyntaxKind::OutputList)
                 .expect("final output list");
             output_list
@@ -4238,11 +4236,11 @@ fn derive_block_with_context(node: &CstNode, unsafe_context: bool) -> ScalarBloc
 }
 
 fn derive_block_item(node: &CstNode) -> ScalarBlockItem {
-    let child = direct_nodes(node).into_iter().next().expect("block item");
+    let child = node.children().next().expect("block item");
     match child.kind() {
         SyntaxKind::LocalBinding => ScalarBlockItem::LocalBinding(derive_binding(&child)),
         SyntaxKind::Expression => {
-            let actual = direct_nodes(&child).into_iter().next().expect("expression");
+            let actual = child.children().next().expect("expression");
             match actual.kind() {
                 SyntaxKind::Assignment => ScalarBlockItem::Assignment(derive_assignment(&actual)),
                 _ => ScalarBlockItem::Expression(derive_expression(&child)),
@@ -4253,14 +4251,11 @@ fn derive_block_item(node: &CstNode) -> ScalarBlockItem {
 }
 
 fn derive_executable_item(node: &CstNode) -> ScalarBlockItem {
-    let child = direct_nodes(node)
-        .into_iter()
-        .next()
-        .expect("executable item");
+    let child = node.children().next().expect("executable item");
     match child.kind() {
         SyntaxKind::Assignment => ScalarBlockItem::Assignment(derive_assignment(&child)),
         SyntaxKind::Expression => {
-            let actual = direct_nodes(&child).into_iter().next().expect("expression");
+            let actual = child.children().next().expect("expression");
             match actual.kind() {
                 SyntaxKind::Assignment => ScalarBlockItem::Assignment(derive_assignment(&actual)),
                 _ => ScalarBlockItem::Expression(derive_expression(&child)),
@@ -4343,25 +4338,25 @@ fn derive_assignment(node: &CstNode) -> ScalarAssignment {
 
 fn derive_expression(node: &CstNode) -> ScalarExpression {
     let actual = if node.kind() == SyntaxKind::Expression {
-        direct_nodes(node)[0].clone()
+        node.children().next().unwrap_or_else(|| semantic_child_out_of_bounds(0))
     } else {
         node.clone()
     };
     match actual.kind() {
         SyntaxKind::IfExpr => {
-            let children = direct_nodes(&actual);
+            let mut children = actual.children();
             ScalarExpression::If {
-                condition: Box::new(derive_expression(&children[0])),
-                then_branch: derive_block(&children[1]),
-                else_branch: derive_block(&children[2]),
+                condition: Box::new(derive_expression(&children.next().unwrap_or_else(|| semantic_child_out_of_bounds(0)))),
+                then_branch: derive_block(&children.next().unwrap_or_else(|| semantic_child_out_of_bounds(1))),
+                else_branch: derive_block(&children.next().unwrap_or_else(|| semantic_child_out_of_bounds(2))),
                 span: wosy_syntax::byte_span(&actual),
             }
         }
         SyntaxKind::UnitIfExpr => {
-            let children = direct_nodes(&actual);
+            let mut children = actual.children();
             ScalarExpression::UnitIf {
-                condition: Box::new(derive_expression(&children[0])),
-                then_branch: derive_block(&children[1]),
+                condition: Box::new(derive_expression(&children.next().unwrap_or_else(|| semantic_child_out_of_bounds(0)))),
+                then_branch: derive_block(&children.next().unwrap_or_else(|| semantic_child_out_of_bounds(1))),
                 span: wosy_syntax::byte_span(&actual),
             }
         }
@@ -4373,8 +4368,7 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
             true,
         )),
         SyntaxKind::ArrayLiteral => ScalarExpression::ArrayLiteral {
-            elements: direct_nodes(&actual)
-                .into_iter()
+            elements: actual.children()
                 .filter(|child| child.kind() == SyntaxKind::Expression)
                 .map(|child| derive_expression(&child))
                 .collect(),
@@ -4630,7 +4624,9 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                 .collect(),
             span: wosy_syntax::byte_span(&actual),
         },
-        SyntaxKind::Parenthesized => derive_expression(&direct_nodes(&actual)[0]),
+        SyntaxKind::Parenthesized => derive_expression(
+            &actual.children().next().unwrap_or_else(|| semantic_child_out_of_bounds(0)),
+        ),
         SyntaxKind::Expression => derive_element(
             &semantic_children(&actual)
                 .next()
