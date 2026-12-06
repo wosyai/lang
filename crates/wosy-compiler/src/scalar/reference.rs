@@ -3341,7 +3341,21 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         } else {
                             &block.final_output_values[slot.output].ty
                         };
-                        result.output_points.push(value_point);
+                        // For a forwarded tuple of ordinary scalars the producing
+                        // evaluation is shared by all slots. The conditional
+                        // join still creates a separate point per output position.
+                        let forwarded = matches!(expression, ScalarExpression::Call { .. })
+                            && projected_origins && block.final_output_values.len() == 1;
+                        if let Some(signature) = calls.checked_call_signatures.get(&ordinal).filter(|sig|
+                            forwarded && sig.outputs.outputs.len() > 1
+                            && sig.outputs.outputs.iter().all(|out| aggregate::ordinary_value(&out.ty))
+                        ) {
+                            result.output_points.extend(
+                                signature.outputs.outputs.iter().map(|_| value_point)
+                            );
+                        } else {
+                            result.output_points.push(value_point);
+                        }
                         if matches!(value, ReferenceValue::Checked(_)) {
                             result.scalar = Some(value);
                         } else if matches!(value, ReferenceValue::Uncomputed)
