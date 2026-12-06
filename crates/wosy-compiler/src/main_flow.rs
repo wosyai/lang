@@ -22,6 +22,7 @@ pub struct NativeMainFlowSource {
     profile: String,
     categories: Box<[String]>,
     shape: [u8; 32],
+    checkpoint_key: Option<[u8; 32]>,
 }
 
 enum NativeMainFlowAuthored {
@@ -49,7 +50,7 @@ impl NativeMainFlowSource {
             return None;
         }
         let parsed = wosy_syntax::verify_main_flow_source(owner, authored, categories, shape)?;
-        Some(Self { authored: NativeMainFlowAuthored::Root(parsed), profile: profile.to_owned(), layout, categories: categories.into(), shape })
+        Some(Self { authored: NativeMainFlowAuthored::Root(parsed), profile: profile.to_owned(), layout, categories: categories.into(), shape, checkpoint_key: None })
     }
 
     #[doc(hidden)]
@@ -81,7 +82,20 @@ impl NativeMainFlowSource {
         }
         if seen.contains(&false) { return None; }
         Some(Self { authored: NativeMainFlowAuthored::Graph { sources, edges: edges.into_boxed_slice() },
-            profile: profile.to_owned(), layout, categories: categories.into(), shape })
+            profile: profile.to_owned(), layout, categories: categories.into(), shape, checkpoint_key: None })
+    }
+
+    /// Attach the owner's exact verified input and evaluator identity. The
+    /// key is an applicability label, not authentication for untrusted bytes.
+    #[doc(hidden)]
+    pub fn with_exact_checkpoint_key(mut self, key: [u8; 32]) -> Self {
+        self.checkpoint_key = Some(key);
+        self
+    }
+
+    /// Present only when the owning host supplies exact continuation scope.
+    pub fn exact_checkpoint_key(&self) -> Option<[u8; 32]> {
+        self.checkpoint_key
     }
 
     pub fn local_graph(&self) -> Option<(&VerifiedNativeGraphSources, &[Vec<NativeMainFlowEdge>])> {

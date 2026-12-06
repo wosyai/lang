@@ -52,6 +52,21 @@ fn verify_source(input: &MainFlowSourceInput, local_graphs: bool) -> Option<Nati
     )
 }
 
+impl<C: NativeMainFlowChecker> NativeMainFlowBinding<C> {
+    fn verified_source(&self, input: &MainFlowSourceInput) -> Option<NativeMainFlowSource> {
+        let verified = verify_source(input, self.checker.accepts_verified_local_graphs())?;
+        let Some(codec) = self.checker.exact_checkpoint_codec() else { return Some(verified); };
+        let epoch = self.semantic_epoch();
+        let mut key = blake3::Hasher::new_derive_key("Wosy exact native Check continuation v1");
+        key.update(&input.identity().0)
+            .update(&epoch.checker_image.0)
+            .update(&epoch.semantic_policy.0)
+            .update(&epoch.result_schema.0)
+            .update(&codec);
+        Some(verified.with_exact_checkpoint_key(*key.finalize().as_bytes()))
+    }
+}
+
 impl<C: NativeMainFlowChecker> EmbeddedMainFlowChecker for NativeMainFlowBinding<C> {
     type Report = NativeCheckReport<C::Evidence>;
 
@@ -93,7 +108,7 @@ impl<C: NativeMainFlowChecker> EmbeddedMainFlowChecker for NativeMainFlowBinding
 
     fn decode_partial(&self, input: &MainFlowSourceInput, bytes: &[u8]) -> Result<Option<Self::Report>> {
         if self.checker.exact_checkpoint_codec().is_none() { return Ok(None); }
-        let Some(source) = verify_source(input, self.checker.accepts_verified_local_graphs()) else { return Ok(None); };
+        let Some(source) = self.verified_source(input) else { return Ok(None); };
         let Some(previous) = self.checker.decode_exact_checkpoint(&source, bytes)? else { return Ok(None); };
         if !source.admits(&previous) {
             return Err("native Check checkpoint contains locations outside its exact authored source".into());
@@ -111,7 +126,7 @@ impl<C: NativeMainFlowChecker> EmbeddedMainFlowChecker for NativeMainFlowBinding
         &self, input: &MainFlowSourceInput, previous: Option<&Self::Report>,
         _modules: &[Option<Vec<u8>>],
     ) -> Result<(MainFlowEvaluation<Self::Report>, bool, Vec<usize>)> {
-        let Some(source) = verify_source(input, self.checker.accepts_verified_local_graphs()) else { return Ok((MainFlowEvaluation::Unavailable, false, Vec::new())); };
+        let Some(source) = self.verified_source(input) else { return Ok((MainFlowEvaluation::Unavailable, false, Vec::new())); };
         let (progress, consumed) = self.checker.check_with_receipt(&source, previous)?;
         let report = match &progress {
             NativeCheckProgress::Complete(report) | NativeCheckProgress::Partial(report)
