@@ -104,8 +104,15 @@ impl<C: NativeMainFlowChecker> EmbeddedMainFlowChecker for NativeMainFlowBinding
     fn evaluate(
         &self, input: &MainFlowSourceInput, previous: Option<&Self::Report>,
     ) -> Result<MainFlowEvaluation<Self::Report>> {
-        let Some(source) = verify_source(input, self.checker.accepts_verified_local_graphs()) else { return Ok(MainFlowEvaluation::Unavailable); };
-        let progress = self.checker.check(&source, previous)?;
+        self.evaluate_with_receipt(input, previous, &[]).map(|(result, _, _)| result)
+    }
+
+    fn evaluate_with_receipt(
+        &self, input: &MainFlowSourceInput, previous: Option<&Self::Report>,
+        _modules: &[Option<Vec<u8>>],
+    ) -> Result<(MainFlowEvaluation<Self::Report>, bool, Vec<usize>)> {
+        let Some(source) = verify_source(input, self.checker.accepts_verified_local_graphs()) else { return Ok((MainFlowEvaluation::Unavailable, false, Vec::new())); };
+        let (progress, consumed) = self.checker.check_with_receipt(&source, previous)?;
         let report = match &progress {
             NativeCheckProgress::Complete(report) | NativeCheckProgress::Partial(report)
                 | NativeCheckProgress::Unsupported(report) => report,
@@ -113,10 +120,10 @@ impl<C: NativeMainFlowChecker> EmbeddedMainFlowChecker for NativeMainFlowBinding
         if !source.admits(report) {
             return Err("native Check report contains locations outside its verified authored source".into());
         }
-        Ok(match progress {
+        Ok((match progress {
             NativeCheckProgress::Complete(report) => MainFlowEvaluation::Complete(report),
             NativeCheckProgress::Partial(report) => MainFlowEvaluation::Partial(report),
             NativeCheckProgress::Unsupported(report) => MainFlowEvaluation::Unsupported(report),
-        })
+        }, consumed, Vec::new()))
     }
 }

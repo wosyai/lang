@@ -93,6 +93,16 @@ pub trait EmbeddedMainFlowChecker: Send + Sync + 'static {
         Ok((self.evaluate(input, previous)?, Vec::new()))
     }
 
+    /// Return a receipt for the exact previous state this invocation used.
+    /// Supplying state, including successful decoding, does not consume it.
+    fn evaluate_with_receipt(
+        &self, input: &MainFlowSourceInput, previous: Option<&Self::Report>,
+        modules: &[Option<Vec<u8>>],
+    ) -> Result<(MainFlowEvaluation<Self::Report>, bool, Vec<usize>)> {
+        let (result, used_modules) = self.evaluate_with_module_partials(input, previous, modules)?;
+        Ok((result, false, used_modules))
+    }
+
     /// The indices address this call's partial_module_proofs roster, not the
     /// input's module array. The whole batch commits or none of it does.
     fn encode_module_partials(&self, _report: &Self::Report) -> Result<Vec<(usize, Vec<u8>)>> {
@@ -577,8 +587,8 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
                     Some(state) => (state.inherited, Some(state.bytes)),
                     None => (false, None),
                 }).unzip();
-            let (evaluated, consumed) =
-                owner.checker.evaluate_with_module_partials(&selected, previous.as_deref(), &retained)?;
+            let (evaluated, consumed_previous, consumed) =
+                owner.checker.evaluate_with_receipt(&selected, previous.as_deref(), &retained)?;
             let mut consumed_modules = vec![false; retained.len()];
             for index in consumed {
                 let Some(used) = consumed_modules.get_mut(index).filter(|used| !**used
@@ -586,7 +596,10 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
                     else { return Err("provider confirmed an invalid, missing or duplicate module partial".into()); };
                 *used = true;
             }
-            let origin = if previous.is_some() || consumed_modules.contains(&true) {
+            if consumed_previous && previous.is_none() {
+                return Err("provider confirmed a missing previous Check continuation".into());
+            }
+            let origin = if consumed_previous || consumed_modules.contains(&true) {
                 MainFlowCheckOrigin::Resumed
             } else { MainFlowCheckOrigin::Derived };
             let continuation = match &evaluated {

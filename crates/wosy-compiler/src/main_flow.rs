@@ -211,6 +211,14 @@ pub trait NativeMainFlowChecker: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Evaluate with a compiler-validated checkpoint. Confirm consumption
+    /// only after applying the checkpoint to the live evaluator state.
+    fn check_with_receipt(
+        &self, source: &NativeMainFlowSource, previous: Option<&NativeCheckReport<Self::Evidence>>,
+    ) -> Result<(NativeCheckProgress<Self::Evidence>, bool), Box<dyn std::error::Error + Send + Sync>> {
+        Ok((self.check(source, previous)?, false))
+    }
+
     /// Produce statements of fact and deferred intents only. The native
     /// evaluator must not write diagnostics, invoke tools, or apply effects.
     fn check(
