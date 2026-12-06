@@ -2,6 +2,9 @@
 use std::process::ExitCode;
 
 #[cfg(target_os = "linux")]
+mod canonical_check_owner;
+
+#[cfg(target_os = "linux")]
 mod linux {
     use serde::Deserialize;
     use std::{fs::File, io::{self, Read}, os::unix::{fs::MetadataExt, net::UnixStream},
@@ -46,17 +49,28 @@ mod linux {
             return Err("Check provider is not the installed sibling executable".into());
         }
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
-        let mut bytes = Vec::new();
-        socket.take(32769).read_to_end(&mut bytes)?;
+        let mut reader=std::io::BufReader::new(socket.try_clone()?);
+        let mut bytes=Vec::new();
+        std::io::BufRead::read_until(&mut (&mut reader).take(32769),b'\n',&mut bytes)?;
         if bytes.len() > 32768 { return Err("oversized Check owner request".into()); }
         let request: Request = serde_json::from_slice(&bytes)?;
-        if request.version != 1 || !request.root.is_absolute()
+        if !matches!(request.version,1|2) || !request.root.is_absolute()
             || request.root.canonicalize()? != request.root {
             return Err("invalid installed Check owner request".into());
         }
         let hash = blake3::Hash::from_hex(&request.provider_blake3)?;
         if hash.to_hex().as_str() != request.provider_blake3 {
             return Err("Check provider pin must be canonical BLAKE3".into());
+        }
+        if request.version==2 {
+            let actual=blake3::Hasher::new().update_reader(&provider)?.finalize();
+            if actual!=hash{return Err("canonical evaluator differs from its declared image".into())}
+            socket.set_read_timeout(None)?;
+            let mut socket=socket;
+            tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(
+                super::canonical_check_owner::run(&request.root,request.target.as_deref(),&request.profile,
+                    *hash.as_bytes(),&mut reader,&mut socket))?;
+            return Ok(ExitCode::SUCCESS);
         }
         let node = |label: &[u8]| NodeId(*blake3::hash(label).as_bytes());
         let epoch = MainFlowSemanticEpoch {
