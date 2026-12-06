@@ -7228,16 +7228,18 @@ fn distinct_symbolic_formals_feed_independent_imports_without_merging_their_doma
             i16(i16) advance = fn(value) { value + 1 };
             proof provider_claim for advance(entry) -> (out)
                 where (entry <= 100) ensures (out == core.old(entry) + 1) {}
+            i16(i16) retain = fn(value) { value };
+            proof unchanged for retain(entry) -> (out) ensures (out == core.old(entry)) {}
         %%end"#);
         let source = r#"%%start
             provider = namespace dep "main.w";
             i16(i16,i16) select = fn(a,b) {
                 i16 first = provider.advance(a);
-                i16 second = provider.advance(b);
+                i16 second = provider.retain(b);
                 if (first < second) { first } else { second }
             };
             proof consumer_claim for select(x,y) -> (out)
-                where (x <= 8 && y <= 10) ensures (out <= 9) {}
+                where (x >= 0 && x <= 8 && y >= 0 && y <= 10) ensures (out <= 9) {}
         %%end"#;
         project.package("", layout, "dev", "[dependencies.dep]\npath=\"dep\"", source);
         for flags in [&["--declared-package"][..], &["--declared-package", "--all-errors"]] {
