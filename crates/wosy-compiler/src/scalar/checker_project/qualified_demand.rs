@@ -409,7 +409,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                 };
                 let (active, directives, returned, failure) =
                     super::super::checker_flow::collect_imported_root_entry_relationship(
-                        job.body, &job.function.body, expected, job.case.filter, &mut imports, job.conditional_return,
+                        job.body, &job.function.body, 0, job.case.relation()?, expected, job.case.filter, &mut imports, job.conditional_return,
                     ).ok_or(ProjectCheck::Unsupported)?;
                 if active || !directives.is_empty() { return Err(ProjectCheck::Unsupported); }
                 if let Some(failure) = failure {
@@ -572,13 +572,13 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                 },
             })).collect();
             let checked = match case.bound {
-                MainFlowProofBound::Entry(0) => Some(&identity),
-                MainFlowProofBound::EntryAffine { slot: 0, transform } => Some(transform.as_ref()),
+                MainFlowProofBound::Entry(slot) => Some((slot, &identity)),
+                MainFlowProofBound::EntryAffine { slot, transform } => Some((slot, transform.as_ref())),
                 _ => None,
             };
-            let (active, directives, returned, failure) = if let Some(expected) = checked {
+            let (active, directives, returned, failure) = if let Some((entry, expected)) = checked {
                 super::super::checker_flow::collect_imported_root_entry_relationship(
-                    body, &function.body, expected, case.filter, &mut imports, conditional,
+                    body, &function.body, entry, case.relation()?, expected, case.filter, &mut imports, conditional,
                 )
             } else {
                 super::super::checker_flow::collect_imported_root_literal_proof(

@@ -969,7 +969,7 @@ fn paired_witness_extrema_and_sparse_collision_match_small_point_oracle() {
 #[derive(Clone, Copy)]
 enum OrderedReturnedGoal<'a> {
     Literal(IntegerRelation, &'a BigInt),
-    Entry(&'a IntegerAffineTransform),
+    Entry(usize, IntegerRelation, &'a IntegerAffineTransform),
     Quantified(QuantifiedIntegerReturn<'a>),
 }
 
@@ -1028,29 +1028,29 @@ impl<'a, const TOTAL: bool> ScopedAuthoredReturn<'a> for OrderedRootLiteralProof
         if observed.1.is_some() {
             return Some(());
         }
-        if let OrderedReturnedGoal::Entry(expected) = self.goal {
+        if let OrderedReturnedGoal::Entry(entry, relation, expected) = self.goal {
             let axis = axis?;
             let work = &mut *self.imported_relation_work?.borrow_mut();
-            let [input] = roots.axes.get(..roots.parameters)? else { return None; };
+            let input = roots.axes.get(..roots.parameters)?.get(entry)?;
             let (minimum, maximum) = super::typecheck::integer_bounds(input.1)?;
             for row in &path.0 {
-                let domain = row.entry_domain(0);
+                let domain = row.entry_domain(entry);
                 charge_call_work(work, row.len().saturating_add(domain.interval_count()).saturating_add(1))?;
                 expected.fits(domain, &minimum, &maximum)?;
                 let actual_transform;
-                let actual = if row.entry_alias(0, axis) {
+                let actual = if row.entry_alias(entry, axis) {
                     AxisProofValue::Identity
                 } else if let Some(constant) = row.get(axis)?.singleton_value() {
                     AxisProofValue::Literal(constant)
                 } else {
-                    actual_transform = row.entry_affine(0, axis)?;
+                    actual_transform = row.entry_affine(entry, axis)?;
                     AxisProofValue::Affine(&actual_transform)
                 };
                 observed.0 = true;
-                if let Some((violated, returned)) = rejected_entry_relationship(domain, actual, expected, work)? {
+                if let Some((violated, returned)) = rejected_entry_relation(domain, actual, relation, expected, work)? {
                     let witness = violated.extremes()?.0;
                     observed.1 = Some(SymbolicLiteralFailure::from_row(
-                        slot, roots, row, None, Cow::Owned(returned), Some((0, witness)),
+                        slot, roots, row, None, Cow::Owned(returned), Some((entry, witness)),
                     ));
                     break;
                 }
@@ -4835,14 +4835,15 @@ pub(super) fn collect_imported_root_literal_proof<'a>(
 
 #[cfg(feature = "internal-checker")]
 pub(super) fn collect_imported_root_entry_relationship<'a>(
-    calls: &'a FunctionCallSites, body: &'a super::ScalarBlock, expected: &IntegerAffineTransform,
+    calls: &'a FunctionCallSites, body: &'a super::ScalarBlock,
+    entry: usize, relation: IntegerRelation, expected: &IntegerAffineTransform,
     entry_filter: &[CheckerPredicate], imports: &mut [Option<ImportedLocal<'a>>],
     qualified_conditional_return: bool,
 ) -> Option<(bool, Vec<IntegerCheckFailure<'a>>, bool, Option<SymbolicLiteralFailure<'a>>)> {
-    let [input] = calls.boundary.parameters.as_slice() else { return None; };
+    let input = calls.boundary.parameters.get(entry)?;
     if imports.is_empty() || &input.ty != integer_tail_type(calls)? { return None; }
     collect_ordered_root_literal_proof_with_imports::<true>(
-        calls, body, OrderedReturnedGoal::Entry(expected), None, Some(entry_filter), imports, qualified_conditional_return,
+        calls, body, OrderedReturnedGoal::Entry(entry, relation, expected), None, Some(entry_filter), imports, qualified_conditional_return,
     )
 }
 
@@ -4901,7 +4902,7 @@ fn collect_ordered_root_literal_proof_with_imports<'a, const TOTAL: bool>(
                 | ImportedVerifiedReturn::UnaryPartitions(_), ..
         });
         let binding = &calls.structure.checker_integer_call_locals.get(&(calls.structure.root, last.position))?.binding;
-        (Some(binding), (relational || matches!(goal, OrderedReturnedGoal::Entry(_))).then(|| std::cell::RefCell::new(0)))
+        (Some(binding), (relational || matches!(goal, OrderedReturnedGoal::Entry(..))).then(|| std::cell::RefCell::new(0)))
     };
     let observed = std::cell::RefCell::new((false, None));
     let mut failures = Vec::new();
@@ -5725,28 +5726,63 @@ enum AxisProofValue<'a> {
 fn rejected_entry_relationship(
     input: &Rc<IntegerSet>, actual: AxisProofValue<'_>, expected: &IntegerAffineTransform, work: &mut usize,
 ) -> Option<Option<(Rc<IntegerSet>, BigInt)>> {
+    rejected_entry_relation(input, actual, IntegerRelation::from_operator(&BinaryOperator::Equal)?, expected, work)
+}
+
+#[cfg(feature = "internal-checker")]
+fn rejected_entry_relation(
+    input: &Rc<IntegerSet>, actual: AxisProofValue<'_>, asserted: IntegerRelation,
+    expected: &IntegerAffineTransform, work: &mut usize,
+) -> Option<Option<(Rc<IntegerSet>, BigInt)>> {
+    use std::cmp::Ordering::{Greater, Less};
     charge_call_work(work, input.interval_count().saturating_mul(3).saturating_add(5))?;
-    let unequal = IntegerRelation::from_operator(&BinaryOperator::NotEqual)?;
+    let rejected_relation = asserted.complement();
     let rejected = if let AxisProofValue::Literal(value) = actual {
-        let (relation, cut) = expected.pull_back_cut(unequal, value);
+        // actual R expected(input) iff expected(input) reverse(R) actual.
+        let (relation, cut) = expected.pull_back_cut(rejected_relation.reversed(), value);
         Rc::new(input.keep_relation(relation, &cut))
     } else {
+        // Apply the inverse of the expected map to both sides. Now the
+        // right side is the original input, with order reversed only when
+        // the expected map has negative slope.
         let inverse = expected.inverse();
         let relative = if let AxisProofValue::Affine(actual) = actual { inverse.compose(actual) } else { inverse };
-        if relative.identity_everywhere() { return Some(None); }
-        if let Some(fixed) = relative.integral_reflection_fixed_point() {
-            Rc::new(input.keep_relation(unequal, &fixed))
-        } else {
+        let relation = if expected.reflected { rejected_relation.reversed() } else { rejected_relation };
+        if !relative.reflected {
+            if !relation.accepts(relative.offset.cmp(&BigInt::default())) { return Some(None); }
             Rc::clone(input)
+        } else {
+            // (-entry + c) R entry is 2*entry reverse(R) c. For odd c,
+            // equality is impossible and the comparison changes between
+            // floor(c/2) and the next integer, including negative c.
+            let relation = relation.reversed();
+            let mut bound = &relative.offset / 2u8;
+            let relation = if (&relative.offset % 2u8).bits() == 0 {
+                relation
+            } else {
+                if relative.offset.sign() == num_bigint::Sign::Minus { bound -= 1u8; }
+                match (relation.accepts(Less), relation.accepts(Greater)) {
+                    (true, true) => return make_entry_refutation(input, actual),
+                    (false, false) => return Some(None),
+                    (true, false) => IntegerRelation::from_operator(&BinaryOperator::LessEqual)?,
+                    (false, true) => IntegerRelation::from_operator(&BinaryOperator::Greater)?,
+                }
+            };
+            Rc::new(input.keep_relation(relation, &bound))
         }
     };
-    let Some((first, _)) = rejected.extremes() else { return Some(None); };
+    make_entry_refutation(&rejected, actual)
+}
+
+#[cfg(feature = "internal-checker")]
+fn make_entry_refutation(input: &Rc<IntegerSet>, actual: AxisProofValue<'_>) -> Option<Option<(Rc<IntegerSet>, BigInt)>> {
+    let Some((first, _)) = input.extremes() else { return Some(None); };
     let value = match actual {
         AxisProofValue::Literal(value) => value.clone(),
         AxisProofValue::Identity => first.clone(),
         AxisProofValue::Affine(transform) => transform.apply_point(first),
     };
-    Some(Some((rejected, value)))
+    Some(Some((Rc::clone(input), value)))
 }
 
 #[cfg(feature = "internal-checker")]
