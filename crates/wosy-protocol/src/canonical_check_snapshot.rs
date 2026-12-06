@@ -13,8 +13,11 @@ pub fn canonical_check_modules(
     if count == 0 || count != texts.len() || graph.initialization_order.len() != count {
         return Err("canonical graph and text coverage differ");
     }
-    let order: HashSet<_> = graph.initialization_order.iter().copied().collect();
-    if order.len() != count || order.iter().any(|id| id.0 >= count) { return Err("invalid initialization order"); }
+    // The current private protocol carries the canonical entry-first order implicitly.
+    // Do not substitute that order if the loader actually returned a different one.
+    if !graph.initialization_order.iter().map(|id| id.0).eq(0..count) {
+        return Err("provider wire cannot represent the selected initialization order");
+    }
     let selected_package = graph.nodes[0].source.clone();
     let mut seen = HashSet::new();
     graph.nodes.into_iter().zip(texts).enumerate().map(|(i,(node,text))| {
