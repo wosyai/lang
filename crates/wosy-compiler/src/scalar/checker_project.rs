@@ -581,13 +581,14 @@ fn run_prepared_ordered_check_with_effects<E: OrderedRunEvidence>(
     prepared: &PreparedCheckerProject, scope: ScalarCheckerScope, startup_count: usize,
     policy: OrderedReachPolicy, evidence: E, effects: OrderedFailures,
 ) -> Result<PreparedOrderedRun<E>, ProjectCheck> {
-    run_prepared_ordered_check_profiles::<E, false, false>(prepared, scope, startup_count, policy, evidence, effects)
+    run_prepared_ordered_check_profiles::<E, false, false>(prepared, scope, startup_count, policy, evidence, effects, None)
 }
 
 #[cfg(feature = "internal-checker")]
 fn run_prepared_ordered_check_profiles<E: OrderedRunEvidence, const PASSIVE_MIXED_STARTUP: bool, const FIXED_INDEX_OBSERVATION: bool>(
     prepared: &PreparedCheckerProject, scope: ScalarCheckerScope, startup_count: usize,
     policy: OrderedReachPolicy, evidence: E, mut effects: OrderedFailures,
+    mut checkpoint: Option<&mut MainFlowStartupExchange<'_>>,
 ) -> Result<PreparedOrderedRun<E>, ProjectCheck> {
     let (project, _) = prepared.parts();
     let (root, ordinals) = package_startup_order(project, &project.modules[..startup_count])?;
@@ -608,7 +609,14 @@ fn run_prepared_ordered_check_profiles<E: OrderedRunEvidence, const PASSIVE_MIXE
     {
         prove_typed_local_roots(prepared, &mut authored_roots)?
     } else { Vec::new() };
-    let (initialization, mut evidence) = if PASSIVE_MIXED_STARTUP {
+    let restored = checkpoint.as_deref_mut().and_then(|exchange|
+        exchange.restore(project, root, startup_count, &ordinals));
+    let (initialization, mut evidence) = if let Some((initialization, output_work, passive_work, contextual_work)) = restored {
+        effects.startup_output_work = output_work;
+        effects.passive_literal_work = passive_work;
+        effects.contextual_call_work = contextual_work;
+        (initialization, evidence)
+    } else if PASSIVE_MIXED_STARTUP {
         if !matches!(policy, OrderedReachPolicy::Closed) { return Err(ProjectCheck::Unsupported); }
         // Evaluate using precisely the ordinary contextual startup profile.
         // The tap records facts only after a canonical returning call.
@@ -616,14 +624,22 @@ fn run_prepared_ordered_check_profiles<E: OrderedRunEvidence, const PASSIVE_MIXE
             prepared, root, ordinals, ProofFreeOrderedEvidence, Some(&mut effects),
         )?;
         (initialization, evidence)
-    } else { match policy {
-        OrderedReachPolicy::Legacy => check_package_initialization_observing_with_policy::<_, true, false>(
-            prepared, root, ordinals, evidence, Some(&mut effects),
-        ),
-        OrderedReachPolicy::Closed => check_package_initialization_observing_with_policy::<_, true, true>(
-            prepared, root, ordinals, evidence, Some(&mut effects),
-        ),
-    }? };
+    } else {
+        #[cfg(test)]
+        if checkpoint.is_some() { MAIN_FLOW_CHECKPOINT_WALKS.with(|walks| walks.set(walks.get()+1)); }
+        let completed = match policy {
+            OrderedReachPolicy::Legacy => check_package_initialization_observing_with_policy::<_, true, false>(
+                prepared, root, ordinals, evidence, Some(&mut effects),
+            ),
+            OrderedReachPolicy::Closed => check_package_initialization_observing_with_policy::<_, true, true>(
+                prepared, root, ordinals, evidence, Some(&mut effects),
+            ),
+        }?;
+        if let Some(exchange) = checkpoint {
+            exchange.capture(project, root, startup_count, &completed.0, &effects);
+        }
+        completed
+    };
     let finished_all_initialization = FIXED_INDEX_OBSERVATION
         && initialization.visits.iter().all(|visit| *visit == InitializationVisit::Completed);
     for contextual in effects.contextual_proofs.entries.values_mut() {
@@ -9460,7 +9476,7 @@ mod prepared {
         // publishes from partial initialization or a nonpassing Check.
         let run = run_prepared_ordered_check_profiles::<_, false, true>(
             prepared, ScalarCheckerScope::CurrentPackage, prepared.project.modules.len(),
-            OrderedReachPolicy::Legacy, (), OrderedFailures::default(),
+            OrderedReachPolicy::Legacy, (), OrderedFailures::default(), None,
         );
         let finished = run.as_ref().is_ok_and(|run| run.finished_all_initialization);
         let outcome = terminal_ordered_outcome(run.map(|run| (run.active, run.directives)));
@@ -14461,6 +14477,11 @@ fn run_closed_without_named_proofs(
     prepared: &PreparedCheckerProject, scope: ScalarCheckerScope, startup_count: usize,
 ) -> Result<MainFlowProofReceipt, ProjectCheck> {
     let run = run_prepared_ordered_check(prepared, scope, startup_count, OrderedReachPolicy::Closed, ProofFreeOrderedEvidence)?;
+    plain_ordered_receipt(run)
+}
+
+#[cfg(feature = "internal-checker")]
+fn plain_ordered_receipt(run: PreparedOrderedRun<ProofFreeOrderedEvidence>) -> Result<MainFlowProofReceipt, ProjectCheck> {
     Ok(MainFlowProofReceipt {
         mixed_context_after_scalar: None,
         active: run.active, directives: run.directives, diagnostics: Vec::new(), contextual_diagnostic: None, additional_contextual_diagnostics: Vec::new(), pointer_effect_diagnostic: None, aggregate_diagnostics: Vec::new(),
@@ -14608,7 +14629,7 @@ fn run_mixed_scalar_contextual(
         events: Vec::new(), work: 0,
     });
     let mut report = run_prepared_ordered_check_profiles::<_, true, false>(
-        &prepared.prepared, scope, startup_count, OrderedReachPolicy::Closed, NamedOrderedEvidence { observed }, effects,
+        &prepared.prepared, scope, startup_count, OrderedReachPolicy::Closed, NamedOrderedEvidence { observed }, effects, None,
     )?;
     complete_contextual_effects(&mut report, scope, false)?;
     // The configured-root extraction defers B0003 only for actual
@@ -14948,6 +14969,28 @@ impl PreparedScalarOrderedCheck {
             owner.mark_selected_dispatch(root, requested, opaque_builder).map_err(configured_ordered_error)?;
         }
         Ok(self)
+    }
+
+    /// The ordinary, unbounded MainFlow check with optional authenticated
+    /// startup reuse. No authored cap is imposed. A checkpoint never makes
+    /// a verdict: the same incumbent finalizer still runs. The caller must
+    /// supply a key binding the exact sources, target, compiler, and options.
+    pub fn run_main_flow_with_startup_checkpoint(
+        self, key: [u8; 32], cached: Option<&[u8]>,
+    ) -> Result<(MainFlowProofReceipt, Option<Vec<u8>>, bool), ScalarOrderedCheckerOutcome> {
+        if self.scope != ScalarCheckerScope::MainFlowOnly {
+            return self.run().map(|receipt| (receipt, None, false));
+        }
+        let PreparedConfiguredCheck::Plain { owner, startup_count } = self.owner else {
+            return run_configured_ordered_check::<true>(self.owner, self.scope)
+                .map(|receipt| (receipt, None, false)).map_err(configured_ordered_error);
+        };
+        let mut exchange = MainFlowStartupExchange { key, cached, captured: None, reused: false };
+        let run = run_prepared_ordered_check_profiles::<_, false, false>(
+            &owner, self.scope, startup_count, OrderedReachPolicy::Closed,
+            ProofFreeOrderedEvidence, OrderedFailures::default(), Some(&mut exchange),
+        ).and_then(plain_ordered_receipt).map_err(configured_ordered_error)?;
+        Ok((run, exchange.captured, exchange.reused))
     }
 
     /// Executes the single checked owner captured by preparation.
@@ -17109,6 +17152,87 @@ enum AuthoredContinuationState<'a> {
 }
 
 #[cfg(feature = "internal-checker")]
+fn checkpoint_work_counters(effects: &OrderedFailures) -> Option<(usize, usize, usize)> {
+    let OrderedFailures { records, startup_search, payloads, has_authored_state,
+        has_selected_code, startup_output_work, passive_literal_work, contextual_call_work,
+        contextual_proofs, mixed_startup, mixed_proof_order, snapshot_records,
+        linked_checked_origins, entry_evidence } = effects;
+        if !records.is_empty() || startup_search.is_some() || !matches!(payloads, OrderedFailurePayloads::Empty)
+            || *has_authored_state || *has_selected_code || !contextual_proofs.entries.is_empty()
+            || !contextual_proofs.refutations.is_empty() || mixed_startup.is_some() || mixed_proof_order.is_some()
+            || !snapshot_records.is_empty() || !linked_checked_origins.is_empty() || entry_evidence.is_some()
+        { return None; }
+    Some((*startup_output_work, *passive_literal_work, *contextual_call_work))
+}
+
+#[cfg(all(test, feature = "internal-checker"))]
+thread_local! {
+    static MAIN_FLOW_CHECKPOINT_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "internal-checker")]
+struct MainFlowStartupExchange<'a> {
+    key: [u8; 32],
+    cached: Option<&'a [u8]>,
+    captured: Option<Vec<u8>>,
+    reused: bool,
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MainFlowStartupCheckpoint {
+    key: [u8; 32],
+    version: u8,
+    root: SourceIdentity,
+    modules: Vec<(SourceIdentity, ScalarTargetLayout)>,
+    reached: Vec<PreparedCallable>,
+    had_obligations: bool,
+    work: (usize, usize, usize),
+}
+
+#[cfg(feature = "internal-checker")]
+impl MainFlowStartupExchange<'_> {
+    fn restore<'a>(&mut self, project: &'a ScalarProject, root: &SourceIdentity, count: usize,
+        ordinals: &HashMap<&'a SourceIdentity, usize>) -> Option<(CheckedInitialization<'a>, usize, usize, usize)> {
+        let state: MainFlowStartupCheckpoint = serde_json::from_slice(self.cached?).ok()?;
+        if state.key != self.key || state.version != 1 || state.root != *root
+            || state.modules.len() != project.modules.len()
+            || state.modules.iter().zip(&project.modules).any(|((identity, layout), module)|
+                *identity != module.source || *layout != module.target_layout)
+            || state.reached.windows(2).any(|pair| pair[0] >= pair[1])
+            || state.reached.iter().any(|&(module, item)|
+                module >= count || !matches!(project.modules[module].items.get(item), Some(ScalarItem::Function(_))))
+        { return None; }
+        self.reused = true;
+        Some((CheckedInitialization {
+            visits: (0..project.modules.len()).map(|index|
+                if index < count { InitializationVisit::Completed } else { InitializationVisit::Unseen }
+            ).collect(),
+            ordinals: ordinals.clone(), reached: state.reached.into_iter().collect(),
+            had_obligations: state.had_obligations, projected_storage: Default::default(),
+            completed_arrays: Default::default(),
+        }, state.work.0, state.work.1, state.work.2))
+    }
+
+    fn capture(&mut self, project: &ScalarProject, root: &SourceIdentity, count: usize,
+        initialization: &CheckedInitialization<'_>, effects: &OrderedFailures) {
+        let CheckedInitialization { visits, reached, ordinals: _, had_obligations, projected_storage, completed_arrays } = initialization;
+        if visits.len() != project.modules.len() || visits.iter().enumerate().any(|(index, visit)|
+            *visit != if index < count { InitializationVisit::Completed } else { InitializationVisit::Unseen })
+            || *projected_storage != Default::default() || !completed_arrays.is_empty()
+        { return; }
+        let Some(work) = checkpoint_work_counters(effects) else { return; };
+        let mut reached: Vec<_> = reached.iter().copied().collect();
+        reached.sort_unstable();
+        self.captured = serde_json::to_vec(&MainFlowStartupCheckpoint {
+            key: self.key, version: 1, root: root.clone(), reached, had_obligations: *had_obligations, work,
+            modules: project.modules.iter().map(|module| (module.source.clone(), module.target_layout)).collect(),
+        }).ok();
+    }
+}
+
+#[cfg(feature = "internal-checker")]
 const ORDINARY_STARTUP_CHECKPOINT_SCHEMA: u8 = 1;
 
 #[cfg(feature = "internal-checker")]
@@ -17148,23 +17272,14 @@ impl StartupAuthoredContinuation<'_> {
                 *visit != if index < *count { InitializationVisit::Completed } else { InitializationVisit::Unseen })
             || *projected_storage != Default::default() || !completed_arrays.is_empty()
         { return None; }
-        let OrderedFailures { records, startup_search, payloads, has_authored_state,
-            has_selected_code, startup_output_work, passive_literal_work, contextual_call_work,
-            contextual_proofs, mixed_startup, mixed_proof_order, snapshot_records,
-            linked_checked_origins, entry_evidence } = effects;
-        if !records.is_empty() || startup_search.is_some() || !matches!(payloads, OrderedFailurePayloads::Empty)
-            || *has_authored_state || *has_selected_code || !contextual_proofs.entries.is_empty()
-            || !contextual_proofs.refutations.is_empty() || mixed_startup.is_some() || mixed_proof_order.is_some()
-            || !snapshot_records.is_empty() || !linked_checked_origins.is_empty() || entry_evidence.is_some()
-        { return None; }
+        let (output_work, passive_work, contextual_work) = checkpoint_work_counters(effects)?;
         let mut reached: Vec<_> = reached.iter().copied().collect();
         reached.sort_unstable();
         serde_json::to_vec(&OrdinaryStartupCheckpoint {
             schema: ORDINARY_STARTUP_CHECKPOINT_SCHEMA, key, cap: cap.get(), root: root.clone(),
             modules: project.modules.iter().map(|module| module.source.clone()).collect(),
             reached, had_obligations: *had_obligations, search_work: search.checkpoint_work(root, cap)?,
-            output_work: *startup_output_work, passive_work: *passive_literal_work,
-            contextual_work: *contextual_call_work,
+            output_work, passive_work, contextual_work,
         }).ok()
     }
 
@@ -27542,6 +27657,41 @@ i32(i32) transform=fn(x) { x };
             assert_eq!(resumed, uninterrupted);
             assert_eq!(resumed.0.iter().map(|record| record.stdout()).collect::<Vec<_>>(),
                 vec![b"startup".as_slice(), b"dormant".as_slice()]);
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn unbounded_main_flow_restores_incumbent_startup_only_from_exact_key() {
+        let app = source("src/main.w", "durable-unbounded");
+        let program = r#"%%start
+            core.require(true, { .stdout = "startup"; .stderr = ""; .code = 11; .files = []; });
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let prepare = |text: &str| prepare_loaded_scalar_ordered_local_proof_contexts(
+                vec![(declarations(&app, text), Vec::new())], [], vec![app.clone()],
+                ScalarPreparationInputs { target_layout }, ScalarCheckerScope::MainFlowOnly, Vec::new(),
+            ).unwrap();
+            let expected = prepare(program).run().unwrap();
+            let key = [14; 32];
+            let before = MAIN_FLOW_CHECKPOINT_WALKS.with(|walks| walks.get());
+            let (cold, checkpoint, hit) = prepare(program).run_main_flow_with_startup_checkpoint(key, None).unwrap();
+            assert!(!hit);
+            let checkpoint = checkpoint.unwrap();
+            assert!(cold.active && expected.active);
+            assert_eq!(cold.directives, expected.directives);
+            assert_eq!(MAIN_FLOW_CHECKPOINT_WALKS.with(|walks| walks.get()), before + 1);
+            let (warm, next, hit) = prepare(program).run_main_flow_with_startup_checkpoint(key, Some(&checkpoint)).unwrap();
+            assert!(hit && next.is_none() && warm.active);
+            assert_eq!(warm.directives, expected.directives);
+            assert_eq!(MAIN_FLOW_CHECKPOINT_WALKS.with(|walks| walks.get()), before + 1);
+            let edited = program.replace("require(true", "require(false");
+            let expected_edit = prepare(&edited).run().unwrap();
+            let (after_edit, next, hit) = prepare(&edited).run_main_flow_with_startup_checkpoint([15;32], Some(&checkpoint)).unwrap();
+            assert!(!hit && next.is_none());
+            assert_eq!(after_edit.directives, expected_edit.directives);
+            assert_eq!(after_edit.directives.len(), 1);
+            assert_eq!(MAIN_FLOW_CHECKPOINT_WALKS.with(|walks| walks.get()), before + 2);
         }
     }
 
