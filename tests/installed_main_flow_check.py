@@ -1,4 +1,6 @@
-"""Public CLI smoke test for a staged release (does not prove cache hits)."""
+"""Public staged release acceptance (custody and output; see internal reuse test)."""
+import fcntl
+import os
 import subprocess
 import sys
 import tempfile
@@ -62,8 +64,18 @@ def main(path):
             fixture(warm, "true")
             fixture(cold, "false")
             a = check(binary, warm, profile)
+            assert a[0] == 0, (profile, a)
+            store = warm / ".wosy" / "incremental-daemon"
+            assert store.is_dir(), f"{profile}: installed Check did not open the local custody store"
+            owner = os.open(store.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                busy = check(binary, warm, profile)
+                assert busy[0] != 0 and not busy[1] and b"already reserved" in busy[2], (profile, busy)
+            finally:
+                os.close(owner)
             b = check(binary, warm, profile)
-            assert a == b and a[0] == 0, (profile, a, b)
+            assert a == b, (profile, a, b)
             (warm / "library.w").write_text(LEAF.replace("ALLOWED", "false"), encoding="utf-8")
             c = check(binary, warm, profile)
             fresh = check(binary, cold, profile)

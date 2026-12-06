@@ -4,6 +4,7 @@ The installed Dev3 CLI is the sole public owner of `wosy check`. Its
 existing flags define the request; Dev6 must not add another command,
 another parser on the production path, or a project setting. Only the
 existing `wosy check [TARGET] --profile PROFILE --main-flow-only --all-errors`
+(without `--dependencies`)
 request uses this custody path. Package/capped modes remain distinct
 requests, not fallbacks for failures in that path.
 
@@ -46,7 +47,9 @@ Dev3-owned public CLI and its bound provider using the actual release
 mechanism. The checkout does not acquire that authority by creating an
 alternative installer. The public smoke test is
 `python3 tests/installed_main_flow_check.py /absolute/path/to/staged/wosy`.
-It checks observable A/B/C/cold output from an unrelated fixture directory;
+It checks observable A/B/C/cold output from an unrelated fixture directory,
+and holds the actual project custody lock to verify the installed command
+fails without dispatching an uncached checker;
 for actual custody/skip evidence pair it with the release integration's
 origin assertion. The pin mismatch is exercised separately at the real
 provider seam by `official_provider_rejects_wrong_image_pin`.
