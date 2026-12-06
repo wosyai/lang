@@ -515,6 +515,47 @@ if __name__ == "__main__":
     """))
     cases.extend(sibling_field_cases())
     cases.extend([
+        ("recursive branch repairs a partially moved record before transfer", """
+            Holder input = { .cell = { .value = 3; }; .other = 9; };
+            u8 count = 1;
+            if (flag) { count = 3; };
+            Holder result = revise(count, input);
+            Cell selected = result.cell;
+            selected.value + result.other
+        """, (15, 13), """
+            Holder(u8, Holder) revise = fn(count, item) {
+                if (count == 0) {
+                    item
+                } else {
+                    Cell taken = item.cell;
+                    *u8 sibling = &item.other;
+                    u8 before = *sibling;
+                    item.cell = { .value = taken.value + 1; };
+                    if (before != 9) { core.system_panic(); };
+                    revise(count - 1, item)
+                }
+            };
+        """),
+        ("loan to a caller-local value survives a recursive callee", """
+            u8 depth = 1;
+            if (flag) { depth = 3; };
+            accumulate(depth)
+        """, (14, 5), """
+            u8(u8) accumulate = fn(depth) {
+                if (depth == 0) {
+                    1
+                } else {
+                    Cell local = { .value = depth; };
+                    *u8 observer = &local.value;
+                    u8 deeper = accumulate(depth - 1);
+                    u8 previous = *observer;
+                    local.value = depth + 2;
+                    deeper + previous + local.value
+                }
+            };
+        """),
+    ])
+    cases.extend([
         ("joined sibling loan is consumed by a read-only call", """
             Pair pair = { .left = 2; .right = 3; };
             *u8 active = null;
