@@ -244,6 +244,29 @@ fn target<'ctx>(
     target_pointer(state, symbol, parameters, outputs)
 }
 
+// A scalar callback is a value: copy the selected definition now, not a
+// reference to the mutable variable that selected it. Use the resolved
+// declaration, so shadowing does not accidentally select another binding.
+fn scalar_slot_value<'ctx>(
+    context: &'ctx Context, state: &EmitState<'ctx, '_>, expression: &ScalarExpression,
+    parameters: &[ScalarType], outputs: &crate::ScalarOutputSequence,
+) -> Result<PointerValue<'ctx>, String> {
+    if let Some(span) = state.body_call_nodes.and_then(|nodes| nodes.lexical_expression_declaration(expression)) {
+        if let Some(slot) = state.local_callable_slots.get(&(span.start, span.end)) {
+            if slot.generated.is_some() || slot.tree || slot.checked_owner
+                || !parameters.iter().all(scalar) || slot.parameters != parameters
+                || slot.outputs.outputs.len() != 1 || outputs.outputs.len() != 1
+                || slot.outputs.outputs[0].ty != outputs.outputs[0].ty
+            {
+                return Err("local callable copy requires the same scalar function type".into());
+            }
+            return Ok(state.builder.build_load(context.ptr_type(AddressSpace::default()), slot.storage,
+                "copied_callable").map_err(builder_error)?.into_pointer_value());
+        }
+    }
+    target(state, expression, parameters, outputs, true)
+}
+
 fn target_pointer<'ctx>(
     state: &EmitState<'ctx, '_>, symbol: &str,
     parameters: &[ScalarType], outputs: &crate::ScalarOutputSequence,
@@ -363,7 +386,7 @@ pub(super) fn binding_value<'ctx, 'module>(
         return Ok(Some(EmitValue::Basic(value)));
     }
     if tree.is_some() || checked.is_some() { return Err("owning inline target requires its exact fixed table".into()); }
-    Ok(Some(EmitValue::Basic(target(state, &binding.value, parameters, outputs, true)?.into())))
+    Ok(Some(EmitValue::Basic(scalar_slot_value(context, state, &binding.value, parameters, outputs)?.into())))
 }
 
 pub(super) fn store_binding<'ctx>(
@@ -472,7 +495,7 @@ pub(super) fn replace<'ctx, 'module>(
         return Err("local callable replacement requires one lexical destination".into());
     }
     if slot.tree || slot.checked_owner { return Err("owning callable snapshot cannot be rebound".into()); }
-    let pointer = target(state, expression, &slot.parameters, &slot.outputs, true)?;
+    let pointer = scalar_slot_value(context, state, expression, &slot.parameters, &slot.outputs)?;
     state.builder.build_store(slot.storage, pointer).map_err(builder_error)?;
     Ok(Some(EmitValue::Unit))
 }
