@@ -7414,3 +7414,42 @@ fn repeated_import_argument_preserves_one_symbol_on_both_provider_formals() {
         }
     }
 }
+
+#[test]
+fn independent_import_arguments_preserve_each_of_three_formals_across_branches() {
+    for layout in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        let provider = r#"%%start
+            i16(i16,i16,i16) choose = fn(a,b,c) { if (a > 0) { if (b > 0) { c } else { 5 } } else { 7 } };
+            proof provider_claim for choose(a,b,c) -> (out)
+                where (a > 0 && b > 0 && c <= 4) ensures (out == core.old(c)) {}
+        %%end"#;
+        let source = r#"%%start
+            depmod = namespace dep "main.w";
+            i16(i16,i16,i16) wrap = fn(x,y,z) {
+                i16 selected = depmod.choose(x,y,z);
+                selected
+            };
+            proof consumer_claim for wrap(x,y,z) -> (out)
+                where (x > 0 && y > 0 && z <= 4) ensures (out == core.old(z)) {}
+        %%end"#;
+        project.package("dep",layout,"dev","",provider);
+        project.package("",layout,"dev","[dependencies.dep]\npath=\"dep\"",source);
+        for flags in [&["--declared-package"][..], &["--declared-package", "--all-errors"]] {
+            for (program,library,blame) in [
+                (source.to_owned(),provider.to_owned(),None),
+                (source.replace("y > 0","y >= 0"),provider.to_owned(),Some("consumer_claim")),
+                (source.to_owned(),provider.replace("out == core.old(c)", "out == core.old(b)"),Some("provider_claim")),
+            ] {
+                fs::write(project.0.join("src/main.w"),program).unwrap();
+                fs::write(project.0.join("dep/src/main.w"),library).unwrap();
+                let result=project.run(flags);
+                if let Some(blame)=blame {
+                    let diagnostic=String::from_utf8_lossy(&result.stderr);
+                    assert_eq!(result.status.code(),Some(1),"{layout} {flags:?}: {diagnostic}");
+                    assert!(diagnostic.contains(blame) && diagnostic.contains("proof obligation failed"),"{diagnostic}");
+                } else { assert_terminal(&result,0,b"",b""); }
+            }
+        }
+    }
+}
