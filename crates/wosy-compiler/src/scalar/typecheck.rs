@@ -1130,7 +1130,8 @@ fn conditional_arm_types(
             inference,
         );
     }
-    if expected.len() > 1 && block.final_output_values.len() == 1 {
+    if expected.len() > 1 && block.final_output_values.len() == 1
+        && expected.iter().all(|out| is_integer_type(&out.ty) || is_float_type(&out.ty) || matches!(out.ty, ScalarType::Bool)) {
         let (expression, value) = block.final_expressions().next().expect("single final expression");
         if matches!(expression, ScalarExpression::Call { .. }) {
             return typing.validate_sole_final_call(
@@ -3180,7 +3181,7 @@ fn is_integer_literal_operand(expression: &ScalarExpression) -> bool {
     }
 }
 
-fn infer_bitwise_operands(
+fn infer_integer_operands(
     left: &ScalarExpression,
     right: &ScalarExpression,
     mut check: impl FnMut(&ScalarExpression, Option<&ScalarType>) -> ScalarType,
@@ -3715,6 +3716,9 @@ fn check_expression_type_in_module(
                     inference,
                 );
             }
+            let (left_type, right_type) = if is_float_arithmetic_operator(operator) && (is_integer_literal_operand(left) || is_integer_literal_operand(right)) {
+                infer_integer_operands(left, right, |operand, expected| expression_type_in_module_expected(operand, expected, scope, visible_names, folded_names, module, modules, diagnostics, unsafe_context, overloads, inference))
+            } else {
             let left_type = expression_type_in_module(
                 left,
                 scope,
@@ -3762,6 +3766,8 @@ fn check_expression_type_in_module(
                     overloads,
                     inference,
                 )
+            };
+                (left_type, right_type)
             };
             if is_error_type(&left_type) || is_error_type(&right_type) {
                 return ScalarType::Error;
@@ -4876,7 +4882,7 @@ fn check_expression_type_in_module_expected(
         }
         let bool_context = ScalarType::Bool;
         let (left_type, right_type) = if bitwise && arithmetic_context.is_none() {
-            infer_bitwise_operands(left, right, |operand, expected| {
+            infer_integer_operands(left, right, |operand, expected| {
                 expression_type_in_module_expected(
                     operand, expected, scope, visible_names, folded_names, module, modules,
                     diagnostics, unsafe_context, overloads, inference,
@@ -8317,8 +8323,8 @@ fn check_expression_type(
                     inference,
                 );
             }
-            let (left_type, right_type) = if is_homogeneous_bitwise(operator) {
-                infer_bitwise_operands(left, right, |operand, expected| {
+            let (left_type, right_type) = if is_homogeneous_bitwise(operator) || (is_float_arithmetic_operator(operator) && (is_integer_literal_operand(left) || is_integer_literal_operand(right))) {
+                infer_integer_operands(left, right, |operand, expected| {
                     if let Some(expected) = expected {
                         expression_type_expected(
                             operand, expected, scope, visible_names, folded_names, program,
