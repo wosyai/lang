@@ -6217,6 +6217,20 @@ fn preserves_contextual_records_and_concrete_i64_in_scalar_calls() {
 }
 
 #[test]
+fn rejects_wrong_scalar_forwarded_outputs_and_mixed_concrete_widths() {
+    let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    for (code, program) in [
+        ("B0004", "i32() only = fn { 7 }; (i32, f64)(bool) choose = fn(flag) { if (flag) { only() } else { 4, 1.5 } };"),
+        ("B0003", "bool(i64,i32) different = fn(a,b) { (a+b) == a };"),
+    ] {
+        let parsed = parse_source(source.clone(), format!("%%start\n{program}\n%%end"), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let single = derive_scalar_program_with_layout(&parsed.result, ScalarTargetLayout::NATIVE64);
+        assert!(single.diagnostics.iter().any(|d| d.code == code), "{:?}", single.diagnostics);
+    }
+}
+
+#[test]
 fn emits_canonical_tail_conditionals_in_both_routes_and_targets() {
     let source = SourceIdentity::new(
         "project".into(),

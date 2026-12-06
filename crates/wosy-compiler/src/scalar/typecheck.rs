@@ -728,6 +728,9 @@ impl TailConditionalTyping<'_> {
                 }
             }
         }
+        if diagnostics.len() != diagnostics_before_call {
+            return vec![ScalarType::Error; outputs.outputs.len()];
+        }
         actual_outputs.outputs.iter().map(|output| output.ty.clone()).collect()
     }
 
@@ -1131,7 +1134,7 @@ fn conditional_arm_types(
         );
     }
     if expected.len() > 1 && block.final_output_values.len() == 1
-        && expected.iter().all(|out| is_integer_type(&out.ty) || is_float_type(&out.ty) || matches!(out.ty, ScalarType::Bool)) {
+        && expected.iter().all(|out| is_integer_type(&out.ty) || is_float_type(&out.ty) || matches!(out.ty, ScalarType::Bool | ScalarType::Char)) {
         let (expression, value) = block.final_expressions().next().expect("single final expression");
         if matches!(expression, ScalarExpression::Call { .. }) {
             return typing.validate_sole_final_call(
