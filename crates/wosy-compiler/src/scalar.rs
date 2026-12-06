@@ -1015,7 +1015,6 @@ enum ScalarTypeIdentity {
 #[derive(Clone, Debug, PartialEq)]
 struct ScalarBlockIdentity {
     items: Vec<ScalarBlockItemIdentity>,
-    expressions: Vec<ScalarExpressionIdentity>,
     final_output_values: Vec<(usize, ScalarTypeIdentity, ScalarExpressionIdentity)>,
     unsafe_context: bool,
 }
@@ -1237,11 +1236,6 @@ fn scalar_block_identity(block: &ScalarBlock) -> ScalarBlockIdentity {
                         .collect(),
                 ),
             })
-            .collect(),
-        expressions: block
-            .expressions
-            .iter()
-            .map(scalar_expression_identity)
             .collect(),
         final_output_values: block
             .final_output_values
@@ -1916,7 +1910,6 @@ pub enum ScalarExternModule {
 pub struct ScalarBlock {
     pub items: Vec<ScalarBlockItem>,
     pub terminated_items: Vec<bool>,
-    pub expressions: Vec<ScalarExpression>,
     pub final_output_values: Vec<ScalarOutputValue>,
     pub span: ByteSpan,
     pub unsafe_context: bool,
@@ -1939,6 +1932,14 @@ enum ScalarBlockItemRole<'a> {
 }
 
 impl ScalarBlock {
+    #[cfg(test)]
+    fn expression_items(&self) -> impl Iterator<Item = &ScalarExpression> {
+        self.items.iter().filter_map(|item| match item {
+            ScalarBlockItem::Expression(expression) => Some(expression),
+            _ => None,
+        })
+    }
+
     pub(crate) fn final_expressions(
         &self,
     ) -> impl Iterator<Item = (&ScalarExpression, &ScalarOutputValue)> {
@@ -3757,7 +3758,6 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
         body: ScalarBlock {
             items: Vec::new(),
             terminated_items: Vec::new(),
-            expressions: Vec::new(),
             final_output_values: Vec::new(),
             span: wosy_syntax::byte_span(node),
             unsafe_context: false,
@@ -4228,17 +4228,9 @@ fn derive_block_with_context(node: &CstNode, unsafe_context: bool) -> ScalarBloc
             .map(|output| ScalarBlockItem::Expression(output.value.clone())),
     );
     terminated_items.extend(final_output_values.iter().map(|_| false));
-    let expressions = items
-        .iter()
-        .filter_map(|item| match item {
-            ScalarBlockItem::Expression(expression) => Some(expression.clone()),
-            _ => None,
-        })
-        .collect();
     ScalarBlock {
         items,
         terminated_items,
-        expressions,
         final_output_values,
         span: wosy_syntax::byte_span(node),
         unsafe_context,
