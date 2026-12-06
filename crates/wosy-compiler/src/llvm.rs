@@ -3317,7 +3317,7 @@ fn emit_project_block_at<'ctx, 'module>(
                 emit_project_expression(context, state, expression, module, modules)?;
             }
             ScalarBlockItem::Assignment(assignment) => {
-                emit_project_assignment(context, state, assignment, module, modules)?;
+                emit_project_assignment(context, state, assignment, module, modules, false)?;
             }
         }
     }
@@ -4023,6 +4023,7 @@ fn emit_assignment<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     assignment: &ScalarAssignment,
+    capture_result: bool,
 ) -> Result<EmitValue<'ctx>, String> {
     let expected = assignment
         .targets
@@ -4045,6 +4046,26 @@ fn emit_assignment<'ctx, 'module>(
         .zip(&values)
         .map(|(target, value)| retain_assignment_destination(context, state, target, &value.ty, None))
         .collect::<Result<Vec<_>, String>>()?;
+    let mut saved = Vec::new();
+    if capture_result {
+        for (staged, destination) in values.iter().zip(&destinations) {
+            let value = match destination {
+                AssignmentDestination::Unit => EmitValue::Unit,
+                AssignmentDestination::Existing(pointer) => {
+                    if matches!(staged.ty, ScalarType::Struct(_) | ScalarType::Array { .. }) {
+                        let snapshot = entry_storage_alloca(context, state, &staged.ty, "assignment_previous")?;
+                        store_value(context, state, snapshot, &staged.ty, EmitValue::Basic((*pointer).into()))?;
+                        EmitValue::Basic(snapshot.into())
+                    } else {
+                        let ty = memory::basic_type(context, &staged.ty, state.target_layout)?;
+                        EmitValue::Basic(state.builder.build_load(ty, *pointer, "assignment_previous").map_err(builder_error)?)
+                    }
+                }
+                AssignmentDestination::NewStorage { .. } => continue,
+            };
+            saved.push((staged.ty.clone(), value));
+        }
+    }
     let mut previous = assignment
         .targets
         .iter()
@@ -4103,7 +4124,13 @@ fn emit_assignment<'ctx, 'module>(
         store_value(context, state, destination, &ty, value)?;
         aggregate_transfer::enroll_scalar_descriptor(state, target, expression, position, &ty, call_flag)?;
     }
-    Ok(EmitValue::Unit)
+    if saved.len() < 2 {
+        return Ok(saved.pop().map_or(EmitValue::Unit, |(_, value)| value));
+    }
+    let (outputs, values): (Vec<_>, Vec<_>) = saved.into_iter().map(|(ty, value)| {
+        (crate::ScalarOutput { ty, span: assignment.span }, value)
+    }).unzip();
+    memory::build_aggregate(context, state, &crate::ScalarOutputSequence { outputs, span: assignment.span }, values)
 }
 fn emit_project_assignment<'ctx, 'module>(
     context: &'ctx Context,
@@ -4111,6 +4138,7 @@ fn emit_project_assignment<'ctx, 'module>(
     assignment: &ScalarAssignment,
     module: &ScalarModule,
     modules: &[&ScalarModule],
+    capture_result: bool,
 ) -> Result<EmitValue<'ctx>, String> {
     let names = state.project_names.expect("project emission names");
     let scope = names.for_module(module);
@@ -4160,6 +4188,26 @@ fn emit_project_assignment<'ctx, 'module>(
             }
         })
         .collect::<Result<Vec<_>, String>>()?;
+    let mut saved = Vec::new();
+    if capture_result {
+        for (staged, destination) in values.iter().zip(&destinations) {
+            let value = match destination {
+                AssignmentDestination::Unit => EmitValue::Unit,
+                AssignmentDestination::Existing(pointer) => {
+                    if matches!(staged.ty, ScalarType::Struct(_) | ScalarType::Array { .. }) {
+                        let snapshot = entry_storage_alloca(context, state, &staged.ty, "assignment_previous")?;
+                        store_value(context, state, snapshot, &staged.ty, EmitValue::Basic((*pointer).into()))?;
+                        EmitValue::Basic(snapshot.into())
+                    } else {
+                        let ty = memory::basic_type(context, &staged.ty, state.target_layout)?;
+                        EmitValue::Basic(state.builder.build_load(ty, *pointer, "assignment_previous").map_err(builder_error)?)
+                    }
+                }
+                AssignmentDestination::NewStorage { .. } => continue,
+            };
+            saved.push((staged.ty.clone(), value));
+        }
+    }
     let mut previous = assignment
         .targets
         .iter()
@@ -4218,7 +4266,13 @@ fn emit_project_assignment<'ctx, 'module>(
         store_value(context, state, destination, &ty, value)?;
         aggregate_transfer::enroll_scalar_descriptor(state, target, expression, position, &ty, call_flag)?;
     }
-    Ok(EmitValue::Unit)
+    if saved.len() < 2 {
+        return Ok(saved.pop().map_or(EmitValue::Unit, |(_, value)| value));
+    }
+    let (outputs, values): (Vec<_>, Vec<_>) = saved.into_iter().map(|(ty, value)| {
+        (crate::ScalarOutput { ty, span: assignment.span }, value)
+    }).unzip();
+    memory::build_aggregate(context, state, &crate::ScalarOutputSequence { outputs, span: assignment.span }, values)
 }
 
 fn transition_joined_checked_assignment<'ctx, 'module>(
@@ -4869,7 +4923,7 @@ fn emit_block_item<'ctx, 'module>(
             Ok(EmitValue::Unit)
         }
         ScalarBlockItem::Expression(expression) => emit_expression(context, state, expression),
-        ScalarBlockItem::Assignment(assignment) => emit_assignment(context, state, assignment),
+        ScalarBlockItem::Assignment(assignment) => emit_assignment(context, state, assignment, false),
     }
 }
 
@@ -4921,7 +4975,7 @@ fn emit_project_block_item<'ctx, 'module>(
             emit_project_expression(context, state, expression, module, modules)
         }
         ScalarBlockItem::Assignment(assignment) => {
-            emit_project_assignment(context, state, assignment, module, modules)
+            emit_project_assignment(context, state, assignment, module, modules, false)
         }
     }
 }

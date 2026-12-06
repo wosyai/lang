@@ -392,6 +392,7 @@ fn scalar_call_result_in_module(outputs: &ScalarOutputSequence) -> ScalarType {
 
 pub(super) fn expression_span(expression: &ScalarExpression) -> ByteSpan {
     match expression {
+        ScalarExpression::Assignment(assignment) => assignment.span,
         ScalarExpression::Name { span, .. }
         | ScalarExpression::Integer { span, .. }
         | ScalarExpression::InvalidInteger { span, .. }
@@ -3417,6 +3418,16 @@ fn check_expression_type_in_module(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
     match expression {
+        ScalarExpression::Assignment(assignment) => {
+            let previous = assignment.targets.first().and_then(|target| match &target.place {
+                ScalarPlace::Name { name, .. } => scope.get(name).cloned(),
+                _ => None,
+            });
+            let mut effects_scope = scope.clone();
+            assignment_type_in_module(assignment, &mut effects_scope, visible_names, folded_names,
+                module, modules, diagnostics, unsafe_context, overloads, inference);
+            previous.unwrap_or(ScalarType::Error)
+        }
         ScalarExpression::ValueField { receiver, name, name_span, span } => {
             if !matches!(receiver.as_ref(), ScalarExpression::Call { .. }) {
                 diagnostics.push(module_diagnostic(module, "B0003", "field value receiver must be a call result", *span));
@@ -6821,6 +6832,11 @@ fn validate_unit_if_position(
     diagnostics: &mut Vec<super::Diagnostic>,
 ) {
     match expression {
+        ScalarExpression::Assignment(assignment) => {
+            for (_, value) in assignment.rhs().evaluations() {
+                validate_unit_if_position(value, false, source, diagnostics);
+            }
+        }
         ScalarExpression::UnitIf {
             condition,
             then_branch,
@@ -7437,6 +7453,14 @@ impl<'tree> StaticUseAnalyzer<'tree> {
 
     fn expression(&mut self, expression: &'tree ScalarExpression) {
         match expression {
+            ScalarExpression::Assignment(assignment) => {
+                for (_, value) in assignment.rhs().evaluations() {
+                    self.expression(value);
+                }
+                for target in &assignment.targets {
+                    self.place(&target.place);
+                }
+            }
             ScalarExpression::Name { name, .. } => self.use_name(name),
             ScalarExpression::Member { receiver, .. } => self.use_name(receiver),
             ScalarExpression::Unary { operand, .. } | ScalarExpression::ValueField { receiver: operand, .. } =>
@@ -8088,6 +8112,16 @@ fn check_expression_type(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
     match expression {
+        ScalarExpression::Assignment(assignment) => {
+            let previous = assignment.targets.first().and_then(|target| match &target.place {
+                ScalarPlace::Name { name, .. } => scope.get(name).cloned(),
+                _ => None,
+            });
+            let mut effects_scope = scope.clone();
+            assignment_type(assignment, &mut effects_scope, visible_names, folded_names,
+                program, diagnostics, unsafe_context, overloads, inference);
+            previous.unwrap_or(ScalarType::Error)
+        }
         ScalarExpression::ValueField { receiver, name, name_span, span } => {
             if !matches!(receiver.as_ref(), ScalarExpression::Call { .. }) {
                 diagnostics.push(diagnostic(program, "B0003", "field value receiver must be a call result", *span));

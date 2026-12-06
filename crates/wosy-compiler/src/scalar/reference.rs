@@ -1188,6 +1188,38 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let parent = OccurrenceParent::Expression(ordinal);
         let calls = self.call_sites;
         match expression {
+            ScalarExpression::Assignment(assignment) => {
+                let unsupported = || self.missing_context(span,
+                    ReferenceAnalysisErrorReason::AssignmentValueOwnershipNotImplemented);
+                let ([target], [rhs]) = (assignment.targets.as_slice(), assignment.values.as_slice()) else {
+                    return Err(unsupported());
+                };
+                let ScalarPlace::Name { name, .. } = &target.place else {
+                    return Err(unsupported());
+                };
+                let id = self.names.get(name).cloned().ok_or_else(unsupported)?;
+                let ty = self.binding_types.get(&id).ok_or_else(unsupported)?;
+                let scalar = |ty: &ScalarType| aggregate::ordinary_value(ty) || matches!(ty, ScalarType::Enum(_));
+                if !scalar(ty) && !matches!(ty, ScalarType::Struct(type_id)
+                    if self.structs.iter().find(|shape| &shape.id == type_id)
+                        .is_some_and(|shape| shape.fields.iter().all(|field| scalar(&field.ty))))
+                {
+                    return Err(unsupported());
+                }
+                let rhs_ordinal = self.expression_ordinal(parent, OccurrenceEdge::AssignmentExpressionRhs(0));
+                self.expression(rhs, scope, rhs_ordinal)?;
+                let rhs_point = self.cursor.expect("assignment expression RHS");
+                self.move_value(rhs, scope, rhs_ordinal)?;
+                self.point(CfgPointKind::Read { binding: id.clone() }, target.span, scope, BTreeSet::new());
+                let target = self.reference_place(&target.place, id, None);
+                self.point(CfgPointKind::Assign {
+                    target,
+                    rhs_point,
+                    previous_origins: BTreeSet::new(),
+                    previous_loans: Vec::new(),
+                }, span, scope, BTreeSet::new());
+                Ok(ReferenceValue::Other)
+            }
             ScalarExpression::If {
                 condition,
                 then_branch,
@@ -6094,6 +6126,8 @@ pub(super) enum OccurrenceEdge {
     AggregateField(usize),
     AggregateElement(usize),
     ExpressionPlace,
+    AssignmentExpressionRhs(usize),
+    AssignmentExpressionDestination(usize),
     PlaceBase,
     PlaceIndex,
     DereferencePointer,
@@ -7242,6 +7276,17 @@ impl StructuralWalker<'_, '_> {
     ) -> Result<(), ReferenceAnalysisError> {
         let parent = OccurrenceParent::Expression(ordinal);
         match expression {
+            ScalarExpression::Assignment(assignment) => {
+                for (output, value) in assignment.rhs().evaluations() {
+                    self.expression_at(value, names, types,
+                        OccurrenceParent::Expression(ordinal), OccurrenceEdge::AssignmentExpressionRhs(output))?;
+                }
+                for (position, target) in assignment.targets.iter().enumerate() {
+                    self.place_at(&target.place, names, types, OccurrenceParent::Expression(ordinal),
+                        OccurrenceEdge::AssignmentExpressionDestination(position), ModuleStorageRole::Replace)?;
+                }
+            }
+
             ScalarExpression::Call { arguments, .. } => {
                 if let Some(signature) = self.occurrence_typing.take_call(expression) {
                     self.checked_call_signatures.insert(ordinal, signature);

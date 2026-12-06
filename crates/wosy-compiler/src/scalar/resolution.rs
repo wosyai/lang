@@ -516,6 +516,39 @@ fn resolve_expression_places(
     owners: &ScalarAssignmentOwners,
 ) {
     match expression {
+        ScalarExpression::Assignment(assignment) => {
+            for target in &mut assignment.targets {
+                resolve_place(
+                    &mut target.place,
+                    scope,
+                    program,
+                    names,
+                    unsafe_context,
+                    overloads,
+                    owners,
+                );
+            }
+            resolve_expression_places(
+                &mut assignment.value,
+                scope,
+                program,
+                names,
+                unsafe_context,
+                overloads,
+                owners,
+            );
+            for value in &mut assignment.values {
+                resolve_expression_places(
+                    value,
+                    scope,
+                    program,
+                    names,
+                    unsafe_context,
+                    overloads,
+                    owners,
+                );
+            }
+        },
         ScalarExpression::RawAddress { place, .. }
         | ScalarExpression::CheckedAddress { place, .. }
         | ScalarExpression::Dereference { place, .. } => resolve_place(
@@ -1406,6 +1439,48 @@ fn resolve_expression_module_places(
     owners: &ScalarAssignmentOwners,
 ) {
     match expression {
+        ScalarExpression::Assignment(assignment) => {
+            for target in &mut assignment.targets {
+                resolve_module_place(
+                    &mut target.place,
+                    scope,
+                    module,
+                    modules,
+                    names,
+                    unsafe_context,
+                    declarations,
+                    current_module,
+                    overloads,
+                    owners,
+                );
+            }
+            resolve_expression_module_places(
+                &mut assignment.value,
+                scope,
+                module,
+                modules,
+                names,
+                unsafe_context,
+                declarations,
+                current_module,
+                overloads,
+                owners,
+            );
+            for value in &mut assignment.values {
+                resolve_expression_module_places(
+                    value,
+                    scope,
+                    module,
+                    modules,
+                    names,
+                    unsafe_context,
+                    declarations,
+                    current_module,
+                    overloads,
+                    owners,
+                );
+            }
+        },
         ScalarExpression::RawAddress { place, .. }
         | ScalarExpression::CheckedAddress { place, .. }
         | ScalarExpression::Dereference { place, .. } => resolve_module_place(

@@ -1090,6 +1090,14 @@ impl<'a> Binder<'a, '_> {
         }
         let parent = Parent::Expression(ordinal);
         match expression {
+            ScalarExpression::Assignment(assignment) => {
+                for (output, value) in assignment.rhs().evaluations() {
+                    self.expression(parent, Edge::AssignmentExpressionRhs(output), value)?;
+                }
+                for (position, target) in assignment.targets.iter().enumerate() {
+                    self.place(parent, Edge::AssignmentExpressionDestination(position), &target.place)?;
+                }
+            }
             ScalarExpression::Call { arguments, .. } => {
                 (self.bind_call)(ordinal, expression)?;
                 for (index, argument) in arguments.iter().enumerate() {

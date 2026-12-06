@@ -694,6 +694,7 @@ pub enum ReferenceAnalysisErrorReason {
     MissingRequiredDereferenceOrigin,
     MoveFromArrayElement,
     MovedPlace,
+    AssignmentValueOwnershipNotImplemented,
 }
 
 impl ReferenceAnalysisErrorReason {
@@ -708,6 +709,7 @@ impl ReferenceAnalysisErrorReason {
             Self::MissingRequiredDereferenceOrigin => "missing required dereference origin",
             Self::MoveFromArrayElement => "array elements cannot be moved individually",
             Self::MovedPlace => "read or move of unavailable place",
+            Self::AssignmentValueOwnershipNotImplemented => "this assignment result still requires ownership-aware capture",
         }
     }
 }
@@ -949,6 +951,7 @@ enum ScalarFieldIdentity {
 
 #[derive(Clone, Debug, PartialEq)]
 enum ScalarExpressionIdentity {
+    Assignment(Vec<ScalarPlaceIdentity>, Vec<ScalarExpressionIdentity>),
     Name(String),
     Member(String, String),
     ValueField(Box<ScalarExpressionIdentity>, String),
@@ -1068,6 +1071,10 @@ fn scalar_place_target_span(place: &ScalarPlace) -> ByteSpan {
 
 fn scalar_expression_identity(expression: &ScalarExpression) -> ScalarExpressionIdentity {
     match expression {
+        ScalarExpression::Assignment(assignment) => ScalarExpressionIdentity::Assignment(
+            assignment.targets.iter().map(|target| scalar_place_identity(&target.place)).collect(),
+            assignment.values.iter().map(scalar_expression_identity).collect(),
+        ),
         ScalarExpression::Name { name, .. } => ScalarExpressionIdentity::Name(name.clone()),
         ScalarExpression::Member { receiver, name, .. } => {
             ScalarExpressionIdentity::Member(receiver.clone(), name.clone())
@@ -1786,6 +1793,7 @@ pub enum UnaryOperator {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ScalarExpression {
+    Assignment(Box<ScalarAssignment>),
     Name {
         name: String,
         span: ByteSpan,
@@ -4650,6 +4658,7 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                 .collect(),
             span: wosy_syntax::byte_span(actual),
         },
+        SyntaxKind::Assignment => ScalarExpression::Assignment(Box::new(derive_assignment(actual))),
         SyntaxKind::Parenthesized => derive_expression(
             &actual.children().next().unwrap_or_else(|| semantic_child_out_of_bounds(0)),
         ),
@@ -4937,6 +4946,7 @@ fn token_span(token: &CstToken) -> ByteSpan {
 
 fn span_of(expression: &ScalarExpression) -> ByteSpan {
     match expression {
+        ScalarExpression::Assignment(assignment) => assignment.span,
         ScalarExpression::Name { span, .. }
         | ScalarExpression::Member { span, .. }
         | ScalarExpression::ValueField { span, .. }

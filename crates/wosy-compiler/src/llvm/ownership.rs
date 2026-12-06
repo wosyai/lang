@@ -925,6 +925,11 @@ fn extend_return_bindings_from_expression(
     expression: &ScalarExpression,
 ) {
     match expression {
+        ScalarExpression::Assignment(assignment) => {
+            for value in &assignment.values {
+                extend_return_bindings_from_expression(bindings, value);
+            }
+        }
         ScalarExpression::Block(block) => bindings.extend(return_bindings(block)),
         ScalarExpression::If {
             then_branch,
@@ -965,6 +970,9 @@ fn escaped_runtime_array_owners(
     visited: &mut BTreeSet<String>,
 ) -> BTreeSet<String> {
     match expression {
+        ScalarExpression::Assignment(assignment) => assignment.targets.iter()
+            .flat_map(|target| escaped_runtime_array_owners_in_place(&target.place, bindings, visited))
+            .collect(),
         ScalarExpression::Name { name, .. } => {
             if !visited.insert(name.clone()) {
                 return BTreeSet::new();

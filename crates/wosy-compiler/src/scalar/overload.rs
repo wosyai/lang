@@ -438,6 +438,13 @@ fn record_expression_overload_selection(
     overloads: &BTreeMap<String, &ScalarOverloadHeader>,
 ) {
     match expression {
+        ScalarExpression::Assignment(assignment) => {
+            record_expression_overload_selection(&mut assignment.value, expected, scope, overloads);
+            for (position, value) in assignment.values.iter_mut().enumerate() {
+                let expected = assignment.targets.get(position).and_then(|target| scope.get(&target.target));
+                record_expression_overload_selection(value, expected, scope, overloads);
+            }
+        }
         ScalarExpression::Call {
             receiver,
             name,
