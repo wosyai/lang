@@ -2905,7 +2905,7 @@ fn record_observed_initializer_call(
         let occurrence=wosy_syntax::SourceSpan::new(source.clone(),span);
         let mut trace=trace.borrow_mut();
         trace.append(failure_search::PathStep::Call(occurrence.clone())).ok_or(ProjectCheck::Unsupported)?;
-        if let Some(history)=history {
+        if let Some(history)=history.filter(|receipt| !receipt.root.is_empty()) {
             trace.append(failure_search::PathStep::ObservedPrefix(Rc::new(history)))
                 .ok_or(ProjectCheck::Unsupported)?;
         }
