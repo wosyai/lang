@@ -16059,8 +16059,9 @@ fn closed_exact_integer_self_history(calls: &ProjectCallSiteResults, body: &Func
 
 #[cfg(feature = "internal-checker")]
 fn closed_startup_scalar_history(body: &FunctionCallSites) -> bool {
+    let bool_result = matches!(body.boundary.results.as_slice(), [output] if output.ty == ScalarType::Bool);
     body.checker_closed_calling_frame() && body.contextual_formal().is_none()
-        && (body.boundary.parameters.len()<=2 || body.boundary.results.first().is_some_and(|result| result.ty == ScalarType::Bool)
+        && (body.boundary.parameters.len()<=2 || bool_result
             || body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty)))
         && body.boundary.parameters.iter().all(|parameter| parameter.ty == ScalarType::Bool || is_integer_type(&parameter.ty))
         && matches!(body.boundary.results.as_slice(), [result] if result.ty == ScalarType::Bool || is_integer_type(&result.ty))
@@ -16070,7 +16071,7 @@ fn closed_startup_scalar_history(body: &FunctionCallSites) -> bool {
         // Boolean formals lower to ordinary typed predicates, rather than
         // the older literal/integer predicate table. Both identify only the
         // same authenticated directive and never evaluate a hypothetical call.
-        && witness_history_directives(body, body.boundary.results.first().is_some_and(|result| result.ty == ScalarType::Bool))
+        && witness_history_directives_mode(body, bool_result, bool_result)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -16100,14 +16101,27 @@ fn literal_history_directives(body: &FunctionCallSites) -> bool {
 
 #[cfg(feature = "internal-checker")]
 fn witness_history_directives(body: &FunctionCallSites, compound: bool) -> bool {
+    witness_history_directives_mode(body, compound, false)
+}
+
+#[cfg(feature = "internal-checker")]
+fn witness_history_directives_mode(body: &FunctionCallSites, compound: bool, bool_formal: bool) -> bool {
     use super::checker_directive::{CheckerStateSelection, CheckerStateType};
+    use super::reference::CheckerOrdinaryBoolean;
+    let authenticated_boolean_formal = |tree: &CheckerOrdinaryBoolean| {
+        let CheckerOrdinaryBoolean::Binding(binding) = tree else { return false; };
+        bool_formal && body.boundary.checker_parameter_bindings.as_deref().is_some_and(|bindings|
+            bindings.iter().zip(&body.boundary.parameters).any(|(entry, formal)|
+                binding == entry && formal.ty == ScalarType::Bool))
+    };
     body.structure.checker_directives.iter().all(|(site, directive)| matches!(directive.operation,
         CheckerOperation::Require | CheckerOperation::Narrow)
         && (matches!(directive.predicate, Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))
             || (compound && (body.structure.checker_ordinary_booleans.get(site).is_some_and(|tree|
                     super::checker_flow::call_free_history_boolean(tree)
                     || (directive.operation == CheckerOperation::Require
-                        && super::checker_flow::single_lexical_requirement(tree).is_some()))
+                        && (super::checker_flow::single_lexical_requirement(tree).is_some()
+                            || authenticated_boolean_formal(tree))))
                 || (directive.operation == CheckerOperation::Require
                     && body.structure.checker_ordinary_integer_comparisons.contains_key(site)))))
         && !directive.output.has_module_values
