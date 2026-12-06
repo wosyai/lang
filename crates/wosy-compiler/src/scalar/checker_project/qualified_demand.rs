@@ -533,6 +533,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                         IntegerIntersection::Empty => continue,
                     };
                     let goal = match claim.bound {
+                        MainFlowProofBound::Literal(bound) => PartitionedProofGoal::Literal(claim.relation()?, bound),
                         MainFlowProofBound::Entry(0) => PartitionedProofGoal::EntryEquality(0),
                         MainFlowProofBound::EntryAffine { slot: 0, transform } =>
                             PartitionedProofGoal::EntryAffineEquality { slot: 0, transform },

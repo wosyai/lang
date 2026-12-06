@@ -7079,3 +7079,28 @@ fn imported_affine_chain_preserves_the_original_entry_and_authenticates_each_pro
         }
     }
 }
+
+#[test]
+fn proved_imported_literal_bound_cannot_replace_a_distinct_return_value() {
+    for layout in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("dep", layout, "dev", "", r#"%%start
+            u8(u8) sample = fn(value) { value + 1 };
+            proof bounded for sample(entry) -> (out)
+                where (entry <= 5) ensures (out <= 6) {}
+        %%end"#);
+        project.package("", layout, "dev", "[dependencies.dep]\npath=\"dep\"", r#"%%start
+            provider = namespace dep "main.w";
+            u8(u8) result = fn(value) { u8 actual = provider.sample(value); actual };
+            proof actual_relation for result(entry) -> (out)
+                where (entry <= 5) ensures (out == core.old(entry) + 1) {}
+            proof wrong_constant for result(entry) -> (out) where (entry == 2) ensures (out == 6) {}
+        %%end"#);
+        let outcome = project.run(&["--declared-package", "--all-errors"]);
+        let diagnostic = String::from_utf8_lossy(&outcome.stderr);
+        assert_eq!(outcome.status.code(), Some(1), "{layout}: {diagnostic}");
+        assert_eq!(diagnostic.matches("proof obligation failed").count(), 1, "{diagnostic}");
+        assert!(diagnostic.contains("proof wrong_constant") && diagnostic.contains("symbolic call can return 3")
+            && !diagnostic.contains("proof bounded") && !diagnostic.contains("proof actual_relation"), "{diagnostic}");
+    }
+}

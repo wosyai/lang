@@ -13349,8 +13349,10 @@ impl<'a> MainFlowProofObserver<'a> {
         if scope != ScalarCheckerScope::CurrentPackage { return Ok(()); }
         self.qualified_catalog = true;
         if plan.target.0 >= startup_count || plan.proof_source != &plan.typed.target.source
-            || !matches!(&plan.typed.goal, TypedProofGoal::Literal { operator: BinaryOperator::Equal, .. }
+            || !(matches!(&plan.typed.goal, TypedProofGoal::Literal { operator: BinaryOperator::Equal, .. }
                 | TypedProofGoal::EntryComparison { slot: 0, .. } | TypedProofGoal::EntryAffine { slot: 0, .. })
+                || ((plan.proof_source.package != root.package || plan.proof_source.project != root.project)
+                    && import_entry_catalog_plan(plan)))
         {
             return Ok(());
         }
@@ -14755,9 +14757,10 @@ impl PreparedProofModule {
 #[cfg(feature = "internal-checker")]
 fn import_entry_catalog_plan(plan: &PlannedModuleProof<'_>) -> bool {
     plan.has_no_authored_steps() && plan.typed.measure.is_none() && plan.proof_source == &plan.typed.target.source
-        && matches!(&plan.typed.goal, TypedProofGoal::EntryComparison { relation, slot: 0 }
-            | TypedProofGoal::EntryAffine { relation, slot: 0, .. }
-            if Some(*relation) == IntegerRelation::from_operator(&BinaryOperator::Equal))
+        && (matches!(&plan.typed.goal, TypedProofGoal::Literal { .. })
+            || matches!(&plan.typed.goal, TypedProofGoal::EntryComparison { relation, slot: 0 }
+                | TypedProofGoal::EntryAffine { relation, slot: 0, .. }
+                if Some(*relation) == IntegerRelation::from_operator(&BinaryOperator::Equal)))
         && matches!(plan.typed.body.boundary.parameters.as_slice(), [input]
             if &input.ty == plan.typed.result_type && is_integer_type(&input.ty))
         && plan.typed.body.checker_pure_calling_frame()
