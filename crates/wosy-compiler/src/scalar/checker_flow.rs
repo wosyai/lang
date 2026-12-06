@@ -2665,6 +2665,8 @@ struct IntegerRoots<'a> {
     #[cfg(feature = "internal-checker")]
     allow_ordinary_integer_locals: bool,
     #[cfg(feature = "internal-checker")]
+    allow_symbolic_history_locals: bool,
+    #[cfg(feature = "internal-checker")]
     allow_ordinary_affine_overwrites: bool,
     #[cfg(feature = "internal-checker")]
     exact_returning_local_writes: bool,
@@ -11645,12 +11647,21 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         }
                     });
                 #[cfg(feature = "internal-checker")]
+                let history_affine_local = roots.allow_symbolic_history_locals
+                    && structure.checker_ordinary_scalar_locals.get(&(block, item.position)).is_some_and(|origin| {
+                        use super::reference::CheckerOrdinaryScalarLocalKind as Local;
+                        matches!(binding.receivers(), [receiver] if is_integer_type(&receiver.ty))
+                            && matches!(&origin.kind, Local::Copy | Local::Arithmetic {
+                                operator: BinaryOperator::Add | BinaryOperator::Subtract, ..
+                            })
+                    });
+                #[cfg(feature = "internal-checker")]
                 let ordinary_bool_comparison = roots.ordinary_comparison_work.is_some()
                     && structure.checker_ordinary_scalar_locals.get(&(block, item.position)).is_some_and(|origin|
                         matches!(&origin.kind, super::reference::CheckerOrdinaryScalarLocalKind::BoolComparison(_)));
                 #[cfg(feature = "internal-checker")]
                 if roots.allow_ordinary_integer_locals || exact_imported_match || history_match
-                    || history_snapshot_read || history_exact_integer || ordinary_bool_comparison {
+                    || history_snapshot_read || history_exact_integer || history_affine_local || ordinary_bool_comparison {
                     if let Some(origin) = structure.checker_ordinary_scalar_locals.get(&(block, item.position)) {
                         let [receiver] = binding.receivers() else { return None; };
                         let BindingInitialization::Outputs(outputs) = &binding.initialization else { return None; };
