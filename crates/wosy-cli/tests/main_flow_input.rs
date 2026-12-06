@@ -2771,7 +2771,7 @@ fn official_provider_three_processes() {
         fs::write(root.join("main.w"), main).unwrap();
         fs::write(root.join("library.w"), leaf(true)).unwrap();
         let mut processes = std::collections::BTreeSet::new();
-        let mut run = || {
+        let mut run = |root: &Path| {
             let child = std::process::Command::new(&exe)
                 .args(["--ignored", "--exact", "official_provider_child", "--nocapture"])
                 .env("WOSY_CHECK_OWNER_ROOT", root)
@@ -2785,13 +2785,19 @@ fn official_provider_three_processes() {
             assert!(result.status.success(), "{result:?}");
             String::from_utf8(result.stdout).unwrap()
         };
-        let a = run();
+        let a = run(root);
         assert!(a.contains("status: 0, origin: Derived"), "{a}");
-        let b = run();
+        let b = run(root);
         assert!(b.contains("status: 0, origin: Resumed"), "{b}");
         fs::write(root.join("library.w"), leaf(false)).unwrap();
-        let c = run();
+        let c = run(root);
         assert!(c.contains("status: 19, origin: Derived") && c.contains("output=changed"), "{c}");
+        let fresh = project();
+        fs::write(fresh.0.join("main.w"), main).unwrap();
+        fs::write(fresh.0.join("library.w"), leaf(false)).unwrap();
+        let cold = run(&fresh.0);
+        let receipt = |s: String| s.lines().find(|l| l.contains("; output=")).unwrap().to_owned();
+        assert_eq!(receipt(c), receipt(cold), "edited warm project differs from independent cold project");
         assert_eq!(fs::read_to_string(root.join("main.w")).unwrap(), main);
     }
 }
