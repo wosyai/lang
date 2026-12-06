@@ -413,6 +413,43 @@ mod tests {
     }
 
     #[test]
+    fn provider_consumes_the_original_qualified_startup_require() {
+        let original = "%%start\nlib = namespace app \"library.w\";\nlib.check_value(7);\n%%end\n";
+        let leaf = |gate| format!("%%start\nunit(i8) check_value = fn(entry) {{\ncore.require(entry == {gate}, {{ .stdout = \"changed\"; .stderr = \"\"; .code = 19; .files = []; }});\n}};\n%%end\n");
+        let prefix = original.find("lib = namespace").unwrap() as u32;
+        let end = original.find(";").unwrap() as u32;
+        let root_source = SourceIdentity::new("project".into(), "app".into(), "src/main.w".into(),
+            blake3::hash(original.as_bytes()).to_hex().to_string());
+        let (_, root) = wosy_compiler::parse_configured_root_proof_source(root_source, original.into(), &[]).ok().unwrap();
+        let span = root.declarations().namespaces().next().unwrap().span;
+        assert_eq!(span.start, prefix);
+        assert!(span.end == end || span.end == end+1);
+        for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let typed = |gate, key, previous| {
+                let child = leaf(gate);
+                let mut request = packet(original, key, previous, layout);
+                let modules = request["modules"].as_array_mut().unwrap();
+                modules[0]["edges"] = serde_json::json!([{ "origin": "app", "path": "library.w",
+                    "binding": "lib", "span": span, "target": 1 }]);
+                modules.push(serde_json::json!({
+                    "source": SourceIdentity::new("project".into(), "app".into(), "library.w".into(),
+                        blake3::hash(child.as_bytes()).to_hex().to_string()),
+                    "text": child, "roles": ([0u8;32].to_vec()), "edges": []
+                }));
+                request
+            };
+            let cold = complete(&input(&typed(7, [1;32], None)));
+            let bytes: Vec<u8> = serde_json::from_value(cold["checkpoint"].clone()).unwrap();
+            let warm = complete(&input(&typed(7, [1;32], Some(bytes.clone()))));
+            assert_eq!(warm["report"], cold["report"]);
+            assert_eq!(warm["consumed_previous"], true);
+            let after = complete(&input(&typed(8, [2;32], Some(bytes))));
+            assert_eq!(after["consumed_previous"], false);
+            assert_eq!(after["report"][1]["Effects"]["deferred"]["stdout"], serde_json::json!(b"changed"));
+        }
+    }
+
+    #[test]
     fn provider_rejects_unsealed_or_trailing_input_before_writing_any_result() {
         let mut bytes = input(&packet("%%start %%end", [1; 32], None, ScalarTargetLayout::NATIVE64));
         let mut output = Vec::new();
