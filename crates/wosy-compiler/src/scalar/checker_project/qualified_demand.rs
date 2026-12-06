@@ -7,7 +7,7 @@ use super::super::checker_flow::charge_call_work;
 pub(super) struct Cache<'proof> {
     verified: SymbolicSummaryIndex<'proof>,
     verdicts: HashMap<PreparedCallable, Verdict>,
-    reported_import_failures: HashSet<(PreparedCallable, ByteSpan, IntegerSet)>,
+    reported_import_failures: HashSet<(PreparedCallable, ByteSpan, Vec<IntegerSet>)>,
     work: usize,
 }
 
@@ -456,8 +456,8 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
         source: &SourceIdentity, effects: &OrderedFailures, runtime: SymbolicProofRuntime<'_>,
     ) -> Result<Option<bool>, ProjectCheck> {
         use super::super::checker_flow::{
-            covers_all_partitioned_call_inputs, exact_unary_result_image, verify_partitioned_call_return,
-            ImportedVerifiedReturn, IntegerAffineTransform, PartitionedProofGoal,
+            covers_all_named_pair_inputs, covers_all_partitioned_call_inputs, exact_unary_result_image,
+            verify_named_pair_return, verify_partitioned_call_return, ImportedVerifiedReturn, IntegerAffineTransform, PartitionedProofGoal,
         };
         use super::super::reference::{CheckerIntegerCallArgument, PlainNameIdentity};
         let group = |id| if self.watched.first.0 == id { Some(&self.watched.first.1) } else { self.watched.other.get(&id) };
@@ -504,73 +504,121 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
             let formal_domains: HashMap<_, _> = formals.iter().zip(domains.into_iter().map(Rc::new)).collect();
             let mut outputs = HashMap::with_capacity(leaves.len());
             let mut returns = Vec::with_capacity(leaves.len());
-            let consumed: HashSet<_> = leaves.iter().filter_map(|&(_, _, origin, ..)| {
-                let [(expression, CheckerIntegerCallArgument::PlainName)] = origin.arguments.as_slice() else { return None; };
-                let PlainNameIdentity::Lexical(binding) = body.prepared_plain_name(*expression)? else { return None; };
-                Some(binding)
-            }).collect();
+            let consumed: HashSet<_> = leaves.iter().flat_map(|&(_, _, origin, ..)| origin.arguments.as_slice())
+                .filter_map(|(expression, argument)| {
+                    if !matches!(argument, CheckerIntegerCallArgument::PlainName) { return None; }
+                    let PlainNameIdentity::Lexical(binding) = body.prepared_plain_name(*expression)? else { return None; };
+                    Some(binding)
+                }).collect();
             for &(provider, position, origin, owner, provider_body, provider_fn, provider_first, provider_rest, result) in &leaves {
-                let [(expression, argument)] = origin.arguments.as_slice() else { return Err(ProjectCheck::Unsupported); };
-                let supplied = match argument {
-                    CheckerIntegerCallArgument::PlainName => match body.prepared_plain_name(*expression) {
-                        Some(PlainNameIdentity::Lexical(input)) =>
-                            Rc::clone(formal_domains.get(input).or_else(|| outputs.get(input)).ok_or(ProjectCheck::Unsupported)?),
+                let mut supplied = Vec::new();
+                let mut distinct_formals = HashSet::new();
+                for (expression, argument) in origin.arguments.as_slice() {
+                    let domain = match argument {
+                        CheckerIntegerCallArgument::PlainName => match body.prepared_plain_name(*expression) {
+                            Some(PlainNameIdentity::Lexical(input)) => {
+                                if origin.arguments.as_slice().len() > 1
+                                    && !(formal_domains.contains_key(input) && distinct_formals.insert(input)) {
+                                    // No Cartesian approximation of two correlated values.
+                                    return Err(ProjectCheck::Unsupported);
+                                }
+                                Rc::clone(formal_domains.get(input).or_else(|| outputs.get(input)).ok_or(ProjectCheck::Unsupported)?)
+                            }
+                            _ => return Err(ProjectCheck::Unsupported),
+                        },
+                        CheckerIntegerCallArgument::Literal(value) => Rc::new(IntegerSet::singleton(value)),
                         _ => return Err(ProjectCheck::Unsupported),
-                    },
-                    CheckerIntegerCallArgument::Literal(value) => Rc::new(IntegerSet::singleton(value)),
+                    };
+                    supplied.push(domain);
+                }
+                let (cursor, pair) = match supplied.as_slice() {
+                    [domain] => {
+                        let mut cursor = ExactCallCursor::projected(provider_body, Rc::clone(domain), &result.ty)
+                            .ok_or(ProjectCheck::Unsupported)?;
+                        cursor.observe_named_affine_partitions(true).ok_or(ProjectCheck::Unsupported)?;
+                        (cursor, None)
+                    }
+                    [first, second] => {
+                        let pair = [first.as_ref().clone(), second.as_ref().clone()];
+                        let cursor = ExactCallCursor::named_pair_root(provider_body, &result.ty, pair.clone(), None)
+                            .ok_or(ProjectCheck::Unsupported)?;
+                        (cursor, Some(pair))
+                    }
                     _ => return Err(ProjectCheck::Unsupported),
                 };
-                let mut cursor = ExactCallCursor::projected(provider_body, Rc::clone(&supplied), &result.ty)
-                    .ok_or(ProjectCheck::Unsupported)?;
-                cursor.observe_named_affine_partitions(true).ok_or(ProjectCheck::Unsupported)?;
                 let mut isolated = OrderedFailures::default();
                 let (actual, active, dependencies) = run_named_partition_cursor::<true>(
-                    provider, provider_body, &owner.source, cursor, &mut isolated, runtime, true, false, false,
+                    provider, provider_body, &owner.source, cursor, &mut isolated, runtime, true, pair.is_some(), false,
                 )?;
-                if active || !dependencies.is_empty() || !isolated.records.is_empty()
-                    || covers_all_partitioned_call_inputs(&actual, &supplied, &mut self.qualified.work) != Some(true)
+                let complete = if let Some(pair) = &pair {
+                    covers_all_named_pair_inputs(&actual, pair, &mut self.qualified.work)
+                } else {
+                    covers_all_partitioned_call_inputs(&actual, &supplied[0], &mut self.qualified.work)
+                };
+                if active || !dependencies.is_empty() || !isolated.records.is_empty() || complete != Some(true)
                 { return Err(ProjectCheck::Unsupported); }
 
                 for claim in std::iter::once(provider_first).chain(provider_rest) {
-                    let accepted = claim.guard.integer_rectangle(provider_body, &mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
-                    let [accepted] = accepted.as_slice() else { return Err(ProjectCheck::Unsupported); };
-                    let domain = match supplied.intersection(accepted) {
-                        IntegerIntersection::Unchanged => std::borrow::Cow::Borrowed(supplied.as_ref()),
-                        IntegerIntersection::Changed(domain) => std::borrow::Cow::Owned(domain),
-                        IntegerIntersection::Empty => continue,
-                    };
+                    let mut domain = claim.guard.integer_rectangle(provider_body, &mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
+                    if domain.len() != supplied.len() { return Err(ProjectCheck::Unsupported); }
+                    for (restricted, passed) in domain.iter_mut().zip(&supplied) {
+                        match restricted.intersection(passed) {
+                            IntegerIntersection::Unchanged => {}
+                            IntegerIntersection::Changed(kept) => *restricted = kept,
+                            IntegerIntersection::Empty => *restricted = IntegerSet::default(),
+                        }
+                    }
+                    if domain.iter().any(IntegerSet::is_empty) { continue; }
                     let goal = match claim.bound {
                         MainFlowProofBound::Literal(bound) => PartitionedProofGoal::Literal(claim.relation()?, bound),
-                        MainFlowProofBound::Entry(0) => PartitionedProofGoal::EntryEquality(0),
-                        MainFlowProofBound::EntryAffine { slot: 0, transform } =>
-                            PartitionedProofGoal::EntryAffineEquality { slot: 0, transform },
+                        MainFlowProofBound::Entry(slot) if claim.relation == IntegerRelation::from_operator(&BinaryOperator::Equal) =>
+                            PartitionedProofGoal::EntryEquality(slot),
+                        MainFlowProofBound::EntryAffine { slot, transform } =>
+                            PartitionedProofGoal::EntryAffineEquality { slot, transform },
                         _ => return Err(ProjectCheck::Unsupported),
                     };
-                    let verdict = verify_partitioned_call_return(provider_body, &actual, &domain, false, goal, Some(&mut self.qualified.work))
-                        .ok_or(ProjectCheck::Unsupported)?;
+                    let verdict = match domain.as_slice() {
+                        [unary] => verify_partitioned_call_return(provider_body, &actual, unary, false, goal, Some(&mut self.qualified.work)),
+                        [_, _] => verify_named_pair_return(provider_body, &actual,
+                            domain.as_slice().try_into().map_err(|_| ProjectCheck::Unsupported)?, goal, &mut self.qualified.work),
+                        _ => return Err(ProjectCheck::Unsupported),
+                    }.ok_or(ProjectCheck::Unsupported)?;
                     if !verdict.applicable { return Err(ProjectCheck::Unsupported); }
                     if let Some(failure) = verdict.failure {
-                        charge_call_work(&mut self.qualified.work, domain.interval_count().saturating_add(1)).ok_or(ProjectCheck::Unsupported)?;
-                        if self.qualified.reported_import_failures.insert((provider, claim.proof, domain.into_owned())) {
+                        let work = domain.iter().fold(1usize, |count, cell| count.saturating_add(cell.interval_count()));
+                        charge_call_work(&mut self.qualified.work, work).ok_or(ProjectCheck::Unsupported)?;
+                        if self.qualified.reported_import_failures.insert((provider, claim.proof, domain)) {
                             self.record(claim, provider_fn, &owner.source, effects.records.len(), failure, None)?;
                         }
                     }
                 }
-                let ActualCallResult::PartitionedInteger(pieces) = actual else { return Err(ProjectCheck::Unsupported); };
                 if consumed.contains(&origin.binding) {
-                    let image = exact_unary_result_image(&pieces, &mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
+                    let image = match &actual {
+                        ActualCallResult::PartitionedInteger(pieces) => exact_unary_result_image(pieces, &mut self.qualified.work),
+                        ActualCallResult::PartitionedIntegerPair(pair) => pair.exact_result_image(&mut self.qualified.work),
+                        _ => None,
+                    }.ok_or(ProjectCheck::Unsupported)?;
                     if image.is_empty() || outputs.insert(&origin.binding, Rc::new(image)).is_some() {
                         return Err(ProjectCheck::Unsupported);
                     }
                 }
-                returns.push((position, pieces, supplied));
+                returns.push((position, actual, supplied));
             }
-            let mut imports: Vec<_> = returns.iter().map(|(position, pieces, supplied)| Some(ImportedLocal {
-                position: *position, guards: Vec::new(), values: ImportedIntegerValues::Shared {
-                    result: ImportedVerifiedReturn::UnaryPartitions(pieces), guards: &[], domain: Some((0, supplied.as_ref())),
-                    meter_rectangle: true, full_ranked_meter: true,
-                },
-            })).collect();
+            let mut imports = Vec::with_capacity(returns.len());
+            for (position, actual, supplied) in &returns {
+                let (result, domain) = match actual {
+                    ActualCallResult::PartitionedInteger(pieces) =>
+                        (ImportedVerifiedReturn::UnaryPartitions(pieces), Some((0, supplied[0].as_ref()))),
+                    ActualCallResult::PartitionedIntegerPair(pair) =>
+                        (ImportedVerifiedReturn::PairPartitions(pair), None),
+                    _ => return Err(ProjectCheck::Unsupported),
+                };
+                imports.push(Some(ImportedLocal {
+                    position: *position, guards: Vec::new(), values: ImportedIntegerValues::Shared {
+                        result, guards: &[], domain, meter_rectangle: true, full_ranked_meter: true,
+                    },
+                }));
+            }
             let checked = match case.bound {
                 MainFlowProofBound::Entry(slot) => Some((slot, &identity)),
                 MainFlowProofBound::EntryAffine { slot, transform } => Some((slot, transform.as_ref())),

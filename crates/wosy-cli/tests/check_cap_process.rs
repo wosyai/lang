@@ -7298,3 +7298,45 @@ fn imported_composition_checks_the_ordering_authored_in_the_terminal_goal() {
         }
     }
 }
+
+#[test]
+fn imported_pair_checks_the_reached_argument_rectangle_and_preserves_its_selected_result() {
+    for layout in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        let provider = r#"%%start
+            i16(i8,i16) select = fn(tag,value) { if (tag > 0) { value } else { 7 } };
+            proof provider_claim for select(tag,value) -> (out)
+                where (tag <= 4 && value <= 3) ensures (out <= 7) {}
+        %%end"#;
+        project.package("dep", layout, "dev", "", provider);
+        let source = r#"%%start
+            depmod = namespace dep "main.w";
+            i16(i8,i16) wrap = fn(tag,input) {
+                i16 result = depmod.select(tag,input);
+                result
+            };
+            proof consumer_claim for wrap(tag,entry) -> (out)
+                where (tag >= 1 && tag <= 4 && entry <= 3) ensures (out == core.old(entry)) {}
+        %%end"#;
+        project.package("", layout, "dev", "[dependencies.dep]\npath=\"dep\"", source);
+        for flags in [&["--declared-package"][..], &["--declared-package", "--all-errors"]] {
+            fs::write(project.0.join("dep/src/main.w"), provider).unwrap();
+            fs::write(project.0.join("src/main.w"), source).unwrap();
+            let passed = project.run(flags);
+            assert_terminal(&passed, 0, b"", b"");
+
+            fs::write(project.0.join("src/main.w"), source.replace("tag >= 1", "tag >= 0")).unwrap();
+            let failed = project.run(flags);
+            let diagnostic = String::from_utf8_lossy(&failed.stderr);
+            assert_eq!(failed.status.code(), Some(1), "{layout} {flags:?}: {diagnostic}");
+            assert!(diagnostic.contains("consumer_claim") && !diagnostic.contains("provider_claim"), "{diagnostic}");
+
+            fs::write(project.0.join("src/main.w"), source).unwrap();
+            fs::write(project.0.join("dep/src/main.w"), provider.replace("out <= 7", "out < 3")).unwrap();
+            let failed = project.run(flags);
+            let diagnostic = String::from_utf8_lossy(&failed.stderr);
+            assert_eq!(failed.status.code(), Some(1), "{layout} {flags:?}: {diagnostic}");
+            assert!(diagnostic.contains("provider_claim") && !diagnostic.contains("consumer_claim"), "{diagnostic}");
+        }
+    }
+}

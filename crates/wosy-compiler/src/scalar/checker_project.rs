@@ -14805,8 +14805,12 @@ fn import_entry_catalog_plan(plan: &PlannedModuleProof<'_>) -> bool {
             || matches!(&plan.typed.goal, TypedProofGoal::EntryComparison { relation, slot: 0 }
                 | TypedProofGoal::EntryAffine { relation, slot: 0, .. }
                 if Some(*relation) == IntegerRelation::from_operator(&BinaryOperator::Equal)))
-        && matches!(plan.typed.body.boundary.parameters.as_slice(), [input]
-            if &input.ty == plan.typed.result_type && is_integer_type(&input.ty))
+        && match plan.typed.body.boundary.parameters.as_slice() {
+            [input] => &input.ty == plan.typed.result_type && is_integer_type(&input.ty),
+            [first, second] => is_integer_type(&first.ty) && is_integer_type(&second.ty)
+                && is_integer_type(plan.typed.result_type) && plan.typed.body.call_occurrences.is_empty(),
+            _ => false,
+        }
         && plan.typed.body.checker_pure_calling_frame()
 }
 

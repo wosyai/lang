@@ -5174,6 +5174,29 @@ pub(super) struct ProjectedIntegerPair {
     pieces: Vec<IntegerPairReturnPartition>,
 }
 
+#[cfg(feature = "internal-checker")]
+impl ProjectedIntegerPair {
+    pub(super) fn exact_result_image(&self, work: &mut usize) -> Option<IntegerSet> {
+        let intervals = self.pieces.iter().try_fold(0usize, |count, piece| {
+            if piece.anchor != 0 { return None; }
+            let selected = match &piece.output {
+                IntegerPairPartitionOutput::Singleton(set) => set,
+                IntegerPairPartitionOutput::InputAlias(axis) | IntegerPairPartitionOutput::InputAffine(axis, _) =>
+                    piece.inputs.get(*axis)?,
+            };
+            count.checked_add(selected.interval_count())
+        })?;
+        let depth = (usize::BITS - intervals.leading_zeros()) as usize;
+        charge_call_work(work, self.pieces.len().saturating_add(intervals.saturating_mul(depth.saturating_add(3))))?;
+        let images = self.pieces.iter().map(|piece| match &piece.output {
+            IntegerPairPartitionOutput::Singleton(set) => set.as_ref().clone(),
+            IntegerPairPartitionOutput::InputAlias(axis) => piece.inputs[*axis].as_ref().clone(),
+            IntegerPairPartitionOutput::InputAffine(axis, transform) => transform.apply(&piece.inputs[*axis], false),
+        }).collect::<Vec<_>>();
+        Some(IntegerSet::union(images.iter()))
+    }
+}
+
 struct IntegerPairReturnPartition {
     #[cfg(feature = "internal-checker")]
     span: super::ByteSpan,
