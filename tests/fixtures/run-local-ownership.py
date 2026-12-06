@@ -515,6 +515,41 @@ if __name__ == "__main__":
     """))
     cases.extend(sibling_field_cases())
     cases.extend([
+        ("shared and exclusive loans of distinct constant array places", """
+            u8[2] slots = [2, 3];
+            *u8 reader = &slots[0];
+            *!u8 writer = &!slots[1];
+            *writer = 7;
+            *reader + *writer
+        """, (9, 9)),
+        ("repair a partial move within a callee before returning its owner", """
+            Holder item = { .cell = { .value = 2; }; .other = 5; };
+            Holder revised = change(flag, item);
+            Cell selected = revised.cell;
+            selected.value + revised.other
+        """, (12, 16), """
+            Holder(bool, Holder) change = fn(flag, item) {
+                Cell old = item.cell;
+                if (flag) { item.cell = { .value = 7; }; }
+                else { item.cell = { .value = 11; }; };
+                old.value;
+                item
+            };
+        """),
+        ("move an ordinary record through recursive arguments and results", """
+            Cell input = { .value = 3; };
+            u8 count = 2;
+            if (flag) { count = 4; };
+            Cell result = add_steps(count, input);
+            result.value
+        """, (7, 5), """
+            Cell(u8, Cell) add_steps = fn(count, item) {
+                if (count == 0) { item } else {
+                    item.value = item.value + 1;
+                    add_steps(count - 1, item)
+                }
+            };
+        """),
         ("callee returns the selected non-Copy record by value", """
             Cell left = { .value = 3; };
             Cell right = { .value = 9; };
