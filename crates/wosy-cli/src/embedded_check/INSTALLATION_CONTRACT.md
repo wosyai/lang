@@ -8,12 +8,17 @@ existing `wosy check [TARGET] --profile PROFILE --main-flow-only --all-errors`
 request uses this custody path. Package/capped modes remain distinct
 requests, not fallbacks for failures in that path.
 
-The owner chooses the provider by release identity. The packager must bind
-one absolute installed companion artifact and its exact BLAKE3 to the
-owner. The wrapper verifies that same open file before execution; PATH,
-working directory, and repository data are not provider selectors. The
-release owner binds semantic policy, result schema, and codec IDs; an
-incompatible release must not consume a prior result. Dev6 owns the
+The packaged Dev3 CLI at `bin/wosy` has the companion BLAKE3 bound at
+build time as `WOSY_INSTALLED_MAIN_FLOW_OWNER_BLAKE3`. It verifies and
+executes the open companion file at `libexec/wosy-main-flow-owner`.
+A private inherited Unix socket carries the selected request and the
+running Dev3 image's BLAKE3. The companion checks the channel peer is its
+parent, derives the provider from that process's executable, and verifies
+it is the installed sibling `bin/wosy`, never a request path. This one-way
+package binding has no mutual binary hash cycle. PATH, working directory,
+and repository data are not executable selectors. The companion fixes the
+semantic policy, result schema, and codec IDs; the verified running image
+is part of the compatibility epoch. Dev6 owns the
 SurrealKV record and resumes only exact authored input. Dev3 owns checker
 semantics. An invalid/unavailable provider is an error, not a second
 dispatch to an uncached checker.
@@ -42,7 +47,8 @@ CLI dispatch.
 
 This source tree has no release/installer pipeline. Its documented install
 boundary is an existing `wosy` on PATH (Getting Started); Cargo declares
-one `wosy-cli` binary named `wosy`. The release maintainer must stage the
+the public `wosy-cli` binary `wosy` and the private companion
+`wosy-main-flow-owner` (supported on Linux). The release maintainer must stage the
 Dev3-owned public CLI and its bound provider using the actual release
 mechanism. The checkout does not acquire that authority by creating an
 alternative installer. The public smoke test is
