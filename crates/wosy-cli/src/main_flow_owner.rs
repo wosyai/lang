@@ -72,6 +72,10 @@ mod linux {
                     *hash.as_bytes(),&mut reader,&mut socket))?;
             return Ok(ExitCode::SUCCESS);
         }
+        // Version 1 has exactly one frame and a half-closed request stream.
+        // The version 2 dialogue above deliberately leaves it open.
+        let mut trailing = [0; 1];
+        if reader.read(&mut trailing)? != 0 { return Err("trailing installed Check owner request".into()); }
         let node = |label: &[u8]| NodeId(*blake3::hash(label).as_bytes());
         let epoch = MainFlowSemanticEpoch {
             checker_image: NodeId(*hash.as_bytes()),
