@@ -6981,3 +6981,31 @@ fn qualified_affine_contract_preserves_the_original_caller_input() {
         }
     }
 }
+
+#[test]
+fn imported_affine_proof_refutation_never_replaces_the_real_value_and_is_reported_once_per_domain() {
+    for layout in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("dep", layout, "dev", "", r#"%%start
+            u8(u8) sample = fn(value) { if (value == 2) { 9 } else { 0 } };
+            proof provider_claim for sample(entry) -> (out)
+                where (entry <= 3) ensures (out == core.old(entry) + 1) {}
+        %%end"#);
+        project.package("", layout, "dev", "[dependencies.dep]\npath=\"dep\"", r#"%%start
+            provider = namespace dep "main.w";
+            u8(u8) result = fn(value) { u8 actual = provider.sample(value); actual };
+            proof observed for result(entry) -> (out) where (entry == 2) ensures (out == 9) {}
+            proof wrong for result(entry) -> (out) where (entry == 2) ensures (out == core.old(entry) + 1) {}
+            proof other_observed for result(entry) -> (out) where (entry == 3) ensures (out == 0) {}
+        %%end"#);
+        let outcome = project.run(&["--declared-package", "--all-errors"]);
+        let diagnostic = String::from_utf8_lossy(&outcome.stderr);
+        assert_eq!(outcome.status.code(), Some(1), "{layout}: {diagnostic}");
+        assert_eq!(diagnostic.matches("proof obligation failed").count(), 3, "{diagnostic}");
+        assert_eq!(diagnostic.matches("proof provider_claim").count(), 2, "{diagnostic}");
+        assert_eq!(diagnostic.matches("proof wrong").count(), 1, "{diagnostic}");
+        assert!(!diagnostic.contains("proof observed") && !diagnostic.contains("proof other_observed"), "{diagnostic}");
+        assert!(diagnostic.contains("value = 2") && diagnostic.contains("value = 3"), "{diagnostic}");
+        assert!(!project.0.join("dep/.wosy/artifacts").exists());
+    }
+}
