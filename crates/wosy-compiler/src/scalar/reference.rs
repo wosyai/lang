@@ -10816,8 +10816,7 @@ impl StructuralWalker<'_, '_> {
                 let site = walk.sites.get(walk.call_occurrences[association].site)?;
                 let ResolvedCallTarget::ModuleCallable { source: owner, declaration_span, concrete: ConcreteCallSelection::Declaration } =
                     &site.target else { return None; };
-                if owner.project != source.project || owner.package != source.package
-                    || !self.structure.checker_direct_targets.contains_key(&call)
+                if !self.structure.checker_direct_targets.contains_key(&call)
                     || !walk.target_resolver.declarations.checker_proof_targets.contains(&(owner, *declaration_span))
                 {
                     return None;
@@ -10830,6 +10829,16 @@ impl StructuralWalker<'_, '_> {
                         _ => None,
                     }
                 }).collect::<Option<Box<[_]>>>()?;
+                if owner.project != source.project || owner.package != source.package {
+                    // A wide imported occurrence can project one proven
+                    // caller axis repeated across all formals. Do not stamp
+                    // independent ranges or borrow same-package rank authority.
+                    let PlainNameFacts::Prepared(identities) = &self.plain_names else { return None; };
+                    let (first, CheckerIntegerCallArgument::PlainName) = sites.first()? else { return None; };
+                    let binding @ PlainNameIdentity::Lexical(_) = identities.get(first)? else { return None; };
+                    if !sites.iter().all(|(ordinal, arg)| matches!(arg, CheckerIntegerCallArgument::PlainName)
+                        && identities.get(ordinal) == Some(binding)) { return None; }
+                }
                 Some(CheckerIntegerCallArguments::Wide(sites))
             }
             _ => None,
