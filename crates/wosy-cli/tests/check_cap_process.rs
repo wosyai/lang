@@ -7307,6 +7307,8 @@ fn imported_pair_checks_the_reached_argument_rectangle_and_preserves_its_selecte
             i16(i8,i16) select = fn(tag,value) { if (tag > 0) { value } else { 7 } };
             proof provider_claim for select(tag,value) -> (out)
                 where (tag <= 4 && value <= 3) ensures (out <= 7) {}
+            proof retained_entry for select(tag,value) -> (out)
+                where (tag > 0 && value <= 3) ensures (out == core.old(value)) {}
         %%end"#;
         project.package("dep", layout, "dev", "", provider);
         let source = r#"%%start
