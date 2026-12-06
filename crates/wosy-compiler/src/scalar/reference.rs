@@ -3455,7 +3455,12 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                         DirectDestinationIdentity::Introduce { binding, name } => {
                                             Some((binding.clone(), Some(name.as_str())))
                                         }
-                                        DirectDestinationIdentity::Module(declaration) => Some((module_binding(declaration), None)),
+                                        DirectDestinationIdentity::Module(declaration) =>
+                                            if matches!(value, ReferenceValue::Checked(_)) {
+                                                None
+                                            } else {
+                                                Some((module_binding(declaration), None))
+                                            },
                                     }
                                 }
                                 ReferenceAssignmentDestination::RawName => {
@@ -5137,7 +5142,7 @@ fn transfer_reference_facts(
                 }
                 CfgPointKind::Assign { target, .. } => {
                     let target = available_place(target);
-                    if !target.projections.is_empty() {
+                    if !target.projections.is_empty() || target.binding.kind == ReferenceBindingKind::ModuleStorage {
                         let origins = conflicting_live_loan(
                             original_points,
                             &cfg.facts,

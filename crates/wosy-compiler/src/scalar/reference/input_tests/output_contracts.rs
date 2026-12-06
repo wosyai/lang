@@ -282,3 +282,59 @@ fn replay_observes_only_consumed_first_output_contract_origins() {
         }
     }
 }
+
+#[test]
+fn conditional_module_borrow_keeps_each_real_owner_across_call() {
+    let text = "%%start
+i32 left = 1;
+i32 right = 2;
+*i32(bool) choose = fn(first) { if(first){&left}else{&right} };
+*i32(bool) relay = fn(first) { choose(first) };
+%%end";
+    for target in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
+        let parsed = parse_source(source(), text.into(), &[]);
+        let result = derive_scalar_program_with_layout(&parsed.result, target);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        let expected = [text.find("left =").unwrap(), text.find("right =").unwrap()];
+        let mut owners = Vec::new();
+        for item in &result.program.items {
+            if let ScalarItem::Function(function) = item {
+                let cfg = &function.reference_cfg;
+                let mut bindings = BTreeSet::new();
+                for point in &cfg.points {
+                    if matches!(point.kind, CfgPointKind::ReturnOutput {checked: true, ..}) {
+                        for id in point.possible_origins.iter().flatten() {
+                            let ReferenceOrigin::ModuleStorage { loan } = &cfg.facts[id.0] else { panic!("not a module borrow: {:?}", cfg.facts[id.0]) };
+                            let owner = &loan.origin_place.binding;
+                            assert_eq!(owner.kind, ReferenceBindingKind::ModuleStorage);
+                            bindings.insert(owner.clone());
+                        }
+                    }
+                }
+                assert_eq!(bindings.len(), expected.len());
+                owners.push(bindings);
+            }
+        }
+        assert_eq!(owners.len(), 2);
+        assert_eq!(owners[0], owners[1]);
+    }
+}
+
+#[test]
+fn replacing_module_storage_conflicts_with_later_use_of_returned_loan() {
+    let text = "%%start
+i32 item = 1;
+*i32() get = fn { &item };
+i32() main = fn { view = get(); item = 3; *view };
+%%end";
+    for target in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
+        let parsed = parse_source(source(), text.into(), &[]);
+        let derived = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        let typed = typecheck_scalar_program(derived, target);
+        assert!(typed.diagnostics.is_empty(), "{:?}", typed.diagnostics);
+        let mut program = typed.program;
+        let sites = resolve_program_call_sites(&program).unwrap();
+        let errors = record_program_reference_origins(&mut program, &sites);
+        assert!(errors.iter().any(|e| matches!(e, ReferenceAnalysisError::ConflictingPlace { .. })), "{errors:?}");
+    }
+}
