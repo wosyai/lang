@@ -3158,8 +3158,14 @@ impl<'a> BlockEmission<'a> {
 
     fn explicit_ordered_outputs(
         self,
-        expression_count: usize,
+        block: &ScalarBlock,
     ) -> Result<Option<&'a crate::ScalarOutputSequence>, String> {
+        let expression_count = block.final_output_values.len();
+        // A forwarded call already produces the aggregate, rather than one
+        // scalar member to insert for each written output expression.
+        if expression_count == 1 && matches!(block.final_expressions().next(), Some((ScalarExpression::Call { .. }, _))) {
+            return Ok(None);
+        }
         let (outputs, site) = match self {
             Self::TailArm(outputs) if outputs.outputs.len() > 1 => (outputs, "conditional arm"),
             Self::Return(outputs) if expression_count > 1 && outputs.outputs.len() > 1 => {
@@ -3385,7 +3391,7 @@ fn emit_final_outputs<'ctx, 'module>(
             return emit_block_at(context, state, nested, BlockEmission::TailArm(emission.return_outputs().unwrap()));
         }
     }
-    if let Some(outputs) = emission.explicit_ordered_outputs(block.final_output_values.len())? {
+    if let Some(outputs) = emission.explicit_ordered_outputs(block)? {
         return emit_ordered_final_outputs(context, state, block, outputs, None);
     }
     if block.final_output_values.len() == 1 {
@@ -3518,7 +3524,7 @@ fn emit_project_final_outputs<'ctx, 'module>(
             return emit_project_block_at(context, state, nested, module, modules, BlockEmission::TailArm(emission.return_outputs().unwrap()));
         }
     }
-    if let Some(outputs) = emission.explicit_ordered_outputs(block.final_output_values.len())? {
+    if let Some(outputs) = emission.explicit_ordered_outputs(block)? {
         return emit_ordered_final_outputs(context, state, block, outputs, Some((module, modules)));
     }
     if block.final_output_values.len() == 1 {
