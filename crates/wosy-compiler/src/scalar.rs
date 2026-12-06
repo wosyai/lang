@@ -4337,10 +4337,12 @@ fn derive_assignment(node: &CstNode) -> ScalarAssignment {
 }
 
 fn derive_expression(node: &CstNode) -> ScalarExpression {
+    let wrapped;
     let actual = if node.kind() == SyntaxKind::Expression {
-        node.children().next().unwrap_or_else(|| semantic_child_out_of_bounds(0))
+        wrapped = node.children().next().unwrap_or_else(|| semantic_child_out_of_bounds(0));
+        &wrapped
     } else {
-        node.clone()
+        node
     };
     match actual.kind() {
         SyntaxKind::IfExpr => {
@@ -4349,7 +4351,7 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                 condition: Box::new(derive_expression(&children.next().unwrap_or_else(|| semantic_child_out_of_bounds(0)))),
                 then_branch: derive_block(&children.next().unwrap_or_else(|| semantic_child_out_of_bounds(1))),
                 else_branch: derive_block(&children.next().unwrap_or_else(|| semantic_child_out_of_bounds(2))),
-                span: wosy_syntax::byte_span(&actual),
+                span: wosy_syntax::byte_span(actual),
             }
         }
         SyntaxKind::UnitIfExpr => {
@@ -4357,11 +4359,11 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
             ScalarExpression::UnitIf {
                 condition: Box::new(derive_expression(&children.next().unwrap_or_else(|| semantic_child_out_of_bounds(0)))),
                 then_branch: derive_block(&children.next().unwrap_or_else(|| semantic_child_out_of_bounds(1))),
-                span: wosy_syntax::byte_span(&actual),
+                span: wosy_syntax::byte_span(actual),
             }
         }
         SyntaxKind::Unsafe => ScalarExpression::Block(derive_block_with_context(
-            &direct_nodes(&actual)
+            &direct_nodes(actual)
                 .into_iter()
                 .find(|child| child.kind() == SyntaxKind::Block)
                 .expect("unsafe block"),
@@ -4372,17 +4374,17 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                 .filter(|child| child.kind() == SyntaxKind::Expression)
                 .map(|child| derive_expression(&child))
                 .collect(),
-            span: wosy_syntax::byte_span(&actual),
+            span: wosy_syntax::byte_span(actual),
         },
         SyntaxKind::Primary
             if actual.children_with_tokens().any(|element| {
                 matches!(element, NodeOrToken::Token(token) if token.kind() == SyntaxKind::ArrayLiteral)
             }) => ScalarExpression::ArrayLiteral {
             elements: Vec::new(),
-            span: wosy_syntax::byte_span(&actual),
+            span: wosy_syntax::byte_span(actual),
         },
         SyntaxKind::Binary => {
-            let mut children = semantic_children(&actual).enumerate();
+            let mut children = semantic_children(actual).enumerate();
             let (_, first) = children
                 .next()
                 .unwrap_or_else(|| semantic_child_out_of_bounds(0));
@@ -4407,7 +4409,7 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
             value
         }
         SyntaxKind::Unary => {
-            let mut children = semantic_children(&actual);
+            let mut children = semantic_children(actual);
             let Some(first) = children.next() else {
                 panic!("unary expression children")
             };
@@ -4504,14 +4506,14 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                 type_arguments,
                 arguments,
                 overload_selection: None,
-                span: wosy_syntax::byte_span(&actual),
+                span: wosy_syntax::byte_span(actual),
             }
         }
         SyntaxKind::QualifiedMember => {
             if let Some(tail) = actual.children().next() {
                 return ScalarExpression::IndexedRead {
-                    place: derive_qualified_member_place(&actual, Some(tail)),
-                    span: wosy_syntax::byte_span(&actual),
+                    place: derive_qualified_member_place(actual, Some(tail)),
+                    span: wosy_syntax::byte_span(actual),
                 };
             }
             let identifiers: Vec<CstToken> = actual
@@ -4533,17 +4535,17 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                 enum_tag: None,
                 receiver_span: token_span(&identifiers[0]),
                 name_span: token_span(identifiers.last().expect("qualified member name")),
-                span: wosy_syntax::byte_span(&actual),
+                span: wosy_syntax::byte_span(actual),
             }
         }
         SyntaxKind::ValueField => {
             let receiver = actual.children().next().expect("value field receiver");
-            let name = direct_token(&actual, SyntaxKind::Identifier).expect("value field identifier");
+            let name = direct_token(actual, SyntaxKind::Identifier).expect("value field identifier");
             ScalarExpression::ValueField {
                 receiver: Box::new(derive_expression(&receiver)),
                 name: name.text().to_owned(),
                 name_span: token_span(&name),
-                span: wosy_syntax::byte_span(&actual),
+                span: wosy_syntax::byte_span(actual),
             }
         }
         SyntaxKind::FieldAccess => {
@@ -4553,26 +4555,26 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
             {
                 ScalarExpression::Dereference {
                     place: derive_place(&field),
-                    span: wosy_syntax::byte_span(&actual),
+                    span: wosy_syntax::byte_span(actual),
                 }
             } else {
                 derive_element(
-                    &semantic_children(&actual)
+                    &semantic_children(actual)
                         .next()
                         .unwrap_or_else(|| semantic_child_out_of_bounds(0)),
                 )
             }
         }
         SyntaxKind::IndexedPlace => ScalarExpression::IndexedRead {
-            place: derive_place(&actual),
-            span: wosy_syntax::byte_span(&actual),
+            place: derive_place(actual),
+            span: wosy_syntax::byte_span(actual),
         },
         SyntaxKind::Dereference | SyntaxKind::DereferencedField => ScalarExpression::Dereference {
-            place: derive_place(&actual),
-            span: wosy_syntax::byte_span(&actual),
+            place: derive_place(actual),
+            span: wosy_syntax::byte_span(actual),
         },
         SyntaxKind::CheckedAddress => {
-            let target = direct_nodes(&actual)
+            let target = direct_nodes(actual)
                 .into_iter()
                 .find(|child| {
                     matches!(
@@ -4590,17 +4592,17 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                     ScalarReferenceMutability::Shared
                 },
                 place: derive_place(&target),
-                span: wosy_syntax::byte_span(&actual),
+                span: wosy_syntax::byte_span(actual),
             }
         }
         SyntaxKind::RawAddress => {
-            let target = direct_nodes(&actual)
+            let target = direct_nodes(actual)
                 .into_iter()
                 .find(|child| child.kind() == SyntaxKind::PlaceTarget)
                 .expect("raw address target");
             ScalarExpression::RawAddress {
                 place: derive_place(&target),
-                span: wosy_syntax::byte_span(&actual),
+                span: wosy_syntax::byte_span(actual),
             }
         }
         SyntaxKind::StructLiteral => ScalarExpression::StructLiteral {
@@ -4622,17 +4624,17 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                     }
                 })
                 .collect(),
-            span: wosy_syntax::byte_span(&actual),
+            span: wosy_syntax::byte_span(actual),
         },
         SyntaxKind::Parenthesized => derive_expression(
-            &actual.children().next().unwrap_or_else(|| semantic_child_out_of_bounds(0)),
+            actual.children().next().unwrap_or_else(|| semantic_child_out_of_bounds(0)),
         ),
         SyntaxKind::Expression => derive_element(
-            &semantic_children(&actual)
+            &semantic_children(actual)
                 .next()
                 .unwrap_or_else(|| semantic_child_out_of_bounds(0)),
         ),
-        _ => semantic_children(&actual)
+        _ => semantic_children(actual)
             .next()
             .map(|first| derive_element(&first))
             .unwrap_or_else(|| panic!("expression grammar {:?}", actual.kind())),
