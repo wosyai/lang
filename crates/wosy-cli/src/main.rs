@@ -1816,12 +1816,58 @@ mod tests {
         ))
     }
 
+    #[derive(Default)]
+    struct OwnedRoutingFixtures(Vec<std::path::PathBuf>);
+
+    impl Drop for OwnedRoutingFixtures {
+        fn drop(&mut self) {
+            for root in self.0.drain(..) {
+                // Some tests already clean up their own fixture.
+                let _ = fs::remove_dir_all(root);
+            }
+        }
+    }
+
+    thread_local! {
+        static ROUTING_FIXTURES: std::cell::RefCell<OwnedRoutingFixtures> = Default::default();
+    }
+
+    fn create_routing_fixture(name: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .expect("test clock after epoch").as_nanos();
+        let prefix = snapshot_test_path(name).with_extension("");
+        loop {
+            let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+            let mut unique = prefix.as_os_str().to_os_string();
+            unique.push(format!("-{epoch}-{sequence}"));
+            let path = std::path::PathBuf::from(unique);
+            match fs::create_dir(&path) {
+                Ok(()) => {
+                    ROUTING_FIXTURES.with(|owned| owned.borrow_mut().0.push(path.clone()));
+                    return path;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create isolated routing project: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn routing_projects_with_the_same_label_never_inherit_artifacts() {
+        let (first, _) = routing_test_project("same-name", &[("main.w", "%%start %%end")]);
+        fs::create_dir(first.root.join(".wosy")).unwrap();
+        let (second, _) = routing_test_project("same-name", &[("main.w", "%%start %%end")]);
+        assert_ne!(first.root, second.root);
+        assert!(!second.root.join(".wosy").exists());
+    }
+
     fn routing_test_project(
         name: &str,
         sources: &[(&str, &str)],
     ) -> (ProjectContext, ProjectConfiguration) {
-        let root = snapshot_test_path(name).with_extension("");
-        fs::create_dir_all(&root).expect("create routing test project");
+        let root = create_routing_fixture(name);
         for (path, text) in sources {
             fs::write(root.join(path), text).expect("write routing test source");
         }
