@@ -87,6 +87,10 @@ pub fn local_main_flow_role_stamp(root: &super::CstNode, authored: &str) -> Opti
             Kind::BindingDecl=>"binding",Kind::TypeSpec=>"type-spec",Kind::TypeName=>"type-name",
             Kind::ReceiverList=>"receivers",Kind::Receiver=>"receiver",Kind::OutputList=>"outputs",
             Kind::QualifiedMember=>"qualified-member",Kind::FieldAccess=>"field-access",
+            Kind::CallableType=>"callable-type",Kind::FunctionDecl=>"function-decl",
+            Kind::Parameters=>"parameters",Kind::Block=>"block",Kind::BlockItem=>"block-item",
+            Kind::CallableOutput=>"callable-output",Kind::Binary=>"binary",Kind::Operator=>"operator",
+            Kind::Indentation=>"indentation",
             _=>return None,
         };
         let range=element.text_range();

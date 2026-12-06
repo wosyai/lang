@@ -2760,14 +2760,31 @@ fn rooted_compiler_analysis_reuses_exact_dependency_closure_after_reopen() {
 #[test]
 #[ignore = "requires exact patched official Dev3 provider binary and hash"]
 fn official_provider_three_processes() {
+    let main = "%%start\nlib = namespace app \"library.w\";\n%%end\n";
+    let leaf = |ok| format!("%%start\ncore.require({ok}, {{ .stdout = \"changed\"; .stderr = \"\"; .code = 19; .files = []; }});\n%%end\n");
+    provider_three_processes(main, leaf);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires exact patched official Dev3 provider binary and hash"]
+fn official_provider_callable_three_processes() {
+    let main = "%%start\nlib = namespace app \"library.w\";\nlib.check_value(7);\n%%end\n";
+    let leaf = |ok| {
+        let gate = if ok { 7 } else { 8 };
+        format!("%%start\nunit(i8) check_value = fn(entry) {{\ncore.require(entry == {gate}, {{ .stdout = \"changed\"; .stderr = \"\"; .code = 19; .files = []; }});\n}};\n%%end\n")
+    };
+    provider_three_processes(main, leaf);
+}
+
+#[cfg(target_os = "linux")]
+fn provider_three_processes(main: &str, leaf: impl Fn(bool) -> String) {
     let path = std::env::var("WOSY_OFFICIAL_CHECK_PROVIDER").unwrap();
     let hash = std::env::var("WOSY_OFFICIAL_CHECK_PROVIDER_BLAKE3").unwrap();
     let exe = std::env::current_exe().unwrap();
     for profile in ["dev", "wasm"] {
         let scratch = project();
         let root = &scratch.0;
-        let main = "%%start\nlib = namespace app \"library.w\";\n%%end\n";
-        let leaf = |ok| format!("%%start\ncore.require({ok}, {{ .stdout = \"changed\"; .stderr = \"\"; .code = 19; .files = []; }});\n%%end\n");
         fs::write(root.join("main.w"), main).unwrap();
         fs::write(root.join("library.w"), leaf(true)).unwrap();
         let mut processes = std::collections::BTreeSet::new();
