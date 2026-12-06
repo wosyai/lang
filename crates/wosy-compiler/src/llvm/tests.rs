@@ -10074,3 +10074,31 @@ u64() measure = fn {
         }
     }
 }
+
+#[test]
+fn local_record_owns_and_indexes_moved_runtime_array_on_both_targets() {
+    let text = "%%start
+struct Row { u8[] items; }
+u8() read = fn {
+    u64 count = 1;
+    u8[count] items;
+    items[0] = 5;
+    Row original = { .items = items; };
+    Row moved = original;
+    moved.items[0]
+};
+%%end";
+    for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for emitted in [
+            emit_scalar_build_single_module_llvm(&build),
+            emit_scalar_build_project_llvm(&build),
+        ] {
+            let llvm = emitted.expect("compile an indexed local record field").to_text();
+            assert!(llvm.contains("store i8 5"), "{llvm}");
+            assert!(llvm.contains("load i8,"), "{llvm}");
+        }
+    }
+}
