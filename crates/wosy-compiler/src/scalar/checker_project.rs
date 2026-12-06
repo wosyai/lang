@@ -14808,9 +14808,11 @@ fn import_entry_catalog_plan(plan: &PlannedModuleProof<'_>) -> bool {
                     && plan.typed.body.boundary.parameters.get(*slot).is_some_and(|input| &input.ty == plan.typed.result_type)))
         && match plan.typed.body.boundary.parameters.as_slice() {
             [input] => &input.ty == plan.typed.result_type && is_integer_type(&input.ty),
-            [first, second] => is_integer_type(&first.ty) && is_integer_type(&second.ty)
-                && is_integer_type(plan.typed.result_type) && plan.typed.body.call_occurrences.is_empty(),
-            _ => false,
+            inputs @ [first, second, ..] => is_integer_type(plan.typed.result_type)
+                && inputs.iter().all(|input| is_integer_type(&input.ty))
+                && (inputs.len() == 2 || (first.ty == second.ty && inputs.iter().all(|input| input.ty == first.ty)))
+                && plan.typed.body.call_occurrences.is_empty(),
+            [] => false,
         }
         && plan.typed.body.checker_pure_calling_frame()
 }
