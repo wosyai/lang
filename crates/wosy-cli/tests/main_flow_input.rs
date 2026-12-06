@@ -2789,6 +2789,8 @@ fn official_provider_three_processes() {
         assert!(a.contains("status: 0, origin: Derived"), "{a}");
         let b = run(root);
         assert!(b.contains("status: 0, origin: Resumed"), "{b}");
+        let receipt = |s: &str| s.lines().find(|l| l.contains("; output=")).unwrap().to_owned();
+        assert_eq!(receipt(&a).replace("Derived", "Resumed"), receipt(&b), "resumed result differs from initial result");
         fs::write(root.join("library.w"), leaf(false)).unwrap();
         let c = run(root);
         assert!(c.contains("status: 19, origin: Derived") && c.contains("output=changed"), "{c}");
@@ -2796,8 +2798,7 @@ fn official_provider_three_processes() {
         fs::write(fresh.0.join("main.w"), main).unwrap();
         fs::write(fresh.0.join("library.w"), leaf(false)).unwrap();
         let cold = run(&fresh.0);
-        let receipt = |s: String| s.lines().find(|l| l.contains("; output=")).unwrap().to_owned();
-        assert_eq!(receipt(c), receipt(cold), "edited warm project differs from independent cold project");
+        assert_eq!(receipt(&c), receipt(&cold), "edited warm project differs from independent cold project");
         assert_eq!(fs::read_to_string(root.join("main.w")).unwrap(), main);
     }
 }
