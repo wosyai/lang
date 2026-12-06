@@ -37,8 +37,7 @@ pub(super) fn checked<'a>(
 ) -> Option<Vec<CallerPointeeEffect<'a>>> {
     if !(1..=2).contains(&callees.len()) || callees.len() != claimed.len()
         || !callees.iter().zip(claimed).all(|(effect, amount)| effect.offset() == *amount && &effect.formal().source == source)
-        || cfg.points.len() > 32
-        || !(1..=4 * callees.len()).contains(&cfg.facts.len()) || !cfg.allocations.is_empty() || function.body.unsafe_context
+        || cfg.facts.is_empty() || !cfg.allocations.is_empty() || function.body.unsafe_context
         || !function.generic_parameters.is_empty() || !body.arms.is_empty()
         || !body.boundary.parameters.is_empty() || !body.callable_escapes.is_empty()
         || !body.allocation_length_calls.is_empty() || !body.structure.module_storage_uses.is_empty()
@@ -59,10 +58,10 @@ pub(super) fn checked<'a>(
     #[cfg(feature = "internal-checker")]
     let mut booleans: Vec<(&ReferenceBindingId, bool)> = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut points = Vec::new();
+    let mut points = BTreeSet::new();
     let mut previous = CfgPointId(0);
     let mut position = 0usize;
-    for item in structure.blocks.get(root.0)?.items.iter().take(11) {
+    for item in &structure.blocks.get(root.0)?.items {
         if let BlockItemKind::Binding(region) = &item.kind {
             let [receiver] = region.receivers() else { return None; };
             let BindingInitialization::Outputs(outputs) = &region.initialization else { return None; };
@@ -72,7 +71,7 @@ pub(super) fn checked<'a>(
                 let origin = structure.checker_ordinary_scalar_locals.get(&(root, item.position))?;
                 let BindingDefinition::Initialized { bind, value } = *facts.definitions.get(&(root, item.position, 0))?
                     else { return None; };
-                if booleans.len() == 4 || receiver.contextual_storage.is_some() || !outputs.secondary.is_empty()
+                if receiver.contextual_storage.is_some() || !outputs.secondary.is_empty()
                     || origin.source != outputs.primary || structure.checked_types.expressions.get(&origin.source) != Some(&ScalarType::Bool)
                     || facts.evaluations.get(&origin.source) != Some(&value) || !(previous.0 < value.0 && value.0 < bind.0)
                 {
@@ -107,7 +106,7 @@ pub(super) fn checked<'a>(
             }
             let width = callees.iter().find(|effect| effect.width() == &receiver.ty)?.width();
             let (min, max) = super::super::typecheck::integer_bounds(width)?;
-            if cells.len() == 4 || !outputs.secondary.is_empty() || receiver.contextual_storage.is_some()
+            if !outputs.secondary.is_empty() || receiver.contextual_storage.is_some()
                 || &receiver.ty != width || structure.checked_types.expressions.get(&outputs.primary)? != width
             {
                 return None;
@@ -163,7 +162,6 @@ pub(super) fn checked<'a>(
             continue;
         }
         let BlockItemKind::Evaluation { expression: call } = item.kind else { return None; };
-        if position == 4 { return None; }
         let call_point = cfg.points.get(cfg.primary_call_point(call)?.0)?;
         if facts.evaluations.get(&call) != Some(&call_point.id) { return None; }
         let CfgPointKind::Call { expression, output: 0, target, argument_points } = &call_point.kind else { return None; };
@@ -183,7 +181,7 @@ pub(super) fn checked<'a>(
         let ScalarExpression::Call { receiver: None, arguments, type_arguments, .. } = expression else { return None; };
         if !type_arguments.is_empty() || arguments.len() != argument_count || argument_points.len() != argument_count { return None; }
         let mut receipts = Vec::with_capacity(callees.len());
-        let mut call_cells = [false; 4];
+        let mut call_cells = BTreeSet::new();
         for (slot, ((callee, &amount), borrow)) in callees.iter().zip(claimed).zip(argument_points).enumerate() {
             let width = callee.width();
             let (min, max) = super::super::typecheck::integer_bounds(width)?;
@@ -209,7 +207,7 @@ pub(super) fn checked<'a>(
             let ReferenceOrigin::Fresh { allocation, loan: issued } = cfg.facts.get(origin.0)? else { return None; };
             let cell_slot = cells.iter().position(|cell| cell.binding == &place.binding)?;
             let cell = cells.get_mut(cell_slot)?;
-            if cell.width != width || std::mem::replace(call_cells.get_mut(cell_slot)?, true)
+            if cell.width != width || !call_cells.insert(cell_slot)
                 || !seen.insert(*origin)
                 || &allocation.source != source || allocation.function_span != function.span
                 || allocation.declaration_span != cell.binding.declaration_span || allocation.creation_span != borrow_point.source_span.range
@@ -221,7 +219,7 @@ pub(super) fn checked<'a>(
                 return None;
             }
             let exit = super::super::typecheck::wrapping_integer_sum(&cell.entry, amount, &min, &max)?;
-            points.push(*borrow);
+            points.insert(*borrow);
             previous = *borrow;
             receipts.push(CallerPointeeEffect {
                 call: &call_point.source_span, place, loan, width, entry_epoch: call_point.id,
@@ -262,12 +260,12 @@ pub(super) fn checked<'a>(
                 }
                 _ => return None,
             }
-            points.push(point);
+            points.insert(point);
         }
-        points.push(call_point.id);
+        points.insert(call_point.id);
         previous = call_point.id;
         if wanted.is_some_and(|wanted| wanted != call) {
-            position += 1;
+            position = position.checked_add(1)?;
             continue;
         }
         // All state changes on the authenticated prefix have been paired

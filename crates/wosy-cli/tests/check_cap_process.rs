@@ -6672,3 +6672,28 @@ fn startup_qualified_read_only_boolean_call_proves_the_original_return_value() {
         }
     }
 }
+
+#[test]
+fn startup_proof_replays_every_checked_call_without_an_arbitrary_count_limit() {
+    for target in ["native", "wasm-wasip1"] {
+        for count in [1usize, 5, 17] {
+            let reached_calls="advance(&!local);".repeat(count);
+            let project=Fixture::new();
+            for (expected,code,stdout) in [(count-1,0,b"".as_slice()),(count,59,b"wrong epoch".as_slice())] {
+                project.package("",target,"dev","",&format!(r#"%%start
+                    unit(*!u32) advance=fn(p){{*p=*p +@ 1;}};
+                    proof epoch for advance(p) -> () ensures (*p==core.old(*p) +@ 1) {{}}
+                    unit() start=fn{{
+                        u32 local=4294967295;
+                        {reached_calls}
+                        core.require(local=={expected},{{.stdout="wrong epoch";.stderr="";.code=59;.files=[];}});
+                    }};
+                    start();
+                %%end"#));
+                for scope in ["--main-flow-only","--declared-package"] {
+                    assert_terminal(&project.run(&[scope]),code,stdout,b"");
+                }
+            }
+        }
+    }
+}

@@ -161,7 +161,7 @@ impl Plan {
         { return Err(ProjectCheck::Unsupported); }
         let body = calls.function_body(caller.0, caller.1, None).ok_or(ProjectCheck::Unsupported)?;
         if !body.checker_returns_unit() || !body.boundary.parameters.is_empty() || !body.conditionals.is_empty()
-            || !literal_history_directives(body) || !(1..=4).contains(&body.call_occurrences.len())
+            || !literal_history_directives(body) || body.call_occurrences.is_empty()
             || body.structure.checker_direct_targets.len() != body.call_occurrences.len()
         { return Err(ProjectCheck::Unsupported); }
         let mut pending_calls = HashSet::new();
