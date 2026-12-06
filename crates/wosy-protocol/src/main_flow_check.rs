@@ -91,7 +91,7 @@ pub enum MainFlowProviderResult<E> {
     /// An exact saved state, with no terminal report or effects.
     Suspended { checkpoint: Vec<u8>, consumed_previous: bool },
     /// Ordered evidence, not a permission to apply authored effects.
-    Complete { report: E, consumed_previous: bool },
+    Complete { report: E, consumed_previous: bool, checkpoint: Option<Vec<u8>> },
     /// The provider could not evaluate this request.
     Unavailable,
 }
@@ -105,7 +105,10 @@ impl<E> MainFlowProviderResult<E> {
                 if checkpoint.is_empty() { return Err("empty Check continuation"); }
                 *consumed_previous
             }
-            Self::Complete { consumed_previous, .. } => *consumed_previous,
+            Self::Complete { consumed_previous, checkpoint, .. } => {
+                if checkpoint.as_ref().is_some_and(Vec::is_empty) { return Err("empty Check continuation"); }
+                *consumed_previous
+            },
             Self::Unavailable => false,
         };
         if consumed && !offered { return Err("Check provider consumed no offered continuation"); }
@@ -285,7 +288,7 @@ mod provider_result_tests {
 
     #[test]
     fn provider_cannot_claim_missing_state_or_attach_effects_to_suspend() {
-        let completed = MainFlowProviderResult::Complete { report: vec![5], consumed_previous: true };
+        let completed = MainFlowProviderResult::Complete { report: vec![5], consumed_previous: true, checkpoint: None };
         assert!(completed.validate_checkpoint_receipt(false).is_err());
         assert!(completed.validate_checkpoint_receipt(true).is_ok());
         let suspended = MainFlowProviderResult::<Vec<u8>>::Suspended {

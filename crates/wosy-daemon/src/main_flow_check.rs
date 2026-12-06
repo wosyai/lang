@@ -71,6 +71,17 @@ pub trait EmbeddedMainFlowChecker: Send + Sync + 'static {
     /// module shape, a returned diagnostic, or an available byte payload.
     fn partial_proof_context(&self, _input: &MainFlowSourceInput) -> Option<MainFlowPartialProofContext> { None }
 
+    /// A separately linked compiler may apply opaque exact state and return a
+    /// finished report plus a checkpoint from a real earlier phase. It owns
+    /// validation and consumption; the daemon never decodes those bytes.
+    fn accepts_opaque_exact_checkpoint(&self) -> bool { false }
+
+    fn evaluate_with_opaque_checkpoint(
+        &self, _input: &MainFlowSourceInput, _previous: Option<&[u8]>,
+    ) -> Result<(MainFlowEvaluation<Self::Report>, bool, Option<Vec<u8>>)> {
+        Err("this Check provider does not own opaque continuations".into())
+    }
+
     fn encode_partial(&self, _report: &Self::Report) -> Result<Option<Vec<u8>>> { Ok(None) }
 
     fn decode_partial(&self, _input: &MainFlowSourceInput, _bytes: &[u8]) -> Result<Option<Self::Report>> {
@@ -574,23 +585,44 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
             // Read the entire persisted provider batch from the same
             // transaction. Otherwise a concurrent publisher could advance
             // module state between the coarse and per-module reads.
-            let read_coarse = previous.is_none() && coarse.is_some();
+            let opaque = owner.checker.accepts_opaque_exact_checkpoint();
+            if opaque && (!matches!(owner.checker.partial_proof_context(&selected),
+                Some(MainFlowPartialProofContext::ExactRevision(_))) || !modules.is_empty())
+            {
+                return Err("opaque Check continuation requires exact whole-input support".into());
+            }
+            let read_coarse = (opaque || previous.is_none()) && coarse.is_some();
             let mut retained = if read_coarse || !modules.is_empty() {
                 store.find_check_partials(&selected,
                     modules.iter().chain(coarse.iter().filter(|_| read_coarse)))?
             } else { Vec::new() };
             let coarse_checkpoint = if read_coarse { retained.pop().flatten() } else { None };
-            let previous = match (&coarse_checkpoint, previous) {
-                (Some(prior), None) => owner.checker.decode_partial(&selected, &prior.bytes)?.map(Arc::new),
-                (_, previous) => previous,
+            let previous = if opaque { None } else {
+                match (&coarse_checkpoint, previous) {
+                    (Some(prior), None) => owner.checker.decode_partial(&selected, &prior.bytes)?.map(Arc::new),
+                    (_, previous) => previous,
+                }
             };
             let (inherited_modules, retained): (Vec<_>, Vec<_>) = retained.into_iter()
                 .map(|state| match state {
                     Some(state) => (state.inherited, Some(state.bytes)),
                     None => (false, None),
                 }).unzip();
-            let (evaluated, consumed_previous, consumed) =
-                owner.checker.evaluate_with_receipt(&selected, previous.as_deref(), &retained)?;
+            let (evaluated, consumed_previous, consumed, produced) = if opaque {
+                let (result, consumed, checkpoint) = owner.checker.evaluate_with_opaque_checkpoint(
+                    &selected, coarse_checkpoint.as_ref().map(|saved| saved.bytes.as_slice()))?;
+                if checkpoint.as_ref().is_some_and(Vec::is_empty) {
+                    return Err("provider returned an empty Check continuation".into());
+                }
+                if checkpoint.is_some() && !matches!(&result, MainFlowEvaluation::Partial(_) | MainFlowEvaluation::Complete(_)) {
+                    return Err("provider returned Check continuation without an evaluation".into());
+                }
+                (result, consumed, Vec::new(), checkpoint)
+            } else {
+                let (result, previous, modules) =
+                    owner.checker.evaluate_with_receipt(&selected, previous.as_deref(), &retained)?;
+                (result, previous, modules, None)
+            };
             let mut consumed_modules = vec![false; retained.len()];
             for index in consumed {
                 let Some(used) = consumed_modules.get_mut(index).filter(|used| !**used
@@ -598,12 +630,13 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
                     else { return Err("provider confirmed an invalid, missing or duplicate module partial".into()); };
                 *used = true;
             }
-            if consumed_previous && previous.is_none() {
+            let offered_previous = if opaque { coarse_checkpoint.is_some() } else { previous.is_some() };
+            if consumed_previous && !offered_previous {
                 return Err("provider confirmed a missing previous Check continuation".into());
             }
             let origin = if consumed_previous || consumed_modules.contains(&true) {
                 MainFlowCheckOrigin::Resumed
-            } else if previous.is_some() || retained.iter().any(Option::is_some) {
+            } else if offered_previous || retained.iter().any(Option::is_some) {
                 MainFlowCheckOrigin::Unconsumed
             } else {
                 MainFlowCheckOrigin::Derived
@@ -616,9 +649,11 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
                         _ => None,
                     };
                     if let Some(coarse) = coarse {
-                        let next = match partial_report {
-                            Some(report) => owner.checker.encode_partial(report)?,
-                            None => None,
+                        let next = if opaque { produced } else {
+                            match partial_report {
+                                Some(report) => owner.checker.encode_partial(report)?,
+                                None => None,
+                            }
                         };
                         if let Some(bytes) = next {
                             artifacts.push((coarse, bytes, false));
