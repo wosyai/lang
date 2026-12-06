@@ -89,6 +89,7 @@ pub(super) enum StartupIntegerStep {
     Operand(ScalarType, StartupIntegerOperand),
     Operation(ScalarType, super::BinaryOperator),
     Negate(ScalarType),
+    Complement(ScalarType),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

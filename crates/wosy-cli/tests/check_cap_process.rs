@@ -6643,3 +6643,12 @@ fn startup_equality_preserves_both_typed_boolean_operands_in_order() {
          f64 q=if (same && !opposite) { -2.0 } else { 2.0 }; f64 r=0.0;",
     );
 }
+
+#[test]
+fn startup_complement_uses_each_authored_integer_width_and_signedness() {
+    check_startup_selected_lexical_pair(
+        "u8 mask=15; u8 complement=~mask; i8 signed=15; i8 negative=~signed; \
+         f64 q=if (complement==240 && negative==~signed && negative==-16 && seed>0.0) { -2.0 } else { 2.0 }; \
+         f64 r=0.0;",
+    );
+}

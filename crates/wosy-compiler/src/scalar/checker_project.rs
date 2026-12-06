@@ -5797,6 +5797,13 @@ fn evaluate_startup_integer_expression_in_scope(
                 values.push(super::checker_flow::apply_observed_integer_operator(
                     ty,&BinaryOperator::Subtract,BigInt::from(0),value)?);
             }
+            Step::Complement(ty) => {
+                let (min,max)=super::typecheck::integer_bounds(ty)?;
+                let all_bits=if min.sign()==num_bigint::Sign::Minus { BigInt::from(-1) } else { max };
+                let value=values.pop()?;
+                values.push(super::checker_flow::apply_observed_integer_operator(
+                    ty,&BinaryOperator::BitXor,value,all_bits)?);
+            }
             Step::Operation(ty,op) => {
                 let right=values.pop()?;
                 let left=values.pop()?;
