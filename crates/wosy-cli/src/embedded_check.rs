@@ -82,6 +82,27 @@ pub async fn run_native_check_command<C>(
 where
     C: wosy_compiler::NativeMainFlowChecker,
 {
+    let PairedCommand::Check { target, profile, .. } = PairedArgs::try_parse_from(args)?.command;
+    run_native_main_flow_all_errors(target, profile, start, checker, limits, deadline, stdout, stderr).await
+}
+
+/// Typed entry for the standard CLI's exact MainFlowOnly/all-errors mode.
+/// The caller must already have checked the command scope and error policy.
+/// This entry does not accept package scope, dependency scope or capped reports.
+#[cfg(target_os = "linux")]
+pub async fn run_native_main_flow_all_errors<C>(
+    target: Option<String>,
+    profile: String,
+    start: &Path,
+    checker: C,
+    limits: ClientSourceLimits,
+    deadline: Instant,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<NativeCheckCommandOutcome>
+where
+    C: wosy_compiler::NativeMainFlowChecker,
+{
     use crate::local_build_daemon::SourceStoreCustody;
     use std::num::NonZeroUsize;
     use wosy_daemon::SourceStorageWorker;
@@ -95,7 +116,7 @@ where
             NonZeroUsize::MIN, NonZeroUsize::MAX, NonZeroUsize::MAX,
         )?);
         let coordinator = worker.attach_native_main_flow(checker);
-        let mut captured = capture_check_input(args, &root, &coordinator, limits, deadline, None).await?;
+        let mut captured = capture_selected_check(target, profile, &root, &coordinator, limits, deadline, None).await?;
         let SelectedMainFlowCheck::Evaluated(result) = captured.owner.check(
             &mut captured.client, Some(&coordinator), deadline, captured.max_authored_source_bytes,
         ).await? else {
@@ -357,6 +378,14 @@ async fn capture_check_input<C:EmbeddedMainFlowChecker>(
     deadline:Instant, prior:Option<&SelectedMainFlowInput>,
 )->Result<CapturedCheck>{
     let PairedCommand::Check{target,profile,..}=PairedArgs::try_parse_from(args)?.command;
+    capture_selected_check(target,profile,start,coordinator,limits,deadline,prior).await
+}
+
+async fn capture_selected_check<C:EmbeddedMainFlowChecker>(
+    target: Option<String>, profile: String,
+    start:&Path, coordinator:&Arc<MainFlowCheckCoordinator<C>>, limits:ClientSourceLimits,
+    deadline:Instant, prior:Option<&SelectedMainFlowInput>,
+)->Result<CapturedCheck>{
     if Instant::now()>=deadline{return Err("Check invocation deadline elapsed".into())}
     let root=wosy_project::discover_root(start)?.canonicalize()?;
     let config=wosy_project::ProjectConfiguration::load(&root)?;
