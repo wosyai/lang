@@ -254,8 +254,14 @@ fn evaluation(request: Request) -> Option<Response> {
         for (declaration, edge) in namespaces.into_iter().zip(module.edges) {
             let path: String = serde_json::from_str(&declaration.path).ok()?;
             let target = sources.get(edge.target)?;
+            // The host has already resolved the selected target id against
+            // the canonical package graph. Its path can be anchored below a
+            // declared source root; the authored edge remains relative.
+            let declared = PackageRelativePath::new(path.into()).ok()?;
+            let imported = PackageRelativePath::new(edge.path.into()).ok()?;
+            let resolved = PackageRelativePath::new(target.path.clone().into()).ok()?;
             if declaration.package != edge.origin || declaration.binding != edge.binding || declaration.span != edge.span
-                || path != edge.path || edge.path != target.path
+                || declared != imported || !resolved.as_path().ends_with(imported.as_path())
             { return None; }
             bindings.push(ScalarNamespaceBinding { binding: edge.binding, target: target.clone(), span: edge.span });
         }
@@ -432,7 +438,7 @@ mod tests {
                 modules[0]["edges"] = serde_json::json!([{ "origin": "app", "path": "library.w",
                     "binding": "lib", "span": span, "target": 1 }]);
                 modules.push(serde_json::json!({
-                    "source": SourceIdentity::new("project".into(), "app".into(), "library.w".into(),
+                    "source": SourceIdentity::new("project".into(), "app".into(), "src/library.w".into(),
                         blake3::hash(child.as_bytes()).to_hex().to_string()),
                     "text": child, "roles": ([0u8;32].to_vec()), "edges": []
                 }));
