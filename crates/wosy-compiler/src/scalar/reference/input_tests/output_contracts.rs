@@ -325,15 +325,15 @@ fn replacing_module_storage_conflicts_with_later_use_of_returned_loan() {
     let text = "%%start
 i32 item = 1;
 *i32() get = fn { &item };
-i32() main = fn { view = get(); item = 3; *view };
+i32() main = fn { *i32 view = get(); item = 3; *view };
 %%end";
     for target in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
         let parsed = parse_source(source(), text.into(), &[]);
         let derived = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-        let typed = typecheck_scalar_program(derived, target);
+        let (typed, occurrence_typing) = typecheck_scalar_program_with_occurrences(derived, target);
         assert!(typed.diagnostics.is_empty(), "{:?}", typed.diagnostics);
         let mut program = typed.program;
-        let sites = resolve_program_call_sites(&program).unwrap();
+        let sites = resolve_program_call_sites_with_occurrences(&program, occurrence_typing).unwrap();
         let errors = record_program_reference_origins(&mut program, &sites);
         assert!(errors.iter().any(|e| matches!(e, ReferenceAnalysisError::ConflictingPlace { .. })), "{errors:?}");
     }
