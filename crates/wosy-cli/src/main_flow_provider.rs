@@ -351,3 +351,75 @@ pub(crate) fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> 
     emit(&mut output, binding, evaluation(request))?;
     output.flush()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packet(text: &str, key: NodeId, previous: Option<Vec<u8>>, layout: ScalarTargetLayout) -> serde_json::Value {
+        serde_json::json!({
+            "binding": { "root": ([0u8;32].to_vec()), "input": key,
+                "checker_image": ([1u8;32].to_vec()), "semantic_policy": ([2u8;32].to_vec()), "result_schema": ([3u8;32].to_vec()) },
+            "profile": "dev", "layout": layout, "categories": [], "checkpoint_key": key, "previous": previous,
+            "modules": [{ "source": SourceIdentity::new("project".into(), "app".into(), "src/main.w".into(),
+                blake3::hash(text.as_bytes()).to_hex().to_string()),
+                "text": text, "roles": ([0u8;32].to_vec()), "edges": [] }]
+        })
+    }
+
+    fn input(packet: &serde_json::Value) -> Vec<u8> {
+        let mut input = Vec::new();
+        let binding = serde_json::from_value(packet["binding"].clone()).unwrap();
+        let bytes = serde_json::to_vec(packet).unwrap();
+        frame(&mut input, Frame::Begin { version: 2, binding }).unwrap();
+        let mut offset = 0;
+        for chunk in bytes.chunks(RESULT_CHUNK) {
+            frame(&mut input, Frame::Chunk { offset, bytes: chunk }).unwrap();
+            offset += chunk.len() as u64;
+        }
+        frame(&mut input, Frame::End { bytes: offset, digest: *blake3::hash(&bytes).as_bytes() }).unwrap();
+        input
+    }
+
+    fn complete(input: &[u8]) -> serde_json::Value {
+        let mut output = Vec::new();
+        serve(input, &mut output).unwrap();
+        let mut view = output.as_slice();
+        let InputFrame::Begin { version: 2, .. } = read_frame(&mut view).unwrap() else { panic!("missing report") };
+        let mut reader = RequestReader { input: view, count: 0, digest: blake3::Hasher::new(), chunk: io::Cursor::default(), sealed: false };
+        let result = serde_json::from_reader(&mut reader).unwrap();
+        assert!(reader.sealed);
+        result
+    }
+
+    #[test]
+    fn provider_sealed_round_trip_reuses_incumbent_startup_and_invalidates_a_source_edit() {
+        let original = r#"%%start
+            core.require(true, { .stdout = "failure"; .stderr = ""; .code = 9; .files = []; });
+        %%end"#;
+        let changed = original.replace("require(true", "require(false");
+        for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let cold = complete(&input(&packet(original, [1; 32], None, layout)));
+            assert_eq!(cold["state"], "complete");
+            assert_eq!(cold["consumed_previous"], false);
+            let checkpoint: Vec<u8> = serde_json::from_value(cold["checkpoint"].clone()).unwrap();
+            let warm = complete(&input(&packet(original, [1; 32], Some(checkpoint.clone()), layout)));
+            assert_eq!(warm["report"], cold["report"]);
+            assert_eq!(warm["consumed_previous"], true);
+            let edited = complete(&input(&packet(&changed, [2; 32], Some(checkpoint), layout)));
+            assert_eq!(edited["consumed_previous"], false);
+            assert_eq!(edited["report"][1]["Effects"]["deferred"]["stdout"], serde_json::json!(b"failure"));
+        }
+    }
+
+    #[test]
+    fn provider_rejects_unsealed_or_trailing_input_before_writing_any_result() {
+        let mut bytes = input(&packet("%%start %%end", [1; 32], None, ScalarTargetLayout::NATIVE64));
+        let mut output = Vec::new();
+        assert!(serve(&bytes[..bytes.len()-1], &mut output).is_err());
+        assert!(output.is_empty());
+        bytes.push(0);
+        assert!(serve(bytes.as_slice(), &mut output).is_err());
+        assert!(output.is_empty());
+    }
+}
