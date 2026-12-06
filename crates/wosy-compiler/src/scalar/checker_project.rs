@@ -6866,8 +6866,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && self.calls.initialization_region(target).is_some_and(|region| region.source==owner.source)
                 && ((is_integer_type(expected) && body.structure.checker_directives.is_empty()
                         && (closed_startup_scalar_history(body) || closed_exact_integer_self_history(self.calls,body)))
-                    || (*expected == ScalarType::Bool && closed_startup_scalar_history(body)
-                        && literal_history_directives(body)));
+                    || (*expected == ScalarType::Bool && closed_startup_scalar_history(body)));
             // Only a real exact, proof-free startup call may cross into
             // a completed sibling module for a scalar result. The admitted
             // leaf stays closed to contextual effects and helper calls.
@@ -16053,7 +16052,10 @@ fn closed_startup_scalar_history(body: &FunctionCallSites) -> bool {
         && (body.call_occurrences.is_empty() || super::checker_flow::has_exact_pure_return_conversions(body))
         && body.structure.checker_direct_targets.is_empty()
         && body.structure.module_storage_uses.is_empty() && body.callable_escapes.is_empty()
-        && witness_history_directives(body, false)
+        // Boolean formals lower to ordinary typed predicates, rather than
+        // the older literal/integer predicate table. Both identify only the
+        // same authenticated directive and never evaluate a hypothetical call.
+        && witness_history_directives(body, body.boundary.results.first().is_some_and(|result| result.ty == ScalarType::Bool))
 }
 
 #[cfg(feature = "internal-checker")]
