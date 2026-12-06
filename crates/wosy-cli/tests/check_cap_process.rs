@@ -7440,6 +7440,7 @@ fn independent_import_arguments_preserve_each_of_three_formals_across_branches()
                 (source.to_owned(),provider.to_owned(),None),
                 (source.replace("y > 0","y >= 0"),provider.to_owned(),Some("consumer_claim")),
                 (source.to_owned(),provider.replace("out == core.old(c)", "out == core.old(b)"),Some("provider_claim")),
+                (source.to_owned(),provider.replace("out == core.old(c)", "out == core.old(b) - 1"),Some("provider_claim")),
             ] {
                 fs::write(project.0.join("src/main.w"),program).unwrap();
                 fs::write(project.0.join("dep/src/main.w"),library).unwrap();

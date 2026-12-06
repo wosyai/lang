@@ -5816,6 +5816,34 @@ fn verify_integer_product_return<'a,'p>(
                 *cells.get_mut(*output)? = Rc::new(IntegerSet::singleton(&source));
                 returned
             }
+            (PartitionedProofGoal::EntryAffineEquality { slot, transform },
+                IntegerPairPartitionOutput::InputAlias(other) | IntegerPairPartitionOutput::InputAffine(other, _))
+                if slot != *other =>
+            {
+                // Products have independent coordinates. Both maps are injective;
+                // at most one endpoint can match a fixed value on the other axis.
+                let (lo, hi) = cells.get(*other)?.extremes()?;
+                let (old_lo, old_hi) = cells.get(slot)?.extremes()?;
+                let eval = |n: &BigInt| match output {
+                    IntegerPairPartitionOutput::InputAffine(_, t) => t.apply_point(n),
+                    _ => n.clone(),
+                };
+                let (actual_point, old_point) = if eval(lo) != transform.apply_point(old_lo) {
+                    (lo, old_lo)
+                } else if old_lo != old_hi {
+                    (lo, old_hi)
+                } else if lo != hi {
+                    (hi, old_lo)
+                } else {
+                    continue;
+                };
+                let returned = eval(actual_point);
+                let actual_cell = Rc::new(IntegerSet::singleton(actual_point));
+                let old_cell = Rc::new(IntegerSet::singleton(old_point));
+                cells[*other] = actual_cell;
+                cells[slot] = old_cell;
+                returned
+            }
             (PartitionedProofGoal::EntryAffineEquality { slot, transform }, actual) => {
                 let actual = match actual {
                     IntegerPairPartitionOutput::Singleton(values) => AxisProofValue::Literal(values.singleton_value()?),
