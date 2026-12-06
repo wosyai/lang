@@ -2,6 +2,7 @@
 import fcntl
 import os
 import subprocess
+from itertools import product
 import sys
 import tempfile
 from pathlib import Path
@@ -41,7 +42,15 @@ MAIN = '%%start\nlib = namespace app "library.w";\n%%end\n'
 LEAF = '%%start\ncore.require(ALLOWED, { .stdout = "changed"; .stderr = ""; .code = 19; .files = []; });\n%%end\n'
 
 
-def fixture(root, allowed, nested=False):
+def leaf_text(allowed, callable_check):
+    if callable_check:
+        marker = 'require(ALLOWED,'
+        call = LEAF.replace(marker, 'require(entry == ' + ('7' if allowed == 'true' else '8') + ',')
+        return call.replace("%%start\n", "%%start\nunit(i8) check_value = fn(entry) {\n").replace("%%end", "};\n%%end")
+    return LEAF.replace("ALLOWED", allowed)
+
+
+def fixture(root, allowed, nested=False, callable_check=False):
     root.mkdir()
     manifest = MANIFEST
     source = root
@@ -51,9 +60,10 @@ def fixture(root, allowed, nested=False):
         source = root / "src"
         source.mkdir()
     (root / "wosy.toml").write_text(manifest, encoding="utf-8")
-    (source / "main.w").write_text(MAIN, encoding="utf-8")
+    main = MAIN.replace("%%end", "lib.check_value(7);\n%%end") if callable_check else MAIN
+    (source / "main.w").write_text(main, encoding="utf-8")
     leaf = source / "library.w"
-    leaf.write_text(LEAF.replace("ALLOWED", allowed), encoding="utf-8")
+    leaf.write_text(leaf_text(allowed, callable_check), encoding="utf-8")
     return leaf
 
 
@@ -67,11 +77,11 @@ def check(binary, project, profile):
 
 def main(path):
     binary = Path(path).absolute()
-    for profile, nested in [(p, n) for p in ("dev", "wasm") for n in (False, True)]:
+    for profile, nested, callable_check in product(("dev", "wasm"), (False, True), (False, True)):
         with tempfile.TemporaryDirectory(prefix="wosy-installed-check-") as work:
             warm, cold = [Path(work) / n for n in ("warm", "independent")]
-            leaf = fixture(warm, "true", nested)
-            fixture(cold, "false", nested)
+            leaf = fixture(warm, "true", nested, callable_check)
+            fixture(cold, "false", nested, callable_check)
             a = check(binary, warm, profile)
             assert a[0] == 0, (profile, a)
             store = warm / ".wosy" / "incremental-daemon"
@@ -85,7 +95,7 @@ def main(path):
                 os.close(owner)
             b = check(binary, warm, profile)
             assert a == b, (profile, a, b)
-            leaf.write_text(LEAF.replace("ALLOWED", "false"), encoding="utf-8")
+            leaf.write_text(leaf_text("false", callable_check), encoding="utf-8")
             c = check(binary, warm, profile)
             fresh = check(binary, cold, profile)
             assert c == fresh and c[0] == 19 and b"changed" in c[1], (profile, c, fresh)
