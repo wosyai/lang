@@ -173,8 +173,13 @@ impl SourceStore {
         }
         if config.parser.schema.0 != *wosy_syntax::base_cst_schema() { return Ok(Refused(UnverifiedGrammar)); }
         let Some(artifact) = config.profiles.get(profile) else { return Ok(Refused(ProfileNotSelected)); };
-        let graph = view.files.len() != 1 || !view.module_edges.get(&config.entry).is_some_and(Vec::is_empty);
-        if artifact.exports.is_some() || (graph && (!allow_local_graph || config.namespaces.values().any(|n| n.git.is_some()))) {
+        let has_imports = view.files.len() != 1 || !view.module_edges.get(&config.entry).is_some_and(Vec::is_empty);
+        // The exact authored provider consumes the same verified graph packet
+        // for a local program with one module as it does for one with imports.
+        // Do not drive that provider through the older root-only subset.
+        let graph = allow_local_graph;
+        if artifact.exports.is_some() || (has_imports && !allow_local_graph)
+            || (graph && config.namespaces.values().any(|n| n.git.is_some())) {
             return Ok(Refused(OutsideCommonScope));
         }
         let layout = artifact.target_layout()?;

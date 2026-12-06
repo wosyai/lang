@@ -50,7 +50,11 @@ def leaf_text(allowed, callable_check):
     return LEAF.replace("ALLOWED", allowed)
 
 
-def fixture(root, allowed, nested=False, callable_check=False):
+def single_text(allowed):
+    return leaf_text(allowed, True).replace("%%end", "check_value(7);\n%%end")
+
+
+def fixture(root, allowed, nested=False, callable_check=False, single=False):
     root.mkdir()
     manifest = MANIFEST
     source = root
@@ -60,6 +64,10 @@ def fixture(root, allowed, nested=False, callable_check=False):
         source = root / "src"
         source.mkdir()
     (root / "wosy.toml").write_text(manifest, encoding="utf-8")
+    if single:
+        entry = source / "main.w"
+        entry.write_text(single_text(allowed), encoding="utf-8")
+        return entry
     main = MAIN.replace("%%end", "lib.check_value(7);\n%%end") if callable_check else MAIN
     (source / "main.w").write_text(main, encoding="utf-8")
     leaf = source / "library.w"
@@ -77,11 +85,13 @@ def check(binary, project, profile):
 
 def main(path):
     binary = Path(path).absolute()
-    for profile, nested, callable_check in product(("dev", "wasm"), (False, True), (False, True)):
+    for profile, nested, mode in product(("dev", "wasm"), (False, True), ("plain", "callable", "single")):
+        callable_check = mode == "callable"
+        single = mode == "single"
         with tempfile.TemporaryDirectory(prefix="wosy-installed-check-") as work:
             warm, cold = [Path(work) / n for n in ("warm", "independent")]
-            leaf = fixture(warm, "true", nested, callable_check)
-            fixture(cold, "false", nested, callable_check)
+            leaf = fixture(warm, "true", nested, callable_check, single)
+            fixture(cold, "false", nested, callable_check, single)
             a = check(binary, warm, profile)
             assert a[0] == 0, (profile, a)
             store = warm / ".wosy" / "incremental-daemon"
@@ -95,7 +105,7 @@ def main(path):
                 os.close(owner)
             b = check(binary, warm, profile)
             assert a == b, (profile, a, b)
-            leaf.write_text(leaf_text("false", callable_check), encoding="utf-8")
+            leaf.write_text(single_text("false") if single else leaf_text("false", callable_check), encoding="utf-8")
             c = check(binary, warm, profile)
             fresh = check(binary, cold, profile)
             assert c == fresh and c[0] == 19 and b"changed" in c[1], (profile, c, fresh)
