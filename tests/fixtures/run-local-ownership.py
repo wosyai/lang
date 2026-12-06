@@ -514,6 +514,28 @@ if __name__ == "__main__":
         u8(*Cell) peek = fn(cell) { (*cell).value };
     """))
     cases.extend(sibling_field_cases())
+    cases.extend([
+        ("callee returns the selected non-Copy record by value", """
+            Cell left = { .value = 3; };
+            Cell right = { .value = 9; };
+            Cell selected = choose(flag, left, right);
+            selected.value
+        """, (3, 9), """
+            Cell(bool, Cell, Cell) choose = fn(flag, left, right) {
+                if (flag) { left } else { right }
+            };
+        """),
+        ("editing a by-value Copy record leaves the caller unchanged", """
+            Point original = { .value = 3; };
+            Point result = update(flag, original);
+            original.value + result.value
+        """, (12, 6), """
+            Point(bool, Point) update = fn(flag, p) {
+                if (flag) { p.value = 9; };
+                p
+            };
+        """),
+    ])
     results = [check(cli, target, *case) for target in ("host", "wasi") for case in cases]
     print(f"{sum(results)}/{len(results)} passed")
     sys.exit(0 if all(results) else 1)
