@@ -5714,6 +5714,7 @@ pub(super) fn verify_named_pair_return<'a>(
 }
 
 #[cfg(feature = "internal-checker")]
+#[derive(Clone, Copy)]
 enum AxisProofValue<'a> {
     Literal(&'a BigInt),
     Identity,
