@@ -12,3 +12,4 @@ serde.workspace = true
 serde_json.workspace = true
 rowan.workspace = true
 wosy-syntax.workspace = true
+wosy-project.workspace = true
