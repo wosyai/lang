@@ -80,6 +80,23 @@ VALID = {
         };
         seen
     """, 2, 5),
+    "nested whole move restored before later borrow": ("""
+        Cell item = { .value = 2; };
+        *Cell before = &item;
+        u8 seen = (*before).value;
+        if (flag) {
+            if (seen == 2) {
+                Cell saved = item;
+                seen = saved.value;
+                item = { .value = 7; };
+            };
+        } else {
+            *Cell sibling = &item;
+            seen = (*sibling).value;
+        };
+        *Cell after = &item;
+        seen + (*after).value
+    """, 9, 4),
     "shared copies and last use": ("""
         u8 value = 3;
         *u8 a = &value;
@@ -227,6 +244,20 @@ INVALID = {
         view;
         saved.value
     """,
+    "only the post-join occurrence follows a nested whole move": """
+        Cell item = { .value = 2; };
+        *Cell before = &item;
+        u8 seen = (*before).value;
+        if (flag) {
+            if (seen == 2) { Cell saved = item; seen = saved.value; };
+        } else {
+            *Cell sibling = &item;
+            seen = (*sibling).value;
+        };
+        *Cell after = &item; # conflict
+        after;
+        seen
+    """,
     "move with shared loan": """
         Cell first = { .value = 1; };
         *u8 observer = &first.value;
@@ -306,7 +337,8 @@ def check(cli, target, name, body, expected):
             for line_number, line in enumerate(source.splitlines(), 1):
                 if "# conflict" in line:
                     column = line.index("&") + 1
-                    ok = ok and f"src/main.w:{line_number}:{column}" in build.stderr
+                    ok = (ok and build.stderr.count("error[") == 1
+                          and f"src/main.w:{line_number}:{column}" in build.stderr)
         else:
             ok = build.returncode == 0
             if ok:
