@@ -13014,6 +13014,11 @@ impl<'a> MainFlowProofCase<'a> {
             let categorical_parameter = body.boundary.parameters.first()
                 .is_some_and(|parameter| matches!(parameter.ty, ScalarType::Bool | ScalarType::Char));
             checked_scalar_guard_slots::<true>(body, filter, categorical_parameter, true)
+        } else if import_entry_catalog_plan(plan) && !named_mixed {
+            // Bare owner-bound scalar claims carry each checked formal
+            // separately. The evaluated call decides whether independent
+            // rectangles or a shared symbolic axis are actually available.
+            checked_scalar_guard_slots_with_arity::<false>(body, filter, false, false, body.boundary.parameters.len())
         } else { checked_scalar_guard_slots::<false>(body, filter, named_mixed, false) }
             .ok_or(ProjectCheck::Unsupported)?;
         let goal = child(&child(plan.proof, SyntaxKind::ProofEnsures)?, SyntaxKind::Expression)?;
