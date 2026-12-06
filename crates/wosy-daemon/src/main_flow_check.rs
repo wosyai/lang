@@ -622,7 +622,7 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
                         };
                         if let Some(bytes) = next {
                             artifacts.push((coarse, bytes, false));
-                        } else if let Some(prior) = coarse_checkpoint.filter(|prior| prior.inherited && previous.is_some()) {
+                        } else if let Some(prior) = coarse_checkpoint.filter(|prior| prior.inherited && consumed_previous) {
                             artifacts.push((coarse, prior.bytes, true));
                         }
                     }
