@@ -146,6 +146,17 @@ proof unchanged for same(entry) -> (out) ensures (out == core.old(entry)) {}
                 assert result == oracle, (profile, "refuted proof", result, oracle)
 
 
+def malformed_parity(binary,incumbent):
+    binary,incumbent=map(lambda s:Path(s).absolute(),(binary,incumbent))
+    with tempfile.TemporaryDirectory(prefix="wosy-installed-malformed-") as work:
+        root=Path(work)/"project"
+        source=fixture(root,"true",single=True)
+        source.write_text("%%start\nthis = ;\n%%end\n")
+        oracle=check(incumbent,root,"dev")
+        assert oracle[0]==2 and b"S0001" in oracle[2],oracle
+        assert check(binary,root,"dev")==oracle
+
+
 def reject_modified_install(path):
     binary = Path(path).absolute()
     # Use a private disposable staging prefix on the same filesystem.
@@ -178,3 +189,4 @@ if __name__ == "__main__":
     main(sys.argv[1], sys.argv[2])
     reject_modified_install(sys.argv[1])
     proof_parity(sys.argv[1], sys.argv[2])
+    malformed_parity(sys.argv[1], sys.argv[2])

@@ -50,7 +50,7 @@
  #[cfg(target_os = "linux")]
  fn run_installed(digest: &str, target: Option<&str>, profile: &str) -> Result<u8, String> {
 -    use std::{fs::{File, OpenOptions}, io::{Seek, SeekFrom, Write}, net::Shutdown,
-+    use std::{fs::{File, OpenOptions}, io::{Seek, SeekFrom, Write}, 
++    use std::{fs::{File, OpenOptions}, io::{Seek, SeekFrom, Write},
          os::fd::{AsRawFd, OwnedFd}, os::unix::{fs::OpenOptionsExt, net::UnixStream},
          path::Path, process::{Command, Stdio}};
  
@@ -63,7 +63,7 @@
          .map_err(|e| error(&e.to_string()))?;
      payload.push(b'\n');
      let (mut channel, peer) = UnixStream::pair().map_err(|e| error(&e.to_string()))?;
-@@ -66,13 +66,61 @@
+@@ -66,13 +66,68 @@
          .arg("main-flow-owner").env_clear().stdin(Stdio::from(OwnedFd::from(peer)))
          .stdout(Stdio::inherit()).stderr(Stdio::inherit())
          .spawn().map_err(|e| error(&e.to_string()))?;
@@ -71,12 +71,15 @@
 -        let _ = child.kill();
 -        let _ = child.wait();
 -        return Err(error(&cause.to_string()));
--    }
++    let mut waiting_for_selection=false;
 +    let handshake=(|| -> Result<u8,String> {
 +        channel.write_all(&payload).map_err(|e| error(&e.to_string()))?;
-+        canonical_exchange(&root,target,profile,&mut channel)
++        canonical_exchange(&root,target,profile,&mut channel,&mut waiting_for_selection)
 +    })();
-+    if handshake.is_err() { drop(channel); let _=child.wait(); return handshake; }
++    if handshake.is_err() {
++        if waiting_for_selection { let _=channel.write_all(b"\"cancel\"\n"); }
++        drop(channel); let _=child.wait(); return handshake;
+     }
      drop(channel);
      let status = child.wait().map_err(|e| error(&e.to_string()))?;
 -    status.code().and_then(|code| u8::try_from(code).ok())
@@ -87,7 +90,7 @@
 +
 +
 +#[cfg(target_os="linux")]
-+fn canonical_exchange(root:&std::path::Path,target:Option<&str>,profile:&str,channel:&mut std::os::unix::net::UnixStream)->Result<u8,String> {
++fn canonical_exchange(root:&std::path::Path,target:Option<&str>,profile:&str,channel:&mut std::os::unix::net::UnixStream,waiting_for_selection:&mut bool)->Result<u8,String> {
 +    use std::io::{BufRead,Write};
 +    use crate::{configured_check as cfg,ProjectConfiguration,ScalarCheckerScope};
 +    fn send(w:&mut impl Write,v:&impl serde::Serialize)->Result<(),String>{
@@ -101,6 +104,7 @@
 +    }
 +    let mut inbox=std::io::BufReader::new(channel.try_clone().map_err(|e|e.to_string())?);
 +    if read::<String>(&mut inbox)?!="ready"{return Err("Check owner failed to acquire custody".into())}
++    *waiting_for_selection=true;
 +    let (config,manifest)=ProjectConfiguration::load_with_manifest(root)?;
 +    let name=config.resolve_target(target)?;
 +    let project=crate::ProjectContext::from_manifest(root,&name,manifest.as_table())?;
@@ -116,6 +120,8 @@
 +    struct Selection<'a> { target:&'a str,profile:&'a str,layout:wosy_project::TargetLayout,
 +        categories:&'a [String],opaque_artifact:bool,exports:&'a Option<std::collections::BTreeMap<String,String>>,
 +        manifest_digest:[u8;32],graph:&'a wosy_project::SourceGraph,texts:Vec<&'a String> }
++    *waiting_for_selection=false;
++    send(channel,&"select")?;
 +    send(channel,&Selection{target:&name,profile,layout:artifact.target_layout()?,categories:&project.comment_categories,
 +        opaque_artifact:config.builders.contains_key(&artifact.builder),exports:&artifact.exports,
 +        manifest_digest:*blake3::hash(manifest.raw().as_bytes()).as_bytes(),graph:&prepared.graph,texts})?;

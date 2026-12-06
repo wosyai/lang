@@ -32,6 +32,14 @@ pub(super) async fn run(root:&Path,target:Option<&str>,profile:&str,image:[u8;32
     let store=custody.open_store()?;
     let result=async {
         send(w,&"ready")?;
+        // The canonical frontend may reject the source before it has any
+        // admissible selection. This is a terminal compiler diagnostic, not
+        // a broken transport or another reason to evaluate the source.
+        match read::<String>(r)?.as_str() {
+            "cancel"=>return Ok(()),
+            "select"=>{},
+            _=>return Err("invalid canonical Check preparation disposition".into()),
+        }
         let selected:Selected=read(r)?;
         if selected.profile!=profile || target.is_some_and(|t|t!=selected.target) {
             return Err("canonical Check selection differs from requested target/profile".into());
