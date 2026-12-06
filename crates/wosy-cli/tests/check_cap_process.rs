@@ -7131,3 +7131,49 @@ fn imported_literal_result_can_select_the_earlier_verified_call_without_replacin
         assert!(diagnostic.contains("proof wrong_value") && !diagnostic.contains("proof earlier_value"), "{diagnostic}");
     }
 }
+
+#[test]
+fn true_old_entry_show_cannot_substitute_its_relation_for_the_terminal_goal() {
+    for layout in ["native", "wasm-wasip1"] {
+        for (value, expected_status, failed_claim) in [
+            (6, 1, "core.show(out <= core.old(entry))"),
+            (7, 1, "out < 7"),
+        ] {
+            let project = Fixture::new();
+            let source = format!(r#"%%start
+                i16(i16,i16) choose = fn(tag, original) {{
+                    if (original == 0) {{}};
+                    if (tag == 0) {{ 7 }} else {{ original }}
+                }};
+                proof exact for choose(flag, entry) -> (out)
+                    where (entry >= 0) ensures (out < 7) {{
+                    core.show(out <= core.old(entry));
+                }}
+                i16 observed = choose(0, {value});
+            %%end"#);
+            project.package("", layout, "dev", "", &source);
+            let result = project.run(&["--main-flow-only", "--all-errors"]);
+            let diagnostic = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(result.status.code(), Some(expected_status), "{layout}: {diagnostic}");
+            assert_eq!(diagnostic.matches("proof obligation failed").count(), 1, "{diagnostic}");
+            let primary = diagnostic.lines().filter(|line| line.contains("not satisfied by this call"))
+                .collect::<Vec<_>>();
+            assert_eq!(primary.len(), 1, "{diagnostic}");
+            let caret_count = primary[0].chars().filter(|&c| c == '^').count();
+            assert_eq!(caret_count, failed_claim.len(), "{diagnostic}");
+        }
+        let project = Fixture::new();
+        project.package("", layout, "dev", "", r#"%%start
+            i16(i16,i16) choose = fn(tag, original) {
+                if (original == 0) {};
+                if (tag == 0) { 7 } else { original }
+            };
+            proof exact for choose(flag, entry) -> (out)
+                where (entry >= 0) ensures (out < 7) {
+                core.show(out <= core.old(entry));
+            }
+            i16 observed = choose(1, 6);
+        %%end"#);
+        assert_terminal(&project.run(&["--main-flow-only", "--all-errors"]), 0, b"", b"");
+    }
+}

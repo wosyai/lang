@@ -13860,7 +13860,7 @@ impl ActualIntegerObserver for MainFlowProofObserver<'_> {
                                 None
                             }
                         }
-                        Some(MainFlowAuthoredShows::Entry { span, slot, relation }) => {
+                        Some(MainFlowAuthoredShows::Entry { span, slot, relation: step_relation }) => {
                             let Some(argument) = arguments.get(*slot) else {
                                 self.incomplete = true;
                                 return;
@@ -13868,8 +13868,10 @@ impl ActualIntegerObserver for MainFlowProofObserver<'_> {
                             if !applies() {
                                 continue;
                             }
-                            if !relation.accepts(value.cmp(*argument)) {
+                            if !step_relation.accepts(value.cmp(*argument)) {
                                 Some(*span)
+                            // A successful show supplies a fact; the
+                            // authored ensures still has its own relation.
                             } else if relation.accepts(value.cmp(bound.as_ref())) {
                                 continue;
                             } else {
