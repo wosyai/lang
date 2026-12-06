@@ -476,7 +476,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
         };
         if !matches!(body.prepared_plain_name(*expression), Some(PlainNameIdentity::Lexical(input)) if input == formal)
             || !provider_body.checker_pure_calling_frame() || !provider_body.call_occurrences.is_empty()
-            || !provider_body.checker_directives.is_empty() || !provider_body.structure.module_storage_uses.is_empty()
+            || !provider_body.structure.checker_directives.is_empty() || !provider_body.structure.module_storage_uses.is_empty()
             || !provider_body.callable_escapes.is_empty() || provider_body.contextual_formal().is_some()
         {
             return Err(ProjectCheck::Unsupported);
