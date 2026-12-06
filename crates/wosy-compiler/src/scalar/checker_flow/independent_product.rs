@@ -280,6 +280,88 @@ impl ProductComposition {
         }
         Some(None)
     }
+    pub(in super::super) fn verify_reached<'a>(
+        &self, call: &ActualCallResult, args: &[ArgumentSource<'_>], provider: &'a FunctionCallSites,
+        guard: &[IntegerSet], goal: PartitionedProofGoal<'_>, work: &mut usize,
+    ) -> Option<Option<SymbolicLiteralFailure<'a>>> {
+        let mut visit = |span, inputs: &[Rc<IntegerSet>], result: &IntegerPairPartitionOutput| {
+            if inputs.len() != args.len() || guard.len() != args.len() { return None; }
+            'lanes: for (entry, bindings) in &self.lanes {
+                let mut domains = entry.clone();
+                let values = args.iter().map(|a| argument_expression(a, bindings)).collect::<Option<Vec<_>>>()?;
+                for ((value, available), allowed) in values.iter().zip(inputs).zip(guard) {
+                    if !restrict_argument(&mut domains, value.clone(), available, work)?
+                        || !restrict_argument(&mut domains, value.clone(), allowed, work)? {
+                        continue 'lanes;
+                    }
+                }
+                let output = match result {
+                    IntegerPairPartitionOutput::Singleton(_) => result.clone(),
+                    IntegerPairPartitionOutput::InputAlias(axis) => values.get(*axis)?.clone(),
+                    IntegerPairPartitionOutput::InputAffine(axis, t) => transform_expression(values.get(*axis)?, t)?,
+                };
+                let point = match goal {
+                    PartitionedProofGoal::EntryEquality(axis) => unequal_point(&domains, &output, values.get(axis)?)?,
+                    PartitionedProofGoal::EntryAffineEquality {slot, transform} => {
+                        let wanted = transform_expression(values.get(slot)?, transform)?;
+                        unequal_point(&domains, &output, &wanted)?
+                    }
+                    PartitionedProofGoal::Literal(relation, bound) => {
+                        let wanted = match &output {
+                            IntegerPairPartitionOutput::Singleton(n) =>
+                                !relation.accepts(n.singleton_value()?.cmp(bound)),
+                            IntegerPairPartitionOutput::InputAlias(axis) => {
+                                let domain = domains.get_mut(*axis)?;
+                                *domain = Rc::new(domain.keep_relation(relation.complement(), bound));
+                                !domain.is_empty()
+                            }
+                            IntegerPairPartitionOutput::InputAffine(axis, t) => {
+                                let domain = domains.get_mut(*axis)?;
+                                let (r, cut) = t.pull_back_cut(relation.complement(), bound);
+                                *domain = Rc::new(domain.keep_relation(r, &cut));
+                                !domain.is_empty()
+                            }
+                        };
+                        if wanted {
+                            Some(domains.iter().map(|d| d.extremes().map(|(lo, _)| lo.clone())).collect::<Option<Vec<_>>>()?)
+                        } else { None }
+                    }
+                };
+                let Some(point) = point else { continue; };
+                let cells = values.iter().map(|v| Some(Rc::new(IntegerSet::singleton(&evaluate_at(v, &point)?))))
+                    .collect::<Option<Vec<_>>>()?;
+                return Some(Some(SymbolicLiteralFailure {
+                    output: span, returned: evaluate_at(&output, &point)?, witness_outside_domain: false,
+                    state: IntegerInputs::from_cells(vec![cells]),
+                    axes: provider.boundary.checker_parameter_bindings.as_deref()?.iter().zip(&provider.boundary.parameters)
+                        .map(|(binding, parameter)| (binding, &parameter.ty)).collect(),
+                }));
+            }
+            Some(None)
+        };
+        match call {
+            ActualCallResult::Product(product) => for p in &product.pieces {
+                if let Some(failure) = visit(p.span, &p.inputs, &p.output)? { return Some(Some(failure)); }
+            },
+            ActualCallResult::PartitionedIntegerPair(pair) if pair.caller_axes == [0,1] => for p in &pair.pieces {
+                if p.anchor != 0 { return None; }
+                if let Some(failure) = visit(p.span, &p.inputs, &p.output)? { return Some(Some(failure)); }
+            },
+            ActualCallResult::PartitionedInteger(pieces) => for p in pieces {
+                let output = match &p.output {
+                    IntegerPartitionOutput::Singleton(v) => IntegerPairPartitionOutput::Singleton(Rc::clone(v)),
+                    IntegerPartitionOutput::InputAlias => IntegerPairPartitionOutput::InputAlias(0),
+                    IntegerPartitionOutput::InputAffine(t) => IntegerPairPartitionOutput::InputAffine(0, Rc::clone(t)),
+                };
+                if let Some(failure) = visit(p.span, std::slice::from_ref(&p.input), &output)? {
+                    return Some(Some(failure));
+                }
+            },
+            _ => return None,
+        }
+        Some(None)
+    }
+
     pub(in super::super) fn finish(self, span: super::super::ByteSpan, work: &mut usize)->Option<ProductReceipt> {
         let product=ProductReceipt {entry:self.entry, pieces:self.lanes.into_iter().map(|(inputs,mut outputs)| {
             Some(ProductPiece{span,inputs,output:outputs.pop()?})
@@ -308,4 +390,54 @@ fn reachable_arguments_respect_both_views_of_the_same_input() {
     let eq = |n| IntegerSet::singleton(&BigInt::from(n));
     assert_eq!(plan.reachable_arguments(&args, &[eq(4), eq(7)], &mut 0), Some(None));
     assert_eq!(plan.reachable_arguments(&args, &[eq(4), eq(5)], &mut 0), Some(Some(vec![4.into(), 5.into()])));
+}
+
+fn expression_axis(expr: &IntegerPairPartitionOutput) -> Option<usize> {
+    match expr {
+        IntegerPairPartitionOutput::Singleton(_) => None,
+        IntegerPairPartitionOutput::InputAlias(axis) | IntegerPairPartitionOutput::InputAffine(axis, _) => Some(*axis),
+    }
+}
+
+fn evaluate_at(expr: &IntegerPairPartitionOutput, point: &[BigInt]) -> Option<BigInt> {
+    Some(match expr {
+        IntegerPairPartitionOutput::Singleton(v) => v.singleton_value()?.clone(),
+        IntegerPairPartitionOutput::InputAlias(axis) => point.get(*axis)?.clone(),
+        IntegerPairPartitionOutput::InputAffine(axis, t) => t.apply_point(point.get(*axis)?),
+    })
+}
+
+/// Exact equality witness for two unit-affine expressions on a Cartesian
+/// box. Only a common source can cancel a varying expression.
+fn unequal_point(
+    inputs: &[Rc<IntegerSet>], left: &IntegerPairPartitionOutput, right: &IntegerPairPartitionOutput,
+) -> Option<Option<Vec<BigInt>>> {
+    let mut point = inputs.iter().map(|axis| axis.extremes().map(|(lo, _)| lo.clone()))
+        .collect::<Option<Vec<_>>>()?;
+    if evaluate_at(left, &point)? != evaluate_at(right, &point)? {
+        return Some(Some(point));
+    }
+    let lhs = expression_axis(left);
+    let rhs = expression_axis(right);
+    for axis in [lhs, rhs].into_iter().flatten() {
+        let (lo, hi) = inputs.get(axis)?.extremes()?;
+        point[axis] = hi.clone();
+        if evaluate_at(left, &point)? != evaluate_at(right, &point)? {
+            return Some(Some(point));
+        }
+        point[axis] = lo.clone();
+    }
+    Some(None)
+}
+
+fn transform_expression(expr: &IntegerPairPartitionOutput, transform: &IntegerAffineTransform)
+    -> Option<IntegerPairPartitionOutput> {
+    Some(match expr {
+        IntegerPairPartitionOutput::Singleton(value) => IntegerPairPartitionOutput::Singleton(
+            Rc::new(IntegerSet::singleton(&transform.apply_point(value.singleton_value()?)))),
+        IntegerPairPartitionOutput::InputAlias(axis) => IntegerPairPartitionOutput::InputAffine(*axis,
+            Rc::new(transform.compose(&IntegerAffineTransform::unit(false, BigInt::default())))),
+        IntegerPairPartitionOutput::InputAffine(axis, t) => IntegerPairPartitionOutput::InputAffine(
+            *axis, Rc::new(transform.compose(t))),
+    })
 }

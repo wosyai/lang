@@ -7501,6 +7501,23 @@ fn independent_derived_import_arguments_keep_the_sources_of_both_derived_values(
             assert_eq!(result.status.code(),Some(1),"{result:?}");
             assert!(String::from_utf8_lossy(&result.stderr).contains("consumer_claim"));
 
+            let correlated = shared.replace("depmod.choose(first,second,z)", "depmod.choose(first,second,first)")
+                .replace("wrap = fn(x,z)", "wrap = fn(x)")
+                .replace("i16(i16,i16) wrap", "i16(i16) wrap")
+                .replace("for wrap(x,z)", "for wrap(x)")
+                .replace(" && z <= 4", "")
+                .replace("out == core.old(z)", "out == core.old(x) + 1");
+            fs::write(project.0.join("src/main.w"),&correlated).unwrap();
+            let author = provider.replace("out == core.old(c)", "out == core.old(b) + 2");
+            fs::write(project.0.join("dep/src/main.w"),&author).unwrap();
+            assert_terminal(&project.run(flags),0,b"",b"");
+            fs::write(project.0.join("dep/src/main.w"),author.replace("core.old(b) + 2","core.old(b) + 1")).unwrap();
+            let result=project.run(flags);
+            assert_eq!(result.status.code(),Some(1),"{result:?}");
+            let diagnostic=String::from_utf8_lossy(&result.stderr);
+            assert!(diagnostic.contains("select_claim") && diagnostic.contains("proof obligation failed"),"{diagnostic}");
+            fs::write(project.0.join("dep/src/main.w"),provider).unwrap();
+
         }
     }
 }
