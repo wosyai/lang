@@ -648,6 +648,29 @@ if __name__ == "__main__":
             };
         """),
     ])
+    pair_declaration = """
+        (Cell, Cell)(Cell, Cell) relay_pair = fn(first, second) {
+            first, second
+        };
+    """
+    pair_args = """
+        Cell first = { .value = 3; };
+        Cell second = { .value = 9; };
+    """
+    cases.extend([
+        ("receive both move-only results in order", pair_args + """
+            Cell left, Cell right = relay_pair(first, second);
+            left.value + 2 * right.value
+        """, (21, 21), pair_declaration),
+        ("discard the trailing move-only result", pair_args + """
+            Cell left = relay_pair(first, second);
+            left.value
+        """, (3, 3), pair_declaration),
+        ("discarding a transferred result does not restore the source", pair_args + """
+            Cell left = relay_pair(first, second);
+            second.value + left.value
+        """, None, pair_declaration),
+    ])
     results = [check(cli, target, *case) for target in ("host", "wasi") for case in cases]
     print(f"{sum(results)}/{len(results)} passed")
     sys.exit(0 if all(results) else 1)
