@@ -166,7 +166,12 @@ fn main() -> ExitCode {
             } else {
                 ScalarCheckerScope::CurrentPackage
             };
-            let result = if all_errors {
+            let installed = if all_errors && main_flow_only && !dependencies {
+                installed_main_flow::dispatch(target.as_deref(), &profile)
+            } else { None };
+            let result = if let Some(dispatched) = installed {
+                dispatched
+            } else if all_errors {
                 check_command(target.as_deref(), &profile, scope, dependencies)
             } else {
                 let limit = max_errors.unwrap_or(std::num::NonZeroUsize::MIN);
@@ -521,6 +526,8 @@ mod canonical_loader;
 mod configured_check;
 #[cfg(feature = "internal-checker")]
 mod main_flow_provider;
+#[cfg(feature = "internal-checker")]
+mod installed_main_flow;
 #[cfg(feature = "internal-checker")]
 use configured_check::{InternalCheckEffect, InternalCheckStatus, OrderedCheckEffects};
 
