@@ -36,14 +36,14 @@ main_artifact = "main"
 main_artifact = "main"
 """
 MAIN = '%%start\nlib = namespace app "library.w";\n%%end\n'
-LEAF = '%%start\ncore.require(%s, { .stdout = "changed"; .stderr = ""; .code = 19; .files = []; });\n%%end\n'
+LEAF = '%%start\ncore.require(ALLOWED, { .stdout = "changed"; .stderr = ""; .code = 19; .files = []; });\n%%end\n'
 
 
 def fixture(root, allowed):
     root.mkdir()
     (root / "wosy.toml").write_text(MANIFEST, encoding="utf-8")
     (root / "main.w").write_text(MAIN, encoding="utf-8")
-    (root / "library.w").write_text(LEAF % allowed, encoding="utf-8")
+    (root / "library.w").write_text(LEAF.replace("ALLOWED", allowed), encoding="utf-8")
 
 
 def check(binary, project, profile):
@@ -64,7 +64,7 @@ def main(path):
             a = check(binary, warm, profile)
             b = check(binary, warm, profile)
             assert a == b and a[0] == 0, (profile, a, b)
-            (warm / "library.w").write_text(LEAF % "false", encoding="utf-8")
+            (warm / "library.w").write_text(LEAF.replace("ALLOWED", "false"), encoding="utf-8")
             c = check(binary, warm, profile)
             fresh = check(binary, cold, profile)
             assert c == fresh and c[0] == 19 and b"changed" in c[1], (profile, c, fresh)
