@@ -603,7 +603,7 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
             }
             let origin = if consumed_previous || consumed_modules.contains(&true) {
                 MainFlowCheckOrigin::Resumed
-            } else if previous.is_some() {
+            } else if previous.is_some() || retained.iter().any(Option::is_some) {
                 MainFlowCheckOrigin::Unconsumed
             } else {
                 MainFlowCheckOrigin::Derived
