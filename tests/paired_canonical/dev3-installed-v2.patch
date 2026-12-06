@@ -105,10 +105,10 @@
 +    let mut inbox=std::io::BufReader::new(channel.try_clone().map_err(|e|e.to_string())?);
 +    if read::<String>(&mut inbox)?!="ready"{return Err("Check owner failed to acquire custody".into())}
 +    *waiting_for_selection=true;
-+    let (config,manifest)=ProjectConfiguration::load_with_manifest(root)?;
-+    let name=config.resolve_target(target)?;
-+    let project=crate::ProjectContext::from_manifest(root,&name,manifest.as_table())?;
-+    let (_,_,artifact,_)=config.artifact_profile(&name,profile)?;
++    let (config,manifest)=ProjectConfiguration::load_with_manifest(root).map_err(|e|format!("check: invalid manifest: {e}"))?;
++    let name=config.resolve_target(target).map_err(|_|"check: invalid target")?;
++    let project=crate::ProjectContext::from_manifest(root,&name,manifest.as_table()).map_err(|_|"check: invalid target")?;
++    let (_,_,artifact,_)=config.artifact_profile(&name,profile).map_err(|_|"check: invalid target profile")?;
 +    let scope=ScalarCheckerScope::MainFlowOnly;
 +    let prepared=cfg::prepare_target_from_manifest(root,&config,&manifest,Some(&name),profile,scope,Some(Vec::new())).map_err(|e|match e {
 +        cfg::ConfiguredCheckLoadError::Canonical(f)|cfg::ConfiguredCheckLoadError::Dormant(f)=>f.report_check(None),
@@ -134,7 +134,7 @@
 +    if read::<String>(&mut inbox)?!="committed"{return Err("Check state was not committed".into())}
 +    let receipt=cfg::ConfiguredCheckReceipt{root:prepared.root,outcome,texts:prepared.texts};
 +    let stderr=crate::StandardStream::stderr(crate::ColorChoice::Auto);
-+    let status=crate::publish_configured_check_receipts_with_limit(&[receipt],scope,false,&mut std::io::stdout().lock(),&mut stderr.lock(),None)?;
-+    send(channel,&"published")?;
-+    Ok(status)
++    let status=crate::publish_configured_check_receipts_with_limit(&[receipt],scope,false,&mut std::io::stdout().lock(),&mut stderr.lock(),None);
++    send(channel,&if status.is_ok() {"published"} else {"publication_failed"})?;
++    status
 +}

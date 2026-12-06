@@ -64,7 +64,7 @@ pub(super) async fn run(root:&Path,target:Option<&str>,profile:&str,image:[u8;32
         send(w,&"committed")?;
         // Keep the normal project custody through the compiler's own publication.
         let published:String=read(r)?;
-        if published!="published"{return Err("canonical Check publication not acknowledged".into())}
+        if !matches!(published.as_str(),"published"|"publication_failed"){return Err("canonical Check publication not acknowledged".into())}
         Ok(())
     }.await;
     store.close().await?;
