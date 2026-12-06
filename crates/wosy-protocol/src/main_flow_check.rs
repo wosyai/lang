@@ -47,6 +47,37 @@ pub enum MainFlowCheckReply {
     NoCompleteResult { version: u16 },
 }
 
+/// Reply payload for an explicitly linked compiler provider. The existing
+/// MainFlow frame binding supplies selected-input and evaluator authority;
+/// this value cannot select a project or publish authored effects.
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MainFlowProviderResult<E> {
+    /// An exact saved state, with no terminal report or effects.
+    Suspended { checkpoint: Vec<u8>, consumed_previous: bool },
+    /// Ordered evidence, not a permission to apply authored effects.
+    Complete { report: E, consumed_previous: bool },
+    /// The provider could not evaluate this request.
+    Unavailable,
+}
+
+impl<E> MainFlowProviderResult<E> {
+    /// Validate cross-request facts before handing the reply to the owner.
+    /// An offered continuation is not evidence that it was consumed.
+    pub fn validate_checkpoint_receipt(&self, offered: bool) -> Result<(), &'static str> {
+        let consumed = match self {
+            Self::Suspended { checkpoint, consumed_previous } => {
+                if checkpoint.is_empty() { return Err("empty Check continuation"); }
+                *consumed_previous
+            }
+            Self::Complete { consumed_previous, .. } => *consumed_previous,
+            Self::Unavailable => false,
+        };
+        if consumed && !offered { return Err("Check provider consumed no offered continuation"); }
+        Ok(())
+    }
+}
+
 // One fixed-size wire chunk at a time. A canceled async consumer drops the
 // channel; a blocked decoder then wakes with an unsealed-stream error.
 enum DecodeInput { Chunk(Vec<u8>), Sealed }
@@ -210,4 +241,24 @@ mod tests {
         });
     }
 
+}
+
+
+#[cfg(test)]
+mod provider_result_tests {
+    use super::*;
+
+    #[test]
+    fn provider_cannot_claim_missing_state_or_attach_effects_to_suspend() {
+        let completed = MainFlowProviderResult::Complete { report: vec![5], consumed_previous: true };
+        assert!(completed.validate_checkpoint_receipt(false).is_err());
+        assert!(completed.validate_checkpoint_receipt(true).is_ok());
+        let suspended = MainFlowProviderResult::<Vec<u8>>::Suspended {
+            checkpoint: Vec::new(), consumed_previous: false,
+        };
+        assert!(suspended.validate_checkpoint_receipt(false).is_err());
+        assert!(serde_json::from_str::<MainFlowProviderResult<Vec<u8>>>(
+            r#"{"state":"suspended","checkpoint":[7],"consumed_previous":false,"report":[5]}"#
+        ).is_err());
+    }
 }
