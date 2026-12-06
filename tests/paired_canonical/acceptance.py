@@ -1,6 +1,6 @@
 """Run against an isolated Dev3 canonical snapshot emitter and Dev6 graph consumer.
 No edits to a working Dev3 checkout; separate processes for every warm/cold invocation.
-Args: pinned snapshot emitter, official Check CLI, Dev6 fixture executable.
+Args: pinned snapshot emitter, pinned provider, independent incumbent CLI, Dev6 fixture executable.
 """
 import json
 import sys
@@ -10,7 +10,7 @@ import subprocess
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from installed_main_flow_check import fixture, check, leaf_text
 
-EMITTER, PROVIDER, CONSUMER = map(lambda x:str(Path(x).resolve()), sys.argv[1:])
+EMITTER, PROVIDER, INCUMBENT, CONSUMER = map(lambda x:str(Path(x).resolve()), sys.argv[1:])
 def snapshot(root,profile):
     return subprocess.run([EMITTER, 'dev6-test-snapshot', 'app', profile], cwd=root, check=True, capture_output=True).stdout
 def run(root, storage, profile):
@@ -23,7 +23,7 @@ def case(folder, profile, proof):
     if proof:
         src = '%%start\ni16(i16) same = fn(v) { v };\ni16 result = same(7);\nproof unchanged for same(entry) -> (out) ensures (out == core.old(entry)) {}\n%%end\n'
         leaf.write_text(src)
-    assert check(PROVIDER,root,profile)==(0,b'',b'')
+    assert check(INCUMBENT,root,profile)==(0,b'',b'')
     if not proof:
         # A source packet from a different revision must not be treated as
         # an ordinary recomputation or written into the store.
@@ -36,11 +36,14 @@ def case(folder, profile, proof):
     first, graph=run(root,db,profile)
     assert len(graph['nodes'])==(1 if proof else 3)
     second, _=run(root,db,profile)
-    assert (first['offered'],first['consumed'],second['offered'],second['consumed'])==(False,False,True,True),(first,second)
+    # The pinned provider only serializes a proof-free startup. Named proofs
+    # must still yield the canonical verdict; do not claim an unproduced hit.
+    hits=(first['offered'],first['consumed'],second['offered'],second['consumed'])
+    assert hits==((False,False,False,False) if proof else (False,False,True,True)),(first,second)
     assert first['report']==second['report']==[],first
     if proof: leaf.write_text(src.replace('out ==','out !='))
     else: leaf.write_text(leaf_text("false",True))
-    oracle=check(PROVIDER,root,profile)
+    oracle=check(INCUMBENT,root,profile)
     changed, after=run(root,db,profile)
     independent,_=run(root,cold,profile)
     assert changed==independent and not changed['offered'] and not changed['consumed'],(changed,independent)
@@ -53,7 +56,7 @@ def case(folder, profile, proof):
         assert oracle==(19,b'changed',b''),oracle
         effects=[d['Effects']['deferred'] for d in report if 'Effects' in d]
         assert len(effects)==1 and bytes(effects[0]['stdout'])==oracle[1] and bytes(effects[0]['stderr'])==oracle[2],effects
-    print(profile, 'valid/refuted proof' if proof else 'main->middle->leaf', 'PASS: stored, resumed, invalidated, cold parity')
+    print(profile, 'named proof: canonical valid/refuted parity, no continuation' if proof else 'main->middle->leaf: stored, resumed, invalidated, cold parity')
 for profile in ('dev','wasm'):
     for proof in (False,True):
         with tempfile.TemporaryDirectory(prefix="wosy-canonical-cut-") as work:
