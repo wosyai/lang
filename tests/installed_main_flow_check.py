@@ -54,7 +54,7 @@ def single_text(allowed):
     return leaf_text(allowed, True).replace("%%end", "check_value(7);\n%%end")
 
 
-def fixture(root, allowed, nested=False, callable_check=False, single=False):
+def fixture(root, allowed, nested=False, callable_check=False, single=False, transitive=False):
     root.mkdir()
     manifest = MANIFEST
     source = root
@@ -69,6 +69,11 @@ def fixture(root, allowed, nested=False, callable_check=False, single=False):
         entry.write_text(single_text(allowed), encoding="utf-8")
         return entry
     main = MAIN.replace("%%end", "lib.check_value(7);\n%%end") if callable_check else MAIN
+    if transitive:
+        # Only the leaf contains the changing contract. Neither caller changes.
+        middle = MAIN.replace("%%end", "unit(i8) forward = fn(x) { lib.check_value(x); };\n%%end")
+        (source / "middle.w").write_text(middle, encoding="utf-8")
+        main = MAIN.replace("library.w", "middle.w").replace("%%end", "lib.forward(7);\n%%end")
     (source / "main.w").write_text(main, encoding="utf-8")
     leaf = source / "library.w"
     leaf.write_text(leaf_text(allowed, callable_check), encoding="utf-8")
@@ -86,13 +91,13 @@ def check(binary, project, profile):
 def main(path, incumbent_path):
     binary = Path(path).absolute()
     incumbent = Path(incumbent_path).absolute()
-    for profile, nested, mode in product(("dev", "wasm"), (False, True), ("plain", "callable", "single")):
-        callable_check = mode == "callable"
+    for profile, nested, mode in product(("dev", "wasm"), (False, True), ("plain", "callable", "single", "transitive")):
+        callable_check = mode in ("callable", "transitive")
         single = mode == "single"
         with tempfile.TemporaryDirectory(prefix="wosy-installed-check-") as work:
             warm, cold = [Path(work) / n for n in ("warm", "independent")]
-            leaf = fixture(warm, "true", nested, callable_check, single)
-            fixture(cold, "false", nested, callable_check, single)
+            leaf = fixture(warm, "true", nested, callable_check, single, mode == "transitive")
+            fixture(cold, "false", nested, callable_check, single, mode == "transitive")
             a = check(binary, warm, profile)
             assert a[0] == 0, (profile, a)
             store = warm / ".wosy" / "incremental-daemon"
