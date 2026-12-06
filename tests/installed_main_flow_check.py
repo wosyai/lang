@@ -118,6 +118,34 @@ def main(path, incumbent_path):
             assert c == fresh == before and c[0] == 19 and b"changed" in c[1], (profile, mode, nested, c, fresh, before)
 
 
+def proof_parity(binary, incumbent):
+    binary, incumbent = Path(binary).absolute(), Path(incumbent).absolute()
+    initial = """%%start
+i16(i16) same = fn(v) { v };
+i16 result = same(7);
+proof unchanged for same(entry) -> (out) ensures (out == core.old(entry)) {}
+%%end
+"""
+    for profile in ("dev", "wasm"):
+        with tempfile.TemporaryDirectory(prefix="wosy-installed-proof-") as work:
+            warm, cold = Path(work) / "warm", Path(work) / "cold"
+            source = fixture(warm, "true", single=True)
+            source.write_text(initial, encoding="utf-8")
+            expected = (0, b"", b"")
+            assert check(incumbent, warm, profile) == expected
+            for _ in range(2):
+                result = check(binary, warm, profile)
+                assert result == expected, (profile, "valid proof", result)
+            opposite = initial.replace("out ==", "out !=")
+            source.write_text(opposite, encoding="utf-8")
+            fixture(cold, "true", single=True).write_text(opposite, encoding="utf-8")
+            oracle = check(incumbent, cold, profile)
+            assert oracle[0] == 1 and b"proof obligation failed" in oracle[2], oracle
+            for project in (warm, cold):
+                result = check(binary, project, profile)
+                assert result == oracle, (profile, "refuted proof", result, oracle)
+
+
 def reject_modified_install(path):
     binary = Path(path).absolute()
     # Use a private disposable staging prefix on the same filesystem.
@@ -149,3 +177,4 @@ def reject_modified_install(path):
 if __name__ == "__main__":
     main(sys.argv[1], sys.argv[2])
     reject_modified_install(sys.argv[1])
+    proof_parity(sys.argv[1], sys.argv[2])
