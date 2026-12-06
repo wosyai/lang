@@ -103,6 +103,16 @@ VALID = {
         *Cell after = &item;
         seen + (*after).value
     """, 9, 4),
+    "restore compound field while sibling stays borrowed": ("""
+        Holder item = { .cell = { .value = 2; }; .other = 5; };
+        Cell saved = item.cell;
+        *u8 sibling = &item.other;
+        Cell replacement = { .value = 7; };
+        item.cell = replacement;
+        u8 side = *sibling;
+        Cell rebuilt = item.cell;
+        saved.value + side + rebuilt.value
+    """, 14, 14),
     "shared copies and last use": ("""
         u8 value = 3;
         *u8 a = &value;
@@ -263,6 +273,18 @@ INVALID = {
         *Cell after = &item; # conflict
         after;
         seen
+    """,
+    "field assignment transfers the replacement": """
+        Holder item = { .cell = { .value = 2; }; .other = 5; };
+        Cell replacement = { .value = 7; };
+        item.cell = replacement;
+        replacement.value + item.other
+    """,
+    "whole loan blocks a compound field write": """
+        Holder item = { .cell = { .value = 2; }; .other = 5; };
+        *Holder view = &item;
+        item.cell = { .value = 3; };
+        (*view).other
     """,
     "move with shared loan": """
         Cell first = { .value = 1; };
