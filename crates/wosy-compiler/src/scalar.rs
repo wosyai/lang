@@ -315,6 +315,7 @@ pub struct ReferenceBindingId {
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum ReferenceBindingKind {
     Declared,
+    ModuleStorage,
     CallOutput { point: CfgPointId, output: usize },
 }
 
@@ -380,6 +381,9 @@ pub struct ReturnedAllocationId {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ReferenceOrigin {
+    ModuleStorage {
+        loan: ReferenceLoanId,
+    },
     Fresh {
         allocation: ReturnedAllocationId,
         loan: ReferenceLoanId,

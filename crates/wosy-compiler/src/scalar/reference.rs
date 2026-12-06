@@ -202,6 +202,7 @@ fn derive_and_converge_program_references(
 enum ReferenceOriginKey {
     Fresh((u32, u32), (u32, u32)),
     BorrowedFrom(usize, (u32, u32)),
+    ModuleStorage(ReferenceBindingId, (u32, u32)),
     Null((u32, u32)),
     Invalid((u32, u32), (u32, u32)),
 }
@@ -213,6 +214,7 @@ impl ReferenceOriginKey {
             ReferenceOrigin::Fresh { allocation, loan } => {
                 Self::Fresh(range(loan.creation_span), range(allocation.creation_span))
             }
+            ReferenceOrigin::ModuleStorage { loan } => Self::ModuleStorage(loan.origin_place.binding.clone(), range(loan.creation_span)),
             ReferenceOrigin::BorrowedFrom { parameter, loan } => {
                 Self::BorrowedFrom(*parameter, range(loan.creation_span))
             }
@@ -337,6 +339,16 @@ enum CheckedReadSource<'a> {
 struct ReferencePlaceRoot<'a> {
     place: &'a ScalarPlace,
     ordinal: OccurrenceOrdinal,
+}
+
+fn module_binding(declaration: &SourceSpan) -> ReferenceBindingId {
+    ReferenceBindingId {
+        source: declaration.source.clone(),
+        function_span: declaration.range,
+        block_span: declaration.range,
+        declaration_span: declaration.range,
+        kind: ReferenceBindingKind::ModuleStorage,
+    }
 }
 
 enum PreparedPlaceRoot<'a> {
@@ -716,7 +728,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     .iter()
                     .map(|origin| match &self.cfg.facts[origin.0] {
                         ReferenceOrigin::Fresh { loan, .. }
-                        | ReferenceOrigin::BorrowedFrom { loan, .. } => Ok(loan),
+                        | ReferenceOrigin::ModuleStorage { loan } | ReferenceOrigin::BorrowedFrom { loan, .. } => Ok(loan),
                         ReferenceOrigin::Null { .. } | ReferenceOrigin::Invalid { .. } => Err(self
                             .missing_context(
                                 *span,
@@ -1978,8 +1990,13 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 },
                                 _,
                             ) => {
-                                let binding =
-                                    self.named_place_binding(name, *name_span, root.ordinal)?;
+                                let binding = match &self.call_sites.named_place_roots {
+                                    NamedPlaceRootFacts::Prepared(roots) => match roots.get(&root.ordinal) {
+                                        Some(NamedPlaceRootIdentity::ModuleValue(declaration)) => module_binding(declaration),
+                                        _ => self.named_place_binding(name, *name_span, root.ordinal)?,
+                                    },
+                                    NamedPlaceRootFacts::Raw => self.named_place_binding(name, *name_span, root.ordinal)?,
+                                };
                                 (
                                     binding.clone(),
                                     binding.declaration_span,
@@ -1991,7 +2008,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 ScalarPlace::Dereference { .. },
                                 Some(
                                     ReferenceOrigin::Fresh { loan, .. }
-                                    | ReferenceOrigin::BorrowedFrom { loan, .. },
+                                    | ReferenceOrigin::ModuleStorage { loan } | ReferenceOrigin::BorrowedFrom { loan, .. },
                                 ),
                             ) => (
                                 loan.origin_place.binding.clone(),
@@ -2028,6 +2045,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         && matches!(place, ScalarPlace::Name { .. })
                         && self.checked_scalar_storage.contains(&loan.origin_place.binding);
                     let fact = match parent {
+                        Some(ReferenceOrigin::ModuleStorage { .. }) => ReferenceOrigin::ModuleStorage { loan: loan.clone() },
+                        None if loan.origin_place.binding.kind == ReferenceBindingKind::ModuleStorage =>
+                            ReferenceOrigin::ModuleStorage { loan: loan.clone() },
                         Some(ReferenceOrigin::BorrowedFrom { parameter, .. }) => {
                             ReferenceOrigin::BorrowedFrom {
                                 parameter,
@@ -3056,7 +3076,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let binding = match &self.call_sites.named_place_roots {
                 NamedPlaceRootFacts::Prepared(roots) => match roots.get(&root.ordinal) {
                     Some(NamedPlaceRootIdentity::Lexical(binding)) => Some(binding.clone()),
-                    Some(NamedPlaceRootIdentity::ModuleValue(_)) => None,
+                    Some(NamedPlaceRootIdentity::ModuleValue(declaration)) => Some(module_binding(declaration)),
                     None if self
                         .call_sites
                         .structure
@@ -3435,7 +3455,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                         DirectDestinationIdentity::Introduce { binding, name } => {
                                             Some((binding.clone(), Some(name.as_str())))
                                         }
-                                        DirectDestinationIdentity::Module(_) => None,
+                                        DirectDestinationIdentity::Module(declaration) => Some((module_binding(declaration), None)),
                                     }
                                 }
                                 ReferenceAssignmentDestination::RawName => {
@@ -3494,7 +3514,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 .iter()
                                 .filter_map(|origin| match &self.cfg.facts[origin.0] {
                                     ReferenceOrigin::Fresh { loan, .. }
-                                    | ReferenceOrigin::BorrowedFrom { loan, .. } => {
+                                    | ReferenceOrigin::ModuleStorage { loan } | ReferenceOrigin::BorrowedFrom { loan, .. } => {
                                         Some(loan.clone())
                                     }
                                     ReferenceOrigin::Null { .. }
@@ -3978,7 +3998,7 @@ fn conflicting_live_loan(
                 continue;
             }
             let loan = match &facts[origin.0] {
-                ReferenceOrigin::Fresh { loan, .. } | ReferenceOrigin::BorrowedFrom { loan, .. } => loan,
+                ReferenceOrigin::Fresh { loan, .. } | ReferenceOrigin::ModuleStorage { loan } | ReferenceOrigin::BorrowedFrom { loan, .. } => loan,
                 _ => continue,
             };
             if !loan_borrows_place(loan, &place) {
@@ -4024,7 +4044,7 @@ fn assignment_pointer_candidates(
         .filter_map(|origin| {
             let loan = match &facts[origin.0] {
                 ReferenceOrigin::Fresh { loan, .. }
-                | ReferenceOrigin::BorrowedFrom { loan, .. } => loan,
+                | ReferenceOrigin::ModuleStorage { loan } | ReferenceOrigin::BorrowedFrom { loan, .. } => loan,
                 ReferenceOrigin::Null { .. } | ReferenceOrigin::Invalid { .. } => return None,
             };
             let mut resolved_place = loan.origin_place.clone();
@@ -4057,7 +4077,7 @@ fn previous_place_origins(
             .flat_map(|origins| origins.iter().copied())
             .filter(|origin| match &facts[origin.0] {
                 ReferenceOrigin::Fresh { loan, .. }
-                | ReferenceOrigin::BorrowedFrom { loan, .. } => {
+                | ReferenceOrigin::ModuleStorage { loan } | ReferenceOrigin::BorrowedFrom { loan, .. } => {
                     reference_places_overlap(&loan.origin_place, target)
                 }
                 ReferenceOrigin::Null { .. } | ReferenceOrigin::Invalid { .. } => false,
@@ -4076,7 +4096,7 @@ fn previous_candidate_origins(
         .values()
         .flat_map(|origins| origins.iter().copied())
         .filter(|origin| match &facts[origin.0] {
-            ReferenceOrigin::Fresh { loan, .. } | ReferenceOrigin::BorrowedFrom { loan, .. } => {
+            ReferenceOrigin::Fresh { loan, .. } | ReferenceOrigin::ModuleStorage { loan } | ReferenceOrigin::BorrowedFrom { loan, .. } => {
                 !candidates
                     .iter()
                     .any(|candidate| candidate.origin == *origin)
@@ -4096,7 +4116,7 @@ fn previous_origin_loans(
     origins
         .iter()
         .filter_map(|origin| match &facts[origin.0] {
-            ReferenceOrigin::Fresh { loan, .. } | ReferenceOrigin::BorrowedFrom { loan, .. } => {
+            ReferenceOrigin::Fresh { loan, .. } | ReferenceOrigin::ModuleStorage { loan } | ReferenceOrigin::BorrowedFrom { loan, .. } => {
                 Some(loan.clone())
             }
             ReferenceOrigin::Null { .. } | ReferenceOrigin::Invalid { .. } => None,
@@ -4625,6 +4645,7 @@ fn transfer_reference_facts(
                     let mut results = BTreeSet::new();
                     for origin in origins {
                         let actual = match origin {
+                            ReferenceOrigin::ModuleStorage { .. } => origin.clone(),
                             ReferenceOrigin::BorrowedFrom { parameter, .. } => {
                                 if let Some(argument) = state.point_values.get(argument_points[*parameter]) {
                                     results.extend(argument);
@@ -4703,7 +4724,7 @@ fn transfer_reference_facts(
                         for origin in origins {
                             match &cfg.facts[origin.0] {
                                 ReferenceOrigin::Fresh { loan, .. }
-                                | ReferenceOrigin::BorrowedFrom { loan, .. } => {
+                                | ReferenceOrigin::ModuleStorage { loan } | ReferenceOrigin::BorrowedFrom { loan, .. } => {
                                     let mut resolved = loan.origin_place.clone();
                                     resolved.place = place.clone();
                                     collect_reference_projections(
@@ -4771,7 +4792,7 @@ fn transfer_reference_facts(
                         for origin in &origins {
                             let loan = match &cfg.facts[origin.0] {
                                 ReferenceOrigin::Fresh { loan, .. }
-                                | ReferenceOrigin::BorrowedFrom { loan, .. } => loan,
+                                | ReferenceOrigin::ModuleStorage { loan } | ReferenceOrigin::BorrowedFrom { loan, .. } => loan,
                                 ReferenceOrigin::Null { .. } | ReferenceOrigin::Invalid { .. } => {
                                     errors.push(ReferenceAnalysisError::MissingContext {
                                     source_span: point.source_span.clone(),
@@ -4820,7 +4841,7 @@ fn transfer_reference_facts(
                     for origin in &origins {
                         let loan = match &cfg.facts[origin.0] {
                             ReferenceOrigin::Fresh { loan, .. }
-                            | ReferenceOrigin::BorrowedFrom { loan, .. } => loan,
+                            | ReferenceOrigin::ModuleStorage { loan } | ReferenceOrigin::BorrowedFrom { loan, .. } => loan,
                             ReferenceOrigin::Null { .. } | ReferenceOrigin::Invalid { .. } => {
                                 errors.push(ReferenceAnalysisError::MissingContext {
                                 source_span: address_span.clone(),
@@ -4924,7 +4945,7 @@ fn transfer_reference_facts(
                     origins.retain(|origin| {
                         let place = match &cfg.facts[origin.0] {
                             ReferenceOrigin::Fresh { loan, .. }
-                            | ReferenceOrigin::BorrowedFrom { loan, .. } => &loan.origin_place,
+                            | ReferenceOrigin::ModuleStorage { loan } | ReferenceOrigin::BorrowedFrom { loan, .. } => &loan.origin_place,
                             ReferenceOrigin::Null { .. } | ReferenceOrigin::Invalid { .. } => {
                                 return true;
                             }
@@ -4954,7 +4975,7 @@ fn transfer_reference_facts(
                 for origins in state.bindings.values_mut() {
                     origins.retain(|origin| match &cfg.facts[origin.0] {
                         ReferenceOrigin::Fresh { loan, .. }
-                        | ReferenceOrigin::BorrowedFrom { loan, .. } => {
+                        | ReferenceOrigin::ModuleStorage { loan } | ReferenceOrigin::BorrowedFrom { loan, .. } => {
                             &loan.origin_place.binding != binding
                         }
                         ReferenceOrigin::Null { .. } | ReferenceOrigin::Invalid { .. } => true,
@@ -5415,7 +5436,7 @@ fn transfer_reference_facts(
                 for origin in origins {
                     let loan = match &cfg.facts[origin.0] {
                         ReferenceOrigin::Fresh { loan, .. }
-                        | ReferenceOrigin::BorrowedFrom { loan, .. } => loan,
+                        | ReferenceOrigin::ModuleStorage { loan } | ReferenceOrigin::BorrowedFrom { loan, .. } => loan,
                         ReferenceOrigin::Null { .. } | ReferenceOrigin::Invalid { .. } => continue,
                     };
                     if unavailable_place(&state, &loan.origin_place)

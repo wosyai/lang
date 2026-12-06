@@ -44,7 +44,7 @@ pub(super) fn fresh_return_outputs(
                 {
                     local = true
                 }
-                ReferenceOrigin::Fresh { .. } | ReferenceOrigin::BorrowedFrom { .. } => {
+                ReferenceOrigin::Fresh { .. } | ReferenceOrigin::ModuleStorage { .. } | ReferenceOrigin::BorrowedFrom { .. } => {
                     external = true;
                 }
                 ReferenceOrigin::Null { .. } => {}
@@ -222,7 +222,7 @@ pub(super) fn dynamic_return_outputs(
                     ReferenceOrigin::Fresh { .. }
                 )
             });
-            let borrowed = origins.iter().any(|id| matches!(reference_cfg.facts[id.0], ReferenceOrigin::BorrowedFrom { .. }));
+            let borrowed = origins.iter().any(|id| matches!(reference_cfg.facts[id.0], ReferenceOrigin::ModuleStorage { .. } | ReferenceOrigin::BorrowedFrom { .. }));
             let local = origins.iter().any(|id| matches!(&reference_cfg.facts[id.0],
                 ReferenceOrigin::Fresh { allocation, .. } if allocation.function_span == function_span && allocation.source == point.source_span.source));
             let external_fresh = origins.iter().any(|id| matches!(&reference_cfg.facts[id.0],
@@ -348,7 +348,7 @@ fn record_return_branches(
             let local = origins.iter().any(|id| matches!(&reference_cfg.facts[id.0],
                 ReferenceOrigin::Fresh { allocation, .. } if allocation.function_span == function.span && allocation.source == point.source_span.source));
             let external = origins.iter().any(|id| match &reference_cfg.facts[id.0] {
-                ReferenceOrigin::BorrowedFrom { .. } => true,
+                ReferenceOrigin::ModuleStorage { .. } | ReferenceOrigin::BorrowedFrom { .. } => true,
                 ReferenceOrigin::Fresh { allocation, .. } => {
                     allocation.function_span != function.span
                         || allocation.source != point.source_span.source
@@ -446,7 +446,7 @@ fn record_return_branch_owner(
             if allocation.function_span == function.span && allocation.source == point.source_span.source
     ));
     let external = origins.iter().any(|id| match &reference_cfg.facts[id.0] {
-        ReferenceOrigin::BorrowedFrom { .. } => true,
+        ReferenceOrigin::ModuleStorage { .. } | ReferenceOrigin::BorrowedFrom { .. } => true,
         ReferenceOrigin::Fresh { allocation, .. } => {
             allocation.function_span != function.span
                 || allocation.source != point.source_span.source
@@ -533,7 +533,7 @@ fn exact_named_call_return<'a>(
                 }
                 acquired = true;
             }
-            ReferenceOrigin::BorrowedFrom { .. } | ReferenceOrigin::Null { .. } => {}
+            ReferenceOrigin::ModuleStorage { .. } | ReferenceOrigin::BorrowedFrom { .. } | ReferenceOrigin::Null { .. } => {}
             ReferenceOrigin::Invalid { .. } => return None,
         }
     }
