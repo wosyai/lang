@@ -45,3 +45,15 @@ pub fn canonical_check_modules(
         Ok(MainFlowProviderModule{source,text,roles:NodeId(blake3::derive_key("WOSY canonical Check module role v1",role.as_bytes())),edges})
     }).collect()
 }
+
+/// Modules were already byte-verified by `canonical_check_modules`. Retain the
+/// exact identity, ordering, roles and import resolution without hashing or
+/// allocating a second escaped JSON copy of every text.
+pub fn verified_module_identity(modules:&[MainFlowProviderModule])->Result<[u8;32],serde_json::Error>{
+    let mut hash=blake3::Hasher::new_derive_key("WOSY canonical selected Check modules v1");
+    hash.update(&(modules.len() as u128).to_be_bytes());
+    for module in modules{
+        serde_json::to_writer(&mut hash,&(&module.source,&module.roles,&module.edges))?;
+    }
+    Ok(*hash.finalize().as_bytes())
+}

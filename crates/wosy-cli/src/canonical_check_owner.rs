@@ -5,7 +5,7 @@ use std::{io::{BufRead,Write},path::Path};
 use serde::{Deserialize,Serialize};
 use wosy_cli::local_build_daemon::SourceStoreCustody;
 use wosy_daemon::CanonicalCheckSlot;
-use wosy_protocol::canonical_check_snapshot::canonical_check_modules;
+use wosy_protocol::canonical_check_snapshot::{canonical_check_modules,verified_module_identity};
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error+Send+Sync>>;
 fn send(w:&mut impl Write,x:&impl Serialize)->Result<()> {serde_json::to_writer(&mut *w,x)?;w.write_all(b"\n")?;w.flush()?;Ok(())}
 fn read<T:serde::de::DeserializeOwned>(r:&mut impl BufRead)->Result<T> {
@@ -50,7 +50,7 @@ pub(super) async fn run(root:&Path,target:Option<&str>,profile:&str,image:[u8;32
         }
         let mut digest=blake3::Hasher::new_derive_key("WOSY packaged canonical startup v2");
         serde_json::to_writer(&mut digest,&(&image,&selected.manifest_digest,&selected.target,&selected.profile,
-            &selected.layout,&selected.categories,selected.opaque_artifact,&selected.exports,&modules))?;
+            &selected.layout,&selected.categories,selected.opaque_artifact,&selected.exports,verified_module_identity(&modules)?))?;
         let key=*digest.finalize().as_bytes();
         let slot=CanonicalCheckSlot::new(&selected.target,&selected.profile,key);
         let previous=store.canonical_check_continuation(slot)?;

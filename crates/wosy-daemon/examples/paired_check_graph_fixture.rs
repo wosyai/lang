@@ -3,7 +3,7 @@
 //! whether a continuation was consumed. The raw report is returned, not published.
 use std::{io::{self, Write}, path::PathBuf, process::{Command,Stdio}, time::Duration};
 use wosy_daemon::{CanonicalCheckSlot, SourceStore};
-use wosy_protocol::{NodeId,canonical_check_snapshot::canonical_check_modules,main_flow_check::*};
+use wosy_protocol::{NodeId,canonical_check_snapshot::{canonical_check_modules,verified_module_identity},main_flow_check::*};
 type Result<T> = std::result::Result<T,Box<dyn std::error::Error+Send+Sync>>;
 #[tokio::main(flavor="current_thread")]
 async fn main()->Result<()> {
@@ -14,7 +14,7 @@ async fn main()->Result<()> {
         serde_json::from_reader(io::stdin().lock())?;
     let modules=canonical_check_modules(graph,texts)?;
     let digest=|bytes:&[u8]|NodeId(*blake3::hash(bytes).as_bytes());
-    let input=digest(&serde_json::to_vec(&(&modules,&target,&profile,&categories,&layout))?);
+    let input=digest(&serde_json::to_vec(&(verified_module_identity(&modules)?,&target,&profile,&categories,&layout))?);
     let image=NodeId(*blake3::Hasher::new().update_reader(std::fs::File::open(&provider)?)?.finalize().as_bytes());
     let binding=MainFlowCheckBinding{root:input,input,checker_image:image,
         semantic_policy:digest(b"paired integration MainFlowOnly AllErrors v1"),

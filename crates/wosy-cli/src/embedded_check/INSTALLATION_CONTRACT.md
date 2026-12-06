@@ -59,3 +59,18 @@ fails without dispatching an uncached checker;
 for actual custody/skip evidence pair it with the release integration's
 origin assertion. The pin mismatch is exercised separately at the real
 provider seam by `official_provider_rejects_wrong_image_pin`.
+
+## Canonical Check protocol v2
+The public CLI loads its ordinary configured Check inputs once under the
+project custody lock. It sends the selected graph, texts, manifest identity
+and effective target/profile settings. Dev6 verifies source revisions and
+binds the exact graph and evaluator image to an opaque continuation. Dev3
+runs its already prepared evaluator once, then uses the original report/effect
+publisher. Dev6 never converts a stored continuation into a verdict. Only one
+current continuation is retained per target/profile in the project store.
+
+The two-pin integration patch and reproduction instructions live in
+`tests/paired_canonical/`. Refuted named proof diagnostics from the staged
+normal CLI match the independent Check byte-for-byte. The pinned Dev3 evaluator
+produces startup continuations only for proof-free startup; named proofs
+produce canonical verdicts without claiming a resumed startup.
