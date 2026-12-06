@@ -11036,7 +11036,7 @@ fn scalar_return_origins(
             let ConditionalRegion::Value { condition, then_block, else_block, .. } =
                 calls.conditionals.get(&expression)? else { return None; };
             let valid_condition = if let Some(predicate) = structure.checker_ordinary_booleans.get(condition) {
-                qualified_demand::qualified_boolean_condition(predicate, &allowed_type).is_some()
+                qualified_demand::qualified_boolean_condition::<true>(predicate, &allowed_type).is_some()
             } else if let Some(comparison) = structure.checker_ordinary_integer_comparisons.get(condition) {
                 !comparison.contextual && comparison.operands.iter().all(|operand| allowed_type(operand, &comparison.ty))
             } else {

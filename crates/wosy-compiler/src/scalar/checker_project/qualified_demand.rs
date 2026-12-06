@@ -88,7 +88,7 @@ struct Job<'proof, 'run, 'case> {
     conditional_return: bool,
 }
 
-pub(super) fn qualified_boolean_condition(
+pub(super) fn qualified_boolean_condition<const TAIL: bool>(
     predicate: &super::super::reference::CheckerOrdinaryBoolean,
     allowed: &impl Fn(&ReferenceBindingId, &ScalarType) -> bool,
 ) -> Option<()> {
@@ -100,7 +100,7 @@ pub(super) fn qualified_boolean_condition(
             Bool::Integer(integer) if allowed(&integer.binding, &integer.ty) => {}
             Bool::Lexical(comparison) if !comparison.contextual
                 && comparison.operands.iter().all(|operand| allowed(operand, &comparison.ty)) => {}
-            Bool::Difference(comparison) if allowed(&comparison.lhs, &comparison.ty)
+            Bool::Difference(comparison) if TAIL && allowed(&comparison.lhs, &comparison.ty)
                 && comparison.rhs.iter().all(|operand| match operand {
                     Operand::Literal(_) => true,
                     Operand::Binding(binding) => allowed(binding, &comparison.ty),
@@ -147,7 +147,7 @@ fn qualified_requirement_suffix(
         // Validate the same prepared predicate the metered walker selects,
         // including when another condition has enabled ordinary comparisons.
         let ordinary = if let Some(compound) = body.checker_ordinary_booleans.get(&condition) {
-            qualified_boolean_condition(compound, &origin_binding)?;
+            qualified_boolean_condition::<false>(compound, &origin_binding)?;
             true
         } else if let Some(comparison) = body.checker_ordinary_integer_comparisons.get(&condition) {
             if comparison.contextual || !comparison.operands.iter().all(|operand| origin_binding(operand, &comparison.ty)) {

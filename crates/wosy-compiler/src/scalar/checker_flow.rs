@@ -175,6 +175,7 @@ trait ScopedAuthoredReturn<'a>: Copy {
     fn allows_context_history(self) -> bool { false }
     #[cfg(feature = "internal-checker")]
     fn allows_imported_condition_comparisons(self) -> bool { false }
+    fn allows_imported_condition_arithmetic(self) -> bool { false }
     #[cfg(feature = "internal-checker")]
     fn imported_enum_match_position(self) -> Option<usize> { None }
     #[cfg(feature = "internal-checker")]
@@ -991,6 +992,7 @@ impl<'a, const TOTAL: bool> ScopedAuthoredReturn<'a> for OrderedRootLiteralProof
     const REQUIRE_TOTAL_RETURN: bool = TOTAL;
 
     fn allows_imported_condition_comparisons(self) -> bool { self.qualified_conditional_return }
+    fn allows_imported_condition_arithmetic(self) -> bool { self.qualified_conditional_return }
 
     fn at(
         self, _: &FunctionCallSites, _: BlockOrdinal, _: FinalOutputSlot, _: &ScalarType,
@@ -2692,6 +2694,8 @@ struct IntegerRoots<'a> {
     allow_extended_scalar_locals: bool,
     #[cfg(feature = "internal-checker")]
     closed_float_guards: bool,
+    #[cfg(feature = "internal-checker")]
+    imported_condition_arithmetic: bool,
     #[cfg(feature = "internal-checker")]
     mixed_guard_plan: Option<&'a MixedGuardPlan>,
     #[cfg(feature = "internal-checker")]
@@ -8321,6 +8325,8 @@ fn run_integer_callable<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool,
         #[cfg(feature = "internal-checker")]
         closed_float_guards: authored_return.discards_closed_float_output(),
         #[cfg(feature = "internal-checker")]
+        imported_condition_arithmetic: authored_return.allows_imported_condition_arithmetic(),
+        #[cfg(feature = "internal-checker")]
         mixed_guard_plan: authored_return.mixed_guard_plan(),
         #[cfg(feature = "internal-checker")]
         allow_symbolic_contextual_bool: COLLECT && !USE_IMPORTED_BOUND
@@ -8817,7 +8823,7 @@ impl IntegerInputs {
         roots: &IntegerRoots<'_>, selected: [bool; 2], work: &mut usize,
     ) -> Option<[Self; 2]> {
         use super::reference::CheckerPreparedIntegerOperand;
-        if !roots.closed_float_guards { return None; }
+        if !(roots.closed_float_guards || roots.imported_condition_arithmetic) { return None; }
         let left = roots.lookup(&comparison.lhs)?;
         if left.1 != &comparison.ty { return None; }
         let depth = roots.axes.len();
