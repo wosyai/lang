@@ -1223,7 +1223,7 @@ impl<'ctx> GuardedScalarSites<'ctx> {
                     || runtime_moves.insert(declaration, (source, target, receipt.rhs)).is_some()
                 { return None; }
                 sites.push(GuardedScalarSite { scope: receipt.target.block_span, ty: receipt.target_ty.clone(),
-                    runtime_literal_length: None, runtime_returned: true, movable: false });
+                    runtime_literal_length: None, runtime_returned: matches!(&receipt.target_ty, ScalarType::RuntimeArray { .. }), movable: false });
             }
         }
         let mut runtime_replacements = HashMap::new();
@@ -1333,9 +1333,15 @@ fn transfer_guarded_runtime_owner<'ctx>(
     if previous.is_some() != replacement || previous.is_some_and(|previous| previous.backing == owner.backing) {
         return Err("guarded transfer has no distinct destination receipt".into());
     }
-    let extent = if sites.sites[source].runtime_returned { owner.runtime_extent }
-        else { sites.sites[source].runtime_literal_length.map(|length| context.i64_type().const_int(length, false)) }
-        .ok_or("guarded transfer lost the source extent")?;
+    // A runtime array transfers its extent alongside its backing. A nominal
+    // record has a fixed layout; its whole backing moves without an extent.
+    let extent = if matches!(sites.sites[source].ty, ScalarType::RuntimeArray { .. }) {
+        Some(if sites.sites[source].runtime_returned { owner.runtime_extent }
+            else { sites.sites[source].runtime_literal_length.map(|length| context.i64_type().const_int(length, false)) }
+            .ok_or("guarded transfer lost the source extent")?)
+    } else {
+        owner.runtime_extent
+    };
     let live_slot = owner.live_slot.ok_or("guarded transfer lacks source lifetime state")?;
     let receiver_ty = sites.sites[target].ty.clone();
     // The exact lexical destination is retained once, and its previous
@@ -1343,7 +1349,7 @@ fn transfer_guarded_runtime_owner<'ctx>(
     state.builder.build_store(live_slot, context.bool_type().const_zero()).map_err(builder_error)?;
     state.storage.insert(name.into(), (owner.backing, receiver_ty));
     let transferred = GuardedScalarOwner { backing: owner.backing,
-        present: context.bool_type().const_all_ones(), runtime_extent: Some(extent),
+        present: context.bool_type().const_all_ones(), runtime_extent: extent,
         signed: owner.signed, live_slot: None };
     if let Some(previous) = previous {
         state.guarded_scalar.as_mut().expect("prepared guarded sites").active[target] = Some(transferred);

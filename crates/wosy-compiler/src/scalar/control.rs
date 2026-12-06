@@ -46,11 +46,17 @@ pub(super) struct GuardedAllocationBinding {
     pub(super) scope: super::ReferenceScopeId,
     pub(super) ty: ScalarType,
     pub(super) whole_copy: bool,
+    /// The entire nominal record is stored in its backing; no separate child ownership is required.
+    pub(super) move_record_backing: bool,
     pub(super) runtime_literal_length: Option<u64>,
     pub(super) runtime_returned: bool,
 }
 
 impl GuardedAllocationBinding {
+    pub(super) fn moves_backing_to(&self, target: &ScalarType) -> bool {
+        matches!((&self.ty, target), (ScalarType::RuntimeArray { element: from, .. }, ScalarType::RuntimeArray { element: into, .. }) if super::scalar_type_identity(from) == super::scalar_type_identity(into))
+            || (self.move_record_backing && self.ty == *target)
+    }
     pub(super) fn has_indexed_extent(&self) -> bool { self.runtime_returned || self.indexed_extent().is_some() }
     pub(super) fn has_runtime_extent(&self) -> bool { self.runtime_returned || self.runtime_literal_length.is_some() }
     pub(super) fn indexed_extent(&self) -> Option<u64> {

@@ -658,6 +658,13 @@ if __name__ == "__main__":
         Cell second = { .value = 9; };
     """
     cases.extend([
+        ("whole move of a present fallibly allocated record", """
+            Cell available =? { .value = 7; };
+            if (&available == null) { 0 } else {
+                if (flag) { Cell moved = available; moved.value }
+                else { available.value }
+            }
+        """, (7, 7)),
         ("receive both move-only results in order", pair_args + """
             Cell left, Cell right = relay_pair(first, second);
             left.value + 2 * right.value

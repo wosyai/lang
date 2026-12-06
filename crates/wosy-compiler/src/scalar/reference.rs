@@ -7170,7 +7170,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let Some(PlainNameIdentity::Lexical(source)) = self.prepared_name_identity(primary_ordinal, *span).ok().flatten()
             else { return None; };
             let site = self.proof_points.fallible_allocation_bindings.as_ref()?.get(source)?;
-            aggregate::same_runtime_array_type(&site.ty, &receiver.ty).then(|| source.clone())
+            site.moves_backing_to(&receiver.ty).then(|| source.clone())
         })();
         let ordinary_array_receive = ordinary_runtime_receive
             .then(|| self.guarded_runtime_call_paths(primary, primary_ordinal, &receiver.ty))
@@ -7323,7 +7323,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     Ok(CopyPolicy::Copy));
             self.proof_points.fallible_allocation_bindings.get_or_insert_with(HashMap::new).insert(
                 id.clone(), super::control::GuardedAllocationBinding {
-                    scope, ty: receiver.ty.clone(), whole_copy, runtime_literal_length, runtime_returned,
+                    scope, ty: receiver.ty.clone(), whole_copy,
+                    move_record_backing: !whole_copy && matches!(&receiver.ty, ScalarType::Struct(id)
+                        if self.structs.iter().find(|row| &row.id == id)
+                            .is_some_and(|row| row.fields.iter().all(|field| aggregate::ordinary_value(&field.ty)))),
+                    runtime_literal_length, runtime_returned,
                 },
             );
             self.local_borrow = None;
@@ -21970,7 +21974,7 @@ fn seal_guarded_scalar_allocations(
     let mut moves_by_owner = HashMap::<&ReferenceBindingId, Vec<GuardedRuntimeMove>>::new();
     for (read, receipt) in &points.guarded_runtime_moves {
         let source = bindings.get(&receipt.source)?;
-        if !aggregate::same_runtime_array_type(&source.ty, &receipt.target_ty) { return None; }
+        if !source.moves_backing_to(&receipt.target_ty) { return None; }
         let before = cfg.points.get(read.0)?;
         let moved = cfg.points.get(receipt.moved.0)?;
         let [installed] = moved.successors.as_slice() else { return None; };
@@ -21981,7 +21985,7 @@ fn seal_guarded_scalar_allocations(
             || before.successors.as_slice() != [moved.id]
             || !matches!(&moved.kind, CfgPointKind::Move { place, owner, ty }
                 if owner == &receipt.source && place.binding == receipt.source && place.projections.is_empty()
-                    && aggregate::same_runtime_array_type(ty, &receipt.target_ty))
+                    && source.moves_backing_to(ty) && source.moves_backing_to(&receipt.target_ty))
             || !match (&installed.kind, receipt.replacement) {
                 (CfgPointKind::Bind { binding }, None) => binding == &receipt.target,
                 (CfgPointKind::Assign { target, rhs_point, .. }, Some(_)) =>

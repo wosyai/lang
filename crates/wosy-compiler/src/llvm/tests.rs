@@ -10032,7 +10032,7 @@ if (observed() != 30242) { core.system_panic(); };
         }
         for (replacement, diagnostic) in [
             ("held.amount", "fallible allocation is not known to be available"),
-            ("if (&held == null) { 7 } else { Record copied = held; copied.amount }", "whole fallible struct read requires a proven Copy type"),
+            ("if (&held == null) { 7 } else { Record moved = held; moved.amount + held.amount }", "read or move of unavailable place"),
             ("if (&held == null) { 7 } else { *i32 alias = &held.amount; *alias }", "fallible allocation access is not a supported whole Copy overwrite or direct guarded read"),
             ("if (&held == null) { 7 } else { held.amount = 1; held.amount }", "fallible allocation access is not a supported whole Copy overwrite or direct guarded read"),
         ] {
