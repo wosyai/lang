@@ -3118,7 +3118,7 @@ fn initialize_project_module<'ctx, 'module>(
 enum BlockEmission<'a> {
     Ordinary,
     ContextualNumeric(&'a ScalarType),
-    ContextualArray(&'a ScalarType),
+    ContextualAggregate(&'a ScalarType),
     Return(&'a crate::ScalarOutputSequence),
     TailArm(&'a crate::ScalarOutputSequence),
 }
@@ -3126,11 +3126,11 @@ enum BlockEmission<'a> {
 impl<'a> BlockEmission<'a> {
     fn contextual_value_type(self) -> Option<&'a ScalarType> {
         match self {
-            Self::ContextualNumeric(ty) | Self::ContextualArray(ty) => Some(ty),
+            Self::ContextualNumeric(ty) | Self::ContextualAggregate(ty) => Some(ty),
             Self::Return(outputs) | Self::TailArm(outputs) => match outputs.outputs.as_slice() {
                 [output]
                     if integer_width(&output.ty).is_some()
-                        || matches!(output.ty, ScalarType::F32 | ScalarType::F64 | ScalarType::RuntimeArray { .. }) =>
+                        || matches!(output.ty, ScalarType::F32 | ScalarType::F64 | ScalarType::Struct(_) | ScalarType::RuntimeArray { .. }) =>
                 {
                     Some(&output.ty)
                 }
@@ -4929,7 +4929,7 @@ fn emit_project_block_item<'ctx, 'module>(
 mod expression;
 mod self_tail;
 use expression::{
-    emit_contextual_array, emit_expression, emit_if_value, emit_project_expression, emit_project_typed_expression,
+    emit_contextual_aggregate, emit_expression, emit_if_value, emit_project_expression, emit_project_typed_expression,
 };
 mod return_memory;
 use return_memory::{

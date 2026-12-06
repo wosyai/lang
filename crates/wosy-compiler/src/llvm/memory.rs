@@ -827,8 +827,8 @@ pub(super) fn emit_typed_expression<'ctx, 'module>(
                 None => emit_expression(context, state, expression),
             }
         }
-        (ScalarExpression::If { .. } | ScalarExpression::Block(_), ty @ ScalarType::RuntimeArray { .. }) => {
-            emit_contextual_array(context, state, expression, ty, ExpressionPath::Single)
+        (ScalarExpression::If { .. } | ScalarExpression::Block(_), ty @ (ScalarType::Struct(_) | ScalarType::RuntimeArray { .. })) => {
+            emit_contextual_aggregate(context, state, expression, ty, ExpressionPath::Single)
         }
 
         (ScalarExpression::Utf8 { value, .. }, ScalarType::Struct(_)) => {
