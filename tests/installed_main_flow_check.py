@@ -41,11 +41,20 @@ MAIN = '%%start\nlib = namespace app "library.w";\n%%end\n'
 LEAF = '%%start\ncore.require(ALLOWED, { .stdout = "changed"; .stderr = ""; .code = 19; .files = []; });\n%%end\n'
 
 
-def fixture(root, allowed):
+def fixture(root, allowed, nested=False):
     root.mkdir()
-    (root / "wosy.toml").write_text(MANIFEST, encoding="utf-8")
-    (root / "main.w").write_text(MAIN, encoding="utf-8")
-    (root / "library.w").write_text(LEAF.replace("ALLOWED", allowed), encoding="utf-8")
+    manifest = MANIFEST
+    source = root
+    if nested:
+        manifest = manifest.replace("[package]", '[package]\nsource_root = "src"')
+        manifest = manifest.replace('root = "main.w"', 'root = "src/main.w"')
+        source = root / "src"
+        source.mkdir()
+    (root / "wosy.toml").write_text(manifest, encoding="utf-8")
+    (source / "main.w").write_text(MAIN, encoding="utf-8")
+    leaf = source / "library.w"
+    leaf.write_text(LEAF.replace("ALLOWED", allowed), encoding="utf-8")
+    return leaf
 
 
 def check(binary, project, profile):
@@ -58,11 +67,11 @@ def check(binary, project, profile):
 
 def main(path):
     binary = Path(path).absolute()
-    for profile in ("dev", "wasm"):
+    for profile, nested in [(p, n) for p in ("dev", "wasm") for n in (False, True)]:
         with tempfile.TemporaryDirectory(prefix="wosy-installed-check-") as work:
             warm, cold = [Path(work) / n for n in ("warm", "independent")]
-            fixture(warm, "true")
-            fixture(cold, "false")
+            leaf = fixture(warm, "true", nested)
+            fixture(cold, "false", nested)
             a = check(binary, warm, profile)
             assert a[0] == 0, (profile, a)
             store = warm / ".wosy" / "incremental-daemon"
@@ -76,7 +85,7 @@ def main(path):
                 os.close(owner)
             b = check(binary, warm, profile)
             assert a == b, (profile, a, b)
-            (warm / "library.w").write_text(LEAF.replace("ALLOWED", "false"), encoding="utf-8")
+            leaf.write_text(LEAF.replace("ALLOWED", "false"), encoding="utf-8")
             c = check(binary, warm, profile)
             fresh = check(binary, cold, profile)
             assert c == fresh and c[0] == 19 and b"changed" in c[1], (profile, c, fresh)
