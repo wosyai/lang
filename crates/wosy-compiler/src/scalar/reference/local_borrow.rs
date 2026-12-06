@@ -1179,6 +1179,7 @@ pub(super) mod tests {
             boolean_relay_inversions: Default::default(),
             exclusive_scalar_writers: HashSet::new(),
             declared_unsafe_calls: BTreeSet::new(), callable_escapes: HashSet::new(),
+            callable_escape_occurrences: HashMap::new(),
             overload_reservation_sites: vec![], self_tail_candidates: vec![], allocation_length_calls: vec![],
             allocation_length_call_targets: HashMap::new(), checked_call_signatures: HashMap::new(),
             plain_names: PlainNameFacts::Prepared(HashMap::new()), named_place_roots: NamedPlaceRootFacts::Prepared(HashMap::new()),
