@@ -11,8 +11,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from installed_main_flow_check import fixture, check, leaf_text
 
 EMITTER, PROVIDER, CONSUMER = map(lambda x:str(Path(x).resolve()), sys.argv[1:])
+def snapshot(root):
+    return subprocess.run([EMITTER, 'dev6-test-snapshot', 'app'], cwd=root, check=True, capture_output=True).stdout
 def run(root, storage, profile):
-    snap = subprocess.run([EMITTER, 'dev6-test-snapshot', 'app'], cwd=root, check=True, capture_output=True).stdout
+    snap=snapshot(root)
     answer = subprocess.run([CONSUMER, PROVIDER, str(storage), profile], input=snap, check=True, capture_output=True)
     return json.loads(answer.stdout), json.loads(snap)[0]
 def case(folder, profile, proof):
@@ -22,6 +24,15 @@ def case(folder, profile, proof):
         src = '%%start\ni16(i16) same = fn(v) { v };\ni16 result = same(7);\nproof unchanged for same(entry) -> (out) ensures (out == core.old(entry)) {}\n%%end\n'
         leaf.write_text(src)
     assert check(PROVIDER,root,profile)==(0,b'',b'')
+    if not proof:
+        # A source packet from a different revision must not be treated as
+        # an ordinary recomputation or written into the store.
+        mixed=json.loads(snapshot(root))
+        mixed[1][-1] += '\n'
+        stale=subprocess.run([CONSUMER,PROVIDER,str(folder/'mixed'),profile],
+            input=json.dumps(mixed).encode(),capture_output=True)
+        assert stale.returncode!=0 and b'source bytes differ' in stale.stderr,stale
+        assert not (folder/'mixed').exists()
     first, graph=run(root,db,profile)
     assert len(graph['nodes'])==(1 if proof else 3)
     second, _=run(root,db,profile)
