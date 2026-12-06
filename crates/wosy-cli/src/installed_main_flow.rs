@@ -17,8 +17,8 @@ fn run_installed(_: &str, _: Option<&str>, _: &str) -> Result<u8, String> {
 
 #[cfg(target_os = "linux")]
 fn run_installed(digest: &str, target: Option<&str>, profile: &str) -> Result<u8, String> {
-    use std::{fs::File, io::{Seek, SeekFrom, Write}, net::Shutdown,
-        os::fd::{AsRawFd, OwnedFd}, os::unix::net::UnixStream,
+    use std::{fs::{File, OpenOptions}, io::{Seek, SeekFrom, Write}, net::Shutdown,
+        os::fd::{AsRawFd, OwnedFd}, os::unix::{fs::OpenOptionsExt, net::UnixStream},
         path::Path, process::{Command, Stdio}};
 
     #[derive(serde::Serialize)]
@@ -40,7 +40,9 @@ fn run_installed(digest: &str, target: Option<&str>, profile: &str) -> Result<u8
     }
     let prefix = directory.parent().ok_or_else(|| error("invalid installation prefix"))?;
     let companion = prefix.join("libexec/wosy-main-flow-owner");
-    let mut owner = File::open(&companion).map_err(|_| error("the packaged companion is missing"))?;
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let mut owner = OpenOptions::new().read(true).custom_flags(flags.bits() as i32)
+        .open(&companion).map_err(|_| error("cannot open the packaged companion"))?;
     let metadata = owner.metadata().map_err(|_| error("cannot inspect the packaged companion"))?;
     if !metadata.is_file() { return Err(error("the packaged companion is not a regular file")); }
     let owned = blake3::Hasher::new().update_reader(&mut owner)
