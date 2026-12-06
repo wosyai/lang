@@ -990,6 +990,8 @@ impl<'a, const TOTAL: bool> ScopedAuthoredReturn<'a> for OrderedRootLiteralProof
     const OBSERVE_RETURN: bool = true;
     const REQUIRE_TOTAL_RETURN: bool = TOTAL;
 
+    fn allows_imported_condition_comparisons(self) -> bool { self.qualified_conditional_return }
+
     fn at(
         self, _: &FunctionCallSites, _: BlockOrdinal, _: FinalOutputSlot, _: &ScalarType,
         _: &IntegerRoots<'_>, _: &IntegerInputs,

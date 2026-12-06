@@ -7177,3 +7177,37 @@ fn true_old_entry_show_cannot_substitute_its_relation_for_the_terminal_goal() {
         assert_terminal(&project.run(&["--main-flow-only", "--all-errors"]), 0, b"", b"");
     }
 }
+
+#[test]
+fn imported_symbolic_calls_partition_by_their_actual_joint_result() {
+    for layout in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("dep", layout, "dev", "", r#"%%start
+            i16(i16) advance = fn(value) { value + 1 };
+            proof provider_claim for advance(entry) -> (out)
+                where (entry <= 99) ensures (out == core.old(entry) + 1) {}
+        %%end"#);
+        let source = r#"%%start
+            provider = namespace dep "main.w";
+            i16(i16) select = fn(value) {
+                i16 earlier = provider.advance(value);
+                i16 later = provider.advance(earlier);
+                if (earlier < later && value < later) { earlier } else { later }
+            };
+            proof consumer_claim for select(entry) -> (out)
+                where (entry <= 98) ensures (out <= 99) {}
+        %%end"#;
+        project.package("", layout, "dev", "[dependencies.dep]\npath=\"dep\"", source);
+        for flags in [&["--declared-package"][..], &["--declared-package", "--all-errors"]] {
+            fs::write(project.0.join("src/main.w"), source).unwrap();
+            assert_terminal(&project.run(flags), 0, b"", b"");
+            let refuted = source.replace("earlier < later", "earlier > later");
+            fs::write(project.0.join("src/main.w"), refuted).unwrap();
+            let failed = project.run(flags);
+            let diagnostic = String::from_utf8_lossy(&failed.stderr);
+            assert_eq!(failed.status.code(), Some(1), "{layout} {flags:?}: {diagnostic}");
+            assert_eq!(diagnostic.matches("proof obligation failed").count(), 1, "{diagnostic}");
+            assert!(diagnostic.contains("consumer_claim") && !diagnostic.contains("provider_claim"), "{diagnostic}");
+        }
+    }
+}

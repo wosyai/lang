@@ -88,7 +88,7 @@ struct Job<'proof, 'run, 'case> {
     conditional_return: bool,
 }
 
-fn qualified_boolean_condition(
+pub(super) fn qualified_boolean_condition(
     predicate: &super::super::reference::CheckerOrdinaryBoolean,
     allowed: &impl Fn(&ReferenceBindingId, &ScalarType) -> bool,
 ) -> Option<()> {

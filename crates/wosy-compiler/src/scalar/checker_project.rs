@@ -11022,9 +11022,24 @@ fn scalar_return_origins(
         }
         let ConditionalRegion::Value { condition, then_block, else_block, .. } =
             calls.conditionals.get(&final_output.expression)? else { return None; };
-        let CheckerPredicate::Integer(predicate) = structure.checker_branches.get(condition)? else { return None; };
-        if predicate.ty != result.ty || !allowed(&predicate.binding)
-            || then_block == else_block || *then_block == structure.root || *else_block == structure.root
+        let allowed_type = |binding: &ReferenceBindingId, ty: &ScalarType| {
+            (binding == formal && ty == &input.ty)
+                || origins.iter().any(|(_, _, origin, _)| {
+                    binding == &origin.binding
+                        && calls.checked_call_signatures.get(&origin.call).is_some_and(|signature| {
+                            matches!(signature.outputs.outputs.as_slice(), [out] if &out.ty == ty)
+                        })
+                })
+        };
+        let valid_condition = if let Some(predicate) = structure.checker_ordinary_booleans.get(condition) {
+            qualified_demand::qualified_boolean_condition(predicate, &allowed_type).is_some()
+        } else if let Some(comparison) = structure.checker_ordinary_integer_comparisons.get(condition) {
+            !comparison.contextual && comparison.operands.iter().all(|operand| allowed_type(operand, &comparison.ty))
+        } else {
+            matches!(structure.checker_branches.get(condition), Some(CheckerPredicate::Integer(predicate))
+                if allowed_type(&predicate.binding, &predicate.ty))
+        };
+        if !valid_condition || then_block == else_block || *then_block == structure.root || *else_block == structure.root
         {
             return None;
         }
