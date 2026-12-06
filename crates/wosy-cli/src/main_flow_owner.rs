@@ -9,13 +9,6 @@ mod linux {
     use serde::Deserialize;
     use std::{fs::File, io::{self, Read}, os::unix::{fs::MetadataExt, net::UnixStream},
         path::PathBuf, process::ExitCode, time::Duration};
-    use wosy_cli::{
-        embedded_check::{pinned_provider::run_pinned_main_flow_provider_file, NativeCheckCommandOutcome},
-        source_recovery::ClientSourceLimits,
-    };
-    use wosy_daemon::MainFlowSemanticEpoch;
-    use wosy_protocol::NodeId;
-
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Request {
@@ -54,7 +47,7 @@ mod linux {
         std::io::BufRead::read_until(&mut (&mut reader).take(32769),b'\n',&mut bytes)?;
         if bytes.len() > 32768 { return Err("oversized Check owner request".into()); }
         let request: Request = serde_json::from_slice(&bytes)?;
-        if !matches!(request.version,1|2) || !request.root.is_absolute()
+        if request.version != 2 || !request.root.is_absolute()
             || request.root.canonicalize()? != request.root {
             return Err("invalid installed Check owner request".into());
         }
@@ -62,39 +55,14 @@ mod linux {
         if hash.to_hex().as_str() != request.provider_blake3 {
             return Err("Check provider pin must be canonical BLAKE3".into());
         }
-        if request.version==2 {
-            let actual=blake3::Hasher::new().update_reader(&provider)?.finalize();
-            if actual!=hash{return Err("canonical evaluator differs from its declared image".into())}
-            socket.set_read_timeout(None)?;
-            let mut socket=socket;
-            tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(
-                super::canonical_check_owner::run(&request.root,request.target.as_deref(),&request.profile,
-                    *hash.as_bytes(),&mut reader,&mut socket))?;
-            return Ok(ExitCode::SUCCESS);
-        }
-        // Version 1 has exactly one frame and a half-closed request stream.
-        // The version 2 dialogue above deliberately leaves it open.
-        let mut trailing = [0; 1];
-        if reader.read(&mut trailing)? != 0 { return Err("trailing installed Check owner request".into()); }
-        let node = |label: &[u8]| NodeId(*blake3::hash(label).as_bytes());
-        let epoch = MainFlowSemanticEpoch {
-            checker_image: NodeId(*hash.as_bytes()),
-            semantic_policy: node(b"Dev3 MainFlowOnly all-errors"),
-            result_schema: node(b"NativeCheckReport<Value> v1"),
-        };
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
-        let result = runtime.block_on(async {
-            run_pinned_main_flow_provider_file(provider, epoch, node(b"Dev3 exact authored startup v1"),
-                request.target, request.profile, &request.root,
-                ClientSourceLimits { nodes: usize::MAX, encoded_bytes: usize::MAX },
-                tokio::time::Instant::now() + Duration::from_secs(24 * 60 * 60),
-                &mut out, &mut err).await
-        })?;
-        match result {
-            NativeCheckCommandOutcome::Complete { status, .. } => Ok(status.into()),
-            NativeCheckCommandOutcome::Suspended { .. } => Err("Check has a receipt but no final verdict".into()),
-        }
+        let actual=blake3::Hasher::new().update_reader(&provider)?.finalize();
+        if actual!=hash{return Err("canonical evaluator differs from its declared image".into())}
+        socket.set_read_timeout(None)?;
+        let mut socket=socket;
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(
+            super::canonical_check_owner::run(&request.root,request.target.as_deref(),&request.profile,
+                *hash.as_bytes(),&mut reader,&mut socket))?;
+        Ok(ExitCode::SUCCESS)
     }
 }
 
