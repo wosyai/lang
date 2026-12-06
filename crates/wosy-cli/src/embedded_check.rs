@@ -18,6 +18,8 @@ mod files;
 #[cfg(target_os="linux")]
 pub mod owned_process;
 #[cfg(target_os="linux")]
+pub mod pinned_provider;
+#[cfg(target_os="linux")]
 pub mod retained_host;
 
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error+Send+Sync>>;
@@ -103,6 +105,18 @@ pub async fn run_native_main_flow_all_errors<C>(
 where
     C: wosy_compiler::NativeMainFlowChecker,
 {
+    run_owned_main_flow_all_errors(target, profile, start, limits, deadline, stdout, stderr,
+        |worker| worker.attach_native_main_flow(checker)).await
+}
+
+#[cfg(target_os = "linux")]
+async fn run_owned_main_flow_all_errors<E, C>(
+    target: Option<String>, profile: String, start: &Path, limits: ClientSourceLimits,
+    deadline: Instant, stdout: &mut impl Write, stderr: &mut impl Write,
+    attach: impl FnOnce(&Arc<wosy_daemon::SourceStorageWorker>) -> Arc<MainFlowCheckCoordinator<C>>,
+) -> Result<NativeCheckCommandOutcome>
+where E: Send + Sync + 'static, C: EmbeddedMainFlowChecker<Report = NativeCheckReport<E>>,
+{
     use crate::local_build_daemon::SourceStoreCustody;
     use std::num::NonZeroUsize;
     use wosy_daemon::SourceStorageWorker;
@@ -115,7 +129,7 @@ where
             store.clone(), tokio::runtime::Handle::current(),
             NonZeroUsize::MIN, NonZeroUsize::MAX, NonZeroUsize::MAX,
         )?);
-        let coordinator = worker.attach_native_main_flow(checker);
+        let coordinator = attach(&worker);
         let mut captured = capture_selected_check(target, profile, &root, &coordinator, limits, deadline, None).await?;
         let SelectedMainFlowCheck::Evaluated(result) = captured.owner.check(
             &mut captured.client, Some(&coordinator), deadline, captured.max_authored_source_bytes,
