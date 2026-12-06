@@ -94,8 +94,17 @@ def reject_modified_install(path):
         project = prefix / "project"
         fixture(project, "false")
         missing = check(staged, project, "dev")
-        assert missing[0] == 2 and not missing[1] and b"packaged companion is missing" in missing[2], missing
-        (prefix / "libexec/wosy-main-flow-owner").write_bytes(b"not the packaged Check owner")
+        assert missing[0] == 2 and not missing[1] and b"cannot open the packaged companion" in missing[2], missing
+        companion = prefix / "libexec/wosy-main-flow-owner"
+        companion.symlink_to(binary.parent.parent / "libexec/wosy-main-flow-owner")
+        link = check(staged, project, "dev")
+        assert link[0] == 2 and not link[1] and b"cannot open the packaged companion" in link[2], link
+        companion.unlink()
+        os.mkfifo(companion)
+        fifo = check(staged, project, "dev")
+        assert fifo[0] == 2 and not fifo[1] and b"packaged companion is not a regular file" in fifo[2], fifo
+        companion.unlink()
+        companion.write_bytes(b"not the packaged Check owner")
         corrupt = check(staged, project, "dev")
         assert corrupt[0] == 2 and not corrupt[1] and b"packaged companion digest does not match" in corrupt[2], corrupt
         assert not (project / ".wosy").exists(), "failed package admission created project state"
