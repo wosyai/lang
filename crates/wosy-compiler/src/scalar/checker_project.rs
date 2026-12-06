@@ -14813,10 +14813,9 @@ fn import_entry_catalog_plan(plan: &PlannedModuleProof<'_>) -> bool {
                     && plan.typed.body.boundary.parameters.get(*slot).is_some_and(|input| &input.ty == plan.typed.result_type)))
         && match plan.typed.body.boundary.parameters.as_slice() {
             [input] => &input.ty == plan.typed.result_type && is_integer_type(&input.ty),
-            inputs @ [first, second, ..] => is_integer_type(plan.typed.result_type)
+            inputs @ [_, _, ..] => is_integer_type(plan.typed.result_type)
                 && inputs.iter().all(|input| is_integer_type(&input.ty))
-                && (inputs.len() == 2 || (first.ty == second.ty && inputs.iter().all(|input| input.ty == first.ty)))
-                && plan.typed.body.call_occurrences.is_empty(),
+                && (plan.typed.body.call_occurrences.is_empty() || scalar_return_origins(plan.typed.body, true).is_some()),
             [] => false,
         }
         && plan.typed.body.checker_pure_calling_frame()
