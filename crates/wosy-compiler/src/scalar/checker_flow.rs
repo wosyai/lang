@@ -5326,6 +5326,20 @@ fn intersect_initializer_domain(left: &IntegerSet, right: &IntegerSet) -> Option
     }
 }
 
+/// Each partition is either constant or a unit affine image of its
+/// finite input intervals, so the image is exact without enumeration.
+#[cfg(feature = "internal-checker")]
+pub(super) fn exact_unary_result_image(
+    pieces: &[IntegerReturnPartition], work: &mut usize,
+) -> Option<IntegerSet> {
+    let intervals = pieces.iter().fold(0usize, |count, piece|
+        count.saturating_add(piece.input.interval_count()));
+    let depth = (usize::BITS - intervals.leading_zeros()) as usize;
+    charge_call_work(work, pieces.len().saturating_add(intervals.saturating_mul(depth.saturating_add(3))))?;
+    let images: Vec<_> = pieces.iter().map(|piece| initializer_image(&piece.output, &piece.input)).collect();
+    Some(IntegerSet::union(images.iter()))
+}
+
 #[cfg(feature = "internal-checker")]
 fn initializer_image(output: &IntegerPartitionOutput, domain: &IntegerSet) -> IntegerSet {
     if domain.is_empty() { return IntegerSet::default(); }

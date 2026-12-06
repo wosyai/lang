@@ -451,92 +451,118 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
         source: &SourceIdentity, effects: &OrderedFailures, runtime: SymbolicProofRuntime<'_>,
     ) -> Result<Option<bool>, ProjectCheck> {
         use super::super::checker_flow::{
-            covers_all_partitioned_call_inputs, verify_partitioned_call_return,
+            covers_all_partitioned_call_inputs, exact_unary_result_image, verify_partitioned_call_return,
             ImportedVerifiedReturn, IntegerAffineTransform, PartitionedProofGoal,
         };
         use super::super::reference::{CheckerIntegerCallArgument, PlainNameIdentity};
         let group = |id| if self.watched.first.0 == id { Some(&self.watched.first.1) } else { self.watched.other.get(&id) };
         let Some(consumer) = group(target) else { return Ok(None); };
         let Some((origins, conditional)) = scalar_return_origins(body, true) else { return Ok(None); };
-        let [edge @ (provider, position, origin, _)] = origins.as_slice() else { return Ok(None); };
-        let owner = runtime.project.modules.get(provider.0).ok_or(ProjectCheck::MissingRoot)?;
-        if owner.source.project == source.project && owner.source.package == source.package {
-            return Ok(None);
-        }
-        let Some(provider_group) = group(*provider) else { return Ok(None); };
-        let issuer = provider_group.qualified_issuer.as_ref().ok_or(ProjectCheck::Unsupported)?;
         let caller = runtime.project.modules.get(target.0).ok_or(ProjectCheck::MissingRoot)?;
-        let provider_body = issuer.body;
-        checked_edge(target, caller, body, *edge, issuer.canonical_target, provider_body, runtime)?;
         let [formal] = body.boundary.checker_parameter_bindings.as_deref().ok_or(ProjectCheck::Unsupported)? else {
-            return Err(ProjectCheck::Unsupported);
+            return Ok(None);
         };
-        let [(expression, CheckerIntegerCallArgument::PlainName)] = origin.arguments.as_slice() else {
-            return Err(ProjectCheck::Unsupported);
-        };
-        if !matches!(body.prepared_plain_name(*expression), Some(PlainNameIdentity::Lexical(input)) if input == formal)
-            || !provider_body.checker_pure_calling_frame() || !provider_body.call_occurrences.is_empty()
-            || !provider_body.structure.checker_directives.is_empty() || !provider_body.structure.module_storage_uses.is_empty()
-            || !provider_body.callable_escapes.is_empty() || provider_body.contextual_formal().is_some()
-        {
-            return Err(ProjectCheck::Unsupported);
+        let mut leaves = Vec::with_capacity(origins.len());
+        for &(provider, position, origin, occurrence) in &origins {
+            let owner = runtime.project.modules.get(provider.0).ok_or(ProjectCheck::MissingRoot)?;
+            if owner.source.project == source.project && owner.source.package == source.package {
+                return Ok(None);
+            }
+            let Some(provider_group) = group(provider) else { return Ok(None); };
+            let issuer = provider_group.qualified_issuer.as_ref().ok_or(ProjectCheck::Unsupported)?;
+            let provider_body = issuer.body;
+            checked_edge(target, caller, body, (provider, position, origin, occurrence),
+                issuer.canonical_target, provider_body, runtime)?;
+            if !provider_body.checker_pure_calling_frame() || !provider_body.call_occurrences.is_empty()
+                || !provider_body.structure.checker_directives.is_empty() || !provider_body.structure.module_storage_uses.is_empty()
+                || !provider_body.callable_escapes.is_empty() || provider_body.contextual_formal().is_some()
+            {
+                return Err(ProjectCheck::Unsupported);
+            }
+            let ScalarItem::Function(provider_fn) = owner.items.get(provider.1).ok_or(ProjectCheck::MissingRoot)? else {
+                return Err(ProjectCheck::Unsupported);
+            };
+            let MainFlowProofCases::Bare { first: provider_first, rest: provider_rest } = &provider_group.cases else {
+                return Err(ProjectCheck::Unsupported);
+            };
+            let [result] = provider_body.boundary.results.as_slice() else { return Err(ProjectCheck::Unsupported); };
+            leaves.push((provider, position, origin, owner, provider_body, provider_fn, provider_first, provider_rest, result));
         }
-        let ScalarItem::Function(provider_fn) = owner.items.get(provider.1).ok_or(ProjectCheck::MissingRoot)? else {
-            return Err(ProjectCheck::Unsupported);
-        };
-        let MainFlowProofCases::Bare { first: provider_first, rest: provider_rest } = &provider_group.cases else {
-            return Err(ProjectCheck::Unsupported);
-        };
         let MainFlowProofCases::Bare { first, rest } = &consumer.cases else { return Err(ProjectCheck::Unsupported); };
-        let [result] = provider_body.boundary.results.as_slice() else { return Err(ProjectCheck::Unsupported); };
         let identity = IntegerAffineTransform::unit(false, BigInt::default());
         let mut any_active = false;
         for case in std::iter::once(first).chain(rest) {
-            let supplied = case.guard.integer_rectangle(body, &mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
-            let [supplied] = supplied.as_slice() else { return Err(ProjectCheck::Unsupported); };
-            if supplied.is_empty() { continue; }
-            let mut cursor = ExactCallCursor::projected(provider_body, Rc::new(supplied.clone()), &result.ty)
-                .ok_or(ProjectCheck::Unsupported)?;
-            cursor.observe_named_affine_partitions(true).ok_or(ProjectCheck::Unsupported)?;
-            let mut isolated = OrderedFailures::default();
-            let (actual, active, dependencies) = run_named_partition_cursor::<true>(
-                *provider, provider_body, &owner.source, cursor, &mut isolated, runtime, true, false, false,
-            )?;
-            if active || !dependencies.is_empty() || !isolated.records.is_empty()
-                || covers_all_partitioned_call_inputs(&actual, supplied, &mut self.qualified.work) != Some(true)
-            { return Err(ProjectCheck::Unsupported); }
-
-            for claim in std::iter::once(provider_first).chain(provider_rest) {
-                let accepted = claim.guard.integer_rectangle(provider_body, &mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
-                let [accepted] = accepted.as_slice() else { return Err(ProjectCheck::Unsupported); };
-                let domain = match supplied.intersection(accepted) {
-                    IntegerIntersection::Unchanged => std::borrow::Cow::Borrowed(supplied),
-                    IntegerIntersection::Changed(domain) => std::borrow::Cow::Owned(domain),
-                    IntegerIntersection::Empty => continue,
-                };
-                let goal = match claim.bound {
-                    MainFlowProofBound::Entry(0) => PartitionedProofGoal::EntryEquality(0),
-                    MainFlowProofBound::EntryAffine { slot: 0, transform } =>
-                        PartitionedProofGoal::EntryAffineEquality { slot: 0, transform },
+            let caller_domain = case.guard.integer_rectangle(body, &mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
+            let [caller_domain] = caller_domain.as_slice() else { return Err(ProjectCheck::Unsupported); };
+            if caller_domain.is_empty() { continue; }
+            let mut outputs = HashMap::with_capacity(leaves.len());
+            let mut returns = Vec::with_capacity(leaves.len());
+            let consumed: HashSet<_> = leaves.iter().filter_map(|&(_, _, origin, ..)| {
+                let [(expression, CheckerIntegerCallArgument::PlainName)] = origin.arguments.as_slice() else { return None; };
+                let PlainNameIdentity::Lexical(binding) = body.prepared_plain_name(*expression)? else { return None; };
+                Some(binding)
+            }).collect();
+            for &(provider, position, origin, owner, provider_body, provider_fn, provider_first, provider_rest, result) in &leaves {
+                let [(expression, argument)] = origin.arguments.as_slice() else { return Err(ProjectCheck::Unsupported); };
+                let supplied = match argument {
+                    CheckerIntegerCallArgument::PlainName => match body.prepared_plain_name(*expression) {
+                        Some(PlainNameIdentity::Lexical(input)) if input == formal => Rc::new(caller_domain.clone()),
+                        Some(PlainNameIdentity::Lexical(input)) => Rc::clone(outputs.get(input).ok_or(ProjectCheck::Unsupported)?),
+                        _ => return Err(ProjectCheck::Unsupported),
+                    },
+                    CheckerIntegerCallArgument::Literal(value) => Rc::new(IntegerSet::singleton(value)),
                     _ => return Err(ProjectCheck::Unsupported),
                 };
-                let verdict = verify_partitioned_call_return(provider_body, &actual, &domain, false, goal, Some(&mut self.qualified.work))
+                let mut cursor = ExactCallCursor::projected(provider_body, Rc::clone(&supplied), &result.ty)
                     .ok_or(ProjectCheck::Unsupported)?;
-                if !verdict.applicable { return Err(ProjectCheck::Unsupported); }
-                if let Some(failure) = verdict.failure {
-                    charge_call_work(&mut self.qualified.work, domain.interval_count().saturating_add(1)).ok_or(ProjectCheck::Unsupported)?;
-                    if self.qualified.reported_import_failures.insert((*provider, claim.proof, domain.into_owned())) {
-                        self.record(claim, provider_fn, &owner.source, effects.records.len(), failure, None)?;
+                cursor.observe_named_affine_partitions(true).ok_or(ProjectCheck::Unsupported)?;
+                let mut isolated = OrderedFailures::default();
+                let (actual, active, dependencies) = run_named_partition_cursor::<true>(
+                    provider, provider_body, &owner.source, cursor, &mut isolated, runtime, true, false, false,
+                )?;
+                if active || !dependencies.is_empty() || !isolated.records.is_empty()
+                    || covers_all_partitioned_call_inputs(&actual, &supplied, &mut self.qualified.work) != Some(true)
+                { return Err(ProjectCheck::Unsupported); }
+
+                for claim in std::iter::once(provider_first).chain(provider_rest) {
+                    let accepted = claim.guard.integer_rectangle(provider_body, &mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
+                    let [accepted] = accepted.as_slice() else { return Err(ProjectCheck::Unsupported); };
+                    let domain = match supplied.intersection(accepted) {
+                        IntegerIntersection::Unchanged => std::borrow::Cow::Borrowed(supplied.as_ref()),
+                        IntegerIntersection::Changed(domain) => std::borrow::Cow::Owned(domain),
+                        IntegerIntersection::Empty => continue,
+                    };
+                    let goal = match claim.bound {
+                        MainFlowProofBound::Entry(0) => PartitionedProofGoal::EntryEquality(0),
+                        MainFlowProofBound::EntryAffine { slot: 0, transform } =>
+                            PartitionedProofGoal::EntryAffineEquality { slot: 0, transform },
+                        _ => return Err(ProjectCheck::Unsupported),
+                    };
+                    let verdict = verify_partitioned_call_return(provider_body, &actual, &domain, false, goal, Some(&mut self.qualified.work))
+                        .ok_or(ProjectCheck::Unsupported)?;
+                    if !verdict.applicable { return Err(ProjectCheck::Unsupported); }
+                    if let Some(failure) = verdict.failure {
+                        charge_call_work(&mut self.qualified.work, domain.interval_count().saturating_add(1)).ok_or(ProjectCheck::Unsupported)?;
+                        if self.qualified.reported_import_failures.insert((provider, claim.proof, domain.into_owned())) {
+                            self.record(claim, provider_fn, &owner.source, effects.records.len(), failure, None)?;
+                        }
                     }
                 }
+                let ActualCallResult::PartitionedInteger(pieces) = actual else { return Err(ProjectCheck::Unsupported); };
+                if consumed.contains(&origin.binding) {
+                    let image = exact_unary_result_image(&pieces, &mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
+                    if image.is_empty() || outputs.insert(&origin.binding, Rc::new(image)).is_some() {
+                        return Err(ProjectCheck::Unsupported);
+                    }
+                }
+                returns.push((position, pieces, supplied));
             }
-            let ActualCallResult::PartitionedInteger(pieces) = actual else { return Err(ProjectCheck::Unsupported); };
-            let mut imports = [Some(ImportedLocal {
+            let mut imports: Vec<_> = returns.iter().map(|(position, pieces, supplied)| Some(ImportedLocal {
                 position: *position, guards: Vec::new(), values: ImportedIntegerValues::Shared {
-                    result: ImportedVerifiedReturn::UnaryPartitions(&pieces), guards: &[], domain: Some((0, supplied)),
+                    result: ImportedVerifiedReturn::UnaryPartitions(pieces), guards: &[], domain: Some((0, supplied.as_ref())),
                     meter_rectangle: true, full_ranked_meter: true,
                 },
-            })];
+            })).collect();
             let checked = match case.bound {
                 MainFlowProofBound::Entry(0) => Some(&identity),
                 MainFlowProofBound::EntryAffine { slot: 0, transform } => Some(transform.as_ref()),

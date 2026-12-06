@@ -7036,3 +7036,44 @@ fn imported_affine_demand_and_independent_dependency_check_use_different_entry_d
         assert!(!project.0.join("dep/.wosy/artifacts").exists());
     }
 }
+
+#[test]
+fn imported_affine_chain_preserves_the_original_entry_and_authenticates_each_provider() {
+    for layout in ["native", "wasm-wasip1"] {
+        for (next, claim, expected_status) in [(2, 3, 0), (2, 4, 1)] {
+            let project = Fixture::new();
+            project.package("dep", layout, "dev", "", r#"%%start
+                u8(u8) add = fn(value) { value + 1 };
+                proof first_claim for add(entry) -> (out)
+                    where (entry <= 5) ensures (out == core.old(entry) + 1) {}
+            %%end"#);
+            project.package("other", layout, "dev", "", &format!(r#"%%start
+                u8(u8) add = fn(value) {{ value + {next} }};
+                proof second_claim for add(entry) -> (out)
+                    where (entry >= 1 && entry <= 6) ensures (out == core.old(entry) + {next}) {{}}
+            %%end"#));
+            project.package("", layout, "dev", "[dependencies.dep]\npath=\"dep\"\n[dependencies.other]\npath=\"other\"", &format!(r#"%%start
+                first = namespace dep "main.w";
+                second = namespace other "main.w";
+                u8(u8) wrap = fn(input) {{
+                    u8 after_first = first.add(input);
+                    u8 after_second = second.add(after_first);
+                    after_second
+                }};
+                proof chain_claim for wrap(entry) -> (out)
+                    where (entry <= 5) ensures (out == core.old(entry) + {claim}) {{}}
+            %%end"#));
+            for flags in [&["--declared-package"][..], &["--declared-package", "--all-errors"]] {
+                let outcome = project.run(flags);
+                let diagnostic = String::from_utf8_lossy(&outcome.stderr);
+                assert_eq!(outcome.status.code(), Some(expected_status), "{layout} {flags:?}: {diagnostic}");
+                if expected_status == 0 { assert_terminal(&outcome, 0, b"", b""); }
+                else {
+                    assert_eq!(diagnostic.matches("proof obligation failed").count(), 1, "{diagnostic}");
+                    assert!(diagnostic.contains("proof chain_claim")
+                        && !diagnostic.contains("proof first_claim") && !diagnostic.contains("proof second_claim"), "{diagnostic}");
+                }
+            }
+        }
+    }
+}
