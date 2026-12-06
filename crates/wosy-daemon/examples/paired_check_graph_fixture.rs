@@ -2,7 +2,7 @@
 //! The input is emitted by Dev3's canonical loader; only the real evaluator decides
 //! whether a continuation was consumed. The raw report is returned, not published.
 use std::{io::{self, Write}, path::PathBuf, process::{Command,Stdio}, time::Duration};
-use surrealkv::{Durability,Mode,TreeBuilder};
+use wosy_daemon::{CanonicalCheckSlot, SourceStore};
 use wosy_protocol::{NodeId,canonical_check_snapshot::canonical_check_modules,main_flow_check::*};
 type Result<T> = std::result::Result<T,Box<dyn std::error::Error+Send+Sync>>;
 #[tokio::main(flavor="current_thread")]
@@ -20,8 +20,9 @@ async fn main()->Result<()> {
         semantic_policy:digest(b"paired integration MainFlowOnly AllErrors v1"),
         result_schema:digest(b"paired Check ordered terminal output v2")};
     let key=blake3::derive_key("WOSY isolated test exact checkpoint v1",&serde_json::to_vec(&binding)?);
-    let tree=TreeBuilder::new().with_path(database).with_enable_vlog(false).build()?;
-    let previous=tree.begin_with_mode(Mode::ReadOnly)?.get(&key)?;
+    let tree=SourceStore::open(&database,8<<20)?;
+    let slot=CanonicalCheckSlot::new(&target,&profile,key);
+    let previous=tree.canonical_check_continuation(slot)?;
     let offered=previous.is_some();
     let request=MainFlowProviderInput{binding,profile,layout,
         categories,checkpoint_key:key,previous,modules};
@@ -37,8 +38,8 @@ async fn main()->Result<()> {
         .await?.ok_or("missing Check result")?;
     result.validate_checkpoint_receipt(offered)?;
     let MainFlowProviderResult::Complete{report,consumed_previous,checkpoint}=result else {return Err("expected terminal receipt".into());};
-    if let Some(bytes)=checkpoint{
-        let mut tx=tree.begin_with_mode(Mode::ReadWrite)?;tx.set_durability(Durability::Immediate);tx.set(&key,&bytes)?;tx.commit().await?;
+    if !consumed_previous || checkpoint.is_some(){
+        tree.replace_canonical_check_continuation(slot,checkpoint.as_deref()).await?;
     }
     tree.close().await?;
     println!("{}",serde_json::json!({"offered":offered,"consumed":consumed_previous,"report":report}));
