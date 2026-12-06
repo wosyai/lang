@@ -7321,12 +7321,18 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let whole_copy = matches!(&receiver.ty, ScalarType::Struct(_))
                 && matches!(copy_policy(&receiver.ty, self.structs, self.enums, &self.generic_parameters),
                     Ok(CopyPolicy::Copy));
+            // A nested initializer whose typed leaves are all inline scalars has no
+            // separately owned child storage to transfer with the root backing.
+            let inline_record_literal = matches!(&receiver.ty, ScalarType::Struct(_))
+                && matches!(primary, ScalarExpression::StructLiteral { .. })
+                && calls.structure.checked_types.expressions.get(&primary_ordinal) == Some(&receiver.ty)
+                && self.inline_aggregate_leaves(primary, primary_ordinal, false).is_some();
             self.proof_points.fallible_allocation_bindings.get_or_insert_with(HashMap::new).insert(
                 id.clone(), super::control::GuardedAllocationBinding {
                     scope, ty: receiver.ty.clone(), whole_copy,
-                    move_record_backing: !whole_copy && matches!(&receiver.ty, ScalarType::Struct(id)
+                    move_record_backing: !whole_copy && (inline_record_literal || matches!(&receiver.ty, ScalarType::Struct(id)
                         if self.structs.iter().find(|row| &row.id == id)
-                            .is_some_and(|row| row.fields.iter().all(|field| aggregate::ordinary_value(&field.ty)))),
+                            .is_some_and(|row| row.fields.iter().all(|field| aggregate::ordinary_value(&field.ty))))),
                     runtime_literal_length, runtime_returned,
                 },
             );

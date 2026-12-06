@@ -665,6 +665,13 @@ if __name__ == "__main__":
                 else { available.value }
             }
         """, (7, 7)),
+        ("whole move preserves nested inline record fields", """
+            Crate available =? { .point = { .value = 7; }; .other = 4; };
+            if (&available == null) { 0 } else {
+                if (flag) { Crate moved = available; moved.point.value + moved.other }
+                else { available.point.value + available.other }
+            }
+        """, (11, 11), "struct Crate { Point point; u8 other; }"),
         ("receive both move-only results in order", pair_args + """
             Cell left, Cell right = relay_pair(first, second);
             left.value + 2 * right.value
