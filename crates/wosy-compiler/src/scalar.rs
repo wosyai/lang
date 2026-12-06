@@ -2586,6 +2586,20 @@ fn collect_scalar_diagnostics(
                     notes: Vec::new(),
                 });
             }
+            NodeOrToken::Node(node) if node.kind() == SyntaxKind::EnumPayload => {
+                let message = "enum payload layout and construction are not implemented";
+                projections.push(Diagnostic {
+                    code: "B0003".to_owned(),
+                    severity: DiagnosticSeverity::Error,
+                    message: message.to_owned(),
+                    labels: vec![DiagnosticLabel {
+                        kind: DiagnosticLabelKind::Primary,
+                        span: SourceSpan::new(canonical.source.clone(), wosy_syntax::byte_span(&node)),
+                        message: message.to_owned(),
+                    }],
+                    notes: Vec::new(),
+                });
+            }
             NodeOrToken::Node(node) if node.kind() == SyntaxKind::FixedArrayLength => {
                 lengths.extend(fixed_array_length_diagnostic(&canonical.source, &node));
             }

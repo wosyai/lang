@@ -95,6 +95,7 @@ pub enum SyntaxKind {
     DirectFieldChainTail,
     ValueField,
     InvalidTemporaryPlace,
+    EnumPayload,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -189,6 +190,7 @@ impl Language for WosyLanguage {
             82 => SyntaxKind::DirectFieldChainTail,
             83 => SyntaxKind::ValueField,
             84 => SyntaxKind::InvalidTemporaryPlace,
+            85 => SyntaxKind::EnumPayload,
             _ => panic!("invalid syntax kind: {}", raw.0),
         }
     }
@@ -927,6 +929,7 @@ fn kind(rule: Rule) -> SyntaxKind {
         Rule::enum_decl => SyntaxKind::EnumDecl,
         Rule::copy_modifier => SyntaxKind::CopyModifier,
         Rule::enum_variant => SyntaxKind::EnumVariant,
+        Rule::enum_payload => SyntaxKind::EnumPayload,
         Rule::struct_field => SyntaxKind::StructField,
         Rule::callable_output => SyntaxKind::CallableOutput,
         Rule::receiver_list => SyntaxKind::ReceiverList,
@@ -2763,6 +2766,21 @@ mod tests {
             .root
             .descendants()
             .any(|node| node.kind() == SyntaxKind::AssignmentTarget));
+    }
+
+    #[test]
+    fn enum_variant_payloads_preserve_order_without_affecting_empty_variants() {
+        let text = "%%start\n enum Result { empty; value(i32, std.utf8); }\n%%end";
+        let result = parse(identity(), text.into(), &[]);
+        assert!(result.is_valid(), "{:?}", result.errors);
+        assert_eq!(result.reconstruct(), text);
+        let payloads = result.root.descendants()
+            .filter(|node| node.kind() == SyntaxKind::EnumPayload).collect::<Vec<_>>();
+        assert_eq!(payloads.len(), 1);
+        let types = payloads[0].children()
+            .filter(|node| node.kind() == SyntaxKind::TypeSpec)
+            .map(|node| node.text().to_string().trim().to_owned()).collect::<Vec<_>>();
+        assert_eq!(types, ["i32", "std.utf8"]);
     }
 
     #[test]
