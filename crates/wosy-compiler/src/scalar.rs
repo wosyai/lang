@@ -4627,7 +4627,7 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
             span: wosy_syntax::byte_span(actual),
         },
         SyntaxKind::Parenthesized => derive_expression(
-            actual.children().next().unwrap_or_else(|| semantic_child_out_of_bounds(0)),
+            &actual.children().next().unwrap_or_else(|| semantic_child_out_of_bounds(0)),
         ),
         SyntaxKind::Expression => derive_element(
             &semantic_children(actual)
