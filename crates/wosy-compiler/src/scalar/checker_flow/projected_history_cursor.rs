@@ -49,7 +49,7 @@ impl<'a> Machine<'a> {
             Self::Scalar { cursor, .. } => (&mut cursor.roots, &mut cursor.block),
         }
     }
-    fn enter(body: &'a FunctionCallSites, tracker: &'a RefCell<CallableHistories<'a>>, entry: Option<CallableHistoryEntry>,
+    fn enter(body: &'a FunctionCallSites, tracker: &'a RefCell<CallableHistories<'a>>, entry: Option<CallableHistoryEntry>, symbolic: bool,
         field_read: Option<&'a dyn Fn(&ProjectedStorage, &FloatFieldCell) -> Option<projected_f32::ExactF32>>,
         array_read: Option<&'a observed_f32_array::Read<'a>>,
         math_call: Option<&'a ObservedFloatCall<'a>>,
@@ -75,6 +75,7 @@ impl<'a> Machine<'a> {
         if ids.len() != body.boundary.parameters.len() { return None; }
         let snapshots = !body.structure.checker_selected_snapshots.is_empty();
         let mut roots = IntegerRoots { callable_history: Some(tracker), observed_float_field_read: field_read, observed_f32_array_read: array_read, observed_float_call: math_call, observed_scalar_getter: scalar_getter, observed_provider_call: provider_call, allow_snapshot_history: snapshots,
+            allow_ordinary_integer_locals: symbolic,
             allow_ordinary_affine_overwrites: snapshots,
             allow_ordinary_contextual_places: !snapshots && body.structure.has_ordinary_contextual_places(),
             ..IntegerRoots::default() };
@@ -120,7 +121,7 @@ pub(in super::super) fn drive_finite_history<'p>(
         row.storage = Some(Rc::clone(storage));
         Some(CallableHistoryEntry(row))
     } else { None };
-    let mut machine = Machine::enter(body, &histories, entry, field_read, array_read, math_call, scalar_getter, provider_call)?;
+    let mut machine = Machine::enter(body, &histories, entry, actual_storage.is_none(), field_read, array_read, math_call, scalar_getter, provider_call)?;
     if !observed_prefix.is_empty() {
         if actual_storage.is_none() { return None; }
         let Machine::Unit { roots, block } = &mut machine else { return None; };
@@ -243,7 +244,7 @@ pub(in super::super) fn drive_finite_history<'p>(
                     }]));
                     continue;
                 }
-                stack.push(Frame { target: child, machine: Machine::enter(child_body, &histories, Some(entry), field_read, array_read, math_call, scalar_getter, provider_call)?, pending: None });
+                stack.push(Frame { target: child, machine: Machine::enter(child_body, &histories, Some(entry), actual_storage.is_none(), field_read, array_read, math_call, scalar_getter, provider_call)?, pending: None });
                 continue;
             }
             if pending.row != cursor.path.0.len() || pending.receipts.len() != pending.row { return None; }

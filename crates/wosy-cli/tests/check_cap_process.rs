@@ -6927,3 +6927,25 @@ fn declared_package_proves_the_guarded_arbitrary_range_through_scalar_bindings()
         }
     }
 }
+
+#[test]
+fn declared_package_reports_inline_guarded_affine_contract_with_each_limit() {
+    for target in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("", target, "dev", "", r#"%%start
+            unit(u32) verify=fn(input){
+                if(input<=100){
+                    u32 advanced=input+1;
+                    core.require(advanced<=100,{.stdout="range witness";.stderr="";.code=86;.files=[];});
+                };
+            };
+        %%end"#);
+        for flags in [
+            &["--declared-package"][..],
+            &["--declared-package", "--max-errors", "2"],
+            &["--declared-package", "--all-errors"],
+        ] {
+            assert_terminal(&project.run(flags),86,b"range witness",b"");
+        }
+    }
+}
