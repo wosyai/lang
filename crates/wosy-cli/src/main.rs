@@ -1096,6 +1096,15 @@ fn render_project_diagnostics_to(
     stderr: &mut impl codespan_reporting::term::termcolor::WriteColor,
     diagnostics: &[wosy_compiler::Diagnostic], texts: &BTreeMap<ProjectSourceIdentity, String>, packages: bool,
 ) {
+    // Path strings are package-relative. Qualify the displayed path
+    // whenever two prepared sources have the same relative spelling.
+    let mut paths = std::collections::BTreeSet::new();
+    let mut ambiguous = std::collections::BTreeSet::new();
+    if !packages {
+        for source in texts.keys() {
+            if !paths.insert(&source.path) { ambiguous.insert(&source.path); }
+        }
+    }
     for diagnostic in diagnostics {
         let mut files = SimpleFiles::new();
         let labels = diagnostic
@@ -1108,7 +1117,9 @@ fn render_project_diagnostics_to(
                     PackageRelativePath::new(label.span.source.path.clone().into()).ok()?,
                 );
                 let text = texts.get(&source)?;
-                let name = if packages { std::borrow::Cow::Owned(format!("{}::{}", label.span.source.package, label.span.source.path)) }
+                let name = if packages || ambiguous.contains(&source.path) {
+                    std::borrow::Cow::Owned(format!("{}::{}", label.span.source.package, label.span.source.path))
+                }
                     else { std::borrow::Cow::Borrowed(label.span.source.path.as_str()) };
                 let file_id = files.add(name, text.as_str());
                 let range = label.span.range.start as usize..label.span.range.end as usize;

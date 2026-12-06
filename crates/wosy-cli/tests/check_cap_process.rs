@@ -7003,8 +7003,10 @@ fn imported_affine_proof_refutation_never_replaces_the_real_value_and_is_reporte
         assert_eq!(outcome.status.code(), Some(1), "{layout}: {diagnostic}");
         let reports: Vec<_> = diagnostic.split("proof obligation failed").skip(1).collect();
         assert_eq!(reports.len(), 3, "{diagnostic}");
-        assert_eq!(reports.iter().filter(|report| report.contains("proof provider_claim")).count(), 2, "{diagnostic}");
-        assert_eq!(reports.iter().filter(|report| report.contains("proof wrong")).count(), 1, "{diagnostic}");
+        assert_eq!(reports.iter().filter(|report| report.contains("proof provider_claim")
+            && report.contains("dep::src/main.w")).count(), 2, "{diagnostic}");
+        assert_eq!(reports.iter().filter(|report| report.contains("proof wrong")
+            && report.contains("app::src/main.w")).count(), 1, "{diagnostic}");
         assert!(!diagnostic.contains("proof observed") && !diagnostic.contains("proof other_observed"), "{diagnostic}");
         assert!(diagnostic.contains("value = 2") && diagnostic.contains("value = 3"), "{diagnostic}");
         assert!(!project.0.join("dep/.wosy/artifacts").exists());
