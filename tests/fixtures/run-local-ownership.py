@@ -540,7 +540,7 @@ if __name__ == "__main__":
             u8 depth = 1;
             if (flag) { depth = 3; };
             accumulate(depth)
-        """, (14, 5), """
+        """, (19, 5), """
             u8(u8) accumulate = fn(depth) {
                 if (depth == 0) {
                     1
