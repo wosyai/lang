@@ -141,6 +141,34 @@ impl std::io::Read for ReportReader {
     }
 }
 
+/// Send one owner-bound exchange over an already authenticated local pipe.
+/// The private provider uses the same sealed frame sequence in both directions.
+pub async fn write_main_flow_payload(
+    mut stream: impl tokio::io::AsyncWrite + Unpin,
+    binding: MainFlowCheckBinding,
+    payload: &impl Serialize,
+    deadline: tokio::time::Instant,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use tokio::io::AsyncWriteExt;
+    let payload = serde_json::to_vec(payload)?;
+    tokio::time::timeout_at(deadline, async {
+        let begin = MainFlowCheckReply::Begin { version: MAIN_FLOW_CHECK_WIRE_VERSION, binding };
+        stream.write_all(&crate::encode_session_frame(&begin)?).await?;
+        let mut hash = blake3::Hasher::new();
+        let mut offset = 0u64;
+        for chunk in payload.chunks(MAIN_FLOW_CHECK_CHUNK_BYTES) {
+            hash.update(chunk);
+            let frame = MainFlowCheckReply::Chunk { offset, bytes: chunk.to_vec() };
+            stream.write_all(&crate::encode_session_frame(&frame)?).await?;
+            offset = offset.checked_add(chunk.len() as u64).ok_or("MainFlow offset overflow")?;
+        }
+        let end = MainFlowCheckReply::End { bytes: offset, digest: NodeId(*hash.finalize().as_bytes()) };
+        stream.write_all(&crate::encode_session_frame(&end)?).await?;
+        stream.shutdown().await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    }).await?
+}
+
 /// Validate the complete transport before returning the report. JSON
 /// decoding is off the async executor and retains no second full raw copy.
 /// The decoded R itself necessarily owns its report data.
