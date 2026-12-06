@@ -6761,9 +6761,10 @@ fn actual_completed_sibling_boolean_call_preserves_reached_authored_require() {
                     true
                 };
             %%end"#).unwrap();
-            for scope in ["--main-flow-only", "--declared-package"] {
-                assert_terminal(&project.run(&[scope, "--all-errors"]), code, stdout, b"");
-            }
+            assert_terminal(&project.run(&["--main-flow-only", "--all-errors"]), code, stdout, b"");
+            // Declared-package independently checks the sibling's declared
+            // routine even when the main-flow short-circuit never calls it.
+            assert_terminal(&project.run(&["--declared-package", "--all-errors"]), 77, b"right", b"");
         }
     }
 }
