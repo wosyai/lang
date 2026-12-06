@@ -12271,6 +12271,8 @@ pub(super) struct ExactCallCursor<'a> {
     #[cfg(feature = "internal-checker")]
     tail_call_result: Option<ActualCallResult>,
     #[cfg(feature = "internal-checker")]
+    verified_pure_integer_tail: Option<(BigInt, super::ByteSpan)>,
+    #[cfg(feature = "internal-checker")]
     contextual_entry: Option<(usize, BigInt)>,
     #[cfg(feature = "internal-checker")]
     named_affine_partition: bool,
@@ -12285,6 +12287,17 @@ pub(super) struct ExactCallCursor<'a> {
 }
 
 impl<'a> ExactCallCursor<'a> {
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn prepare_pure_integer_tail(&mut self, calls: &FunctionCallSites, arguments: &[&BigInt]) {
+        // Only the prepared effect-free scalar leaf can bypass walking
+        // individual expression operands; the parent still resumes one real
+        // activation, and traces use the original typed output span.
+        if self.projected_slot.is_none() && self.projected_pair.is_none() {
+            self.verified_pure_integer_tail = self.tail
+                .and_then(|expected| exact_pure_integer_tree_return(calls, expected, arguments));
+        }
+    }
+
     #[cfg(feature = "internal-checker")]
     pub(super) fn allow_snapshot_history(&mut self) {
         self.roots.allow_snapshot_history = true;
@@ -12528,6 +12541,8 @@ impl<'a> ExactCallCursor<'a> {
             allow_empty_scalar_return: false,
             #[cfg(feature = "internal-checker")]
             tail_call_result: None,
+            #[cfg(feature = "internal-checker")]
+            verified_pure_integer_tail: None,
             #[cfg(feature = "internal-checker")]
             contextual_entry: None,
             #[cfg(feature = "internal-checker")]
@@ -12893,6 +12908,14 @@ impl<'a> ExactCallCursor<'a> {
         #[cfg(feature = "internal-checker")]
         if let Some(result) = self.tail_call_result.take() {
             return Some(ExactCallProgress::Done { active: self.roots.reached_obligation, result });
+        }
+        #[cfg(feature = "internal-checker")]
+        if let Some((value, span)) = self.verified_pure_integer_tail.take() {
+            if let Some((source, trace)) = &self.roots.startup_trace {
+                trace.try_borrow_mut().ok()?.append(super::checker_project::failure_search::PathStep::Output(
+                    wosy_syntax::SourceSpan::new((*source).clone(), span)))?;
+            }
+            return Some(ExactCallProgress::Done { active: false, result: ActualCallResult::Integer(value) });
         }
         #[cfg(feature = "internal-checker")]
         {

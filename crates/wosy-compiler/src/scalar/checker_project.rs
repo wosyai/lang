@@ -8395,6 +8395,13 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         #[allow(unused_mut)]
         let mut cursor = ExactCallCursor::new(body, exact, expected).ok_or(ProjectCheck::Unsupported)?;
         #[cfg(feature = "internal-checker")]
+        if ACTUAL_STARTUP && !NAMED && !Observer::ENABLED && !Observer::CONTEXTUAL
+            && parent.source == &owner.source && is_integer_type(expected)
+            && matches!(effect, ExactCallEffect::Scalar { binding: Some(_), .. })
+        {
+            cursor.prepare_pure_integer_tail(body, exact);
+        }
+        #[cfg(feature = "internal-checker")]
         let (contextual_origin, contextual_explicit, verified_contextual_result) = if let Some((formal, ty, value, origin)) = contextual_entry {
             let span = caller.occurrences.get(call.0).ok_or(ProjectCheck::Unsupported)?.span;
             let explicit = match exact {
