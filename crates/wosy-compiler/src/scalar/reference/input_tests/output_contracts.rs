@@ -338,3 +338,33 @@ i32() main = fn { *i32 view = get(); item = 3; *view };
         assert!(errors.iter().any(|e| matches!(e, ReferenceAnalysisError::ConflictingPlace { .. })), "{errors:?}");
     }
 }
+
+#[test]
+fn nested_module_owner_choice_tracks_every_record_with_dynamic_field() {
+    let text = "%%start
+struct Memo { f64[] storage; i64 count; }
+Memo first={.storage=[];.count=0;};
+Memo second={.storage=[];.count=0;};
+Memo third={.storage=[];.count=0;};
+*Memo(i32) choose=fn(group){
+ if(group==0){&first}else{if(group==1){&second}else{&third}}
+};
+%%end";
+    for target in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
+        let parsed = parse_source(source(), text.into(), &[]);
+        let result = derive_scalar_program_with_layout(&parsed.result, target);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        let function = result.program.items.iter().find_map(|item| match item {
+            ScalarItem::Function(function) => Some(function), _ => None,
+        }).unwrap();
+        let cfg = &function.reference_cfg;
+        let owners: BTreeSet<_> = cfg.points.iter()
+            .filter(|point| matches!(point.kind, CfgPointKind::ReturnOutput { checked: true, .. }))
+            .flat_map(|point| point.possible_origins.iter().flatten())
+            .map(|id| match &cfg.facts[id.0] {
+                ReferenceOrigin::ModuleStorage {loan} => &loan.origin_place.binding,
+                other => panic!("not module storage: {other:?}")
+            }).collect();
+        assert_eq!(owners.len(), 3);
+    }
+}
