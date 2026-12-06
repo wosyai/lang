@@ -38,3 +38,15 @@ public CLI using ordinary project files:
 pin seam with a real SurrealKV store and Dev3 provider, not at the installed
 command boundary. It does not prove packaging, installation, or ordinary
 CLI dispatch.
+
+This source tree has no release/installer pipeline. Its documented install
+boundary is an existing `wosy` on PATH (Getting Started); Cargo declares
+one `wosy-cli` binary named `wosy`. The release maintainer must stage the
+Dev3-owned public CLI and its bound provider using the actual release
+mechanism. The checkout does not acquire that authority by creating an
+alternative installer. The public smoke test is
+`python3 tests/installed_main_flow_check.py /absolute/path/to/staged/wosy`.
+It checks observable A/B/C/cold output from an unrelated fixture directory;
+for actual custody/skip evidence pair it with the release integration's
+origin assertion. The pin mismatch is exercised separately at the real
+provider seam by `official_provider_rejects_wrong_image_pin`.
