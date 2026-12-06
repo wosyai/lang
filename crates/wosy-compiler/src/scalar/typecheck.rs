@@ -3245,6 +3245,20 @@ fn is_float_literal_arithmetic(
     }
 }
 
+// A branch consisting solely of an unsuffixed float expression can receive
+// its width from the other branch, just as an arithmetic operand can.
+fn is_contextual_float_arm(
+    block: &ScalarBlock,
+    inference: &mut ScalarInferenceBuilder<'_>,
+) -> bool {
+    match (block.items.as_slice(), block.terminated_items.as_slice()) {
+        ([ScalarBlockItem::Expression(expression)], [false]) => {
+            is_float_literal_arithmetic(expression, inference)
+        }
+        _ => false,
+    }
+}
+
 fn float_literal_arithmetic_operands(
     operator: &BinaryOperator,
     left: &ScalarExpression,
@@ -4279,30 +4293,47 @@ fn check_expression_type_in_module(
                 *span,
                 diagnostics,
             );
-            let then_type = block_type_in_module(
-                then_branch,
-                scope,
-                visible_names,
-                folded_names,
-                module,
-                modules,
-                diagnostics,
-                unsafe_context,
-                overloads,
-                inference,
-            );
-            let else_type = block_type_in_module(
-                else_branch,
-                scope,
-                visible_names,
-                folded_names,
-                module,
-                modules,
-                diagnostics,
-                unsafe_context,
-                overloads,
-                inference,
-            );
+            let then_contextual = is_contextual_float_arm(then_branch, inference);
+            let else_contextual = is_contextual_float_arm(else_branch, inference);
+            let mut check_arm = |branch: &ScalarBlock, expected: Option<&ScalarType>| {
+                if let Some(expected) = expected {
+                    block_type_in_module_expected(
+                        branch,
+                        Some(expected),
+                        scope,
+                        visible_names,
+                        folded_names,
+                        module,
+                        modules,
+                        diagnostics,
+                        unsafe_context,
+                        overloads,
+                        inference,
+                    )
+                } else {
+                    block_type_in_module(
+                        branch,
+                        scope,
+                        visible_names,
+                        folded_names,
+                        module,
+                        modules,
+                        diagnostics,
+                        unsafe_context,
+                        overloads,
+                        inference,
+                    )
+                }
+            };
+            let (then_type, else_type) = if then_contextual && !else_contextual {
+                let other = check_arm(else_branch, None);
+                (check_arm(then_branch, is_float_type(&other).then_some(&other)), other)
+            } else {
+                let other = check_arm(then_branch, None);
+                let expected = (else_contextual && is_float_type(&other)).then_some(&other);
+                let contextual = check_arm(else_branch, expected);
+                (other, contextual)
+            };
             if !is_error_type(&condition_type)
                 && !is_error_type(&then_type)
                 && !is_error_type(&else_type)
@@ -8867,28 +8898,45 @@ fn check_expression_type(
                     *span,
                 ));
             }
-            let then_type = block_type(
-                then_branch,
-                scope,
-                visible_names,
-                folded_names,
-                program,
-                diagnostics,
-                unsafe_context,
-                overloads,
-                inference,
-            );
-            let else_type = block_type(
-                else_branch,
-                scope,
-                visible_names,
-                folded_names,
-                program,
-                diagnostics,
-                unsafe_context,
-                overloads,
-                inference,
-            );
+            let then_contextual = is_contextual_float_arm(then_branch, inference);
+            let else_contextual = is_contextual_float_arm(else_branch, inference);
+            let mut check_arm = |branch: &ScalarBlock, expected: Option<&ScalarType>| {
+                if let Some(expected) = expected {
+                    block_type_expected(
+                        branch,
+                        expected,
+                        scope,
+                        visible_names,
+                        folded_names,
+                        program,
+                        diagnostics,
+                        unsafe_context,
+                        overloads,
+                        inference,
+                    )
+                } else {
+                    block_type(
+                        branch,
+                        scope,
+                        visible_names,
+                        folded_names,
+                        program,
+                        diagnostics,
+                        unsafe_context,
+                        overloads,
+                        inference,
+                    )
+                }
+            };
+            let (then_type, else_type) = if then_contextual && !else_contextual {
+                let other = check_arm(else_branch, None);
+                (check_arm(then_branch, is_float_type(&other).then_some(&other)), other)
+            } else {
+                let other = check_arm(then_branch, None);
+                let expected = (else_contextual && is_float_type(&other)).then_some(&other);
+                let contextual = check_arm(else_branch, expected);
+                (other, contextual)
+            };
             if !is_error_type(&condition_type)
                 && !is_error_type(&then_type)
                 && !is_error_type(&else_type)

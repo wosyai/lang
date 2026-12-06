@@ -446,3 +446,37 @@ fn assignment_rhs_is_checked_once_for_nested_unused_bindings() {
         }
     }
 }
+
+#[test]
+fn conversion_accepts_conditional_float_literal_with_typed_sibling_on_both_targets() {
+    let text = "%%start
+i32(i32,f64) plaque_pixels=fn(extent_kind,dimension){
+ if(extent_kind==0){
+  core.float_to_sint_trunc<i32>(if(dimension<1.0){1.0}else{dimension})
+ }else{
+  i32 whole_pixels=core.float_to_sint_trunc<i32>(dimension);
+  if(core.sint_to_float<f64>(whole_pixels)<dimension){whole_pixels+1}else{whole_pixels}
+ }
+};
+i32(f32) reversed=fn(dimension){
+ core.float_to_sint_trunc<i32>(if(dimension<1.0){dimension}else{1.0})
+};
+i32 answer=plaque_pixels(1,1.5);
+%%end";
+    let root = source();
+    let parsed = parse_source(root.clone(), text.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let cst = parsed.result.canonical_cst();
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let single = derive_scalar_program_from_cst_with_layout(cst, target_layout);
+        assert!(single.diagnostics.is_empty(), "{target_layout:?}: {:?}", single.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(cst), Vec::new())],
+            vec![root.clone()],
+            ScalarPreparationInputs { target_layout },
+        );
+        if let Err(error) = prepared {
+            panic!("{target_layout:?}: {:?}", error.diagnostics);
+        }
+    }
+}
