@@ -10830,14 +10830,12 @@ impl StructuralWalker<'_, '_> {
                     }
                 }).collect::<Option<Box<[_]>>>()?;
                 if owner.project != source.project || owner.package != source.package {
-                    // A wide imported occurrence can project one proven
-                    // caller axis repeated across all formals. Do not stamp
-                    // independent ranges or borrow same-package rank authority.
+                    // Preserve the original lexical identity of each argument here. The
+                    // caller verifies independence, coincidence, and the actual joint
+                    // return relation; enrollment alone does not prove any of them.
                     let PlainNameFacts::Prepared(identities) = &self.plain_names else { return None; };
-                    let (first, CheckerIntegerCallArgument::PlainName) = sites.first()? else { return None; };
-                    let binding @ PlainNameIdentity::Lexical(_) = identities.get(first)? else { return None; };
-                    if !sites.iter().all(|(ordinal, arg)| matches!(arg, CheckerIntegerCallArgument::PlainName)
-                        && identities.get(ordinal) == Some(binding)) { return None; }
+                    if sites.iter().any(|(ordinal,arg)| matches!(arg,CheckerIntegerCallArgument::PlainName)
+                        && !matches!(identities.get(ordinal),Some(PlainNameIdentity::Lexical(_)))) {return None;}
                 }
                 Some(CheckerIntegerCallArguments::Wide(sites))
             }
