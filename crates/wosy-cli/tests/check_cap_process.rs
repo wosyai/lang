@@ -7453,3 +7453,40 @@ fn independent_import_arguments_preserve_each_of_three_formals_across_branches()
         }
     }
 }
+
+#[test]
+fn independent_derived_import_arguments_keep_the_sources_of_both_derived_values() {
+    let provider=r#"%%start
+        i16(i16) up = fn(x) { x + 1 };
+        proof up_claim for up(x) -> (out) where (x <= 8) ensures (out == core.old(x) + 1) {}
+        i16(i16) down = fn(y) { y - 1 };
+        proof down_claim for down(y) -> (out) where (y >= 0) ensures (out == core.old(y) - 1) {}
+        i16(i16,i16,i16) choose = fn(a,b,c) { if (a > 0) { if (b > 0) { c } else { 5 } } else { 7 } };
+        proof select_claim for choose(a,b,c) -> (out)
+            where (a > 0 && b > 0) ensures (out == core.old(c)) {}
+    %%end"#;
+    let source=r#"%%start
+        depmod = namespace dep "main.w";
+        i16(i16,i16,i16) wrap = fn(x,y,z) {
+            i16 first = depmod.up(x);
+            i16 second = depmod.down(y);
+            i16 selected = depmod.choose(first,second,z);
+            selected
+        };
+        proof consumer_claim for wrap(x,y,z) -> (out)
+            where (x >= 0 && x <= 8 && y >= 2 && z <= 4) ensures (out == core.old(z)) {}
+    %%end"#;
+    for layout in ["native","wasm-wasip1"] {
+        let project=Fixture::new();
+        project.package("dep",layout,"dev","",provider);
+        project.package("",layout,"dev","[dependencies.dep]\npath=\"dep\"",source);
+        for flags in [&["--declared-package"][..], &["--declared-package","--all-errors"]] {
+            fs::write(project.0.join("src/main.w"),source).unwrap();
+            assert_terminal(&project.run(flags),0,b"",b"");
+            fs::write(project.0.join("src/main.w"),source.replace("y >= 2","y >= 1")).unwrap();
+            let result=project.run(flags);
+            assert_eq!(result.status.code(),Some(1),"{:?}",result);
+            assert!(String::from_utf8_lossy(&result.stderr).contains("consumer_claim"));
+        }
+    }
+}

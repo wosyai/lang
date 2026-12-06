@@ -503,6 +503,10 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
             if domains.iter().any(IntegerSet::is_empty) { continue; }
             let formal_domains: HashMap<_, _> = formals.iter().zip(domains.into_iter().map(Rc::new)).collect();
             let mut outputs = HashMap::with_capacity(leaves.len());
+            // A pure call's result can depend only on its original argument
+            // sources. Disjoint source sets mean the independent product of their
+            // exact images is realizable; shared sources must not be flattened.
+            let mut output_sources: HashMap<&ReferenceBindingId, HashSet<&ReferenceBindingId>> = HashMap::new();
             let mut returns = Vec::with_capacity(leaves.len());
             let consumed: HashSet<_> = leaves.iter().flat_map(|&(_, _, origin, ..)| origin.arguments.as_slice())
                 .filter_map(|(expression, argument)| {
@@ -523,11 +527,14 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                     let domain = match argument {
                         CheckerIntegerCallArgument::PlainName => match body.prepared_plain_name(*expression) {
                             Some(PlainNameIdentity::Lexical(input)) => {
-                                if arguments.len() > 1 && !repeated
-                                    && !(formal_domains.contains_key(input) && distinct_formals.insert(input)) {
-                                    // No Cartesian approximation of two correlated values.
-                                    return Err(ProjectCheck::Unsupported);
-                                }
+                                let mut add_source = |source| {
+                                    let fresh = distinct_formals.insert(source);
+                                    fresh || repeated || arguments.len() == 1
+                                };
+                                let independent = if formal_domains.contains_key(input) { add_source(input) }
+                                    else { output_sources.get(input).ok_or(ProjectCheck::Unsupported)?
+                                        .iter().all(|source| add_source(*source)) };
+                                if !independent { return Err(ProjectCheck::Unsupported); }
                                 Rc::clone(formal_domains.get(input).or_else(|| outputs.get(input)).ok_or(ProjectCheck::Unsupported)?)
                             }
                             _ => return Err(ProjectCheck::Unsupported),
@@ -627,7 +634,8 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                         ActualCallResult::Product(r) => r.image(&mut self.qualified.work),
                         _ => None,
                     }.ok_or(ProjectCheck::Unsupported)?;
-                    if image.is_empty() || outputs.insert(&origin.binding, Rc::new(image)).is_some() {
+                    if image.is_empty() || output_sources.insert(&origin.binding,distinct_formals).is_some()
+                        || outputs.insert(&origin.binding, Rc::new(image)).is_some() {
                         return Err(ProjectCheck::Unsupported);
                     }
                 }
