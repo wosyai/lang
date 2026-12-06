@@ -9994,7 +9994,6 @@ fn guarded_fallible_struct_initializes_the_exact_backing_fields() {
     let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
     let text = r#"%%start
 struct Record { u8 tag; i32 amount; }
-bool() _observed_flag = fn { false };
 i32() observed = fn {
 	Record held =? { .tag = 241; .amount = 30001; };
 	if (&held == null) { 7 } else { core.int_extend<i32>(held.tag) + held.amount }
@@ -10033,7 +10032,7 @@ if (observed() != 30242) { core.system_panic(); };
         }
         for (replacement, diagnostic) in [
             ("held.amount", "fallible allocation is not known to be available"),
-            ("if (_observed_flag()) { 7 } else { Record moved = held; moved.amount }", "fallible allocation is not known to be available"),
+            ("Record moved = held;\n\tif (&held == null) { 7 } else { moved.amount }", "fallible allocation is not known to be available"),
             ("if (&held == null) { 7 } else { Record moved = held; moved.amount + held.amount }", "read or move of unavailable place"),
             ("if (&held == null) { 7 } else { *i32 alias = &held.amount; *alias }", "fallible allocation access is not a supported whole Copy overwrite or direct guarded read"),
             ("if (&held == null) { 7 } else { held.amount = 1; held.amount }", "fallible allocation access is not a supported whole Copy overwrite or direct guarded read"),
