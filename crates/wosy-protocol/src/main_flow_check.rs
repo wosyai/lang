@@ -315,6 +315,33 @@ mod provider_result_tests {
     use super::*;
 
     #[test]
+    fn provider_state_crosses_individual_frame_limit_on_the_bound_stream() {
+        tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
+            let id = NodeId([51; 32]);
+            let binding = MainFlowCheckBinding {
+                root: id, input: id, checker_image: id, semantic_policy: id, result_schema: id,
+            };
+            let (sender, receiver) = tokio::io::duplex(4096);
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            let bytes = crate::MAX_SESSION_FRAME_BYTES + 1;
+            let send = tokio::spawn(async move {
+                let payload = MainFlowProviderResult::<Vec<u8>>::Complete {
+                    report: vec![5], consumed_previous: false, checkpoint: Some(vec![23; bytes]),
+                };
+                write_main_flow_payload(sender, binding, &payload, deadline).await.unwrap();
+            });
+            let payload = read_main_flow_report::<MainFlowProviderResult<Vec<u8>>>(
+                receiver, binding, deadline,
+            ).await.unwrap().unwrap();
+            send.await.unwrap();
+            assert!(payload.validate_checkpoint_receipt(false).is_ok());
+            assert_eq!(payload, MainFlowProviderResult::Complete {
+                report: vec![5], consumed_previous: false, checkpoint: Some(vec![23; bytes]),
+            });
+        });
+    }
+
+    #[test]
     fn provider_cannot_claim_missing_state_or_attach_effects_to_suspend() {
         let completed = MainFlowProviderResult::Complete { report: vec![5], consumed_previous: true, checkpoint: None };
         assert!(completed.validate_checkpoint_receipt(false).is_err());
