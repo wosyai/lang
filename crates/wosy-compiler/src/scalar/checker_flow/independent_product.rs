@@ -1,5 +1,7 @@
 //! Exact return receipts for independent formal arguments, irrespective of arity.
 use super::*;
+
+type ProductLane = (Vec<Rc<IntegerSet>>, Vec<IntegerPairPartitionOutput>);
 pub(in super::super) struct ProductPiece {
     inputs: Vec<Rc<IntegerSet>>, span: super::super::ByteSpan, output: IntegerPairPartitionOutput,
 }
@@ -169,9 +171,35 @@ impl ProductReceipt {
 /// coordinates. This avoids conflating two independent affine provenance groups.
 pub(in super::super) struct ProductComposition {
     entry: Vec<Rc<IntegerSet>>,
-    lanes: Vec<(Vec<Rc<IntegerSet>>, Vec<IntegerPairPartitionOutput>)>,
+    lanes: Vec<ProductLane>,
 }
 pub(in super::super) enum ArgumentSource<'a> { Slot(usize), Literal(&'a BigInt) }
+fn argument_expression(arg: &ArgumentSource<'_>, bindings: &[IntegerPairPartitionOutput]) -> Option<IntegerPairPartitionOutput> {
+    match arg {
+        ArgumentSource::Literal(n) => Some(IntegerPairPartitionOutput::Singleton(Rc::new(IntegerSet::singleton(n)))),
+        ArgumentSource::Slot(slot) => bindings.get(*slot).cloned(),
+    }
+}
+
+fn restrict_argument(
+    domains: &mut [Rc<IntegerSet>], expression: IntegerPairPartitionOutput,
+    wanted: &IntegerSet, work: &mut usize,
+) -> Option<bool> {
+    let (axis, preimage) = match expression {
+        IntegerPairPartitionOutput::Singleton(n) => return Some(wanted.contains(n.singleton_value()?)),
+        IntegerPairPartitionOutput::InputAlias(axis) => (axis, Cow::Borrowed(wanted)),
+        IntegerPairPartitionOutput::InputAffine(axis, t) => (axis, Cow::Owned(t.apply(wanted, true))),
+    };
+    let current = domains.get_mut(axis)?;
+    charge_call_work(work, current.interval_count().saturating_add(preimage.interval_count()))?;
+    match current.intersection(&preimage) {
+        IntegerIntersection::Empty => return Some(false),
+        IntegerIntersection::Changed(v) => *current = Rc::new(v),
+        IntegerIntersection::Unchanged => (),
+    }
+    Some(true)
+}
+
 impl ProductComposition {
     pub(in super::super) fn new(entry: Vec<Rc<IntegerSet>>) -> Self {
         Self { lanes: vec![(entry.clone(),(0..entry.len()).map(IntegerPairPartitionOutput::InputAlias).collect())],entry }
@@ -182,22 +210,10 @@ impl ProductComposition {
             if inputs.len()!=args.len() {return None;}
             'lanes: for (before, bindings) in &self.lanes {
                 let mut domains=before.clone();
-                let source=|arg:&ArgumentSource<'_>| -> Option<IntegerPairPartitionOutput> { Some(match arg {
-                    ArgumentSource::Literal(n)=>IntegerPairPartitionOutput::Singleton(Rc::new(IntegerSet::singleton(n))),
-                    ArgumentSource::Slot(slot)=>bindings.get(*slot)?.clone(),
-                })};
-                for (arg,wanted) in args.iter().zip(inputs) {
-                    let (axis,preimage)=match source(arg)? {
-                        IntegerPairPartitionOutput::Singleton(n)=>{ if !wanted.contains(n.singleton_value()?) {continue 'lanes;} continue; }
-                        IntegerPairPartitionOutput::InputAlias(i)=>(i,Rc::clone(wanted)),
-                        IntegerPairPartitionOutput::InputAffine(i,t)=>(i,Rc::new(t.apply(wanted,true))),
-                    };
-                    let current=domains.get_mut(axis)?;
-                    charge_call_work(work,current.interval_count().saturating_add(preimage.interval_count()))?;
-                    match current.intersection(&preimage) {
-                        IntegerIntersection::Empty => continue 'lanes,
-                        IntegerIntersection::Changed(v) => *current=Rc::new(v),
-                        IntegerIntersection::Unchanged => (),
+                let source = |arg: &ArgumentSource<'_>| argument_expression(arg, bindings);
+                for (arg, wanted) in args.iter().zip(inputs) {
+                    if !restrict_argument(&mut domains, source(arg)?, wanted, work)? {
+                        continue 'lanes;
                     }
                 }
                 let out=match output {
