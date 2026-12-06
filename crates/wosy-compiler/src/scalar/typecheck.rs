@@ -4881,7 +4881,7 @@ fn check_expression_type_in_module_expected(
             );
         }
         let bool_context = ScalarType::Bool;
-        let (left_type, right_type) = if bitwise && arithmetic_context.is_none() {
+        let (left_type, right_type) = if arithmetic_context.is_none() && (bitwise || (is_float_arithmetic_operator(operator) && (is_integer_literal_operand(left) || is_integer_literal_operand(right)))) {
             infer_integer_operands(left, right, |operand, expected| {
                 expression_type_in_module_expected(
                     operand, expected, scope, visible_names, folded_names, module, modules,
