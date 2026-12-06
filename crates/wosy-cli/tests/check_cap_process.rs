@@ -6949,3 +6949,34 @@ fn declared_package_reports_inline_guarded_affine_contract_with_each_limit() {
         }
     }
 }
+
+#[test]
+fn qualified_affine_contract_preserves_the_original_caller_input() {
+    for layout in ["native", "wasm-wasip1"] {
+        for (claim, expected_status) in [(1, 0), (2, 1)] {
+            let project = Fixture::new();
+            project.package("dep", layout, "dev", "", r#"%%start
+                u8(u8) advance = fn(value) { value + 1 };
+                proof provider_contract for advance(entry) -> (out)
+                    where (entry <= 5) ensures (out == core.old(entry) + 1) {}
+            %%end"#);
+            project.package("", layout, "dev", "[dependencies.dep]\npath=\"dep\"", &format!(r#"%%start
+                provider = namespace dep "main.w";
+                u8(u8) wrapper = fn(value) {{ u8 actual = provider.advance(value); actual }};
+                proof wrapper_contract for wrapper(entry) -> (out)
+                    where (entry <= 5) ensures (out == core.old(entry) + {claim}) {{}}
+            %%end"#));
+            for flags in [&["--declared-package"][..], &["--declared-package", "--all-errors"]] {
+                let outcome = project.run(flags);
+                let diagnostic = String::from_utf8_lossy(&outcome.stderr);
+                assert_eq!(outcome.status.code(), Some(expected_status), "{layout} {flags:?}: {diagnostic}");
+                if expected_status == 0 {
+                    assert_terminal(&outcome, 0, b"", b"");
+                } else {
+                    assert_eq!(diagnostic.matches("proof obligation failed").count(), 1, "{diagnostic}");
+                    assert!(diagnostic.contains("wrapper_contract") && !diagnostic.contains("provider_contract"), "{diagnostic}");
+                }
+            }
+        }
+    }
+}
