@@ -4448,6 +4448,16 @@ fn run_scalar_initializer_call(
     )
 }
 
+fn exact_startup_lane_fits(ty: &ScalarType, value: &BigInt, allow_bool: bool) -> bool {
+    if *ty == ScalarType::Bool {
+        #[cfg(feature = "internal-checker")]
+        return allow_bool && super::checker_flow::bool_result_lane(value).is_some();
+        #[cfg(not(feature = "internal-checker"))]
+        { let _ = allow_bool; return false; }
+    }
+    integer_literal_fits_type(value, ty)
+}
+
 fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
     topology: &'a ModuleInitializationTopology,
     actual: &mut CheckedCalls<'_, Observer>,
@@ -4569,14 +4579,17 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
     let wide_rank = false;
     #[cfg(feature = "internal-checker")]
     let exact_startup_wide = signature.parameters.len()>2
-        && actual.real_integer_input_profile(expected,collection.is_some())
-        && signature.parameters.iter().all(is_integer_type);
+        && ((actual.real_integer_input_profile(expected,collection.is_some())
+                && signature.parameters.iter().all(is_integer_type))
+            || (module_bool_initializer && allow_bool
+                && signature.parameters.iter().all(|ty| *ty == ScalarType::Bool || is_integer_type(ty))));
     #[cfg(not(feature = "internal-checker"))]
     let exact_startup_wide = false;
     let arguments = if wide_rank || exact_startup_wide || (fixed_array && signature.parameters.len() > 2) {
         if signature.parameters.len() < 3 { return Err(ProjectCheck::Unsupported); }
         let tuple = signature.parameters.iter().enumerate().map(|(slot, parameter)| {
-            let actual = exact_typed_call_argument_at(&topology.structure, occurrence, slot, false, &initialized_argument);
+            let actual = exact_typed_call_argument_at(
+                &topology.structure, occurrence, slot, module_bool_initializer && allow_bool, &initialized_argument);
             #[cfg(feature = "internal-checker")]
             let actual = actual.or_else(|| {
                 use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent};
@@ -4596,7 +4609,9 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
                 Some((ty, value))
             });
             let (ty, value) = actual.ok_or(ProjectCheck::Unsupported)?;
-            if ty != parameter || !integer_literal_fits_type(value, ty) { return Err(ProjectCheck::Unsupported); }
+            if ty != parameter || !exact_startup_lane_fits(ty, value, module_bool_initializer && allow_bool) {
+                return Err(ProjectCheck::Unsupported);
+            }
             Ok((ty, value))
         }).collect::<Result<Vec<_>, ProjectCheck>>()?;
         ActualProjectedArguments::ExactWide(tuple)
@@ -6872,8 +6887,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             // leaf stays closed to contextual effects and helper calls.
             let scalar_leaf = if *expected == ScalarType::Bool {
                 self.real_module_boolean_initializer(expected, true)
-                    && (signature.parameters.is_empty() || matches!(signature.parameters.as_slice(), [parameter]
-                        if *parameter == ScalarType::Bool || is_integer_type(parameter)))
+                    && signature.parameters.iter().all(|parameter| *parameter == ScalarType::Bool || is_integer_type(parameter))
                     && !body.structure.checker_has_unsupported_boolean_narrow_body
                     && body.structure.checker_ordinary_directive_calls.is_empty()
                     && !body.structure.has_ordinary_contextual_places()
@@ -8762,11 +8776,11 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             }
             #[cfg(feature = "internal-checker")]
             (parameters, slots, ActualProjectedArguments::ExactWide(tuple))
-                if (startup_wide_rank || fixed_array || startup_plain_scalar
+                if (startup_wide_rank || fixed_array || startup_plain_scalar || module_bool_initializer
                     || self.real_integer_input_profile(expected,collection.is_some()))
                 && tuple.len() == parameters.len() && slots.len() == parameters.len()
                 && tuple.iter().zip(parameters.iter().zip(slots)).all(|((ty, value), (parameter, slot))|
-                    *ty == parameter && &slot.ty == parameter && integer_literal_fits_type(value, ty)) =>
+                    *ty == parameter && &slot.ty == parameter && exact_startup_lane_fits(ty, value, module_bool_initializer)) =>
             {
                 wide = tuple.into_iter().map(|(_, value)| value).collect::<Vec<_>>();
                 &wide
@@ -16046,7 +16060,8 @@ fn closed_exact_integer_self_history(calls: &ProjectCallSiteResults, body: &Func
 #[cfg(feature = "internal-checker")]
 fn closed_startup_scalar_history(body: &FunctionCallSites) -> bool {
     body.checker_closed_calling_frame() && body.contextual_formal().is_none()
-        && (body.boundary.parameters.len()<=2 || body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty)))
+        && (body.boundary.parameters.len()<=2 || body.boundary.results.first().is_some_and(|result| result.ty == ScalarType::Bool)
+            || body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty)))
         && body.boundary.parameters.iter().all(|parameter| parameter.ty == ScalarType::Bool || is_integer_type(&parameter.ty))
         && matches!(body.boundary.results.as_slice(), [result] if result.ty == ScalarType::Bool || is_integer_type(&result.ty))
         && (body.call_occurrences.is_empty() || super::checker_flow::has_exact_pure_return_conversions(body))

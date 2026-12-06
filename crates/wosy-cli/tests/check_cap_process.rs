@@ -6802,3 +6802,31 @@ fn actual_imported_boolean_call_does_not_lose_or_invent_a_failure_path() {
         }
     }
 }
+
+#[test]
+fn startup_keeps_the_exact_boolean_tuple_without_an_arity_ceiling() {
+    for target in ["native", "wasm-wasip1"] {
+        for count in [3usize, 17] {
+            let project = Fixture::new();
+            let types=std::iter::repeat_n("bool",count).collect::<Vec<_>>().join(",");
+            let names=(0..count).map(|n|format!("v{n}")).collect::<Vec<_>>();
+            let params=names.join(",");
+            let predicate=names.join(" || ");
+            for select in [None, Some(count-1)] {
+                let args=(0..count).map(|n|if select==Some(n){"true"}else{"false"}).collect::<Vec<_>>().join(",");
+                for question in [false,true] {
+                    let expected=if question==select.is_some() { (0,b"".as_slice()) }
+                        else { (79,b"wrong path".as_slice()) };
+                    project.package("",target,"dev","",&format!(r#"%%start
+                        bool({types}) choose=fn({params}){{{predicate}}};
+                        bool picked=choose({args});
+                        core.require(picked=={question},{{.stdout="wrong path";.stderr="";.code=79;.files=[];}});
+                    %%end"#));
+                    for scope in ["--main-flow-only","--declared-package"] {
+                        assert_terminal(&project.run(&[scope]),expected.0,expected.1,b"");
+                    }
+                }
+            }
+        }
+    }
+}
