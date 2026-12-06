@@ -7104,3 +7104,30 @@ fn proved_imported_literal_bound_cannot_replace_a_distinct_return_value() {
             && !diagnostic.contains("proof bounded") && !diagnostic.contains("proof actual_relation"), "{diagnostic}");
     }
 }
+
+#[test]
+fn imported_literal_result_can_select_the_earlier_verified_call_without_replacing_it() {
+    for layout in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("dep", layout, "dev", "", r#"%%start
+            u8(u8) sample = fn(x) { x + 1 };
+            proof bounded for sample(x) -> (out)
+                where (x <= 5) ensures (out <= 6) {}
+        %%end"#);
+        project.package("", layout, "dev", "[dependencies.dep]\npath=\"dep\"", r#"%%start
+            p = namespace dep "main.w";
+            u8(u8) retain = fn(x) {
+                u8 first = p.sample(x);
+                u8 second = p.sample(5);
+                first
+            };
+            proof earlier_value for retain(x) -> (out) where (x <= 3) ensures (out <= 4) {}
+            proof wrong_value for retain(x) -> (out) where (x <= 3) ensures (out == 6) {}
+        %%end"#);
+        let result = project.run(&["--declared-package", "--all-errors"]);
+        let diagnostic = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{layout}: {diagnostic}");
+        assert_eq!(diagnostic.matches("proof obligation failed").count(), 1, "{diagnostic}");
+        assert!(diagnostic.contains("proof wrong_value") && !diagnostic.contains("proof earlier_value"), "{diagnostic}");
+    }
+}

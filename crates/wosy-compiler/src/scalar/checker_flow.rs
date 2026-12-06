@@ -4820,9 +4820,10 @@ pub(super) fn collect_ordered_root_literal_proof<'a, const TOTAL: bool>(
 pub(super) fn collect_imported_root_literal_proof<'a>(
     calls: &'a FunctionCallSites, body: &'a super::ScalarBlock, relation: IntegerRelation, bound: &BigInt,
     entry_filter: &[CheckerPredicate], imports: &mut [Option<ImportedLocal<'a>>],
+    qualified_conditional_return: bool,
 ) -> Option<(bool, Vec<IntegerCheckFailure<'a>>, bool, Option<SymbolicLiteralFailure<'a>>)> {
     collect_ordered_root_literal_proof_with_imports::<true>(
-        calls, body, OrderedReturnedGoal::Literal(relation, bound), None, Some(entry_filter), imports, false,
+        calls, body, OrderedReturnedGoal::Literal(relation, bound), None, Some(entry_filter), imports, qualified_conditional_return,
     )
 }
 
@@ -4890,7 +4891,8 @@ fn collect_ordered_root_literal_proof_with_imports<'a, const TOTAL: bool>(
         if imports.iter().any(Option::is_none) { return None; }
         let last = imports.last()?.as_ref()?;
         let relational = matches!(last.values, ImportedIntegerValues::Shared {
-            result: ImportedVerifiedReturn::EntryAlias(_) | ImportedVerifiedReturn::EntryAffine { .. }, ..
+            result: ImportedVerifiedReturn::EntryAlias(_) | ImportedVerifiedReturn::EntryAffine { .. }
+                | ImportedVerifiedReturn::UnaryPartitions(_), ..
         });
         let binding = &calls.structure.checker_integer_call_locals.get(&(calls.structure.root, last.position))?.binding;
         (Some(binding), (relational || matches!(goal, OrderedReturnedGoal::Entry(_))).then(|| std::cell::RefCell::new(0)))

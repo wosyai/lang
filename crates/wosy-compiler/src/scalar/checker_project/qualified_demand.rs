@@ -576,7 +576,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
             } else {
                 super::super::checker_flow::collect_imported_root_literal_proof(
                     body, &function.body, case.relation()?, case.bound.literal().ok_or(ProjectCheck::Unsupported)?,
-                    case.filter, &mut imports,
+                    case.filter, &mut imports, conditional,
                 )
             }.ok_or(ProjectCheck::Unsupported)?;
             if active || !directives.is_empty() || !returned { return Err(ProjectCheck::Unsupported); }

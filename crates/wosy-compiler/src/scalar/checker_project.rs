@@ -11012,6 +11012,14 @@ fn scalar_return_origins(
         if input.ty != result.ty { return None; }
         let allowed = |binding: &ReferenceBindingId| binding == formal
             || origins.iter().any(|(_, _, origin, _)| binding == &origin.binding);
+        // A lexical tail may select any authenticated earlier import or
+        // the original parameter. The remaining calls still run in their
+        // written order and retain their separate proof obligations.
+        if matches!(calls.prepared_plain_name(final_output.expression),
+            Some(super::reference::PlainNameIdentity::Lexical(binding)) if allowed(binding))
+        {
+            return Some((origins, true));
+        }
         let ConditionalRegion::Value { condition, then_block, else_block, .. } =
             calls.conditionals.get(&final_output.expression)? else { return None; };
         let CheckerPredicate::Integer(predicate) = structure.checker_branches.get(condition)? else { return None; };
@@ -11226,7 +11234,7 @@ impl SelectedSymbolicProof<'_, '_> {
     ) -> Result<(Option<bool>, bool), ProjectCheck> {
         let bound = case.bound.literal().ok_or(ProjectCheck::Unsupported)?;
         let (active, directives, returned, failure) = super::checker_flow::collect_imported_root_literal_proof(
-            calls, &function.body, case.relation()?, bound, case.filter, imports,
+            calls, &function.body, case.relation()?, bound, case.filter, imports, false,
         ).ok_or(ProjectCheck::Unsupported)?;
         let reusable = returned && !active && directives.is_empty() && failure.is_none();
         for directive in directives { effects.push_callable(calls, source, directive); }
