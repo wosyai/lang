@@ -6198,7 +6198,7 @@ fn forwards_ordered_scalar_call_in_conditional_arm() {
 #[test]
 fn preserves_contextual_records_and_concrete_i64_in_scalar_calls() {
     let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
-    let text = "%%start\nstruct Event { i64 tick; }\nEvent(bool, i64) event = fn(flag, tick) { if (flag) { if (true) { { .tick = tick; } } else { { .tick = 4; } } } else { { .tick = 2; } } };\nbool(i64, i64) compare = fn(a, b) { (a + b) < a };\n%%end";
+    let text = "%%start\nstruct Event { i64 tick; }\nEvent(bool, i64) make_event = fn(flag, tick) { if (flag) { if (true) { { .tick = tick; } } else { { .tick = 4; } } } else { { .tick = 2; } } };\nbool(i64, i64) compare = fn(a, b) { (a + b) < a };\nbool(i64, i64) one = fn(end, begin) { end-begin==1 };\nu8(i64) bit = fn(begin) { core.int_trunc<u8>(begin%8) };\nu64(i64,i64) bits = fn(a,b) { core.bitcast<u64>(a+b) };\n%%end";
     let parsed = parse_source(source.clone(), text.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
