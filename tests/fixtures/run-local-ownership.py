@@ -31,6 +31,48 @@ VALID = {
         first = { .value = 7; };
         next.value + first.value
     """, 9, 9),
+    "reassign moved field before whole shared borrow": ("""
+        Holder item = { .cell = { .value = 2; }; .other = 5; };
+        Cell saved = item.cell;
+        item.cell = { .value = 7; };
+        *Holder view = &item;
+        (*view).cell.value + saved.value
+    """, 9, 9),
+    "replace entire aggregate before whole exclusive borrow": ("""
+        Holder item = { .cell = { .value = 2; }; .other = 5; };
+        Cell saved = item.cell;
+        item = { .cell = { .value = 3; }; .other = 7; };
+        *!Holder view = &!item;
+        (*view).other = 4;
+        (*view).cell.value + item.other + saved.value
+    """, 9, 9),
+    "nested move then restore before outer join": ("""
+        Holder item = { .cell = { .value = 2; }; .other = 5; };
+        u8 seen = 0;
+        *Holder before = &item;
+        seen = (*before).other;
+        if (flag) {
+            if (seen == 5) {
+                Cell saved = item.cell;
+                *u8 sibling = &item.other;
+                seen = saved.value + *sibling;
+                item.cell = { .value = 3; };
+            };
+        };
+        *Holder after = &item;
+        seen + (*after).cell.value
+    """, 10, 7),
+    "whole borrow in sibling of nested move": ("""
+        Holder item = { .cell = { .value = 2; }; .other = 5; };
+        u8 seen = 0;
+        if (flag) {
+            if (item.other == 5) { Cell saved = item.cell; seen = saved.value; };
+        } else {
+            *Holder view = &item;
+            seen = (*view).cell.value + (*view).other;
+        };
+        seen
+    """, 2, 7),
     "shared copies and last use": ("""
         u8 value = 3;
         *u8 a = &value;
@@ -140,6 +182,44 @@ INVALID = {
         reader;
         next.value
     """,
+    "whole shared borrow after field move": """
+        Holder item = { .cell = { .value = 2; }; .other = 5; };
+        Cell saved = item.cell;
+        *Holder view = &item; # conflict
+        view;
+        saved.value
+    """,
+    "whole exclusive borrow after field move": """
+        Holder item = { .cell = { .value = 2; }; .other = 5; };
+        Cell saved = item.cell;
+        *!Holder view = &!item; # conflict
+        view;
+        saved.value
+    """,
+    "outer join reached by nested field move": """
+        Holder item = { .cell = { .value = 2; }; .other = 5; };
+        *Holder before = &item;
+        u8 seen = (*before).other;
+        if (flag) {
+            if (seen == 5) { Cell saved = item.cell; seen = saved.value; };
+        } else {
+            *Holder sibling = &item;
+            seen = (*sibling).cell.value;
+        };
+        *Holder after = &item; # conflict
+        after;
+        seen
+    """,
+    "nested restoration on only one path": """
+        Holder item = { .cell = { .value = 2; }; .other = 5; };
+        Cell saved = item.cell;
+        if (flag) {
+            if (saved.value == 2) { item.cell = { .value = 7; }; };
+        };
+        *Holder view = &item; # conflict
+        view;
+        saved.value
+    """,
     "move with shared loan": """
         Cell first = { .value = 1; };
         *u8 observer = &first.value;
@@ -216,6 +296,10 @@ def check(cli, target, name, body, expected):
         if expected is None:
             ok = (build.returncode == 1 and "B0003" in build.stderr
                   and "origin of conflicting place or loan" in build.stderr)
+            for line_number, line in enumerate(source.splitlines(), 1):
+                if "# conflict" in line:
+                    column = line.index("&") + 1
+                    ok = ok and f"src/main.w:{line_number}:{column}" in build.stderr
         else:
             ok = build.returncode == 0
             if ok:
