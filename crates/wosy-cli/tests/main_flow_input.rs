@@ -2766,10 +2766,10 @@ fn official_provider_three_processes() {
     for profile in ["dev", "wasm"] {
         let scratch = project();
         let root = &scratch.0;
-        let main = "%%start\nlib = namespace app \"library.w\";\nlib.check_value(7);\n%%end\n";
-        let leaf = |gate| format!("%%start\nunit(i8) check_value = fn(entry) {{\ncore.require(entry == {gate}, {{ .stdout = \"changed\"; .stderr = \"\"; .code = 19; .files = []; }});\n}};\n%%end\n");
+        let main = "%%start\nlib = namespace app \"library.w\";\n%%end\n";
+        let leaf = |ok| format!("%%start\ncore.require({ok}, {{ .stdout = \"changed\"; .stderr = \"\"; .code = 19; .files = []; }});\n%%end\n");
         fs::write(root.join("main.w"), main).unwrap();
-        fs::write(root.join("library.w"), leaf(7)).unwrap();
+        fs::write(root.join("library.w"), leaf(true)).unwrap();
         let mut processes = std::collections::BTreeSet::new();
         let mut run = || {
             let child = std::process::Command::new(&exe)
@@ -2789,7 +2789,7 @@ fn official_provider_three_processes() {
         assert!(a.contains("status: 0, origin: Derived"), "{a}");
         let b = run();
         assert!(b.contains("status: 0, origin: Resumed"), "{b}");
-        fs::write(root.join("library.w"), leaf(8)).unwrap();
+        fs::write(root.join("library.w"), leaf(false)).unwrap();
         let c = run();
         assert!(c.contains("status: 19, origin: Derived") && c.contains("output=changed"), "{c}");
         assert_eq!(fs::read_to_string(root.join("main.w")).unwrap(), main);
