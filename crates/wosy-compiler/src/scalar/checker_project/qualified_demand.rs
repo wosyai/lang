@@ -457,7 +457,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
     ) -> Result<Option<bool>, ProjectCheck> {
         use super::super::checker_flow::{
             covers_all_named_pair_inputs, covers_all_partitioned_call_inputs, exact_unary_result_image,
-            verify_named_pair_return, verify_partitioned_call_return, ImportedVerifiedReturn, IntegerAffineTransform, PartitionedProofGoal,
+            verify_coincident_call_return, verify_named_pair_return, verify_partitioned_call_return, ImportedVerifiedReturn, IntegerAffineTransform, PartitionedProofGoal,
         };
         use super::super::reference::{CheckerIntegerCallArgument, PlainNameIdentity};
         let group = |id| if self.watched.first.0 == id { Some(&self.watched.first.1) } else { self.watched.other.get(&id) };
@@ -511,13 +511,19 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                     Some(binding)
                 }).collect();
             for &(provider, position, origin, owner, provider_body, provider_fn, provider_first, provider_rest, result) in &leaves {
+                let arguments = origin.arguments.as_slice();
+                let repeated = if let [(first, CheckerIntegerCallArgument::PlainName), rest @ ..] = arguments {
+                    !rest.is_empty() && rest.iter().all(|(expression, argument)|
+                        matches!(argument, CheckerIntegerCallArgument::PlainName)
+                            && body.prepared_plain_name(*expression) == body.prepared_plain_name(*first))
+                } else { false };
                 let mut supplied = Vec::new();
                 let mut distinct_formals = HashSet::new();
-                for (expression, argument) in origin.arguments.as_slice() {
+                for (expression, argument) in arguments {
                     let domain = match argument {
                         CheckerIntegerCallArgument::PlainName => match body.prepared_plain_name(*expression) {
                             Some(PlainNameIdentity::Lexical(input)) => {
-                                if origin.arguments.as_slice().len() > 1
+                                if arguments.len() > 1 && !repeated
                                     && !(formal_domains.contains_key(input) && distinct_formals.insert(input)) {
                                     // No Cartesian approximation of two correlated values.
                                     return Err(ProjectCheck::Unsupported);
@@ -532,6 +538,12 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                     supplied.push(domain);
                 }
                 let (cursor, pair) = match supplied.as_slice() {
+                    [first, ..] if repeated => {
+                        let mut cursor = ExactCallCursor::projected_coincident(provider_body, Rc::clone(first), &result.ty)
+                            .ok_or(ProjectCheck::Unsupported)?;
+                        cursor.observe_named_affine_partitions(true).ok_or(ProjectCheck::Unsupported)?;
+                        (cursor, None)
+                    }
                     [domain] => {
                         let mut cursor = ExactCallCursor::projected(provider_body, Rc::clone(domain), &result.ty)
                             .ok_or(ProjectCheck::Unsupported)?;
@@ -568,6 +580,17 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                             IntegerIntersection::Empty => *restricted = IntegerSet::default(),
                         }
                     }
+                    if repeated {
+                        let mut common = domain.first().ok_or(ProjectCheck::Unsupported)?.clone();
+                        for relation in &domain[1..] {
+                            match common.intersection(relation) {
+                                IntegerIntersection::Unchanged => {}
+                                IntegerIntersection::Changed(kept) => common = kept,
+                                IntegerIntersection::Empty => { common = IntegerSet::default(); break; }
+                            }
+                        }
+                        domain = vec![common];
+                    }
                     if domain.iter().any(IntegerSet::is_empty) { continue; }
                     let goal = match claim.bound {
                         MainFlowProofBound::Literal(bound) => PartitionedProofGoal::Literal(claim.relation()?, bound),
@@ -578,6 +601,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                         _ => return Err(ProjectCheck::Unsupported),
                     };
                     let verdict = match domain.as_slice() {
+                        [axis] if repeated => verify_coincident_call_return(provider_body, &actual, axis, goal, &mut self.qualified.work),
                         [unary] => verify_partitioned_call_return(provider_body, &actual, unary, false, goal, Some(&mut self.qualified.work)),
                         [_, _] => verify_named_pair_return(provider_body, &actual,
                             domain.as_slice().try_into().map_err(|_| ProjectCheck::Unsupported)?, goal, &mut self.qualified.work),

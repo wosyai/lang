@@ -5865,16 +5865,37 @@ fn unary_partitions_cover(pieces: &[IntegerReturnPartition], domain: &IntegerSet
 #[cfg(feature = "internal-checker")]
 pub(super) fn verify_partitioned_call_return<'a>(
     producer: &'a FunctionCallSites, returned: &ActualCallResult, domain: &IntegerSet,
-    eligible_for_elision: bool, goal: PartitionedProofGoal<'_>, mut work: Option<&mut usize>,
+    eligible_for_elision: bool, goal: PartitionedProofGoal<'_>, work: Option<&mut usize>,
 ) -> Option<PartitionedCallProof<'a>> {
-    if matches!(goal, PartitionedProofGoal::EntryEquality(slot)
-        | PartitionedProofGoal::EntryAffineEquality { slot, .. } if slot != 0)
+    verify_single_axis_call_return(producer, returned, domain, eligible_for_elision, goal, work, false)
+}
+
+#[cfg(feature = "internal-checker")]
+pub(super) fn verify_coincident_call_return<'a>(
+    producer: &'a FunctionCallSites, returned: &ActualCallResult, domain: &IntegerSet,
+    goal: PartitionedProofGoal<'_>, work: &mut usize,
+) -> Option<PartitionedCallProof<'a>> {
+    verify_single_axis_call_return(producer, returned, domain, false, goal, Some(work), true)
+}
+
+#[cfg(feature = "internal-checker")]
+fn verify_single_axis_call_return<'a>(
+    producer: &'a FunctionCallSites, returned: &ActualCallResult, domain: &IntegerSet,
+    eligible_for_elision: bool, goal: PartitionedProofGoal<'_>, mut work: Option<&mut usize>,
+    coincident: bool,
+) -> Option<PartitionedCallProof<'a>> {
+    let ActualCallResult::PartitionedInteger(pieces) = returned else { return None; };
+    let bindings = producer.boundary.checker_parameter_bindings.as_deref()?;
+    let parameters = producer.boundary.parameters.as_slice();
+    let parameter = parameters.first()?;
+    if bindings.len() != parameters.len()
+        || (!coincident && parameters.len() != 1)
+        || parameters.iter().any(|other| other.ty != parameter.ty)
+        || matches!(goal, PartitionedProofGoal::EntryEquality(slot)
+            | PartitionedProofGoal::EntryAffineEquality { slot, .. } if slot >= parameters.len())
     {
         return None;
     }
-    let ActualCallResult::PartitionedInteger(pieces) = returned else { return None; };
-    let [binding] = producer.boundary.checker_parameter_bindings.as_deref()? else { return None; };
-    let [parameter] = producer.boundary.parameters.as_slice() else { return None; };
     if let PartitionedProofGoal::EntryAffineEquality { transform, .. } = goal {
         if domain.is_empty() {
             return Some(PartitionedCallProof { applicable: false, covers_guard: false, failure: None });
@@ -5974,9 +5995,13 @@ pub(super) fn verify_partitioned_call_return<'a>(
             } else {
                 violating_inputs
             };
+            let mut row = IntegerRow::new(vec![Rc::clone(&violating_inputs)]);
+            for _ in 1..parameters.len() {
+                row.append_alias(0, Rc::clone(&violating_inputs));
+            }
             return Some(PartitionedCallProof { applicable: true, covers_guard: false, failure: Some(SymbolicLiteralFailure {
-                output: piece.span, returned: value.into_owned(), witness_outside_domain: false, state: IntegerInputs::from_cells(vec![vec![violating_inputs]]),
-                axes: vec![(binding, &parameter.ty)],
+                output: piece.span, returned: value.into_owned(), witness_outside_domain: false, state: IntegerInputs(vec![row]),
+                axes: bindings.iter().zip(parameters).map(|(binding, entry)| (binding, &entry.ty)).collect(),
             }) });
         }
         if can_elide {
@@ -12552,6 +12577,22 @@ impl<'a> ExactCallCursor<'a> {
 
     pub(super) fn projected(calls: &'a FunctionCallSites, values: Rc<IntegerSet>, expected: &ScalarType) -> Option<Self> {
         Self::with_row(calls, expected, IntegerRow::new(vec![values]), Some(0))
+    }
+
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn projected_coincident(
+        calls: &'a FunctionCallSites, values: Rc<IntegerSet>, expected: &ScalarType,
+    ) -> Option<Self> {
+        let parameters = &calls.boundary.parameters;
+        let first = parameters.first()?;
+        if parameters.len() < 2 || !is_integer_type(&first.ty)
+            || parameters.iter().any(|entry| entry.ty != first.ty)
+        {
+            return None;
+        }
+        let mut row = IntegerRow::new(vec![Rc::clone(&values)]);
+        for _ in 1..parameters.len() { row.append_alias(0, Rc::clone(&values)); }
+        Self::with_row(calls, expected, row, Some(0))
     }
 
     #[cfg(feature = "internal-checker")]

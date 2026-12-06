@@ -7363,3 +7363,36 @@ fn imported_pair_checks_the_reached_argument_rectangle_and_preserves_its_selecte
         }
     }
 }
+
+#[test]
+fn repeated_import_argument_preserves_one_symbol_on_both_provider_formals() {
+    for layout in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("dep", layout, "dev", "", r#"%%start
+            i16(i16,i16) choose = fn(a,b) { if (a == b) { b } else { 7 } };
+            proof exact for choose(a,b) -> (out)
+                where (a <= 4 && b >= 0) ensures (out == core.old(b)) {}
+        %%end"#);
+        let source = r#"%%start
+            depmod = namespace dep "main.w";
+            i16(i16) wrap = fn(input) {
+                i16 result = depmod.choose(input,input);
+                result
+            };
+            proof consumer_claim for wrap(entry) -> (out)
+                where (entry >= 0 && entry <= 4) ensures (out == core.old(entry)) {}
+        %%end"#;
+        project.package("", layout, "dev", "[dependencies.dep]\npath=\"dep\"", source);
+        for flags in [&["--declared-package"][..], &["--declared-package", "--all-errors"]] {
+            fs::write(project.0.join("src/main.w"), source).unwrap();
+            assert_terminal(&project.run(flags), 0, b"", b"");
+
+            let failed = source.replace("out == core.old(entry)", "out != core.old(entry)");
+            fs::write(project.0.join("src/main.w"), failed).unwrap();
+            let failed = project.run(flags);
+            let diagnostic = String::from_utf8_lossy(&failed.stderr);
+            assert_eq!(failed.status.code(), Some(1), "{layout} {flags:?}: {diagnostic}");
+            assert!(diagnostic.contains("consumer_claim") && !diagnostic.contains("proof exact"), "{diagnostic}");
+        }
+    }
+}
