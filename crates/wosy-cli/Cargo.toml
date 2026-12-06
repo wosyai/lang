@@ -31,9 +31,13 @@ name = "wosy"
 path = "src/main.rs"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "=1.1.6", features = ["fs", "process"] }
+rustix = { version = "=1.1.6", features = ["fs", "process", "net"] }
 tokio = { version = "1", features = ["net"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-std", "macros", "rt-multi-thread", "time"] }
 toml_edit.workspace = true
+
+[[bin]]
+name = "wosy-main-flow-owner"
+path = "src/main_flow_owner.rs"

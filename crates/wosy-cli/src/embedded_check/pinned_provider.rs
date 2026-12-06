@@ -29,7 +29,16 @@ pub async fn run_pinned_main_flow_provider(
     target: Option<String>, profile: String, start: &Path, limits: ClientSourceLimits,
     deadline: Instant, stdout: &mut impl Write, stderr: &mut impl Write,
 ) -> Result<NativeCheckCommandOutcome> {
-    let binary = File::open(executable)?;
+    run_pinned_main_flow_provider_file(File::open(executable)?, epoch, codec, target, profile,
+        start, limits, deadline, stdout, stderr).await
+}
+
+/// Same pinned loader, with the executable already opened by the installed owner.
+pub async fn run_pinned_main_flow_provider_file(
+    binary: File, epoch: MainFlowSemanticEpoch, codec: NodeId,
+    target: Option<String>, profile: String, start: &Path, limits: ClientSourceLimits,
+    deadline: Instant, stdout: &mut impl Write, stderr: &mut impl Write,
+) -> Result<NativeCheckCommandOutcome> {
     let provider = Provider { binary, epoch, codec, deadline, runtime: Handle::current() };
     run_owned_main_flow_all_errors(target, profile, start, limits, deadline, stdout, stderr,
         |worker| Arc::new(MainFlowCheckCoordinator::new(worker.clone(), provider))).await
