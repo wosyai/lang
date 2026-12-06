@@ -7,6 +7,9 @@ pub(in super::super) struct ProductReceipt { pieces: Vec<ProductPiece>, entry: V
 
 fn independent_cells(row: &IntegerRow, width: usize, work: &mut usize) -> Option<Vec<Rc<IntegerSet>>> {
     if row.entry.is_some() || row.projected_from != 0 { return None; }
+    if row.equal_axes.is_none() && row.affine.is_none() {
+        return Some(row.cells.get(..width)?.to_vec());
+    }
     for i in 0..width {
         for j in 0..i {
             charge_call_work(work, 1)?;
@@ -65,8 +68,7 @@ impl ProductReceipt {
     }
     pub(in super::super) fn covers(&self, inputs: &[Rc<IntegerSet>], work: &mut usize) -> Option<bool> {
         charge_call_work(work, inputs.len().saturating_mul(self.pieces.len()))?;
-        let pieces = self.pieces.iter().map(|p| p.inputs.clone()).collect::<Vec<_>>();
-        covers_independent_integer_product(inputs,&pieces,work)
+        covers_independent_integer_product(inputs, self.pieces.iter().map(|p| p.inputs.as_slice()), work)
     }
     pub(in super::super) fn verify<'a>(&self, producer: &'a FunctionCallSites, guards: &[IntegerSet],
         goal: PartitionedProofGoal<'_>, work: &mut usize) -> Option<PartitionedCallProof<'a>> {

@@ -5548,11 +5548,12 @@ fn covers_pair_inputs(pair: &ProjectedIntegerPair, full: [&IntegerSet; 2], ancho
 // axis outside that rectangle; the intersection itself is covered.
 #[cfg(feature = "internal-checker")]
 pub(super) fn covers_independent_integer_product(
-    full: &[Rc<IntegerSet>], pieces: &[Vec<Rc<IntegerSet>>], work: &mut usize,
+    full: &[Rc<IntegerSet>], pieces: impl IntoIterator<Item = impl AsRef<[Rc<IntegerSet>]>>, work: &mut usize,
 ) -> Option<bool> {
     if full.is_empty() || full.iter().any(|cell| cell.is_empty()) { return None; }
     let mut missing = vec![full.to_vec()];
     for patch in pieces {
+        let patch = patch.as_ref();
         if patch.len() != full.len() { return None; }
         let mut complement = Vec::with_capacity(patch.len());
         for (cell, domain) in patch.iter().zip(full) {
