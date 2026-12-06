@@ -5651,6 +5651,35 @@ fn walk_initializer_logic<S:Copy>(
     Ok(Some(value))
 }
 
+#[cfg(all(test, feature = "internal-checker"))]
+#[test]
+fn initializer_boolean_comparisons_visit_both_occurrences_once() {
+    use super::checker_directive::InitializerLogic as Logic;
+    use super::reference::OccurrenceEdge as Edge;
+    for (root, expected, expected_order) in [
+        (Logic::Compare { left: 1, right: 2, for_equal: true }, false, &[1, 2][..]),
+        (Logic::Compare { left: 1, right: 2, for_equal: false }, true, &[1, 2][..]),
+        (Logic::And(1, 2), false, &[1][..]),
+    ] {
+        let mut order = Vec::new();
+        let actual = walk_initializer_logic(
+            &[root, Logic::ActualCall, Logic::ActualCall], &HashMap::new(), None, None, 0,
+            |parent, edge| match (parent, edge) {
+                (0, Edge::BinaryLeft) => Ok(1),
+                (0, Edge::BinaryRight) => Ok(2),
+                _ => Err(ProjectCheck::MissingRootOccurrences),
+            },
+            |occurrence, _, values| {
+                assert!(values.is_empty());
+                order.push(occurrence);
+                Ok(Some(occurrence == 2))
+            },
+        ).ok().flatten();
+        assert_eq!(actual, Some(expected));
+        assert_eq!(order, expected_order);
+    }
+}
+
 #[cfg(feature = "internal-checker")]
 fn actual_initializer_logic(predicate:&InitializerPredicate)->Option<&[super::checker_directive::InitializerLogic]> {
     use super::checker_directive::InitializerLogic as Logic;
