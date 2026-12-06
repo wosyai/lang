@@ -465,7 +465,7 @@ fn prepare_configured_proof_scope(
         .map_err(LoadError::Dormant)?;
     let selected_root = loaded.graph.nodes.first().map(|entry| crate::canonical_loader::compiler_source_identity(&entry.source, &entry.content_revision));
     let check = prepare_loaded_scalar_ordered_local_proof_contexts(
-        loaded.declarations, loaded.proofs.into_values(), loaded.initialization_order,
+        loaded.declarations, loaded.proofs.into_values().chain(loaded.reached_dependency_proofs), loaded.initialization_order,
         ScalarPreparationInputs { target_layout }, scope, dormant,
     ).and_then(|prepared| match selected_root.as_ref() {
         Some(selected_root) if opaque_artifact => prepared.with_selected_opaque_artifact(selected_root, exports),

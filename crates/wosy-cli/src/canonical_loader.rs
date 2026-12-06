@@ -18,6 +18,8 @@ pub(crate) struct CanonicalProjectInputs {
     pub(crate) texts: BTreeMap<ProjectSourceIdentity, String>,
     #[cfg(feature = "internal-checker")]
     pub(crate) proofs: BTreeMap<PackageRelativePath, (wosy_compiler::ScalarProofDeclarations, Vec<ScalarNamespaceBinding>)>,
+    #[cfg(feature = "internal-checker")]
+    pub(crate) reached_dependency_proofs: Vec<(wosy_compiler::ScalarProofDeclarations, Vec<ScalarNamespaceBinding>)>,
 }
 
 pub(crate) enum CanonicalLoadPurpose {
@@ -392,7 +394,8 @@ pub(crate) fn load_canonical_project_inputs(
         let source = canonical_source_identity(project_identity.to_owned(), package, &path, &text);
         #[cfg(feature = "internal-checker")]
         let parse_proofs = match &purpose {
-            CanonicalLoadPurpose::LocalProofs | CanonicalLoadPurpose::PackageProofs(..) => package == project.package,
+            CanonicalLoadPurpose::PackageProofs(..) => true,
+            CanonicalLoadPurpose::LocalProofs => package == project.package,
             CanonicalLoadPurpose::Proof(selected) => package == project.package && selected.contains(&path),
             _ => false,
         };
@@ -507,6 +510,8 @@ pub(crate) fn load_canonical_project_inputs(
     let mut project_declarations = Vec::with_capacity(graph.nodes.len());
     #[cfg(feature = "internal-checker")]
     let mut proofs = BTreeMap::new();
+    #[cfg(feature = "internal-checker")]
+    let mut reached_dependency_proofs = Vec::new();
     let mut derivation_diagnostics = Vec::new();
     for node in &graph.nodes {
         let declarations = declarations_by_path
@@ -531,7 +536,11 @@ pub(crate) fn load_canonical_project_inputs(
             CanonicalSourceDeclarations::Ordinary(declarations) => project_declarations.push((declarations, namespace_bindings)),
             #[cfg(feature = "internal-checker")]
             CanonicalSourceDeclarations::Proof(declarations) => {
-                proofs.insert(node.source.path.clone(), (declarations, namespace_bindings));
+                if node.source.package == project.package {
+                    proofs.insert(node.source.path.clone(), (declarations, namespace_bindings));
+                } else {
+                    reached_dependency_proofs.push((declarations, namespace_bindings));
+                }
             }
         }
     }
@@ -550,6 +559,8 @@ pub(crate) fn load_canonical_project_inputs(
         texts,
         #[cfg(feature = "internal-checker")]
         proofs,
+        #[cfg(feature = "internal-checker")]
+        reached_dependency_proofs,
     })
 }
 
