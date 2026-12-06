@@ -2031,7 +2031,7 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() 
             let wosy_daemon::MainFlowCheck::Evaluated(report) = ignored.check(input, deadline().into()).await.unwrap()
                 else { panic!("fixture must evaluate"); };
             assert_eq!(report.report(), &vec![None, Some(vec![42])], "the provider was offered compatible bytes");
-            assert_eq!(report.origin(), MainFlowCheckOrigin::Derived, "offered bytes alone are not reuse");
+            assert_eq!(report.origin(), MainFlowCheckOrigin::Unconsumed, "offered bytes alone are not reuse");
             drop(ignored);
             // A provider cannot claim the invalidated left module, a
             // coordinate outside the roster, or the same live right
