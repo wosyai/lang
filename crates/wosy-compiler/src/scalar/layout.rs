@@ -464,6 +464,53 @@ fn clear_layout(result: &mut ScalarAggregateLayout) {
     }
 }
 
+/// Layout of one tagged union, including each payload field's absolute
+/// offset. Every variant begins at the same aligned payload offset.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ScalarEnumLayout {
+    pub layout: ScalarLayout,
+    pub payload_offset: u64,
+    pub variant_fields: Vec<Vec<u64>>,
+}
+
+pub(super) fn layout_tagged_union(
+    declaration: &ScalarEnum,
+    mut field_layout: impl FnMut(&ScalarType) -> Result<ScalarLayout, LayoutError>,
+) -> Result<ScalarEnumLayout, LayoutError> {
+    let overflow = || LayoutError::AggregateSizeOverflow(declaration.name_span);
+    let mut storage_size = 0;
+    let mut storage_alignment = 1;
+    let mut variant_fields = Vec::with_capacity(declaration.variants.len());
+    for variant in &declaration.variants {
+        let mut offset = 0;
+        let mut variant_alignment = 1;
+        let mut fields = Vec::with_capacity(variant.payload.len());
+        for ty in &variant.payload {
+            let layout = field_layout(ty)?;
+            let (start, end) = checked_layout_offset(offset, &layout).ok_or_else(overflow)?;
+            fields.push(start);
+            variant_alignment = variant_alignment.max(layout.alignment);
+            offset = end;
+        }
+        let stride = checked_align_offset(offset, variant_alignment).ok_or_else(overflow)?;
+        storage_size = storage_size.max(stride);
+        storage_alignment = storage_alignment.max(variant_alignment);
+        variant_fields.push(fields);
+    }
+    let alignment = storage_alignment.max(4);
+    let payload_offset = checked_align_offset(4, storage_alignment).ok_or_else(overflow)?;
+    let end = payload_offset.checked_add(storage_size).ok_or_else(overflow)?;
+    let size = checked_align_offset(end, alignment).ok_or_else(overflow)?;
+    for offset in variant_fields.iter_mut().flatten() {
+        *offset = offset.checked_add(payload_offset).ok_or_else(overflow)?;
+    }
+    Ok(ScalarEnumLayout {
+        layout: ScalarLayout { size, alignment },
+        payload_offset,
+        variant_fields,
+    })
+}
+
 fn layout_for_type_in_results(
     ty: &ScalarType,
     results: &BTreeMap<ScalarStructId, ScalarAggregateLayout>,
@@ -1212,6 +1259,27 @@ mod tests {
             let mut malformed = wire;
             malformed.as_object_mut().unwrap().remove("aggregates");
             assert!(serde_json::from_value::<ScalarTargetLayouts>(malformed).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tagged_union_tests {
+    use super::*;
+    use wosy_syntax::parse;
+
+    #[test]
+    fn tagged_union_uses_a_shared_payload_base_and_preserves_field_order() {
+        let source = SourceIdentity::new("test".into(), "lib".into(), "src/main.w".into(), "1".into());
+        let text = "%%start\nenum Payload { none; align(u8, u64, u8); largest(u32, u32, u32, u32); }\n%%end";
+        let parsed = parse(source, text.into(), &[]);
+        let declarations = derive_scalar_declarations_from_cst(parsed.canonical_cst());
+        let enumeration = &declarations.enums[0];
+        for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let actual = layout_tagged_union(enumeration, |ty| layout_for_type(ty, target)).unwrap();
+            assert_eq!(actual.payload_offset, 8);
+            assert_eq!(actual.layout, ScalarLayout { size: 32, alignment: 8 });
+            assert_eq!(actual.variant_fields, [vec![], vec![8, 16, 24], vec![8, 12, 16, 20]]);
         }
     }
 }
