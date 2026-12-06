@@ -12581,24 +12581,27 @@ impl<'a> ExactCallCursor<'a> {
     pub(super) fn resume_exact_local_updates(
         &mut self, updates: impl ExactSizeIterator<Item = LocalPointeeTransition>,
     ) -> Option<()> {
-        if !(1..=2).contains(&updates.len()) { return None; }
-        let mut pending: [Option<(usize, Option<BigInt>)>; 2] = [None, None];
-        for (index, update) in updates.enumerate() {
+        let count = updates.len();
+        if count == 0 { return None; }
+        let mut pending = Vec::with_capacity(count);
+        let mut seen = HashSet::with_capacity(count);
+        // Authenticate every entry before any cell is changed.
+        for update in updates {
             if self.contextual_singleton(&update.binding, &update.ty)? != &update.entry
                 || !super::typecheck::integer_literal_fits_type(&update.exit, &update.ty)
             {
                 return None;
             }
             let axis = self.roots.lookup(&update.binding)?.0;
-            if pending.iter().flatten().any(|&(used, _)| used == axis) { return None; }
-            pending[index] = Some((axis, (update.entry != update.exit).then_some(update.exit)));
+            if !seen.insert(axis) { return None; }
+            pending.push((axis, (update.entry != update.exit).then_some(update.exit)));
         }
-        let charges = pending.iter().flatten().filter(|(_, exit)| exit.is_some()).count();
+        let charges = pending.iter().filter(|(_, exit)| exit.is_some()).count();
         if charges > 0 {
             self.roots.ordinary_local_work.get_or_insert(0);
             self.block.path.charge_local_alias_work(&mut self.roots.ordinary_local_work, charges.checked_mul(2)?)?;
             let [row] = self.block.path.0.as_mut_slice() else { return None; };
-            for (axis, exit) in pending.into_iter().flatten() {
+            for (axis, exit) in pending {
                 if let Some(exit) = exit { row.overwrite(axis, Rc::new(IntegerSet::singleton(&exit)), false); }
             }
         }

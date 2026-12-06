@@ -35,7 +35,7 @@ pub(super) fn checked<'a>(
     body: &'a FunctionCallSites, cfg: &'a ScalarReferenceCfg, facts: &CallablePointFacts,
     callees: &[EntryPointeeWrite<'a>], claimed: &[&BigInt], wanted: Option<OccurrenceOrdinal>, guard: Option<bool>,
 ) -> Option<Vec<CallerPointeeEffect<'a>>> {
-    if !(1..=2).contains(&callees.len()) || callees.len() != claimed.len()
+    if callees.is_empty() || callees.len() != claimed.len()
         || !callees.iter().zip(claimed).all(|(effect, amount)| effect.offset() == *amount && &effect.formal().source == source)
         || cfg.facts.is_empty() || !cfg.allocations.is_empty() || function.body.unsafe_context
         || !function.generic_parameters.is_empty() || !body.arms.is_empty()

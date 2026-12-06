@@ -148,7 +148,7 @@ fn checked_path<'a>(
     }
     let parameters = &body.boundary.parameters;
     let loan_count = parameters.len().checked_sub(usize::from(guard.is_some()))?;
-    if !(1..=2).contains(&loan_count) || facts.formals.len() != parameters.len()
+    if loan_count == 0 || facts.formals.len() != parameters.len()
         || cfg.facts.len() != loan_count
     {
         return None;

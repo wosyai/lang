@@ -6697,3 +6697,45 @@ fn startup_proof_replays_every_checked_call_without_an_arbitrary_count_limit() {
         }
     }
 }
+
+#[test]
+fn startup_proof_uses_each_distinct_checked_formal_in_written_claim_order() {
+    let program = r#"%%start
+        unit(*!u8, *!u32, *!i8) adjust = fn(p, q, r) {
+            *p = *p +@ 1;
+            *r = *r +@ 4;
+            *q = *q +@ 2;
+        };
+        proof changes for adjust(first, second, third) -> ()
+            ensures (((*third == core.old(*third) +@ 4) &&
+                      (*first == core.old(*first) +@ 1)) &&
+                      (*second == core.old(*second) +@ 2)) {}
+        unit() start = fn {
+            u8 a = 255;
+            u32 b = 42;
+            i8 c = 127;
+            adjust(&!a, &!b, &!c);
+            core.require(a == 0, {.stdout="first";.stderr="";.code=57;.files=[];});
+            core.require(b == 44, {.stdout="second";.stderr="";.code=58;.files=[];});
+            core.require(c == -125, {.stdout="third";.stderr="";.code=59;.files=[];});
+        };
+        start();
+    %%end"#;
+    for target in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("", target, "dev", "", program);
+        for scope in ["--main-flow-only", "--declared-package"] {
+            assert_terminal(&project.run(&[scope]), 0, b"", b"");
+        }
+        for (from, to, code, stdout) in [
+            ("a == 0", "a == 255", 57, b"first".as_slice()),
+            ("b == 44", "b == 42", 58, b"second".as_slice()),
+            ("c == -125", "c == 127", 59, b"third".as_slice()),
+        ] {
+            fs::write(project.0.join("src/main.w"), program.replace(from, to)).unwrap();
+            for scope in ["--main-flow-only", "--declared-package"] {
+                assert_terminal(&project.run(&[scope]), code, stdout, b"");
+            }
+        }
+    }
+}

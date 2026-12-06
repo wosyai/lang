@@ -35,7 +35,7 @@ impl Plan {
     pub(super) fn prepare(source: &SourceIdentity, selected: SelectedModuleProof<'_>) -> Result<Self, ProjectCheck> {
         let declaration = selected.node;
         let parameters = &selected.body.boundary.parameters;
-        if !matches!(parameters.as_slice(), [_] | [_, _])
+        if parameters.is_empty()
             || source != &selected.owner.source || proof_target_tokens(declaration)?.0.is_some()
             || declaration.children().any(|node| matches!(node.kind(),
                 SyntaxKind::ProofForall | SyntaxKind::ProofDecreases))
@@ -52,7 +52,7 @@ impl Plan {
             return Err(ProjectCheck::Unsupported);
         }
         let names = proof_input_names(&child(declaration, SyntaxKind::ProofTarget)?)?;
-        if names.len() != parameters.len() || (names.len() == 2 && names[0] == names[1]) {
+        if names.len() != parameters.len() || names.iter().collect::<HashSet<_>>().len() != names.len() {
             return Err(ProjectCheck::InvalidProof);
         }
         let guarded_signature = matches!(parameters.as_slice(), [_, control] if control.ty == ScalarType::Bool);
@@ -72,14 +72,16 @@ impl Plan {
         };
         let goal = child(&child(declaration, SyntaxKind::ProofEnsures)?, SyntaxKind::Expression)?;
         let prepared = derive_expression(&goal);
-        let goals = match (&prepared, parameters.len() - usize::from(guard.is_some())) {
-            (_, 1) => vec![&prepared],
-            (ScalarExpression::Binary { operator: BinaryOperator::And, left, right, .. }, 2) =>
-                vec![left.as_ref(), right.as_ref()],
-            _ => return Err(ProjectCheck::Unsupported),
-        };
-        let mut claims = Vec::with_capacity(goals.len());
-        for term in goals {
+        let expected = parameters.len().checked_sub(usize::from(guard.is_some())).ok_or(ProjectCheck::Unsupported)?;
+        let mut pending = vec![&prepared];
+        let mut claims = Vec::with_capacity(expected);
+        let mut seen_formals = HashSet::with_capacity(expected);
+        while let Some(term) = pending.pop() {
+            if let ScalarExpression::Binary { operator: BinaryOperator::And, left, right, .. } = term {
+                // Stack reverses insertion; authored diagnostics stay left-to-right.
+                pending.extend([right.as_ref(), left.as_ref()]);
+                continue;
+            }
             let ScalarExpression::Binary { operator: BinaryOperator::Equal, left, right, .. } = term
                 else { return Err(ProjectCheck::Unsupported); };
             let ScalarExpression::Binary { operator: BinaryOperator::WrappingAdd, left: old, right: amount, .. } = right.as_ref()
@@ -89,7 +91,7 @@ impl Plan {
             let [snapshot] = arguments.as_slice() else { return Err(ProjectCheck::Unsupported); };
             let slot = point(left).ok_or(ProjectCheck::Unsupported)?;
             if (guard.is_some() && slot != 0) || point(snapshot) != Some(slot) || core != "core" || name != "old" || !type_arguments.is_empty()
-                || claims.iter().any(|claim: &PointeeClaim| claim.slot == slot)
+                || !seen_formals.insert(slot)
             {
                 return Err(ProjectCheck::Unsupported);
             }
@@ -100,10 +102,11 @@ impl Plan {
                 return Err(ProjectCheck::Unsupported);
             };
             if !integer_literal_fits_type(amount, inner) { return Err(ProjectCheck::InvalidProof); }
-            let range = if parameters.len() == 1 || guard.is_some() { wosy_syntax::byte_span(&goal) }
+            let range = if expected == 1 { wosy_syntax::byte_span(&goal) }
                 else { super::super::typecheck::expression_span(term) };
             claims.push(PointeeClaim { slot, goal: SourceSpan::new(source.clone(), range), amount: amount.clone() });
         }
+        if claims.len() != expected { return Err(ProjectCheck::Unsupported); }
         Ok(Self { target: (selected.function.0, selected.function.1),
             proof: SourceSpan::new(source.clone(), wosy_syntax::byte_span(declaration)), claims, guard,
             references: std::cell::OnceCell::new(), applied: std::cell::Cell::new(None) })
