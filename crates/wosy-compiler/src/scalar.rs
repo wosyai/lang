@@ -1311,6 +1311,7 @@ pub struct ScalarEnumVariant {
     pub name: String,
     pub name_span: ByteSpan,
     pub tag: u32,
+    pub payload: Vec<ScalarType>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -2602,7 +2603,12 @@ fn collect_scalar_diagnostics(
                 } else {
                     "value match is not implemented"
                 };
-                projections.push(Diagnostic {
+                let diagnostics = if node.kind() == SyntaxKind::EnumPayload {
+                    &mut strings
+                } else {
+                    &mut projections
+                };
+                diagnostics.push(Diagnostic {
                     code: "B0003".to_owned(),
                     severity: DiagnosticSeverity::Error,
                     message: message.to_owned(),
@@ -3423,6 +3429,10 @@ fn derive_enum(node: CstNode, id: ScalarEnumId) -> ScalarEnum {
                 name: name.text().to_owned(),
                 name_span: token_span(&name),
                 tag: u32::try_from(tag).expect("enum variant tag fits u32"),
+                payload: variant.children().find(|node| node.kind() == SyntaxKind::EnumPayload)
+                    .into_iter().flat_map(|payload| payload.children())
+                    .filter(|node| node.kind() == SyntaxKind::TypeSpec)
+                    .map(|node| derive_type(&node)).collect(),
             }
         })
         .collect();

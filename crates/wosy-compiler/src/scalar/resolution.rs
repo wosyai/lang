@@ -40,6 +40,13 @@ pub(super) fn resolve_program_types(
             field.ty = resolve_type(&field.ty, &names);
         }
     }
+    for enumeration in &mut program.enums {
+        for variant in &mut enumeration.variants {
+            for ty in &mut variant.payload {
+                *ty = resolve_type(ty, &names);
+            }
+        }
+    }
     resolve_program_struct_layouts(program, diagnostics);
     resolve_copy_policies(&mut program.structs, &mut program.enums, diagnostics);
     for item in &mut program.items {
@@ -867,6 +874,13 @@ pub(super) fn resolve_module_types_in_project(
     for structure in &mut module.structs {
         for field in &mut structure.fields {
             field.ty = resolve_type_in_project(&field.ty, declarations, current_module);
+        }
+    }
+    for enumeration in &mut module.enums {
+        for variant in &mut enumeration.variants {
+            for ty in &mut variant.payload {
+                *ty = resolve_type_in_project(ty, declarations, current_module);
+            }
         }
     }
     for item in &mut module.items {
