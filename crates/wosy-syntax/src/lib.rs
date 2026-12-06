@@ -96,6 +96,8 @@ pub enum SyntaxKind {
     ValueField,
     InvalidTemporaryPlace,
     EnumPayload,
+    MatchExpr,
+    MatchArm,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -191,6 +193,8 @@ impl Language for WosyLanguage {
             83 => SyntaxKind::ValueField,
             84 => SyntaxKind::InvalidTemporaryPlace,
             85 => SyntaxKind::EnumPayload,
+            86 => SyntaxKind::MatchExpr,
+            87 => SyntaxKind::MatchArm,
             _ => panic!("invalid syntax kind: {}", raw.0),
         }
     }
@@ -930,6 +934,8 @@ fn kind(rule: Rule) -> SyntaxKind {
         Rule::copy_modifier => SyntaxKind::CopyModifier,
         Rule::enum_variant => SyntaxKind::EnumVariant,
         Rule::enum_payload => SyntaxKind::EnumPayload,
+        Rule::match_expr => SyntaxKind::MatchExpr,
+        Rule::match_arm => SyntaxKind::MatchArm,
         Rule::struct_field => SyntaxKind::StructField,
         Rule::callable_output => SyntaxKind::CallableOutput,
         Rule::receiver_list => SyntaxKind::ReceiverList,
@@ -2766,6 +2772,23 @@ mod tests {
             .root
             .descendants()
             .any(|node| node.kind() == SyntaxKind::AssignmentTarget));
+    }
+
+    #[test]
+    fn match_cst_preserves_scrutinee_and_arm_bindings() {
+        let text = "%%start
+ i32 answer = match (&!value) { empty { 0 } data(x, y) { *x } };
+%%end";
+        let result = parse(identity(), text.into(), &[]);
+        assert!(result.is_valid(), "{:?}", result.errors);
+        assert_eq!(result.reconstruct(), text);
+        let matched = result.root.descendants()
+            .find(|node| node.kind() == SyntaxKind::MatchExpr).unwrap();
+        assert!(matched.children().any(|node| node.kind() == SyntaxKind::Expression));
+        let arms = matched.children().filter(|node| node.kind() == SyntaxKind::MatchArm)
+            .collect::<Vec<_>>();
+        assert_eq!(arms.len(), 2);
+        assert!(arms[1].children().any(|node| node.kind() == SyntaxKind::Parameters));
     }
 
     #[test]

@@ -57,7 +57,9 @@ final_output_list = { output_list }
 local_binding = { allocation_binding | receiver_list ~ "=" ~ output_list ~ ";" }
 allocation_binding = { runtime_receiver ~ ";" }
 runtime_receiver = { type_name ~ "[" ~ expression ~ "]" ~ identifier }
-expression = { conditional_expr | unsafe_expr | assignment | logical_or }
+expression = { conditional_expr | match_expr | unsafe_expr | assignment | logical_or }
+match_expr = { "match" ~ "(" ~ expression ~ ")" ~ "{" ~ match_arm+ ~ "}" }
+match_arm = { identifier ~ parameters? ~ block }
 conditional_expr = ${ conditional_head ~ conditional_else? }
 conditional_head = !{ "if" ~ "(" ~ expression ~ ")" ~ block }
 conditional_else = !{ &ANY ~ "else" ~ block }

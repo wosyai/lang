@@ -2586,8 +2586,14 @@ fn collect_scalar_diagnostics(
                     notes: Vec::new(),
                 });
             }
-            NodeOrToken::Node(node) if node.kind() == SyntaxKind::EnumPayload => {
-                let message = "enum payload layout and construction are not implemented";
+            NodeOrToken::Node(node)
+                if matches!(node.kind(), SyntaxKind::EnumPayload | SyntaxKind::MatchExpr) =>
+            {
+                let message = if node.kind() == SyntaxKind::EnumPayload {
+                    "enum payload layout and construction are not implemented"
+                } else {
+                    "value match is not implemented"
+                };
                 projections.push(Diagnostic {
                     code: "B0003".to_owned(),
                     severity: DiagnosticSeverity::Error,
