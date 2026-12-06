@@ -23,6 +23,7 @@ def case(folder, profile, proof):
     if proof:
         src = '%%start\ni16(i16) same = fn(v) { v };\ni16 result = same(7);\nproof unchanged for same(entry) -> (out) ensures (out == core.old(entry)) {}\n%%end\n'
         leaf.write_text(src)
+    original=leaf.read_bytes()
     assert check(INCUMBENT,root,profile)==(0,b'',b'')
     if not proof:
         # A source packet from a different revision must not be treated as
@@ -56,6 +57,11 @@ def case(folder, profile, proof):
         assert oracle==(19,b'changed',b''),oracle
         effects=[d['Effects']['deferred'] for d in report if 'Effects' in d]
         assert len(effects)==1 and bytes(effects[0]['stdout'])==oracle[1] and bytes(effects[0]['stderr'])==oracle[2],effects
+    # Reverting the leaf must not resurrect an old stored checkpoint. A
+    # target/profile owns its current state only, not an archive of builds.
+    leaf.write_bytes(original)
+    reverted,_=run(root,db,profile)
+    assert reverted==first,(reverted,first)
     print(profile, 'named proof: canonical valid/refuted parity, no continuation' if proof else 'main->middle->leaf: stored, resumed, invalidated, cold parity')
 for profile in ('dev','wasm'):
     for proof in (False,True):
