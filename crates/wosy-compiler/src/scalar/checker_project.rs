@@ -2922,10 +2922,23 @@ fn initialized_qualified_scalar_getter(
         || &declaration.source==source { return None; }
     let (target,owner,_,body) = actual.validated_direct_body(&topology.structure,site,&declaration.source,declaration.range).ok()?;
     if visits.get(target.0)!=Some(&InitializationVisit::Completed) { return None; }
-    let getter=PreparedScalarGetter::from_body(body)?;
-    if getter.declaration.source!=owner.source || getter.ty!=expected { return None; }
-    let value=getter.evaluate(storage)?;
-    (&value.ty()==expected).then_some((target,value))
+    // A completed module may expose a derived value, not just a load
+    // from a named cell. Use the authenticated read-only computation and
+    // the actual owner rows; no value is inferred from the call spelling.
+    // Nested calls need their own reached-call history; this observation
+    // records precisely the single selected activation.
+    if !body.call_occurrences.is_empty() { return None; }
+    let plan=ordered_float_prefix::plan_readonly_value_call(actual.project,actual.calls,target)?;
+    if !plan.function.formals.is_empty() || plan.reads.iter().any(|(slot,_)|slot.source!=owner.source) {
+        return None;
+    }
+    let (result,_)=ordered_float_prefix::evaluate_observed_prefix(
+        &plan.certificate,Some(&plan.function),HashMap::new(),|slot,index,field| {
+            if index.is_some() || field.is_some() || slot.source!=owner.source { return None; }
+            storage.observed_atom(slot)
+        },false,&mut 0,|_,_|None)?;
+    let [value]=result.as_slice() else { return None; };
+    (&value.ty()==expected).then(|| (target,value.clone()))
 }
 
 #[cfg(feature = "internal-checker")]

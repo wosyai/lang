@@ -6652,3 +6652,23 @@ fn startup_complement_uses_each_authored_integer_width_and_signedness() {
          f64 r=0.0;",
     );
 }
+
+#[test]
+fn startup_qualified_read_only_boolean_call_proves_the_original_return_value() {
+    for target in ["native", "wasm-wasip1"] {
+        let project=Fixture::new();
+        project.package("", target, "dev", "[dependencies.dep]\npath=\"dep\"", r#"%%start
+            predicates=namespace dep "predicates.w";
+            bool result=predicates.ready();
+            core.require(!result,{.stdout="observed result";.stderr="";.code=81;.files=[];});
+        %%end"#);
+        project.package("dep",target,"dev","","%%start %%end");
+        for (result, code, stdout) in [(true,81,b"observed result".as_slice()),(false,0,b"".as_slice())] {
+            fs::write(project.0.join("dep/src/predicates.w"),
+                format!("%%start bool() ready=fn{{{result}}}; %%end")).unwrap();
+            for scope in ["--main-flow-only","--declared-package"] {
+                assert_terminal(&project.run(&[scope,"--all-errors"]),code,stdout,b"");
+            }
+        }
+    }
+}
