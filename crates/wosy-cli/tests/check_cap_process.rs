@@ -7489,6 +7489,9 @@ fn independent_derived_import_arguments_keep_the_sources_of_both_derived_values(
             assert_eq!(result.status.code(),Some(1),"{:?}",result);
             assert!(String::from_utf8_lossy(&result.stderr).contains("consumer_claim"));
             let shared = source.replace("depmod.down(y)", "depmod.down(x)")
+                .replace("wrap = fn(x,y,z)", "wrap = fn(x,z)")
+                .replace("i16(i16,i16,i16) wrap", "i16(i16,i16) wrap")
+                .replace("for wrap(x,y,z)", "for wrap(x,z)")
                 .replace("x >= 0", "x >= 2")
                 .replace("y >= 2 && ", "");
             fs::write(project.0.join("src/main.w"),&shared).unwrap();
