@@ -219,16 +219,8 @@ impl ProductComposition {
                 let out=match output {
                     IntegerPairPartitionOutput::Singleton(_) => output.clone(),
                     IntegerPairPartitionOutput::InputAlias(i) => source(args.get(*i)?)?,
-                    IntegerPairPartitionOutput::InputAffine(i,t) => match source(args.get(*i)?)? {
-                        IntegerPairPartitionOutput::Singleton(v) => IntegerPairPartitionOutput::Singleton(
-                            Rc::new(IntegerSet::singleton(&t.apply_point(v.singleton_value()?)))),
-                        IntegerPairPartitionOutput::InputAlias(axis) => IntegerPairPartitionOutput::InputAffine(axis,Rc::clone(t)),
-                        IntegerPairPartitionOutput::InputAffine(axis,inner) => {
-                            let combined=t.compose(&inner);
-                            if combined.identity_everywhere(){ IntegerPairPartitionOutput::InputAlias(axis) }
-                            else {IntegerPairPartitionOutput::InputAffine(axis,Rc::new(combined))}
-                        }
-                    }
+                    IntegerPairPartitionOutput::InputAffine(i,t) =>
+                        transform_expression(&source(args.get(*i)?)?, t)?,
                 };
                 let mut outputs=bindings.clone();outputs.push(out);
                 next.push((domains,outputs));
@@ -435,9 +427,14 @@ fn transform_expression(expr: &IntegerPairPartitionOutput, transform: &IntegerAf
     Some(match expr {
         IntegerPairPartitionOutput::Singleton(value) => IntegerPairPartitionOutput::Singleton(
             Rc::new(IntegerSet::singleton(&transform.apply_point(value.singleton_value()?)))),
+        IntegerPairPartitionOutput::InputAlias(axis) if transform.identity_everywhere() =>
+            IntegerPairPartitionOutput::InputAlias(*axis),
         IntegerPairPartitionOutput::InputAlias(axis) => IntegerPairPartitionOutput::InputAffine(*axis,
             Rc::new(transform.compose(&IntegerAffineTransform::unit(false, BigInt::default())))),
-        IntegerPairPartitionOutput::InputAffine(axis, t) => IntegerPairPartitionOutput::InputAffine(
-            *axis, Rc::new(transform.compose(t))),
+        IntegerPairPartitionOutput::InputAffine(axis, t) => {
+            let combined = transform.compose(t);
+            if combined.identity_everywhere() { IntegerPairPartitionOutput::InputAlias(*axis) }
+            else { IntegerPairPartitionOutput::InputAffine(*axis, Rc::new(combined)) }
+        }
     })
 }
