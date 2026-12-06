@@ -6196,6 +6196,27 @@ fn forwards_ordered_scalar_call_in_conditional_arm() {
 }
 
 #[test]
+fn preserves_contextual_records_and_concrete_i64_in_scalar_calls() {
+    let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    let text = "%%start\nstruct Event { i64 tick; }\nEvent(bool, i64) event = fn(flag, tick) { if (flag) { if (true) { { .tick = tick; } } else { { .tick = 4; } } } else { { .tick = 2; } } };\nbool(i64, i64) compare = fn(a, b) { (a + b) < a };\n%%end";
+    let parsed = parse_source(source.clone(), text.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let single = derive_scalar_program_with_layout(&parsed.result, layout);
+        assert!(single.diagnostics.is_empty(), "{:?}", single.diagnostics);
+        let project = validate_scalar_project(ScalarProject::new(
+            vec![ScalarModule::from_program(single.program.clone(), Vec::new())], vec![source.clone()],
+        ));
+        assert!(project.diagnostics.is_empty(), "{:?}", project.diagnostics);
+        for ir in [emit_scalar_llvm(&single), emit_scalar_project_llvm(&project)] {
+            let ir = ir.expect("typed record and i64 arithmetic").to_text();
+            assert!(ir.contains("add i64"), "{ir}");
+            assert!(ir.contains("icmp slt i64"), "{ir}");
+        }
+    }
+}
+
+#[test]
 fn emits_canonical_tail_conditionals_in_both_routes_and_targets() {
     let source = SourceIdentity::new(
         "project".into(),
