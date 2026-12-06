@@ -12289,8 +12289,8 @@ pub(super) struct ExactCallCursor<'a> {
 impl<'a> ExactCallCursor<'a> {
     #[cfg(feature = "internal-checker")]
     pub(super) fn prepare_pure_integer_tail(&mut self, calls: &FunctionCallSites, arguments: &[&BigInt]) {
-        // Only the prepared effect-free scalar leaf can bypass walking
-        // individual expression operands; the parent still resumes one real
+        // Use the prepared expression tape for the effect-free scalar
+        // leaf; the parent still resumes one real
         // activation, and traces use the original typed output span.
         if self.projected_slot.is_none() && self.projected_pair.is_none() {
             self.verified_pure_integer_tail = self.tail
@@ -13649,6 +13649,25 @@ pub(super) fn exact_numeric_conversion(
 fn exact_integer_tree<'a>(
     calls: &'a FunctionCallSites, roots: &IntegerRoots<'_>, source: OccurrenceOrdinal, ty: &'a ScalarType,
 ) -> Option<ExactIntegerTree<'a>> {
+    exact_integer_tree_mode(calls, roots, source, ty, false)
+}
+
+#[cfg(feature = "internal-checker")]
+fn exact_pure_integer_binary(
+    structure: &OccurrenceStructure, site: OccurrenceOrdinal, wrapping: bool,
+) -> Option<&(OccurrenceOrdinal, BinaryOperator, OccurrenceOrdinal)> {
+    structure.prepared_exact_integer_binary(site).or_else(|| {
+        if !wrapping { return None; }
+        structure.prepared_machine_integer_binary.get(&site)
+            .filter(|(_, operator, _)| *operator == BinaryOperator::WrappingAdd)
+    })
+}
+
+#[cfg(feature = "internal-checker")]
+fn exact_integer_tree_mode<'a>(
+    calls: &'a FunctionCallSites, roots: &IntegerRoots<'_>, source: OccurrenceOrdinal, ty: &'a ScalarType,
+    wrapping: bool,
+) -> Option<ExactIntegerTree<'a>> {
     let structure = &calls.structure;
     let mut pending = vec![(source, ty, false)];
     let mut tape = ExactIntegerTree::default();
@@ -13656,7 +13675,7 @@ fn exact_integer_tree<'a>(
         if structure.checked_types.expressions.get(&site) != Some(ty) {
             return None;
         }
-        if let Some((left, op, right)) = structure.prepared_exact_integer_binary(site) {
+        if let Some((left, op, right)) = exact_pure_integer_binary(structure, site, wrapping) {
             if post {
                 let layout = tape.layout(ty)?;
                 tape.steps.push(ExactIntegerTreeStep::Operation(op, layout));
@@ -13747,7 +13766,7 @@ fn exact_pure_return_plan<'a>(
     let [item] = block.items.as_slice() else { return None; };
     let BlockItemKind::FinalOutput(slot) = item.kind else { return None; };
     if block.unsafe_context || structure.root.0 != 0 || slot.output != 0 { return None; }
-    if structure.prepared_exact_integer_binary(slot.expression).is_none()
+    if exact_pure_integer_binary(structure, slot.expression, true).is_none()
         && exact_numeric_conversion(calls, slot.expression).is_none() { return None; }
     let formals = calls.boundary.checker_parameter_bindings.as_deref()?;
     let parameters = &calls.boundary.parameters;
@@ -13757,7 +13776,9 @@ fn exact_pure_return_plan<'a>(
         if !is_integer_type(&parameter.ty) { return None; }
         roots.add(formal, &parameter.ty);
     }
-    let tape = exact_integer_tree(calls, &roots, slot.expression, expected)?;
+    // The complete input tuple is exact; a modular result needs no affine
+    // approximation. Keep the ordinary symbolic expression lane unchanged.
+    let tape = exact_integer_tree_mode(calls, &roots, slot.expression, expected, true)?;
     // A built-in numeric value operation is not a user callable or an ABI
     // boundary. No other evaluated call may disappear into this shortcut.
     if tape.casts != calls.call_occurrences.len() { return None; }
