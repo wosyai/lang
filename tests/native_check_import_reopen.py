@@ -4,10 +4,10 @@ The reference and candidate must emit exactly the authored result on both
 targets, including after the import alone changes. This checks observables;
 a pass is NOT evidence that the candidate consumed an evaluator checkpoint.
 """
+import argparse
 import hashlib
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 
 from native_check_status_parity import MANIFEST
@@ -80,5 +80,31 @@ def run(reference, candidate):
             print(f"{profile}: exact Check status, streams and recreated authored file matched cold at all three steps")
 
 
+def pinned_binary(path, expected_hash):
+    binary = Path(path).resolve(strict=True)
+    with binary.open("rb") as handle:
+        actual_hash = hashlib.file_digest(handle, "sha256").hexdigest()
+    if actual_hash != expected_hash:
+        raise SystemExit(f"refusing {binary.name}: binary hash does not match the pinned revision")
+    return binary
+
+
 if __name__ == "__main__":
-    run(*(Path(arg).resolve(strict=True) for arg in sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("reference")
+    parser.add_argument("reference_sha256")
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--candidate", nargs=2, metavar=("PATH", "SHA256"))
+    modes.add_argument("--reference-only", action="store_true",
+                       help="Validate the fixture against the cold oracle, not any reuse implementation")
+    options = parser.parse_args()
+    reference = pinned_binary(options.reference, options.reference_sha256)
+    if options.reference_only:
+        print("Reference-only calibration: not evidence of reuse")
+        run(reference, reference)
+    else:
+        path, sha = options.candidate
+        candidate = pinned_binary(path, sha)
+        if sha == options.reference_sha256:
+            raise SystemExit("candidate and reference have identical bytes; use --reference-only")
+        run(reference, candidate)
