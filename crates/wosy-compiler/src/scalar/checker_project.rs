@@ -6864,8 +6864,10 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             let completed_import = (caller.project!=owner.source.project || caller.package!=owner.source.package)
                 && visits.and_then(|order|order.get(target))==Some(&InitializationVisit::Completed)
                 && self.calls.initialization_region(target).is_some_and(|region| region.source==owner.source)
-                && is_integer_type(expected) && body.structure.checker_directives.is_empty()
-                && (closed_startup_scalar_history(body) || closed_exact_integer_self_history(self.calls,body));
+                && ((is_integer_type(expected) && body.structure.checker_directives.is_empty()
+                        && (closed_startup_scalar_history(body) || closed_exact_integer_self_history(self.calls,body)))
+                    || (*expected == ScalarType::Bool && closed_startup_scalar_history(body)
+                        && literal_history_directives(body)));
             // Only a real exact, proof-free startup call may cross into
             // a completed sibling module for a scalar result. The admitted
             // leaf stays closed to contextual effects and helper calls.

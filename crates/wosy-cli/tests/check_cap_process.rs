@@ -6768,3 +6768,37 @@ fn actual_completed_sibling_boolean_call_preserves_reached_authored_require() {
         }
     }
 }
+
+#[test]
+fn actual_imported_boolean_call_does_not_lose_or_invent_a_failure_path() {
+    for target in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("dep", target, "dev", "", "%%start %%end");
+        fs::write(project.0.join("dep/src/predicates.w"), r#"%%start
+            bool() no_input=fn{
+                core.require(false,{.stdout="zero args";.stderr="";.code=77;.files=[];});
+                false
+            };
+            bool(bool) with_input=fn(flag){
+                core.require(flag,{.stdout="one arg";.stderr="";.code=78;.files=[];});
+                flag
+            };
+        %%end"#).unwrap();
+        for (expr, code, stdout) in [
+            ("false && predicates.no_input()", 0, b"".as_slice()),
+            ("true || predicates.with_input(false)", 0, b"".as_slice()),
+            ("false || predicates.no_input()", 77, b"zero args".as_slice()),
+            ("false == predicates.with_input(false)", 78, b"one arg".as_slice()),
+            ("false || predicates.with_input(true)", 0, b"".as_slice()),
+        ] {
+            let main = format!(r#"%%start
+                predicates=namespace dep "predicates.w";
+                bool picked={expr};
+            %%end"#);
+            project.package("", target, "dev", "[dependencies.dep]\npath=\"dep\"", &main);
+            for scope in ["--main-flow-only", "--declared-package"] {
+                assert_terminal(&project.run(&[scope, "--all-errors"]), code, stdout, b"");
+            }
+        }
+    }
+}
