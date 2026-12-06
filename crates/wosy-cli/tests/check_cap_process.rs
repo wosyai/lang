@@ -6834,29 +6834,37 @@ fn startup_keeps_the_exact_boolean_tuple_without_an_arity_ceiling() {
 #[test]
 fn startup_proves_scalar_values_across_each_authored_acyclic_call() {
     for target in ["native", "wasm-wasip1"] {
-        for count in [1usize, 8, 65, 130] {
-            let project = Fixture::new();
-            let mut frames = String::from(
-                "u32(u32) step=fn(input){ input +@ 1 };\n                 u32(u32) hop0=fn(input){ u32 value=step(input); value };\n",
-            );
-            for i in 1..count {
-                frames.push_str(&format!(
-                    "u32(u32) hop{i}=fn(input){{ u32 value=hop{}(input); value }};\n",
-                    i - 1,
-                ));
-            }
-            for (input, actual) in [(7u64, 8), (4294967295u64, 0)] {
-                for expected in [actual, actual + 1] {
-                    project.package("", target, "dev", "", &format!(r#"%%start
-                        {frames}
-                        u32 observed=hop{}({input});
-                        core.require(observed=={expected},{{.stdout="wrong original result";.stderr="";.code=82;.files=[];}});
-                    %%end"#, count - 1));
-                    let (code, stdout) = if expected == actual { (0, b"".as_slice()) }
-                        else { (82, b"wrong original result".as_slice()) };
-                    for scope in ["--main-flow-only", "--declared-package"] {
-                        for flags in [vec![scope], vec![scope, "--all-errors"]] {
-                            assert_terminal(&project.run(&flags), code, stdout, b"");
+        for sibling in [false, true] {
+            for count in [1usize, 8, 65, 130] {
+                let project = Fixture::new();
+                let step = "u32(u32) step=fn(input){ input +@ 1 };";
+                let (header, callee) = if sibling {
+                    fs::create_dir_all(project.0.join("src")).unwrap();
+                    fs::write(project.0.join("src/helper.w"), format!("%%start {step} %%end")).unwrap();
+                    (r#"helper=namespace app "helper.w";"#, "helper.step")
+                } else { (step, "step") };
+                let mut frames = format!(
+                    "{header}\nu32(u32) hop0=fn(input){{ u32 value={callee}(input); value }};\n");
+
+                for i in 1..count {
+                    frames.push_str(&format!(
+                        "u32(u32) hop{i}=fn(input){{ u32 value=hop{}(input); value }};\n",
+                        i - 1,
+                    ));
+                }
+                for (input, actual) in [(7u64, 8), (4294967295u64, 0)] {
+                    for expected in [actual, actual + 1] {
+                        project.package("", target, "dev", "", &format!(r#"%%start
+                            {frames}
+                            u32 observed=hop{}({input});
+                            core.require(observed=={expected},{{.stdout="wrong original result";.stderr="";.code=82;.files=[];}});
+                        %%end"#, count - 1));
+                        let (code, stdout) = if expected == actual { (0, b"".as_slice()) }
+                            else { (82, b"wrong original result".as_slice()) };
+                        for scope in ["--main-flow-only", "--declared-package"] {
+                            for flags in [vec![scope], vec![scope, "--all-errors"]] {
+                                assert_terminal(&project.run(&flags), code, stdout, b"");
+                            }
                         }
                     }
                 }

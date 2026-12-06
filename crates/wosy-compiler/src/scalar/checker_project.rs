@@ -7583,8 +7583,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                         let local_scalar = trace.borrow().proof_free_scalar_initializers
                             && frame.source == child.source && !std::ptr::eq(frame.body, child.body)
                             && matches!(call, ExactCallEffect::Scalar { binding: Some(_), ty, .. } if is_integer_type(ty))
-                            && closed_local_integer_chain_frame(frame.body, frame.source)
-                            && closed_local_integer_chain_frame(child.body, child.source);
+                            && closed_pure_integer_chain_frame(frame.body, frame.source)
+                            && closed_pure_integer_chain_frame(child.body, child.source);
                         if !(qualified_scalar || local_scalar || exact_self || context_edge || cited_helper || wide_forward || plain_unit_edge
                             || (rank_self && frame.source == child.source)) {
                             return Err(ProjectCheck::Unsupported);
@@ -7757,8 +7757,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                         let local_scalar = trace_state.proof_free_scalar_initializers
                             && parent.source == completed.source && !std::ptr::eq(parent.body, completed.body)
                             && matches!(effect, ExactCallEffect::Scalar { binding: Some(_), ty, .. } if is_integer_type(ty))
-                            && closed_local_integer_chain_frame(parent.body, parent.source)
-                            && closed_local_integer_chain_frame(completed.body, completed.source);
+                            && closed_pure_integer_chain_frame(parent.body, parent.source)
+                            && closed_pure_integer_chain_frame(completed.body, completed.source);
                         let eligible_return = if plain_unit_return {
                             matches!(&result, ActualCallResult::Unit)
                                 || (is_linked_access_source(completed.source) && matches!(&result, ActualCallResult::ProjectedUnit(_)))
@@ -8396,7 +8396,9 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         let mut cursor = ExactCallCursor::new(body, exact, expected).ok_or(ProjectCheck::Unsupported)?;
         #[cfg(feature = "internal-checker")]
         if ACTUAL_STARTUP && !NAMED && !Observer::ENABLED && !Observer::CONTEXTUAL
-            && parent.source == &owner.source && is_integer_type(expected)
+            && is_integer_type(expected)
+            && (parent.source == &owner.source || collection.is_some_and(|ordered|
+                completed_namespace_owner(parent.source, &owner.source, target.0, ordered.visits)))
             && matches!(effect, ExactCallEffect::Scalar { binding: Some(_), .. })
         {
             cursor.prepare_pure_integer_tail(body, exact);
@@ -8525,7 +8527,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && ((is_integer_type(expected) || (module_bool_initializer && *expected == ScalarType::Bool))
                     && closed_startup_scalar_history(body)
                     || (is_integer_type(expected) && caller == &owner.source
-                        && closed_local_integer_chain_frame(body, caller))
+                        && closed_pure_integer_chain_frame(body, caller))
                     || (signature.parameters.len() == 1 && is_integer_type(expected) && plain_scalar_wrapper));
             let matches_wide_rank = pending == Some(&(target, Ranked))
                 && (caller == &owner.source || search.allows_qualified_scalar_proof(caller, call, target))
@@ -16096,7 +16098,7 @@ fn closed_startup_scalar_history(body: &FunctionCallSites) -> bool {
 /// Authenticate shape only. The live exact cursor still checks each
 /// resolved edge, concrete typed entry, visited path, and returned value.
 #[cfg(feature = "internal-checker")]
-fn closed_local_integer_chain_frame(body: &FunctionCallSites, owner: &SourceIdentity) -> bool {
+fn closed_pure_integer_chain_frame(body: &FunctionCallSites, owner: &SourceIdentity) -> bool {
     body.checker_pure_calling_frame() && body.contextual_formal().is_none()
         && body.structure.module_storage_uses.is_empty() && body.callable_escapes.is_empty()
         && body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty))
@@ -16107,7 +16109,7 @@ fn closed_local_integer_chain_frame(body: &FunctionCallSites, owner: &SourceIden
                 && matches!(body.resolved_call_site(call.ordinal).map(|site| &site.target),
                     Some(ResolvedCallTarget::ModuleCallable {
                         source, concrete: ConcreteCallSelection::Declaration, ..
-                    }) if source == owner))
+                    }) if source.project == owner.project && source.package == owner.package))
 }
 
 #[cfg(feature = "internal-checker")]
