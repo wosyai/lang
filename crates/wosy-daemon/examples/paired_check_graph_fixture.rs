@@ -10,13 +10,11 @@ async fn main()->Result<()> {
     let mut a=std::env::args_os().skip(1);
     let provider=PathBuf::from(a.next().ok_or("missing pinned provider")?);
     let database=PathBuf::from(a.next().ok_or("missing test store")?);
-    let profile=a.next().and_then(|s|s.into_string().ok()).ok_or("missing profile")?;
-    let layout=match profile.as_str(){"dev"=>8,"wasm"=>4,_=>return Err("unknown fixture profile".into())};
-    let (graph,texts)=serde_json::from_reader(io::stdin().lock())?;
+    let (graph,texts,target,profile,layout,categories):(_,_,String,String,wosy_project::TargetLayout,Vec<String>)=
+        serde_json::from_reader(io::stdin().lock())?;
     let modules=canonical_check_modules(graph,texts)?;
-    let categories=vec!["WHY".to_string()];
     let digest=|bytes:&[u8]|NodeId(*blake3::hash(bytes).as_bytes());
-    let input=digest(&serde_json::to_vec(&(&modules,&profile,&categories,layout))?);
+    let input=digest(&serde_json::to_vec(&(&modules,&target,&profile,&categories,&layout))?);
     let image=NodeId(*blake3::Hasher::new().update_reader(std::fs::File::open(&provider)?)?.finalize().as_bytes());
     let binding=MainFlowCheckBinding{root:input,input,checker_image:image,
         semantic_policy:digest(b"paired integration MainFlowOnly AllErrors v1"),
@@ -25,7 +23,7 @@ async fn main()->Result<()> {
     let tree=TreeBuilder::new().with_path(database).with_enable_vlog(false).build()?;
     let previous=tree.begin_with_mode(Mode::ReadOnly)?.get(&key)?;
     let offered=previous.is_some();
-    let request=MainFlowProviderInput{binding,profile,layout:wosy_project::TargetLayout{pointer_size:layout,pointer_alignment:layout},
+    let request=MainFlowProviderInput{binding,profile,layout,
         categories,checkpoint_key:key,previous,modules};
     let deadline=tokio::time::Instant::now()+Duration::from_secs(60);
     let mut wire=Vec::new();

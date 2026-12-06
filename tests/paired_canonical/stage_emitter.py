@@ -10,7 +10,7 @@ sentinel='fn main() -> ExitCode {'
 insert='''
     if std::env::args().nth(1).as_deref() == Some("dev6-test-snapshot") {
         let root=std::env::current_dir().unwrap();
-        return match dev6_test_snapshot::emit(&root, &std::env::args().nth(2).unwrap()) {
+        return match dev6_test_snapshot::emit(&root, &std::env::args().nth(2).unwrap(), &std::env::args().nth(3).unwrap()) {
             Ok(()) => ExitCode::SUCCESS, Err(e) => { eprintln!("{e}"); ExitCode::FAILURE }
         };
     }
