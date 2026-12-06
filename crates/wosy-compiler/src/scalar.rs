@@ -4154,16 +4154,28 @@ fn derive_block(node: &CstNode) -> ScalarBlock {
 }
 
 fn derive_block_with_context(node: &CstNode, unsafe_context: bool) -> ScalarBlock {
-    let block_items = node
-        .children()
-        .filter(|child| child.kind() == SyntaxKind::BlockItem)
-        .collect::<Vec<_>>();
-    let mut items = block_items
-        .iter()
-        .map(derive_block_item)
-        .collect::<Vec<_>>();
-    let mut final_output_values = node.children()
-        .find(|child| child.kind() == SyntaxKind::FinalOutputList)
+    let mut items = Vec::new();
+    let mut terminated_items = Vec::new();
+    let mut last_block_item = None;
+    let mut final_list = None;
+    for child in node.children() {
+        match child.kind() {
+            SyntaxKind::BlockItem => {
+                items.push(derive_block_item(&child));
+                terminated_items.push(child.children_with_tokens().any(|element| {
+                    matches!(
+                        element,
+                        NodeOrToken::Token(token)
+                            if token.kind() == SyntaxKind::Punctuation && token.text() == ";"
+                    )
+                }));
+                last_block_item = Some(child);
+            }
+            SyntaxKind::FinalOutputList if final_list.is_none() => final_list = Some(child),
+            _ => {}
+        }
+    }
+    let mut final_output_values = final_list
         .map(|final_list| {
             let output_list = final_list.children()
                 .find(|child| child.kind() == SyntaxKind::OutputList)
@@ -4184,21 +4196,9 @@ fn derive_block_with_context(node: &CstNode, unsafe_context: bool) -> ScalarBloc
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let mut terminated_items = block_items
-        .iter()
-        .map(|item| {
-            item.children_with_tokens().any(|element| {
-                matches!(
-                    element,
-                    NodeOrToken::Token(token)
-                        if token.kind() == SyntaxKind::Punctuation && token.text() == ";"
-                )
-            })
-        })
-        .collect::<Vec<_>>();
     if final_output_values.is_empty() {
-        if let Some((item, ScalarBlockItem::Expression(value), false)) = block_items
-            .last()
+        if let Some((item, ScalarBlockItem::Expression(value), false)) = last_block_item
+            .as_ref()
             .zip(items.last())
             .zip(terminated_items.last())
             .map(|((item, value), terminated)| (item, value, *terminated))
