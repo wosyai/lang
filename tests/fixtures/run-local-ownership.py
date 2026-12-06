@@ -476,6 +476,31 @@ if __name__ == "__main__":
         u8(u8) plus_one = fn(x) { x + 1 };
         u8(u8) plus_three = fn(x) { x + 3 };
     """))
+    cases.extend([
+        ("copied callback replaces another scalar selection", """
+            u8(u8) source = plus_one;
+            u8(u8) recipient = plus_three;
+            if (flag) { source = plus_three; };
+            recipient = source;
+            source = plus_one;
+            recipient(5) + source(1)
+        """, (10, 8), """
+            u8(u8) plus_one = fn(x) { x + 1 };
+            u8(u8) plus_three = fn(x) { x + 3 };
+        """),
+        ("pass restored struct and the previously selected cell by value", """
+            Holder item = { .cell = { .value = 2; }; .other = 5; };
+            Cell saved = item.cell;
+            if (flag) { item.cell = { .value = 7; }; }
+            else { item.cell = { .value = 11; }; };
+            total(item, saved)
+        """, (14, 18), """
+            u8(Holder, Cell) total = fn(item, saved) {
+                Cell current = item.cell;
+                saved.value + current.value + item.other
+            };
+        """),
+    ])
     cases.extend(sibling_field_cases())
     results = [check(cli, target, *case) for target in ("host", "wasi") for case in cases]
     print(f"{sum(results)}/{len(results)} passed")
