@@ -22720,7 +22720,7 @@ fn checked_old_output_relation(
         }
         let slot = inputs.iter().position(|name| name == input).ok_or(ProjectCheck::InvalidProof)?;
         let parameters = &body.boundary.parameters;
-        if !matches!(parameters.len(), 1 | 2) || parameters.get(slot).is_none_or(|parameter| &parameter.ty != result) {
+        if parameters.get(slot).is_none_or(|parameter| &parameter.ty != result) {
             return Err(ProjectCheck::Unsupported);
         }
         Ok((slot, relation))

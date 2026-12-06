@@ -7376,7 +7376,7 @@ fn repeated_import_argument_preserves_one_symbol_on_both_provider_formals() {
         let triple_provider = r#"%%start
             i16(i16,i16,i16) choose = fn(a,b,c) { if (a == b && b == c) { c } else { 7 } };
             proof exact for choose(a,b,c) -> (out)
-                where (a <= 4 && b >= 0 && c >= 0) ensures (out <= 4) {}
+                where (a <= 4 && b >= 0 && c >= 0) ensures (out == core.old(c)) {}
         %%end"#;
         project.package("dep", layout, "dev", "", pair_provider);
         let source = r#"%%start
@@ -7393,6 +7393,13 @@ fn repeated_import_argument_preserves_one_symbol_on_both_provider_formals() {
             fs::write(project.0.join("dep/src/main.w"), triple_provider).unwrap();
             fs::write(project.0.join("src/main.w"), source.replace("choose(input,input)", "choose(input,input,input)")).unwrap();
             assert_terminal(&project.run(flags), 0, b"", b"");
+
+            let contradicted = triple_provider.replace("out == core.old(c)", "out == core.old(c) + 1");
+            fs::write(project.0.join("dep/src/main.w"), contradicted).unwrap();
+            let evidence = project.run(flags);
+            let diagnostic = String::from_utf8_lossy(&evidence.stderr);
+            assert_eq!(evidence.status.code(), Some(1), "{layout} {flags:?}: {diagnostic}");
+            assert!(diagnostic.contains("proof exact") && !diagnostic.contains("consumer_claim"), "{diagnostic}");
 
             fs::write(project.0.join("dep/src/main.w"), pair_provider).unwrap();
             fs::write(project.0.join("src/main.w"), source).unwrap();
