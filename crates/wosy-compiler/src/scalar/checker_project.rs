@@ -6876,11 +6876,14 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             // The selected typed import is an actual call in this history.
             // Require the exact initialized source; the closed body cannot
             // read or mutate that module's storage.
+            let exact_scalar_chain = is_integer_type(expected)
+                && closed_pure_integer_chain_frame(body, &owner.source);
             let completed_import = (caller.project!=owner.source.project || caller.package!=owner.source.package)
                 && visits.and_then(|order|order.get(target))==Some(&InitializationVisit::Completed)
                 && self.calls.initialization_region(target).is_some_and(|region| region.source==owner.source)
                 && ((is_integer_type(expected) && body.structure.checker_directives.is_empty()
-                        && (closed_startup_scalar_history(body) || closed_exact_integer_self_history(self.calls,body)))
+                        && (closed_startup_scalar_history(body) || closed_exact_integer_self_history(self.calls,body)
+                            || exact_scalar_chain))
                     || (*expected == ScalarType::Bool && closed_startup_scalar_history(body)));
             // Only a real exact, proof-free startup call may cross into
             // a completed sibling module for a scalar result. The admitted
@@ -6902,7 +6905,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             (completed_sibling || completed_import)
                 && ACTUAL_STARTUP && Observer::EXACT_COMPLETED_NAMESPACE_SCALAR_RETURNS
                 && Observer::EXACT_INTEGER_CALL_CONTINUATIONS && scalar_leaf
-                && (body.call_occurrences.is_empty()
+                && (body.call_occurrences.is_empty() || exact_scalar_chain
                     || (is_integer_type(expected) && closed_exact_integer_self_history(self.calls,body)))
                 && body.allocation_length_calls.is_empty()
                 && body.assignments.is_empty() && body.arms.is_empty()
@@ -8526,8 +8529,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && ordered.startup_site.is_some()
                 && ((is_integer_type(expected) || (module_bool_initializer && *expected == ScalarType::Bool))
                     && closed_startup_scalar_history(body)
-                    || (is_integer_type(expected) && caller == &owner.source
-                        && closed_pure_integer_chain_frame(body, caller))
+                    || (is_integer_type(expected)
+                        && closed_pure_integer_chain_frame(body, &owner.source))
                     || (signature.parameters.len() == 1 && is_integer_type(expected) && plain_scalar_wrapper));
             let matches_wide_rank = pending == Some(&(target, Ranked))
                 && (caller == &owner.source || search.allows_qualified_scalar_proof(caller, call, target))

@@ -6872,3 +6872,28 @@ fn startup_proves_scalar_values_across_each_authored_acyclic_call() {
         }
     }
 }
+
+#[test]
+fn startup_keeps_the_exact_nested_scalar_return_from_a_completed_dependency() {
+    for target in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("dep", target, "dev", "", "%%start %%end");
+        fs::write(project.0.join("dep/src/helper.w"), r#"%%start
+            u32(u32) step=fn(x){x +@ 1};
+            u32(u32) invoke=fn(x){u32 wrapped=step(x);wrapped};
+        %%end"#).unwrap();
+        for expected in [0,1] {
+            project.package("", target, "dev", "[dependencies.dep]\npath=\"dep\"", &format!(r#"%%start
+                imported=namespace dep "helper.w";
+                u32 observed=imported.invoke(4294967295);
+                core.require(observed=={expected},{{.stdout="wrapped zero";.stderr="";.code=84;.files=[];}});
+            %%end"#));
+            let (code, stdout)=if expected==0 { (0,b"".as_slice()) } else { (84,b"wrapped zero".as_slice()) };
+            for scope in ["--main-flow-only", "--declared-package"] {
+                for flags in [vec![scope],vec![scope,"--all-errors"]] {
+                    assert_terminal(&project.run(&flags),code,stdout,b"");
+                }
+            }
+        }
+    }
+}
