@@ -10102,3 +10102,28 @@ u8() read = fn {
         }
     }
 }
+
+#[test]
+fn local_plain_record_assignment_snapshots_previous_before_replacement() {
+    let text = "%%start
+struct Cell { u8 value; }
+u8() inspect = fn {
+    Cell left = { .value = 3; };
+    Cell right = { .value = 8; };
+    Cell previous = (left = right);
+    previous.value + 2 * left.value
+};
+%%end";
+    for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for emitted in [
+            emit_scalar_build_single_module_llvm(&build),
+            emit_scalar_build_project_llvm(&build),
+        ] {
+            let llvm = emitted.expect("capture the old record").to_text();
+            assert!(llvm.contains("assignment_previous"), "{llvm}");
+        }
+    }
+}
