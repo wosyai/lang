@@ -621,3 +621,5 @@ impl FileEntry {
 }
 
 pub mod main_flow_check;
+
+pub mod canonical_check_snapshot;
