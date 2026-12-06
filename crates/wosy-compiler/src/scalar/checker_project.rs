@@ -11007,16 +11007,16 @@ fn scalar_return_origins(
         Some(super::reference::PlainNameIdentity::Lexical(binding)) if binding == &last.binding)
     {
         if !allow_qualified_conditional || root.unsafe_context { return None; }
-        let [formal] = calls.boundary.checker_parameter_bindings.as_deref()? else { return None; };
-        let [input] = calls.boundary.parameters.as_slice() else { return None; };
-        if input.ty != result.ty { return None; }
-        let allowed = |binding: &ReferenceBindingId| binding == formal
+        let formals = calls.boundary.checker_parameter_bindings.as_deref()?;
+        if formals.len() != calls.boundary.parameters.len() { return None; }
+        let allowed = |binding: &ReferenceBindingId| formals.contains(binding)
             || origins.iter().any(|(_, _, origin, _)| binding == &origin.binding);
         // All nested tails select authenticated imports or the original
         // parameter. Branch nodes are typed occurrences in the same frame;
         // calls still run in written order before the tail is selected.
         let allowed_type = |binding: &ReferenceBindingId, ty: &ScalarType| {
-            (binding == formal && ty == &input.ty)
+            formals.iter().zip(&calls.boundary.parameters)
+                .any(|(formal, input)| binding == formal && ty == &input.ty)
                 || origins.iter().any(|(_, _, origin, _)| {
                     binding == &origin.binding
                         && calls.checked_call_signatures.get(&origin.call).is_some_and(|signature| {

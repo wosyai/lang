@@ -7219,3 +7219,37 @@ fn imported_symbolic_calls_partition_by_their_actual_joint_result() {
         }
     }
 }
+
+#[test]
+fn distinct_symbolic_formals_feed_independent_imports_without_merging_their_domains() {
+    for layout in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("dep", layout, "dev", "", r#"%%start
+            i16(i16) advance = fn(value) { value + 1 };
+            proof provider_claim for advance(entry) -> (out)
+                where (entry <= 100) ensures (out == core.old(entry) + 1) {}
+        %%end"#);
+        let source = r#"%%start
+            provider = namespace dep "main.w";
+            i16(i16,i16) select = fn(a,b) {
+                i16 first = provider.advance(a);
+                i16 second = provider.advance(b);
+                if (first < second) { first } else { second }
+            };
+            proof consumer_claim for select(x,y) -> (out)
+                where (x <= 8 && y <= 10) ensures (out <= 9) {}
+        %%end"#;
+        project.package("", layout, "dev", "[dependencies.dep]\npath=\"dep\"", source);
+        for flags in [&["--declared-package"][..], &["--declared-package", "--all-errors"]] {
+            fs::write(project.0.join("src/main.w"), source).unwrap();
+            assert_terminal(&project.run(flags), 0, b"", b"");
+            let refuted = source.replace("first < second", "first > second");
+            fs::write(project.0.join("src/main.w"), refuted).unwrap();
+            let failed = project.run(flags);
+            let diagnostic = String::from_utf8_lossy(&failed.stderr);
+            assert_eq!(failed.status.code(), Some(1), "{layout} {flags:?}: {diagnostic}");
+            assert_eq!(diagnostic.matches("proof obligation failed").count(), 1, "{diagnostic}");
+            assert!(diagnostic.contains("consumer_claim") && !diagnostic.contains("provider_claim"), "{diagnostic}");
+        }
+    }
+}

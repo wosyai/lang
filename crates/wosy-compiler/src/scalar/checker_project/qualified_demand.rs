@@ -464,9 +464,10 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
         let Some(consumer) = group(target) else { return Ok(None); };
         let Some((origins, conditional)) = scalar_return_origins(body, true) else { return Ok(None); };
         let caller = runtime.project.modules.get(target.0).ok_or(ProjectCheck::MissingRoot)?;
-        let [formal] = body.boundary.checker_parameter_bindings.as_deref().ok_or(ProjectCheck::Unsupported)? else {
+        let formals = body.boundary.checker_parameter_bindings.as_deref().ok_or(ProjectCheck::Unsupported)?;
+        if formals.is_empty() || formals.iter().zip(&body.boundary.parameters).any(|(_, input)| !is_integer_type(&input.ty)) {
             return Ok(None);
-        };
+        }
         let mut leaves = Vec::with_capacity(origins.len());
         for &(provider, position, origin, occurrence) in &origins {
             let owner = runtime.project.modules.get(provider.0).ok_or(ProjectCheck::MissingRoot)?;
@@ -497,9 +498,10 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
         let identity = IntegerAffineTransform::unit(false, BigInt::default());
         let mut any_active = false;
         for case in std::iter::once(first).chain(rest) {
-            let caller_domain = case.guard.integer_rectangle(body, &mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
-            let [caller_domain] = caller_domain.as_slice() else { return Err(ProjectCheck::Unsupported); };
-            if caller_domain.is_empty() { continue; }
+            let domains = case.guard.integer_rectangle(body, &mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
+            if domains.len() != formals.len() { return Err(ProjectCheck::Unsupported); }
+            if domains.iter().any(IntegerSet::is_empty) { continue; }
+            let formal_domains: HashMap<_, _> = formals.iter().zip(domains.into_iter().map(Rc::new)).collect();
             let mut outputs = HashMap::with_capacity(leaves.len());
             let mut returns = Vec::with_capacity(leaves.len());
             let consumed: HashSet<_> = leaves.iter().filter_map(|&(_, _, origin, ..)| {
@@ -511,8 +513,8 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                 let [(expression, argument)] = origin.arguments.as_slice() else { return Err(ProjectCheck::Unsupported); };
                 let supplied = match argument {
                     CheckerIntegerCallArgument::PlainName => match body.prepared_plain_name(*expression) {
-                        Some(PlainNameIdentity::Lexical(input)) if input == formal => Rc::new(caller_domain.clone()),
-                        Some(PlainNameIdentity::Lexical(input)) => Rc::clone(outputs.get(input).ok_or(ProjectCheck::Unsupported)?),
+                        Some(PlainNameIdentity::Lexical(input)) =>
+                            Rc::clone(formal_domains.get(input).or_else(|| outputs.get(input)).ok_or(ProjectCheck::Unsupported)?),
                         _ => return Err(ProjectCheck::Unsupported),
                     },
                     CheckerIntegerCallArgument::Literal(value) => Rc::new(IntegerSet::singleton(value)),
