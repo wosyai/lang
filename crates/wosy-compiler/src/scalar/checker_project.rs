@@ -49517,20 +49517,19 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
     }
 
     #[test]
-    fn proof_census_rejects_a_parsed_revision_outside_the_graph_order() {
+    fn proof_census_requires_the_exact_graph_revision_not_just_the_same_path() {
         let graph_source = source("src/main.w", "graph-revision");
-        let parsed_source = source("src/main.w", "other-revision");
-        let result = PreparedProofModule::prepare_project(
-            graph_source.clone(),
-            vec![ScalarProofModuleInput {
-                source: parsed_source,
-                text: "%%start\nu8() answer = fn { 42 };\n%%end".into(),
-                namespaces: Vec::new(),
-            }],
-            vec![graph_source],
-            inputs(),
+        let stale_source = source("src/main.w", "other-revision");
+        let module = |source| ScalarProofModuleInput {
+            source, text: "%%start\nu8() answer = fn { 42 };\n%%end".into(), namespaces: Vec::new(),
+        };
+        let prepare = |modules| PreparedProofModule::prepare_project(
+            graph_source.clone(), modules, vec![graph_source.clone()], inputs(),
         );
-        assert!(matches!(result, Err(ProjectCheck::RootSourceOutsideInitOrder)));
+        // The selected source is missing even though its logical path exists.
+        assert!(matches!(prepare(vec![module(stale_source.clone())]), Err(ProjectCheck::MissingRoot)));
+        assert!(matches!(prepare(vec![module(graph_source.clone()), module(stale_source)]), Err(ProjectCheck::AmbiguousRoot)));
+        assert!(prepare(vec![module(graph_source.clone())]).is_ok());
     }
 
     #[test]
