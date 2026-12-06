@@ -464,6 +464,18 @@ if __name__ == "__main__":
             saved.value + take_cell(&!item)
         """, None, TAKE_CELL),
     ])
+    # Distinguish both branch results: running only the true branch cannot
+    # establish that a copied callback keeps its original selection.
+    cases.append(("copied scalar callable keeps selection after reassignment", """
+        u8(u8) chosen = plus_one;
+        if (flag) { chosen = plus_three; };
+        u8(u8) saved = chosen;
+        chosen = plus_one;
+        saved(4) + chosen(1)
+    """, (9, 7), """
+        u8(u8) plus_one = fn(x) { x + 1 };
+        u8(u8) plus_three = fn(x) { x + 3 };
+    """))
     cases.extend(sibling_field_cases())
     results = [check(cli, target, *case) for target in ("host", "wasi") for case in cases]
     print(f"{sum(results)}/{len(results)} passed")
