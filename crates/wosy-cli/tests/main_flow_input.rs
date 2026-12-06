@@ -901,7 +901,34 @@ mod native_check_boundary {
             // installing a test provider in the ordinary executable.
             #[cfg(target_os = "linux")]
             {
-                use wosy_cli::embedded_check::{run_native_check_command, NativeCheckCommandOutcome};
+                use wosy_cli::embedded_check::{run_native_check_command, run_native_main_flow_all_errors, NativeCheckCommandOutcome};
+                use wosy_cli::local_build_daemon::SourceStoreCustody;
+
+                // A held project store rejects another invocation of that
+                // project without blocking access to a separate project.
+                let reserved = SourceStoreCustody::try_acquire(root).unwrap().unwrap();
+                let independent = project();
+                for file in ["main.w", "library.w"] {
+                    fs::copy(root.join(file), independent.0.join(file)).unwrap();
+                }
+                let limits = || ClientSourceLimits { nodes: 25_000, encoded_bytes: 16 << 20 };
+                let (mut blocked_out, mut blocked_err) = (Vec::new(), Vec::new());
+                let (mut free_out, mut free_err) = (Vec::new(), Vec::new());
+                let (blocked, available) = tokio::join!(
+                    run_native_main_flow_all_errors(
+                        Some("app".into()), "dev".into(), root, GraphCodec { stale_dependency: false },
+                        limits(), deadline().into(), &mut blocked_out, &mut blocked_err,
+                    ),
+                    run_native_main_flow_all_errors(
+                        Some("app".into()), "dev".into(), &independent.0, GraphCodec { stale_dependency: false },
+                        limits(), deadline().into(), &mut free_out, &mut free_err,
+                    ),
+                );
+                assert_eq!(blocked.unwrap_err().to_string(), "Check store is already reserved");
+                assert_eq!(available.unwrap(),
+                    NativeCheckCommandOutcome::Suspended { origin: MainFlowCheckOrigin::Derived });
+                assert!(blocked_out.is_empty() && blocked_err.is_empty() && free_out.is_empty() && free_err.is_empty());
+                drop(reserved);
                 for profile in ["dev", "wasm"] {
                     for expected in [
                         NativeCheckCommandOutcome::Suspended { origin: MainFlowCheckOrigin::Derived },
