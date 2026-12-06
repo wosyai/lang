@@ -144,6 +144,10 @@ impl ScalarTypingView<'_> {
                 .expect("typing source in phase environment"),
         }
     }
+    pub(super) fn module_scope(&self) -> &BTreeMap<String, ScalarType> {
+        &self.environment.modules[self.ordinal].scope
+    }
+
     pub(super) fn generics(&self, name: &str) -> Option<&[ScalarGenericParameter]> {
         self.environment.modules[self.ordinal]
             .callables

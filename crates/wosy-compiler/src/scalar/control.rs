@@ -62,6 +62,11 @@ impl GuardedAllocationBinding {
     }
 }
 
+pub(super) struct LocalValueBorrow {
+    pub(super) point: super::CfgPointId,
+    pub(super) includes_fields: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct CallablePointFacts {
     pub(super) local_borrow: Option<Box<super::reference::local_borrow::Sealed>>,
@@ -139,7 +144,7 @@ pub(crate) struct CallablePointFacts {
     pub(super) private_runtime_formal_whole_row_stores: HashSet<super::CfgPointId>,
     pub(super) private_runtime_formal_copy_stores: HashMap<super::CfgPointId, (OccurrenceOrdinal, ScalarStructFieldId)>,
     pub(super) private_runtime_formal_copy_borrows: Vec<PrivateCopyFieldBorrow>,
-    pub(super) local_value_borrows: Vec<super::CfgPointId>,
+    pub(super) local_value_borrows: Vec<LocalValueBorrow>,
     pub(super) checked_pointee_reads: Vec<super::CfgPointId>,
     pub(super) joined_reborrow_descendants: Vec<super::CfgPointId>,
     pub(super) joined_shared_aliases: Vec<(super::CfgPointId, super::CfgPointId)>,

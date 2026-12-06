@@ -5749,6 +5749,25 @@ fn is_direct_fixed_array_element(
     !is_const_binding_name(name) && matches!(scope.get(name), Some(ScalarType::Array { .. }))
 }
 
+fn is_local_struct_field_assignment<'a>(
+    place: &ScalarPlace,
+    ty: &ScalarType,
+    scope: &BTreeMap<String, ScalarType>,
+    globals: &BTreeMap<String, ScalarType>,
+    lookup: impl Fn(&ScalarStructId) -> Option<&'a ScalarStruct>,
+) -> bool {
+    if !matches!(ty, ScalarType::Struct(_)) || !matches!(place, ScalarPlace::Field { .. }) {
+        return false;
+    }
+    let mut root = place;
+    while let ScalarPlace::Field { base, .. } = root {
+        root = base;
+    }
+    let ScalarPlace::Name { name, .. } = root else { return false };
+    !is_const_binding_name(name) && !globals.contains_key(name)
+        && scope.get(name).is_some_and(|ty| super::reference::aggregate::ordinary_inline_row(ty, &lookup))
+}
+
 fn writable_place_type(
     place: &ScalarPlace,
     target_span: ByteSpan,
@@ -5775,6 +5794,11 @@ fn writable_place_type(
         return ScalarType::Error;
     }
     let ty = writable_path_type(place, scope, program, diagnostics, overloads, inference);
+    if is_local_struct_field_assignment(place, &ty, scope, overloads.module_scope(), |id| {
+        program.structs.iter().find(|row| row.id == *id)
+    }) {
+        return ty;
+    }
     if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. })
         && !(is_direct_fixed_array_element(place, scope)
             && copy_policy(&ty, program.structs, program.enums, &BTreeSet::new())
@@ -5827,6 +5851,12 @@ fn writable_place_type_in_module(
         overloads,
         inference,
     );
+    if is_local_struct_field_assignment(place, &ty, scope, module.members, |id| {
+        modules.iter().find(|owner| owner.source == &id.source)
+            .and_then(|owner| owner.structs.iter().find(|row| row.id == *id))
+    }) {
+        return ty;
+    }
     if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. }) {
         let fixed = is_direct_fixed_array_element(place, scope);
         let nominated = matches!(ty, ScalarType::Struct(_))

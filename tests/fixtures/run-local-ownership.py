@@ -328,6 +328,12 @@ def check(cli, target, name, body, expected, declarations=""):
         project = Path(tmp)
         shutil.copyfile(PROJECT / "wosy.toml", project / "wosy.toml")
         shutil.copytree(PROJECT / "scripts", project / "scripts")
+        if expected is None:
+            # A negative case must stop before the native or WASI builder runs.
+            for builder in ("build-native", "build-wasm"):
+                (project / "scripts" / builder).write_text(
+                    'raise SystemExit("unexpected artifact builder invocation")\n'
+                )
         (project / "src").mkdir()
         source = f"%%start\n{TYPES}{declarations}\nu8(bool) inspect = fn(flag) {{\nflag;\n{body}\n}};\n"
         if expected is None:
@@ -339,7 +345,9 @@ def check(cli, target, name, body, expected, declarations=""):
         build = subprocess.run([cli, "build", target], cwd=project, text=True, capture_output=True)
         if expected is None:
             ok = (build.returncode == 1 and "B0003" in build.stderr
-                  and "origin of conflicting place or loan" in build.stderr)
+                  and "origin of conflicting place or loan" in build.stderr
+                  and "unexpected artifact builder invocation" not in build.stderr
+                  and not any(p.is_file() for p in (project / ".wosy/artifacts").rglob("*")))
             for line_number, line in enumerate(source.splitlines(), 1):
                 if "# conflict" in line:
                     column = line.index("&") + 1
