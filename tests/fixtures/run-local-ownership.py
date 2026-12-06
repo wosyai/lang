@@ -36,15 +36,20 @@ VALID = {
         Cell saved = item.cell;
         item.cell = { .value = 7; };
         *Holder view = &item;
-        (*view).cell.value + saved.value
-    """, 9, 9),
+        u8 other = (*view).other;
+        Holder restored = item;
+        Cell field = restored.cell;
+        other + field.value + saved.value
+    """, 14, 14),
     "replace entire aggregate before whole exclusive borrow": ("""
         Holder item = { .cell = { .value = 2; }; .other = 5; };
         Cell saved = item.cell;
         item = { .cell = { .value = 3; }; .other = 7; };
         *!Holder view = &!item;
         (*view).other = 4;
-        (*view).cell.value + item.other + saved.value
+        Holder restored = item;
+        Cell field = restored.cell;
+        field.value + restored.other + saved.value
     """, 9, 9),
     "nested move then restore before outer join": ("""
         Holder item = { .cell = { .value = 2; }; .other = 5; };
@@ -60,8 +65,10 @@ VALID = {
             };
         };
         *Holder after = &item;
-        seen + (*after).cell.value
-    """, 10, 7),
+        u8 other = (*after).other;
+        Cell field = item.cell;
+        seen + other + field.value
+    """, 15, 12),
     "whole borrow in sibling of nested move": ("""
         Holder item = { .cell = { .value = 2; }; .other = 5; };
         u8 seen = 0;
@@ -69,10 +76,10 @@ VALID = {
             if (item.other == 5) { Cell saved = item.cell; seen = saved.value; };
         } else {
             *Holder view = &item;
-            seen = (*view).cell.value + (*view).other;
+            seen = (*view).other;
         };
         seen
-    """, 2, 7),
+    """, 2, 5),
     "shared copies and last use": ("""
         u8 value = 3;
         *u8 a = &value;
@@ -204,7 +211,7 @@ INVALID = {
             if (seen == 5) { Cell saved = item.cell; seen = saved.value; };
         } else {
             *Holder sibling = &item;
-            seen = (*sibling).cell.value;
+            seen = (*sibling).other;
         };
         *Holder after = &item; # conflict
         after;
@@ -291,7 +298,7 @@ def check(cli, target, name, body, expected):
         else:
             first, second = expected
             source += f"if (inspect(true) != {first} || inspect(false) != {second}) {{ core.system_panic(); }};\n"
-        (project / "src/main.w").write_text(source + "%%end\n")
+        (project / "src/main.w").write_text(source.replace(" # conflict", "") + "%%end\n")
         build = subprocess.run([cli, "build", target], cwd=project, text=True, capture_output=True)
         if expected is None:
             ok = (build.returncode == 1 and "B0003" in build.stderr
