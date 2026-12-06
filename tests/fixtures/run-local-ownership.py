@@ -501,6 +501,18 @@ if __name__ == "__main__":
             };
         """),
     ])
+    cases.append(("read old and restored fields through separate calls", """
+        Holder item = { .cell = { .value = 2; }; .other = 5; };
+        Cell saved = item.cell;
+        if (flag) { item.cell = { .value = 7; }; }
+        else { item.cell = { .value = 11; }; };
+        u8 before = peek(&saved);
+        u8 after = peek(&item.cell);
+        Holder transferred = item;
+        before + after + transferred.other
+    """, (14, 18), """
+        u8(*Cell) peek = fn(cell) { (*cell).value };
+    """))
     cases.extend(sibling_field_cases())
     results = [check(cli, target, *case) for target in ("host", "wasi") for case in cases]
     print(f"{sum(results)}/{len(results)} passed")
