@@ -1995,7 +1995,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                         Some(NamedPlaceRootIdentity::ModuleValue(declaration)) => module_binding(declaration),
                                         _ => self.named_place_binding(name, *name_span, root.ordinal)?,
                                     },
-                                    NamedPlaceRootFacts::Raw => self.named_place_binding(name, *name_span, root.ordinal)?,
+                                    NamedPlaceRootFacts::Raw => match self.call_sites.structure.raw_module_places.get(&root.ordinal) {
+                                        Some(declaration) => module_binding(declaration),
+                                        None => self.named_place_binding(name, *name_span, root.ordinal)?,
+                                    },
                                 };
                                 (
                                     binding.clone(),
@@ -3089,7 +3092,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 },
                 NamedPlaceRootFacts::Raw => match self.names.get(name) {
                     Some(binding) => Some(binding.clone()),
-                    None if self.module_names.contains(name) => None,
+                    None if self.module_names.contains(name) => self.call_sites.structure.raw_module_places.get(&root.ordinal).map(module_binding),
                     None => return Err(missing_root()),
                 },
             };
@@ -3466,7 +3469,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 ReferenceAssignmentDestination::RawName => {
                                     match self.names.get(name) {
                                         Some(binding) => Some((binding.clone(), None)),
-                                        None if self.module_names.contains(name) => None,
+                                        None if self.module_names.contains(name) => {
+                                            self.call_sites.structure.raw_module_places.get(&slot.destination)
+                                                .filter(|_| !matches!(value, ReferenceValue::Checked(_)))
+                                                .map(|declaration| (module_binding(declaration), None))
+                                        }
                                         None => Some((
                                             ReferenceBindingId {
                                                 source: self.source.clone(),
@@ -6136,6 +6143,7 @@ pub(super) struct OccurrenceStructure {
     pub(super) checked_types: CheckedOccurrenceTypes,
     pub(super) literal_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
     pub(super) value_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
+    raw_module_places: HashMap<OccurrenceOrdinal, SourceSpan>,
     pub(super) module_storage_uses: HashMap<SourceSpan, Vec<(OccurrenceOrdinal, ModuleStorageRole)>>,
     pub(super) module_storage_installs: BTreeMap<usize, ModuleStorageInstall>,
     pub(super) initializer_static_utf8: HashSet<OccurrenceOrdinal>,
@@ -6156,6 +6164,7 @@ impl OccurrenceStructure {
             checked_types: CheckedOccurrenceTypes::default(),
             literal_fields: HashMap::new(),
             value_fields: HashMap::new(),
+            raw_module_places: HashMap::new(),
             module_storage_uses: HashMap::new(),
             module_storage_installs: BTreeMap::new(),
             initializer_static_utf8: HashSet::new(),
@@ -7500,6 +7509,11 @@ impl StructuralWalker<'_, '_> {
                     };
                     if let Some((source, declarations, callable)) = context {
                         if names.get(name).is_none_or(|binding| callable && binding.introduced_by_assignment) {
+                            if matches!(self.named_place_roots, NamedPlaceRootFacts::Raw) {
+                                if let Some((declaration, _)) = declarations.binding(source, name) {
+                                    self.structure.raw_module_places.insert(ordinal, SourceSpan::new(source.clone(), declaration));
+                                }
+                            }
                             Self::storage_use(&mut self.structure, declarations, source, name, ordinal, storage_role);
                         }
                     }

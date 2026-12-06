@@ -148,11 +148,10 @@ fn prepared_projected_assignment_roots_are_authoritative_on_both_routes_and_layo
                                 rename_destination_root(&mut target.place, spelling);
                                 mutations += 1;
                             }
-                            CfgPointKind::Evaluate(ScalarExpression::Name { name, span })
-                                if item == 2 && *span == root_span =>
-                            {
+                            CfgPointKind::Assign { target, .. } if item == 2 => {
                                 assert_eq!(point.source_span.range, destination.target_span);
-                                *name = spelling.to_owned();
+                                assert_eq!(target.binding, module_binding(&SourceSpan::new(source.clone(), global.name_span)));
+                                rename_destination_root(&mut target.place, spelling);
                                 mutations += 1;
                             }
                             _ => {}

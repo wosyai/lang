@@ -157,15 +157,11 @@ fn prepared_direct_destinations_select_installs_on_both_routes_and_layouts() {
                         })
                         .expect("retained install event");
                     match &mut point.kind {
-                        CfgPointKind::Assign { target, .. } if index != 2 => {
+                        CfgPointKind::Assign { target, .. } => {
+                            assert_eq!(target.binding.kind == ReferenceBindingKind::ModuleStorage, index == 2);
                             let ScalarPlace::Name { name, .. } = &mut target.place else {
                                 panic!("named place")
                             };
-                            *name = spelling.to_owned();
-                        }
-                        CfgPointKind::Evaluate(ScalarExpression::Name { name, .. })
-                            if index == 2 =>
-                        {
                             *name = spelling.to_owned();
                         }
                         _ => panic!("expected assignment classification"),
