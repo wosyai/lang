@@ -994,10 +994,15 @@ impl<'a> ReferenceFlowBuilder<'a> {
         }
         self.cfg.points[then_arm.end.0].successors.push(join);
         self.cfg.points[else_arm.end.0].successors.push(join);
-        Ok(if joined_value {
-            ReferenceValue::Uncomputed
-        } else {
-            ReferenceValue::Other
+        // Each branch already names its concrete storage origins. Keep those
+        // alternatives when this expression is itself the tail of another
+        // branch. The CFG still selects the actual producer on each edge.
+        Ok(match (then_arm.result.scalar, else_arm.result.scalar) {
+            (Some(ReferenceValue::Checked(left)), Some(ReferenceValue::Checked(right))) => {
+                ReferenceValue::Checked(left.union(&right).copied().collect())
+            }
+            (Some(_), Some(_)) => ReferenceValue::Uncomputed,
+            _ => ReferenceValue::Other,
         })
     }
 
