@@ -6182,6 +6182,20 @@ fn emits_ordered_multi_output_aggregate_returns_calls_and_receivers() {
 }
 
 #[test]
+fn forwards_ordered_scalar_call_in_conditional_arm() {
+    let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    let parsed = parse_source(source, "%%start\n(i32, f64)() pair = fn { 17, 2.5 };\n(i32, f64)(bool) choose = fn(flag) { if (flag) { pair() } else { 42, 3.5 } };\n%%end".into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let checked = derive_scalar_program_with_layout(&parsed.result, layout);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let llvm = emit_scalar_llvm(&checked).expect("scalar aggregate call").to_text();
+        assert_eq!(llvm.matches("call { i32, double } @pair").count(), 1, "{llvm}");
+        assert!(llvm.contains("ret { i32, double }"), "{llvm}");
+    }
+}
+
+#[test]
 fn emits_canonical_tail_conditionals_in_both_routes_and_targets() {
     let source = SourceIdentity::new(
         "project".into(),

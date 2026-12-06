@@ -661,7 +661,7 @@ impl TailConditionalTyping<'_> {
         diagnostics: &mut Vec<super::Diagnostic>,
         overloads: &ScalarTypingView<'_>,
         inference: &mut ScalarInferenceBuilder<'_>,
-    ) {
+    ) -> Vec<ScalarType> {
         let preliminary_outputs = match self {
             Self::Program(program) => call_output_sequence(expression, scope, program, overloads),
             Self::Module { module, modules } => {
@@ -703,10 +703,10 @@ impl TailConditionalTyping<'_> {
             Some(actual) => actual,
             None => {
                 if is_error_type(&actual) || diagnostics.len() != diagnostics_before_call {
-                    return;
+                    return vec![ScalarType::Error; outputs.outputs.len()];
                 }
                 let Some(checked) = inference.checked_non_core_call_outputs(expression) else {
-                    return;
+                    return vec![ScalarType::Error; outputs.outputs.len()];
                 };
                 checked
             }
@@ -728,6 +728,7 @@ impl TailConditionalTyping<'_> {
                 }
             }
         }
+        actual_outputs.outputs.iter().map(|output| output.ty.clone()).collect()
     }
 
     pub(super) fn validate_secondary_binding_initializers(
@@ -1128,6 +1129,22 @@ fn conditional_arm_types(
             overloads,
             inference,
         );
+    }
+    if expected.len() > 1 && block.final_output_values.len() == 1 {
+        let (expression, value) = block.final_expressions().next().expect("single final expression");
+        if matches!(expression, ScalarExpression::Call { .. }) {
+            return typing.validate_sole_final_call(
+                expression,
+                value.span,
+                &ScalarOutputSequence { outputs: expected.to_vec(), span: block.span },
+                &scope.types,
+                &scope.names,
+                &scope.folded_names,
+                diagnostics,
+                overloads,
+                inference,
+            );
+        }
     }
     if block.final_output_values.len() != expected.len() {
         diagnostics.push(
