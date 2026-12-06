@@ -2766,8 +2766,8 @@ fn official_provider_three_processes() {
     for profile in ["dev", "wasm"] {
         let scratch = project();
         let root = &scratch.0;
-        let main = "%%start\nlib = namespace app \"library.w\";\ni8 selected = lib.choose(7);\n%%end\n";
-        let leaf = |gate| format!("%%start\ni8(i8) choose = fn(entry) {{\ncore.require(entry == {gate}, {{ .stdout = \"changed\"; .stderr = \"\"; .code = 19; .files = []; }});\nentry\n}};\n%%end\n");
+        let main = "%%start\nlib = namespace app \"library.w\";\nlib.check_value(7);\n%%end\n";
+        let leaf = |gate| format!("%%start\nunit(i8) check_value = fn(entry) {{\ncore.require(entry == {gate}, {{ .stdout = \"changed\"; .stderr = \"\"; .code = 19; .files = []; }});\n}};\n%%end\n");
         fs::write(root.join("main.w"), main).unwrap();
         fs::write(root.join("library.w"), leaf(7)).unwrap();
         let mut processes = std::collections::BTreeSet::new();
