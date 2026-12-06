@@ -11012,16 +11012,9 @@ fn scalar_return_origins(
         if input.ty != result.ty { return None; }
         let allowed = |binding: &ReferenceBindingId| binding == formal
             || origins.iter().any(|(_, _, origin, _)| binding == &origin.binding);
-        // A lexical tail may select any authenticated earlier import or
-        // the original parameter. The remaining calls still run in their
-        // written order and retain their separate proof obligations.
-        if matches!(calls.prepared_plain_name(final_output.expression),
-            Some(super::reference::PlainNameIdentity::Lexical(binding)) if allowed(binding))
-        {
-            return Some((origins, true));
-        }
-        let ConditionalRegion::Value { condition, then_block, else_block, .. } =
-            calls.conditionals.get(&final_output.expression)? else { return None; };
+        // All nested tails select authenticated imports or the original
+        // parameter. Branch nodes are typed occurrences in the same frame;
+        // calls still run in written order before the tail is selected.
         let allowed_type = |binding: &ReferenceBindingId, ty: &ScalarType| {
             (binding == formal && ty == &input.ty)
                 || origins.iter().any(|(_, _, origin, _)| {
@@ -11031,27 +11024,31 @@ fn scalar_return_origins(
                         })
                 })
         };
-        let valid_condition = if let Some(predicate) = structure.checker_ordinary_booleans.get(condition) {
-            qualified_demand::qualified_boolean_condition(predicate, &allowed_type).is_some()
-        } else if let Some(comparison) = structure.checker_ordinary_integer_comparisons.get(condition) {
-            !comparison.contextual && comparison.operands.iter().all(|operand| allowed_type(operand, &comparison.ty))
-        } else {
-            matches!(structure.checker_branches.get(condition), Some(CheckerPredicate::Integer(predicate))
-                if allowed_type(&predicate.binding, &predicate.ty))
-        };
-        if !valid_condition || then_block == else_block || *then_block == structure.root || *else_block == structure.root
-        {
-            return None;
-        }
-        for arm in [then_block, else_block] {
-            let region = structure.blocks.get(arm.0)?;
-            let [BlockItem { kind: BlockItemKind::FinalOutput(slot), .. }] = region.items.as_slice() else { return None; };
-            if region.unsafe_context || slot.output != 0
-                || structure.checked_types.expressions.get(&slot.expression)? != &result.ty
-                || !matches!(calls.prepared_plain_name(slot.expression),
-                    Some(super::reference::PlainNameIdentity::Lexical(binding)) if allowed(binding))
+        let mut blocks = HashSet::from([structure.root]);
+        let mut pending = vec![final_output.expression];
+        while let Some(expression) = pending.pop() {
+            if structure.checked_types.expressions.get(&expression)? != &result.ty { return None; }
+            if matches!(calls.prepared_plain_name(expression),
+                Some(super::reference::PlainNameIdentity::Lexical(binding)) if allowed(binding))
             {
-                return None;
+                continue;
+            }
+            let ConditionalRegion::Value { condition, then_block, else_block, .. } =
+                calls.conditionals.get(&expression)? else { return None; };
+            let valid_condition = if let Some(predicate) = structure.checker_ordinary_booleans.get(condition) {
+                qualified_demand::qualified_boolean_condition(predicate, &allowed_type).is_some()
+            } else if let Some(comparison) = structure.checker_ordinary_integer_comparisons.get(condition) {
+                !comparison.contextual && comparison.operands.iter().all(|operand| allowed_type(operand, &comparison.ty))
+            } else {
+                matches!(structure.checker_branches.get(condition), Some(CheckerPredicate::Integer(predicate))
+                    if allowed_type(&predicate.binding, &predicate.ty))
+            };
+            if !valid_condition { return None; }
+            for arm in [else_block, then_block] {
+                let region = structure.blocks.get(arm.0)?;
+                let [BlockItem { kind: BlockItemKind::FinalOutput(slot), .. }] = region.items.as_slice() else { return None; };
+                if region.unsafe_context || slot.output != 0 || !blocks.insert(*arm) { return None; }
+                pending.push(slot.expression);
             }
         }
         return Some((origins, true));

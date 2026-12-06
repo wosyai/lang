@@ -7192,7 +7192,9 @@ fn imported_symbolic_calls_partition_by_their_actual_joint_result() {
             i16(i16) select = fn(value) {
                 i16 earlier = provider.advance(value);
                 i16 later = provider.advance(earlier);
-                if (earlier < later && value < later) { earlier } else { later }
+                if (earlier < later && value < later) {
+                    if (earlier > value) { earlier } else { later }
+                } else { later }
             };
             proof consumer_claim for select(entry) -> (out)
                 where (entry <= 98) ensures (out <= 99) {}
@@ -7201,13 +7203,15 @@ fn imported_symbolic_calls_partition_by_their_actual_joint_result() {
         for flags in [&["--declared-package"][..], &["--declared-package", "--all-errors"]] {
             fs::write(project.0.join("src/main.w"), source).unwrap();
             assert_terminal(&project.run(flags), 0, b"", b"");
-            let refuted = source.replace("earlier < later", "earlier > later");
-            fs::write(project.0.join("src/main.w"), refuted).unwrap();
-            let failed = project.run(flags);
-            let diagnostic = String::from_utf8_lossy(&failed.stderr);
-            assert_eq!(failed.status.code(), Some(1), "{layout} {flags:?}: {diagnostic}");
-            assert_eq!(diagnostic.matches("proof obligation failed").count(), 1, "{diagnostic}");
-            assert!(diagnostic.contains("consumer_claim") && !diagnostic.contains("provider_claim"), "{diagnostic}");
+            for (valid, reversed) in [("earlier < later", "earlier > later"), ("earlier > value", "earlier < value")] {
+                let refuted = source.replace(valid, reversed);
+                fs::write(project.0.join("src/main.w"), refuted).unwrap();
+                let failed = project.run(flags);
+                let diagnostic = String::from_utf8_lossy(&failed.stderr);
+                assert_eq!(failed.status.code(), Some(1), "{layout} {flags:?}: {diagnostic}");
+                assert_eq!(diagnostic.matches("proof obligation failed").count(), 1, "{diagnostic}");
+                assert!(diagnostic.contains("consumer_claim") && !diagnostic.contains("provider_claim"), "{diagnostic}");
+            }
         }
     }
 }
