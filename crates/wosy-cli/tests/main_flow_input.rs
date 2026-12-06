@@ -2805,6 +2805,28 @@ fn official_provider_three_processes() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "requires the exact official Dev3 provider binary"]
+fn official_provider_rejects_wrong_image_pin() {
+    let path = std::env::var_os("WOSY_OFFICIAL_CHECK_PROVIDER").unwrap();
+    let root = project();
+    let main = "%%start\nlib = namespace app \"library.w\";\n%%end\n";
+    let leaf = "%%start\ncore.require(false, { .stdout = \"unbound-result\"; .stderr = \"\"; .code = 19; .files = []; });\n%%end\n";
+    fs::write(root.0.join("main.w"), main).unwrap();
+    fs::write(root.0.join("library.w"), leaf).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "official_provider_child", "--nocapture"])
+        .env("WOSY_CHECK_OWNER_ROOT", &root.0)
+        .env("WOSY_CHECK_OWNER_PROFILE", "dev")
+        .env("WOSY_OFFICIAL_CHECK_PROVIDER", path)
+        .env("WOSY_OFFICIAL_CHECK_PROVIDER_BLAKE3", "0".repeat(64))
+        .output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Check provider image differs from the pin"), "{output:?}");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("unbound-result"), "{output:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 #[ignore = "called by official_provider_three_processes"]
 fn official_provider_child() {
     use wosy_cli::embedded_check::pinned_provider::run_pinned_main_flow_provider;
