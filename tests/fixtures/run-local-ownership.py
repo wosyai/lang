@@ -515,6 +515,42 @@ if __name__ == "__main__":
     """))
     cases.extend(sibling_field_cases())
     cases.extend([
+        ("joined sibling loan is consumed by a read-only call", """
+            Pair pair = { .left = 2; .right = 3; };
+            *u8 active = null;
+            if (flag) { active = &pair.left; } else { active = &pair.right; };
+            u8 selected = amount(active);
+            pair.left = 7;
+            pair.right = 11;
+            selected + pair.left + pair.right
+        """, (20, 21), """
+            u8(*u8) amount = fn(reader) { *reader };
+        """),
+        ("both branch assignments kill a loan before a read-only call", """
+            u8 prior = 3;
+            u8 left = 5;
+            u8 right = 9;
+            *u8 active = &prior;
+            if (flag) { active = &left; } else { active = &right; };
+            prior = 11;
+            amount(active) + prior
+        """, (16, 20), """
+            u8(*u8) amount = fn(reader) { *reader };
+        """),
+        ("disjoint sibling loans can be passed together", """
+            Pair pair = { .left = 2; .right = 3; };
+            *u8 reader = &pair.left;
+            *!u8 writer = &!pair.right;
+            u8 first = update(reader, writer);
+            first + *reader
+        """, (11, 11), """
+            u8(*u8, *!u8) update = fn(reader, writer) {
+                *writer = 7;
+                *reader + *writer
+            };
+        """),
+    ])
+    cases.extend([
         ("shared and exclusive loans of distinct constant array places", """
             u8[2] slots = [2, 3];
             *u8 reader = &slots[0];
