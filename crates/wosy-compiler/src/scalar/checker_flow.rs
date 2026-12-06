@@ -5529,6 +5529,84 @@ fn covers_pair_inputs(pair: &ProjectedIntegerPair, full: [&IntegerSet; 2], ancho
     (in_domain == 0).then_some(true)
 }
 
+// Prove that exact rectangular return lanes cover the original independent
+// argument product. Keep a stack of uncovered products, not scalar samples.
+// A rectangle subtraction produces disjoint slabs distinguished by the first
+// axis outside that rectangle; the intersection itself is covered.
+#[cfg(feature = "internal-checker")]
+pub(super) fn covers_independent_integer_product(
+    full: &[Rc<IntegerSet>], pieces: &[Vec<Rc<IntegerSet>>], work: &mut usize,
+) -> Option<bool> {
+    if full.is_empty() || full.iter().any(|cell| cell.is_empty()) { return None; }
+    let mut missing = vec![full.to_vec()];
+    for patch in pieces {
+        if patch.len() != full.len() { return None; }
+        let mut complement = Vec::with_capacity(patch.len());
+        for (cell, domain) in patch.iter().zip(full) {
+            charge_call_work(work, cell.interval_count().saturating_add(domain.interval_count()).saturating_add(1))?;
+            if cell.is_empty() || !cell.is_subset_of(domain) { return None; }
+            let (first, last) = domain.extremes()?;
+            let mut gaps = Vec::new();
+            let mut next = first.clone();
+            for (lo, hi) in cell.intervals() {
+                if &next < lo { gaps.push(IntegerSet::closed_interval(next, lo - 1u8)?); }
+                next = hi + 1u8;
+            }
+            if &next <= last { gaps.push(IntegerSet::closed_interval(next, last.clone())?); }
+            complement.push(IntegerSet::union(gaps.iter()));
+        }
+        let mut next = Vec::new();
+        for mut rectangle in missing {
+            let mut kept = Vec::with_capacity(full.len());
+            for (original, covered) in rectangle.iter().zip(patch) {
+                charge_call_work(work, original.interval_count().saturating_add(covered.interval_count()).saturating_add(1))?;
+                match original.intersection(covered) {
+                    IntegerIntersection::Empty => break,
+                    IntegerIntersection::Unchanged => kept.push(Rc::clone(original)),
+                    IntegerIntersection::Changed(common) => kept.push(Rc::new(common)),
+                }
+            }
+            if kept.len() != full.len() { next.push(rectangle); continue; }
+            for (axis, (common, outside)) in kept.into_iter().zip(&complement).enumerate() {
+                charge_call_work(work, rectangle[axis].interval_count().saturating_add(outside.interval_count()).saturating_add(1))?;
+                let remaining = match rectangle[axis].intersection(outside) {
+                    IntegerIntersection::Empty => None,
+                    IntegerIntersection::Unchanged => return None,
+                    IntegerIntersection::Changed(remaining) => Some(Rc::new(remaining)),
+                };
+                if let Some(remaining) = remaining {
+                    charge_call_work(work, rectangle.len())?;
+                    let mut slab = rectangle.clone();
+                    slab[axis] = remaining;
+                    next.push(slab);
+                }
+                rectangle[axis] = common;
+            }
+        }
+        missing = next;
+    }
+    Some(missing.is_empty())
+}
+
+#[cfg(all(test, feature = "internal-checker"))]
+#[test]
+fn independent_integer_product_coverage_never_confuses_projection_with_joint_coverage() {
+    let zero = Rc::new(IntegerSet::singleton(&BigInt::from(0u8)));
+    let one = Rc::new(IntegerSet::singleton(&BigInt::from(1u8)));
+    let both = Rc::new(IntegerSet::union([zero.as_ref(), one.as_ref()]));
+    let full = vec![Rc::clone(&both); 3];
+    let diagonal = vec![vec![Rc::clone(&zero); 3], vec![Rc::clone(&one); 3]];
+    assert_eq!(covers_independent_integer_product(&full, &diagonal, &mut 0), Some(false));
+    let slices = vec![
+        vec![Rc::clone(&zero), Rc::clone(&both), Rc::clone(&both)],
+        vec![Rc::clone(&one), Rc::clone(&zero), Rc::clone(&both)],
+        vec![Rc::clone(&one), Rc::clone(&one), Rc::clone(&zero)],
+        vec![Rc::clone(&one), Rc::clone(&one), Rc::clone(&one)],
+    ];
+    assert_eq!(covers_independent_integer_product(&full, &slices[..3], &mut 0), Some(false));
+    assert_eq!(covers_independent_integer_product(&full, &slices, &mut 0), Some(true));
+}
+
 #[cfg(feature = "internal-checker")]
 pub(super) fn covers_all_named_mixed_pair_inputs(
     returned: &ActualCallResult, bool_axis: usize, full_integer: &IntegerSet, work: &mut usize,
