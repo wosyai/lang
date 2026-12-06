@@ -162,3 +162,81 @@ impl ProductReceipt {
         Some(IntegerInputs(out))
     }
 }
+
+/// All intermediate result expressions refer to the unchanged caller entry
+/// coordinates. This avoids conflating two independent affine provenance groups.
+pub(in super::super) struct ProductComposition {
+    entry: Vec<Rc<IntegerSet>>,
+    lanes: Vec<(Vec<Rc<IntegerSet>>, Vec<IntegerPairPartitionOutput>)>,
+}
+pub(in super::super) enum ArgumentSource<'a> { Slot(usize), Literal(&'a BigInt) }
+impl ProductComposition {
+    pub(in super::super) fn new(entry: Vec<Rc<IntegerSet>>) -> Self {
+        Self { lanes: vec![(entry.clone(),(0..entry.len()).map(IntegerPairPartitionOutput::InputAlias).collect())],entry }
+    }
+    pub(in super::super) fn invoke(&mut self, call: &ActualCallResult, args: &[ArgumentSource<'_>], work: &mut usize) -> Option<()> {
+        let mut next=Vec::new();
+        let mut visit=|inputs:&[Rc<IntegerSet>], output:&IntegerPairPartitionOutput| -> Option<()> {
+            if inputs.len()!=args.len() {return None;}
+            'lanes: for (before, bindings) in &self.lanes {
+                let mut domains=before.clone();
+                let source=|arg:&ArgumentSource<'_>| -> Option<IntegerPairPartitionOutput> { Some(match arg {
+                    ArgumentSource::Literal(n)=>IntegerPairPartitionOutput::Singleton(Rc::new(IntegerSet::singleton(n))),
+                    ArgumentSource::Slot(slot)=>bindings.get(*slot)?.clone(),
+                })};
+                for (arg,wanted) in args.iter().zip(inputs) {
+                    let (axis,preimage)=match source(arg)? {
+                        IntegerPairPartitionOutput::Singleton(n)=>{ if !wanted.contains(n.singleton_value()?) {continue 'lanes;} continue; }
+                        IntegerPairPartitionOutput::InputAlias(i)=>(i,Rc::clone(wanted)),
+                        IntegerPairPartitionOutput::InputAffine(i,t)=>(i,Rc::new(t.apply(wanted,true))),
+                    };
+                    let current=domains.get_mut(axis)?;
+                    charge_call_work(work,current.interval_count().saturating_add(preimage.interval_count()))?;
+                    match current.intersection(&preimage) {
+                        IntegerIntersection::Empty => continue 'lanes,
+                        IntegerIntersection::Changed(v) => *current=Rc::new(v),
+                        IntegerIntersection::Unchanged => (),
+                    }
+                }
+                let out=match output {
+                    IntegerPairPartitionOutput::Singleton(_) => output.clone(),
+                    IntegerPairPartitionOutput::InputAlias(i) => source(args.get(*i)?)?,
+                    IntegerPairPartitionOutput::InputAffine(i,t) => match source(args.get(*i)?)? {
+                        IntegerPairPartitionOutput::Singleton(v) => IntegerPairPartitionOutput::Singleton(
+                            Rc::new(IntegerSet::singleton(&t.apply_point(v.singleton_value()?)))),
+                        IntegerPairPartitionOutput::InputAlias(axis) => IntegerPairPartitionOutput::InputAffine(axis,Rc::clone(t)),
+                        IntegerPairPartitionOutput::InputAffine(axis,inner) => {
+                            let combined=t.compose(&inner);
+                            if combined.identity_everywhere(){ IntegerPairPartitionOutput::InputAlias(axis) }
+                            else {IntegerPairPartitionOutput::InputAffine(axis,Rc::new(combined))}
+                        }
+                    }
+                };
+                let mut outputs=bindings.clone();outputs.push(out);
+                next.push((domains,outputs));
+            }
+            Some(())
+        };
+        match call {
+            ActualCallResult::Product(product) => for p in &product.pieces {visit(&p.inputs,&p.output)?},
+            ActualCallResult::PartitionedIntegerPair(pair) if pair.caller_axes == [0,1] =>
+                for p in &pair.pieces {if p.anchor!=0{return None;} visit(&p.inputs,&p.output)?;},
+            ActualCallResult::PartitionedInteger(pieces) => for p in pieces {
+                let output=match &p.output {
+                    IntegerPartitionOutput::Singleton(v)=>IntegerPairPartitionOutput::Singleton(Rc::clone(v)),
+                    IntegerPartitionOutput::InputAlias=>IntegerPairPartitionOutput::InputAlias(0),
+                    IntegerPartitionOutput::InputAffine(t)=>IntegerPairPartitionOutput::InputAffine(0,Rc::clone(t)),
+                };
+                visit(std::slice::from_ref(&p.input),&output)?;
+            }
+            _=>return None,
+        }
+        self.lanes=next; Some(())
+    }
+    pub(in super::super) fn finish(self, span: super::super::ByteSpan, work: &mut usize)->Option<ProductReceipt> {
+        let product=ProductReceipt {entry:self.entry, pieces:self.lanes.into_iter().map(|(inputs,mut outputs)| {
+            Some(ProductPiece{span,inputs,output:outputs.pop()?})
+        }).collect::<Option<_>>()?};
+        product.covers(&product.entry,work)?.then_some(product)
+    }
+}

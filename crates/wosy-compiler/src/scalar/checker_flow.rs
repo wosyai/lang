@@ -5220,8 +5220,9 @@ enum ComputedIntegerReturn {
 #[cfg(feature = "internal-checker")]
 mod independent_product;
 #[cfg(feature = "internal-checker")]
-pub(super) use independent_product::{ProductPiece, ProductReceipt};
+pub(super) use independent_product::{ArgumentSource, ProductComposition, ProductPiece, ProductReceipt};
 
+#[derive(Clone)]
 enum IntegerPairPartitionOutput {
     Singleton(Rc<IntegerSet>),
     InputAlias(usize),

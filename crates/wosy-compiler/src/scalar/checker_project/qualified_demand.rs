@@ -641,6 +641,51 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                 }
                 returns.push((position, actual, supplied));
             }
+            // For a straight chain of derived results, compose exact return pieces
+            // in caller-entry coordinates instead of materializing unrelated affine
+            // intermediates into a single equivalence class.
+            let eq = IntegerRelation::from_operator(&BinaryOperator::Equal);
+            let composable_goal = match case.bound {
+                MainFlowProofBound::Entry(slot) if case.relation == eq => Some(PartitionedProofGoal::EntryEquality(slot)),
+                MainFlowProofBound::EntryAffine {slot,transform} if case.relation == eq =>
+                    Some(PartitionedProofGoal::EntryAffineEquality {slot,transform}),
+                MainFlowProofBound::Literal(bound) => Some(PartitionedProofGoal::Literal(case.relation()?,bound)),
+                _ => None,
+            };
+            if let Some(goal) = composable_goal.filter(|_| !conditional && !outputs.is_empty()) {
+                use super::super::checker_flow::{ArgumentSource,ProductComposition};
+                let entry=formals.iter().map(|formal|formal_domains.get(formal).cloned()).collect::<Option<Vec<_>>>()
+                    .ok_or(ProjectCheck::Unsupported)?;
+                let mut plan=ProductComposition::new(entry.clone());
+                let mut slots: HashMap<_,_>=formals.iter().enumerate().map(|(i,id)|(id,i)).collect();
+                for (i,((_,actual,_),(_,_,origin,..))) in returns.iter().zip(&leaves).enumerate() {
+                    let mut args=origin.arguments.as_slice().iter().map(|(site,arg)|match arg {
+                        CheckerIntegerCallArgument::Literal(v)=>Some(ArgumentSource::Literal(v)),
+                        CheckerIntegerCallArgument::PlainName=> {
+                            let PlainNameIdentity::Lexical(id)=body.prepared_plain_name(*site)? else {return None;};
+                            Some(ArgumentSource::Slot(*slots.get(id)?))
+                        }
+                        _=>None,
+                    }).collect::<Option<Vec<_>>>().ok_or(ProjectCheck::Unsupported)?;
+                    if matches!(actual,ActualCallResult::PartitionedInteger(_)) && args.len()>1 {
+                        if !args.windows(2).all(|a| matches!((&a[0],&a[1]),(ArgumentSource::Slot(x),ArgumentSource::Slot(y)) if x==y)) {
+                            return Err(ProjectCheck::Unsupported);
+                        }
+                        args.truncate(1);
+                    }
+                    plan.invoke(actual,&args,&mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
+                    if slots.insert(&origin.binding,formals.len()+i).is_some() {return Err(ProjectCheck::Unsupported);}
+                }
+                let root=body.structure.blocks.get(body.structure.root.0).ok_or(ProjectCheck::Unsupported)?;
+                let Some(BlockItem{kind:BlockItemKind::FinalOutput(last),..})=root.items.last() else{return Err(ProjectCheck::Unsupported);};
+                let receipt=plan.finish(last.span,&mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
+                let guards=entry.into_iter().map(|v|v.as_ref().clone()).collect::<Vec<_>>();
+                let checked=receipt.verify(body,&guards,goal,&mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
+                if !checked.applicable {return Err(ProjectCheck::Unsupported);}
+                if let Some(failure)=checked.failure {self.record(case,function,source,effects.records.len(),failure,None)?;}
+                any_active=true;
+                continue;
+            }
             let mut imports = Vec::with_capacity(returns.len());
             for (position, actual, supplied) in &returns {
                 let (result, domain) = match actual {
