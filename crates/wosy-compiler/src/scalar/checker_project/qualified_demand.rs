@@ -509,6 +509,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
             let mut output_sources: HashMap<&ReferenceBindingId, HashSet<&ReferenceBindingId>> = HashMap::new();
             let mut returns = Vec::with_capacity(leaves.len());
             let mut shared_source = false;
+            let mut projected_outputs = HashSet::new();
             let consumed: HashSet<_> = leaves.iter().flat_map(|&(_, _, origin, ..)| origin.arguments.as_slice())
                 .filter_map(|(expression, argument)| {
                     if !matches!(argument, CheckerIntegerCallArgument::PlainName) { return None; }
@@ -536,7 +537,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                                 let independent = if formal_domains.contains_key(input) { add_source(input) }
                                     else { output_sources.get(input).ok_or(ProjectCheck::Unsupported)?
                                         .iter().fold(true, |all, source| add_source(*source) && all) };
-                                if !independent { correlated_arguments = true; }
+                                if !independent || projected_outputs.contains(input) { correlated_arguments = true; }
                                 Rc::clone(formal_domains.get(input).or_else(|| outputs.get(input)).ok_or(ProjectCheck::Unsupported)?)
                             }
                             _ => return Err(ProjectCheck::Unsupported),
@@ -634,6 +635,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                     }
                 }
                 if consumed.contains(&origin.binding) {
+                    if correlated_arguments { projected_outputs.insert(&origin.binding); }
                     let image = match &actual {
                         ActualCallResult::PartitionedInteger(pieces) => exact_unary_result_image(pieces, &mut self.qualified.work),
                         ActualCallResult::PartitionedIntegerPair(pair) => pair.exact_result_image(&mut self.qualified.work),
