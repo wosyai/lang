@@ -251,10 +251,61 @@ impl ProductComposition {
         }
         self.lanes=next; Some(())
     }
+    /// Return a concrete point in the original caller domain, with a coherent
+    /// value for every callee argument (even when two share the same source).
+    #[cfg(test)]
+    pub(in super::super) fn reachable_arguments(
+        &self, args: &[ArgumentSource<'_>], restrictions: &[IntegerSet], work: &mut usize,
+    ) -> Option<Option<Vec<BigInt>>> {
+        if args.len() != restrictions.len() { return None; }
+        for (before, bindings) in &self.lanes {
+            let mut domains = before.clone();
+            let mut expressions = Vec::with_capacity(args.len());
+            for (arg, wanted) in args.iter().zip(restrictions) {
+                let expression = argument_expression(arg, bindings)?;
+                if !restrict_argument(&mut domains, expression.clone(), wanted, work)? {
+                    break;
+                }
+                expressions.push(expression);
+            }
+            if expressions.len() != args.len() { continue; }
+            let point = expressions.into_iter().map(|expr| match expr {
+                IntegerPairPartitionOutput::Singleton(v) => v.singleton_value().cloned(),
+                IntegerPairPartitionOutput::InputAlias(axis) =>
+                    domains.get(axis)?.extremes().map(|(first, _)| first.clone()),
+                IntegerPairPartitionOutput::InputAffine(axis, t) =>
+                    domains.get(axis)?.extremes().map(|(first, _)| t.apply_point(first)),
+            }).collect::<Option<Vec<_>>>()?;
+            return Some(Some(point));
+        }
+        Some(None)
+    }
     pub(in super::super) fn finish(self, span: super::super::ByteSpan, work: &mut usize)->Option<ProductReceipt> {
         let product=ProductReceipt {entry:self.entry, pieces:self.lanes.into_iter().map(|(inputs,mut outputs)| {
             Some(ProductPiece{span,inputs,output:outputs.pop()?})
         }).collect::<Option<_>>()?};
         product.covers(&product.entry,work)?.then_some(product)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn reachable_arguments_respect_both_views_of_the_same_input() {
+    let full = Rc::new(IntegerSet::closed_interval(BigInt::from(0), BigInt::from(10)).unwrap());
+    let mut plan = ProductComposition::new(vec![Rc::clone(&full)]);
+    let derived = ActualCallResult::Product(ProductReceipt {
+        entry: vec![Rc::clone(&full)],
+        pieces: vec![ProductPiece {
+            inputs: vec![full],
+            span: super::super::ByteSpan { start: 0, end: 0 },
+            output: IntegerPairPartitionOutput::InputAffine(
+                0, Rc::new(IntegerAffineTransform::unit(false, BigInt::from(1))),
+            ),
+        }],
+    });
+    plan.invoke(&derived, &[ArgumentSource::Slot(0)], &mut 0).unwrap();
+    let args = [ArgumentSource::Slot(0), ArgumentSource::Slot(1)];
+    let eq = |n| IntegerSet::singleton(&BigInt::from(n));
+    assert_eq!(plan.reachable_arguments(&args, &[eq(4), eq(7)], &mut 0), Some(None));
+    assert_eq!(plan.reachable_arguments(&args, &[eq(4), eq(5)], &mut 0), Some(Some(vec![4.into(), 5.into()])));
 }
