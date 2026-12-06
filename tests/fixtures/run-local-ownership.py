@@ -666,6 +666,15 @@ if __name__ == "__main__":
             Cell left = relay_pair(first, second);
             left.value
         """, (3, 3), pair_declaration),
+        ("callee cannot return one move-only record twice even if caller discards the second", """
+            Cell item = { .value = 4; };
+            Cell retained = duplicate(item);
+            retained.value
+        """, None, """
+            (Cell, Cell)(Cell) duplicate = fn(item) {
+                item, item
+            };
+        """),
         ("discarding a transferred result does not restore the source", pair_args + """
             Cell left = relay_pair(first, second);
             second.value + left.value
