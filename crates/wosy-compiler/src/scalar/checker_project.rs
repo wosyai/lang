@@ -6871,8 +6871,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             // leaf stays closed to contextual effects and helper calls.
             let scalar_leaf = if *expected == ScalarType::Bool {
                 self.real_module_boolean_initializer(expected, true)
-                    && matches!(signature.parameters.as_slice(), [parameter]
-                        if *parameter == ScalarType::Bool || is_integer_type(parameter))
+                    && (signature.parameters.is_empty() || matches!(signature.parameters.as_slice(), [parameter]
+                        if *parameter == ScalarType::Bool || is_integer_type(parameter)))
                     && !body.structure.checker_has_unsupported_boolean_narrow_body
                     && body.structure.checker_ordinary_directive_calls.is_empty()
                     && !body.structure.has_ordinary_contextual_places()

@@ -6741,3 +6741,29 @@ fn startup_proof_uses_each_distinct_checked_formal_in_written_claim_order() {
         }
     }
 }
+
+#[test]
+fn actual_completed_sibling_boolean_call_preserves_reached_authored_require() {
+    for target in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        for (operator, code, stdout) in [
+            ("&&", 0, b"".as_slice()), ("||", 77, b"right".as_slice()),
+            ("==", 77, b"right".as_slice()), ("!=", 77, b"right".as_slice()),
+        ] {
+            let main = format!(r#"%%start
+                sibling=namespace app "predicates.w";
+                bool picked=false {operator} sibling.right();
+            %%end"#);
+            project.package("", target, "dev", "", &main);
+            fs::write(project.0.join("src/predicates.w"), r#"%%start
+                bool() right=fn{
+                    core.require(false,{.stdout="right";.stderr="";.code=77;.files=[];});
+                    true
+                };
+            %%end"#).unwrap();
+            for scope in ["--main-flow-only", "--declared-package"] {
+                assert_terminal(&project.run(&[scope, "--all-errors"]), code, stdout, b"");
+            }
+        }
+    }
+}
