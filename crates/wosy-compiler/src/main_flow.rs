@@ -138,15 +138,7 @@ impl NativeMainFlowSource {
     /// Validate projected authored locations, without normalizing, sorting,
     /// interpreting witnesses or applying any stdout/stderr/file intent.
     pub fn admits<E>(&self, report: &NativeCheckReport<E>) -> bool {
-        report.ordered().iter().all(|entry| match entry {
-            NativeCheckEntry::Diagnostic(diagnostic) => diagnostic.labels.iter().all(|label| self.owns(&label.span)),
-            NativeCheckEntry::Evidence { origin, .. } => self.owns(origin),
-            NativeCheckEntry::Effects { origin, deferred } => self.owns(origin)
-                && [ &deferred.stdout_span, &deferred.stderr_span, &deferred.code_span, &deferred.files_span ]
-                    .into_iter().flatten().all(|span| self.owns(span))
-                && deferred.files.iter().all(|file|
-                    [ &file.path_span, &file.bytes_span ].into_iter().flatten().all(|span| self.owns(span))),
-        })
+        report.all_spans_belong_to(|span| self.owns(span))
     }
 }
 
@@ -187,6 +179,20 @@ pub enum NativeCheckEntry<E> {
 pub struct NativeCheckReport<E>(Vec<NativeCheckEntry<E>>);
 
 impl<E> NativeCheckReport<E> {
+    /// Validate all authored references, including nested file effects, against
+    /// the selected source owner's identity, revision and UTF-8 boundaries.
+    pub fn all_spans_belong_to(&self, owns: impl Fn(&SourceSpan) -> bool) -> bool {
+        self.ordered().iter().all(|entry| match entry {
+            NativeCheckEntry::Diagnostic(diagnostic) => diagnostic.labels.iter().all(|label| owns(&label.span)),
+            NativeCheckEntry::Evidence { origin, .. } => owns(origin),
+            NativeCheckEntry::Effects { origin, deferred } => owns(origin)
+                && [ &deferred.stdout_span, &deferred.stderr_span, &deferred.code_span, &deferred.files_span ]
+                    .into_iter().flatten().all(|span| owns(span))
+                && deferred.files.iter().all(|file|
+                    [ &file.path_span, &file.bytes_span ].into_iter().flatten().all(|span| owns(span))),
+        })
+    }
+
     pub fn ordered(&self) -> &[NativeCheckEntry<E>] { &self.0 }
     pub fn from_ordered(entries: Vec<NativeCheckEntry<E>>) -> Self { Self(entries) }
 }

@@ -4,7 +4,6 @@ use super::*;
 use std::{fs::File, os::fd::{AsRawFd, OwnedFd}, os::unix::net::UnixStream as StdStream,
     process::{Child, Command, Stdio}, time::Duration};
 use tokio::{net::UnixStream, runtime::Handle};
-use wosy_compiler::{NativeMainFlowEdge, NativeMainFlowSource, ScalarTargetLayout, SelectedNativeGraphModule};
 use wosy_daemon::{MainFlowEvaluation, MainFlowPartialProofContext, MainFlowSemanticEpoch, MainFlowSourceInput};
 use wosy_protocol::{NodeId, main_flow_check::{
     MainFlowCheckBinding, MainFlowProviderResult, read_main_flow_report, write_main_flow_payload,
@@ -106,19 +105,16 @@ impl EmbeddedMainFlowChecker for Provider {
         outcome.validate_checkpoint_receipt(offered)?;
         match outcome {
             MainFlowProviderResult::Complete { report, consumed_previous, checkpoint } => {
-                let entries = input.modules.iter().map(|module| SelectedNativeGraphModule {
-                    source: &module.source, text: &module.text, roles: module.roles.0,
-                }).collect::<Vec<_>>();
-                let edges = input.modules.iter().map(|module| module.edges.iter().map(|edge| NativeMainFlowEdge {
-                    origin: edge.origin.clone(), path: edge.path.clone(), binding: edge.binding.clone(),
-                    span: edge.span, target: edge.target,
-                }).collect()).collect();
-                let root = entries.first().ok_or("missing Check entry module")?.source;
-                let canonical = NativeMainFlowSource::verify_local_graph(root, &entries, edges,
-                    &input.categories, input.binding.root.0, &input.profile, ScalarTargetLayout {
-                        pointer_size: input.layout.pointer_size, pointer_alignment: input.layout.pointer_alignment,
-                    }).ok_or("invalid authored source from the Check owner")?;
-                if !canonical.admits(&report) { return Err("provider report is outside the authored graph".into()); }
+                // The selected input already owns the acknowledged graph. The pinned
+                // checker validated its imports and bound the result to that input.
+                // Validate locations against these exact bytes, not another parse.
+                let modules = source.modules().ok_or("missing authored Check graph")?;
+                if !report.all_spans_belong_to(|span| modules.iter().any(|module| {
+                    module.source() == &span.source && module.text()
+                        .get(span.range.start as usize..span.range.end as usize).is_some()
+                })) {
+                    return Err("provider report is outside the authored graph".into());
+                }
                 Ok((MainFlowEvaluation::Complete(report), consumed_previous, checkpoint))
             }
             MainFlowProviderResult::Unavailable => Ok((MainFlowEvaluation::Unavailable, false, None)),
