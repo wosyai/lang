@@ -7193,7 +7193,7 @@ fn imported_symbolic_calls_partition_by_their_actual_joint_result() {
                 i16 earlier = provider.advance(value);
                 i16 later = provider.advance(earlier);
                 if (earlier < later && value < later) {
-                    if (earlier > value) { earlier } else { later }
+                    if (earlier == later - 1 && earlier > value) { earlier } else { later }
                 } else { later }
             };
             proof consumer_claim for select(entry) -> (out)
@@ -7203,7 +7203,11 @@ fn imported_symbolic_calls_partition_by_their_actual_joint_result() {
         for flags in [&["--declared-package"][..], &["--declared-package", "--all-errors"]] {
             fs::write(project.0.join("src/main.w"), source).unwrap();
             assert_terminal(&project.run(flags), 0, b"", b"");
-            for (valid, reversed) in [("earlier < later", "earlier > later"), ("earlier > value", "earlier < value")] {
+            for (valid, reversed) in [
+                ("earlier < later", "earlier > later"),
+                ("earlier > value", "earlier < value"),
+                ("earlier == later - 1", "earlier != later - 1"),
+            ] {
                 let refuted = source.replace(valid, reversed);
                 fs::write(project.0.join("src/main.w"), refuted).unwrap();
                 let failed = project.run(flags);

@@ -92,7 +92,7 @@ pub(super) fn qualified_boolean_condition(
     predicate: &super::super::reference::CheckerOrdinaryBoolean,
     allowed: &impl Fn(&ReferenceBindingId, &ScalarType) -> bool,
 ) -> Option<()> {
-    use super::super::reference::CheckerOrdinaryBoolean as Bool;
+    use super::super::reference::{CheckerOrdinaryBoolean as Bool, CheckerPreparedIntegerOperand as Operand};
     let mut pending = vec![predicate];
     while let Some(node) = pending.pop() {
         match node {
@@ -100,6 +100,11 @@ pub(super) fn qualified_boolean_condition(
             Bool::Integer(integer) if allowed(&integer.binding, &integer.ty) => {}
             Bool::Lexical(comparison) if !comparison.contextual
                 && comparison.operands.iter().all(|operand| allowed(operand, &comparison.ty)) => {}
+            Bool::Difference(comparison) if allowed(&comparison.lhs, &comparison.ty)
+                && comparison.rhs.iter().all(|operand| match operand {
+                    Operand::Literal(_) => true,
+                    Operand::Binding(binding) => allowed(binding, &comparison.ty),
+                }) => {}
             Bool::Not(operand) => pending.push(operand),
             Bool::And(operands) | Bool::Or(operands) => pending.extend(operands.iter()),
             _ => return None,
