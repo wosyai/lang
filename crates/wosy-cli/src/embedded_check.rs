@@ -57,6 +57,66 @@ where C:EmbeddedMainFlowChecker<Report=NativeCheckReport<E>>, E:Send+Sync+'stati
     prepare_explicit_check(args,start,coordinator,limits,deadline,None).await?.publish(stdout,stderr)
 }
 
+/// Outcome of one normal command invocation. A saved continuation is not
+/// an exit-success verdict and never publishes the checker’s deferred effects.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Eq, PartialEq)]
+pub enum NativeCheckCommandOutcome {
+    Complete { status: u8, origin: wosy_daemon::MainFlowCheckOrigin },
+    Suspended { origin: wosy_daemon::MainFlowCheckOrigin },
+}
+
+/// Run one independently opened project command with the compiler's own
+/// native evaluator. Capture and publication use the existing canonical
+/// selected-input protocol; only the evaluator can claim it resumed.
+#[cfg(target_os = "linux")]
+pub async fn run_native_check_command<C>(
+    args: impl IntoIterator<Item = impl Into<std::ffi::OsString> + Clone>,
+    start: &Path,
+    checker: C,
+    limits: ClientSourceLimits,
+    deadline: Instant,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<NativeCheckCommandOutcome>
+where
+    C: wosy_compiler::NativeMainFlowChecker,
+{
+    use crate::local_build_daemon::SourceStoreCustody;
+    use std::num::NonZeroUsize;
+    use wosy_daemon::SourceStorageWorker;
+
+    let root = wosy_project::discover_root(start)?.canonicalize()?;
+    let custody = SourceStoreCustody::try_acquire(&root)?.ok_or("Check store is already reserved")?;
+    let store = Arc::new(custody.open_store()?);
+    let result = async {
+        let worker = Arc::new(SourceStorageWorker::new(
+            store.clone(), tokio::runtime::Handle::current(),
+            NonZeroUsize::MIN, NonZeroUsize::MAX, NonZeroUsize::MAX,
+        )?);
+        let coordinator = worker.attach_native_main_flow(checker);
+        let mut captured = capture_check_input(args, &root, &coordinator, limits, deadline, None).await?;
+        let SelectedMainFlowCheck::Evaluated(result) = captured.owner.check(
+            &mut captured.client, Some(&coordinator), deadline, captured.max_authored_source_bytes,
+        ).await? else {
+            return Err("no current Check result for the selected input".into());
+        };
+        let origin = result.checked().origin();
+        match result.checked().completion() {
+            MainFlowCheckCompletion::Complete => {
+                let status = captured.preflight(&coordinator, ObservedReport::Local(result))?
+                    .publish(stdout, stderr)?;
+                Ok(NativeCheckCommandOutcome::Complete { status, origin })
+            }
+            MainFlowCheckCompletion::Partial => Ok(NativeCheckCommandOutcome::Suspended { origin }),
+            MainFlowCheckCompletion::Unsupported => Err("the selected Check has no verdict or continuation".into()),
+        }
+    }.await;
+    Arc::into_inner(store).ok_or("Check worker retained project store")?.close().await?;
+    drop(custody);
+    result
+}
+
 /// Sequential opt-in command session for an explicitly injected checker.
 /// The previous selected input is an accelerator only; it carries no delivery authority.
 pub struct ExplicitCheckSession<E:Send+Sync+'static,C:EmbeddedMainFlowChecker<Report=NativeCheckReport<E>>> {
