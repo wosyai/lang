@@ -508,6 +508,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
             // exact images is realizable; shared sources must not be flattened.
             let mut output_sources: HashMap<&ReferenceBindingId, HashSet<&ReferenceBindingId>> = HashMap::new();
             let mut returns = Vec::with_capacity(leaves.len());
+            let mut shared_source = false;
             let consumed: HashSet<_> = leaves.iter().flat_map(|&(_, _, origin, ..)| origin.arguments.as_slice())
                 .filter_map(|(expression, argument)| {
                     if !matches!(argument, CheckerIntegerCallArgument::PlainName) { return None; }
@@ -523,6 +524,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                 } else { false };
                 let mut supplied = Vec::new();
                 let mut distinct_formals = HashSet::new();
+                let mut correlated_arguments = false;
                 for (expression, argument) in arguments {
                     let domain = match argument {
                         CheckerIntegerCallArgument::PlainName => match body.prepared_plain_name(*expression) {
@@ -533,8 +535,8 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                                 };
                                 let independent = if formal_domains.contains_key(input) { add_source(input) }
                                     else { output_sources.get(input).ok_or(ProjectCheck::Unsupported)?
-                                        .iter().all(|source| add_source(*source)) };
-                                if !independent { return Err(ProjectCheck::Unsupported); }
+                                        .iter().fold(true, |all, source| add_source(*source) && all) };
+                                if !independent { correlated_arguments = true; }
                                 Rc::clone(formal_domains.get(input).or_else(|| outputs.get(input)).ok_or(ProjectCheck::Unsupported)?)
                             }
                             _ => return Err(ProjectCheck::Unsupported),
@@ -544,6 +546,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                     };
                     supplied.push(domain);
                 }
+                shared_source |= correlated_arguments;
                 let (cursor, pair) = match supplied.as_slice() {
                     [first, ..] if repeated => {
                         let mut cursor = ExactCallCursor::projected_coincident(provider_body, Rc::clone(first), &result.ty)
@@ -620,6 +623,9 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                     }.ok_or(ProjectCheck::Unsupported)?;
                     if !verdict.applicable { return Err(ProjectCheck::Unsupported); }
                     if let Some(failure) = verdict.failure {
+                        // A universal proof on a superset is sound, but a witness
+                        // on that superset is not yet a witness of a reached call.
+                        if correlated_arguments { return Err(ProjectCheck::Unsupported); }
                         let work = domain.iter().fold(1usize, |count, cell| count.saturating_add(cell.interval_count()));
                         charge_call_work(&mut self.qualified.work, work).ok_or(ProjectCheck::Unsupported)?;
                         if self.qualified.reported_import_failures.insert((provider, claim.proof, domain)) {
@@ -686,6 +692,9 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                 any_active=true;
                 continue;
             }
+            // The ordinary representation stores only one affine class.
+            // Do not attach a projected rectangle to a correlated invocation.
+            if shared_source { return Err(ProjectCheck::Unsupported); }
             let mut imports = Vec::with_capacity(returns.len());
             for (position, actual, supplied) in &returns {
                 let (result, domain) = match actual {

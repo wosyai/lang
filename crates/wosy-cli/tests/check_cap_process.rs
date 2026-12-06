@@ -7488,6 +7488,16 @@ fn independent_derived_import_arguments_keep_the_sources_of_both_derived_values(
             let result=project.run(flags);
             assert_eq!(result.status.code(),Some(1),"{:?}",result);
             assert!(String::from_utf8_lossy(&result.stderr).contains("consumer_claim"));
+            let shared = source.replace("depmod.down(y)", "depmod.down(x)")
+                .replace("x >= 0", "x >= 2")
+                .replace("y >= 2 && ", "");
+            fs::write(project.0.join("src/main.w"),&shared).unwrap();
+            assert_terminal(&project.run(flags),0,b"",b"");
+            fs::write(project.0.join("src/main.w"),shared.replace("x >= 2","x >= 1")).unwrap();
+            let result=project.run(flags);
+            assert_eq!(result.status.code(),Some(1),"{result:?}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("consumer_claim"));
+
         }
     }
 }
