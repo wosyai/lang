@@ -52,8 +52,8 @@ the public `wosy-cli` binary `wosy` and the private companion
 Dev3-owned public CLI and its bound provider using the actual release
 mechanism. The checkout does not acquire that authority by creating an
 alternative installer. The public smoke test is
-`python3 tests/installed_main_flow_check.py /absolute/path/to/staged/wosy`.
-It checks observable A/B/C/cold output from an unrelated fixture directory,
+`python3 tests/installed_main_flow_check.py /absolute/path/to/staged/wosy /absolute/path/to/unpaired/wosy`.
+It checks observable A/B/C/cold output and incumbent parity from unrelated fixture directories,
 and holds the actual project custody lock to verify the installed command
 fails without dispatching an uncached checker;
 for actual custody/skip evidence pair it with the release integration's

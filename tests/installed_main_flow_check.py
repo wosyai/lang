@@ -83,8 +83,9 @@ def check(binary, project, profile):
     return result.returncode, result.stdout, result.stderr
 
 
-def main(path):
+def main(path, incumbent_path):
     binary = Path(path).absolute()
+    incumbent = Path(incumbent_path).absolute()
     for profile, nested, mode in product(("dev", "wasm"), (False, True), ("plain", "callable", "single")):
         callable_check = mode == "callable"
         single = mode == "single"
@@ -108,7 +109,8 @@ def main(path):
             leaf.write_text(single_text("false") if single else leaf_text("false", callable_check), encoding="utf-8")
             c = check(binary, warm, profile)
             fresh = check(binary, cold, profile)
-            assert c == fresh and c[0] == 19 and b"changed" in c[1], (profile, c, fresh)
+            before = check(incumbent, cold, profile)
+            assert c == fresh == before and c[0] == 19 and b"changed" in c[1], (profile, mode, nested, c, fresh, before)
 
 
 def reject_modified_install(path):
@@ -140,5 +142,5 @@ def reject_modified_install(path):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1], sys.argv[2])
     reject_modified_install(sys.argv[1])
