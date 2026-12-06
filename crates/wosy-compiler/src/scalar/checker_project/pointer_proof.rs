@@ -117,10 +117,12 @@ impl Plan {
     ) -> Result<&super::super::reference::ProjectReferenceResults, ProjectCheck> {
         if let Some(known) = self.references.get() { return Ok(known); }
         let [module] = runtime.project.modules.as_slice() else { return Err(ProjectCheck::Unsupported); };
-        if &self.proof.source != source || !module.structs.is_empty() || !module.enums.is_empty()
-        {
+        if &self.proof.source != source || &module.source != source {
             return Err(ProjectCheck::Unsupported);
         }
+        // Aggregate declarations elsewhere in the module do not change
+        // this scalar receipt. The actual reference pass authenticates the
+        // selected formal and call graphs independently of their presence.
         // Validate actual admissible reference shapes. The once-per-route
         // proof reference pass is not conditioned on unrelated source size.
         for (item, declaration) in module.items.iter().enumerate() {

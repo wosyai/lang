@@ -3283,6 +3283,8 @@ fn check_cap_process_pointer_proof_does_not_depend_on_unrelated_module_size() {
     }).collect::<Vec<_>>().join("\n");
     let program = format!(r#"%%start
         {harmless}
+        struct copy Unrelated {{ u8 count; }}
+        enum Status {{ waiting; ready; }}
         unit(*!u32) advance = fn(cell) {{ *cell = *cell +@ 1; }};
         proof epoch for advance(p) -> () ensures (*p == core.old(*p) +@ 1) {{}}
         unit() start = fn {{
