@@ -4621,32 +4621,32 @@ fn check_expression_type_in_module_expected(
                 *span,
             ));
         }
-        let then_type = block_type_in_module_expected(
-            then_branch,
-            expected,
-            scope,
-            visible_names,
-            folded_names,
-            module,
-            modules,
-            diagnostics,
-            unsafe_context,
-            overloads,
-            inference,
-        );
-        let else_type = block_type_in_module_expected(
-            else_branch,
-            expected,
-            scope,
-            visible_names,
-            folded_names,
-            module,
-            modules,
-            diagnostics,
-            unsafe_context,
-            overloads,
-            inference,
-        );
+        let then_contextual = expected.is_none() && is_contextual_float_arm(then_branch, inference);
+        let else_contextual = expected.is_none() && is_contextual_float_arm(else_branch, inference);
+        let mut check_arm = |branch: &ScalarBlock, context: Option<&ScalarType>| {
+            block_type_in_module_expected(
+                branch,
+                context,
+                scope,
+                visible_names,
+                folded_names,
+                module,
+                modules,
+                diagnostics,
+                unsafe_context,
+                overloads,
+                inference,
+            )
+        };
+        let (then_type, else_type) = if then_contextual && !else_contextual {
+            let other = check_arm(else_branch, None);
+            (check_arm(then_branch, is_float_type(&other).then_some(&other)), other)
+        } else {
+            let other = check_arm(then_branch, expected);
+            let context = expected.or_else(|| (else_contextual && is_float_type(&other)).then_some(&other));
+            let contextual = check_arm(else_branch, context);
+            (other, contextual)
+        };
         if let Some(joined) = runtime_array_join(expected, &then_type, &else_type) {
             return joined;
         }
