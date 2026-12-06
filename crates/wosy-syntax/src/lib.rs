@@ -98,6 +98,7 @@ pub enum SyntaxKind {
     EnumPayload,
     MatchExpr,
     MatchArm,
+    EnumConstructor,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -195,6 +196,7 @@ impl Language for WosyLanguage {
             85 => SyntaxKind::EnumPayload,
             86 => SyntaxKind::MatchExpr,
             87 => SyntaxKind::MatchArm,
+            88 => SyntaxKind::EnumConstructor,
             _ => panic!("invalid syntax kind: {}", raw.0),
         }
     }
@@ -936,6 +938,7 @@ fn kind(rule: Rule) -> SyntaxKind {
         Rule::enum_payload => SyntaxKind::EnumPayload,
         Rule::match_expr => SyntaxKind::MatchExpr,
         Rule::match_arm => SyntaxKind::MatchArm,
+        Rule::enum_constructor => SyntaxKind::EnumConstructor,
         Rule::struct_field => SyntaxKind::StructField,
         Rule::callable_output => SyntaxKind::CallableOutput,
         Rule::receiver_list => SyntaxKind::ReceiverList,
@@ -2772,6 +2775,22 @@ mod tests {
             .root
             .descendants()
             .any(|node| node.kind() == SyntaxKind::AssignmentTarget));
+    }
+
+    #[test]
+    fn enum_construction_distinguishes_local_and_qualified_variant_names() {
+        let text = "%%start
+ Result a = Result::ok(1);
+ other.Result b = other.Result::err(2, 3);
+%%end";
+        let parsed = parse(identity(), text.into(), &[]);
+        assert!(parsed.is_valid(), "{:?}", parsed.errors);
+        assert_eq!(parsed.reconstruct(), text);
+        let arguments: Vec<_> = parsed.root.descendants()
+            .filter(|node| node.kind() == SyntaxKind::EnumConstructor)
+            .map(|node| node.children().filter(|child| child.kind() == SyntaxKind::Expression).count())
+            .collect();
+        assert_eq!(arguments, [1, 2]);
     }
 
     #[test]

@@ -2596,10 +2596,12 @@ fn collect_scalar_diagnostics(
                 });
             }
             NodeOrToken::Node(node)
-                if matches!(node.kind(), SyntaxKind::EnumPayload | SyntaxKind::MatchExpr) =>
+                if matches!(node.kind(), SyntaxKind::EnumPayload | SyntaxKind::EnumConstructor | SyntaxKind::MatchExpr) =>
             {
                 let message = if node.kind() == SyntaxKind::EnumPayload {
                     "enum payload layout and construction are not implemented"
+                } else if node.kind() == SyntaxKind::EnumConstructor {
+                    "enum construction is not implemented"
                 } else {
                     "value match is not implemented"
                 };
