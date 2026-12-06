@@ -7001,11 +7001,38 @@ fn imported_affine_proof_refutation_never_replaces_the_real_value_and_is_reporte
         let outcome = project.run(&["--declared-package", "--all-errors"]);
         let diagnostic = String::from_utf8_lossy(&outcome.stderr);
         assert_eq!(outcome.status.code(), Some(1), "{layout}: {diagnostic}");
-        assert_eq!(diagnostic.matches("proof obligation failed").count(), 3, "{diagnostic}");
-        assert_eq!(diagnostic.matches("proof provider_claim").count(), 2, "{diagnostic}");
-        assert_eq!(diagnostic.matches("proof wrong").count(), 1, "{diagnostic}");
+        let reports: Vec<_> = diagnostic.split("proof obligation failed").skip(1).collect();
+        assert_eq!(reports.len(), 3, "{diagnostic}");
+        assert_eq!(reports.iter().filter(|report| report.contains("proof provider_claim")).count(), 2, "{diagnostic}");
+        assert_eq!(reports.iter().filter(|report| report.contains("proof wrong")).count(), 1, "{diagnostic}");
         assert!(!diagnostic.contains("proof observed") && !diagnostic.contains("proof other_observed"), "{diagnostic}");
         assert!(diagnostic.contains("value = 2") && diagnostic.contains("value = 3"), "{diagnostic}");
+        assert!(!project.0.join("dep/.wosy/artifacts").exists());
+    }
+}
+
+#[test]
+fn imported_affine_demand_and_independent_dependency_check_use_different_entry_domains() {
+    for layout in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("dep", layout, "dev", "", r#"%%start
+            u8(u8) sample = fn(value) { if (value == 2) { 3 } else { 9 } };
+            proof provider_claim for sample(entry) -> (out)
+                where (entry <= 3) ensures (out == core.old(entry) + 1) {}
+        %%end"#);
+        project.package("", layout, "dev", "[dependencies.dep]\npath=\"dep\"", r#"%%start
+            provider = namespace dep "main.w";
+            u8(u8) result = fn(value) { u8 actual = provider.sample(value); actual };
+            proof reached for result(entry) -> (out) where (entry == 2) ensures (out == core.old(entry) + 1) {}
+        %%end"#);
+        let mut flags = vec!["--declared-package", "--all-errors"];
+        assert_terminal(&project.run(&flags), 0, b"", b"");
+        flags.push("--dependencies");
+        let outcome = project.run(&flags);
+        let diagnostic = String::from_utf8_lossy(&outcome.stderr);
+        assert_eq!(outcome.status.code(), Some(1), "{layout}: {diagnostic}");
+        assert_eq!(diagnostic.matches("proof obligation failed").count(), 1, "{diagnostic}");
+        assert!(diagnostic.contains("proof provider_claim") && !diagnostic.contains("proof reached"), "{diagnostic}");
         assert!(!project.0.join("dep/.wosy/artifacts").exists());
     }
 }
