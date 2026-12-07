@@ -11159,7 +11159,7 @@ if (wide(2) != 1027 || narrow(2) != 29) { core.system_panic(); };
         for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
             let llvm = emitted.expect("reserve concrete lexical entries and captured cells").to_text();
             for width in ["i8", "i32"] {
-                assert!(llvm.lines().any(|line| line.contains(&format!("define internal {width}")) &&
+                assert!(llvm.lines().any(|line| line.contains(&format!("define private {width}")) &&
                     line.contains("wosy_lexical_entry") && line.contains(&format!("({width}"))), "{llvm}");
             }
         }
