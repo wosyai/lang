@@ -482,7 +482,7 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..6ef8b91
+index 0000000..790e7dc
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
 @@ -0,0 +1,474 @@
@@ -720,8 +720,8 @@ index 0000000..6ef8b91
 +    cas: &super::objects::ArtifactObjects, store: &wosy_daemon::SourceStore,
 +) -> Result<Option<SelectedLockedArtifact>> {
 +    let key = wosy_protocol::NodeId(*super::ArtifactKey::from_selected_inputs(roots, codegen)?.digest().as_bytes());
-+    for signer in authority.keys.keys() {
-+        let Some(offer) = store.artifact_candidate(key, &authority.revision, signer)? else { continue; };
++    let selected = store.artifact_candidates(key, &authority.revision, authority.keys.keys().map(String::as_str))?;
++    for offer in selected {
 +        if let Some(selected) = select_retained_offer_under_authority(authority, roots, codegen, &offer, cas)? {
 +            return Ok(Some(selected));
 +        }
@@ -13337,15 +13337,15 @@ index 4b59835..369ae84 100644
      let parsed = parse_source(source.clone(), text.into(), &[]);
 diff --git a/crates/wosy-daemon/src/artifact_catalogue.rs b/crates/wosy-daemon/src/artifact_catalogue.rs
 new file mode 100644
-index 0000000..7ea85b9
+index 0000000..e71bce3
 --- /dev/null
 +++ b/crates/wosy-daemon/src/artifact_catalogue.rs
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,143 @@
 +//! The durable index for candidate artifact metadata. This is deliberately
 +//! not an authorization boundary: a candidate pinned to a key does not
 +//! constitute signature, binary, or source-retention admission.
 +use crate::{key, NodeId, Result, SourceStore};
-+use surrealkv::{Durability, Mode};
++use surrealkv::{Durability, Mode, Transaction};
 +use wosy_protocol::ArtifactCatalogueOffer;
 +
 +const ARTIFACT_CANDIDATES: u8 = 32;
@@ -13402,8 +13402,34 @@ index 0000000..7ea85b9
 +    pub fn artifact_candidate(
 +        &self, artifact: NodeId, revision: &str, signer: &str,
 +    ) -> Result<Option<ArtifactCatalogueOffer>> {
-+        let slot = catalogue_slot(artifact, revision, signer)?;
 +        let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
++        Self::artifact_candidate_in(&tx, artifact, revision, signer)
++    }
++
++    /// Read this exact variant and all explicitly authorized signer
++    /// candidates against one consistent catalogue view. No payload or
++    /// candidate-supplied source authority is involved in the lookup.
++    #[doc(hidden)]
++    pub fn artifact_candidates<'a>(
++        &self, artifact: NodeId, revision: &str, signers: impl IntoIterator<Item = &'a str>,
++    ) -> Result<Vec<ArtifactCatalogueOffer>> {
++        let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
++        let mut found = Vec::new();
++        let mut visited = std::collections::BTreeSet::new();
++        for signer in signers {
++            if visited.insert(signer) {
++                if let Some(offer) = Self::artifact_candidate_in(&tx, artifact, revision, signer)? {
++                    found.push(offer);
++                }
++            }
++        }
++        Ok(found)
++    }
++
++    fn artifact_candidate_in(
++        tx: &Transaction, artifact: NodeId, revision: &str, signer: &str,
++    ) -> Result<Option<ArtifactCatalogueOffer>> {
++        let slot = catalogue_slot(artifact, revision, signer)?;
 +        let Some(bytes) = tx.get(&slot)? else { return Ok(None); };
 +        let offer: ArtifactCatalogueOffer = serde_json::from_slice(&bytes)?;
 +        check_offer(&offer)?;
@@ -13447,6 +13473,12 @@ index 0000000..7ea85b9
 +        {
 +            assert!(reopened.artifact_candidate(key, revision, signer).unwrap().is_none());
 +        }
++        let second = ArtifactCatalogueOffer { signing_key: "backup".into(), ..offer.clone() };
++        reopened.remember_artifact_candidate(&second).await.unwrap();
++        assert_eq!(reopened.artifact_candidates(offer.artifact_key, "selected-lock",
++            ["release", "unknown", "backup", "release"]).unwrap(), vec![offer.clone(), second]);
++        assert!(reopened.artifact_candidates(offer.artifact_key, "different-lock",
++            ["release", "backup"]).unwrap().is_empty());
 +        let malformed = ArtifactCatalogueOffer { signature: vec![1; 63], ..offer };
 +        assert!(reopened.remember_artifact_candidate(&malformed).await.is_err());
 +        reopened.close().await.unwrap();
