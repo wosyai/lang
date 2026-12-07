@@ -87,6 +87,11 @@ sequential = nested.replace(
 
 sequential_computed = sequential.replace("current\n    }", "current + 1\n    }").replace("saved != 7", "saved != 9")
 
+# The RHS reads the old destination; the captured old local remains at 2.
+computed_write = nested.replace("current = entry;", "current = current + entry;").replace("saved != 7", "saved != 9")
+computed_write_files = dict(nested_files, **{
+    "current.json": b'{"type":{"kind":"i8"},"value":9}\n',
+})
 cases = (
     ("unreached-effect", conditional,
         (196, b"PRIOR", {}), (196, b"PRIORUNCHANGED-OLDRETURNED-SELECTED",
@@ -98,6 +103,8 @@ cases = (
         (188, b"REVISED", {}), (188, b"REVISEDREVISEDAFTER-WRITE", {})),
     ("sequential-computed-returns", sequential_computed,
         (188, b"REVISED", {}), (188, b"REVISEDREVISEDAFTER-WRITE", {})),
+    ("computed-lexical-write", computed_write,
+        (188, b"REVISED", computed_write_files), (188, b"REVISEDAFTER-WRITE", computed_write_files)),
     ("nested-local-write", nested,
         (188, b"REVISED", nested_files), (188, b"REVISEDAFTER-WRITE", nested_files)),
     ("boolean-chooses-return", boolean, (199,b"RETURNED-ELSE",{}), (199,b"RETURNED-ELSE",{})),

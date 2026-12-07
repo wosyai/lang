@@ -11126,6 +11126,22 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         let work = return_capture_work.as_deref_mut()?;
                         charge_partition_capture(work, &path, roots.axes.len().checked_add(1)?)?;
                         let at = returns.as_ref()?.len();
+                        if roots.exact_returning_local_writes && roots.projected_entry_axis.is_none()
+                            && !roots.named_pair_rectangles && roots.independent_product.is_none()
+                        {
+                            // A reached lexical rewrite owns one concrete row. Resolve
+                            // operands from that row, never from the original tuple.
+                            let [row] = path.0.as_slice() else { return None; };
+                            if at != 0 || !target.is_empty() { return None; }
+                            let value = exact_row_integer_operation(calls, roots, row, ty, operator, operands)?;
+                            if let Some((source, trace)) = &roots.startup_trace {
+                                trace.try_borrow_mut().ok()?.append(super::checker_project::failure_search::PathStep::Output(
+                                    wosy_syntax::SourceSpan::new((*source).clone(), slot.span)))?;
+                            }
+                            target.push((at, ComputedIntegerReturn::Exact(value)));
+                            path = IntegerInputs::default();
+                            continue;
+                        }
                         let operation = AuthoredIntegerOperation::checked(operator)?;
                         let (min, max) = super::typecheck::integer_bounds(ty)?;
                         let axis = |operand| match calls.prepared_plain_name(operand)? {
@@ -11138,28 +11154,6 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         let [left, right] = operands.map(|operand| {
                             (structure.checker_integer_literals.get(&operand), axis(operand))
                         });
-                        if roots.exact_returning_local_writes && roots.projected_entry_axis.is_none()
-                            && !roots.named_pair_rectangles && roots.independent_product.is_none()
-                        {
-                            // A reached lexical rewrite owns one concrete row. Resolve
-                            // operands from that row, never from the original tuple.
-                            let [row] = path.0.as_slice() else { return None; };
-                            if row.affine.is_some() || row.entry.is_some() || at != 0 || !target.is_empty() {
-                                return None;
-                            }
-                            if operands.iter().any(|operand| structure.checked_types.expressions.get(operand) != Some(ty)
-                                || structure.checker_contextual_occurrences.contains(operand)) { return None; }
-                            let ComputedRowInteger::Singleton(value) =
-                                compute_row_integer_operation(row, operation, left, right, &min, &max)?
-                            else { return None; };
-                            if let Some((source, trace)) = &roots.startup_trace {
-                                trace.try_borrow_mut().ok()?.append(super::checker_project::failure_search::PathStep::Output(
-                                    wosy_syntax::SourceSpan::new((*source).clone(), slot.span)))?;
-                            }
-                            target.push((at, ComputedIntegerReturn::Exact(value)));
-                            path = IntegerInputs::default();
-                            continue;
-                        }
                         for row in &path.0 {
                             if roots.named_pair_rectangles {
                                 row.require_named_pair_entry(roots.named_pair_bool_axis, work)?;
@@ -15105,12 +15099,48 @@ fn exact_returning_local_write_value(
     if let Some(value) = scalar_call_literal(structure, selected, ty, true) {
         return Some(Rc::new(IntegerSet::singleton(value)));
     }
+    if let Some((operator, operands)) = structure.checker_integer_write_operations.get(&selected) {
+        // The destination is not written until both operands have read the
+        // reached pre-write row. Its aliases retain their old values.
+        let value = exact_row_integer_operation(calls, roots, row, ty, operator, operands)?;
+        return Some(Rc::new(IntegerSet::singleton(&value)));
+    }
     let PlainNameIdentity::Lexical(source) = calls.prepared_plain_name(selected)? else { return None; };
     let (source, source_ty) = roots.lookup(source)?;
     if source_ty != ty { return None; }
     let value = row.get(source)?;
     value.singleton_value()?;
     Some(Rc::clone(value))
+}
+
+#[cfg(feature = "internal-checker")]
+fn exact_row_integer_operation(
+    calls: &FunctionCallSites, roots: &IntegerRoots<'_>, row: &IntegerRow, ty: &ScalarType,
+    operator: &BinaryOperator, operands: &[OccurrenceOrdinal; 2],
+) -> Option<BigInt> {
+    let structure = &calls.structure;
+    if row.affine.is_some() || row.entry.is_some()
+        || operands.iter().any(|operand| structure.checked_types.expressions.get(operand) != Some(ty)
+            || structure.checker_contextual_occurrences.contains(operand))
+    {
+        return None;
+    }
+    let axis = |operand| match calls.prepared_plain_name(operand)? {
+        PlainNameIdentity::Lexical(binding) => {
+            let (axis, actual) = roots.lookup(binding)?;
+            (actual == ty).then_some(axis)
+        }
+        _ => None,
+    };
+    let [left, right] = operands.map(|operand| {
+        (structure.checker_integer_literals.get(&operand), axis(operand))
+    });
+    let operation = AuthoredIntegerOperation::checked(operator)?;
+    let (min, max) = super::typecheck::integer_bounds(ty)?;
+    match compute_row_integer_operation(row, operation, left, right, &min, &max)? {
+        ComputedRowInteger::Singleton(value) => Some(value),
+        _ => None,
+    }
 }
 
 #[cfg(feature = "internal-checker")]

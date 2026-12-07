@@ -6478,6 +6478,8 @@ pub(super) struct OccurrenceStructure {
     #[cfg(feature = "internal-checker")]
     pub(super) checker_integer_final_operations: HashMap<OccurrenceOrdinal, (BinaryOperator, [OccurrenceOrdinal; 2])>,
     #[cfg(feature = "internal-checker")]
+    pub(super) checker_integer_write_operations: HashMap<OccurrenceOrdinal, (BinaryOperator, [OccurrenceOrdinal; 2])>,
+    #[cfg(feature = "internal-checker")]
     pub(super) checker_integer_call_subtractions: HashMap<OccurrenceOrdinal, (OccurrenceOrdinal, BigInt)>,
     #[cfg(any(test, feature = "internal-checker"))]
     pub(super) checker_direct_targets: HashMap<OccurrenceOrdinal, (usize, usize)>,
@@ -6737,6 +6739,8 @@ impl OccurrenceStructure {
             checker_literal_float_outputs: HashSet::new(),
             #[cfg(feature = "internal-checker")]
             checker_integer_final_operations: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            checker_integer_write_operations: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             checker_integer_call_subtractions: HashMap::new(),
             #[cfg(any(test, feature = "internal-checker"))]
@@ -9598,6 +9602,14 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         }
         self.expression_children(expression, names, types, ordinal, initializer_statement)?;
         #[cfg(feature = "internal-checker")]
+        if checker_enabled && matches!(self.mode, WalkMode::Callable(_))
+            && matches!(edge, OccurrenceEdge::AssignmentRhs { output: 0, .. })
+        {
+            if let Some(operation) = self.record_integer_operation(ordinal, expression) {
+                self.structure.checker_integer_write_operations.insert(ordinal, operation);
+            }
+        }
+        #[cfg(feature = "internal-checker")]
         if checker_enabled && matches!(edge, OccurrenceEdge::Condition) {
             if let Some(compound) = self.ordinary_compound(expression, names, Some(ordinal)) {
                 let (has_call, nodes) = compound.call_guard_shape();
@@ -9611,7 +9623,9 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         if checker_enabled && matches!(self.mode, WalkMode::Callable(_))
             && matches!(edge, OccurrenceEdge::FinalOutput { .. })
         {
-            self.record_integer_final_operation(ordinal, expression);
+            if let Some(operation) = self.record_integer_operation(ordinal, expression) {
+                self.structure.checker_integer_final_operations.insert(ordinal, operation);
+            }
             if self.structure.checked_types.expressions.get(&ordinal) == Some(&ScalarType::Bool) {
                 if let Some(compound) = self.ordinary_compound(expression, names, Some(ordinal)) {
                     if !compound.call_guard_shape().0 {
@@ -9682,15 +9696,17 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
     }
 
     #[cfg(feature = "internal-checker")]
-    fn record_integer_final_operation(&mut self, ordinal: OccurrenceOrdinal, expression: &ScalarExpression) {
-        let Some((operator, [left, right])) = self.simple_integer_operation(ordinal, expression, false) else { return; };
+    fn record_integer_operation(
+        &mut self, ordinal: OccurrenceOrdinal, expression: &ScalarExpression,
+    ) -> Option<(BinaryOperator, [OccurrenceOrdinal; 2])> {
+        let (operator, [left, right]) = self.simple_integer_operation(ordinal, expression, false)?;
         let ordinals = [left.0, right.0];
         for (child, literal) in [left, right] {
             if let Some(literal) = literal {
                 self.structure.checker_integer_literals.insert(child, literal.into_owned());
             }
         }
-        self.structure.checker_integer_final_operations.insert(ordinal, (operator, ordinals));
+        Some((operator, ordinals))
     }
 
     #[cfg(feature = "internal-checker")]
