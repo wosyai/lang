@@ -489,7 +489,7 @@ fn validate_output_receivers(
     }
 }
 
-type InferredLexicalNames = (BTreeSet<String>, BTreeMap<String, (String, ByteSpan)>);
+pub(super) type InferredLexicalNames = (BTreeSet<String>, BTreeMap<String, (String, ByteSpan)>);
 
 struct BlockLexicalScope<'a> {
     types: Cow<'a, BTreeMap<String, ScalarType>>,
@@ -1528,7 +1528,7 @@ fn assignment_match_arm_types(
     outputs
 }
 
-fn assignment_type_in_module(
+pub(super) fn assignment_type_in_module(
     assignment: &ScalarAssignment,
     scope: &mut BTreeMap<String, ScalarType>,
     visible_names: &BTreeSet<String>,
@@ -8325,7 +8325,7 @@ fn block_item_type(
     }
 }
 
-fn assignment_type(
+pub(super) fn assignment_type(
     assignment: &ScalarAssignment,
     scope: &mut BTreeMap<String, ScalarType>,
     visible_names: &BTreeSet<String>,

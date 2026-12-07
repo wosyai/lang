@@ -1,5 +1,5 @@
 use super::typecheck::{
-    expression_type, expression_type_in_module, place_type, place_type_in_module,
+    assignment_type, assignment_type_in_module, expression_type, expression_type_in_module, place_type, place_type_in_module,
 };
 use super::*;
 
@@ -433,6 +433,17 @@ pub(super) fn resolve_program_places(
     }
 }
 
+// Place IDs are resolved before the validation traversal. Only new lexical
+// receivers extend this scope, and their canonical RHS types must come from
+// the same assignment checker which processes ordered/multi-output values.
+fn has_inferred_receiver(assignment: &ScalarAssignment, scope: &BTreeMap<String, ScalarType>) -> bool {
+    assignment.targets.iter().any(|target| matches!(
+        &target.place,
+        ScalarPlace::Name { name, .. } if target.receiver.is_none() && !scope.contains_key(name)
+    ))
+}
+
+
 fn resolve_item_places(
     item: &mut ScalarBlockItem,
     scope: &mut BTreeMap<String, ScalarType>,
@@ -507,6 +518,13 @@ fn resolve_item_places(
                     unsafe_context,
                     overloads,
                     owners,
+                );
+            }
+            if has_inferred_receiver(assignment, scope) {
+                let mut scratch = ScalarInferenceBuilder::new(owners);
+                let _ = assignment_type(
+                    assignment, scope, &BTreeSet::new(), &BTreeMap::new(), program,
+                    &mut Vec::new(), unsafe_context, overloads, &mut scratch, false,
                 );
             }
         }
@@ -1466,10 +1484,20 @@ fn resolve_block_module_places(
             overloads,
             owners,
         );
-        if let ScalarBlockItem::LocalBinding(binding) = item {
-            for receiver in &binding.receivers {
-                scope.insert(receiver.name.clone(), receiver.ty.clone());
+        match item {
+            ScalarBlockItem::LocalBinding(binding) => {
+                for receiver in &binding.receivers {
+                    scope.insert(receiver.name.clone(), receiver.ty.clone());
+                }
             }
+            ScalarBlockItem::Assignment(assignment) if has_inferred_receiver(assignment, scope) => {
+                let mut scratch = ScalarInferenceBuilder::new(owners);
+                let _ = assignment_type_in_module(
+                    assignment, scope, &BTreeSet::new(), &BTreeMap::new(), module, modules,
+                    &mut Vec::new(), unsafe_context, overloads, &mut scratch, false,
+                );
+            }
+            _ => {}
         }
     }
     for output in &mut block.final_output_values {

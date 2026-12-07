@@ -11213,3 +11213,33 @@ u64(bool) inspect = fn(short) { count(make(short)) };
         }
     }
 }
+
+#[test]
+fn inferred_function_assignment_receivers_resolve_exact_nested_fields() {
+    let text = "%%start
+struct Cell { u8 value; }
+u8(u8) change = fn(value) {
+    Cell initial = { .value = value; };
+    result, received = initial, value;
+    result.value = received + 1;
+    if (true) {
+        Cell sample = { .value = result.value; };
+        nested, repeated = sample, result.value;
+        nested.value = repeated + 1;
+        result.value = nested.value;
+    };
+    result.value
+};
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        for emitted in [
+            emit_scalar_build_single_module_llvm(&checked),
+            emit_scalar_build_project_llvm(&checked),
+        ] {
+            assert!(emitted.is_ok(), "{:?}", emitted.err());
+        }
+    }
+}
