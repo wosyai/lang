@@ -7285,7 +7285,11 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 Ok(ActualCallResult::Integer(value)) => !exact_bool || (*value == BigInt::from(0) || *value == BigInt::from(1)),
                 _ => false,
             };
-            if exact_bool && result.is_ok() && !completed { return Err(ProjectCheck::Unsupported); }
+            let pruned_bool = exact_bool && matches!(&result, Ok(ActualCallResult::EmptyScalar))
+                && Self::exact_boolean_narrow_body_has_supported_shape(body);
+            if exact_bool && result.is_ok() && !completed && !pruned_bool {
+                return Err(ProjectCheck::Unsupported);
+            }
             if completed {
                 for &span in forwarded.iter().rev() {
                     trace.borrow_mut().append(failure_search::PathStep::Return(
@@ -7818,6 +7822,17 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             && parent.source == completed.source && !std::ptr::eq(parent.body, completed.body)
                             && closed_local_startup_scalar_edge(parent.body, parent.source,
                                 parent.plain_unit_frame, completed.body, effect);
+                        if local_scalar && matches!(effect, ExactCallEffect::Scalar {
+                            binding: Some(_), ty: ScalarType::Bool, ..
+                        }) && matches!(&result, ActualCallResult::EmptyScalar)
+                            && Self::exact_boolean_narrow_body_has_supported_shape(completed.body)
+                        {
+                            // The verified Narrow cut the exact child row.
+                            // No Boolean return, binding or following branch exists.
+                            drop(trace_state);
+                            parent.cursor.resume(effect, caller_axis, result).ok_or(ProjectCheck::Unsupported)?;
+                            continue;
+                        }
                         let eligible_return = if plain_unit_return {
                             matches!(&result, ActualCallResult::Unit)
                                 || (is_linked_access_source(completed.source) && matches!(&result, ActualCallResult::ProjectedUnit(_)))
@@ -16484,7 +16499,11 @@ fn witness_history_directives_mode(body: &FunctionCallSites, compound: bool, boo
                     super::checker_flow::call_free_history_boolean(tree)
                     || (directive.operation == CheckerOperation::Require
                         && (super::checker_flow::single_lexical_requirement(tree).is_some()
-                            || authenticated_boolean_formal(tree))))
+                            || authenticated_boolean_formal(tree)))
+                    || (directive.operation == CheckerOperation::Narrow
+                        && body.structure.checker_has_exact_boolean_narrow
+                        && !body.structure.checker_has_unsupported_boolean_narrow_body
+                        && authenticated_boolean_formal(tree)))
                 || (directive.operation == CheckerOperation::Require
                     && body.structure.checker_ordinary_integer_comparisons.contains_key(site)))))
         && !directive.output.has_module_values
