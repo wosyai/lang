@@ -10505,3 +10505,29 @@ u8() inspect = fn {
         }
     }
 }
+
+#[test]
+fn previous_checked_reference_lanes_keep_their_own_referents() {
+    let text = "%%start
+u8() inspect = fn {
+    u8 first_value = 3;
+    u8 second_value = 8;
+    u8 next_left = 4;
+    u8 next_right = 7;
+    *u8 left = &first_value;
+    *u8 right = &second_value;
+    *u8 first, *u8 second = (left, right = &next_left, &next_right);
+    *first + 2 * *second + 4 * *left + *right
+};
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{layout:?}: {:?}", build.diagnostics());
+        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = emitted.expect("retain the real referent in each previous reference lane").to_text();
+            assert!(llvm.contains("assignment_previous"));
+            assert!(llvm.contains("insertvalue { ptr, ptr }"));
+        }
+    }
+}

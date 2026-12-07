@@ -207,6 +207,7 @@ struct EmitState<'ctx, 'module> {
     return_owner_slots: BTreeMap<usize, PointerValue<'ctx>>,
     runtime_array_owners: BTreeMap<String, bool>,
     assignment_array_receipts: HashMap<(u32, u32, usize), bool>,
+    assignment_checked_receipts: HashMap<(u32, u32, usize), Option<inkwell::values::IntValue<'ctx>>>,
     runtime_array_allocations: BTreeMap<String, bool>,
     runtime_array_live: BTreeMap<String, PointerValue<'ctx>>,
     mutable_runtime_allocations: BTreeSet<(u32, u32)>,
@@ -2011,6 +2012,20 @@ fn release_discarded_assignment_output<'ctx>(
             store_value(context, state, slot, ty, value)?;
             runtime_array::drop_inline_owners(context, state, slot, ty)?;
         }
+    } else if matches!(ty, ScalarType::CheckedReference { .. }) {
+        let key = (assignment.span.start, assignment.span.end, position);
+        let owner = *state.assignment_checked_receipts.get(&key)
+            .ok_or_else(|| format!("missing discarded previous checked owner at {:?}", assignment.span))?;
+        if let Some(owner) = owner {
+            declare_core_runtime(context, state.module);
+            let pointer = take_basic(value)?.into_pointer_value();
+            let live = state.builder.build_is_not_null(pointer, "discarded_previous_reference_live")
+                .map_err(builder_error)?;
+            let release = state.builder.build_and(live, owner, "discarded_previous_reference_owns")
+                .map_err(builder_error)?;
+            ownership::consume_runtime_array_release(context, state,
+                ownership::RuntimeArrayRelease { pointer: pointer.into(), live: Some(release) })?;
+        }
     } else if memory::uses_address_value(ty, state.layouts) {
         runtime_array::drop_inline_owners(context, state, take_basic(value)?.into_pointer_value(), ty)?;
     }
@@ -2089,6 +2104,12 @@ fn transition_automatic_return_result_binding_initialization(
         return Ok(());
     };
     let (source, owner_flag) = match value {
+        ScalarExpression::Assignment(assignment) => {
+            let key = (assignment.span.start, assignment.span.end, output);
+            let owner = *state.assignment_checked_receipts.get(&key)
+                .ok_or_else(|| format!("missing previous checked owner at {:?}, output {output}", assignment.span))?;
+            (owner.is_some(), owner)
+        }
         ScalarExpression::Call { span, .. } => match state
             .checked_call_owners
             .get(&(span.start, span.end, output))
@@ -2451,6 +2472,7 @@ fn emit_function<'ctx, 'module>(
         return_owner_slots: BTreeMap::new(),
         runtime_array_owners: BTreeMap::new(),
         assignment_array_receipts: HashMap::new(),
+        assignment_checked_receipts: HashMap::new(),
         runtime_array_allocations: BTreeMap::new(),
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations: mutable_runtime_allocations(reference_cfg),
@@ -2626,6 +2648,7 @@ fn emit_main<'ctx, 'module>(
         return_owner_slots: BTreeMap::new(),
         runtime_array_owners: BTreeMap::new(),
         assignment_array_receipts: HashMap::new(),
+        assignment_checked_receipts: HashMap::new(),
         runtime_array_allocations: BTreeMap::new(),
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations: BTreeSet::new(),
@@ -2773,6 +2796,7 @@ fn emit_project_function<'ctx, 'module>(
         return_owner_slots: BTreeMap::new(),
         runtime_array_owners: BTreeMap::new(),
         assignment_array_receipts: HashMap::new(),
+        assignment_checked_receipts: HashMap::new(),
         runtime_array_allocations: BTreeMap::new(),
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations: mutable_runtime_allocations(reference_cfg),
@@ -2974,6 +2998,7 @@ fn emit_project_main<'ctx, 'module>(
         return_owner_slots: BTreeMap::new(),
         runtime_array_owners: BTreeMap::new(),
         assignment_array_receipts: HashMap::new(),
+        assignment_checked_receipts: HashMap::new(),
         runtime_array_allocations: BTreeMap::new(),
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations: BTreeSet::new(),
@@ -3831,6 +3856,7 @@ struct AssignmentValue<'ctx> {
     provenance: RuntimeArrayAssignmentProvenance,
     call_flag: Option<inkwell::values::IntValue<'ctx>>,
     joined_source: Option<JoinedAssignmentSource<'ctx>>,
+    checked_replacement_owner: Option<inkwell::values::IntValue<'ctx>>,
     runtime_array_source: Option<PointerValue<'ctx>>,
     same_array_rebind: bool,
 }
@@ -4154,6 +4180,23 @@ fn capture_previous_assignment_outputs<'ctx>(
                 };
                 state.assignment_array_receipts.insert((assignment.span.start, assignment.span.end, saved.len()), owns);
             }
+            if matches!(staged.ty, ScalarType::CheckedReference { .. })
+                && matches!(destination, AssignmentDestination::Existing(_))
+            {
+                let crate::ScalarPlace::Name { name, .. } = &target.place else {
+                    return Err("checked previous result needs a resolved owning storage route".into());
+                };
+                let owner = if let Some((slot, _)) = state.joined_return_bindings.get(name) {
+                    Some(state.builder.build_load(context.bool_type(), *slot, "assignment_previous_checked_owner")
+                        .map_err(builder_error)?.into_int_value())
+                } else if state.automatic_return_result_owners.remove(name).is_some() {
+                    Some(state.checked_owner_flags.remove(name)
+                        .unwrap_or_else(|| context.bool_type().const_int(1, false)))
+                } else {
+                    None
+                };
+                state.assignment_checked_receipts.insert((assignment.span.start, assignment.span.end, saved.len()), owner);
+            }
             let value = match destination {
                 AssignmentDestination::Unit => EmitValue::Unit,
                 AssignmentDestination::Existing(pointer) => {
@@ -4217,6 +4260,11 @@ fn emit_assignment<'ctx, 'module>(
         .collect::<Result<Vec<_>, String>>()?;
     let owners =
         stage_joined_assignment_owners(context, state, assignment, &values, &mut previous)?;
+    if capture_result {
+        for previous in previous.iter_mut().flatten() {
+            previous.owner = context.bool_type().const_zero();
+        }
+    }
     let runtime_arrays =
         stage_runtime_array_assignments(context, state, assignment, &values, &destinations, capture_result)?;
     let discarded = values.split_off(assignment.targets.len().min(values.len()));
@@ -4239,6 +4287,7 @@ fn emit_assignment<'ctx, 'module>(
             provenance: _,
             call_flag,
             joined_source: _,
+            checked_replacement_owner,
             runtime_array_source: _,
             same_array_rebind: _,
         } = staged;
@@ -4260,6 +4309,9 @@ fn emit_assignment<'ctx, 'module>(
             joined_owner,
         )?;
         transition_runtime_array_assignment(context, state, target, runtime_array)?;
+        if capture_result {
+            install_checked_replacement_for_previous_assignment(state, target, expression, &ty, checked_replacement_owner);
+        }
         store_value(context, state, destination, &ty, value)?;
         aggregate_transfer::enroll_scalar_descriptor(state, target, expression, position, &ty, call_flag)?;
     }
@@ -4345,6 +4397,11 @@ fn emit_project_assignment<'ctx, 'module>(
         .collect::<Result<Vec<_>, String>>()?;
     let owners =
         stage_joined_assignment_owners(context, state, assignment, &values, &mut previous)?;
+    if capture_result {
+        for previous in previous.iter_mut().flatten() {
+            previous.owner = context.bool_type().const_zero();
+        }
+    }
     let runtime_arrays =
         stage_runtime_array_assignments(context, state, assignment, &values, &destinations, capture_result)?;
     let discarded = values.split_off(assignment.targets.len().min(values.len()));
@@ -4367,6 +4424,7 @@ fn emit_project_assignment<'ctx, 'module>(
             provenance: _,
             call_flag,
             joined_source: _,
+            checked_replacement_owner,
             runtime_array_source: _,
             same_array_rebind: _,
         } = staged;
@@ -4388,6 +4446,9 @@ fn emit_project_assignment<'ctx, 'module>(
             joined_owner,
         )?;
         transition_runtime_array_assignment(context, state, target, runtime_array)?;
+        if capture_result {
+            install_checked_replacement_for_previous_assignment(state, target, expression, &ty, checked_replacement_owner);
+        }
         store_value(context, state, destination, &ty, value)?;
         aggregate_transfer::enroll_scalar_descriptor(state, target, expression, position, &ty, call_flag)?;
     }
@@ -4402,6 +4463,30 @@ fn emit_project_assignment<'ctx, 'module>(
         (crate::ScalarOutput { ty, span: assignment.span }, value)
     }).unzip();
     memory::build_aggregate(context, state, &crate::ScalarOutputSequence { outputs, span: assignment.span }, values)
+}
+
+fn install_checked_replacement_for_previous_assignment<'ctx>(
+    state: &mut EmitState<'ctx, '_>,
+    target: &crate::scalar::ScalarAssignmentTarget,
+    expression: &ScalarExpression,
+    ty: &ScalarType,
+    owner: Option<inkwell::values::IntValue<'ctx>>,
+) {
+    let ScalarType::CheckedReference { inner, .. } = ty else { return; };
+    let crate::ScalarPlace::Name { name, .. } = &target.place else { return; };
+    if state.joined_return_bindings.contains_key(name) { return; }
+    if let Some(owner) = owner {
+        if let ScalarExpression::Name { name: source, .. } = expression {
+            state.automatic_return_result_owners.remove(source);
+            state.checked_owner_flags.remove(source);
+        }
+        state.automatic_return_result_owners.insert(name.clone(), ScalarAutomaticReturnResult {
+            aggregate_type: inner.as_ref().clone(),
+            allocation_identity: ScalarAllocationIdentity { binding: name.clone() },
+            state: ScalarAutomaticReturnResultState::Live,
+        });
+        state.checked_owner_flags.insert(name.clone(), owner);
+    }
 }
 
 fn transition_joined_checked_assignment<'ctx, 'module>(
@@ -4964,6 +5049,21 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
             };
             let runtime_array_source = provenance.source_name.as_ref().filter(|_| provenance.result.owns())
                 .and_then(|name| state.storage.get(name).map(|(storage, _)| *storage));
+            let checked_replacement_owner = if matches!(ty, ScalarType::CheckedReference { .. }) {
+                match expression {
+                    ScalarExpression::Assignment(assignment) => state.assignment_checked_receipts
+                        .get(&(assignment.span.start, assignment.span.end, output_position)).copied().flatten(),
+                    ScalarExpression::Name { name, .. } if state.automatic_return_result_owners.contains_key(name) =>
+                        Some(state.checked_owner_flags.get(name).copied()
+                            .unwrap_or_else(|| context.bool_type().const_int(1, false))),
+                    ScalarExpression::Call { span, .. } => match state.checked_call_owners.get(&(span.start, span.end, output_position)) {
+                        Some(CheckedCallOwner::Fresh) => Some(context.bool_type().const_int(1, false)),
+                        Some(CheckedCallOwner::Mixed) => state.call_owner_flags.get(&output_position).copied(),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            } else { None };
             let value = extract_output(state, &value, output_position)?;
             if ty == ScalarType::Unit {
                 values.push(AssignmentValue {
@@ -4974,6 +5074,7 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
                     provenance: provenance.clone(),
                     call_flag: None,
                     joined_source: None,
+                    checked_replacement_owner: None,
                     runtime_array_source: None,
                     same_array_rebind: false,
                 });
@@ -5004,6 +5105,7 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
                 provenance: provenance.clone(),
                 call_flag: state.call_owner_flags.get(&output_position).copied(),
                 joined_source,
+                checked_replacement_owner,
                 runtime_array_source,
                 same_array_rebind: same_array_rebind && output_position == 0,
             });

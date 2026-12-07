@@ -1303,6 +1303,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let parent = OccurrenceParent::Expression(ordinal);
         let unsupported = || self.missing_context(assignment.span,
             ReferenceAnalysisErrorReason::AssignmentValueOwnershipNotImplemented);
+        let mut checked_outputs = Vec::with_capacity(assignment.targets.len());
         for (position, target) in assignment.targets.iter().enumerate() {
             let ordinal = self.place_ordinal(parent, OccurrenceEdge::AssignmentExpressionDestination(position));
             let ty = self.call_sites.structure.checked_types.places.get(&ordinal)
@@ -1311,25 +1312,26 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         .and_then(|id| self.binding_types.get(id)),
                     _ => None,
                 }).ok_or_else(unsupported)?;
-            if !self.assignment_previous_is_plain(ty)
-            {
+            let checked = matches!(ty, ScalarType::CheckedReference { .. });
+            if !checked && !self.assignment_previous_is_plain(ty) {
                 return Err(unsupported());
             }
+            checked_outputs.push(checked);
         }
         let mut replacements = Vec::with_capacity(assignment.targets.len());
         for (position, rhs) in assignment.rhs().evaluations() {
             let ordinal = self.expression_ordinal(parent, OccurrenceEdge::AssignmentExpressionRhs(position));
-            self.expression(rhs, scope, ordinal)?;
+            let value = self.expression(rhs, scope, ordinal)?;
             let point = self.cursor.expect("evaluated assignment RHS");
             self.move_value(rhs, scope, ordinal)?;
             if let Some(outputs) = self.assignment_previous_outputs.get(&ordinal) {
-                replacements.extend(outputs.iter().copied());
+                replacements.extend(outputs.iter().map(|&point| (point, ReferenceValue::Uncomputed)));
             } else {
-                replacements.push(point);
+                replacements.push((point, value));
                 if position == 0 && matches!(rhs, ScalarExpression::Call { .. }) {
                     for position in assignment.rhs().projected_outputs() {
                         let projection = self.project_call_output(point, position);
-                        replacements.push(projection);
+                        replacements.push((projection, ReferenceValue::Uncomputed));
                     }
                 }
             }
@@ -1353,23 +1355,38 @@ impl<'a> ReferenceFlowBuilder<'a> {
             destinations.push(destination);
         }
         let mut captured = Vec::with_capacity(destinations.len());
-        for (target, saved) in assignment.targets.iter().zip(&destinations) {
+        for ((target, saved), &checked) in assignment.targets.iter().zip(&destinations).zip(&checked_outputs) {
             let (pointer_point, candidates) = match saved {
                 ReferenceAssignmentDestination::Resolved(place) => (None, vec![place.clone()]),
                 ReferenceAssignmentDestination::Through(point) => (Some(*point), Vec::new()),
                 ReferenceAssignmentDestination::EvaluationOnly => (None, Vec::new()),
                 _ => unreachable!("assignment expression has only existing storage"),
             };
-            captured.push(self.point(CfgPointKind::ReadPlace {
-                place: target.place.clone(), pointer_point, candidates, reads_origin: false,
-            }, target.target_span, scope, BTreeSet::new()));
+            captured.push(self.point_with_origins(CfgPointKind::ReadPlace {
+                place: target.place.clone(), pointer_point, candidates, reads_origin: checked,
+            }, target.target_span, scope, (!checked).then(BTreeSet::new)));
         }
+        let first_previous = captured.first().copied();
         self.assignment_previous_outputs.insert(ordinal, captured);
         let capture = (assignment.targets.len() > 1).then(|| self.point(
             CfgPointKind::CaptureAssignmentPrevious { writes: Vec::new() },
             assignment.span, scope, BTreeSet::new(),
         ));
-        for ((target, saved), rhs_point) in assignment.targets.iter().zip(destinations).zip(replacements) {
+        for (((target, saved), (rhs_point, value)), &checked) in assignment.targets.iter()
+            .zip(destinations).zip(replacements).zip(&checked_outputs)
+        {
+            if checked {
+                if let ReferenceAssignmentDestination::Resolved(place) = &saved {
+                    if place.projections.is_empty() && self.binding_types.contains_key(&place.binding) {
+                        self.checked.insert(place.binding.clone());
+                        if let ReferenceValue::Checked(ref origins) = value {
+                            self.origins.insert(place.binding.clone(), origins.clone());
+                        } else {
+                            self.origins.remove(&place.binding);
+                        }
+                    }
+                }
+            }
             let operation = match saved {
                 ReferenceAssignmentDestination::Resolved(target) => CfgPointKind::Assign {
                     target, rhs_point, previous_origins: BTreeSet::new(), previous_loans: Vec::new(),
@@ -1381,14 +1398,28 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 ReferenceAssignmentDestination::EvaluationOnly => continue,
                 _ => unreachable!("assignment expression has only existing storage"),
             };
-            let write = self.point(operation, target.target_span, scope, BTreeSet::new());
+            let origins = if checked {
+                match value {
+                    ReferenceValue::Checked(origins) => Some(origins),
+                    ReferenceValue::Uncomputed => None,
+                    ReferenceValue::Other => return Err(self.missing_context(
+                        target.target_span, ReferenceAnalysisErrorReason::MissingCheckedReferenceOrigin)),
+                }
+            } else { Some(BTreeSet::new()) };
+            let write = self.point_with_origins(operation, target.target_span, scope, origins);
             if let Some(capture) = capture {
                 let CfgPointKind::CaptureAssignmentPrevious { writes } = &mut self.cfg.points[capture.0].kind
                     else { unreachable!("assignment capture node"); };
                 writes.push(write);
             }
         }
-        Ok(ReferenceValue::Other)
+        if checked_outputs.first() == Some(&true) {
+            self.uncomputed_point(CfgPointKind::MatchOutput(vec![first_previous.expect("first previous value")]),
+                assignment.span, scope);
+            Ok(ReferenceValue::Uncomputed)
+        } else {
+            Ok(ReferenceValue::Other)
+        }
     }
 
     fn evaluate_expression(
@@ -3151,7 +3182,13 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     self.expression(&binding.output_values[*source].value, scope, *expression)?;
                 }
                 BindingOutput::ProjectPrimary { output } => {
-                    if let Some(producer) = call_producer {
+                    if let Some(previous) = self.assignment_previous_outputs.get(&primary)
+                        .and_then(|outputs| outputs.get(*output)).copied()
+                    {
+                        if matches!(receiver.ty, ScalarType::CheckedReference { .. }) {
+                            self.uncomputed_point(CfgPointKind::MatchOutput(vec![previous]), receiver.span, scope);
+                        }
+                    } else if let Some(producer) = call_producer {
                         self.project_call_output(producer, *output);
                     }
                 }
