@@ -36,11 +36,11 @@ fn sibling_store(artifact: &Path) -> std::path::PathBuf {
 }
 
 fn with_acknowledged_source<T>(
-    root: &Path, target: &str,
+    root: &Path, target: &str, restore_lost_source: bool,
     read: impl FnOnce(Option<&wosy_daemon::SourceView>) -> Result<T, String>,
 ) -> Result<T, String> {
     let lookup = (|| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
-        for path in [".wosy/client.sqlite", ".wosy/cst/nodes.sqlite", ".wosy/incremental-daemon"] {
+        for path in [".wosy/client.sqlite", ".wosy/cst/nodes.sqlite"] {
             match fs::symlink_metadata(root.join(path)) {
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -51,16 +51,31 @@ fn with_acknowledged_source<T>(
         let state = SqliteSourceState::open(root, ClientSourceLimits {
             nodes: usize::MAX, encoded_bytes: usize::MAX,
         })?;
-        Ok(state.capture_acknowledged_source(target)?.map(|selected| (selected, custody)))
+        Ok(state.capture_acknowledged_source(target)?.map(|selected| (selected, state, custody)))
     })().map_err(|error| format!("cannot open acknowledged authored CST: {error}"))?;
-    let Some((selected, custody)) = lookup else { return read(None); };
+    let Some((selected, mut state, custody)) = lookup else { return read(None); };
+    if !restore_lost_source {
+        match fs::symlink_metadata(custody.store_path()) {
+            Ok(_) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return read(None),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().map_err(|error| error.to_string())?;
     runtime.block_on(async {
         let store = custody.open_store().map_err(|error| error.to_string())?;
-        let result = (|| {
-            let view = store.snapshot(selected.selection().root).map_err(|error| error.to_string())?;
+        let result = async {
+            let root = selected.selection().root;
+            let mut view = store.snapshot(root).map_err(|error| error.to_string())?;
+            if view.is_none() && restore_lost_source {
+                if let Some(replay) = state.replay_captured_source(&selected).map_err(|error| error.to_string())? {
+                    store.publish(root, &replay.source.delta).await.map_err(|error| error.to_string())?;
+                    view = store.snapshot(root).map_err(|error| error.to_string())?;
+                    if view.is_none() { return Err("replayed authored CST is absent from the selected source store".into()); }
+                }
+            }
             read(view.as_ref())
-        })();
+        }.await;
         store.close().await.map_err(|error| error.to_string())?;
         result
     })
@@ -78,7 +93,7 @@ pub(super) fn select_for_parse(
 ) -> Result<Option<wosy_daemon::AuthoredFile>, String> {
     if !enabled() { return Ok(None); }
     let policy = authored_policy(categories);
-    with_acknowledged_source(root, target, |view| match view {
+    with_acknowledged_source(root, target, true, |view| match view {
         Some(view) => view.authored_parse_entry(target, source, &policy).map_err(|e| e.to_string()),
         None => Ok(None),
     })
@@ -89,7 +104,7 @@ pub(super) fn compile_with_selected_cst(
     layout: ScalarTargetLayout, exports: Option<&BTreeMap<String, String>>,
 ) -> Result<(LlvmPartition, Vec<SourceObservation>), String> {
     let policy = authored_policy(&project.comment_categories);
-    with_acknowledged_source(root, target, |view| {
+    with_acknowledged_source(root, target, false, |view| {
         let mut restored = 0_usize;
         let partition = compile_project_with_cst(root, project, configuration, layout, exports, |file, identity| {
             let Some(view) = view else { return Ok(None); };

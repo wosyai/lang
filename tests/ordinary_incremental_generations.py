@@ -142,6 +142,17 @@ def check_parse_reuse(root):
     assert (cst / "current.json").read_bytes() == ordinary
     assert (cst / f"{revision}.json").read_bytes() == snapshot
 
+    # This disposable fixture has no live daemon at this point. Retain its
+    # acknowledged SQLite CST and remove only the recomputable SurrealKV
+    # directory. Fresh Parse must replay the exact selected generation and
+    # reuse its CST, without invoking Build to recreate it first.
+    selected = generation(root)
+    shutil.rmtree(root / ".wosy/incremental-daemon")
+    assert "reused acknowledged authored CST" in parse(True)
+    assert generation(root) == selected
+    assert (cst / "current.json").read_bytes() == ordinary
+    assert (cst / f"{revision}.json").read_bytes() == snapshot
+
     dep = root / "dependency/src/child.w"
     original_dep = dep.read_text()
     try:

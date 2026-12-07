@@ -370,6 +370,15 @@ impl SqliteSourceState {
         self.replay_acknowledged_at(captured, None)
     }
 
+    /// Restore an exact command-captured generation after loss of the
+    /// recomputable daemon store. The client closure is sufficient; no
+    /// live workspace reads or parser calls are part of this recovery.
+    pub fn replay_captured_source(
+        &mut self, captured: &AcknowledgedSourceGeneration,
+    ) -> Result<Option<SourceReplay>> {
+        self.replay_acknowledged_at(captured.selection(), Some(captured.generation()))
+    }
+
     pub(crate) fn replay_acknowledged_at(
         &mut self, captured: &wosy_protocol::BuildSourceSelection, epoch: Option<i64>,
     ) -> Result<Option<SourceReplay>> {
