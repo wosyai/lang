@@ -334,18 +334,24 @@ fn consumed_shared_peers(
     calls: &FunctionCallSites,
     release_sites: &HashMap<OccurrenceOrdinal, usize>,
 ) -> BTreeSet<(usize, usize)> {
-    let mut sites = release_sites.iter();
-    let Some((&release, &releasing)) = sites.next() else { return BTreeSet::new(); };
-    if sites.next().is_some() { return BTreeSet::new(); }
-    if calls.call_occurrences.len() != 1 || !calls.assignments.is_empty()
+    if release_sites.is_empty() || calls.call_occurrences.len() != release_sites.len()
+        || !calls.assignments.is_empty()
         || !calls.structure.blocks.get(calls.structure.root.0).is_some_and(|root| root.span == function.body.span)
-        || !calls.structure.blocks.iter().any(|block| block.items.iter().any(|item| matches!(item.kind,
-            BlockItemKind::Evaluation { expression } if expression == release)))
-        || !calls.boundary.parameters.get(releasing).is_some_and(|slot| is_shared_scalar(&slot.ty))
     {
         return BTreeSet::new();
     }
-    let Some(release_site) = calls.occurrences.get(release.0) else { return BTreeSet::new(); };
+    let evaluations: HashSet<_> = calls.structure.blocks.iter().flat_map(|block| &block.items)
+        .filter_map(|item| match item.kind {
+            BlockItemKind::Evaluation { expression } => Some(expression),
+            _ => None,
+        }).collect();
+    let mut releases_by_slot: BTreeMap<usize, Vec<OccurrenceOrdinal>> = BTreeMap::new();
+    for (&release, &formal) in release_sites {
+        if !evaluations.contains(&release) || calls.occurrences.get(release.0).is_none() {
+            return BTreeSet::new();
+        }
+        releases_by_slot.entry(formal).or_default().push(release);
+    }
     let PlainNameFacts::Prepared(names) = &calls.plain_names else { return BTreeSet::new(); };
     let mut parents = HashMap::new();
     for (&(parent, edge), node) in &calls.structure.edges {
@@ -358,32 +364,51 @@ fn consumed_shared_peers(
             parents.insert(node, None);
         }
     }
-    let release_choices = peer_control_choices(calls.structure.root, release, &parents);
-    calls.boundary.parameters.iter().filter_map(|peer| {
-        if peer.ordinal == releasing || !is_shared_scalar(&peer.ty)
-            || formal_has_named_place(calls, function, peer)
-        { return None; }
-        let ScalarType::CheckedReference { inner, .. } = &peer.ty else { return None; };
-        let exact_uses = names.iter().filter(|(_, identity)| matches!(identity, PlainNameIdentity::Lexical(binding)
-            if is_root_formal(binding, function, peer.span))).all(|(read, _)| {
-            let Some(Some((OccurrenceParent::Place(place), OccurrenceEdge::DereferencePointer))) =
-                parents.get(&OccurrenceParent::Expression(*read))
-                else { return false; };
-            let Some(Some((OccurrenceParent::Expression(result), OccurrenceEdge::ExpressionPlace))) =
-                parents.get(&OccurrenceParent::Place(*place))
-                else { return false; };
-            let before_release = calls.occurrences.get(result.0).is_some_and(|site| site.span.end <= release_site.span.start);
-            let exclusive = !before_release && release_choices.as_ref().is_some_and(|releases| {
-                peer_control_choices(calls.structure.root, *result, &parents).is_some_and(|reads| {
-                    releases.iter().any(|(condition, path)| reads.get(condition).is_some_and(|other| other != path))
+    let release_choices: HashMap<_, _> = release_sites.keys().map(|&release| {
+        (release, peer_control_choices(calls.structure.root, release, &parents))
+    }).collect();
+    let mut compatible = BTreeSet::new();
+    for (&releasing, releases) in &releases_by_slot {
+        if !calls.boundary.parameters.get(releasing).is_some_and(|slot| is_shared_scalar(&slot.ty)) {
+            continue;
+        }
+        for peer in &calls.boundary.parameters {
+            // Required owner slots must remain independent even when their
+            // types match. Only read-only peers can share their allocation.
+            if releases_by_slot.contains_key(&peer.ordinal) || !is_shared_scalar(&peer.ty)
+                || formal_has_named_place(calls, function, peer)
+            {
+                continue;
+            }
+            let ScalarType::CheckedReference { inner, .. } = &peer.ty else { continue; };
+            let exact_uses = names.iter().filter(|(_, identity)| matches!(identity, PlainNameIdentity::Lexical(binding)
+                if is_root_formal(binding, function, peer.span))).all(|(read, _)| {
+                let Some(Some((OccurrenceParent::Place(place), OccurrenceEdge::DereferencePointer))) =
+                    parents.get(&OccurrenceParent::Expression(*read))
+                    else { return false; };
+                let Some(Some((OccurrenceParent::Expression(result), OccurrenceEdge::ExpressionPlace))) =
+                    parents.get(&OccurrenceParent::Place(*place))
+                    else { return false; };
+                if calls.structure.checked_types.expressions.get(result) != Some(inner.as_ref())
+                    || calls.structure.checked_types.places.get(place) != Some(inner.as_ref())
+                {
+                    return false;
+                }
+                let Some(read_site) = calls.occurrences.get(result.0) else { return false; };
+                let read_choices = peer_control_choices(calls.structure.root, *result, &parents);
+                releases.iter().all(|release| {
+                    read_site.span.end <= calls.occurrences[release.0].span.start
+                        || release_choices[release].as_ref().is_some_and(|choices| {
+                            read_choices.as_ref().is_some_and(|reads| {
+                                choices.iter().any(|(condition, path)| reads.get(condition).is_some_and(|other| other != path))
+                            })
+                        })
                 })
             });
-            calls.structure.checked_types.expressions.get(result) == Some(inner.as_ref())
-                && calls.structure.checked_types.places.get(place) == Some(inner.as_ref())
-                && (before_release || exclusive)
-        });
-        exact_uses.then_some((releasing, peer.ordinal))
-    }).collect()
+            if exact_uses { compatible.insert((releasing, peer.ordinal)); }
+        }
+    }
+    compatible
 }
 
 // A closed forwarding body can preserve an already proven ordering contract

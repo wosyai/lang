@@ -2807,3 +2807,60 @@ if (selected(4,true) != 7 || selected(4,false) != 9) { core.system_panic(); };
             "{target}: {:?}", result.diagnostics());
     }
 }
+#[test]
+fn a_shared_peer_is_ordered_against_each_retirement_of_its_exact_owner() {
+    let valid = r#"%%start
+u8(*u8, *u8, *u8, *u8) read_and_dispose = fn(first, a, second, b) {
+    u8 left = *a;
+    core.free(first);
+    u8 right = *b;
+    core.free(second);
+    left + right
+};
+u8(u64) prepare_value = fn(count) {
+    u8[count] left;
+    u8[count] right;
+    left[0] = 7;
+    right[0] = 12;
+    *u8 a = &left[0];
+    *u8 b = &right[0];
+    read_and_dispose(a, a, b, b)
+};
+if (prepare_value(4) != 19) { core.system_panic(); };
+%%end"#;
+    let late = valid.replace("    left + right", "    left + right + *a - 7");
+    let same = valid.replace("read_and_dispose(a, a, b, b)", "read_and_dispose(a, a, a, b)");
+    let swapped = valid.replace("read_and_dispose(a, a, b, b)", "read_and_dispose(a, b, b, a)");
+    let branched = valid.replace(
+        "u8(*u8, *u8, *u8, *u8) read_and_dispose = fn(first, a, second, b) {",
+        "u8(*u8, *u8, *u8, *u8, bool) read_and_dispose = fn(first, a, second, b, branch) {",
+    ).replace("    core.free(first);", "    if (branch) { core.free(first); } else { core.free(first); };")
+        .replace("read_and_dispose(a, a, b, b)", "read_and_dispose(a, a, b, b, count == 4)");
+    for (layout, target) in [(ScalarTargetLayout::NATIVE64, "native64"), (ScalarTargetLayout::WASM32, "wasm32")] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+        let prepare = |program: &str| {
+            let parsed = parse_source(source.clone(), program.into(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{target}: {:?}", parsed.diagnostics);
+            let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+            prepare_scalar_project(vec![(declarations, vec![])], vec![source.clone()],
+                ScalarPreparationInputs { target_layout: layout }).unwrap()
+        };
+        for (name, program) in [("sequential", valid), ("conditional", branched.as_str())] {
+            let prepared = prepare(program);
+            let result = analyze_scalar_build(&prepared);
+            assert!(result.diagnostics().is_empty(), "{target} {name}: {:?}", result.diagnostics());
+            let single = wosy_compiler::emit_scalar_build_single_module_llvm(&result).expect("single multi-release").to_text();
+            let project = emit_scalar_build_project_llvm(&result).expect("project multi-release").to_text();
+            if let Some(out) = std::env::var_os("WOSY_CHECKED_MULTI_OWNER_RELEASE_IR_DIR") {
+                for (route, ir) in [("standalone", single), ("project", project)] {
+                    std::fs::write(std::path::PathBuf::from(&out).join(format!("{name}-{target}-{route}.ll")), ir).unwrap();
+                }
+            }
+        }
+        for bad in [&late, &same, &swapped] {
+            let prepared = prepare(bad);
+            let result = analyze_scalar_build(&prepared);
+            assert!(result.diagnostics().iter().any(|d| d.code == "B0003"), "{target}: {:?}", result.diagnostics());
+        }
+    }
+}
