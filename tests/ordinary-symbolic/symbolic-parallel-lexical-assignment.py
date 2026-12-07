@@ -132,7 +132,32 @@ affine_transfer = f"""%%start
         if (first == 3) {{ core.require(second != 2, {report(196,"HIGH",("branch.json","second"))}); }};
     }};
 %%end"""
+affine_reflect = f"""%%start
+    unit(i8) audit = fn(input) {{
+        core.narrow(input >= 0 && input <= 4, {report(190,"NO-VALID-ENTRY")});
+        i8 left = input;
+        i8 right = 10 - input;
+        i8 last = 0;
+        left, right, last = right, left, right;
+        core.require(left == last, {report(195,"DUPLICATED-ORIGIN-LOST")});
+        if (left == 7) {{ core.require(right != 3, {report(196,"REFLECTED",("branch.json","right"))}); }};
+    }};
+%%end"""
+affine_forget = f"""%%start
+    unit(i8) audit = fn(input) {{
+        core.narrow(input >= 0 && input <= 4, {report(190,"NO-VALID-ENTRY")});
+        i8 offset = input + 1;
+        i8 prev = 0;
+        offset, prev = 6, offset;
+        core.require(offset == 6, {report(195,"STALE-CORRELATION")});
+        if (input == 2) {{ core.require(prev != 3, {report(196,"FAITHFUL",("branch.json","prev"))}); }};
+    }};
+%%end"""
 cases = (
+    ("affine-reflected-origin", affine_reflect, 196, b"REFLECTED", b"",
+        {"branch.json": b'{"type":{"kind":"i8"},"value":3}\n'}, {}),
+    ("affine-overwrite-retains-sibling", affine_forget, 196, b"FAITHFUL", b"",
+        {"branch.json": b'{"type":{"kind":"i8"},"value":3}\n'}, {}),
     ("affine-coordinate-swap", affine_transfer, 196, b"HIGH", b"",
         {"branch.json": b'{"type":{"kind":"i8"},"value":2}\n'}, {}),
     ("plain-symbolic-writes", plain, 191, b"POSITIVE", b"NEGATIVE",
@@ -147,6 +172,10 @@ cases = (
         {"branch.json": interval(-128,0)}, {"state.json": interval(1,127)}),
     ("direct-symbolic-comparison", boolean_values.replace(
         "if (input > 0) { false } else { true }", "input <= 0"),
+        196, b"NEGATIVE", b"POSITIVE",
+        {"branch.json": interval(-128,0)}, {"state.json": interval(1,127)}),
+    ("grouped-symbolic-comparison", boolean_values.replace(
+        "if (input > 0) { false } else { true }", "(input <= 0) && (input >= -128)"),
         196, b"NEGATIVE", b"POSITIVE",
         {"branch.json": interval(-128,0)}, {"state.json": interval(1,127)}),
     ("symbolic-directives-in-value-arm", effectful_symbolic, 191, b"ARM", b"NEGATIVE",
