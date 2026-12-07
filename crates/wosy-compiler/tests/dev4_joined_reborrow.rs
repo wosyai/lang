@@ -1959,3 +1959,34 @@ if (inspect(true) != 72472 || inspect(false) != 91572) { core.system_panic(); };
     assert_ne!(program, owner_before_child_last_read);
     check(&owner_before_child_last_read, Expected::Declined);
 }
+
+#[test]
+fn selected_allocation_release_sites_must_be_path_exclusive() {
+    let program = r#"%%start
+u8(*u8) read_selected = fn(view) { *view };
+u8(u64, bool, bool) observe = fn(count, choose, branch) {
+    u8[count] first;
+    u8[count] second;
+    first[0] = 7;
+    second[0] = 9;
+    *!u8 parent = null;
+    if (choose) { parent = &!first[0]; } else { parent = &!second[0]; };
+    *u8 child = &(*parent);
+    u8 observed = read_selected(child);
+    if (branch) { unsafe { core.free(parent); }; } else { unsafe { core.free(parent); }; };
+    observed
+};
+if (observe(2, true, false) != 7 || observe(2, false, true) != 9) { core.system_panic(); };
+%%end"#;
+    check_case(program, Expected::Valid, Some("WOSY_JOINED_EXCLUSIVE_RELEASE_ARMS_IR_DIR"));
+    let same_path = program.replace(
+        "} else { unsafe { core.free(parent); }; };",
+        "}; unsafe { core.free(parent); };",
+    );
+    assert_ne!(program, same_path);
+    check(&same_path, Expected::Declined);
+    let too_early = program.replace("    u8 observed = read_selected(child);\n", "")
+        .replace("    observed\n", "    u8 observed = read_selected(child);\n    observed\n");
+    assert_ne!(program, too_early);
+    check(&too_early, Expected::Declined);
+}

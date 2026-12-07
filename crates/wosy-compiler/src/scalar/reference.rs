@@ -11831,25 +11831,23 @@ fn joined_reborrow_calls_are_supported(
     source: &SourceIdentity, calls: &FunctionCallSites,
     effects: Option<&HashMap<ByteSpan, SharedScalarReadEffect>>,
 ) -> bool {
-    let mut checked_release_carriers = HashSet::new();
     calls.call_occurrences.iter().all(|call| {
         let target = &calls.sites[call.site].target;
         if *target == ResolvedCallTarget::Core(CoreOperationId::Free) {
             let Some(OccurrenceNode::Expression(argument)) = calls.structure.edges.get(&(
                 OccurrenceParent::Expression(call.ordinal), OccurrenceEdge::CallArgument(0),
             )) else { return false };
-            let Some(PlainNameIdentity::Lexical(carrier)) = calls.prepared_plain_name(*argument) else {
+            let Some(PlainNameIdentity::Lexical(_)) = calls.prepared_plain_name(*argument) else {
                 return false;
             };
             // Each exact release participates in the replay of its own
-            // carrier. A second release of the same carrier still needs a
-            // separate path proof and is not admitted here.
+            // carrier. Multiple sites are admitted only by the later CFG
+            // proof that no site's continuation reaches another release.
             return !calls.structure.edges.contains_key(&(
                 OccurrenceParent::Expression(call.ordinal), OccurrenceEdge::CallArgument(1),
             )) && matches!(calls.structure.checked_types.expressions.get(argument),
                     Some(ScalarType::CheckedReference { inner, .. })
-                        if aggregate::ordinary_value(inner))
-                && checked_release_carriers.insert(carrier);
+                        if aggregate::ordinary_value(inner));
         }
         if calls.declared_unsafe_calls.contains(&call.ordinal.0) {
             return false;
@@ -12103,38 +12101,51 @@ fn joined_root_reborrow_binding<'a>(
     }
     let mutable = *mode == ScalarReferenceMutability::Mutable;
     let carrier_releases = checked_releases.get(binding).map_or(&[][..], Vec::as_slice);
-    let carrier_move = match carrier_releases {
-        [] => None,
-        [release] if *release > point.id => {
-            let release = points.get(release.0)?;
-            let CfgPointKind::Release { target: ReleaseTarget::Checked { address_point, address_span, .. } } =
-                &release.kind else { return None };
-            let address = points.get(address_point.0)?;
-            let [next] = address.successors.as_slice() else { return None };
-            if address.id <= point.id || address.scope != release.scope
-                || &address.source_span != address_span || !contains_loan_site(binding, address)
-                || !contains_loan_site(binding, release)
-                || !matches!(&address.kind, CfgPointKind::Read { binding: selected } if selected == binding)
-            { return None; }
-            if *next == release.id {
-                // A Copy shared checked reference can supply its last address
-                // observation without a move. Replay still checks exact
-                // backing ownership and the complete live loan cohort.
-                None
-            } else {
-                let moved = points.get(next.0)?;
-                if moved.id <= address.id || moved.id >= release.id || moved.scope != release.scope
-                    || &moved.source_span != address_span || moved.successors.as_slice() != [release.id]
-                    || !matches!(&moved.kind, CfgPointKind::Move { owner, place,
-                        ty: ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Mutable, inner } }
-                        if owner == binding && &place.binding == binding && place.projections.is_empty()
-                            && matches!(place.place, ScalarPlace::Name { .. }) && aggregate::ordinary_value(inner))
-                { return None; }
-                Some(moved.id)
+    // All sites discharge the same carrier, not merely the same type.
+    // If execution can reach a second release from any of the sites, this
+    // family cannot authorize both, even on a path through a backedge.
+    if carrier_releases.len() > 1 {
+        let sites = carrier_releases.iter().copied().collect::<HashSet<_>>();
+        let mut visited = HashSet::new();
+        let mut frontier = Vec::new();
+        for &release in carrier_releases {
+            frontier.extend_from_slice(&points.get(release.0)?.successors);
+        }
+        while let Some(next) = frontier.pop() {
+            if sites.contains(&next) { return None; }
+            if visited.insert(next) {
+                frontier.extend_from_slice(&points.get(next.0)?.successors);
             }
         }
-        _ => return None,
-    };
+    }
+    let mut carrier_moves = HashSet::new();
+    for &release in carrier_releases {
+        if release <= point.id { return None; }
+        let release = points.get(release.0)?;
+        let CfgPointKind::Release { target: ReleaseTarget::Checked { address_point, address_span, .. } } =
+            &release.kind else { return None };
+        let address = points.get(address_point.0)?;
+        let [next] = address.successors.as_slice() else { return None };
+        if address.id <= point.id || address.scope != release.scope
+            || &address.source_span != address_span || !contains_loan_site(binding, address)
+            || !contains_loan_site(binding, release)
+            || !matches!(&address.kind, CfgPointKind::Read { binding: selected } if selected == binding)
+        { return None; }
+        if *next == release.id {
+            // A Copy shared checked reference observes the address without
+            // moving it; replay still checks ownership and live borrowers.
+            continue;
+        }
+        let moved = points.get(next.0)?;
+        if moved.id <= address.id || moved.id >= release.id || moved.scope != release.scope
+            || &moved.source_span != address_span || moved.successors.as_slice() != [release.id]
+            || !matches!(&moved.kind, CfgPointKind::Move { owner, place,
+                ty: ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Mutable, inner } }
+                if owner == binding && &place.binding == binding && place.projections.is_empty()
+                    && matches!(place.place, ScalarPlace::Name { .. }) && aggregate::ordinary_value(inner))
+        { return None; }
+        carrier_moves.insert(moved.id);
+    }
     let [bind] = point.successors.as_slice() else { return None };
     let child = points.get(bind.0)?;
     let CfgPointKind::Bind { binding: child_binding } = &child.kind else { return None };
@@ -12299,7 +12310,7 @@ fn joined_root_reborrow_binding<'a>(
             | CfgPointKind::Move { place: target, .. } | CfgPointKind::DeferredMove { place: target, .. }
                 if (holders.contains_key(&target.binding)
                     && write_moves.binary_search_by_key(&rest.id, |&(moved, _, _)| moved).is_err())
-                    || (!carrier_releases.is_empty() && &target.binding == binding && carrier_move != Some(rest.id)) =>
+                    || (!carrier_releases.is_empty() && &target.binding == binding && !carrier_moves.contains(&rest.id)) =>
                 return None,
             _ => (),
         }
