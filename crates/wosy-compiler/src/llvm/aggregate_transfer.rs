@@ -2751,14 +2751,25 @@ fn emit_selected_call<'ctx, 'module>(
         }
     }
     let mut operands = Vec::new();
-    for (argument, parameter) in arguments.iter().zip(parameters) {
+    for (slot, (argument, parameter)) in arguments.iter().zip(parameters).enumerate() {
         let emitted = match project {
             Some((module, modules)) => {
                 emit_project_typed_expression(context, state, argument, parameter, module, modules)?
             }
             None => emit_typed_expression(context, state, argument, parameter)?,
         };
-        let operand = take_basic(emitted)?;
+        let operand = if matches!(input, Some(CallInput::Body(inputs))
+            if inputs.iter().any(|&(index, action)| index == slot && action == ClosedInput::GuardedPlain))
+        {
+            if !matches!(parameter, ScalarType::Struct(_)) {
+                return Err("plain nominal argument lost its guarded formal convention".into());
+            }
+            let local = entry_storage_alloca(context, state, parameter, "guarded_plain_input")?;
+            store_value(context, state, local, parameter, emitted)?;
+            local.into()
+        } else {
+            take_basic(emitted)?
+        };
         let operand = if let Some(conditional) = local_temporary {
             let BasicValueEnum::PointerValue(base) = operand else { return Err("missing local temporary backing".into()) };
             let aggregate = state.aggregate.as_mut().expect("local conditional temporary frame");
@@ -2808,7 +2819,8 @@ fn emit_selected_call<'ctx, 'module>(
                         aggregate.inputs.get(&source).copied()
                             .ok_or_else(|| "missing deferred formal base at owner transfer".to_owned())?
                     }
-                    ClosedInput::Plain => context.ptr_type(AddressSpace::default()).const_null(),
+                    ClosedInput::Plain | ClosedInput::GuardedPlain =>
+                        context.ptr_type(AddressSpace::default()).const_null(),
                 };
                 operands.push(base.into());
             }

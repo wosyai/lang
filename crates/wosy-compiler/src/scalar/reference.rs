@@ -23815,8 +23815,9 @@ fn build_function_reference_cfg(
                     || (matches!(&site.ty, ScalarType::Struct(_)) && !place.projections.is_empty()
                         && is_lexical_field_path(&place.projections)));
             let moves = &builder.proof_points.guarded_runtime_moves;
+            let owning_inputs = &builder.proof_points.guarded_owning_inputs;
             if !builder.proof_points.fallible_aliases.is_empty() || !moves.is_empty()
-                || !builder.proof_points.fallible_present_borrows.is_empty()
+                || !builder.proof_points.fallible_present_borrows.is_empty() || !owning_inputs.is_empty()
             {
                 let installed_records = moves.values().filter_map(|receipt|
                     (receipt.replacement.is_none() && matches!(receipt.target_ty, ScalarType::Struct(_)))
@@ -23827,6 +23828,8 @@ fn build_function_reference_cfg(
                         || builder.proof_points.fallible_present_borrows.contains(&point.id)
                         || (place.projections.is_empty() && installed_records.contains(&place.binding)))
                         .then_some(&point.source_span)).chain(moves.values().filter_map(|receipt|
+                        builder.cfg.initial_points.get(receipt.moved.0).map(|point| &point.source_span)))
+                    .chain(owning_inputs.values().filter_map(|receipt|
                         builder.cfg.initial_points.get(receipt.moved.0).map(|point| &point.source_span)))
                     .collect::<HashSet<_>>();
                 let mut diagnosed = errors.iter().filter_map(|error|

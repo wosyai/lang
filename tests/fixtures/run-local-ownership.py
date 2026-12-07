@@ -506,14 +506,15 @@ def sibling_field_cases():
             for name, body, expected in tests]
 
 
-def check(cli, target, name, body, expected, declarations=""):
+def check(cli, target, name, body, expected, declarations="",
+          diagnostic="origin of conflicting place or loan"):
     source = f"%%start\n{TYPES}{declarations}\nu8(bool) inspect = fn(flag) {{\nflag;\n{body}\n}};\n"
     if expected is None:
         source += "inspect(true);\n"
     else:
         first, second = expected
         source += f"if (inspect(true) != {first} || inspect(false) != {second}) {{ core.system_panic(); }};\n"
-    return check_source(cli, target, name, source + "%%end\n", expected is None)
+    return check_source(cli, target, name, source + "%%end\n", expected is None, diagnostic)
 
 
 def check_source(cli, target, name, source, reject=False,
@@ -865,10 +866,16 @@ if __name__ == "__main__":
         ("direct exclusive call loan must prove guarded original exists", """
             Cell available =? { .value = 7; };
             edit_guarded_cell(&!available)
-        """, None, guarded_editor),
+        """, None, guarded_editor, "fallible allocation is not known to be available"),
     ])
     read_owned_cell = "u8(Cell) read_owned_cell = fn(item) { item.value };"
     cases.extend([
+        ("ordinary caller and guarded owner use one exact owning terminal", """
+            Cell plain = { .value = 5; };
+            u8 from_plain = read_owned_cell(plain);
+            Cell guarded =? { .value = 7; };
+            if (&guarded == null) { 0 } else { from_plain + read_owned_cell(guarded) }
+        """, (12, 12), read_owned_cell),
         ("owned argument preserves guarded backing through automatic callee retirement", """
             Cell first =? { .value = 7; };
             if (&first == null) { 0 } else { read_owned_cell(first) }
@@ -931,7 +938,7 @@ if __name__ == "__main__":
             Cell available =? { .value = 7; };
             Cell moved = relay_cell(available);
             moved.value
-        """, None, identity_cell),
+        """, None, identity_cell, "fallible allocation is not known to be available"),
     ])
     results = [check(cli, target, *case) for target in ("host", "wasi") for case in cases]
     retirement = (PROJECT.parents[1] / "conditional-owner-retirement.w").read_text()

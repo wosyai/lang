@@ -2947,6 +2947,7 @@ pub(crate) enum ClosedCall {
 pub(crate) enum ClosedInput {
     Transfer(usize),
     GuardedTransfer { argument: usize, owner: ByteSpan },
+    GuardedPlain,
     ForwardFormal(usize),
     ForwardFormalDeferred(usize),
     Plain,
@@ -3577,6 +3578,7 @@ pub(crate) struct ClosedBody {
     pub(crate) deferred_call_inputs: BTreeMap<usize, usize>,
     // Exact source formal slot -> mixed (plain or owning) admission.
     pub(crate) inputs: BTreeMap<usize, bool>,
+    pub(crate) guarded_nominal_owner_formals: BTreeSet<usize>,
     // Checked primary call occurrence -> exact destination place occurrence.
     pub(crate) same_array_rebinds: BTreeMap<usize, usize>,
     pub(crate) fresh_array_recommits: BTreeMap<usize, ClosedFreshRecommit>,
@@ -11265,6 +11267,7 @@ fn closed_aggregates<'a>(
             }
         }
     }
+    let mut guarded_nominal_owner_formals = BTreeMap::<BodyKey, BTreeSet<usize>>::new();
     let mut input_plans = BTreeMap::<BodyKey, BTreeMap<usize, (Option<(CfgPointId, usize)>, bool)>>::new();
     let mut input_calls = BTreeMap::<BodyKey, BTreeMap<usize, ClosedInputArguments>>::new();
     // A single direct transfer needs no join. Up to two terminal transfers may
@@ -11516,6 +11519,18 @@ fn closed_aggregates<'a>(
             terminal_formals.push((callee, slot));
             Some(endpoint)
         };
+        let guarded_nominal = users.iter().any(|&(caller, point, ordinal, _, _)|
+            guarded_inputs.contains_key(&(caller, point, ordinal, slot)));
+        if guarded_nominal {
+            if release.is_none() || multiple || initializer_users.contains_key(&(callee, slot))
+                || users.iter().any(|&(caller, point, ordinal, _, origins)|
+                    !guarded_inputs.contains_key(&(caller, point, ordinal, slot))
+                    && !(origins.len() == 1 && matches!(origins.iter().next(), Some(Some(InputOrigin::Plain(_))))))
+            {
+                return Err(format!("guarded nominal input has no single terminal backing convention in {:?}", body.source));
+            }
+            guarded_nominal_owner_formals.entry(callee).or_default().insert(slot);
+        }
         for (caller, consumer, ordinal, moved, origins) in users {
             if multiple {
                 let caller_body = &bodies[&caller];
@@ -11550,7 +11565,9 @@ fn closed_aggregates<'a>(
                 // worklist below requires a grounded terminal on every route.
                 ClosedInput::Transfer(receipt)
             } else { match origins.iter().next().filter(|_| origins.len() == 1) {
-                Some(Some(InputOrigin::Plain(_))) => ClosedInput::Plain,
+                Some(Some(InputOrigin::Plain(_))) => if guarded_nominal {
+                    ClosedInput::GuardedPlain
+                } else { ClosedInput::Plain },
                 Some(Some(InputOrigin::Formal(formal))) if matches!(moved, ArgumentProvenance::WholeMove(_))
                     && forward_edges.get(&(caller, *formal)) == Some(&(callee, slot))
                     && modes.get(&(caller, *formal)).is_some_and(|mode| mode.0)
@@ -11891,6 +11908,9 @@ fn closed_aggregates<'a>(
             plan.mixed_branch_return = facts.mixed_branch_return.clone();
         }
         plan.input_calls = input_calls.remove(&key).unwrap_or_default();
+        if let Some(formals) = guarded_nominal_owner_formals.remove(&key) {
+            plan.guarded_nominal_owner_formals = formals;
+        }
         if let Some(inputs) = input_plans.get(&key) {
             for (&slot, &(release, mixed)) in inputs {
                 plan.inputs.insert(slot, mixed);

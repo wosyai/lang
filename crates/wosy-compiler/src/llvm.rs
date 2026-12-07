@@ -3845,6 +3845,15 @@ fn emit_function<'ctx, 'module>(
             let argument = value
                 .get_nth_param(index as u32)
                 .ok_or_else(|| "missing function parameter".to_owned())?;
+            if aggregate_plan.is_some_and(|plan| plan.guarded_nominal_owner_formals.contains(&index)) {
+                if !matches!(parameter, ScalarType::Struct(_)) {
+                    return Err("guarded nominal formal lost its prepared type".into());
+                }
+                let BasicValueEnum::PointerValue(backing) = argument
+                    else { return Err("guarded nominal formal lost its materialized storage".into()); };
+                state.storage.insert(function.parameters[index].clone(), (backing, parameter.clone()));
+                continue;
+            }
             let (storage, alignment) =
                 storage_type_and_alignment(context, parameter, layouts, target_layout)?;
             let slot = builder
@@ -4265,6 +4274,15 @@ fn emit_project_function<'ctx, 'module>(
                 .ok_or_else(|| "missing function parameter".to_owned())?;
             if let Some(sidecar) = aggregate_transfer::projected_tree_input(&state, index) {
                 projected_tree_transfer::bind_formal(context, &mut state, index, &function.parameters[index], parameter, argument, sidecar)?;
+                continue;
+            }
+            if aggregate_plan.is_some_and(|plan| plan.guarded_nominal_owner_formals.contains(&index)) {
+                if !matches!(parameter, ScalarType::Struct(_)) {
+                    return Err("guarded nominal formal lost its prepared type".into());
+                }
+                let BasicValueEnum::PointerValue(backing) = argument
+                    else { return Err("guarded nominal formal lost its materialized storage".into()); };
+                state.storage.insert(function.parameters[index].clone(), (backing, parameter.clone()));
                 continue;
             }
             let (storage, alignment) =
