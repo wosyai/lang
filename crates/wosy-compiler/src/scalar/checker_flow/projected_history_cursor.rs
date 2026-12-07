@@ -124,6 +124,54 @@ pub(in super::super) fn drive_finite_history<'p>(
         outgoing_call: None, scalar_return_steps: None, unit_return_arity: None, unit_return_paths: None, received_unit_paths: None,
     });
     let body = body_of(root)?;
+    if actual_storage.is_none() && observed_prefix.is_empty()
+        && super::super::checker_project::closed_direct_grouped_requirements(body)
+    {
+        // An unused result-bearing callable is still an unrestricted
+        // package root. Observe its own directives without publishing
+        // constructed outputs to a nonexistent caller.
+        let [formal]=body.boundary.parameters.as_slice() else { return None; };
+        let [identity]=body.boundary.checker_parameter_bindings.as_deref()? else { return None; };
+        let mut roots=IntegerRoots {
+            callable_history: Some(&histories), ordinary_comparison_work: Some(0),
+            ordinary_local_work: Some(0),..IntegerRoots::default()
+        };
+        roots.add(identity,&formal.ty);
+        roots.parameters=1;
+        let path=IntegerInputs(vec![IntegerRow::new(vec![Rc::new(ordinary_parameter_set(&formal.ty,false)?)])]);
+        let mut block=IntegerBlockCursor::new(body.structure.root,1,path);
+        let receipts=RefCell::new(Vec::new());
+        let mut valid=true;
+        let mut sink=|mut failure:IntegerCheckFailure<'_>| {
+            let mut track=histories.borrow_mut();
+            let outcome=(|| {
+                let node=failure.state.0.first()?.callable_history;
+                track.charge(failure.state.0.len().saturating_add(failure.axes.len()))?;
+                for row in &mut failure.state.0 {
+                    if row.callable_history!=node { return None; }
+                    row.callable_history=0;
+                }
+                record(root,failure,track.steps(node)?)
+            })();
+            match outcome {
+                Some(true)=>track.stopped=true,
+                Some(false)=>{},
+                None=>{valid=false;track.stopped=true;}
+            }
+        };
+        let mut failures=IntegerFailureCollection {continuation:IntegerRequirementContinuation::Empty,
+            projected:None,allow_projected_calls:true,allow_contextual_local_transfers:false,sink:&mut sink};
+        let result=drive_integer_block::<false,true,_,false>(body,&mut roots,&mut block,None,None,
+            &mut None,&mut Some(&mut failures),&mut &mut [][..],CaptureGroupedReturn(&receipts),false,None,None,None);
+        if !valid { return None; }
+        if histories.borrow().stopped { return Some(CallableHistoryCompletion::LimitReached); }
+        match result? {
+            IntegerControl::Returned => {},
+            IntegerControl::Continue(path) if path.is_unreachable() => {},
+            _=>return None,
+        }
+        return Some(CallableHistoryCompletion::Exhausted(roots.reached_obligation));
+    }
     let entry = if let Some((storage, _)) = actual_storage.as_ref() {
         if !body.boundary.parameters.is_empty() || !body.checker_returns_unit() { return None; }
         let mut row = IntegerRow::new(Vec::new());
@@ -210,7 +258,7 @@ pub(in super::super) fn drive_finite_history<'p>(
                         }
                     };
                     let progress = resume_grouped_requirements(body,callee,group,signature,roots,cursor,
-                        &histories,owner,&mut check);
+                        Some((&histories,owner)),None,&mut check);
                     if !valid { return None; }
                     if histories.borrow().stopped { return Some(CallableHistoryCompletion::LimitReached); }
                     let active = progress?;
@@ -476,11 +524,12 @@ pub(in super::super) fn drive_finite_history<'p>(
 
 /// Use the normal checker block cursor for a directive-bearing provider,
 /// retaining the exact invocation lineage for all reached child obligations.
-fn resume_grouped_requirements<'a>(
+pub(super) fn resume_grouped_requirements<'a>(
     caller: &'a FunctionCallSites, callee: &'a FunctionCallSites,
     group: &'a super::super::reference::CheckerIntegerCallGroup,
     signature: &CheckedCallSignature, roots: &mut IntegerRoots<'a>, cursor: &mut IntegerBlockCursor,
-    history: &'a RefCell<CallableHistories<'a>>, owner: Option<usize>,
+    history: Option<(&'a RefCell<CallableHistories<'a>>, Option<usize>)>,
+    startup: Option<(&'a wosy_syntax::SourceIdentity, super::super::checker_project::failure_search::SharedStartupTrace)>,
     sink: &mut dyn FnMut(IntegerCheckFailure<'a>),
 ) -> Option<bool> {
     let [formal] = callee.boundary.parameters.as_slice() else { return None; };
@@ -513,21 +562,23 @@ fn resume_grouped_requirements<'a>(
         None
     };
     let at = caller.occurrences.get(group.call.0)?.span;
-    let (entered, returned, caller_owner) = {
-        let history = history.borrow();
-        (history.boundary(at,false),history.boundary(at,true),history.step_owner)
-    };
+    let boundaries = history.map(|(tracker,_)| {
+        let tracker = tracker.borrow();
+        (tracker.boundary(at,false),tracker.boundary(at,true),tracker.step_owner)
+    });
     let mut active = false;
     for mut row in std::mem::take(&mut cursor.path.0) {
-        history.borrow_mut().append(&mut row,entered.clone());
+        if let Some(((tracker,_),(entered,..)))=history.zip(boundaries.as_ref()) {
+            tracker.borrow_mut().append(&mut row,entered.clone());
+        }
         let argument_values = match argument_axis {
             Some(axis) => Rc::clone(row.get(axis)?),
             None => Rc::clone(literal.as_ref()?),
         };
         let child = IntegerRow { callable_history: row.callable_history, ..IntegerRow::new(vec![argument_values]) };
         let mut child_roots = IntegerRoots {
-            callable_history: Some(history), ordinary_comparison_work: Some(0),
-            ordinary_local_work: Some(0), ..IntegerRoots::default()
+            callable_history: history.map(|(history,_)| history), startup_trace: startup.clone(),
+            ordinary_comparison_work: Some(0), ordinary_local_work: Some(0), ..IntegerRoots::default()
         };
         child_roots.add(identity,&formal.ty);
         child_roots.parameters=1;
@@ -535,11 +586,13 @@ fn resume_grouped_requirements<'a>(
         let retained = RefCell::new(Vec::new());
         let mut failures = IntegerFailureCollection { continuation: IntegerRequirementContinuation::Empty,
             projected: None, allow_projected_calls: true, allow_contextual_local_transfers: false,sink };
-        history.borrow_mut().step_owner = owner;
+        if let Some((history,owner))=history { history.borrow_mut().step_owner=owner; }
         let progress = drive_integer_block::<false,true,_,false>(callee,&mut child_roots,&mut child_cursor,
             None,None,&mut None,&mut Some(&mut failures),&mut &mut [][..], CaptureGroupedReturn(&retained),false,None,None,None);
-        history.borrow_mut().step_owner = caller_owner;
-        if history.borrow().stopped { return Some(true); }
+        if let Some(((tracker,_),(_,_,caller_owner)))=history.zip(boundaries.as_ref()) {
+            tracker.borrow_mut().step_owner=*caller_owner;
+            if tracker.borrow().stopped { return Some(true); }
+        }
         match progress? {
             IntegerControl::Returned => {},
             IntegerControl::Continue(path) if path.is_unreachable() => {},
@@ -577,7 +630,9 @@ fn resume_grouped_requirements<'a>(
                     }
                 }
             }
-            history.borrow_mut().append(&mut continuation,returned.clone());
+            if let Some(((tracker,_),(_,returned,_)))=history.zip(boundaries.as_ref()) {
+                tracker.borrow_mut().append(&mut continuation,returned.clone());
+            }
             let mut transferred=IntegerInputs(vec![continuation]);
             if let Some(changes)=changes { transferred=transferred.parallel_overwrite(&changes,work)?; }
             cursor.path.0.append(&mut transferred.0);

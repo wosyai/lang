@@ -1645,6 +1645,18 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
             continue;
         }
         #[cfg(feature = "internal-checker")]
+        if !Proof::ENABLED && closed_direct_grouped_requirements(body) {
+            let mut local = OrderedFailures::default();
+            let effects = failures.as_deref_mut().unwrap_or(&mut local);
+            active |= collect_complete_finite_history::<ENTRY_EVIDENCE>(
+                project,calls,completed_visits.unwrap_or(&[]),(ordinal,item),0,effects,None,false,false,
+            )?;
+            if let Some(record) = local.records.into_iter().next() {
+                return Err(ordered_failure_as_legacy(record));
+            }
+            continue;
+        }
+        #[cfg(feature = "internal-checker")]
         if certified_launches.contains(&(ordinal, item)) {
             // Do not route a certified launch through another proof path:
             // these original declaration-ordered calls replace covered roots.
@@ -7560,9 +7572,40 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                                 trace.borrow_mut().append(failure_search::PathStep::Call(site.source_span.clone()))
                                     .ok_or(ProjectCheck::Unsupported)?;
                             }
-                            let branches = frame.cursor.apply_plain_lexical_result_group(body, callee, group, signature)
-                                .ok_or(ProjectCheck::Unsupported)?;
-                            if let Some(trace) = &trace {
+                            let (branches, returns) = if closed_direct_grouped_requirements(callee) {
+                                let ordered = active_collection.ok_or(ProjectCheck::Unsupported)?;
+                                if let Some(trace)=&trace {
+                                    trace.borrow_mut().charge_proof_frame(callee).ok_or(ProjectCheck::Unsupported)?;
+                                }
+                                let mut group_sink=|failure:IntegerCheckFailure<'_>| {
+                                    let mut effects=ordered.failures.borrow_mut();
+                                    if let Some(trace)=&effects.startup_search {
+                                        let mut trace=trace.borrow_mut();
+                                        let decision=callee.occurrences.get(failure.directive.0)
+                                            .and_then(|site| trace.admit(wosy_syntax::SourceSpan::new(owner.source.clone(),site.span)));
+                                        match decision {
+                                            Some(failure_search::Admission::Duplicate) => return,
+                                            Some(failure_search::Admission::Selected | failure_search::Admission::SelectedAndStop) => {},
+                                            None => { trace.invalidate(); return; }
+                                        }
+                                    }
+                                    effects.push_callable(callee,&owner.source,failure);
+                                };
+                                let applied = frame.cursor.apply_grouped_requirement_call(body,callee,group,signature,
+                                    trace.as_ref().map(|trace| (&owner.source,Rc::clone(trace))),&mut group_sink);
+                                if let Some(trace)=&trace {
+                                    let trace=trace.borrow();
+                                    if trace.invalid() { return Err(ProjectCheck::Unsupported); }
+                                    if trace.remaining()==0 && trace.cannot_continue() {
+                                        return Err(ProjectCheck::StartupAuthoredLimitReached);
+                                    }
+                                }
+                                (Vec::new(), applied.ok_or(ProjectCheck::Unsupported)?)
+                            } else {
+                                (frame.cursor.apply_plain_lexical_result_group(body, callee, group, signature)
+                                    .ok_or(ProjectCheck::Unsupported)?, true)
+                            };
+                            if let Some(trace) = trace.as_ref().filter(|_| returns) {
                                 for (condition, accepted) in branches {
                                     trace.borrow_mut().append(failure_search::PathStep::Branch {
                                         condition: wosy_syntax::SourceSpan::new(owner.source.clone(),condition),
@@ -16601,6 +16644,10 @@ fn plan_closed_authored_roots(
             // Keep the candidate in declaration order. Authenticated concrete
             // startup may discharge it; otherwise traverse its full input domain.
             callable_roots.push((module, item));
+            continue;
+        }
+        if closed_direct_grouped_requirements(body) {
+            callable_roots.push((module,item));
             continue;
         }
         if allow_startup_scalars && closed_independent_integer_graph(project, calls, (module, item), body, &mut history_work).is_some() {

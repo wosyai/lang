@@ -13801,6 +13801,19 @@ impl<'a> ExactCallCursor<'a> {
     }
 
     #[cfg(feature = "internal-checker")]
+    pub(super) fn apply_grouped_requirement_call(
+        &mut self, caller: &'a FunctionCallSites, callee: &'a FunctionCallSites,
+        group: &'a super::reference::CheckerIntegerCallGroup, signature: &CheckedCallSignature,
+        startup: Option<(&'a wosy_syntax::SourceIdentity, super::checker_project::failure_search::SharedStartupTrace)>,
+        sink: &mut dyn FnMut(IntegerCheckFailure<'a>),
+    ) -> Option<bool> {
+        let reached = projected_history_cursor::resume_grouped_requirements(
+            caller,callee,group,signature,&mut self.roots,&mut self.block,None,startup,sink)?;
+        self.roots.reached_obligation |= reached;
+        Some(!self.block.path.is_unreachable())
+    }
+
+    #[cfg(feature = "internal-checker")]
     pub(super) fn apply_plain_lexical_result_group(
         &mut self, caller: &'a FunctionCallSites, callee: &FunctionCallSites,
         group: &'a super::reference::CheckerIntegerCallGroup, signature: &CheckedCallSignature,

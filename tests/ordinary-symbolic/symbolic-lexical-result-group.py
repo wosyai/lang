@@ -209,8 +209,8 @@ print(f"{count} exact affine input grouped receipts")
 with tempfile.TemporaryDirectory(prefix="dev3-group-active-obligations-") as directory:
     root = Path(directory)
     (root / "src").mkdir()
-    for target, directive, assigned in product(("native","wasm-wasip1"),
-                                              ("require","narrow"), (False,True)):
+    for target, directive, assigned, reached in product(("native","wasm-wasip1"),
+                                     ("require","narrow"), (False,True), (None,-1,2)):
         (root/"wosy.toml").write_text(manifest.format(output=target),encoding="utf-8")
         receiver = ("i8 first = 0; i8 second = 0; first, second = " if assigned
                     else "i8 first, i8 second = ")
@@ -224,12 +224,13 @@ unit(i8) audit = fn(input) {{
     core.require(first == second, {report(194,"MIXED")});
     core.require(second > 0, {report(195,"RETURNED-NEGATIVE")});
 }};
+{"audit("+str(reached)+");" if reached is not None else ""}
 %%end""",encoding="utf-8")
         for scope,quota in product(((),("--main-flow-only",),("--declared-package",)),
                                     ((),("--max-errors","2"),("--all-errors",))):
             proc=subprocess.run([cli,"check",*scope,*quota],cwd=root,
                                 capture_output=True,timeout=20)
-            expected = ((0,b"",b"") if scope == ("--main-flow-only",) else
+            expected = ((0,b"",b"") if reached == 2 or (reached is None and scope == ("--main-flow-only",)) else
                 (190,b"",b"INNER" if not quota or directive=="narrow" else b"INNERRETURNED-NEGATIVE"))
-            assert (proc.returncode,proc.stdout,proc.stderr) == expected, (target,directive,assigned,scope,quota,proc)
-print("72 exact symbolic grouped callee obligation checks passed")
+            assert (proc.returncode,proc.stdout,proc.stderr) == expected, (target,directive,assigned,reached,scope,quota,proc)
+print("216 exact grouped callee obligation checks passed")
