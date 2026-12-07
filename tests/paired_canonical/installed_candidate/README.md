@@ -65,3 +65,12 @@ optimized qualification of the same fixture. Only compilation and scoped
 retirement of generated links use the slot; the ordinary commands under test
 enter it only when they build. The package is removed after the witness; this
 driver does not install or publish a production distribution.
+
+The installed Check selection now carries its ordered graph without a
+second copy of every source file. The owner binds each graph entry to a
+CST admitted in that request, validates exact source revision and parser
+policy, and validates the namespace graph against those authored bytes
+one file at a time. The selected cut cannot use an unobserved or omitted
+file. This removes the duplicate source-text send from an unchanged Check;
+it does not claim that the frontend and owner already share all typed
+preparation or that the retained tree has no transport cost.

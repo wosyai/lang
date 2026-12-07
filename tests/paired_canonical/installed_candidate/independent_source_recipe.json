@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "169efd84b5303675fc7a47ad229195b4ffaf18b9",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "47c65a093fbb4d9f8d2a98e98e081bf6cee47bffc760ff5a7edc4114b5cb7a0e",
+  "patch_sha256": "74e2e6a5e2f15507988f03a223c1136bf1e0876592dd8e77d133af3b9a5b959a",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -200,7 +200,7 @@
       "path": "crates/wosy-cli/src/canonical_check_owner.rs",
       "base": "dev6",
       "base_sha256": "80afb647f94164b45077aeb7bd3375b1d1e1b8ec9f6e1edaf945a0fc278f27e2",
-      "sha256": "a95d2334ae077e71cc9864cbb70993dc85735144a64b370c1877793439e8300c"
+      "sha256": "9932615b762fcc360d7038d5b60a664d6cd423b99c432eb1406b9b96e095859d"
     },
     {
       "path": "crates/wosy-cli/src/canonical_check_queries.rs",
@@ -302,7 +302,7 @@
       "path": "crates/wosy-cli/src/installed_main_flow.rs",
       "base": "dev3",
       "base_sha256": "22c633fe7ca08c42bc5d88d48430dd3e0ca5882229682811171a2ec1fa9ceb49",
-      "sha256": "6cf7ba0d2bc36c9f92b168c9ef29ab9a985afc8489b7f161fa5c075ddb6e84b7"
+      "sha256": "09a43ed8c261be6cccd78a4e90efa2e0559e8cf0c3056cc65a835bde4257fa40"
     },
     {
       "path": "crates/wosy-cli/src/lib.rs",
@@ -344,7 +344,7 @@
       "path": "crates/wosy-cli/src/main_flow_owner.rs",
       "base": "dev6",
       "base_sha256": "046b15e25b9d62d9527bb66c306c084c57af26b8ff878b246de515d540dc04ab",
-      "sha256": "08a7c421dd1b6ea387fc3735da361ca73e1a09fce51f16fe9e0ce1a910d8488d"
+      "sha256": "6b103972e6c8adf8329d2c1aed2447d9870c568821ff586b92841f48068c311b"
     },
     {
       "path": "crates/wosy-cli/src/main_flow_provider.rs",
@@ -1772,7 +1772,7 @@
       "path": "crates/wosy-protocol/src/canonical_check_snapshot.rs",
       "base": "dev6",
       "base_sha256": "a30f72e29fdf14f8cf9c8983ee9f9ad398f31f7441f31408a60b6d7de75ceb1b",
-      "sha256": "866660058cd315cb122419a72aa99ffe169d638fbbd15601793bf55b83c8b1b0"
+      "sha256": "b7afed2033894bdb1044f753deabda3c472fa3a624c107ffbcdec780f44192e2"
     },
     {
       "path": "crates/wosy-protocol/src/canonical_check_value.rs",

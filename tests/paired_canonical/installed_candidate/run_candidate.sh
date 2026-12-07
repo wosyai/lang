@@ -51,7 +51,7 @@ python3 "$scripts/compose_source.py" "$recipe" "$dev3" "$dev6" "$source_dir"
       fi
       find "$CARGO_TARGET_DIR/$profile/deps" -maxdepth 1 -type f -name "$pattern" -samefile "$keep" -delete
     done
-    if [[ -f "$stage/libexec/wosy-main-flow-owner" && -f "$stage/bin/wosy" ]]; then
+    if [[ -f "$stage/owner.json" ]]; then
       python3 "$scripts/../retire_archived_compiler.py" "$stage/owner.json" "$source_dir" "$CARGO_TARGET_DIR" "$profile"
     fi
   }

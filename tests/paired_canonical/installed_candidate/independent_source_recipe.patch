@@ -197,10 +197,10 @@ index 0000000..eb0b069
 +    }
 +}
 diff --git a/crates/wosy-cli/src/canonical_check_owner.rs b/crates/wosy-cli/src/canonical_check_owner.rs
-index d0a470f..795886b 100644
+index d0a470f..52df2ab 100644
 --- a/crates/wosy-cli/src/canonical_check_owner.rs
 +++ b/crates/wosy-cli/src/canonical_check_owner.rs
-@@ -1,10 +1,14 @@
+@@ -1,11 +1,15 @@
 -//! Version 4 of the packaged private exchange. Custody is acquired before the
 +//! Version 7 of the packaged private exchange. Custody is acquired before the
  //! compiler loads the project. The same prepared compiler then evaluates and
@@ -209,17 +209,22 @@ index d0a470f..795886b 100644
  use wosy_daemon::SourceStorageWorker;
  use serde::{Deserialize,Serialize};
 -use wosy_cli::local_build_daemon::SourceStoreCustody;
+-use wosy_protocol::{canonical_check_snapshot::canonical_check_modules, NodeId};
 +use wosy_cli::{
 +    local_build_daemon::SourceStoreCustody,
 +    source_recovery::ClientSourceLimits,
 +    source_state::SqliteSourceState,
 +};
- use wosy_protocol::{canonical_check_snapshot::canonical_check_modules, NodeId};
++use wosy_protocol::{canonical_check_snapshot::visit_canonical_check_modules, NodeId};
  pub(super) type Result<T>=std::result::Result<T,Box<dyn std::error::Error+Send+Sync>>;
  pub(super) fn send(w:&mut impl Write,x:&impl Serialize)->Result<()> {serde_json::to_writer(&mut *w,x)?;w.write_all(b"\n")?;w.flush()?;Ok(())}
-@@ -30,6 +34,48 @@ struct Selected {
+ pub(super) fn read<T:serde::de::DeserializeOwned>(r:&mut impl BufRead)->Result<T> {
+@@ -28,8 +32,50 @@ struct Selected {
+     // Compatibility field from the selected cut, not a dependency of
+     // typed Check evaluation. Runner and formatting edits can change this digest.
      #[serde(rename = "manifest_digest")]
-     _manifest_digest:[u8;32], graph:wosy_project::SourceGraph,texts:Vec<String>,
+-    _manifest_digest:[u8;32], graph:wosy_project::SourceGraph,texts:Vec<String>,
++    _manifest_digest:[u8;32], graph:wosy_project::SourceGraph,
  }
 +#[derive(Deserialize)]
 +#[serde(deny_unknown_fields)]
@@ -266,7 +271,7 @@ index d0a470f..795886b 100644
  pub(super) async fn run(root:&Path,target:Option<&str>,profile:&str,demand:CheckDemand,image:[u8;32],
                          r:&mut impl BufRead,w:&mut impl Write)->Result<()> {
      let custody=SourceStoreCustody::try_acquire(root)?.ok_or("Check store is already reserved")?;
-@@ -41,15 +87,71 @@ pub(super) async fn run(root:&Path,target:Option<&str>,profile:&str,demand:Check
+@@ -41,19 +87,99 @@ pub(super) async fn run(root:&Path,target:Option<&str>,profile:&str,demand:Check
          // The canonical frontend may reject the source before it has any
          // admissible selection. This is a terminal compiler diagnostic, not
          // a broken transport or another reason to evaluate the source.
@@ -277,6 +282,7 @@ index d0a470f..795886b 100644
 +        let mut prepared_target = None::<String>;
 +        let mut authored_view = None;
 +        let mut missing = None;
++        let mut admitted = std::collections::BTreeMap::new();
 +        loop {
 +            match read::<DuringPreparation>(r)? {
 +                DuringPreparation::Disposition(value) if value == "cancel" => return Ok(()),
@@ -308,12 +314,18 @@ index d0a470f..795886b 100644
 +                            view.authored_parse_file(&query.target, &key, &query.source, &query.policy)
 +                        }).transpose()?.flatten()
 +                    };
-+                    missing = restored.is_none().then_some(query);
 +                    #[derive(Serialize)]
 +                    struct AuthoredReply<T> { cst: Option<T> }
 +                    send(w, &AuthoredReply {
 +                        cst: restored.as_ref().map(|item| super::authored_cst_wire::CompactCst(&item.cst.root)),
 +                    })?;
++                    if let Some(restored) = restored {
++                        if admitted.insert(query.file, (query.policy.id(), restored.cst)).is_some() {
++                            return Err("duplicate canonical Check source observation".into());
++                        }
++                    } else {
++                        missing = Some(query);
++                    }
 +                }
 +                DuringPreparation::Fresh(fresh) => {
 +                    let query = missing.take().ok_or("fresh authored data without a matching cache miss")?;
@@ -324,6 +336,9 @@ index d0a470f..795886b 100644
 +                    let (file, delta) = wosy_cli::source_preparation::pack_authenticated_authored_file(
 +                        &query.file, &query.policy, &cst, &fresh.comments)?;
 +                    store.retain_fresh_authored_file_from_bound_compiler(file, &delta, &query.policy).await?;
++                    if admitted.insert(query.file, (query.policy.id(), cst)).is_some() {
++                        return Err("duplicate canonical Check source observation".into());
++                    }
 +                    send(w, &"retained")?;
 +                }
 +            }
@@ -336,12 +351,32 @@ index d0a470f..795886b 100644
          if selected.profile!=profile || target.is_some_and(|t|t!=selected.target) || selected.demand!=demand {
              return Err("canonical Check selection differs from requested target/profile/scope/limit".into());
          }
+-        let modules=canonical_check_modules(selected.graph,selected.texts)?;
+-        if modules.first().is_none_or(|m|Path::new(&m.source.project)!=root){
 +        if demand.main_flow_only && selected.graph.initialization_order.len() != selected.graph.nodes.len() {
 +            return Err("main-flow Check received a dormant package projection".into());
 +        }
-         let modules=canonical_check_modules(selected.graph,selected.texts)?;
-         if modules.first().is_none_or(|m|Path::new(&m.source.project)!=root){
++        if selected.graph.nodes.first().is_none_or(|m|Path::new(&m.source.project)!=root){
              return Err("canonical Check graph belongs to a different project".into());
+         }
++        let policy = wosy_protocol::ParserPolicy {
++            categories: selected.categories.clone(),
++            schema: NodeId(*wosy_syntax::base_cst_schema()),
++        }.id();
++        visit_canonical_check_modules(selected.graph, |module| {
++            let (observed_policy, cst) = admitted.remove(&module.source)
++                .ok_or("selected canonical module was not admitted during preparation")?;
++            if observed_policy != policy || cst.source.revision != module.content_revision.0 {
++                return Err("selected canonical module differs from the admitted authored state");
++            }
++            Ok(cst.root.text().to_string())
++        }, |_| ())?;
++        if !admitted.is_empty() {
++            return Err("canonical selection omitted admitted authored files".into());
++        }
+         // Scope by the selected configuration and evaluator build, never by
+         // source text, module paths, or the complete selected source revision.
+         let mut digest=blake3::Hasher::new_derive_key("WOSY packaged typed Check query epoch v4");
 diff --git a/crates/wosy-cli/src/canonical_loader.rs b/crates/wosy-cli/src/canonical_loader.rs
 index 648189b..76af45f 100644
 --- a/crates/wosy-cli/src/canonical_loader.rs
@@ -710,7 +745,7 @@ index ae9c58c..e5f0ee8 100644
  The two-pin integration patch and reproduction instructions live in
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
-index 48eb93e..1dae2f7 100644
+index 48eb93e..87cc231 100644
 --- a/crates/wosy-cli/src/installed_main_flow.rs
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
 @@ -6,18 +6,29 @@ const PACKAGED_OWNER_BLAKE3: Option<&str> = option_env!("WOSY_INSTALLED_MAIN_FLO
@@ -761,11 +796,11 @@ index 48eb93e..1dae2f7 100644
      let provider_blake3 = blake3::Hasher::new().update_reader(&mut running)
          .map_err(|_| error("cannot hash the running Check image"))?.finalize().to_hex().to_string();
 -    let mut payload = serde_json::to_vec(&SelectedCheck { version: 1, root: &root, target, profile, provider_blake3 })
-+    let mut payload = serde_json::to_vec(&SelectedCheck { version: 7, root: &root, target, profile, demand, provider_blake3 })
++    let mut payload = serde_json::to_vec(&SelectedCheck { version: 8, root: &root, target, profile, demand, provider_blake3 })
          .map_err(|e| error(&e.to_string()))?;
      payload.push(b'\n');
      let (mut channel, peer) = UnixStream::pair().map_err(|e| error(&e.to_string()))?;
-@@ -66,13 +78,225 @@ fn run_installed(digest: &str, target: Option<&str>, profile: &str) -> Result<u8
+@@ -66,13 +78,223 @@ fn run_installed(digest: &str, target: Option<&str>, profile: &str) -> Result<u8
          .arg("main-flow-owner").env_clear().stdin(Stdio::from(OwnedFd::from(peer)))
          .stdout(Stdio::inherit()).stderr(Stdio::inherit())
          .spawn().map_err(|e| error(&e.to_string()))?;
@@ -861,17 +896,15 @@ index 48eb93e..1dae2f7 100644
 +                Ok(())
 +            }).map_err(|error| crate::format_configured_check_error(error, demand.limit))?
 +    };
-+    let texts=prepared.graph.nodes.iter().map(|n|prepared.texts.get(&n.source).ok_or("missing canonical module"))
-+        .collect::<Result<Vec<_>,_>>()?;
 +    #[derive(serde::Serialize)]
 +    struct Selection<'a> { target:&'a str,profile:&'a str,layout:wosy_project::TargetLayout,
 +        categories:&'a [String],opaque_artifact:bool,exports:&'a Option<std::collections::BTreeMap<String,String>>,
-+        demand:CheckDemand,manifest_digest:[u8;32],graph:&'a wosy_project::SourceGraph,texts:Vec<&'a String> }
++        demand:CheckDemand,manifest_digest:[u8;32],graph:&'a wosy_project::SourceGraph }
 +    *waiting_for_selection=false;
 +    send(channel,&"select")?;
 +    send(channel,&Selection{target:&name,profile,layout:artifact.target_layout()?,categories:&project.comment_categories,
 +        opaque_artifact:config.builders.contains_key(&artifact.builder),exports:&artifact.exports,
-+        demand, manifest_digest:*blake3::hash(manifest.raw().as_bytes()).as_bytes(),graph:&prepared.graph,texts})?;
++        demand, manifest_digest:*blake3::hash(manifest.raw().as_bytes()).as_bytes(),graph:&prepared.graph})?;
 +    if read::<String>(&mut inbox)? != "selected" {
 +        return Err("Check owner rejected the selected configuration".into());
 +    }
@@ -1705,7 +1738,7 @@ index 9974f86..fbf9f39 100644
          root: &std::path::Path,
          project: &ProjectContext,
 diff --git a/crates/wosy-cli/src/main_flow_owner.rs b/crates/wosy-cli/src/main_flow_owner.rs
-index 17d97ab..cc99c8f 100644
+index 17d97ab..c8a0cee 100644
 --- a/crates/wosy-cli/src/main_flow_owner.rs
 +++ b/crates/wosy-cli/src/main_flow_owner.rs
 @@ -4,6 +4,9 @@ use std::process::ExitCode;
@@ -1723,7 +1756,7 @@ index 17d97ab..cc99c8f 100644
          if bytes.len() > 32768 { return Err("oversized Check owner request".into()); }
          let request: Request = serde_json::from_slice(&bytes)?;
 -        if request.version != 4 || (!request.demand.main_flow_only && request.demand.limit.is_none())
-+        if request.version != 7
++        if request.version != 8
              || !request.root.is_absolute()
              || request.root.canonicalize()? != request.root {
              return Err("invalid installed Check owner request".into());
@@ -7536,16 +7569,41 @@ index 4dddf29..2846c94 100644
  const LOCKFILE: &str = "wosy.lock";
  const DEPS: &str = "deps";
 diff --git a/crates/wosy-protocol/src/canonical_check_snapshot.rs b/crates/wosy-protocol/src/canonical_check_snapshot.rs
-index 942cdb6..544a393 100644
+index 942cdb6..e662584 100644
 --- a/crates/wosy-protocol/src/canonical_check_snapshot.rs
 +++ b/crates/wosy-protocol/src/canonical_check_snapshot.rs
-@@ -10,14 +10,24 @@ pub fn canonical_check_modules(
+@@ -3,27 +3,55 @@
+ //! graph can contain proof declarations. Only a trusted loader supplies this pair.
+ use crate::{NodeId, main_flow_check::{MainFlowProviderEdge,MainFlowProviderModule}};
+ use std::collections::HashSet;
+-use wosy_project::{DfsState,SourceGraph};
++use wosy_project::{DfsState,ReachableSourceNode,SourceGraph};
+ use wosy_syntax::{ByteSpan,SourceIdentity};
+
+ pub fn canonical_check_modules(
      graph: SourceGraph, texts: Vec<String>,
  ) -> Result<Vec<MainFlowProviderModule>, &'static str> {
++    if graph.nodes.len() != texts.len() {
++        return Err("canonical graph and text coverage differ");
++    }
++    let mut texts = texts.into_iter();
++    let mut modules = Vec::with_capacity(graph.nodes.len());
++    visit_canonical_check_modules(graph, |_| texts.next().ok_or("missing canonical module"), |module| modules.push(module))?;
++    Ok(modules)
++}
++
++/// Validate the selected graph against actual authored bytes resolved on demand.
++/// The caller may drop each validated text before opening the next; selection
++/// never needs another full copy of all source texts on the command wire.
++pub fn visit_canonical_check_modules(
++    graph: SourceGraph,
++    mut read: impl FnMut(&ReachableSourceNode) -> Result<String, &'static str>,
++    mut visit: impl FnMut(MainFlowProviderModule),
++) -> Result<(), &'static str> {
      let count = graph.nodes.len();
 -    if count == 0 || count != texts.len() || graph.initialization_order.len() != count {
 +    let startup = graph.initialization_order.len();
-+    if count == 0 || count != texts.len() || startup == 0 || startup > count {
++    if count == 0 || startup == 0 || startup > count {
          return Err("canonical graph and text coverage differ");
      }
 -    // The current private protocol carries the canonical entry-first order implicitly.
@@ -7567,8 +7625,16 @@ index 942cdb6..544a393 100644
 +    if reachable.len() != startup { return Err("initialized graph has an unreachable source"); }
      let selected_package = graph.nodes[0].source.clone();
      let mut seen = HashSet::new();
-     graph.nodes.into_iter().zip(texts).enumerate().map(|(i,(node,text))| {
-@@ -39,7 +49,13 @@ pub fn canonical_check_modules(
+-    graph.nodes.into_iter().zip(texts).enumerate().map(|(i,(node,text))| {
++    for (i, node) in graph.nodes.into_iter().enumerate() {
+         if node.id.0 != i || node.dfs_state != DfsState::Complete || !seen.insert(node.source.clone()) {
+             return Err("canonical graph contains duplicate, unsealed, or misplaced module");
+         }
++        let text = read(&node)?;
+         if blake3::hash(text.as_bytes()).to_hex().as_str() != node.content_revision.0 {
+             return Err("source bytes differ from canonical content revision");
+         }
+@@ -39,11 +67,18 @@ pub fn canonical_check_modules(
                  binding:edge.binding,span:ByteSpan::new(span.start,span.end),target:edge.target.0});
          }
          let root_package=node.source.project==selected_package.project && node.source.package==selected_package.package;
@@ -7582,8 +7648,15 @@ index 942cdb6..544a393 100644
 +        };
          let source=SourceIdentity::new(node.source.project,node.source.package,
              node.source.path.as_path().to_str().ok_or("non-UTF8 source")?.to_owned(),node.content_revision.0);
-         Ok(MainFlowProviderModule{source,text,roles:NodeId(blake3::derive_key("WOSY canonical Check module role v1",role.as_bytes())),edges})
-@@ -57,3 +73,40 @@ pub fn verified_module_identity(modules:&[MainFlowProviderModule])->Result<[u8;3
+-        Ok(MainFlowProviderModule{source,text,roles:NodeId(blake3::derive_key("WOSY canonical Check module role v1",role.as_bytes())),edges})
+-    }).collect()
++        visit(MainFlowProviderModule{source,text,roles:NodeId(blake3::derive_key("WOSY canonical Check module role v1",role.as_bytes())),edges});
++    }
++    Ok(())
+ }
+
+ /// Modules were already byte-verified by `canonical_check_modules`. Retain the
+@@ -57,3 +92,40 @@ pub fn verified_module_identity(modules:&[MainFlowProviderModule])->Result<[u8;3
      }
      Ok(*hash.finalize().as_bytes())
  }
