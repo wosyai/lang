@@ -10302,8 +10302,11 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             roots.ordinary_comparison_work = Some(budget);
                             roots.reached_obligation = true;
                             if passing.is_unreachable() == rejecting.is_unreachable() { return None; }
-                            for (span, taken) in events {
-                                trace.borrow_mut().branch(wosy_syntax::SourceSpan::new((*source).clone(), span), taken)?;
+                            let branches = events.len();
+                            if passing.is_unreachable() || directive.operation == CheckerOperation::Narrow {
+                                for (span, taken) in events {
+                                    trace.borrow_mut().branch(wosy_syntax::SourceSpan::new((*source).clone(), span), taken)?;
+                                }
                             }
                             if passing.is_unreachable() {
                                 let witness = if directive.operation == CheckerOperation::Narrow {
@@ -10314,6 +10317,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                 (failures.as_deref_mut()?.sink)(IntegerCheckFailure {
                                     directive: expression, equal_axes: witness.common_equal_axes(), state: witness, axes: roots.axes.clone(),
                                 });
+                                trace.borrow_mut().discard_predicate_branches(branches)?;
                                 roots.after_startup_candidate()?;
                             } else if directive.operation == CheckerOperation::Narrow {
                                 path = passing;

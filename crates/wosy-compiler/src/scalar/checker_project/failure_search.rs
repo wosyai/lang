@@ -183,6 +183,15 @@ impl StartUpSearch {
         self.append(PathStep::Branch { condition, accepted })
     }
 
+    pub(in super::super) fn discard_predicate_branches(&mut self, count: usize) -> Option<()> {
+        let keep = self.prefix.len().checked_sub(count)?;
+        if !self.prefix[keep..].iter().all(|step| matches!(step, PathStep::Branch { .. })) {
+            return None;
+        }
+        self.prefix.truncate(keep);
+        Some(())
+    }
+
     pub(in super::super) fn append(&mut self, step: PathStep) -> Option<()> {
         let cost = if let PathStep::ObservedPrefix(trace) = &step {
             trace.physical_cost
