@@ -4525,10 +4525,10 @@ index 0000000..5b66da3
 +}
 diff --git a/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
 new file mode 100644
-index 0000000..293f11d
+index 0000000..3edf3be
 --- /dev/null
 +++ b/crates/wosy-cli/src/declared_artifact_delivery.rs
-@@ -0,0 +1,860 @@
+@@ -0,0 +1,883 @@
 +//! The daemon's entire selected roster. An artifact index is not a binary
 +//! cache receipt: execution needs an independently verified variant result.
 +use std::{collections::BTreeMap, io};
@@ -4609,11 +4609,15 @@ index 0000000..293f11d
 +
 +fn observed_roots(variant: &Variant) -> Option<crate::artifact_reuse::ArtifactRoots> {
 +    if !variant.comptime_absent { return None; }
++    // This is required compiler/lease authority, not a portable input.
++    // Its daemon cut can contain the current workspace and restored-root
++    // scope even when independent locked projects emit the same exact IR.
++    variant.retained_partition?;
 +    Some(crate::artifact_reuse::ArtifactRoots {
 +        package_source: variant.package_sources.hex(),
 +        patch_stacks: variant.locked_inputs_and_patches.hex(),
 +        dependencies: variant.dependency_routes.hex(),
-+        partitioned_ir: variant.retained_partition?.hex(),
++        partitioned_ir: variant.llvm_digest.hex(),
 +        comptime_results: None,
 +    })
 +}
@@ -5207,6 +5211,25 @@ index 0000000..293f11d
 +        let DemandedArtifactDelivery::Selected(result) = client.unwrap() else { panic!("required LLVM was not delivered"); };
 +        assert!(result.variants()["main"].llvm.is_none());
 +        assert_eq!(result.variants()["secondary"].llvm.as_deref(), Some(b"required".as_slice()));
++    }
++
++    #[test]
++    fn exact_ir_not_checkout_specific_receipt_identifies_the_binary_input() {
++        let shared = NodeId([1; 32]);
++        let mut variant = Variant {
++            artifact: "Dependency".into(), output: "native".into(), dependency_owner: None,
++            package_sources: shared, dependency_routes: shared, locked_inputs_and_patches: shared,
++            selected_codegen: shared, compiler_image: shared, retained_partition: Some(NodeId([2; 32])),
++            comptime_absent: true, llvm_digest: NodeId([3; 32]), llvm_length: 32,
++        };
++        let expected = observed_roots(&variant).unwrap();
++        assert_eq!(expected.partitioned_ir, variant.llvm_digest.hex());
++        variant.retained_partition = Some(NodeId([4; 32]));
++        assert_eq!(observed_roots(&variant), Some(expected.clone()));
++        variant.llvm_digest = NodeId([5; 32]);
++        assert_ne!(observed_roots(&variant), Some(expected));
++        variant.retained_partition = None;
++        assert!(observed_roots(&variant).is_none());
 +    }
 +
 +    #[test]
@@ -10806,10 +10829,24 @@ index 31ce44b..26e89d3 100644
          drop(worker);
          Arc::into_inner(store).unwrap().close().await.unwrap();
 diff --git a/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs b/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs
-index 7edddfa..9e442c2 100644
+index 7edddfa..f1aac96 100644
 --- a/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs
 +++ b/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs
-@@ -395,6 +395,16 @@ fn ordinary_frontdoor_reuses_typed_compiler_partition_across_exact_rollbacks() {
+@@ -60,7 +60,12 @@ Level0 layer0 = {{ .value = seed ^ 0; }};").unwrap();
+ }
+
+ fn cli(root: &Path, command: &str, opted_in: bool) -> Output {
+-    let mut process = Command::new(env!("CARGO_BIN_EXE_wosy"));
++    let compiler = env!("CARGO_BIN_EXE_wosy");
++    let slot = (command == "build").then(|| std::env::var_os("WOSY_TEST_WASI_BUILD_SLOT")).flatten();
++    let mut process = match slot {
++        Some(slot) => { let mut process = Command::new(slot); process.arg(compiler); process }
++        None => Command::new(compiler),
++    };
+     process.current_dir(root).args([command, "app", "--profile", "dev"]).env_remove("WOSY_INCREMENTAL");
+     if opted_in { process.env("WOSY_INCREMENTAL", "1"); }
+     process.output().unwrap()
+@@ -395,6 +400,16 @@ fn ordinary_frontdoor_reuses_typed_compiler_partition_across_exact_rollbacks() {
      };
      check(7, false);
      check(7, true);
@@ -10826,7 +10863,7 @@ index 7edddfa..9e442c2 100644
      fs::write(&source, fixture_source(72, 13)).unwrap();
      assert!(!cli(&root.0, "run", true).status.success());
      check(13, false);
-@@ -420,7 +430,7 @@ fn ordinary_frontdoor_reuses_typed_compiler_partition_across_exact_rollbacks() {
+@@ -420,7 +435,7 @@ fn ordinary_frontdoor_reuses_typed_compiler_partition_across_exact_rollbacks() {
      }
      check(7, false);
      for file in ["evaluator-builds", "final-builds"] {
@@ -19726,7 +19763,7 @@ index 0000000..f455aa1
 +    }
 +}
 diff --git a/crates/wosy-protocol/src/comptime_result.rs b/crates/wosy-protocol/src/comptime_result.rs
-index a7c2a89..7f1a977 100644
+index a7c2a89..fc5ccbb 100644
 --- a/crates/wosy-protocol/src/comptime_result.rs
 +++ b/crates/wosy-protocol/src/comptime_result.rs
 @@ -57,6 +57,16 @@ fn identify(domain: &str, value: &impl Serialize) -> Result<NodeId, serde_json::
@@ -19783,7 +19820,7 @@ index a7c2a89..7f1a977 100644
      }
 
      pub fn identity(self) -> NodeId { self.0 }
-@@ -220,6 +241,30 @@ mod tests {
+@@ -220,6 +241,49 @@ mod tests {
          }
      }
 
@@ -19809,12 +19846,31 @@ index a7c2a89..7f1a977 100644
 +        assert_ne!(first.0, second.0);
 +        assert_eq!(first.1, second.1);
 +        assert_ne!(second, watched_edit);
++
++        let evaluator = |result: ComptimeResult| wosy_project::ObservedArtifactEvaluator {
++            key: result.key_identity().0, result: result.identity().0,
++            fragment_ir: [0; 32], module: [0; 32], terminal: [0; 32], typed_scalar: None,
++        };
++        let mut recorded = wosy_project::ArtifactComptimeObservation {
++            source_root: id(95).0, result_root: first.0.identity().0, configuration_inputs: [0; 32],
++            site: "measure".into(), watches: Vec::new(), additional_sites: Vec::new(),
++            observed_evaluators: vec![evaluator(b), evaluator(a)],
++        };
++        let readback = |observation| ComptimeResultRoot::comparable_observed_artifact_members(
++            observation, "app", "release").unwrap();
++        assert_eq!(readback(&recorded), Some(first.1));
++        recorded.source_root = id(96).0;
++        assert_eq!(readback(&recorded), None, "changed authored root alone is not a retained observation");
++        recorded.result_root = second.0.identity().0;
++        assert_eq!(readback(&recorded), Some(second.1));
++        recorded.observed_evaluators[0] = evaluator(b2);
++        assert_eq!(readback(&recorded), None, "a changed evaluator result cannot borrow a previous commitment");
 +    }
 +
      #[test]
      fn exact_watch_and_tool_inputs_are_in_the_key() {
          let first = inputs().key().unwrap();
-@@ -291,3 +336,23 @@ mod tests {
+@@ -291,3 +355,23 @@ mod tests {
              Err(ComptimeIdentityError::ForeignTargetOrProfile)));
      }
  }
