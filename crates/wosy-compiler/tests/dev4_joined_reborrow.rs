@@ -1685,3 +1685,41 @@ if (inspect(true) != 137 || inspect(false) != 119) { core.system_panic(); };
         check(&early, Expected::Declined);
     }
 }
+
+
+#[test]
+fn checked_release_can_read_the_selected_shared_carrier_without_moving_it() {
+    let program = r#"%%start
+u8(*u8) observe = fn(view) { *view };
+u8(u64,bool) selected = fn(count, choose) {
+    u8[count] first_heap;
+    u8[count] second_heap;
+    first_heap[0] = 7;
+    second_heap[0] = 9;
+    u8 first_local = 11;
+    u8 second_local = 13;
+    *u8 heap = null;
+    *!u8 local = null;
+    if (choose) { heap = &first_heap[0]; } else { heap = &second_heap[0]; };
+    if (choose) { local = &!second_local; } else { local = &!first_local; };
+    *u8 heap_view = &(*heap);
+    *u8 local_view = &(*local);
+    u8 first = observe(heap_view);
+    unsafe { core.free(heap); };
+    first + 10 * observe(local_view)
+};
+if (selected(2, true) != 137 || selected(2, false) != 119) { core.system_panic(); };
+%%end"#;
+    check_case(program, Expected::Valid, Some("WOSY_JOINED_SHARED_RELEASE_IR_DIR"));
+    let early = program.replace(
+        "    u8 first = observe(heap_view);\n    unsafe { core.free(heap); };",
+        "    unsafe { core.free(heap); };\n    u8 first = observe(heap_view);",
+    );
+    let not_allocated = program
+        .replace("    u8 first_local = 11;", "    u8 first_fake = 7;\n    u8 second_fake = 9;\n    u8 first_local = 11;")
+        .replace("&first_heap[0]", "&first_fake").replace("&second_heap[0]", "&second_fake");
+    assert_ne!(program, early);
+    assert_ne!(program, not_allocated);
+    check(&early, Expected::Declined);
+    check(&not_allocated, Expected::Declined);
+}

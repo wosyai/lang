@@ -11842,7 +11842,7 @@ fn joined_reborrow_calls_are_supported(
             return !calls.structure.edges.contains_key(&(
                 OccurrenceParent::Expression(call.ordinal), OccurrenceEdge::CallArgument(1),
             )) && matches!(calls.structure.checked_types.expressions.get(argument),
-                    Some(ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Mutable, inner })
+                    Some(ScalarType::CheckedReference { inner, .. })
                         if aggregate::ordinary_value(inner))
                 && checked_release_carriers.insert(carrier);
         }
@@ -12105,20 +12105,28 @@ fn joined_root_reborrow_binding<'a>(
             let CfgPointKind::Release { target: ReleaseTarget::Checked { address_point, address_span, .. } } =
                 &release.kind else { return None };
             let address = points.get(address_point.0)?;
-            let [moved] = address.successors.as_slice() else { return None };
-            let moved = points.get(moved.0)?;
-            if address.id <= point.id || moved.id <= address.id || moved.id >= release.id
-                || address.scope != release.scope || moved.scope != release.scope
-                || &address.source_span != address_span || &moved.source_span != address_span
-                || moved.successors.as_slice() != [release.id]
-                || !contains_loan_site(binding, address) || !contains_loan_site(binding, release)
+            let [next] = address.successors.as_slice() else { return None };
+            if address.id <= point.id || address.scope != release.scope
+                || &address.source_span != address_span || !contains_loan_site(binding, address)
+                || !contains_loan_site(binding, release)
                 || !matches!(&address.kind, CfgPointKind::Read { binding: selected } if selected == binding)
-                || !matches!(&moved.kind, CfgPointKind::Move { owner, place,
-                    ty: ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Mutable, inner } }
-                    if owner == binding && &place.binding == binding && place.projections.is_empty()
-                        && matches!(place.place, ScalarPlace::Name { .. }) && aggregate::ordinary_value(inner))
             { return None; }
-            Some(moved.id)
+            if *next == release.id {
+                // A Copy shared checked reference can supply its last address
+                // observation without a move. Replay still checks exact
+                // backing ownership and the complete live loan cohort.
+                None
+            } else {
+                let moved = points.get(next.0)?;
+                if moved.id <= address.id || moved.id >= release.id || moved.scope != release.scope
+                    || &moved.source_span != address_span || moved.successors.as_slice() != [release.id]
+                    || !matches!(&moved.kind, CfgPointKind::Move { owner, place,
+                        ty: ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Mutable, inner } }
+                        if owner == binding && &place.binding == binding && place.projections.is_empty()
+                            && matches!(place.place, ScalarPlace::Name { .. }) && aggregate::ordinary_value(inner))
+                { return None; }
+                Some(moved.id)
+            }
         }
         _ => return None,
     };
@@ -12284,7 +12292,7 @@ fn joined_root_reborrow_binding<'a>(
             | CfgPointKind::Move { place: target, .. } | CfgPointKind::DeferredMove { place: target, .. }
                 if (holders.contains_key(&target.binding)
                     && write_moves.binary_search_by_key(&rest.id, |&(moved, _, _)| moved).is_err())
-                    || carrier_move.is_some_and(|moved| &target.binding == binding && moved != rest.id) =>
+                    || (!carrier_releases.is_empty() && &target.binding == binding && carrier_move != Some(rest.id)) =>
                 return None,
             _ => (),
         }
