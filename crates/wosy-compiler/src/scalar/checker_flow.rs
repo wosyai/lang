@@ -12124,7 +12124,9 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 #[cfg(feature = "internal-checker")]
                 if let Some(group) = structure.checker_integer_call_groups.get(&(block, item.position)) {
                     let (first, ty) = group.bindings.first()?;
-                    if !roots.park_history_call(group.call) { return None; }
+                    if !roots.park_history_call(group.call)
+                        && !(SUSPEND_CALL && suspend_integer && roots.allow_ordinary_integer_locals)
+                    { return None; }
                     *cursor = IntegerBlockCursor { block, next, depth, path, branches, terminal,
                         guard, assignment_call: None };
                     // Scalar identifies the existing parked operation only.
@@ -13653,6 +13655,27 @@ impl<'a> ExactCallCursor<'a> {
         Some(cursor)
     }
 
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn pending_lexical_result_group(
+        &self, calls: &'a FunctionCallSites, effect: ExactCallEffect<'a>,
+    ) -> Option<&'a super::reference::CheckerIntegerCallGroup> {
+        let ExactCallEffect::Scalar { call, binding: Some(first), ty } = effect else { return None; };
+        let group = calls.structure.checker_integer_call_groups
+            .get(&(self.block.block, self.block.next.checked_sub(1)?))?;
+        let (binding, slot_ty) = group.bindings.first()?;
+        (group.call == call && binding == first && slot_ty == ty).then_some(group)
+    }
+
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn apply_plain_lexical_result_group(
+        &mut self, caller: &'a FunctionCallSites, callee: &FunctionCallSites,
+        group: &'a super::reference::CheckerIntegerCallGroup, signature: &CheckedCallSignature,
+    ) -> Option<()> {
+        Some(projected_history_cursor::resume_plain_result_group(
+            caller, callee, group, signature, &mut self.roots, &mut self.block, None,
+        )?)
+    }
+
     pub(super) fn resume(&mut self, effect: ExactCallEffect<'a>, caller_axis: Option<usize>, result: ActualCallResult) -> Option<()> {
         #[cfg(feature = "internal-checker")]
         if matches!(self.block.assignment_call, Some(PendingAssignmentCall::Parallel(_))) {
@@ -13877,7 +13900,8 @@ impl<'a> ExactCallCursor<'a> {
         {
             self.roots.allow_ordinary_integer_locals = allow_ordinary_integer_locals
                 && (!calls.structure.checker_ordinary_scalar_locals.is_empty()
-                    || calls.structure.checker_has_exact_nested_integer_local);
+                    || calls.structure.checker_has_exact_nested_integer_local
+                    || !calls.structure.checker_integer_call_groups.is_empty());
             self.roots.allow_ordinary_affine_overwrites = allow_ordinary_integer_locals;
             self.roots.allow_ordinary_contextual_places =
                 allow_ordinary_integer_locals && calls.structure.has_ordinary_contextual_places();

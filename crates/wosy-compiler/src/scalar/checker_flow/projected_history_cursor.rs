@@ -188,7 +188,7 @@ pub(in super::super) fn drive_finite_history<'p>(
                 { return None; }
                 let FiniteHistoryCall::Direct(provider) = resolve(target, body, site, signature)?
                     else { return None; };
-                resume_plain_result_group(body, body_of(provider)?, group, signature, roots, cursor, &histories)?;
+                resume_plain_result_group(body, body_of(provider)?, group, signature, roots, cursor, Some(&histories))?;
                 frame.pending = None;
                 continue;
             }
@@ -449,11 +449,11 @@ pub(in super::super) fn drive_finite_history<'p>(
 /// effects to replay. Keep each caller row intact, sample its arguments once,
 /// and attach all returned atoms to that same row. A typed false branch can
 /// only refine the original coordinate, never a separately joined image.
-fn resume_plain_result_group<'a>(
+pub(super) fn resume_plain_result_group<'a>(
     caller: &FunctionCallSites, callee: &FunctionCallSites,
     group: &'a super::super::reference::CheckerIntegerCallGroup,
     signature: &CheckedCallSignature, roots: &mut IntegerRoots<'a>,
-    cursor: &mut IntegerBlockCursor, histories: &RefCell<CallableHistories<'a>>,
+    cursor: &mut IntegerBlockCursor, histories: Option<&RefCell<CallableHistories<'a>>>,
 ) -> Option<()> {
     enum Atom { Literal(BigInt), Axis(usize) }
     let slots = super::super::checker_project::plain_integer_result_group(callee)?;
@@ -494,19 +494,25 @@ fn resume_plain_result_group<'a>(
         }
     }).collect::<Option<Vec<_>>>()?;
     let span = caller.occurrences.get(group.call.0)?.span;
-    let mut trace = histories.borrow_mut();
-    let entered = trace.boundary(span, false);
-    let returned = trace.boundary(span, true);
+    let mut trace = histories.map(RefCell::borrow_mut);
+    let boundaries = trace.as_ref().map(|trace| (trace.boundary(span, false), trace.boundary(span, true)));
     for row in &mut cursor.path.0 {
-        trace.charge(row.len().saturating_add(outputs.len()).saturating_add(2))?;
-        trace.append(row, entered.clone());
+        let cost = row.len().saturating_add(outputs.len()).saturating_add(2);
+        if let Some((trace, (entered, _))) = trace.as_mut().zip(boundaries.as_ref()) {
+            trace.charge(cost)?;
+            trace.append(row, entered.clone());
+        } else {
+            charge_call_work(roots.ordinary_local_work.get_or_insert(0), cost)?;
+        }
         for output in &outputs {
             match output {
                 Atom::Axis(axis) => row.append_alias(*axis, Rc::clone(row.get(*axis)?)),
                 Atom::Literal(value) => row.cells.push(Rc::new(IntegerSet::singleton(value))),
             }
         }
-        trace.append(row, returned.clone());
+        if let Some((trace, (_, returned))) = trace.as_mut().zip(boundaries.as_ref()) {
+            trace.append(row, returned.clone());
+        }
     }
     for (binding, ty) in &group.bindings { roots.add(binding, ty); }
     // The grouped fields may immediately undergo a typed relation.

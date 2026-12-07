@@ -55,21 +55,25 @@ unit(i8) audit = fn(input) {{
     core.require({tested}, {report(195, "GROUP", witness)});
 }};
 %%end"""
-            (root / "src/main.w").write_text(source, encoding="utf-8")
-            for scope in ((), ("--declared-package",), ("--main-flow-only",)):
-                for quota in ((), ("--max-errors", "2"), ("--all-errors",)):
-                    proc = subprocess.run([cli, "check", *scope, *quota], cwd=root,
-                                          capture_output=True, timeout=20)
-                    output = root / ".wosy/outputs/check"
-                    files = {p.name: p.read_bytes() for p in output.glob("*.json")}
-                    positive = b'{"type":{"kind":"i8"},"value":{"kind":"range","minimum":1,"maximum":127}}\n'
-                    expected = (0, b"", b"", {}) if scope == ("--main-flow-only",) else (
-                        195, b"", b"GROUP", {"sample.json": positive}
-                    )
-                    assert (proc.returncode, proc.stdout, proc.stderr, files) == expected, (
-                        target, call, scope, quota, proc, files
-                    )
-                    for p in output.glob("*.json"):
-                        p.unlink()
-                    count += 1
+            for reached in (None, 3, 0):
+                checked_source = source if reached is None else source.replace("%%end", f"audit({reached});\n%%end")
+                (root / "src/main.w").write_text(checked_source, encoding="utf-8")
+                for scope in ((), ("--declared-package",), ("--main-flow-only",)):
+                    for quota in ((), ("--max-errors", "2"), ("--all-errors",)):
+                        proc = subprocess.run([cli, "check", *scope, *quota], cwd=root,
+                                              capture_output=True, timeout=20)
+                        output = root / ".wosy/outputs/check"
+                        files = {p.name: p.read_bytes() for p in output.glob("*.json")}
+                        positive = b'{"type":{"kind":"i8"},"value":{"kind":"range","minimum":1,"maximum":127}}\n'
+                        exact = b'{"type":{"kind":"i8"},"value":3}\n'
+                        if reached == 0 or (reached is None and scope == ("--main-flow-only",)):
+                            expected = (0, b"", b"", {})
+                        else:
+                            expected = (195, b"", b"GROUP", {"sample.json": positive if reached is None else exact})
+                        assert (proc.returncode, proc.stdout, proc.stderr, files) == expected, (
+                            target, call, reached, scope, quota, proc, files
+                        )
+                        for p in output.glob("*.json"):
+                            p.unlink()
+                        count += 1
 print(f"{count} exact projected lexical group result checks passed")

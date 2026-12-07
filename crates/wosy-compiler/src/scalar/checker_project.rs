@@ -7537,6 +7537,40 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             match progress {
                 ExactCallProgress::Pending(call) => {
                     #[cfg(feature = "internal-checker")]
+                    if ACTUAL_STARTUP && !NAMED && !Observer::ENABLED && !Observer::CONTEXTUAL {
+                        if let Some(group) = frame.cursor.pending_lexical_result_group(body, call) {
+                            let site = body.resolved_call_site(group.call).ok_or(ProjectCheck::MissingRootOccurrences)?;
+                            let ResolvedCallTarget::ModuleCallable {
+                                source: declaration_source, declaration_span, concrete: ConcreteCallSelection::Declaration,
+                            } = &site.target else { return Err(ProjectCheck::Unsupported); };
+                            let (target, owner, _, callee) = self.validated_direct_body(
+                                &body.structure, group.call, declaration_source, *declaration_span)?;
+                            let distinct_source = &owner.source != source;
+                            if distinct_source && !active_collection.is_some_and(|ordered|
+                                completed_namespace_owner(source, &owner.source, target.0, ordered.visits))
+                            { return Err(ProjectCheck::Unsupported); }
+                            let signature = body.checked_call_signatures.get(&group.call)
+                                .ok_or(ProjectCheck::MissingRootOccurrences)?;
+                            if !signature.parameters.iter().eq(callee.boundary.parameters.iter().map(|arg| &arg.ty))
+                                || !signature.outputs.outputs.iter().map(|out| &out.ty)
+                                    .eq(callee.boundary.results.iter().map(|out| &out.ty))
+                            { return Err(ProjectCheck::Unsupported); }
+                            let trace = active_collection.and_then(|ordered| ordered.failures.borrow().startup_search.clone());
+                            if let Some(trace) = &trace {
+                                trace.borrow_mut().append(failure_search::PathStep::Call(site.source_span.clone()))
+                                    .ok_or(ProjectCheck::Unsupported)?;
+                            }
+                            frame.cursor.apply_plain_lexical_result_group(body, callee, group, signature)
+                                .ok_or(ProjectCheck::Unsupported)?;
+                            if let Some(trace) = &trace {
+                                trace.borrow_mut().append(failure_search::PathStep::Return(site.source_span.clone()))
+                                    .ok_or(ProjectCheck::Unsupported)?;
+                            }
+                            self.note_reached(target);
+                            continue;
+                        }
+                    }
+                    #[cfg(feature = "internal-checker")]
                     if let ExactCallEffect::CheckedArrayRead { place, read } = call {
                         let (axis, index, extent) = frame.cursor.checked_read_arguments(body, place, read)
                             .ok_or(ProjectCheck::Unsupported)?;
@@ -17974,7 +18008,8 @@ fn closed_actual_unit_history_shape(body: &FunctionCallSites, bound_scalar: bool
                     Some(ResolvedCallTarget::Core(crate::scalar::CoreOperationId::SystemPanic)) =>
                         signature.parameters.is_empty() && signature.outputs.outputs.is_empty(),
                     Some(ResolvedCallTarget::ModuleCallable { concrete: ConcreteCallSelection::Declaration, .. }) =>
-                        matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit
+                        (bound_scalar && history_has_result_group(body, site.ordinal))
+                            || matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit
                             || (bound_scalar && ((is_integer_type(&output.ty)
                                 && (body.structure.checker_integer_call_locals.values().any(|local|local.call==site.ordinal)
                                     || parallel_scalar_call_use(body, site.ordinal)))
