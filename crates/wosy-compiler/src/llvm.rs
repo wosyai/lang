@@ -1921,19 +1921,13 @@ fn definition_function_type<'ctx>(
     layouts: &crate::scalar::layout::ScalarLayoutIndex<'_>,
 ) -> Result<FunctionType<'ctx>, String> {
     let inline = inline_results.result_type(context, &function.signature, layouts, target_layout)?;
-    if let Some(result) = inline {
-        if !dynamic_return_outputs(function.span, reference_cfg).is_empty() {
-            return Err("fixed copy callable result cannot have an ownership sidecar".into());
-        }
-        let ScalarType::Callable { parameters, .. } = &function.signature else {
-            return Err("invalid inline return signature".into());
-        };
-        let operands = parameters.iter().map(|ty|
-            authored_parameter_type(context, ty, target_layout, layouts).map(Into::into))
-            .collect::<Result<Vec<_>, _>>()?;
-        return Ok(result.fn_type(&operands, false));
+    let owner_outputs = dynamic_return_outputs(function.span, reference_cfg);
+    if inline.is_some() && !owner_outputs.is_empty() {
+        return Err("fixed copy callable result cannot have an ownership sidecar".into());
     }
-    legacy_definition_function_type(context, function, reference_cfg, target_layout, layouts)
+    authored_function_type(
+        context, &function.signature, target_layout, layouts, inline, owner_outputs.len(),
+    )
 }
 
 fn legacy_definition_function_type<'ctx>(
@@ -1943,11 +1937,26 @@ fn legacy_definition_function_type<'ctx>(
     target_layout: ScalarTargetLayout,
     layouts: &crate::scalar::layout::ScalarLayoutIndex<'_>,
 ) -> Result<FunctionType<'ctx>, String> {
-    let owner_outputs = dynamic_return_outputs(function.span, reference_cfg);
+    authored_function_type(
+        context, &function.signature, target_layout, layouts, None,
+        dynamic_return_outputs(function.span, reference_cfg).len(),
+    )
+}
+
+/// Lower the ordered source signature after the caller has selected its
+/// aggregate convention and counted its proven ownership sidecars.
+fn authored_function_type<'ctx>(
+    context: &'ctx Context,
+    signature: &ScalarType,
+    target_layout: ScalarTargetLayout,
+    layouts: &crate::scalar::layout::ScalarLayoutIndex<'_>,
+    inline_result: Option<BasicTypeEnum<'ctx>>,
+    owner_outputs: usize,
+) -> Result<FunctionType<'ctx>, String> {
     let ScalarType::Callable {
         outputs,
         parameters,
-    } = &function.signature
+    } = signature
     else {
         return Err("function has no callable signature".to_owned());
     };
@@ -1955,8 +1964,10 @@ fn legacy_definition_function_type<'ctx>(
         .iter()
         .map(|ty| authored_parameter_type(context, ty, target_layout, layouts).map(Into::into))
         .collect::<Result<Vec<BasicMetadataTypeEnum>, _>>()?;
-    for _ in owner_outputs {
-        arguments.push(context.ptr_type(AddressSpace::default()).into());
+    let pointer = context.ptr_type(AddressSpace::default());
+    arguments.extend((0..owner_outputs).map(|_| BasicMetadataTypeEnum::from(pointer)));
+    if let Some(result) = inline_result {
+        return Ok(result.fn_type(&arguments, false));
     }
     match outputs.outputs.as_slice() {
         [] => Ok(context.void_type().fn_type(&arguments, false)),
