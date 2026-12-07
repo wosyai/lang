@@ -118,6 +118,23 @@ new = b'{"type":{"kind":"u8"},"value":2}\n'
 def pruned(body):
     return body.replace("%%end", f'core.narrow(false, {report(194, "FIRST-PRUNE")});\n%%end')
 
+float_order = f"""
+    unit(f32, f32) dormant = fn(left, right) {{
+        if (left < right) {{
+            core.require(left <= right, {report(196, "IMPOSSIBLE")});
+        }} else {{
+            core.require(left < right, {report(195, "FLOAT")});
+        }};
+    }};
+"""
+float_reflection = f"""
+    f64(f64) mirror = fn(value) {{ -value }};
+    unit(f64, f64) dormant = fn(left, right) {{
+        f64 opposite = mirror(left);
+        core.require(opposite == -left, {report(196, "LOST-IDENTITY")});
+        core.require(opposite < right, {report(195, "FLOAT")});
+    }};
+"""
 variants = (
     (root_prune, {}, [(b"DORMANT", {"leaf.json": leaf})]),
     (nested_prune, {"first.json": first}, [(b"DORMANT", {"leaf.json": leaf})]),
@@ -128,6 +145,8 @@ variants = (
         (b"INNER-FALSE", {"inner.json": inner}), (b"OUTER-TRUE", {"outer.json": outer}),
     ]),
     (pruned(contextual_counter), {}, [(b"COUNTER-DEBIT", {"old.json": old, "new.json": new})]),
+    (root_prune.replace(dormant, float_order), {}, [(b"FLOAT", {})]),
+    (root_prune.replace(dormant, float_reflection), {}, [(b"FLOAT", {})]),
 )
 count = 0
 with tempfile.TemporaryDirectory(prefix="dev3-pruned-startup-dormant-") as path:
