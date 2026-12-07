@@ -11191,9 +11191,11 @@ fn closed_symbolic_arithmetic_forwarder<'a>(
 ) -> Option<(PreparedCallable, &'a FunctionCallSites, ByteSpan)> {
     use super::reference::{CheckerIntegerCallArgument, PlainNameIdentity};
     let (callee, _, origin, occurrence) = ranked_scalar_return_origin(body)?;
-    let caller = &project.modules.get(target.0)?.source;
+    let caller = project.modules.get(target.0)?;
     let owner = project.modules.get(callee.0)?;
-    if callee == target || owner.source.project != caller.project || owner.source.package != caller.package
+    let same_package = caller.source.project == owner.source.project && caller.source.package == owner.source.package;
+    let bound_namespace = caller.namespace_bindings.iter().any(|binding| binding.target == owner.source);
+    if callee == target || (!same_package && !bound_namespace)
         || !project.initialization_order.contains(&owner.source)
         || !body.assignments.is_empty() || !body.allocation_length_calls.is_empty()
         || !body.structure.module_storage_uses.is_empty()
@@ -19302,6 +19304,7 @@ fn run_private_named_after_startup(
     };
     let mut binary_bare = Vec::new();
     let mut dependent_rectangle_roster = false;
+    let mut dependent_imports = Vec::new();
     let mut targets = HashMap::with_capacity(plans.len());
     let mut shared_bare_targets = HashSet::new();
     let mut names = HashSet::with_capacity(plans.len());
@@ -19323,8 +19326,10 @@ fn run_private_named_after_startup(
         // obligations use the rectangle; reached obligations consume only
         // observations from the ordinary capped startup trace.
         let pure_rectangle = super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(body, plan.typed.result_type);
-        let dependent_rectangle = automatic_relations && plan.proof_source == root
-            && closed_symbolic_arithmetic_forwarder(project, calls, plan.target, body, plan.typed.result_type).is_some();
+        let dependent_forwarder = (automatic_relations && plan.proof_source == root)
+            .then(|| closed_symbolic_arithmetic_forwarder(project, calls, plan.target, body, plan.typed.result_type))
+            .flatten();
+        let dependent_rectangle = dependent_forwarder.is_some();
         let rectangular_bound = automatic_relations && ordinals.contains_key(plan.proof_source)
             && matches!(body.boundary.parameters.as_slice(), [first, second]
                 if is_integer_type(&first.ty) && is_integer_type(&second.ty))
@@ -19332,6 +19337,12 @@ fn run_private_named_after_startup(
             && matches!(&plan.typed.goal, TypedProofGoal::Literal { .. })
             && (pure_rectangle || dependent_rectangle);
         dependent_rectangle_roster |= rectangular_bound && dependent_rectangle;
+        if let Some((provider, ..)) = dependent_forwarder.filter(|_| rectangular_bound && !has_dormant
+            && scope == ScalarCheckerScope::CurrentPackage)
+        {
+            let source = &project.modules.get(provider.0).ok_or(ProjectCheck::MissingRoot)?.source;
+            if owner.reached_foreign_catalog(source) { dependent_imports.push(source); }
+        }
         if binary_entry || (rectangular_bound && pure_rectangle) { binary_bare.push(plan.target); }
         let (goal_supported, typed_witness) = match &plan.typed.goal {
             // Independent pair theorems share the formal result observer
@@ -19398,10 +19409,11 @@ fn run_private_named_after_startup(
     // Only the selected, resolved foreign proof leaf may contribute a
     // startup observation. Other foreign sources keep the original
     // census restriction, as do named ranks, arrays and dormant catalogs.
-    let qualified_imports = plans.iter().filter(|plan|
+    let mut qualified_imports = plans.iter().filter(|plan|
         !has_dormant && scope == ScalarCheckerScope::CurrentPackage
             && binary_bare.contains(&plan.target) && owner.reached_foreign_catalog(plan.proof_source))
         .map(|plan| plan.proof_source).collect::<Vec<_>>();
+    qualified_imports.extend(dependent_imports);
     let incoming = calls.owned_startup_callable_uses_by_source(root, &sources,
         plans.iter().chain(ranked.iter())
             .map(|plan| (plan.proof_source, plan.function.name_span))
