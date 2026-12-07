@@ -2925,7 +2925,7 @@ fn store_binding_outputs<'ctx, 'module>(
     if store_widened_move(state, binding, &value)? {
         return Ok(());
     }
-    checked_retirement::remember_selected_release_binding(state, binding, &value);
+    checked_retirement::remember_selected_release_binding(context, state, binding, &value)?;
     let receivers = binding_receivers(binding);
     for (position, (name, ty)) in receivers.iter().enumerate() {
         let value = extract_output(state, &value, position)?;
@@ -5900,6 +5900,7 @@ fn emit_assignment<'ctx, 'module>(
         } else {
             &assignment.values[position]
         };
+        checked_retirement::store_selected_release_assignment(context, state, target, &ty, &value)?;
         let value = transition_joined_checked_assignment(
             context,
             state,
@@ -6055,6 +6056,7 @@ fn emit_project_assignment<'ctx, 'module>(
         } else {
             &assignment.values[position]
         };
+        checked_retirement::store_selected_release_assignment(context, state, target, &ty, &value)?;
         let value = transition_joined_checked_assignment(
             context,
             state,
@@ -6702,6 +6704,10 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
                 position += 1;
                 continue;
             }
+            let checked_subject = match &value {
+                EmitValue::Basic(BasicValueEnum::IntValue(value)) if matches!(ty, ScalarType::CheckedReference { .. }) => Some(*value),
+                _ => None,
+            };
             let value = if literal_array_replacement.is_some()
                 && matches!(&value, EmitValue::Basic(BasicValueEnum::StructValue(_)))
             {
@@ -6726,6 +6732,9 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
                     )
                 }
             };
+            if let Some(subject) = checked_subject {
+                checked_retirement::stage_selected_release_assignment_result(state, subject, &value);
+            }
             values.push(AssignmentValue {
                 value,
                 ty,

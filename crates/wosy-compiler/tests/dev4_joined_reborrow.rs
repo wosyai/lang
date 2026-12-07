@@ -2481,22 +2481,33 @@ u8(u64, bool) selected = fn(count, choose) {
 };
 if (selected(4,true) != 7 || selected(4,false) != 9) { core.system_panic(); };
 %%end"#;
+    let assigned = program.replace(
+        "    *!u8 view = if (choose) { &!first[1] } else { &!second[1] };",
+        "    *!u8 view = null;
+    if (choose) { view = &!first[1]; } else { view = &!second[1]; };",
+    );
+    assert_ne!(assigned, program);
     for (target, layout) in [("native64", ScalarTargetLayout::NATIVE64), ("wasm32", ScalarTargetLayout::WASM32)] {
         let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
-        let parsed = parse_source(source.clone(), program.to_owned(), &[]);
-        assert!(parsed.diagnostics.is_empty(), "{target}: {:?}", parsed.diagnostics);
-        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-        let prepared = prepare_scalar_project(vec![(declarations, vec![])], vec![source],
-            ScalarPreparationInputs { target_layout: layout }).unwrap();
-        let result = analyze_scalar_build(&prepared);
-        assert!(result.diagnostics().is_empty(), "{target}: {:?}", result.diagnostics());
-        let single = emit_scalar_build_single_module_llvm(&result).expect("selected standalone retirement ABI").to_text();
-        let project = emit_scalar_build_project_llvm(&result).expect("selected project retirement ABI").to_text();
-        assert!(single.contains("retire.selected_owner"));
-        assert!(project.contains("retire.selected_owner"));
-        if let Some(out) = std::env::var_os("WOSY_CHECKED_SELECTED_RELEASE_IR_DIR") {
-            for (route, ir) in [("standalone", single), ("project", project)] {
-                std::fs::write(std::path::PathBuf::from(&out).join(format!("{target}-{route}.ll")), ir).unwrap();
+        for (text, transport, output) in [
+            (program, "retire.selected_owner", "WOSY_CHECKED_SELECTED_RELEASE_IR_DIR"),
+            (assigned.as_str(), "retire.lexical_owner", "WOSY_CHECKED_ASSIGNED_RELEASE_IR_DIR"),
+        ] {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{target}: {:?}", parsed.diagnostics);
+            let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+            let prepared = prepare_scalar_project(vec![(declarations, vec![])], vec![source.clone()],
+                ScalarPreparationInputs { target_layout: layout }).unwrap();
+            let result = analyze_scalar_build(&prepared);
+            assert!(result.diagnostics().is_empty(), "{target}: {:?}", result.diagnostics());
+            let single = emit_scalar_build_single_module_llvm(&result).expect("selected standalone retirement ABI").to_text();
+            let project = emit_scalar_build_project_llvm(&result).expect("selected project retirement ABI").to_text();
+            assert!(single.contains(transport), "{target} standalone missing {transport}");
+            assert!(project.contains(transport), "{target} project missing {transport}");
+            if let Some(out) = std::env::var_os(output) {
+                for (route, ir) in [("standalone", single), ("project", project)] {
+                    std::fs::write(std::path::PathBuf::from(&out).join(format!("{target}-{route}.ll")), ir).unwrap();
+                }
             }
         }
     }

@@ -73,6 +73,9 @@ pub(super) struct RetirementEmitter<'ctx> {
     pub(super) local_slots: BTreeMap<(u32, u32), (PointerValue<'ctx>, PointerValue<'ctx>)>,
     address_seeds: BTreeMap<(u32, u32), ByteSpan>,
     rebound: BTreeSet<(u32, u32)>,
+    exposed: BTreeSet<(u32, u32)>,
+    sidecar_slots: BTreeMap<(u32, u32), LexicalReleaseSlot<'ctx>>,
+    staged_nulls: std::collections::HashSet<IntValue<'ctx>>,
     selected_values: HashMap<IntValue<'ctx>, SelectedReleaseOwner<'ctx>>,
     selected_bindings: BTreeMap<(u32, u32), SelectedReleaseOwner<'ctx>>,
 }
@@ -116,11 +119,22 @@ impl<'ctx> RetirementEmitter<'ctx> {
         frame.address_seeds = seeds.into_iter().filter_map(|(span, owner)| owner.map(|owner| (span, owner))).collect();
         if !frame.address_seeds.is_empty() {
             for point in &cfg.points {
-                if let CfgPointKind::Assign { target, .. } = &point.kind {
-                    if target.projections.is_empty() {
+                match &point.kind {
+                    CfgPointKind::Assign { target, .. } if target.projections.is_empty() => {
                         frame.rebound.insert(key(target.binding.declaration_span));
                     }
+                    CfgPointKind::Borrow { place, .. } if place.projections.is_empty() => {
+                        frame.exposed.insert(key(place.binding.declaration_span));
+                    }
+                    CfgPointKind::AssignThrough { candidates, .. } => {
+                        frame.exposed.extend(candidates.iter().filter(|action| action.place.projections.is_empty())
+                            .map(|action| key(action.place.binding.declaration_span)));
+                    }
+                    _ => (),
                 }
+            }
+            if cfg.points.iter().any(|point| matches!(point.kind, CfgPointKind::Evaluate(ScalarExpression::RawAddress { .. }))) {
+                frame.exposed.extend(frame.rebound.iter().copied());
             }
         }
         let count = value.count_params() as usize;
@@ -135,6 +149,12 @@ impl<'ctx> RetirementEmitter<'ctx> {
         Ok(Some(frame))
     }
 }
+struct LexicalReleaseSlot<'ctx> {
+    storage: PointerValue<'ctx>,
+    owners: BTreeSet<(u32, u32)>,
+    unrepresented: bool,
+}
+
 #[derive(Clone)]
 pub(super) struct SelectedReleaseOwner<'ctx> {
     // Compiler-side receipt, never encoded as runtime comparisons.
@@ -194,10 +214,18 @@ pub(super) fn track_selected_release_expression<'ctx>(
             }
         }
         ScalarExpression::Name { .. } => {
-            let Some(owner) = state.body_call_nodes.and_then(|nodes| nodes.lexical_expression_declaration(expression))
-                .and_then(|declaration| frame.selected_bindings.get(&(declaration.start, declaration.end)))
-                .cloned() else { return Ok(()); };
-            owner
+            let Some(declaration) = state.body_call_nodes.and_then(|nodes| nodes.lexical_expression_declaration(expression))
+                else { return Ok(()); };
+            let key = (declaration.start, declaration.end);
+            if let Some(slot) = frame.sidecar_slots.get(&key) {
+                if slot.unrepresented || slot.owners.is_empty() { return Ok(()); }
+                let abi = state.builder.build_load(owner_sidecar_type(context), slot.storage, "retire.lexical_owner")
+                    .map_err(builder_error)?.into_struct_value();
+                SelectedReleaseOwner { owners: slot.owners.clone(), abi }
+            } else {
+                let Some(owner) = frame.selected_bindings.get(&key).cloned() else { return Ok(()); };
+                owner
+            }
         }
         _ => return Ok(()),
     };
@@ -206,17 +234,79 @@ pub(super) fn track_selected_release_expression<'ctx>(
 }
 
 pub(super) fn remember_selected_release_binding<'ctx>(
-    state: &mut EmitState<'ctx, '_>, binding: &crate::ScalarBinding, value: &EmitValue<'ctx>,
-) {
-    let Some(frame) = state.checked_retirement.as_deref_mut() else { return; };
-    let [receiver] = binding.receivers.as_slice() else { return; };
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, binding: &crate::ScalarBinding, value: &EmitValue<'ctx>,
+) -> Result<(), String> {
+    let Some(frame) = state.checked_retirement.as_deref_mut().filter(|frame| !frame.address_seeds.is_empty())
+        else { return Ok(()); };
+    let [receiver] = binding.receivers.as_slice() else { return Ok(()); };
     let key = (receiver.name_span.start, receiver.name_span.end);
-    if frame.rebound.contains(&key) || !matches!(receiver.ty, ScalarType::CheckedReference { .. }) {
-        return;
+    if frame.exposed.contains(&key) || !matches!(receiver.ty, ScalarType::CheckedReference { .. }) {
+        return Ok(());
     }
-    let EmitValue::Basic(BasicValueEnum::IntValue(value)) = value else { return; };
-    if let Some(owner) = frame.selected_values.get(value).cloned() {
+    let EmitValue::Basic(BasicValueEnum::IntValue(value)) = value else { return Ok(()); };
+    if frame.rebound.contains(&key) {
+        let slot = super::memory::entry_alloca(state, owner_sidecar_type(context).into(), "retire.binding")?;
+        let frame = state.checked_retirement.as_deref_mut().unwrap();
+        frame.sidecar_slots.insert(key, LexicalReleaseSlot {
+            storage: slot, owners: BTreeSet::new(), unrepresented: false,
+        });
+        stage_selected_release_value(context, state, key, *value)?;
+    } else if let Some(owner) = frame.selected_values.get(value).cloned() {
         frame.selected_bindings.insert(key, owner);
+    }
+    Ok(())
+}
+
+pub(super) fn store_selected_release_assignment<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, target: &crate::scalar::ScalarAssignmentTarget,
+    ty: &ScalarType, value: &EmitValue<'ctx>,
+) -> Result<(), String> {
+    if !matches!(ty, ScalarType::CheckedReference { .. })
+        || !matches!(target.place, crate::ScalarPlace::Name { .. })
+    {
+        return Ok(());
+    }
+    let Some(declaration) = state.body_call_nodes.and_then(|nodes| nodes.lexical_existing_destination_span(&target.place))
+        else { return Ok(()); };
+    let EmitValue::Basic(BasicValueEnum::IntValue(value)) = value else { return Ok(()); };
+    stage_selected_release_value(context, state, (declaration.start, declaration.end), *value)
+}
+
+fn stage_selected_release_value<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, key: (u32, u32), value: IntValue<'ctx>,
+) -> Result<(), String> {
+    let Some(frame) = state.checked_retirement.as_deref_mut() else { return Ok(()); };
+    let Some(slot) = frame.sidecar_slots.get_mut(&key) else { return Ok(()); };
+    let null = value.get_zero_extended_constant() == Some(0) || frame.staged_nulls.contains(&value);
+    let descriptor = match frame.selected_values.get(&value) {
+        Some(receipt) => {
+            slot.owners.extend(receipt.owners.iter().copied());
+            receipt.abi
+        }
+        None => {
+            // A statically null pointer carries no owner. If it can reach
+            // explicit release, the reference proof rejects the call.
+            // Other unrepresented values disqualify this lexical route.
+            slot.unrepresented |= !null;
+            owner_sidecar_type(context).const_zero()
+        }
+    };
+    state.builder.build_store(slot.storage, descriptor).map_err(builder_error)?;
+    Ok(())
+}
+
+// Assignment output is reloaded from a staging slot before any destination
+// is overwritten. Its owner receipt follows that exact staged value,
+// without performing another authored read or borrowing again.
+pub(super) fn stage_selected_release_assignment_result<'ctx>(
+    state: &mut EmitState<'ctx, '_>, original: IntValue<'ctx>, staged: &EmitValue<'ctx>,
+) {
+    let EmitValue::Basic(BasicValueEnum::IntValue(staged)) = staged else { return; };
+    let Some(frame) = state.checked_retirement.as_deref_mut() else { return; };
+    if let Some(receipt) = frame.selected_values.get(&original).cloned() {
+        frame.selected_values.insert(*staged, receipt);
+    } else if original.get_zero_extended_constant() == Some(0) {
+        frame.staged_nulls.insert(*staged);
     }
 }
 
@@ -224,6 +314,7 @@ pub(super) fn selected_owner_argument<'ctx>(
     state: &EmitState<'ctx, '_>, actual: &EmitValue<'ctx>, owners: &BTreeSet<(u32, u32)>,
 ) -> Option<StructValue<'ctx>> {
     let EmitValue::Basic(BasicValueEnum::IntValue(actual)) = actual else { return None; };
-    let receipt = state.checked_retirement.as_ref()?.selected_values.get(actual)?;
+    let frame = state.checked_retirement.as_ref()?;
+    let receipt = frame.selected_values.get(actual)?;
     (&receipt.owners == owners).then_some(receipt.abi)
 }
