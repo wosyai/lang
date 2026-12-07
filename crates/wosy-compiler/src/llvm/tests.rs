@@ -10358,9 +10358,13 @@ u8(Choice) record = fn(tag) {
     match (tag) { one { changed = 1; 4, 1 } two { changed = 2; 9, 2 } };
     changed
 };
-Choice tag = Choice::two;
-u8 count = match (tag) { one { 4, 1 } two { 9, 2 } };
-if (count != 9 || choose(Choice::two) != 9 || record(Choice::two) != 2) { core.system_panic(); };
+(u8,u8)(Choice) second_position = fn(choice) {
+    3, match (choice) { one { 4, 1 } two { 9, 2 } }
+};
+Choice active_case = Choice::two;
+u8 a, u8 b = second_position(active_case);
+u8 count = match (active_case) { one { 4, 1 } two { 9, 2 } };
+if (a != 3 || b != 9 || count != 9 || choose(Choice::two) != 9 || record(Choice::two) != 2) { core.system_panic(); };
 %%end";
     let parsed = crate::parse_source(source.clone(), text.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -10428,7 +10432,7 @@ fn match_reports_missing_cases_and_distinct_output_positions() {
         ("one(v) { v, 1.25 }", "match must cover every enum variant"),
         (
             "one(v) { v, 1.25 } two(first, second) { first + second }",
-            "function output arity does not match its final output list",
+            "match arms must return the same sequence of types",
         ),
     ] {
         let text = format!("%%start\nenum Data {{ one(u8); two(u8,u8); }}\n(u8,f64)(Data) read = fn(sample) {{ match (sample) {{ {match_body} }} }};\n%%end");

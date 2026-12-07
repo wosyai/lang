@@ -8211,6 +8211,7 @@ impl StructuralWalker<'_, '_> {
                     item: item_index,
                 },
                 block.span,
+                block.final_output_values.len() == 1,
                 &mut scope,
                 initializer_statement,
             )?);
@@ -8379,6 +8380,7 @@ impl StructuralWalker<'_, '_> {
         role: ScalarBlockItemRole<'_>,
         position: BlockPosition,
         block_span: ByteSpan,
+        is_sole_output: bool,
         scope: &mut WalkScope,
         initializer_statement: bool,
     ) -> Result<BlockItem, ReferenceAnalysisError> {
@@ -8424,9 +8426,11 @@ impl StructuralWalker<'_, '_> {
                             assert!(self.structure.conditional_output_projections
                                 .insert(producer, ConditionalOutputProjection { types }).is_none());
                         }
-                        if let Some(projection) = self.structure.conditional_output_projections.get(&producer) {
-                            slot.span = expression_span(expression);
-                            self.structure.blocks[ordinal.0].project_tail_outputs(slot, projection.types.len());
+                        if is_sole_output {
+                            if let Some(projection) = self.structure.conditional_output_projections.get(&producer) {
+                                slot.span = expression_span(expression);
+                                self.structure.blocks[ordinal.0].project_tail_outputs(slot, projection.types.len());
+                            }
                         }
                         BlockItemKind::FinalOutput(slot)
                     }
@@ -8779,6 +8783,7 @@ fn walk_module_initialization(
                     ScalarBlockItemRole::Ordinary,
                     position,
                     span,
+                    false,
                     &mut WalkScope::default(),
                     initializer_statement,
                 )?;
