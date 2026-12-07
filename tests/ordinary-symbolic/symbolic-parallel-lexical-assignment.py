@@ -245,7 +245,20 @@ prior_alias_before_clobber = f"""%%start
         }};
     }};
 %%end"""
+ordinary_call_rhs = f"""%%start
+    i8(i8) forward = fn(argument) {{ argument }};
+    unit(i8) audit = fn(input) {{
+        i8 first = 2;
+        i8 second = 4;
+        i8 forwarded = forward(input);
+        first, second = forwarded, first;
+        core.require(second == 2, {report(195,"LOST-PRESTATE")});
+        core.require(first <= 0, {report(196,"CALL-RHS",("branch.json","first"))});
+    }};
+%%end"""
 cases = (
+    ("bound-symbolic-call-followed-by-simultaneous-transfer", ordinary_call_rhs,
+        196, b"CALL-RHS", b"", {"branch.json": interval(1,127)}, {}),
     ("captured-singleton-before-outer-clobber", prior_singleton_before_clobber,
         196, b"RHS-SIDE-EFFECT", b"", {"branch.json": b'{"type":{"kind":"i8"},"value":7}\n'}, {}),
     ("captured-alias-before-outer-clobber", prior_alias_before_clobber,

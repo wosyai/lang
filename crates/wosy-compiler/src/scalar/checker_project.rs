@@ -17577,11 +17577,10 @@ fn closed_scoped_contextual_integer_counter(body: &FunctionCallSites) -> bool {
 /// Enroll the Unit entry for symbolic history; the conditional walker
 /// determines which source arms are reached and preserves each preimage.
 #[cfg(feature = "internal-checker")]
-fn closed_conditional_scalar_unit(body: &FunctionCallSites) -> bool {
-    use super::reference::CheckerOrdinaryScalarLocalKind as LocalKind;
+fn ordinary_parallel_scalar_write_shape(body: &FunctionCallSites) -> bool {
     let structure = &body.structure;
     let has_parallel_write = body.assignments.values().any(|assignment| assignment.destinations().len() > 1);
-    let symbolic_writes = has_parallel_write && body.assignments.keys().all(|&(block, item)| {
+    has_parallel_write && body.assignments.keys().all(|&(block, item)| {
         let position = super::control::BlockPosition { block, item };
         super::checker_flow::scalar_value_arm_assignment(body, position).is_some()
         || super::checker_flow::exact_lexical_scalar_assignment_members(body, position)
@@ -17595,7 +17594,14 @@ fn closed_conditional_scalar_unit(body: &FunctionCallSites) -> bool {
                     || structure.checker_ordinary_integer_comparisons.contains_key(&expr)))
                 || matches!(body.conditionals.get(&expr), Some(ConditionalRegion::Value { .. }))
         }))
-    });
+    })
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_conditional_scalar_unit(body: &FunctionCallSites) -> bool {
+    use super::reference::CheckerOrdinaryScalarLocalKind as LocalKind;
+    let structure = &body.structure;
+    let symbolic_writes = ordinary_parallel_scalar_write_shape(body);
     body.checker_returns_unit() && body.contextual_formal().is_none()
         && body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty))
         && body.call_occurrences.is_empty() && structure.checker_direct_targets.is_empty()
@@ -17651,8 +17657,18 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
                     && body.structure.checker_integer_literals.contains_key(&rhs)
                     && body.structure.checker_contextual_occurrences.contains(&destination))
         });
+    // Return partitions from a bound integer call can still feed the
+    // ordinary simultaneous-assignment walker once the call has returned.
+    let symbolic_writes = actual && ordinary_parallel_scalar_write_shape(body)
+        && !body.structure.checker_integer_call_locals.is_empty()
+        && !body.structure.has_ordinary_contextual_places()
+        && !body.structure.checker_has_bool_contextual_declaration
+        && body.structure.checker_selected_snapshots.is_empty()
+        && body.structure.checker_ordinary_directive_calls.is_empty()
+        && body.arms.is_empty() && body.allocation_length_calls.is_empty()
+        && body.structure.blocks.iter().all(|block| !block.unsafe_context);
     body.checker_returns_unit() && forwarded_float_history_frame(body)
-        && (body.checker_named_route_frame() || scoped_context || (actual
+        && (body.checker_named_route_frame() || scoped_context || symbolic_writes || (actual
             && (closed_startup_lexical_literal_writes(body) || closed_startup_contextual_locals(body)
                 || (body.checker_closed_calling_frame()
                 && !body.structure.checker_ordinary_directive_calls.is_empty()))))
