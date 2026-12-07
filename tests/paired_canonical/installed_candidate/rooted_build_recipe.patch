@@ -478,10 +478,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..bd6f00f
+index 0000000..e130736
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,299 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -635,14 +635,44 @@ index 0000000..bd6f00f
 +    authority: &LockedArtifactAuthority, roots: &ArtifactRoots, codegen: &ArtifactCodegen,
 +    offer: &wosy_protocol::ArtifactCatalogueOffer, cas: &super::objects::ArtifactObjects,
 +) -> Result<Option<SelectedLockedArtifact>> {
++    let Some((candidate, digest)) = bind_offer(authority, roots, codegen, offer)? else { return Ok(None); };
++    select_retained_under_authority(authority, roots, codegen, candidate, digest, offer.binary_length, cas)
++}
++
++fn bind_offer<'a>(
++    authority: &LockedArtifactAuthority, roots: &ArtifactRoots, codegen: &ArtifactCodegen,
++    offer: &'a wosy_protocol::ArtifactCatalogueOffer,
++) -> Result<Option<(SignedClaim<'a>, blake3::Hash)>> {
 +    let expected = super::ArtifactKey::from_selected_inputs(roots, codegen)?;
 +    if expected.digest().as_bytes() != &offer.artifact_key.0 || authority.revision != offer.locked_revision {
 +        return Ok(None);
 +    }
 +    let signature = offer.signature.as_slice().try_into().map_err(|_| "invalid Ed25519 signature envelope length")?;
 +    let candidate = SignedClaim { key: &offer.signing_key, manifest: &offer.canonical_manifest, signature };
-+    select_retained_under_authority(authority, roots, codegen, candidate,
-+        blake3::Hash::from_bytes(offer.binary_digest.0), offer.binary_length, cas)
++    Ok(Some((candidate, blake3::Hash::from_bytes(offer.binary_digest.0))))
++}
++
++/// Cold admission uses the same offer binding as warm selection, before
++/// reading or admitting any binary bytes. Catalogue metadata is a hint.
++pub(super) fn select_catalogue_offer(
++    project: &Path, dependency: &str, roots: &ArtifactRoots, codegen: &ArtifactCodegen,
++    offer: &wosy_protocol::ArtifactCatalogueOffer, payload: impl std::io::Read,
++    cas: &super::objects::ArtifactObjects,
++) -> Result<Option<SelectedLockedArtifact>> {
++    let Some(authority) = LockedArtifactAuthority::read(project, dependency)? else { return Ok(None); };
++    select_offer_under_authority(&authority, roots, codegen, offer, payload, cas)
++}
++
++fn select_offer_under_authority(
++    authority: &LockedArtifactAuthority, roots: &ArtifactRoots, codegen: &ArtifactCodegen,
++    offer: &wosy_protocol::ArtifactCatalogueOffer, payload: impl std::io::Read,
++    cas: &super::objects::ArtifactObjects,
++) -> Result<Option<SelectedLockedArtifact>> {
++    let Some((candidate, digest)) = bind_offer(authority, roots, codegen, offer)? else { return Ok(None); };
++    let Some(accepted) = authenticate_provenance(authority, candidate, roots, codegen, &digest,
++        &super::openssl::OpenSsl3Ed25519)? else { return Ok(None); };
++    let object = cas.admit(payload, accepted.content, offer.binary_length)?;
++    seal_selected_object(roots, codegen, accepted.content, object).map(Some)
 +}
 +
 +fn seal_selected_object(
@@ -731,6 +761,20 @@ index 0000000..bd6f00f
 +        offer.locked_revision.clone_from(&authority.revision);
 +        offer.artifact_key = wosy_protocol::NodeId([0; 32]);
 +        assert!(select_retained_offer_under_authority(&authority, &roots(), &codegen(), &offer, &cas).unwrap().is_none());
++        struct MustNotRead;
++        impl std::io::Read for MustNotRead {
++            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> { panic!("rejected offer read payload") }
++        }
++        assert!(select_offer_under_authority(&authority, &roots(), &codegen(), &offer, MustNotRead, &cas).unwrap().is_none());
++        offer.artifact_key = wosy_protocol::NodeId(*retained.variant.digest().as_bytes());
++        offer.locked_revision = "different lock".into();
++        assert!(select_offer_under_authority(&authority, &roots(), &codegen(), &offer, MustNotRead, &cas).unwrap().is_none());
++        offer.locked_revision.clone_from(&authority.revision);
++        offer.signature[0] ^= 1;
++        assert!(select_offer_under_authority(&authority, &roots(), &codegen(), &offer, MustNotRead, &cas).unwrap().is_none());
++        offer.signature[0] ^= 1;
++        assert_eq!(select_offer_under_authority(&authority, &roots(), &codegen(), &offer, bytes.as_slice(), &cas)
++            .unwrap().unwrap().variant, retained.variant);
 +        let mut signature = signature;
 +        signature[0] ^= 1;
 +        let invalid = SignedClaim { key: "fixture", manifest: &manifest, signature: &signature };
