@@ -1307,7 +1307,7 @@ fn check_package_symbolic_roots<const COLLECT: bool, const ENTRY_EVIDENCE: bool,
                         .filter(|&item| !reached.contains(&(ordinal, item)))
                         .collect::<HashSet<_>>();
                     if pending.iter().any(|&item| !calls.function_body(ordinal, item, None)
-                        .is_some_and(pruned_startup_independent_frame))
+                        .is_some_and(|body| pruned_startup_independent_frame(project, calls, (ordinal, item), body)))
                     {
                         return Err(ProjectCheck::Unsupported);
                     }
@@ -16830,9 +16830,13 @@ fn closed_independent_boolean_unit(body: &FunctionCallSites) -> bool {
 /// Function-local proof forms that cannot read any partially initialized
 /// storage. A pruned startup frame contributes no facts to these roots.
 #[cfg(feature = "internal-checker")]
-fn pruned_startup_independent_frame(body: &FunctionCallSites) -> bool {
+fn pruned_startup_independent_frame(
+    project: &ScalarProject, calls: &ProjectCallSiteResults, root: PreparedCallable, body: &FunctionCallSites,
+) -> bool {
     closed_independent_integer_leaf(body) || closed_independent_boolean_root(body)
         || closed_independent_boolean_unit(body) || closed_conditional_scalar_unit(body)
+        || closed_scoped_contextual_boolean_frame(body) || closed_scoped_contextual_integer_counter(body)
+        || closed_independent_integer_graph(project, calls, root, body, &mut 0).is_some()
 }
 
 #[cfg(feature = "internal-checker")]
@@ -18685,7 +18689,7 @@ fn collect_unreached_authored_paths(
         let pruned_independent = expected == InitializationVisit::Completed
             && actual_visit == Some(&InitializationVisit::Started)
             && proof_free_ranks
-            && pruned_startup_independent_frame(body);
+            && pruned_startup_independent_frame(project, calls, (ordinal, item), body);
         if actual_visit != Some(&expected) && !pruned_independent {
             return Err(ProjectCheck::Unsupported);
         }
