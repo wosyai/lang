@@ -10724,3 +10724,26 @@ u8() inspect = fn {
         && entry.labels.iter().any(|label| label.message == "origin of conflicting place or loan")),
         "the saved output still borrows the original: {diagnostics:?}");
 }
+
+#[test]
+fn a_generic_callable_preserves_both_previous_values_after_specialization() {
+    let text = "%%start
+generic T;
+(T,T)(T,T,T,T) replace_pair = fn(left, right, next_left, next_right) {
+    (left, right = next_left, next_right)
+};
+u8() inspect = fn {
+    u8 first, u8 second = replace_pair<u8>(3, 8, 4, 7);
+    first + 2 * second
+};
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{layout:?}: {:?}", build.diagnostics());
+        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = emitted.expect("generic return transports both old values").to_text();
+            assert!(llvm.contains("ret { i8, i8 }"));
+        }
+    }
+}
