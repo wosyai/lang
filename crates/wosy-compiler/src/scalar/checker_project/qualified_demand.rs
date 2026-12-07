@@ -1123,6 +1123,11 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
             if let Some(active)=self.collect_closed_product_boolean(target,calls,function,source,effects,runtime)? {
                 return Ok(Some(active));
             }
+        }
+        if let Some(active) = self.try_collect_scalar_rectangle(target, calls, function, source, effects, runtime)? {
+            return Ok(Some(active));
+        }
+        if self.watched.qualified_catalog || !ranked.is_empty() {
             if let Some(active) = self.check_imported_entry(target, calls, function, source, effects, runtime)? {
                 return Ok(Some(active));
             }

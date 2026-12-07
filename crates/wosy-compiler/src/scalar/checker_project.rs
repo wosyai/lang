@@ -11191,9 +11191,10 @@ fn closed_symbolic_arithmetic_forwarder<'a>(
 ) -> Option<(PreparedCallable, &'a FunctionCallSites, ByteSpan)> {
     use super::reference::{CheckerIntegerCallArgument, PlainNameIdentity};
     let (callee, _, origin, occurrence) = ranked_scalar_return_origin(body)?;
-    let caller = &project.modules.get(target.0)?.source;
+    let caller = project.modules.get(target.0)?;
     let owner = project.modules.get(callee.0)?;
-    if callee == target || owner.source.project != caller.project || owner.source.package != caller.package
+    let same_package = owner.source.project == caller.source.project && owner.source.package == caller.source.package;
+    if callee == target || (!same_package && !caller.namespace_bindings.iter().any(|binding| binding.target == owner.source))
         || !project.initialization_order.contains(&owner.source)
         || !body.assignments.is_empty() || !body.allocation_length_calls.is_empty()
         || !body.structure.module_storage_uses.is_empty()
@@ -12248,44 +12249,18 @@ impl SymbolicRootProof for SelectedSymbolicProof<'_, '_> {
 
 #[cfg(feature = "internal-checker")]
 impl SelectedSymbolicProof<'_, '_> {
-    fn try_collect_legacy(
+    // A qualified demand can verify this narrower original arithmetic
+    // expression before attempting to compose general imported images.
+    fn try_collect_scalar_rectangle(
         &mut self, target: PreparedCallable, calls: &FunctionCallSites, function: &ScalarFunction,
-        source: &SourceIdentity, effects: &mut OrderedFailures,
+        source: &SourceIdentity, effects: &OrderedFailures,
         runtime: SymbolicProofRuntime<'_>,
     ) -> Result<Option<bool>, ProjectCheck> {
-        let watched = self.watched;
-        let group = if watched.first.0 == target {
-            &watched.first.1
-        } else if let Some(group) = watched.other.get(&target) {
-            group
-        } else {
-            return self.equalities.consume(target, calls, source, effects);
-        };
-        if group.result_pair {
-            return self.verify_result_pair(group, calls, function, source, effects);
-        }
-        if group.quantified_return {
-            let MainFlowProofCases::Bare { first, rest } = &group.cases else { return Err(ProjectCheck::Unsupported); };
-            let MainFlowProofBound::Quantified { claim: goal, failed_step, .. } = first.bound else { return Err(ProjectCheck::Unsupported); };
-            if !rest.is_empty() || first.proof_source != source || first.owner != source {
-                return Err(ProjectCheck::Unsupported);
-            }
-            let (active, directives, returned, rejected) = super::checker_flow::collect_ordered_root_quantified_proof(
-                calls, &function.body, goal, first.filter,
-            ).ok_or(ProjectCheck::Unsupported)?;
-            if active || !directives.is_empty() { return Err(ProjectCheck::Unsupported); }
-            if let Some(failure) = rejected {
-                let step = failed_step.filter(|_| !goal.uses_entry() || failure.witness_outside_domain);
-                self.record(first, function, source, effects.records.len(), failure, step)?;
-            }
-            return Ok(Some(returned));
-        }
-        if group.literal_leaf.is_some() {
-            return self.verify_literal_leaf(group, calls, function, source, effects);
-        }
-        if let Some(cohort) = &group.case_citations {
-            let MainFlowProofCases::Authored(cases) = &group.cases else { return Err(ProjectCheck::Unsupported); };
-            return self.verify_case_citation_cohort(target, calls, function, source, effects, runtime, cases, cohort);
+        let group = if self.watched.first.0 == target { Some(&self.watched.first.1) }
+            else { self.watched.other.get(&target) };
+        let Some(group) = group else { return Ok(None); };
+        if group.result_pair || group.quantified_return || group.literal_leaf.is_some() || group.case_citations.is_some() {
+            return Ok(None);
         }
         if let MainFlowProofCases::Bare { first, rest } = &group.cases {
             let exact_source = if calls.call_occurrences.is_empty() {
@@ -12341,6 +12316,48 @@ impl SelectedSymbolicProof<'_, '_> {
                     return Ok(Some(applicable));
                 }
             }
+        }
+        Ok(None)
+    }
+
+    fn try_collect_legacy(
+        &mut self, target: PreparedCallable, calls: &FunctionCallSites, function: &ScalarFunction,
+        source: &SourceIdentity, effects: &mut OrderedFailures,
+        runtime: SymbolicProofRuntime<'_>,
+    ) -> Result<Option<bool>, ProjectCheck> {
+        let watched = self.watched;
+        let group = if watched.first.0 == target {
+            &watched.first.1
+        } else if let Some(group) = watched.other.get(&target) {
+            group
+        } else {
+            return self.equalities.consume(target, calls, source, effects);
+        };
+        if group.result_pair {
+            return self.verify_result_pair(group, calls, function, source, effects);
+        }
+        if group.quantified_return {
+            let MainFlowProofCases::Bare { first, rest } = &group.cases else { return Err(ProjectCheck::Unsupported); };
+            let MainFlowProofBound::Quantified { claim: goal, failed_step, .. } = first.bound else { return Err(ProjectCheck::Unsupported); };
+            if !rest.is_empty() || first.proof_source != source || first.owner != source {
+                return Err(ProjectCheck::Unsupported);
+            }
+            let (active, directives, returned, rejected) = super::checker_flow::collect_ordered_root_quantified_proof(
+                calls, &function.body, goal, first.filter,
+            ).ok_or(ProjectCheck::Unsupported)?;
+            if active || !directives.is_empty() { return Err(ProjectCheck::Unsupported); }
+            if let Some(failure) = rejected {
+                let step = failed_step.filter(|_| !goal.uses_entry() || failure.witness_outside_domain);
+                self.record(first, function, source, effects.records.len(), failure, step)?;
+            }
+            return Ok(Some(returned));
+        }
+        if group.literal_leaf.is_some() {
+            return self.verify_literal_leaf(group, calls, function, source, effects);
+        }
+        if let Some(cohort) = &group.case_citations {
+            let MainFlowProofCases::Authored(cases) = &group.cases else { return Err(ProjectCheck::Unsupported); };
+            return self.verify_case_citation_cohort(target, calls, function, source, effects, runtime, cases, cohort);
         }
         if let MainFlowProofCases::Bare { first, rest } = &group.cases {
             if rest.is_empty() && calls.boundary.parameters.len() == 1 && first.bound.literal().is_some()
