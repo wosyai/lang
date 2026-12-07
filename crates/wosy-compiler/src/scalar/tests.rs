@@ -11214,3 +11214,25 @@ u8(Data) read = fn(sample) {
             && item.message == "expression type does not match expected type"), "{:?}", err.diagnostics);
     }
 }
+
+#[test]
+fn match_payload_names_obey_the_same_lexical_namespace_as_local_bindings() {
+    for (case, diagnostic) in [
+        ("one(argument) { argument }", "B0002"),
+        ("one(ARGUMENT) { ARGUMENT }", "B0008"),
+        ("one(payload) { u8 PAYLOAD = 5; PAYLOAD }", "B0008"),
+    ] {
+        let text = format!("%%start\nenum Data {{ one(u8); }}\nu8(Data, u8) inspect = fn(sample, argument) {{ argument + match (sample) {{ {case} }} }};\n%%end");
+        let source = source();
+        let parsed = parse_source(source.clone(), text, &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+            declarations.clear_enum_development_gate_for_internal_test();
+            let err = crate::prepare_scalar_project(vec![(declarations, Vec::new())], vec![source.clone()],
+                crate::ScalarPreparationInputs { target_layout }).err()
+                .expect("a match payload name must not shadow or collide in its case");
+            assert!(err.diagnostics.iter().any(|item| item.code == diagnostic), "{:?}", err.diagnostics);
+        }
+    }
+}
