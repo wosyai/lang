@@ -10311,8 +10311,11 @@ u8(Pick) forward = fn(which) {
     if (first == 9 && second == 2.5 && third == 2) { 1 } else { 0 }
 };
 u8(Pick,bool) infer = fn(which,toggle) {
-    first, second = match (which) { before { 4, 1.25 } after {
-        if (toggle) { 9, 2.5 } else { 5, 1.5 }
+    f64 low = 1.25;
+    f64 medium = 1.5;
+    f64 high = 2.5;
+    first, second = match (which) { before { 4, low } after {
+        if (toggle) { 9, high } else { 5, medium }
     } };
     if (first == 9 && second == 2.5) { 1 } else { 0 }
 };

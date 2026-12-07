@@ -1478,6 +1478,12 @@ fn assignment_match_arm_types(
             continue;
         }
         let context = expected.get(offset).and_then(Option::as_ref);
+        if context.is_none() && is_float_literal_arithmetic(value, inference) {
+            diagnostics.push(typing.diagnostic("B0003",
+                "floating-point match output requires an f32 or f64 type constraint", expression_span(value)));
+            outputs.push(ScalarType::Error);
+            continue;
+        }
         let actual = typing.expression_type(value, context, &scope.types, &scope.names,
             &scope.folded_names, diagnostics, unsafe_context, overloads, inference);
         let lanes = inference.assignment_result(value)
