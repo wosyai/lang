@@ -939,6 +939,19 @@ fn neutral_scalar_evaluation(value: &ScalarExpression) -> bool {
         | ScalarExpression::Binary { .. } | ScalarExpression::Unary { .. })
 }
 
+pub(super) fn nominal_return_formal_slot(parameters: &[ScalarType], output: &ScalarType) -> Option<usize> {
+    if !matches!(output, ScalarType::Struct(_)) { return None; }
+    let mut owned = None;
+    for (index, parameter) in parameters.iter().enumerate() {
+        if parameter == output {
+            if owned.replace(index).is_some() { return None; }
+        } else if !ordinary_value(parameter) {
+            return None;
+        }
+    }
+    owned
+}
+
 pub(super) fn ordinary_formal_outputs(outputs: &[RootOutputType]) -> bool {
     match outputs {
         [] => true,
@@ -5696,10 +5709,11 @@ impl Body<'_> {
 
     fn exact_executing_nominal_return(&self) -> Option<usize> {
         let facts = self.facts?;
-        let [parameter] = self.sites.boundary.parameters.as_slice() else { return None };
         let [output] = self.sites.boundary.root_outputs.as_slice() else { return None };
-        let formal = facts.formals.get(&0)?;
-        if !self.is_monomorphic || output.output != 0 || output.ty != parameter.ty
+        let parameters = self.sites.boundary.parameters.iter().map(|parameter| parameter.ty.clone()).collect::<Vec<_>>();
+        let slot = nominal_return_formal_slot(&parameters, &output.ty)?;
+        let formal = facts.formals.get(&slot)?;
+        if !self.is_monomorphic || output.output != 0
             || !matches!(output.ty, ScalarType::Struct(_))
             || facts.formals.len() != 1 || facts.raw_invalid.is_some()
             || !self.cfg.allocations.is_empty()
@@ -5713,7 +5727,7 @@ impl Body<'_> {
         if direct_return_reads.is_empty()
             || direct_return_reads.iter().any(|read| !matches!(self.cfg.points.get(read.0).map(|point| &point.kind),
                 Some(CfgPointKind::Read { binding }) if binding == formal))
-            || self.return_owners().any(|owner| owner != Some(OwnerSource::Formal(0)))
+            || self.return_owners().any(|owner| owner != Some(OwnerSource::Formal(slot)))
             || self.return_owners().next().is_none()
         { return None; }
         let allowed_moves = direct_return_reads.iter().filter_map(|read|
@@ -5739,7 +5753,7 @@ impl Body<'_> {
             Some(CfgPointKind::Assign { target, .. }) if target.binding == *formal
                 && !target.projections.is_empty() && is_lexical_field_path(&target.projections)))
         { return None; }
-        Some(0)
+        Some(slot)
     }
 
     pub(super) fn exact_identity_relay_slot(&self) -> Option<usize> {
@@ -10497,13 +10511,26 @@ fn closed_aggregates<'a>(
 
     for (&key, body) in &bodies {
         for receipt in body.cfg.guarded_scalar_allocations().iter().flat_map(|site| site.runtime_moves()) {
-            let Some(call) = receipt.relay else { continue; };
+            let Some((call, slot)) = receipt.relay else { continue; };
+            let checked = (|| {
+                let point = body.cfg.points.get(call.0)?;
+                let CfgPointKind::Call { argument_points, .. } = &point.kind else { return None; };
+                let first = body.cfg.points.get(argument_points.first()?.0)?;
+                let ordinal = OccurrenceOrdinal(receipt.rhs);
+                let signature = body.sites.checked_call_signatures.get(&ordinal)?;
+                let (resolved, moved_slot, moved) = exact_owning_call_arguments(&body.cfg.points,
+                    first, point.scope, body.sites, ordinal, &signature.parameters, &receipt.source, &receipt.target_ty)?;
+                (resolved.id == call && slot == moved_slot && moved == receipt.moved).then_some(())
+            })();
+            if checked.is_none() {
+                return Err("guarded nominal call has no exact ordered owning argument proof".into());
+            }
             let Some(target) = target_body(&declarations, body.cfg, call)
                 .filter(|_| body.is_monomorphic && key.2.is_none() && !body.sites.declared_unsafe_calls.contains(&receipt.rhs))
             else { return Err("guarded nominal transfer has no exact checked call".into()); };
-            let executing = if identity_relays.get(&target) == Some(&0) {
+            let executing = if identity_relays.get(&target) == Some(&slot) {
                 false
-            } else if bodies.get(&target).is_some_and(|body| body.exact_executing_nominal_return() == Some(0)) {
+            } else if bodies.get(&target).is_some_and(|body| body.exact_executing_nominal_return() == Some(slot)) {
                 result.bodies.entry(target).or_default().guarded_nominal_result_body = true;
                 true
             } else {

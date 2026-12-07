@@ -117,6 +117,16 @@ fn guarded_nominal_return_symbol(original: &str) -> String {
     format!("{original}.__wosy_guarded_input")
 }
 
+fn guarded_nominal_abi_slot(signature: &ScalarType) -> Option<usize> {
+    let ScalarType::Callable { parameters, outputs } = signature else { return None; };
+    let [output] = outputs.outputs.as_slice() else { return None; };
+    if !matches!(&output.ty, ScalarType::Struct(_)) { return None; }
+    let mut slots = parameters.iter().enumerate()
+        .filter_map(|(slot, parameter)| (parameter == &output.ty).then_some(slot));
+    let slot = slots.next()?;
+    slots.next().is_none().then_some(slot)
+}
+
 fn reserve_guarded_nominal_return<'ctx>(
     module: &Module<'ctx>,
     functions: &mut BTreeMap<String, FunctionValue<'ctx>>,
@@ -126,10 +136,11 @@ fn reserve_guarded_nominal_return<'ctx>(
 ) -> Result<(), String> {
     let original_fn = functions.get(original).ok_or("missing nominal return base function")?;
     let ty = original_fn.get_type();
-    if original_fn.count_params() != 1
+    let slot = guarded_nominal_abi_slot(signature).ok_or("missing unique nominal return owning slot")?;
+    if !original_fn.get_nth_param(slot as u32).is_some_and(|parameter| parameter.is_pointer_value())
         || !matches!(ty.get_return_type(), Some(inkwell::types::BasicTypeEnum::PointerType(_)))
     {
-        return Err("guarded nominal return requires its exact unary pointer ABI".into());
+        return Err("guarded nominal return requires its exact pointer ABI".into());
     }
     let specialized = guarded_nominal_return_symbol(original);
     if functions.contains_key(&specialized) || signatures.contains_key(&specialized)
@@ -3912,6 +3923,9 @@ fn emit_function<'ctx, 'module>(
         return aggregate_transfer::emit_array_descriptor_forward(context, &state, value, function, call, ArrayDescriptorForward::GuardedProducer);
     }
     initialize_joined_return_bindings(context, &mut state, joined_bindings)?;
+    let in_place_nominal_slot = if in_place_nominal_formal {
+        Some(guarded_nominal_abi_slot(&function.signature).ok_or("missing in-place nominal formal")?)
+    } else { None };
     if let ScalarType::Callable { parameters, .. } = &function.signature {
         for (position, output) in dynamic_return_outputs(function.span, reference_cfg)
             .into_iter()
@@ -3927,7 +3941,7 @@ fn emit_function<'ctx, 'module>(
             let argument = value
                 .get_nth_param(index as u32)
                 .ok_or_else(|| "missing function parameter".to_owned())?;
-            if (in_place_nominal_formal && index == 0)
+            if (in_place_nominal_slot == Some(index))
                 || aggregate_plan.is_some_and(|plan| plan.guarded_nominal_owner_formals.contains(&index))
             {
                 if !matches!(parameter, ScalarType::Struct(_)) {
@@ -4343,6 +4357,9 @@ fn emit_project_function<'ctx, 'module>(
         return aggregate_transfer::emit_array_descriptor_forward(context, &state, value, function, call, ArrayDescriptorForward::GuardedProducer);
     }
     initialize_joined_return_bindings(context, &mut state, joined_bindings)?;
+    let in_place_nominal_slot = if in_place_nominal_formal {
+        Some(guarded_nominal_abi_slot(&function.signature).ok_or("missing in-place nominal formal")?)
+    } else { None };
     if let ScalarType::Callable { parameters, .. } = &function.signature {
         let mut owner_outputs = dynamic_return_outputs(function.span, reference_cfg);
         if aggregate_plan.is_some_and(|body| body.checked_backing_caller_loan_mode.is_some()) { owner_outputs.remove(&0); }
@@ -4361,7 +4378,7 @@ fn emit_project_function<'ctx, 'module>(
                 projected_tree_transfer::bind_formal(context, &mut state, index, &function.parameters[index], parameter, argument, sidecar)?;
                 continue;
             }
-            if (in_place_nominal_formal && index == 0)
+            if (in_place_nominal_slot == Some(index))
                 || aggregate_plan.is_some_and(|plan| plan.guarded_nominal_owner_formals.contains(&index))
             {
                 if !matches!(parameter, ScalarType::Struct(_)) {
@@ -5025,7 +5042,7 @@ fn emit_project_block_at<'ctx, 'module>(
             }
             ScalarBlockItem::LocalBinding(binding) => {
                 if projected_owner::detach_binding(context, state, binding)?
-                    || ownership::move_guarded_runtime_owner(context, state, binding)?
+                    || ownership::move_guarded_runtime_owner(context, state, binding, ExpressionPath::Project { module, modules })?
                     || store_widened_local_array(context, state, binding, Some(ProjectCallScope { module, modules }))?
                     || store_generated_runtime_array(context, state, binding, ProjectCallScope { module, modules })? {
                     continue;
@@ -6901,7 +6918,7 @@ fn emit_block_item<'ctx, 'module>(
                 ownership::bind_guarded_scalar(context, state, binding, value, ExpressionPath::Single)?;
                 return Ok(EmitValue::Unit);
             }
-            if ownership::move_guarded_runtime_owner(context, state, binding)? {
+            if ownership::move_guarded_runtime_owner(context, state, binding, ExpressionPath::Single)? {
                 return Ok(EmitValue::Unit);
             }
             if store_widened_local_array(context, state, binding, None)? {
@@ -6936,7 +6953,7 @@ fn emit_project_block_item<'ctx, 'module>(
                 ownership::bind_guarded_scalar(context, state, binding, value, ExpressionPath::Project { module, modules })?;
                 return Ok(EmitValue::Unit);
             }
-            if ownership::move_guarded_runtime_owner(context, state, binding)?
+            if ownership::move_guarded_runtime_owner(context, state, binding, ExpressionPath::Project { module, modules })?
                 || store_widened_local_array(context, state, binding, Some(ProjectCallScope { module, modules }))?
                     || store_generated_runtime_array(context, state, binding, ProjectCallScope { module, modules })? {
                 return Ok(EmitValue::Unit);

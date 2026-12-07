@@ -1028,6 +1028,23 @@ inspect(true);
                                 missing_argument_presence, reject=True,
                                 diagnostic="fallible allocation is not known to be available")
                    for target in ("host", "wasi"))
+    owner_companions = """
+Cell(u8, Cell, u8) adjust = fn(before, item, after) {
+    item.value = item.value + before + after;
+    item
+};
+"""
+    for target in ("host", "wasi"):
+        results.append(check(cli, target, "nominal return preserves the original owner with scalar companions", """
+            u8 before = 4;
+            Cell original =? { .value = 7; };
+            if (&original == null) { 0 } else {
+                Cell returned = adjust(before, original, 2);
+                u8 answer = returned.value;
+                core.free(&returned);
+                answer
+            }
+        """, (13, 13), owner_companions))
     pair_function = """
 u8(Cell, Cell) consume_pair = fn(a, b) {
     a.value + b.value

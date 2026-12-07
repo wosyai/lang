@@ -1178,7 +1178,7 @@ pub(super) struct GuardedScalarSites<'ctx> {
     declarations: HashMap<(u32, u32), usize>,
     conditions: HashMap<usize, (usize, bool)>,
     aliases: HashMap<usize, usize>,
-    runtime_moves: HashMap<(u32, u32), (usize, usize, usize, bool)>,
+    runtime_moves: HashMap<(u32, u32), (usize, usize, usize, Option<usize>)>,
     runtime_replacements: HashMap<usize, (usize, usize, usize)>,
     releases: HashMap<(u32, u32), (usize, Option<ByteSpan>)>,
     active: Vec<Option<GuardedScalarOwner<'ctx>>>,
@@ -1227,7 +1227,7 @@ impl<'ctx> GuardedScalarSites<'ctx> {
                 let declaration = (span.start, span.end);
                 let target = sites.len();
                 if declarations.insert(declaration, target).is_some()
-                    || runtime_moves.insert(declaration, (source, target, receipt.rhs, receipt.relay.is_some())).is_some()
+                    || runtime_moves.insert(declaration, (source, target, receipt.rhs, receipt.relay.map(|(_, slot)| slot))).is_some()
                 { return None; }
                 sites.push(GuardedScalarSite { scope: receipt.target.block_span, ty: receipt.target_ty.clone(),
                     runtime_literal_length: None, runtime_returned: matches!(&receipt.target_ty, ScalarType::RuntimeArray { .. }),
@@ -1291,25 +1291,23 @@ pub(super) fn move_guarded_runtime_owner<'ctx>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, '_>,
     binding: &crate::ScalarBinding,
+    path: super::expression::ExpressionPath<'_>,
 ) -> Result<bool, String> {
     let Some(sites) = state.guarded_scalar.as_ref().filter(|sites| !sites.runtime_moves.is_empty()) else { return Ok(false); };
     let [receiver] = binding.receivers.as_slice() else { return Ok(false); };
     let span = receiver.name_span;
     let Some(&(source, target, rhs, relay)) = sites.runtime_moves.get(&(span.start, span.end)) else { return Ok(false); };
     let nodes = state.body_call_nodes.ok_or("guarded move lacks exact prepared binding")?;
-    let executing = relay && state.aggregate.as_ref()
+    let executing = relay.is_some() && state.aggregate.as_ref()
         .is_some_and(|frame| frame.plan().guarded_nominal_executing_relays.contains(&rhs));
-    let operand = if relay {
+    let operand = if let Some(slot) = relay {
         if !executing && !state.aggregate.as_ref().is_some_and(|frame| frame.plan().guarded_nominal_relays.contains(&rhs)) {
             return Err("guarded move lacks a sealed same-owner relay".into());
         }
         let ScalarExpression::Call { arguments, .. } = &binding.value else {
             return Err("guarded identity relay changed its call".into());
         };
-        let [operand] = arguments.as_slice() else {
-            return Err("guarded identity relay changed its input arity".into());
-        };
-        operand
+        arguments.get(slot).ok_or("guarded identity relay changed its owning argument slot")?
     } else {
         &binding.value
     };
@@ -1326,12 +1324,33 @@ pub(super) fn move_guarded_runtime_owner<'ctx>(
     if executing {
         let name = super::guarded_nominal_return_symbol(state.direct_aggregate_symbol(&binding.value, None)?);
         let definition = *state.functions.get(&name).ok_or("missing guarded executing nominal definition")?;
-        if definition.count_params() != 1
+        let signature = state.signatures.get(&name).ok_or("missing guarded nominal callable signature")?;
+        let slot = relay.ok_or("missing guarded executing nominal argument slot")?;
+        if super::guarded_nominal_abi_slot(signature) != Some(slot)
             || !matches!(definition.get_type().get_return_type(), Some(inkwell::types::BasicTypeEnum::PointerType(_)))
         {
             return Err("guarded executing nominal definition changed its exact pointer ABI".into());
         }
-        state.builder.build_call(definition, &[owner.backing.into()], "guarded_nominal_in_place")
+        let ScalarType::Callable { parameters, .. } = signature else { unreachable!("checked callable signature") };
+        let parameters = parameters.clone();
+        let ScalarExpression::Call { arguments, .. } = &binding.value else { unreachable!("proved relay call") };
+        if arguments.len() != parameters.len() || arguments.len() != definition.count_params() as usize {
+            return Err("guarded nominal arguments differ from the checked callable".into());
+        }
+        let mut operands = Vec::<BasicMetadataValueEnum<'ctx>>::with_capacity(arguments.len());
+        for (index, (argument, parameter)) in arguments.iter().zip(&parameters).enumerate() {
+            let value: BasicValueEnum<'ctx> = if index == slot {
+                owner.backing.into()
+            } else {
+                take_basic(match path {
+                    super::expression::ExpressionPath::Single => emit_typed_expression(context, state, argument, parameter)?,
+                    super::expression::ExpressionPath::Project { module, modules } =>
+                        emit_project_typed_expression(context, state, argument, parameter, module, modules)?,
+                })?
+            };
+            operands.push(value.into());
+        }
+        state.builder.build_call(definition, &operands, "guarded_nominal_in_place")
             .map_err(builder_error)?;
     }
     transfer_guarded_runtime_owner(context, state, source, target, &receiver.name, false)?;

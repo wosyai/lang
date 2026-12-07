@@ -371,7 +371,7 @@ pub(crate) struct GuardedRuntimeMove {
     pub(crate) target_ty: ScalarType,
     pub(crate) rhs: usize,
     pub(crate) replacement: Option<usize>,
-    pub(crate) relay: Option<CfgPointId>,
+    pub(crate) relay: Option<(CfgPointId, usize)>,
     moved: CfgPointId,
     scope: ReferenceScopeId,
 }
@@ -445,7 +445,7 @@ enum ExpressionReadMode {
     GuardedWholeReleaseArgument,
     GuardedNominalBorrowArgument(ByteSpan, ScalarReferenceMutability),
     GuardedNominalTransfer(ByteSpan),
-    GuardedNominalRelay(ByteSpan),
+    GuardedNominalRelay(ByteSpan, usize),
     WidenedBorrowAddress(ByteSpan),
     WidenedOwningRoundtrip(ByteSpan),
     FixedCopyOwningArgument(ByteSpan, u64),
@@ -2545,7 +2545,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     })();
                     let guarded_owning = (|| {
                         if self.independent_checked_query || !self.generic_parameters.is_empty()
-                            || matches!(read_mode, ExpressionReadMode::GuardedNominalRelay(_))
+                            || matches!(read_mode, ExpressionReadMode::GuardedNominalRelay(..))
                             || calls.declared_unsafe_calls.contains(&parent_call_ordinal.0)
                             || !matches!(&target, ResolvedCallTarget::ModuleCallable {
                                 concrete: ConcreteCallSelection::Declaration, ..
@@ -2575,15 +2575,19 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         self.expression_with_read_mode(argument, scope, ordinal, ExpressionReadMode::ArrayLengthArgument)?;
                     } else if guarded_release.is_some() {
                         self.expression_with_read_mode(argument, scope, ordinal, ExpressionReadMode::GuardedWholeReleaseArgument)?;
-                    } else if let ExpressionReadMode::GuardedNominalRelay(owner) = read_mode {
-                        if position != 0 || !matches!(argument, ScalarExpression::Name { span, .. }
-                            if matches!(self.prepared_name_identity(ordinal, *span)?,
-                                Some(PlainNameIdentity::Lexical(binding)) if binding.declaration_span == owner))
-                        {
-                            return Err(self.missing_context(expression_span(argument),
-                                ReferenceAnalysisErrorReason::MissingGuardedAllocationProof));
+                    } else if let ExpressionReadMode::GuardedNominalRelay(owner, slot) = read_mode {
+                        if position == slot {
+                            if !matches!(argument, ScalarExpression::Name { span, .. }
+                                if matches!(self.prepared_name_identity(ordinal, *span)?,
+                                    Some(PlainNameIdentity::Lexical(binding)) if binding.declaration_span == owner))
+                            {
+                                return Err(self.missing_context(expression_span(argument),
+                                    ReferenceAnalysisErrorReason::MissingGuardedAllocationProof));
+                            }
+                            self.expression_with_read_mode(argument, scope, ordinal, ExpressionReadMode::GuardedNominalTransfer(owner))?;
+                        } else {
+                            self.expression_with_read_mode(argument, scope, ordinal, ExpressionReadMode::Ordinary)?;
                         }
-                        self.expression_with_read_mode(argument, scope, ordinal, ExpressionReadMode::GuardedNominalTransfer(owner))?;
                     } else if let Some(owner) = &guarded_owning {
                         self.expression_with_read_mode(argument, scope, ordinal,
                             ExpressionReadMode::GuardedNominalTransfer(owner.declaration_span))?;
@@ -2736,7 +2740,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             });
                     }
                     if matches!(parameter, Some(ScalarType::Struct(_)))
-                        && !matches!(read_mode, ExpressionReadMode::GuardedNominalRelay(_)) {
+                        && !matches!(read_mode, ExpressionReadMode::GuardedNominalRelay(..)) {
                         let whole_move = self.cursor.filter(|moved| {
                             Some(*moved) != read && matches!(&self.cfg.points[moved.0].kind,
                                 CfgPointKind::Move { place, .. } if place.projections.is_empty())
@@ -3261,7 +3265,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         self.aggregate_facts.neutral_array_calls.insert(id);
                     }
                 }
-                if carries_struct_result && !matches!(read_mode, ExpressionReadMode::GuardedNominalRelay(_)) {
+                if carries_struct_result && !matches!(read_mode, ExpressionReadMode::GuardedNominalRelay(..)) {
                     self.aggregate_facts.calls.insert(id, ordinal);
                 } else if let Some(lanes) = mixed_result {
                     let selected = matches!(&self.cfg.points[id.0].kind, CfgPointKind::Call {
@@ -7444,13 +7448,15 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     && matches!(self.call_target(primary, primary_ordinal).ok()?,
                         ResolvedCallTarget::ModuleCallable { concrete: ConcreteCallSelection::Declaration, .. })
                     && calls.checked_call_signatures.get(&primary_ordinal).is_some_and(|signature|
-                        signature.parameters.as_slice() == [receiver.ty.clone()]
-                        && matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == receiver.ty)) => {
-                    let [operand] = arguments.as_slice() else { return None; };
-                    let ordinal = self.expression_ordinal(OccurrenceParent::Expression(primary_ordinal), OccurrenceEdge::CallArgument(0));
-                    (operand, ordinal, true)
+                        matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == receiver.ty)) => {
+                    let parameters = &calls.checked_call_signatures.get(&primary_ordinal)?.parameters;
+                    let slot = aggregate::nominal_return_formal_slot(parameters, &receiver.ty)?;
+                    if parameters.len() != arguments.len() { return None; }
+                    let operand = arguments.get(slot)?;
+                    let ordinal = self.expression_ordinal(OccurrenceParent::Expression(primary_ordinal), OccurrenceEdge::CallArgument(slot));
+                    (operand, ordinal, Some(slot))
                 }
-                _ => (primary, primary_ordinal, false),
+                _ => (primary, primary_ordinal, None),
             };
             let ScalarExpression::Name { span, .. } = operand else { return None; };
             let Some(PlainNameIdentity::Lexical(source)) = self.prepared_name_identity(ordinal, *span).ok().flatten()
@@ -7468,9 +7474,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 None
             }
         })();
-        let value = if let Some((owner, _, true)) = &guarded_move {
-            self.expression_with_read_mode(primary, scope, primary_ordinal, ExpressionReadMode::GuardedNominalRelay(owner.declaration_span))?
-        } else if let Some((owner, true, false)) = &guarded_move {
+        let value = if let Some((owner, _, Some(slot))) = &guarded_move {
+            self.expression_with_read_mode(primary, scope, primary_ordinal,
+                ExpressionReadMode::GuardedNominalRelay(owner.declaration_span, *slot))?
+        } else if let Some((owner, true, None)) = &guarded_move {
             self.expression_with_read_mode(primary, scope, primary_ordinal, ExpressionReadMode::GuardedNominalTransfer(owner.declaration_span))?
         } else if let Some((owner, count)) = fixed_copy_receiver {
             self.expression_with_read_mode(primary, scope, primary_ordinal, ExpressionReadMode::FixedCopyOwningArgument(owner, count))?
@@ -7701,12 +7708,12 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let unavailable = || self.missing_context(expression_span(primary),
                 ReferenceAnalysisErrorReason::MissingGuardedAllocationProof);
             let evaluated = initializer.ok_or_else(unavailable)?;
-            let (read, moved, relay) = if relay {
+            let (read, moved, relay) = if let Some(slot) = relay {
                 let CfgPointKind::Call { argument_points, .. } = &self.cfg.points[evaluated.0].kind
                     else { return Err(unavailable()); };
-                let [read] = argument_points.as_slice() else { return Err(unavailable()); };
+                let read = argument_points.get(slot).ok_or_else(unavailable)?;
                 let [moved] = self.cfg.points[read.0].successors.as_slice() else { return Err(unavailable()); };
-                (*read, *moved, Some(evaluated))
+                (*read, *moved, Some((evaluated, slot)))
             } else {
                 (evaluated, self.cursor.filter(|point| *point != evaluated).ok_or_else(unavailable)?, None)
             };
@@ -23075,14 +23082,17 @@ fn seal_guarded_scalar_allocations(
         let before = cfg.points.get(read.0)?;
         let moved = cfg.points.get(receipt.moved.0)?;
         let [next] = moved.successors.as_slice() else { return None; };
-        let installed = if let Some(relay) = receipt.relay {
+        let installed = if let Some((relay, slot)) = receipt.relay {
             let call = cfg.points.get(relay.0)?;
             let [input] = call.successors.as_slice() else { return None; };
-            if *next != relay || call.scope != receipt.scope || receipt.replacement.is_some()
-                || !matches!(&call.kind, CfgPointKind::Call { target: ResolvedCallTarget::ModuleCallable {
-                        concrete: ConcreteCallSelection::Declaration, .. },
-                    output: 0, argument_points, .. } if argument_points.as_slice() == [*read])
+            let CfgPointKind::Call { target: ResolvedCallTarget::ModuleCallable {
+                concrete: ConcreteCallSelection::Declaration, ..
+            }, output: 0, argument_points, .. } = &call.kind else { return None; };
+            if call.scope != receipt.scope || receipt.replacement.is_some()
+                || argument_points.get(slot) != Some(read)
             { return None; }
+            // The whole-call planner will additionally seal the argument
+            // corridor against the selected callee's checked signature.
             cfg.points.get(input.0)?
         } else {
             cfg.points.get(next.0)?
