@@ -270,6 +270,10 @@ affine_bound_call = f"""%%start
     }};
 %%end"""
 cases = (
+    ("reached-direct-call-in-simultaneous-rhs", ordinary_call_rhs.replace(
+        "i8 forwarded = forward(input);\n        first, second = forwarded, first;",
+        "first, second = forward(input), first;").replace("%%end", "audit(1);\n%%end"),
+        196, b"CALL-RHS", b"", {"branch.json": b'{"type":{"kind":"i8"},"value":1}\n'}, {}),
     ("direct-symbolic-call-in-simultaneous-rhs", ordinary_call_rhs.replace(
         "i8 forwarded = forward(input);\n        first, second = forwarded, first;",
         "first, second = forward(input), first;"),
@@ -350,7 +354,7 @@ with tempfile.TemporaryDirectory(prefix="dev3-projected-narrow-") as path:
                     output=root/".wosy/outputs/check"
                     observed={p.name:p.read_bytes() for p in output.glob("*.json")}
                     print(target,name,scope,quota,run.returncode,run.stderr,observed,flush=True)
-                    if scope == ("--main-flow-only",):
+                    if scope == ("--main-flow-only",) and name != "reached-direct-call-in-simultaneous-rhs":
                         assert (run.returncode,run.stdout,run.stderr,observed) == (0,b"",b"",{}),run
                     else:
                         expected = stderr + (later if quota else b"")
