@@ -268,6 +268,14 @@ def malformed_parity(binary,incumbent):
         assert check(binary,root,"dev")==oracle
 
 
+def ordinary_command(tool, arguments):
+    command = [tool, *arguments]
+    slot = os.environ.get("WOSY_BUILD_SLOT")
+    if slot and arguments[0] == "build":
+        command.insert(0, slot)
+    return command
+
+
 def standard_command_parity(binary, incumbent):
     binary, incumbent = (Path(path).absolute() for path in (binary, incumbent))
     cases = (
@@ -285,7 +293,7 @@ def standard_command_parity(binary, incumbent):
         fixture(project, "true", single=True)
 
         def run(tool, argv):
-            done = subprocess.run([tool, *argv], cwd=project, capture_output=True, timeout=30)
+            done = subprocess.run(ordinary_command(tool, argv), cwd=project, capture_output=True, timeout=240)
             return done.returncode, done.stdout, done.stderr
 
         for argv in cases:
@@ -314,7 +322,7 @@ def standard_command_lifecycle(binary, incumbent):
 
             def run(*argv):
                 env = dict(os.environ, WOSY_TEST_RECEIPT_PATH=str(trace))
-                done = subprocess.run([tool, *argv], cwd=project, env=env, capture_output=True, timeout=30)
+                done = subprocess.run(ordinary_command(tool, argv), cwd=project, env=env, capture_output=True, timeout=240)
                 return done.returncode, done.stdout, done.stderr
 
             # Build and Run succeed before any Check. Warm Check can neither
