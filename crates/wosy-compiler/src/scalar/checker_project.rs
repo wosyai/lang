@@ -15157,8 +15157,9 @@ impl PreparedScalarOrderedCheck {
     }
 
     /// Runs the ordinary checker while exchanging authenticated typed queries.
-    /// The receipt counts actual evaluator calls and accepted restores, not
-    /// storage hits. No whole-selection checkpoint is loaded or produced.
+    /// The receipt counts actual evaluator calls and accepted restores for
+    /// eligible typed queries, not storage hits or other checker work. No
+    /// whole-selection checkpoint is loaded or produced.
     pub fn run_main_flow_with_queries(self, store: Rc<dyn ScalarCheckQueryStore>)
         -> (Result<MainFlowProofReceipt, ScalarOrderedCheckerOutcome>, ScalarCheckQueryWork)
     {
@@ -28091,6 +28092,43 @@ i32(i32) transform=fn(x) { x };
             assert_eq!(work, ScalarCheckQueryWork { evaluated: 1, restored: 2 });
             assert_eq!(store.called.take()[0].0, old[1].0);
             assert_eq!(repair.unwrap().directives, ordinary.directives);
+
+            let app = source("src/main.w", "imports");
+            let consumer = r#"%%start
+                lib = namespace demo "src/lib.w";
+                i32 b = 2 + 4;
+                i32 c = lib.a + 9;
+                core.require(c == b, { .stdout = "import"; .stderr = ""; .code = 11; .files = []; });
+            %%end"#;
+            let prepare_import = |declaration: &str, revision| {
+                let lib = source("src/lib.w", revision);
+                let start = consumer.find("lib =").unwrap();
+                let end = start + consumer[start..].find(';').unwrap() + 1;
+                let namespace = ScalarNamespaceBinding {
+                    binding: "lib".into(), target: lib.clone(),
+                    span: ByteSpan::new(start as u32, end as u32),
+                };
+                prepare_loaded_scalar_ordered_local_proof_contexts(
+                    vec![(declarations(&app, consumer), vec![namespace]), (declarations(&lib, declaration), vec![])],
+                    [], vec![app.clone(), lib], ScalarPreparationInputs { target_layout },
+                    ScalarCheckerScope::MainFlowOnly, Vec::new(),
+                ).unwrap()
+            };
+            let old_lib = "%%start\ni32 a = 5 + 7;\n%%end";
+            let new_lib = "%%start\ni32 a = 155 + 7;\n%%end";
+            let store = Rc::new(Store::default());
+            let (cold, work) = prepare_import(old_lib, "lib1").run_main_flow_with_queries(store.clone());
+            assert_eq!(cold.unwrap().directives.len(), 1);
+            assert_eq!(work, ScalarCheckQueryWork { evaluated: 3, restored: 0 });
+            let old = store.called.take();
+            assert_eq!(old[2].1, [old[0].0], "qualified input records its provider query");
+            let (warm, work) = prepare_import(new_lib, "lib2").run_main_flow_with_queries(store.clone());
+            assert_eq!(work, ScalarCheckQueryWork { evaluated: 2, restored: 1 });
+            assert_eq!(store.loaded.take(), [old[1].0]);
+            let reevaluated = store.called.take();
+            assert_eq!(reevaluated[1].1, [reevaluated[0].0]);
+            assert_eq!(warm.unwrap().directives,
+                prepare_import(new_lib, "lib2").run().unwrap().directives);
         }
     }
 
