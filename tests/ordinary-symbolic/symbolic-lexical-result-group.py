@@ -44,7 +44,7 @@ cases = (
      "first <= 0", "first"),
     ("""(i8, i8)(i8) pair = fn(value) {
     if (value > 0) {
-        if (value > 1) { value, 1 } else { value, 0 }
+        if (value > 1) { value, 1 } else { 0, 0 }
     } else { 0, value }
 };""", "pair(input)", "second <= first",
      "first <= 0", "first"),
@@ -101,6 +101,8 @@ unit(i8) audit = fn(input) {{
                         output = root / ".wosy/outputs/check"
                         files = {p.name: p.read_bytes() for p in output.glob("*.json")}
                         positive = b'{"type":{"kind":"i8"},"value":{"kind":"range","minimum":1,"maximum":127}}\n'
+                        if "value > 1" in provider:
+                            positive = positive.replace(b'"minimum":1', b'"minimum":2')
                         exact = b'{"type":{"kind":"i8"},"value":3}\n'
                         if reached == 0 or (reached is None and scope == ("--main-flow-only",)):
                             expected = (0, b"", b"", {})
@@ -113,3 +115,29 @@ unit(i8) audit = fn(input) {{
                             p.unlink()
                         count += 1
 print(f"{count} exact projected lexical group result checks passed")
+
+
+# Equal error directives reached through distinct nested provider arms
+# still represent separate structural paths, even with equal return values.
+with tempfile.TemporaryDirectory(prefix="dev3-grouped-distinct-paths-") as directory:
+    root = Path(directory)
+    (root / "src").mkdir()
+    (root / "src/main.w").write_text(f"""%%start
+(i8, i8)(i8) pair = fn(value) {{
+    if (value > 0) {{
+        if (value > 1) {{ 1, 1 }} else {{ 1, 1 }}
+    }} else {{ 0, 0 }}
+}};
+unit(i8) audit = fn(input) {{
+    i8 first, i8 second = pair(input);
+    core.require(first == second, {report(194,"MIXED")});
+    core.require(first <= 0, {report(195,"GROUP")});
+}};
+%%end""",encoding="utf-8")
+    for target in ("native","wasm-wasip1"):
+        (root / "wosy.toml").write_text(manifest.format(output=target), encoding="utf-8")
+        for quota, expected in (((),b"GROUP"), (("--max-errors","2"),b"GROUPGROUP"),
+                                (("--all-errors",),b"GROUPGROUP")):
+            proc = subprocess.run([cli,"check",*quota],cwd=root,capture_output=True,timeout=20)
+            assert (proc.returncode,proc.stdout,proc.stderr) == (195,b"",expected), (target,quota,proc)
+print("6 exact nested structural path budget checks passed")
