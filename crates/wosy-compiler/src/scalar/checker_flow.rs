@@ -11122,18 +11122,16 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 }
                 #[cfg(feature = "internal-checker")]
                 if let Some(target) = computed_returns.as_deref_mut() {
-                    if let Some((operator, operands)) = structure.checker_integer_final_operations.get(&slot.expression) {
-                        let work = return_capture_work.as_deref_mut()?;
-                        charge_partition_capture(work, &path, roots.axes.len().checked_add(1)?)?;
-                        let at = returns.as_ref()?.len();
-                        if roots.exact_returning_local_writes && roots.projected_entry_axis.is_none()
-                            && !roots.named_pair_rectangles && roots.independent_product.is_none()
-                        {
-                            // A reached lexical rewrite owns one concrete row. Resolve
-                            // operands from that row, never from the original tuple.
+                    if roots.exact_returning_local_writes && roots.projected_entry_axis.is_none()
+                        && !roots.named_pair_rectangles && roots.independent_product.is_none()
+                    {
+                        if let Some(recipe) = structure.checker_exact_integer_values.get(&slot.expression) {
+                            let work = return_capture_work.as_deref_mut()?;
+                            charge_partition_capture(work, &path, roots.axes.len().checked_add(1)?)?;
+                            let at = returns.as_ref()?.len();
                             let [row] = path.0.as_slice() else { return None; };
                             if at != 0 || !target.is_empty() { return None; }
-                            let value = exact_row_integer_operation(calls, roots, row, ty, operator, operands)?;
+                            let value = exact_row_integer_value(calls, roots, row, ty, recipe)?;
                             if let Some((source, trace)) = &roots.startup_trace {
                                 trace.try_borrow_mut().ok()?.append(super::checker_project::failure_search::PathStep::Output(
                                     wosy_syntax::SourceSpan::new((*source).clone(), slot.span)))?;
@@ -11142,6 +11140,10 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             path = IntegerInputs::default();
                             continue;
                         }
+                    } else if let Some((operator, operands)) = structure.checker_integer_final_operations.get(&slot.expression) {
+                        let work = return_capture_work.as_deref_mut()?;
+                        charge_partition_capture(work, &path, roots.axes.len().checked_add(1)?)?;
+                        let at = returns.as_ref()?.len();
                         let operation = AuthoredIntegerOperation::checked(operator)?;
                         let (min, max) = super::typecheck::integer_bounds(ty)?;
                         let axis = |operand| match calls.prepared_plain_name(operand)? {
@@ -15110,17 +15112,10 @@ fn exact_returning_local_write_value(
             return Some(Rc::new(IntegerSet::singleton(&BigInt::from(u8::from(accepted)))));
         }
     }
-    let operation = if selected == rhs {
-        structure.checker_integer_write_operations.get(&selected)
-    } else {
-        // The selected conditional block was authenticated as a single
-        // result expression. Its prepared arithmetic is a final output.
-        structure.checker_integer_final_operations.get(&selected)
-    };
-    if let Some((operator, operands)) = operation {
-        // The destination is not written until both operands have read the
-        // reached pre-write row. Its aliases retain their old values.
-        let value = exact_row_integer_operation(calls, roots, row, ty, operator, operands)?;
+    if let Some(recipe) = structure.checker_exact_integer_values.get(&selected) {
+        // Both direct and selected RHSs have prepared typed input tapes.
+        // The original row is unchanged until all operands finish.
+        let value = exact_row_integer_value(calls, roots, row, ty, recipe)?;
         return Some(Rc::new(IntegerSet::singleton(&value)));
     }
     let PlainNameIdentity::Lexical(source) = calls.prepared_plain_name(selected)? else { return None; };
@@ -15132,33 +15127,38 @@ fn exact_returning_local_write_value(
 }
 
 #[cfg(feature = "internal-checker")]
-fn exact_row_integer_operation(
-    calls: &FunctionCallSites, roots: &IntegerRoots<'_>, row: &IntegerRow, ty: &ScalarType,
-    operator: &BinaryOperator, operands: &[OccurrenceOrdinal; 2],
+fn exact_row_integer_value(
+    calls: &FunctionCallSites, roots: &mut IntegerRoots<'_>, row: &IntegerRow, ty: &ScalarType,
+    recipe: &[super::reference::CheckerExactIntegerStep],
 ) -> Option<BigInt> {
-    let structure = &calls.structure;
-    if row.affine.is_some() || row.entry.is_some()
-        || operands.iter().any(|operand| structure.checked_types.expressions.get(operand) != Some(ty)
-            || structure.checker_contextual_occurrences.contains(operand))
-    {
-        return None;
-    }
-    let axis = |operand| match calls.prepared_plain_name(operand)? {
-        PlainNameIdentity::Lexical(binding) => {
-            let (axis, actual) = roots.lookup(binding)?;
-            (actual == ty).then_some(axis)
-        }
-        _ => None,
-    };
-    let [left, right] = operands.map(|operand| {
-        (structure.checker_integer_literals.get(&operand), axis(operand))
-    });
-    let operation = AuthoredIntegerOperation::checked(operator)?;
+    use super::reference::CheckerExactIntegerStep as Step;
+    if row.affine.is_some() || row.entry.is_some() { return None; }
+    charge_call_work(roots.ordinary_local_work.get_or_insert(0), recipe.len())?;
     let (min, max) = super::typecheck::integer_bounds(ty)?;
-    match compute_row_integer_operation(row, operation, left, right, &min, &max)? {
-        ComputedRowInteger::Singleton(value) => Some(value),
-        _ => None,
+    let mut stack: Vec<BigInt> = Vec::new();
+    for step in recipe {
+        let value = match step {
+            Step::Literal(value) => value.clone(),
+            Step::Local(at) => {
+                let PlainNameIdentity::Lexical(binding) = calls.prepared_plain_name(*at)? else { return None; };
+                let (axis, actual) = roots.lookup(binding)?;
+                if actual != ty { return None; }
+                row.get(axis)?.singleton_value()?.clone()
+            }
+            Step::Negate => -stack.pop()?,
+            Step::Apply(operator) => {
+                let right = stack.pop()?;
+                let left = stack.pop()?;
+                AuthoredIntegerOperation::checked(operator)?.apply(
+                    Cow::Owned(left), Cow::Owned(right), &min, &max,
+                )?
+            }
+        };
+        if value < min || value > max { return None; }
+        stack.push(value);
     }
+    if stack.len() != 1 { return None; }
+    stack.pop()
 }
 
 #[cfg(feature = "internal-checker")]

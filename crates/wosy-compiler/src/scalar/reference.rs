@@ -6326,6 +6326,15 @@ pub(super) enum CheckerOrdinaryIntegerOperand {
 
 #[cfg(feature = "internal-checker")]
 #[derive(Clone, Debug, PartialEq)]
+pub(super) enum CheckerExactIntegerStep {
+    Literal(BigInt),
+    Local(OccurrenceOrdinal),
+    Negate,
+    Apply(BinaryOperator),
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct CheckerOrdinaryIntegerComparison {
     pub(super) operands: [ReferenceBindingId; 2],
     pub(super) ty: ScalarType,
@@ -6478,7 +6487,7 @@ pub(super) struct OccurrenceStructure {
     #[cfg(feature = "internal-checker")]
     pub(super) checker_integer_final_operations: HashMap<OccurrenceOrdinal, (BinaryOperator, [OccurrenceOrdinal; 2])>,
     #[cfg(feature = "internal-checker")]
-    pub(super) checker_integer_write_operations: HashMap<OccurrenceOrdinal, (BinaryOperator, [OccurrenceOrdinal; 2])>,
+    pub(super) checker_exact_integer_values: HashMap<OccurrenceOrdinal, Vec<CheckerExactIntegerStep>>,
     #[cfg(feature = "internal-checker")]
     pub(super) checker_integer_call_subtractions: HashMap<OccurrenceOrdinal, (OccurrenceOrdinal, BigInt)>,
     #[cfg(any(test, feature = "internal-checker"))]
@@ -6740,7 +6749,7 @@ impl OccurrenceStructure {
             #[cfg(feature = "internal-checker")]
             checker_integer_final_operations: HashMap::new(),
             #[cfg(feature = "internal-checker")]
-            checker_integer_write_operations: HashMap::new(),
+            checker_exact_integer_values: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             checker_integer_call_subtractions: HashMap::new(),
             #[cfg(any(test, feature = "internal-checker"))]
@@ -9603,10 +9612,10 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         self.expression_children(expression, names, types, ordinal, initializer_statement)?;
         #[cfg(feature = "internal-checker")]
         if checker_enabled && matches!(self.mode, WalkMode::Callable(_))
-            && matches!(edge, OccurrenceEdge::AssignmentRhs { output: 0, .. })
+            && matches!(edge, OccurrenceEdge::AssignmentRhs { output: 0, .. } | OccurrenceEdge::FinalOutput { .. })
         {
-            if let Some(operation) = self.record_integer_operation(ordinal, expression) {
-                self.structure.checker_integer_write_operations.insert(ordinal, operation);
+            if let Some(recipe) = self.exact_integer_value_recipe(ordinal, expression) {
+                self.structure.checker_exact_integer_values.insert(ordinal, recipe);
             }
         }
         #[cfg(feature = "internal-checker")]
@@ -9693,6 +9702,54 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             Some((child, literal))
         };
         Some((operator.clone(), [checked(*left_ordinal, left.as_ref())?, checked(*right_ordinal, right.as_ref())?]))
+    }
+
+    #[cfg(feature = "internal-checker")]
+    fn exact_integer_value_recipe(
+        &self, root: OccurrenceOrdinal, expression: &ScalarExpression,
+    ) -> Option<Vec<CheckerExactIntegerStep>> {
+        use CheckerExactIntegerStep as Step;
+        if !matches!(expression, ScalarExpression::Binary { .. }
+            | ScalarExpression::Unary { operator: super::UnaryOperator::Negate, .. })
+        {
+            return None;
+        }
+        let structure = &self.structure;
+        let ty = structure.checked_types.expressions.get(&root).filter(|ty| is_integer_type(ty))?;
+        let mut tape = Vec::new();
+        let mut pending = vec![(root, expression, false)];
+        while let Some((at, node, visited)) = pending.pop() {
+            if structure.checked_types.expressions.get(&at) != Some(ty)
+                || structure.checker_contextual_occurrences.contains(&at)
+            {
+                return None;
+            }
+            let operand = |edge| match structure.edges.get(&(OccurrenceParent::Expression(at), edge))? {
+                OccurrenceNode::Expression(ordinal) => Some(*ordinal),
+                _ => None,
+            };
+            match node {
+                ScalarExpression::Binary { operator, .. } if visited => tape.push(Step::Apply(operator.clone())),
+                ScalarExpression::Binary { left, right, .. } => pending.extend([
+                    (at, node, true),
+                    (operand(OccurrenceEdge::BinaryRight)?, right.as_ref(), false),
+                    (operand(OccurrenceEdge::BinaryLeft)?, left.as_ref(), false),
+                ]),
+                ScalarExpression::Unary { operator: super::UnaryOperator::Negate, operand: input, .. }
+                    if !matches!(input.as_ref(), ScalarExpression::Integer { .. }) =>
+                {
+                    if visited { tape.push(Step::Negate); }
+                    else { pending.extend([(at, node, true), (operand(OccurrenceEdge::UnaryOperand)?, input.as_ref(), false)]); }
+                }
+                ScalarExpression::Name { .. } => tape.push(Step::Local(at)),
+                _ => {
+                    let literal = super::checker_flow::concrete_integer_literal(node)?;
+                    if !super::typecheck::integer_literal_fits_type(&literal, ty) { return None; }
+                    tape.push(Step::Literal(literal.into_owned()));
+                }
+            }
+        }
+        Some(tape)
     }
 
     #[cfg(feature = "internal-checker")]

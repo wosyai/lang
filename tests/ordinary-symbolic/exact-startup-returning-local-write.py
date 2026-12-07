@@ -106,6 +106,11 @@ computed_boolean_write = boolean.replace("bool choosing = false;\n        ", "")
     "flag = if (choosing) { true } else { false };", "flag = entry < 0;",
 ).replace("RETURNED-ELSE", "AFTER-COMPARISON")
 computed_boolean_negative_write = computed_boolean_write.replace("revise(7)", "revise(-7)").replace("saved != 7", "saved != 9")
+nested_operation_write = computed_write.replace("current + entry", "(current + entry) * 2").replace("saved != 9", "saved != 18")
+nested_operation_files = dict(nested_files, **{
+    "current.json": b'{"type":{"kind":"i8"},"value":18}\n',
+})
+nested_operation_return = nested.replace("current\n    }", "(current + 1) * 2\n    }").replace("saved != 7", "saved != 16")
 cases = (
     ("unreached-effect", conditional,
         (196, b"PRIOR", {}), (196, b"PRIORUNCHANGED-OLDRETURNED-SELECTED",
@@ -125,6 +130,10 @@ cases = (
         (188, b"REVISED", computed_write_files), (188, b"REVISEDAFTER-WRITE", computed_write_files)),
     ("computed-lexical-write", computed_write,
         (188, b"REVISED", computed_write_files), (188, b"REVISEDAFTER-WRITE", computed_write_files)),
+    ("nested-operation-before-write", nested_operation_write,
+        (188, b"REVISED", nested_operation_files), (188, b"REVISEDAFTER-WRITE", nested_operation_files)),
+    ("nested-operation-after-write", nested_operation_return,
+        (188, b"REVISED", nested_files), (188, b"REVISEDAFTER-WRITE", nested_files)),
     ("nested-local-write", nested,
         (188, b"REVISED", nested_files), (188, b"REVISEDAFTER-WRITE", nested_files)),
     ("computed-boolean-positive", computed_boolean_write, (199,b"AFTER-COMPARISON",{}), (199,b"AFTER-COMPARISON",{})),
