@@ -3852,7 +3852,12 @@ fn emit_ordered_final_outputs<'ctx, 'module>(
     }
     record_named_branch_return_owners(context, state, block)?;
     for ((expression, _), output) in block.final_expressions().zip(&outputs.outputs) {
-        transfer_runtime_array_return(state, block, expression, &output.ty);
+        if matches!(output.ty, ScalarType::RuntimeArray { .. }) {
+            ownership::transfer_contextual_runtime_array_output(context, state, block, expression,
+                project.map(|(module, modules)| ProjectCallScope { module, modules }))?;
+        } else {
+            transfer_runtime_array_return(state, block, expression, &output.ty);
+        }
         transfer_automatic_return_result(state, expression);
     }
     build_aggregate(context, state, outputs, values)
@@ -4345,6 +4350,10 @@ fn emit_assignment<'ctx, 'module>(
         |position| expected.get(position).and_then(Option::as_ref),
         |state, value, expected, remaining| match expected {
             _ if matches!(value, ScalarExpression::Match { .. }) => {
+                if let Some(result) = expression::emit_projected_match(context, state, value, remaining,
+                    expression::ExpressionPath::Single)? {
+                    return Ok(result);
+                }
                 let outputs = state.body_call_nodes.and_then(|nodes| nodes.checked_match_outputs(value))
                     .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.checked_match_outputs(value)));
                 if let Some(types) = outputs {
@@ -4500,6 +4509,10 @@ fn emit_project_assignment<'ctx, 'module>(
         |position| expected.get(position).and_then(|(ty, _)| ty.as_ref()),
         |state, value, expected, remaining| match expected {
             _ if matches!(value, ScalarExpression::Match { .. }) => {
+                if let Some(result) = expression::emit_projected_match(context, state, value, remaining,
+                    expression::ExpressionPath::Project { module, modules })? {
+                    return Ok(result);
+                }
                 let outputs = state.body_call_nodes.and_then(|nodes| nodes.checked_match_outputs(value))
                     .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.checked_match_outputs(value)));
                 if let Some(types) = outputs {
