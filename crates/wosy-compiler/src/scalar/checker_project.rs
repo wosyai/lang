@@ -17020,8 +17020,9 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
             is_integer_type(&parameter.ty) || matches!(parameter.ty, ScalarType::F32 | ScalarType::F64)
             || (parameter.ty == ScalarType::Bool && (actual || body.checker_has_authored_match_history())))
         && body.call_occurrences.iter().all(|call| body.structure.checker_direct_targets.contains_key(&call.ordinal)
-            || (actual && matches!(body.resolved_call_site(call.ordinal).map(|site| &site.target),
-                Some(ResolvedCallTarget::Core(crate::scalar::CoreOperationId::SystemPanic)))))
+            || (actual && (retained_bare_requirement_operand(body, call.ordinal)
+                || matches!(body.resolved_call_site(call.ordinal).map(|site| &site.target),
+                    Some(ResolvedCallTarget::Core(crate::scalar::CoreOperationId::SystemPanic))))))
         && body.structure.module_storage_uses.is_empty() && body.callable_escapes.is_empty()
         && body.conditionals.iter().all(|(expression, region)| {
             let condition = match region {
@@ -17132,6 +17133,27 @@ fn closed_local_startup_scalar_edge(
     }
 }
 
+/// The reference walker also retains the source operand of a bare Require
+/// for other analysers. It is the same predicate, not another activation.
+#[cfg(feature = "internal-checker")]
+fn retained_bare_requirement_operand(body: &FunctionCallSites, operand: OccurrenceOrdinal) -> bool {
+    use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent};
+    let structure = &body.structure;
+    let Some(original) = body.occurrences.get(operand.0) else { return false; };
+    let Some(signature) = body.checked_call_signatures.get(&operand) else { return false; };
+    let Some(ResolvedCallTarget::ModuleCallable {
+        source, declaration_span, concrete: ConcreteCallSelection::Declaration,
+    }) = body.resolved_call_site(operand).map(|resolved| &resolved.target) else { return false; };
+    structure.checker_ordinary_directive_calls.iter().any(|(&site, receipt)| {
+        let Some(requirement) = structure.checker_directives.get(&site) else { return false; };
+        requirement.operation == CheckerOperation::Require
+            && requirement.condition == original.span && requirement.call_signature.as_ref() == Some(signature)
+            && &receipt.source == source && receipt.declaration == *declaration_span
+            && structure.edges.get(&(OccurrenceParent::Expression(site), OccurrenceEdge::CallArgument(0)))
+                == Some(&OccurrenceNode::Expression(operand))
+    })
+}
+
 #[cfg(feature = "internal-checker")]
 fn closed_actual_unit_history_shape(body: &FunctionCallSites, bound_scalar: bool) -> bool {
     if closed_array_extent_history(body) { return true; }
@@ -17139,8 +17161,8 @@ fn closed_actual_unit_history_shape(body: &FunctionCallSites, bound_scalar: bool
         // The ordinary exact cursor decides branch reachability, not
         // this structural admission. It never executes a host operation.
         && closed_callable_history_shape(body, true)
-        && body.call_occurrences.iter().all(|site| body.checked_call_signatures.get(&site.ordinal)
-            .is_some_and(|signature| {
+        && body.call_occurrences.iter().all(|site| (bound_scalar && retained_bare_requirement_operand(body, site.ordinal))
+            || body.checked_call_signatures.get(&site.ordinal).is_some_and(|signature| {
                 match body.resolved_call_site(site.ordinal).map(|call| &call.target) {
                     Some(ResolvedCallTarget::Core(crate::scalar::CoreOperationId::SystemPanic)) =>
                         signature.parameters.is_empty() && signature.outputs.outputs.is_empty(),
