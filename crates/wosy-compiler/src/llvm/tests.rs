@@ -11374,6 +11374,7 @@ unit() update = fn {
     data.values[1] = 7;
     u64 lane = 0;
     data.values[lane] = data.record.bytes[lane];
+    if (data.values[lane] != 8) { core.system_panic(); };
 };
 update();
 %%end"#.into(), &[]);
