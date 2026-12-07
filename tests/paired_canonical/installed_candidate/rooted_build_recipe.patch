@@ -158,10 +158,10 @@ index 0000000..035cfc9
 +    }
 +}
 diff --git a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
-index 8d3e53e..cba9e08 100644
+index 8d3e53e..23932fa 100644
 --- a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
 +++ b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
-@@ -12,6 +12,7 @@ pub struct ExecutedOrdinaryGeneration {
+@@ -12,15 +12,24 @@ pub struct ExecutedOrdinaryGeneration {
      inputs: PendingBuilderInputs,
      prepared: PreparedArtifactGeneration,
      builder_elapsed: Duration,
@@ -169,12 +169,33 @@ index 8d3e53e..cba9e08 100644
  }
 
  impl ExecutedOrdinaryGeneration {
-@@ -68,7 +69,33 @@ impl ExecutedOrdinaryGeneration {
+     pub fn execute(
+-        project: &Path, mut stage: StagedArtifactGeneration, mut inputs: PendingBuilderInputs,
++        project: &Path, stage: StagedArtifactGeneration, inputs: PendingBuilderInputs,
+         partition: Option<&[u8]>, profile: &str, source: AcknowledgedSourceGeneration,
+         verified: &VerifiedCompilerPartition,
+     ) -> Result<Self, String> {
+-        if inputs.manifest.committed_builder_output.is_some() {
++        Self::execute_observing_entry(project, stage, inputs, partition, profile, source, verified, None)
++    }
++
++    fn execute_observing_entry(
++        project: &Path, mut stage: StagedArtifactGeneration, mut inputs: PendingBuilderInputs,
++        partition: Option<&[u8]>, profile: &str, source: AcknowledgedSourceGeneration,
++        verified: &VerifiedCompilerPartition, direct_builder_entry: Option<super::ObservedDirectBuilder>,
++    ) -> Result<Self, String> {
++        if inputs.manifest.committed_builder_output.is_some() || inputs.manifest.direct_builder_entry.is_some() {
+             return Err("ordinary builder observation must come from this execution".into());
+         }
+         if Path::new(&source.selection().project) != project {
+@@ -67,8 +76,33 @@ impl ExecutedOrdinaryGeneration {
+                 return Err("verified compiler partition did not match the staged bytes".into());
              }
          }
++        inputs.manifest.direct_builder_entry = direct_builder_entry.map(|entry| *entry.bytes.as_bytes());
          let prepared = stage.prepare_with_output(&inputs.manifest, output).map_err(|error| error.to_string())?;
 -        Ok(Self { source, inputs, prepared, builder_elapsed })
-+        Ok(Self { source, inputs, prepared, builder_elapsed, direct_builder_entry: None })
++        Ok(Self { source, inputs, prepared, builder_elapsed, direct_builder_entry })
 +    }
 +
 +    /// Execute the literal builder for one independently revalidated
@@ -194,9 +215,7 @@ index 8d3e53e..cba9e08 100644
 +        }
 +        let verified = VerifiedCompilerPartition::from_declared_roster(roster, &source, profile, name)?;
 +        let direct_builder_entry = super::ObservedDirectBuilder::observe(project, &inputs.builder);
-+        let mut executed = Self::execute(project, stage, inputs, Some(&input.llvm), profile, source, &verified)?;
-+        executed.direct_builder_entry = direct_builder_entry;
-+        Ok(executed)
++        Self::execute_observing_entry(project, stage, inputs, Some(&input.llvm), profile, source, &verified, direct_builder_entry)
 +    }
 +
 +    pub(crate) fn direct_builder_entry(&self) -> Option<&super::ObservedDirectBuilder> {
@@ -204,7 +223,7 @@ index 8d3e53e..cba9e08 100644
      }
 
      pub fn builder_elapsed(&self) -> Duration { self.builder_elapsed }
-@@ -151,6 +178,22 @@ impl VerifiedCompilerPartition {
+@@ -151,6 +185,22 @@ impl VerifiedCompilerPartition {
          Self { source, profile: profile.to_owned(), digest, key, retained: None }
      }
 
@@ -228,7 +247,7 @@ index 8d3e53e..cba9e08 100644
          comparison: crate::local_build_daemon::ComparedOrdinaryLlvm, cut: Option<&OrdinaryCompilerCut>,
      ) -> Self {
 diff --git a/crates/wosy-cli/src/artifact_inputs.rs b/crates/wosy-cli/src/artifact_inputs.rs
-index dfe6ec2..b8e6226 100644
+index dfe6ec2..cfc56a6 100644
 --- a/crates/wosy-cli/src/artifact_inputs.rs
 +++ b/crates/wosy-cli/src/artifact_inputs.rs
 @@ -3,6 +3,11 @@ use std::{borrow::Cow, path::{Path, PathBuf}};
@@ -243,6 +262,15 @@ index dfe6ec2..b8e6226 100644
  #[cfg(target_os = "linux")]
  mod ordinary_generation;
  #[cfg(target_os = "linux")]
+@@ -87,7 +92,7 @@ pub fn pending_builder_inputs(
+     let (identity, builder) = artifact_identity(configuration_identity, configuration, target, profile,
+         artifact, artifact_profile, source_identity, llvm_input_identity)?;
+     Ok(PendingBuilderInputs {
+-        manifest: ArtifactManifest { identity, executable: output.join("main"), source_observations, comptime: None, committed_builder_output: None },
++        manifest: ArtifactManifest { identity, executable: output.join("main"), source_observations, comptime: None, committed_builder_output: None, direct_builder_entry: None },
+         builder: builder.clone(),
+     })
+ }
 diff --git a/crates/wosy-cli/src/artifact_reuse/objects.rs b/crates/wosy-cli/src/artifact_reuse/objects.rs
 new file mode 100644
 index 0000000..67f123d
@@ -4184,10 +4212,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..bcc8b2b
+index 0000000..3b2e0df
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1175 @@
+@@ -0,0 +1,1188 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -5293,6 +5321,19 @@ index 0000000..bcc8b2b
 +                assert_eq!(committed_root, selection.root.0);
 +                assert!(member.manifest_path().starts_with(directory.join(name)));
 +                member.verify_committed_builder_output().unwrap();
++                if real_slot.is_none() {
++                    assert_eq!(member.manifest().direct_builder_entry, Some(*blake3::hash(builder_source.as_bytes()).as_bytes()));
++                    let config = wosy_project::ProjectConfiguration::load(&root).unwrap();
++                    let local = &config.builders["never"];
++                    crate::validate_run_builder_entry(&root, member.manifest(), local).unwrap();
++                    fs::write(&builder, format!("{builder_source}\n# builder edited after Build")).unwrap();
++                    assert_eq!(crate::validate_run_builder_entry(&root, member.manifest(), local).unwrap_err(),
++                        "artifact builder entry is stale");
++                    fs::write(&builder, builder_source).unwrap();
++
++                } else {
++                    assert!(member.manifest().direct_builder_entry.is_none());
++                }
 +                if real_slot.is_some() {
 +                    let _lease = member.hold_for_run().unwrap();
 +                    let executable = &member.manifest().executable;
@@ -5596,7 +5637,7 @@ index 0000000..6ea7244
 +    }
 +}
 diff --git a/crates/wosy-cli/src/main.rs b/crates/wosy-cli/src/main.rs
-index 9974f86..d471efe 100644
+index 9974f86..ce9ce1b 100644
 --- a/crates/wosy-cli/src/main.rs
 +++ b/crates/wosy-cli/src/main.rs
 @@ -14,8 +14,6 @@ use std::io::{BufWriter, Write};
@@ -5897,7 +5938,7 @@ index 9974f86..d471efe 100644
 -    } = pending;
 -    publish_artifact(&output_dir, executable, identity, source_observations)?;
 -    fs::remove_file(pending_manifest).map_err(|error| error.to_string())?;
-+        comptime: _, committed_builder_output: _,
++        comptime: _, committed_builder_output: _, direct_builder_entry: _,
 +    } = inputs.manifest;
 +    publish_artifact(&paths.output, executable, identity, source_observations)?;
 +    fs::remove_file(paths.pending_manifest).map_err(|error| error.to_string())?;
@@ -6048,7 +6089,15 @@ index 9974f86..d471efe 100644
      let current_observations = manifest
          .source_observations
          .iter()
-@@ -482,7 +553,7 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -473,6 +544,7 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+         .runners
+         .get(&artifact_profile.run_runner)
+         .ok_or_else(|| format!("runner {} is missing", artifact_profile.run_runner))?;
++    validate_run_builder_entry(_project, manifest, builder)?;
+     let identity = &manifest.identity;
+     if identity.source_identity != wosy_project::source_identity(&current_observations)
+         || identity.artifact_identity != format!("{target_name}:{profile}:{}", artifact.artifact)
+@@ -482,7 +554,7 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
              != serde_json::to_string(builder).map_err(|error| error.to_string())?
          || identity.runner_identity
              != serde_json::to_string(runner).map_err(|error| error.to_string())?
@@ -6057,7 +6106,7 @@ index 9974f86..d471efe 100644
          || identity.llvm_identity != llvm_identity()
          || identity.builder_toolchain_identity != builder.toolchain_identity
      {
-@@ -494,13 +565,7 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -494,13 +566,27 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
              manifest.executable.display()
          ));
      }
@@ -6069,10 +6118,30 @@ index 9974f86..d471efe 100644
 -        arguments,
 -    )
 +    Ok(runner)
++}
++
++fn validate_run_builder_entry(
++    _project: &std::path::Path, manifest: &wosy_project::ArtifactManifest,
++    _builder: &wosy_project::BuilderConfig,
++) -> Result<(), String> {
++    if let Some(expected) = manifest.direct_builder_entry {
++        #[cfg(target_os = "linux")]
++        if wosy_cli::artifact_inputs::ObservedDirectBuilder::observe(_project, _builder)
++            .is_none_or(|observed| observed.bytes.as_bytes() != &expected)
++        {
++            return Err("artifact builder entry is stale".into());
++        }
++        #[cfg(not(target_os = "linux"))]
++        {
++            let _ = expected;
++            return Err("artifact builder entry observation is unavailable on this host".into());
++        }
++    }
++    Ok(())
  }
 
  fn source_observation_path(observation: &SourceObservation) -> std::path::PathBuf {
-@@ -521,13 +586,34 @@ fn observe_open_source(file: fs::File, path: &std::path::Path) -> Result<Content
+@@ -521,13 +607,34 @@ fn observe_open_source(file: fs::File, path: &std::path::Path) -> Result<Content
  }
 
  mod canonical_loader;
@@ -6107,7 +6176,7 @@ index 9974f86..d471efe 100644
  #[cfg(feature = "internal-checker")]
  use configured_check::{InternalCheckEffect, InternalCheckStatus, OrderedCheckEffects};
 
-@@ -859,6 +945,29 @@ fn compile_project_with_persistence(
+@@ -859,6 +966,29 @@ fn compile_project_with_persistence(
      target_layout: ScalarTargetLayout,
      persist: Option<canonical_loader::PersistCst>,
      root_exports: Option<&BTreeMap<String, String>>,
@@ -6137,7 +6206,7 @@ index 9974f86..d471efe 100644
  ) -> Result<(LlvmPartition, Vec<SourceObservation>), String> {
      let CanonicalProjectInputs {
          declarations,
-@@ -866,7 +975,11 @@ fn compile_project_with_persistence(
+@@ -866,7 +996,11 @@ fn compile_project_with_persistence(
          graph,
          texts,
          ..
@@ -6150,7 +6219,7 @@ index 9974f86..d471efe 100644
          .map_err(|failure| failure.report("build"))?;
      #[cfg(test)]
      routing_observations::record(|counts| counts.preparations += 1);
-@@ -941,75 +1054,7 @@ fn persist_fresh_cst(
+@@ -941,75 +1075,7 @@ fn persist_fresh_cst(
      root: &std::path::Path,
      fresh: &wosy_syntax::FreshParseResult,
  ) -> Result<(), String> {
@@ -6227,7 +6296,7 @@ index 9974f86..d471efe 100644
  }
 
  #[cfg(test)]
-@@ -1186,11 +1231,21 @@ fn check_and_publish(
+@@ -1186,11 +1252,21 @@ fn check_and_publish(
      scope: ScalarCheckerScope, dependencies: bool, limit: Option<std::num::NonZeroUsize>,
      load: impl FnOnce(&std::path::Path) -> Result<Vec<configured_check::ConfiguredCheckReceipt>, configured_check::ConfiguredCheckLoadError>,
  ) -> Result<u8, String> {
@@ -6252,7 +6321,7 @@ index 9974f86..d471efe 100644
              LoadError::Canonical(failure) | LoadError::Dormant(failure) => failure.report_check(limit),
              LoadError::Root => "check: invalid project root".to_owned(),
              LoadError::Manifest(error) => format!("check: invalid manifest: {error}"),
-@@ -1200,11 +1255,7 @@ fn check_and_publish(
+@@ -1200,11 +1276,7 @@ fn check_and_publish(
              LoadError::Dependency(error) => format!("check: {error}"),
              LoadError::PackageSourceRoot(error) => format!("check: {error}"),
              LoadError::DormantPath => "check: invalid declared source path".to_owned(),
@@ -6265,7 +6334,7 @@ index 9974f86..d471efe 100644
  }
 
  #[cfg(all(test, feature = "internal-checker"))]
-@@ -1217,31 +1268,7 @@ fn publish_configured_check_receipts(
+@@ -1217,31 +1289,7 @@ fn publish_configured_check_receipts(
  }
 
  #[cfg(feature = "internal-checker")]
@@ -6298,7 +6367,7 @@ index 9974f86..d471efe 100644
 
  #[cfg(feature = "internal-checker")]
  fn publish_configured_check_receipts_with_limit(
-@@ -1307,378 +1334,6 @@ fn publish_configured_check_receipts_with_limit(
+@@ -1307,378 +1355,6 @@ fn publish_configured_check_receipts_with_limit(
      Ok(if authored_status != 0 { authored_status } else { u8::from(has_failure) })
  }
 
@@ -6677,7 +6746,7 @@ index 9974f86..d471efe 100644
 
  fn invoke_direct_with_arguments(
      root: &std::path::Path,
-@@ -1796,6 +1451,11 @@ mod routing_observations {
+@@ -1796,6 +1472,11 @@ mod routing_observations {
  mod tests {
      use super::*;
 
@@ -6689,7 +6758,7 @@ index 9974f86..d471efe 100644
      fn snapshot_test_path(name: &str) -> std::path::PathBuf {
          let current_thread = std::thread::current();
          let thread_name = current_thread.name().expect("named test thread");
-@@ -1889,6 +1549,33 @@ mod tests {
+@@ -1889,6 +1570,33 @@ mod tests {
          (project, configuration)
      }
 
@@ -15519,7 +15588,7 @@ index 56bd171..daf28d9 100644
  }
 
 diff --git a/crates/wosy-project/src/lib.rs b/crates/wosy-project/src/lib.rs
-index 40c15b3..299b04c 100644
+index 40c15b3..6086383 100644
 --- a/crates/wosy-project/src/lib.rs
 +++ b/crates/wosy-project/src/lib.rs
 @@ -12,7 +12,7 @@ mod comptime_tools;
@@ -15790,7 +15859,26 @@ index 40c15b3..299b04c 100644
      let resolved_name = name.clone();
      let source_root = package_table
          .get("source_root")
-@@ -1369,6 +1519,34 @@ impl ProjectContext {
+@@ -1237,6 +1387,10 @@ pub struct ArtifactManifest {
+     pub comptime: Option<ArtifactComptimeObservation>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub committed_builder_output: Option<CommittedBuilderOutput>,
++    /// Initial bytes of a directly observed, project-local builder entry.
++    /// This is not an attestation of the whole toolchain or a cache key.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub direct_builder_entry: Option<[u8; 32]>,
+ }
+
+ pub fn load_artifact_manifest(path: &Path) -> Result<ArtifactManifest, String> {
+@@ -1270,6 +1424,7 @@ pub fn publish_artifact(
+         source_observations,
+         comptime: None,
+         committed_builder_output: None,
++        direct_builder_entry: None,
+     };
+     let manifest_path = output_dir.join("artifact-manifest.json");
+     let bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?;
+@@ -1369,6 +1524,34 @@ impl ProjectContext {
          ))
      }
 
@@ -15825,6 +15913,14 @@ index 40c15b3..299b04c 100644
      pub fn source_path(&self) -> PathBuf {
          self.root.join(&self.source_root)
      }
+@@ -1542,6 +1725,7 @@ mod tests {
+             source_observations: observations,
+             comptime: None,
+         committed_builder_output: None,
++        direct_builder_entry: None,
+         })
+         .expect("artifact manifest serialization");
+         assert_eq!(
 diff --git a/crates/wosy-project/src/packages/anchored.rs b/crates/wosy-project/src/packages/anchored.rs
 index 1f77394..941b642 100644
 --- a/crates/wosy-project/src/packages/anchored.rs
@@ -15861,7 +15957,7 @@ index 1f77394..941b642 100644
          openat2(libc::AT_FDCWD, path, FILE_FLAGS | libc::O_DIRECTORY, NO_LINKS)
      }
 diff --git a/crates/wosy-project/src/packages/artifact_generation.rs b/crates/wosy-project/src/packages/artifact_generation.rs
-index 7f7dada..0c17cae 100644
+index 7f7dada..b5e754b 100644
 --- a/crates/wosy-project/src/packages/artifact_generation.rs
 +++ b/crates/wosy-project/src/packages/artifact_generation.rs
 @@ -44,6 +44,225 @@ pub struct StagedArtifactGeneration {
@@ -16127,6 +16223,14 @@ index 7f7dada..0c17cae 100644
          Ok(generation_path)
      }
  }
+@@ -704,6 +939,7 @@ mod tests {
+             source_observations: Vec::new(),
+             comptime: None,
+             committed_builder_output: None,
++            direct_builder_entry: None,
+         }
+     }
+
 diff --git a/crates/wosy-project/src/packages/git_sync.rs b/crates/wosy-project/src/packages/git_sync.rs
 index 7c4d56e..b61b2bc 100644
 --- a/crates/wosy-project/src/packages/git_sync.rs
