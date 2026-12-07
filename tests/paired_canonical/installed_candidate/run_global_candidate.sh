@@ -17,6 +17,23 @@ case "$profile" in debug|release) ;; *) exit 64 ;; esac
 : "${WOSY_BUILD_SLOT:?a shared build-only launcher is required}"
 export WOSY_BUILD_LANE=dev6
 export PYTHONDONTWRITEBYTECODE=1
+# Fail before consuming the shared compiler slot when this host cannot
+# run the actual filesystem-local Unix socket used by the installed daemon.
+python3 - <<'PY'
+import errno
+import socket
+import tempfile
+from pathlib import Path
+
+try:
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="wosy-ipc-") as temp:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(Path(temp) / "probe.sock"))
+            listener.listen(1)
+except OSError as error:
+    print(f"Local AF_UNIX daemon qualification cannot run: {error}", file=__import__("sys").stderr)
+    raise SystemExit(77 if error.errno in (errno.EPERM, errno.EACCES, errno.EAFNOSUPPORT) else 70)
+PY
 target_mount=$(findmnt -n -o ID --target "$CARGO_TARGET_DIR")
 parent_mount=$(findmnt -n -o ID --target "$parent")
 if [[ ! $target_mount =~ ^[0-9]+$ || $parent_mount != "$target_mount" ]]; then
