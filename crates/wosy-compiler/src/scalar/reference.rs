@@ -1297,6 +1297,35 @@ impl<'a> ReferenceFlowBuilder<'a> {
         }
     }
 
+    fn namespace_assignment_place(
+        &self,
+        target: &ScalarAssignmentTarget,
+        ordinal: OccurrenceOrdinal,
+    ) -> Result<ReferencePlaceId, ReferenceAnalysisError> {
+        let declaration = self.call_sites.structure.module_storage_uses.iter()
+            .find(|(_, uses)| uses.contains(&(ordinal, ModuleStorageRole::Replace)))
+            .map(|(declaration, _)| declaration)
+            .ok_or_else(|| self.missing_context(target.target_span,
+                ReferenceAnalysisErrorReason::MissingResolvedBinding))?;
+        let place = ScalarPlace::Name { name: target.target.clone(), span: target.target_span };
+        Ok(self.reference_place(&place, module_binding(declaration), None))
+    }
+
+    fn read_compound_destination(
+        &mut self,
+        target: &ScalarAssignmentTarget,
+        scope: ReferenceScopeId,
+        pointer_point: Option<CfgPointId>,
+        candidates: Vec<ReferencePlaceId>,
+    ) {
+        self.point(CfgPointKind::ReadPlace {
+            place: target.place.clone(),
+            pointer_point,
+            candidates,
+            reads_origin: false,
+        }, target.target_span, scope, BTreeSet::new());
+    }
+
     fn ordinary_previous_assignment(
         &mut self,
         assignment: &ScalarAssignment,
@@ -1386,17 +1415,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 ReferenceAssignmentDestination::Resolved(self.reference_place(&target.place, id, None))
             } else {
                 match self.assignment_destination(target, scope, ordinal)? {
-                    ReferenceAssignmentDestination::EvaluationOnly => {
-                        let declaration = self.call_sites.structure.module_storage_uses.iter()
-                            .find(|(_, uses)| uses.contains(&(ordinal, ModuleStorageRole::Replace)))
-                            .map(|(declaration, _)| declaration)
-                            .ok_or_else(|| self.missing_context(target.target_span,
-                                ReferenceAnalysisErrorReason::MissingResolvedBinding))?;
-                        let place = ScalarPlace::Name { name: target.target.clone(), span: target.target_span };
-                        ReferenceAssignmentDestination::Resolved(self.reference_place(
-                            &place, module_binding(declaration), None,
-                        ))
-                    }
+                    ReferenceAssignmentDestination::EvaluationOnly =>
+                        ReferenceAssignmentDestination::Resolved(self.namespace_assignment_place(target, ordinal)?),
                     destination => destination,
                 }
             };
@@ -1407,7 +1427,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 target.target_span, scope, BTreeSet::new());
         }
         let mut captured = Vec::with_capacity(destinations.len());
-        for ((target, saved), &checked) in assignment.targets.iter().zip(&destinations).zip(&checked_outputs).take(previous_count) {
+        let read_count = if assignment.compound.is_some() { 1 } else { previous_count };
+        for ((target, saved), &checked) in assignment.targets.iter().zip(&destinations).zip(&checked_outputs).take(read_count) {
             if checked {
                 if let ReferenceAssignmentDestination::Resolved(place) = saved {
                     if place.projections.is_empty() {
@@ -1429,6 +1450,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             }, target.target_span, scope, (!checked).then(BTreeSet::new)));
         }
         let first_previous = captured.first().copied();
+        captured.truncate(previous_count);
         self.projected_expression_outputs.insert(ordinal, captured);
         let capture = (assignment.targets.len() > 1).then(|| self.point(
             CfgPointKind::CaptureAssignmentPrevious { writes: Vec::new() },
@@ -3859,6 +3881,14 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         simple_destinations &= matches!(&destination, ReferenceAssignmentDestination::PreparedName(DirectDestinationIdentity::Existing(_)));
                         let position = slot.position;
                         let target = &assignment.targets[position];
+                        let destination = if assignment.compound.is_some()
+                            && matches!(&destination, ReferenceAssignmentDestination::EvaluationOnly)
+                        {
+                            ReferenceAssignmentDestination::Resolved(
+                                self.namespace_assignment_place(target, slot.destination)?)
+                        } else {
+                            destination
+                        };
                         if matches!(&destination,
                                 ReferenceAssignmentDestination::PreparedName(DirectDestinationIdentity::Module(_))
                                 | ReferenceAssignmentDestination::EvaluationOnly
@@ -3928,6 +3958,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 self.record_frozen_install(slot.destination, rhs_point);
                                 continue;
                             };
+                            if assignment.compound.is_some() {
+                                let place = self.reference_place(&target.place, id.clone(), None);
+                                self.read_compound_destination(target, scope, None, vec![place]);
+                            }
                             if let Some(name) = introduction {
                                 self.names.insert(name.to_owned(), id.clone());
                                 let ty = output_types.get(position).ok_or_else(|| {
@@ -3985,6 +4019,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             if let ReferenceAssignmentDestination::Through(pointer_point) =
                                 destination
                             {
+                                if assignment.compound.is_some() {
+                                    self.read_compound_destination(target, scope, Some(pointer_point), Vec::new());
+                                }
                                 let assign = CfgPointKind::AssignThrough {
                                     place: target.place.clone(),
                                     pointer_point,
@@ -4024,6 +4061,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                         unreachable!("staged projected assignment destination")
                                     }
                                 };
+                                if assignment.compound.is_some() {
+                                    self.read_compound_destination(target, scope, None, vec![target_place.clone()]);
+                                }
                                 let assign = CfgPointKind::Assign {
                                     target: target_place,
                                     rhs_point,

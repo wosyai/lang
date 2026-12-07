@@ -99,6 +99,7 @@ pub enum SyntaxKind {
     MatchExpr,
     MatchArm,
     EnumConstructor,
+    CompoundAssignmentOperator,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -197,6 +198,7 @@ impl Language for WosyLanguage {
             86 => SyntaxKind::MatchExpr,
             87 => SyntaxKind::MatchArm,
             88 => SyntaxKind::EnumConstructor,
+            89 => SyntaxKind::CompoundAssignmentOperator,
             _ => panic!("invalid syntax kind: {}", raw.0),
         }
     }
@@ -930,6 +932,9 @@ fn kind(rule: Rule) -> SyntaxKind {
         Rule::assignment_target | Rule::non_indexed_assignment_target => SyntaxKind::AssignmentTarget,
         Rule::unsafe_expr => SyntaxKind::Unsafe,
         Rule::assignment => SyntaxKind::Assignment,
+        Rule::compound_targets => SyntaxKind::AssignmentTargets,
+        Rule::compound_operator => SyntaxKind::CompoundAssignmentOperator,
+        Rule::compound_value => SyntaxKind::OutputList,
         Rule::top_level_item => SyntaxKind::TopLevelItem,
         Rule::struct_decl => SyntaxKind::StructDecl,
         Rule::enum_decl => SyntaxKind::EnumDecl,
@@ -2714,6 +2719,24 @@ mod tests {
                 .descendants()
                 .any(|node| node.kind() == SyntaxKind::FunctionDecl));
         }
+    }
+
+    #[test]
+    fn compound_assignment_keeps_one_place_one_operand_and_exact_operator() {
+        let text = "%%start\nu8 old = (items[next()] += 3);\n%%end";
+        let result = parse(identity(), text.into(), &[]);
+        assert!(result.is_valid(), "{:?}", result.errors);
+        assert_eq!(result.reconstruct(), text);
+        let node = result.root.descendants().find(|node| node.kind() == SyntaxKind::Assignment).unwrap();
+        let targets = node.children().find(|node| node.kind() == SyntaxKind::AssignmentTargets).unwrap();
+        let operand = node.children().find(|node| node.kind() == SyntaxKind::OutputList).unwrap();
+        assert_eq!(targets.text().to_string(), "items[next()]");
+        assert_eq!(operand.text().to_string(), "3");
+        let ops: Vec<_> = node.descendants_with_tokens().filter(|element| {
+            element.kind() == SyntaxKind::CompoundAssignmentOperator
+        }).collect();
+        assert!(!ops.is_empty());
+        assert!(ops.iter().all(|op| op.to_string() == "+="));
     }
 
     #[test]

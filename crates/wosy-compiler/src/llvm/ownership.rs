@@ -903,6 +903,14 @@ pub(super) fn return_bindings(block: &ScalarBlock) -> BTreeMap<String, ScalarExp
                 }
             }
             ScalarBlockItem::Assignment(assignment) => {
+                if assignment.compound.is_some() {
+                    for target in &assignment.targets {
+                        if let crate::ScalarPlace::Name { name, .. } = &target.place {
+                            bindings.remove(name);
+                        }
+                    }
+                    continue;
+                }
                 if assignment.targets.len() == 1 {
                     bindings.insert(assignment.target.clone(), assignment.value.clone());
                 }

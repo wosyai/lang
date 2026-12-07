@@ -941,7 +941,7 @@ enum ScalarFieldIdentity {
 
 #[derive(Clone, Debug, PartialEq)]
 enum ScalarExpressionIdentity {
-    Assignment(Vec<ScalarPlaceIdentity>, Vec<ScalarExpressionIdentity>),
+    Assignment(Option<BinaryOperator>, Vec<ScalarPlaceIdentity>, Vec<ScalarExpressionIdentity>),
     EnumConstructor(String, String, Vec<ScalarExpressionIdentity>),
     Match(Box<ScalarExpressionIdentity>, Vec<(String, Vec<String>, ScalarBlockIdentity)>),
     Name(String),
@@ -1027,7 +1027,7 @@ enum ScalarBlockItemIdentity {
         Vec<(String, ScalarTypeIdentity)>,
     ),
     Expression(ScalarExpressionIdentity),
-    Assignment(Vec<ScalarPlaceIdentity>, Vec<ScalarExpressionIdentity>),
+    Assignment(Option<BinaryOperator>, Vec<ScalarPlaceIdentity>, Vec<ScalarExpressionIdentity>),
 }
 
 fn scalar_place_identity(place: &ScalarPlace) -> ScalarPlaceIdentity {
@@ -1072,6 +1072,7 @@ fn scalar_expression_identity(expression: &ScalarExpression) -> ScalarExpression
             ScalarExpressionIdentity::EnumConstructor(enumeration.clone(), variant.clone(),
                 arguments.iter().map(scalar_expression_identity).collect()),
         ScalarExpression::Assignment(assignment) => ScalarExpressionIdentity::Assignment(
+            assignment.compound.as_ref().map(|operator| operator.operator.clone()),
             assignment.targets.iter().map(|target| scalar_place_identity(&target.place)).collect(),
             assignment.values.iter().map(scalar_expression_identity).collect(),
         ),
@@ -1235,6 +1236,7 @@ fn scalar_block_identity(block: &ScalarBlock) -> ScalarBlockIdentity {
                     ScalarBlockItemIdentity::Expression(scalar_expression_identity(expression))
                 }
                 ScalarBlockItem::Assignment(assignment) => ScalarBlockItemIdentity::Assignment(
+                    assignment.compound.as_ref().map(|operator| operator.operator.clone()),
                     assignment
                         .targets
                         .iter()
@@ -2072,6 +2074,8 @@ pub enum ScalarBlockItem {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ScalarAssignment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compound: Option<ScalarAssignmentCompound>,
     pub receiver: Option<String>,
     pub target: String,
     pub receiver_span: Option<ByteSpan>,
@@ -2079,6 +2083,12 @@ pub struct ScalarAssignment {
     pub targets: Vec<ScalarAssignmentTarget>,
     pub value: ScalarExpression,
     pub values: Vec<ScalarExpression>,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ScalarAssignmentCompound {
+    pub operator: BinaryOperator,
     pub span: ByteSpan,
 }
 
@@ -4424,6 +4434,19 @@ fn assignment_member_receiver(place: &ScalarPlace) -> Option<(String, ByteSpan)>
 }
 
 fn derive_assignment(node: &CstNode) -> ScalarAssignment {
+    let compound = node.children_with_tokens()
+        .find(|child| child.kind() == SyntaxKind::CompoundAssignmentOperator)
+        .map(|element| {
+            let operator = match element.to_string().as_str() {
+                "+=" => BinaryOperator::Add,
+                "-=" => BinaryOperator::Subtract,
+                "*=" => BinaryOperator::Multiply,
+                "/=" => BinaryOperator::Divide,
+                _ => unreachable!("compound assignment grammar"),
+            };
+            let range = element.text_range();
+            ScalarAssignmentCompound { operator, span: ByteSpan::new(range.start().into(), range.end().into()) }
+        });
     let targets_node = direct_nodes(node)
         .into_iter()
         .find(|child| child.kind() == SyntaxKind::AssignmentTargets)
@@ -4473,6 +4496,7 @@ fn derive_assignment(node: &CstNode) -> ScalarAssignment {
         .collect::<Vec<_>>();
     let value = values[0].clone();
     ScalarAssignment {
+        compound,
         receiver,
         target,
         receiver_span,

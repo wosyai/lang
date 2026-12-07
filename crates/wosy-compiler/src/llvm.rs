@@ -4480,12 +4480,54 @@ fn capture_previous_assignment_outputs<'ctx>(
     Ok(saved)
 }
 
+fn emit_compound_assignment<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    assignment: &ScalarAssignment,
+    operator: &crate::scalar::BinaryOperator,
+    project: Option<ProjectCallScope<'_>>,
+    previous_count: usize,
+) -> Result<EmitValue<'ctx>, String> {
+    let ([target], [operand]) = (assignment.targets.as_slice(), assignment.values.as_slice()) else {
+        return Err("compound assignment requires an existing place and one operand".into());
+    };
+    if previous_count > 1 {
+        return Err("compound assignment returns one previous value".into());
+    }
+    let ty = memory::qualified_projected_place_type(state, &target.place, project)?
+        .ok_or("compound assignment lacks its resolved existing place type")?;
+    if integer_width(&ty).is_none() && !matches!(ty, ScalarType::F32 | ScalarType::F64) {
+        return Err("compound arithmetic assignment requires a numeric place".into());
+    }
+    let right = match project {
+        Some(ProjectCallScope { module, modules }) =>
+            expression::emit_project_typed_expression(context, state, operand, &ty, module, modules)?,
+        None => emit_typed_expression(context, state, operand, &ty)?,
+    };
+    if state.builder.get_insert_block().and_then(|block| block.get_terminator()).is_some() {
+        return Ok(EmitValue::Unit);
+    }
+    // Use the same RHS-before-destination order as an ordinary assignment.
+    // Hold the selected address across the old-value load and the store.
+    let address = place_pointer(context, state, &target.place, project)?;
+    let old = memory::take_basic(memory::load_place_value(context, state, address, &ty)?)?;
+    let unsigned = matches!(ty, ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 | ScalarType::U128);
+    let new = expression::emit_binary_values(state, operator, EmitValue::Basic(old), right, unsigned)?;
+    store_value(context, state, address, &ty, new)?;
+    if previous_count == 0 { Ok(EmitValue::Unit) } else { Ok(EmitValue::Basic(old)) }
+}
+
 fn emit_assignment<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     assignment: &ScalarAssignment,
     previous_count: usize,
 ) -> Result<EmitValue<'ctx>, String> {
+    if let Some(compound) = &assignment.compound {
+        return emit_compound_assignment(
+            context, state, assignment, &compound.operator, None, previous_count,
+        );
+    }
     let expected = assignment
         .targets
         .iter()
@@ -4632,6 +4674,11 @@ fn emit_project_assignment<'ctx, 'module>(
     modules: &[&ScalarModule],
     previous_count: usize,
 ) -> Result<EmitValue<'ctx>, String> {
+    if let Some(compound) = &assignment.compound {
+        return emit_compound_assignment(
+            context, state, assignment, &compound.operator, Some(ProjectCallScope { module, modules }), previous_count,
+        );
+    }
     let names = state.project_names.expect("project emission names");
     let scope = names.for_module(module);
     let expected = assignment

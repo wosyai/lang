@@ -4529,6 +4529,23 @@ fn validates_mutable_typed_place_writes_and_assignment_distinctness() {
 }
 
 #[test]
+fn compound_arithmetic_requires_one_existing_writable_numeric_place() {
+    for (body, diagnostic) in [
+        ("missing += 1;", "compound assignment requires existing destination storage"),
+        ("bool flag = true; flag += false;", "compound arithmetic assignment requires a numeric destination"),
+        ("u8 counter = 1; *u8 input = &counter; *input += 2;",
+            "assignment dereference requires a mutable checked reference"),
+        ("u8 counter = 1; (u8, u8)() pair = fn { 2, 3 }; counter += pair();",
+            "compound assignment requires exactly one operand output"),
+    ] {
+        let text = format!("%%start\n{body}\n%%end");
+        let result = validate_text(&text);
+        assert!(result.diagnostics.iter().any(|item| item.message == diagnostic),
+            "{body}: {:?}", result.diagnostics);
+    }
+}
+
+#[test]
 fn validates_runtime_array_callable_transport() {
     let validation = validate_text(
             "%%start\nu8[]() make = fn { u64 length = 1; u8[length] bytes; bytes };\nu8[](u8[]) relay = fn(values) { values };\nu8[] value = make();\nu8[] alias = relay(value);\n%%end",

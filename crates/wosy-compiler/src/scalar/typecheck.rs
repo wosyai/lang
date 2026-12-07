@@ -1567,6 +1567,16 @@ pub(super) fn assignment_type_in_module(
             )
         })
         .collect::<Vec<_>>();
+    if let Some(compound) = &assignment.compound {
+        match expected.first().and_then(Option::as_ref) {
+            None => diagnostics.push(module_diagnostic(module, "B0001",
+                "compound assignment requires existing destination storage", assignment.targets[0].target_span)),
+            Some(ty) if !is_error_type(ty) && !is_integer_type(ty) && !is_float_type(ty) =>
+                diagnostics.push(module_diagnostic(module, "B0002",
+                    "compound arithmetic assignment requires a numeric destination", compound.span)),
+            Some(_) => {}
+        }
+    }
     let previous = capture_result.then(|| {
         let mut outputs = Vec::with_capacity(expected.len());
         for (target, old) in assignment.targets.iter().zip(&expected) {
@@ -1629,6 +1639,10 @@ pub(super) fn assignment_type_in_module(
     let mut inferred_names = None;
     if let Some(outputs) = outputs {
         inference.record_assignment_outputs(&module.source, assignment, &outputs);
+        if assignment.compound.is_some() && outputs.outputs.len() != 1 {
+            diagnostics.push(module_diagnostic(module, "B0004",
+                "compound assignment requires exactly one operand output", assignment.span));
+        }
         if assignment.targets.len() > outputs.outputs.len() {
             diagnostics.push(module_diagnostic(
                 module,
@@ -1656,7 +1670,7 @@ pub(super) fn assignment_type_in_module(
                     },
                     diagnostics,
                 );
-            } else if let ScalarPlace::Name { name, span } = &target.place {
+            } else if let (None, ScalarPlace::Name { name, span }) = (&assignment.compound, &target.place) {
                 validate_identifier_style(&module.source, name, *span, diagnostics);
                 let (names, folded) = inferred_names
                     .get_or_insert_with(|| (visible_names.clone(), folded_names.clone()));
@@ -8393,6 +8407,16 @@ pub(super) fn assignment_type(
             assignment_target_type(target, scope, program, diagnostics, overloads, inference)
         })
         .collect::<Vec<_>>();
+    if let Some(compound) = &assignment.compound {
+        match expected.first().and_then(Option::as_ref) {
+            None => diagnostics.push(diagnostic(program, "B0001",
+                "compound assignment requires existing destination storage", assignment.targets[0].target_span)),
+            Some(ty) if !is_error_type(ty) && !is_integer_type(ty) && !is_float_type(ty) =>
+                diagnostics.push(diagnostic(program, "B0002",
+                    "compound arithmetic assignment requires a numeric destination", compound.span)),
+            Some(_) => {}
+        }
+    }
     let previous = capture_result.then(|| {
         let mut outputs = Vec::with_capacity(expected.len());
         for (target, old) in assignment.targets.iter().zip(&expected) {
@@ -8467,6 +8491,10 @@ pub(super) fn assignment_type(
     let mut inferred_names = None;
     if let Some(outputs) = outputs {
         inference.record_assignment_outputs(&program.source, assignment, &outputs);
+        if assignment.compound.is_some() && outputs.outputs.len() != 1 {
+            diagnostics.push(diagnostic(program, "B0004",
+                "compound assignment requires exactly one operand output", assignment.span));
+        }
         if assignment.targets.len() > outputs.outputs.len() {
             diagnostics.push(diagnostic(
                 program,
@@ -8494,7 +8522,7 @@ pub(super) fn assignment_type(
                     },
                     diagnostics,
                 );
-            } else if let ScalarPlace::Name { name, span } = &target.place {
+            } else if let (None, ScalarPlace::Name { name, span }) = (&assignment.compound, &target.place) {
                 validate_program_identifier_style(program, name, *span, diagnostics);
                 let (names, folded) = inferred_names
                     .get_or_insert_with(|| (visible_names.clone(), folded_names.clone()));

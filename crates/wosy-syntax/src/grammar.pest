@@ -64,7 +64,10 @@ conditional_expr = ${ conditional_head ~ conditional_else? }
 conditional_head = !{ "if" ~ "(" ~ expression ~ ")" ~ block }
 conditional_else = !{ &ANY ~ "else" ~ block }
 unsafe_expr = { unsafe_keyword ~ block }
-assignment = { assignment_targets ~ "=" ~ output_list }
+assignment = { compound_targets ~ compound_operator ~ compound_value | assignment_targets ~ "=" ~ output_list }
+compound_targets = { assignment_target }
+compound_operator = @{ "+=" | "-=" | "*=" | "/=" }
+compound_value = { expression }
 assignment_targets = { assignment_target ~ ("," ~ assignment_target)* }
 assignment_target = { indexed_value_place | dereference | qualified_member | dereferenced_field | identifier }
 receiver_list = { receiver ~ ("," ~ receiver)* }
