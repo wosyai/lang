@@ -9054,7 +9054,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             }
             let result = if let Some(leaf) = forwarded_arithmetic {
                 super::checker_flow::ordinary_scalar_arithmetic::exact_return_at_entry(leaf, expected, exact)
-                    .map(|(value, _)| ActualCallResult::Integer(value)).ok_or(ProjectCheck::Unsupported)
+                    .map(|(value, _)| ActualCallResult::Integer(value)).ok_or(ProjectCheck::Unsupported)?
             } else if startup_cited {
                 let named_root = named_root.ok_or(ProjectCheck::Unsupported)?;
                 self.run_exact_calls::<true>(body, &owner.source, exact, expected, collection, Some(named_root), &[])?
