@@ -5681,6 +5681,16 @@ fn is_writable_array_element(place: &ScalarPlace) -> bool {
     }
 }
 
+fn place_is_direct_const_projection(mut place: &ScalarPlace) -> bool {
+    loop {
+        match place {
+            ScalarPlace::Name { name, .. } => return is_const_binding_name(name),
+            ScalarPlace::Field { base, .. } | ScalarPlace::Index { base, .. } => place = base,
+            ScalarPlace::Dereference { .. } => return false,
+        }
+    }
+}
+
 fn writable_place_type(
     place: &ScalarPlace,
     target_span: ByteSpan,
@@ -5691,6 +5701,11 @@ fn writable_place_type(
     inference: &mut ScalarInferenceBuilder<'_>,
     capture_result: bool,
 ) -> ScalarType {
+    if place_is_direct_const_projection(place) {
+        diagnostics.push(diagnostic(program, "B0007",
+            "assignment targets a SCREAMING_SNAKE_CASE const binding", target_span));
+        return ScalarType::Error;
+    }
     if writable_place_contains_raw_dereference(
         place,
         scope,
@@ -5734,6 +5749,11 @@ fn writable_place_type_in_module(
     inference: &mut ScalarInferenceBuilder<'_>,
     capture_result: bool,
 ) -> ScalarType {
+    if place_is_direct_const_projection(place) {
+        diagnostics.push(module_diagnostic(module, "B0007",
+            "assignment targets a SCREAMING_SNAKE_CASE const binding", target_span));
+        return ScalarType::Error;
+    }
     if writable_place_contains_raw_dereference_in_module(
         place,
         scope,
