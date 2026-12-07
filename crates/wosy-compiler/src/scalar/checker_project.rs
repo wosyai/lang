@@ -18285,7 +18285,12 @@ pub(super) fn closed_direct_grouped_requirements(body: &FunctionCallSites) -> bo
         && body.contextual_formal().is_none() && body.call_occurrences.is_empty()
         && body.callable_escapes.is_empty() && body.structure.module_storage_uses.is_empty()
         && body.conditionals.is_empty()
-        && matches!(body.boundary.parameters.as_slice(), [formal] if is_integer_type(&formal.ty))
+        && !body.boundary.parameters.is_empty()
+        && body.boundary.parameters.iter().all(|formal| is_integer_type(&formal.ty))
+        // Until a receipt includes newly established inter-formal relations,
+        // multiple inputs may refine their original unary coordinates only.
+        && (body.boundary.parameters.len()==1 || body.structure.checker_directives.values().all(|directive|
+            matches!(directive.predicate, Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))))
         && body.boundary.results.iter().all(|slot| is_integer_type(&slot.ty))
         && witness_history_directives(body, true)
         && super::checker_flow::direct_result_vector(body, body.structure.root).is_some()

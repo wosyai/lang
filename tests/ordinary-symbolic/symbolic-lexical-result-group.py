@@ -244,3 +244,49 @@ unit(i8) audit = fn(input) {{
                 expected = (190,b"",b"INNERRETURNED-NEGATIVE")
             assert (proc.returncode,proc.stdout,proc.stderr) == expected, (target,directive,assigned,reached,scope,quota,proc)
 print("216 exact grouped callee obligation checks passed")
+
+# Per-formal constraints at the callee must narrow the right original
+# coordinates, including a pair of arguments that aliases the same input.
+with tempfile.TemporaryDirectory(prefix="dev3-group-two-formal-obligations-") as directory:
+    root=Path(directory)
+    (root/"src").mkdir()
+    out=root/".wosy/outputs/check"
+    count=0
+    for target,aliased,reached in product(("native","wasm-wasip1"),(False,True),
+                                          (None,(-1,2),(2,-1),(2,3))):
+        (root/"wosy.toml").write_text(manifest.format(output=target),encoding="utf-8")
+        args="left, left" if aliased else "left, right"
+        relation="second == first" if aliased else "second > 0"
+        reached_source="" if reached is None else f"audit({reached[0]}, {reached[1]});"
+        (root/"src/main.w").write_text(f"""%%start
+(i8,i8,i8)(i8,i8) pair = fn(a,b) {{
+    core.narrow(a > 0, {report(190,"FIRST-DOMAIN")});
+    core.narrow(b > 0, {report(191,"SECOND-DOMAIN")});
+    a, b, a
+}};
+unit(i8,i8) audit = fn(left,right) {{
+    i8 first,i8 second,i8 third = pair({args});
+    core.require(first == third && {relation}, {report(194,"LOST-CORRELATION")});
+    core.require(first <= 0, {report(195,"RESULT","first")});
+}};
+{reached_source}
+%%end""",encoding="utf-8")
+        for scope,quota in product(((),("--main-flow-only",),("--declared-package",)),
+                                   ((),("--max-errors","2"),("--all-errors",))):
+            proc=subprocess.run([cli,"check",*scope,*quota],cwd=root,
+                                capture_output=True,timeout=20)
+            files={p.name:p.read_bytes() for p in out.glob("*.json")}
+            if reached is None and scope==("--main-flow-only",):
+                expected=(0,b"",b"",{})
+            elif reached is not None and reached[0]<0:
+                expected=(190,b"",b"FIRST-DOMAIN",{})
+            elif reached is not None and reached[1]<0 and not aliased:
+                expected=(191,b"",b"SECOND-DOMAIN",{})
+            else:
+                sample=(b'{"type":{"kind":"i8"},"value":{"kind":"range","minimum":1,"maximum":127}}\n'
+                        if reached is None else b'{"type":{"kind":"i8"},"value":2}\n')
+                expected=(195,b"",b"RESULT",{"sample.json":sample})
+            assert (proc.returncode,proc.stdout,proc.stderr,files)==expected, (target,aliased,reached,scope,quota,proc,files)
+            for p in out.glob("*.json"): p.unlink()
+            count+=1
+print(f"{count} exact grouped obligation checks preserve multiple original coordinates")

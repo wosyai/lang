@@ -130,16 +130,21 @@ pub(in super::super) fn drive_finite_history<'p>(
         // An unused result-bearing callable is still an unrestricted
         // package root. Observe its own directives without publishing
         // constructed outputs to a nonexistent caller.
-        let [formal]=body.boundary.parameters.as_slice() else { return None; };
-        let [identity]=body.boundary.checker_parameter_bindings.as_deref()? else { return None; };
+        let identities=body.boundary.checker_parameter_bindings.as_deref()?;
+        let params=&body.boundary.parameters;
+        if params.len()!=identities.len() { return None; }
         let mut roots=IntegerRoots {
             callable_history: Some(&histories), ordinary_comparison_work: Some(0),
             ordinary_local_work: Some(0),..IntegerRoots::default()
         };
-        roots.add(identity,&formal.ty);
-        roots.parameters=1;
-        let path=IntegerInputs(vec![IntegerRow::new(vec![Rc::new(ordinary_parameter_set(&formal.ty,false)?)])]);
-        let mut block=IntegerBlockCursor::new(body.structure.root,1,path);
+        let mut domains=Vec::new();
+        for (identity,formal) in identities.iter().zip(params) {
+            domains.push(Rc::new(ordinary_parameter_set(&formal.ty,false)?));
+            roots.add(identity,&formal.ty);
+        }
+        roots.parameters=roots.axes.len();
+        let path=IntegerInputs(vec![IntegerRow::new(domains)]);
+        let mut block=IntegerBlockCursor::new(body.structure.root,roots.parameters,path);
         let receipts=RefCell::new(Vec::new());
         let mut valid=true;
         let mut sink=|mut failure:IntegerCheckFailure<'_>| {
@@ -532,25 +537,26 @@ pub(super) fn resume_grouped_requirements<'a>(
     startup: Option<(&'a wosy_syntax::SourceIdentity, super::super::checker_project::failure_search::SharedStartupTrace)>,
     sink: &mut dyn FnMut(IntegerCheckFailure<'a>),
 ) -> Option<bool> {
-    let [formal] = callee.boundary.parameters.as_slice() else { return None; };
-    let [identity] = callee.boundary.checker_parameter_bindings.as_deref()? else { return None; };
-    let [param] = signature.parameters.as_slice() else { return None; };
-    let [(argument, origin)] = group.arguments.as_slice() else { return None; };
-    if &formal.ty != param || caller.structure.checked_types.expressions.get(argument)? != param
-        || group.bindings.len() > callee.boundary.results.len()
-        || group.bindings.iter().zip(&callee.boundary.results).any(|((_, ty), output)| ty != &output.ty)
+    let formals=&callee.boundary.parameters;
+    let identities=callee.boundary.checker_parameter_bindings.as_deref()?;
+    if formals.len()!=identities.len() || formals.len()!=signature.parameters.len()
+        || formals.len()!=group.arguments.as_slice().len()
+        || group.bindings.len()>callee.boundary.results.len()
+        || group.bindings.iter().zip(&callee.boundary.results).any(|((_,ty),output)| ty!=&output.ty)
     { return None; }
-    let (argument_axis, literal) = match origin {
-        CheckerIntegerCallArgument::PlainName => {
-            let PlainNameIdentity::Lexical(binding) = caller.prepared_plain_name(*argument)? else { return None; };
-            let (axis, kind) = roots.lookup(binding)?;
-            if kind != param { return None; }
-            (Some(axis),None)
+    let operands=group.arguments.as_slice().iter().zip(formals).zip(&signature.parameters).map(|(((at,origin),formal),param)| {
+        if &formal.ty!=param || caller.structure.checked_types.expressions.get(at)?!=param { return None; }
+        match origin {
+            CheckerIntegerCallArgument::PlainName => {
+                let PlainNameIdentity::Lexical(binding)=caller.prepared_plain_name(*at)? else { return None; };
+                let (axis,kind)=roots.lookup(binding)?;
+                (kind==param).then_some(CallableHistoryOperand::Axis(&formal.ty,axis))
+            }
+            CheckerIntegerCallArgument::Literal(value) if super::super::typecheck::integer_literal_fits_type(value,param)=>
+                Some(CallableHistoryOperand::Exact((&formal.ty,value))),
+            _=>None,
         }
-        CheckerIntegerCallArgument::Literal(value) if super::super::typecheck::integer_literal_fits_type(value,param) =>
-            (None,Some(Rc::new(IntegerSet::singleton(value)))),
-        _ => return None,
-    };
+    }).collect::<Option<Vec<_>>>()?;
     let destinations = if group.assignment {
         let mut used = HashSet::new();
         Some(group.bindings.iter().map(|(binding, ty)| {
@@ -571,18 +577,16 @@ pub(super) fn resume_grouped_requirements<'a>(
         if let Some(((tracker,_),(entered,..)))=history.zip(boundaries.as_ref()) {
             tracker.borrow_mut().append(&mut row,entered.clone());
         }
-        let argument_values = match argument_axis {
-            Some(axis) => Rc::clone(row.get(axis)?),
-            None => Rc::clone(literal.as_ref()?),
-        };
-        let child = IntegerRow { callable_history: row.callable_history, ..IntegerRow::new(vec![argument_values]) };
+        let mut child=ProjectedUnitHistory { operands:&operands, row:&row }
+            .entry(&signature.parameters,&Cell::new(0))?.0;
+        child.callable_history=row.callable_history;
         let mut child_roots = IntegerRoots {
             callable_history: history.map(|(history,_)| history), startup_trace: startup.clone(),
             ordinary_comparison_work: Some(0), ordinary_local_work: Some(0), ..IntegerRoots::default()
         };
-        child_roots.add(identity,&formal.ty);
-        child_roots.parameters=1;
-        let mut child_cursor = IntegerBlockCursor::new(callee.structure.root,1,IntegerInputs(vec![child]));
+        for (identity,formal) in identities.iter().zip(formals) {child_roots.add(identity,&formal.ty);}
+        child_roots.parameters=child_roots.axes.len();
+        let mut child_cursor = IntegerBlockCursor::new(callee.structure.root,child_roots.parameters,IntegerInputs(vec![child]));
         let retained = RefCell::new(Vec::new());
         let mut failures = IntegerFailureCollection { continuation: IntegerRequirementContinuation::Empty,
             projected: None, allow_projected_calls: true, allow_contextual_local_transfers: false,sink };
@@ -600,22 +604,33 @@ pub(super) fn resume_grouped_requirements<'a>(
         }
         active |= child_roots.reached_obligation;
         for GroupedReturnLane { entry,values,history: ending } in retained.into_inner() {
-            let [input] = entry.as_slice() else { return None; };
-            let mut continuation = row.clone();
-            if let Some(axis) = argument_axis { continuation.replace_domain(axis,Rc::clone(input)); }
+            if entry.len()!=operands.len() { return None; }
+            let mut continuation=row.clone();
+            for (operand,selected) in operands.iter().zip(&entry) {
+                match operand {
+                    CallableHistoryOperand::Axis(_,axis)=>{
+                        if !selected.is_subset_of(continuation.get(*axis)?) { return None; }
+                        continuation.replace_domain(*axis,Rc::clone(selected));
+                    },
+                    CallableHistoryOperand::Exact((_,value))=>{
+                        if selected.singleton_value()!=Some(*value) { return None; }
+                    }
+                }
+            }
             continuation.callable_history = ending;
             let work=roots.ordinary_local_work.get_or_insert(0);
             let mut changes=destinations.as_ref().map(|_| vec![None;roots.axes.len()]);
             for (slot,value) in values.into_iter().take(group.bindings.len()).enumerate() {
                 let source = match value {
                     GroupResultOrigin::Literal(value) => ParallelScalarSource::Literal(Rc::new(IntegerSet::singleton(&value))),
-                    GroupResultOrigin::Parameter(0) => if let Some(axis)=argument_axis {
-                        ParallelScalarSource::Copy(axis)
-                    } else { ParallelScalarSource::Literal(Rc::clone(input)) },
-                    GroupResultOrigin::AffineParameter(0,transform) => if let Some(axis)=argument_axis {
-                        ParallelScalarSource::Affine(axis,transform)
-                    } else { ParallelScalarSource::Literal(Rc::new(transform.apply(input,false))) },
-                    _ => return None,
+                    GroupResultOrigin::Parameter(index) => match operands.get(index)? {
+                        CallableHistoryOperand::Axis(_,axis)=> ParallelScalarSource::Copy(*axis),
+                        CallableHistoryOperand::Exact(..)=> ParallelScalarSource::Literal(Rc::clone(entry.get(index)?)),
+                    },
+                    GroupResultOrigin::AffineParameter(index,transform) => match operands.get(index)? {
+                        CallableHistoryOperand::Axis(_,axis)=> ParallelScalarSource::Affine(*axis,transform),
+                        CallableHistoryOperand::Exact(..)=> ParallelScalarSource::Literal(Rc::new(transform.apply(entry.get(index)?,false))),
+                    },
                 };
                 if let Some(changes)=changes.as_mut() {
                     changes[*destinations.as_ref()?.get(slot)?]=Some(source);
