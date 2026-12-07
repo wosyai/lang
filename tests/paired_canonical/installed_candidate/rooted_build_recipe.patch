@@ -4577,10 +4577,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..f09226c
+index 0000000..15c3760
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1309 @@
+@@ -0,0 +1,1321 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -5645,25 +5645,37 @@ index 0000000..f09226c
 +
 +            use std::os::unix::fs::PermissionsExt;
 +            let builder = root.join("fixture-builder");
-+            // With an explicit fixture build slot, materialize actual native
-+            // and WASI executables. The default unit witness stays hermetic
-+            // and tests the publication protocol with a literal builder.
++            // The explicit physical lane uses a project-relative entry so
++            // the same receipt and invocation checks cover actual clang/LLD
++            // outputs, not only the hermetic literal-shell case. The wrapper
++            // only schedules the commands which actually produce binaries.
 +            let real_slot = std::env::var_os("WOSY_TEST_ROSTER_REAL_BUILD_SLOT");
-+            let builder_source = match (real_slot.is_some(), output) {
-+                (true, "native") => r#"#!/bin/sh
-+set -eu
-+exec clang -x ir "$1" "$4" -o "$2/main"
++            let member_log = r#"member="${2%/incremental/*}"
++printf '%s\n' "${member##*/}" >> .wosy/named-builder-invocations
++"#;
++            let build_slot = r#"if [ "$1" != "--build-slot-held" ]; then
++    exec "$WOSY_TEST_ROSTER_REAL_BUILD_SLOT" "$PWD/fixture-builder" --build-slot-held "$@"
++fi
++shift
++"#;
++            let builder_body = match (real_slot.is_some(), output) {
++                (true, "native") => r#"exec clang -x ir "$1" "$4" -o "$2/main"
 +"#,
-+                (true, "wasm-wasip1") => r#"#!/bin/sh
-+set -eu
-+trap 'rm -f -- "$2/partition-fixture.o" "$2/runtime-fixture.o"' EXIT
++                (true, "wasm-wasip1") => r#"trap 'rm -f -- "$2/partition-fixture.o" "$2/runtime-fixture.o"' EXIT
 +clang --target=wasm32-wasi -c -x ir "$1" -o "$2/partition-fixture.o"
 +clang --target=wasm32-wasi -c -x ir "$4" -o "$2/runtime-fixture.o"
 +wasm-ld --no-entry --allow-undefined --export=_start "$2/partition-fixture.o" "$2/runtime-fixture.o" -o "$2/main"
 +chmod 700 "$2/main"
 +"#,
-+                _ => "#!/bin/sh\nset -eu\ntest -s \"$1\"\ntest -s \"$3\"\nmember=\"${2%/incremental/*}\"\nprintf '%s\\n' \"${member##*/}\" >> .wosy/named-builder-invocations\nprintf '#!/bin/sh\\nexit 0\\n' > \"$2/main\"\nchmod 700 \"$2/main\"\n",
++                _ => r#"test -s "$1"
++test -s "$3"
++printf '#!/bin/sh\nexit 0\n' > "$2/main"
++chmod 700 "$2/main"
++"#,
 +            };
++            let launcher = if real_slot.is_some() { build_slot } else { "" };
++            let builder_source = format!("#!/bin/sh\nset -eu\n{launcher}{member_log}{builder_body}");
++            let builder_source = builder_source.as_str();
 +            fs::write(&builder, builder_source).unwrap();
 +            fs::set_permissions(&builder, fs::Permissions::from_mode(0o700)).unwrap();
 +            let mut local_builder = wosy_project::BuilderConfig {
@@ -5681,13 +5693,7 @@ index 0000000..f09226c
 +            assert!(wosy_cli::artifact_inputs::ObservedDirectBuilder::observe(&root, &local_builder).is_none());
 +            fs::write(&builder, builder_source).unwrap();
 +
-+            let mut command = Vec::new();
-+            if let Some(slot) = &real_slot {
-+                command.push(slot.to_str().expect("UTF-8 fixture slot"));
-+                command.push(builder.to_str().unwrap());
-+            } else {
-+                command.push("./fixture-builder");
-+            }
++            let command = ["./fixture-builder"];
 +            let manifest_path = root.join("wosy.toml");
 +            let fixture_manifest = fs::read_to_string(&manifest_path).unwrap()
 +                .replacen("command = [\"never\"]", &format!("command = {}", serde_json::to_string(&command).unwrap()), 1);
@@ -5719,7 +5725,7 @@ index 0000000..f09226c
 +                assert_eq!(committed_root, selection.root.0);
 +                assert!(member.manifest_path().starts_with(directory.join(name)));
 +                member.verify_committed_builder_output().unwrap();
-+                if real_slot.is_none() {
++                {
 +                    assert_eq!(member.manifest().direct_builder_entry, Some(*blake3::hash(builder_source.as_bytes()).as_bytes()));
 +                    let config = wosy_project::ProjectConfiguration::load(&root).unwrap();
 +                    let local = &config.builders["never"];
@@ -5747,8 +5753,6 @@ index 0000000..f09226c
 +                        "artifact builder entry is stale");
 +                    fs::write(&builder, builder_source).unwrap();
 +
-+                } else {
-+                    assert!(member.manifest().direct_builder_entry.is_none());
 +                }
 +                if real_slot.is_some() {
 +                    let _lease = member.hold_for_run().unwrap();
@@ -5761,7 +5765,7 @@ index 0000000..f09226c
 +                    assert!(actual.status.success(), "selected {name} {output} did not execute: {actual:?}");
 +                }
 +            }
-+            if real_slot.is_none() {
++            {
 +                let pointer = store.join("current-artifact-roster.json");
 +                let old = fs::read(&pointer).unwrap();
 +                let invocation_log = root.join(".wosy/named-builder-invocations");
@@ -5823,7 +5827,15 @@ index 0000000..f09226c
 +                    assert_ne!(refreshed.manifest().identity.runner_identity, before.manifest().identity.runner_identity);
 +                    assert!(!refreshed.manifest_path().parent().unwrap().join("main").exists(),
 +                        "refreshed metadata must not copy or link the historic executable");
-+                    refreshed.hold_for_run().unwrap();
++                    let _lease = refreshed.hold_for_run().unwrap();
++                    if real_slot.is_some() {
++                        let status = if output == "native" {
++                            std::process::Command::new(&binary).status().unwrap()
++                        } else {
++                            std::process::Command::new("wasmtime").arg("run").arg(&binary).status().unwrap()
++                        };
++                        assert!(status.success(), "rebound binary did not execute after refreshing the runner");
++                    }
 +                }
 +            }
 +            let before = fs::read(store.join("current-artifact-roster.json")).unwrap();
