@@ -16318,12 +16318,27 @@ fn exact_joined_reader_tree<'a>(
             }
             ScalarExpression::Binary {
                 operator: BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply
+                    | BinaryOperator::Divide | BinaryOperator::Remainder
                     | BinaryOperator::Equal | BinaryOperator::NotEqual | BinaryOperator::Less
-                    | BinaryOperator::LessEqual | BinaryOperator::Greater | BinaryOperator::GreaterEqual,
+                    | BinaryOperator::LessEqual | BinaryOperator::Greater | BinaryOperator::GreaterEqual
+                    | BinaryOperator::And | BinaryOperator::Or | BinaryOperator::BitAnd
+                    | BinaryOperator::BitOr | BinaryOperator::BitXor
+                    | BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight,
                 left, right, ..
             } => {
                 pending.push((ReaderTree::Expression(right.as_ref(), child(OccurrenceEdge::BinaryRight)?), scope));
                 pending.push((ReaderTree::Expression(left.as_ref(), child(OccurrenceEdge::BinaryLeft)?), scope));
+            }
+            ScalarExpression::Unary {
+                operator: UnaryOperator::LogicalNot | UnaryOperator::BitwiseNot | UnaryOperator::Negate,
+                operand, ..
+            } => {
+                pending.push((ReaderTree::Expression(operand.as_ref(), child(OccurrenceEdge::UnaryOperand)?), scope));
+            }
+            ScalarExpression::Block(block) => {
+                let OccurrenceNode::Block(ordinal) =
+                    *structure.edges.get(&(parent, OccurrenceEdge::BlockBody))? else { return None };
+                pending.push((ReaderTree::Block(block, ordinal, ty), scope));
             }
             ScalarExpression::If { condition, then_branch, else_branch, .. } => {
                 let condition_node = child(OccurrenceEdge::Condition)?;

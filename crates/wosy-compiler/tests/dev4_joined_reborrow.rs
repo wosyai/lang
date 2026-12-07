@@ -1996,9 +1996,9 @@ if (observe(2, true, false) != 7 || observe(2, false, true) != 9) { core.system_
 fn joined_reader_uses_exact_lexical_scalar_bindings_in_distinct_scopes() {
     let program = r#"%%start
 u8(bool,*u8,u8) read_selected = fn(adjust, value, offset) {
-    u8 first = *value + offset;
-    u8 second = first + 1;
-    if (adjust) {
+    u8 first = (*value ^ 0) + offset;
+    u8 second = { u8 increment = 1; (first << 1) / 2 + increment };
+    if (!(!adjust) && second > 5) {
         u8 selected = second + 2;
         selected
     } else {
