@@ -1028,6 +1028,38 @@ impl TailConditionalTyping<'_> {
         }
     }
 
+    /// A callable handle represents authored code and (possibly) live closure
+    /// state; there is no unwritten element value of that type. Walk fields
+    /// and variant lanes by value, never through reference or pointer edges.
+    pub(super) fn validate_array_construction(
+        self,
+        binding: &ScalarBinding,
+        diagnostics: &mut Vec<super::Diagnostic>,
+    ) {
+        for receiver in &binding.receivers {
+            let element = match &receiver.ty {
+                ScalarType::Array { element, .. } | ScalarType::RuntimeArray { element, .. } => element,
+                _ => continue,
+            };
+            let needs_initializer = match self {
+                Self::Program(program) => element_contains_callable(
+                    element, program.structs.iter(), program.enums.iter(),
+                ),
+                Self::Module { modules, .. } => element_contains_callable(
+                    element, modules.iter().flat_map(|module| module.structs.iter()),
+                    modules.iter().flat_map(|module| module.enums.iter()),
+                ),
+            };
+            if needs_initializer {
+                diagnostics.push(self.diagnostic(
+                    "B0003",
+                    "array whose element contains a callable requires a complete initializer",
+                    receiver.span,
+                ));
+            }
+        }
+    }
+
     pub(super) fn declare_parameters(
         self,
         function: &ScalarFunction,
@@ -1491,6 +1523,7 @@ pub(super) fn block_item_type_in_module(
                 );
             }
             if binding.is_allocation {
+                TailConditionalTyping::Module { module, modules }.validate_array_construction(binding, diagnostics);
                 for receiver in &binding.receivers {
                     let Some(length) = &receiver.allocation_length else {
                         continue;
@@ -7309,6 +7342,36 @@ fn fold_name(name: &str) -> String {
         .collect()
 }
 
+fn element_contains_callable<'a>(
+    element: &ScalarType,
+    structs: impl Iterator<Item = &'a ScalarStruct> + Clone,
+    enums: impl Iterator<Item = &'a ScalarEnum> + Clone,
+) -> bool {
+    let mut visited_structs = BTreeSet::new();
+    let mut visited_enums = BTreeSet::new();
+    let mut pending = vec![element];
+    while let Some(ty) = pending.pop() {
+        match ty {
+            ScalarType::Callable { .. } => return true,
+            ScalarType::Array { element, .. } | ScalarType::RuntimeArray { element, .. } => {
+                pending.push(element);
+            }
+            ScalarType::Struct(id) if visited_structs.insert(id.clone()) => {
+                if let Some(decl) = structs.clone().find(|decl| decl.id == *id) {
+                    pending.extend(decl.fields.iter().map(|field| &field.ty));
+                }
+            }
+            ScalarType::Enum(id) if visited_enums.insert(id.clone()) => {
+                if let Some(decl) = enums.clone().find(|decl| decl.id == *id) {
+                    pending.extend(decl.variants.iter().flat_map(|variant| &variant.payload));
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 pub(super) fn declare_module_name(
     module: &ScalarModuleTyping<'_>,
     name: &str,
@@ -7819,6 +7882,7 @@ pub(super) fn validate(
             ScalarItem::Namespace(_) | ScalarItem::Extern(_) => {}
             ScalarItem::Binding(binding) => {
                 if binding.is_allocation {
+                    TailConditionalTyping::Program(program).validate_array_construction(binding, &mut diagnostics);
                     for receiver in &binding.receivers {
                         let Some(length) = &receiver.allocation_length else {
                             continue;
@@ -8548,6 +8612,7 @@ fn block_item_type(
                 );
             }
             if binding.is_allocation {
+                TailConditionalTyping::Program(program).validate_array_construction(binding, diagnostics);
                 for receiver in &binding.receivers {
                     let Some(length) = &receiver.allocation_length else {
                         continue;

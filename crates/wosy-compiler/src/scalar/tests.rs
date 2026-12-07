@@ -8010,6 +8010,32 @@ struct Invalid { u64 _; }
 }
 
 #[test]
+fn uninitialized_arrays_reject_by_value_callable_elements_without_rejecting_indirection() {
+    let invalid = "%%start
+struct Holder { u64() action; }
+struct Wrapper { Holder[2] inner; }
+enum Entry { empty; filled(Wrapper); }
+Entry[3] table;
+unit() local = fn { Holder[4] contents; core.array_len(&contents); };
+%%end";
+    let result = validate_text(invalid);
+    assert_eq!(result.diagnostics.iter().filter(|diag|
+        diag.message == "array whose element contains a callable requires a complete initializer"
+    ).count(), 2, "{:?}", result.diagnostics);
+
+    let ordinary = "%%start
+struct Holder { u64() action; }
+struct Link { *?Holder address; }
+Link[3] table;
+u64[4] numbers;
+%%end";
+    let result = validate_text(ordinary);
+    assert!(!result.diagnostics.iter().any(|diag|
+        diag.message == "array whose element contains a callable requires a complete initializer"
+    ), "{:?}", result.diagnostics);
+}
+
+#[test]
 fn reports_unused_local_and_parameter_at_declaration_spans() {
     let text = "%%start\nunit(i32) f = fn(unused_parameter) { i32 unused_local = 1; };\n%%end";
     let result = validate_text(text);
