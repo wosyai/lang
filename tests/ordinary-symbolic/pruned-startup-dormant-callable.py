@@ -237,6 +237,15 @@ qualified_integer = f"""
         answer
     }};
 """
+qualified_boolean = f"""
+    unit(i8) dormant = fn(input) {{
+        if (n.negative(input)) {{
+            core.require(input < 0, {report(196, "LOST-IDENTITY")});
+            core.require(input < -3, {report(195, "NEGATIVE", "leaf.json", "input")});
+        }};
+    }};
+"""
+negative_witness = b'{"type":{"kind":"i8"},"value":{"kind":"range","minimum":-3,"maximum":-1}}\n'
 with tempfile.TemporaryDirectory(prefix="dev3-pruned-scalar-provider-") as path:
     root = Path(path)
     src = root / "src"
@@ -250,6 +259,8 @@ with tempfile.TemporaryDirectory(prefix="dev3-pruned-scalar-provider-") as path:
         for consumer, declaration, receipt in (
             (qualified_float, "f64(f64) mirror = fn(value) { -value };", (195, b"FLOAT", {})),
             (qualified_integer, "i8(i8) identity = fn(value) { value };", (195, b"INTEGER", {"leaf.json": leaf})),
+            (qualified_boolean, "bool(i8) negative = fn(value) { if (value < 0) { true } else { false } };",
+             (195, b"NEGATIVE", {"leaf.json": negative_witness})),
         ):
             (src / "aux.w").write_text(f"%%start\n{declaration}\n{provider}\n%%end")
             for clauses, startup in (

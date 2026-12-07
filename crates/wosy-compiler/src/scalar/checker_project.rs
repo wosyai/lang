@@ -1652,9 +1652,9 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
             let mut spent = 0;
             plan_finite_projected_history(project, calls, target, &mut closed_units, &mut spent, None)
                 .ok_or(ProjectCheck::Unsupported)?;
-            active |= collect_complete_unit_history::<ENTRY_EVIDENCE>(
+            active |= collect_complete_finite_history::<ENTRY_EVIDENCE>(
                 project, calls, completed_visits.unwrap_or(&[]), target, spent,
-                failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?, None,
+                failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?, None, false, false,
             )?;
             continue;
         }
@@ -1734,19 +1734,47 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
             continue;
         }
         #[cfg(feature = "internal-checker")]
+        if COLLECT && !Proof::ENABLED
+            && failures.as_ref().is_some_and(|effects| effects.contextual_proofs.entries.is_empty())
+        {
+            let target = (ordinal, item);
+            let mut spent = 0;
+            if body.structure.checker_direct_targets.values().any(|&(namespace, _)| namespace != ordinal)
+                && closed_independent_integer_graph(project, calls, target, body, &mut spent).is_some()
+            {
+                // Use the same authenticated return partitions for exhaustive
+                // publication and the bounded authored search.
+                active |= collect_complete_finite_history::<ENTRY_EVIDENCE>(
+                    project, calls, completed_visits.unwrap_or(&[]), target, spent,
+                    failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?, None, true, true,
+                )?;
+                continue;
+            }
+        }
+        #[cfg(feature = "internal-checker")]
         if COLLECT && !Proof::ENABLED && body.checker_returns_unit()
             && failures.as_ref().is_some_and(|effects| effects.contextual_proofs.entries.is_empty())
         {
             let target = (ordinal,item);
             let callbacks = prepared.callable_value_graph();
+            let mut spent = 0;
+            if body.structure.checker_direct_targets.values().any(|&(namespace, _)| namespace != ordinal)
+                && closed_pruned_projected_unit_guard(project, calls, target, body, &mut spent)
+            {
+                active |= collect_complete_finite_history::<ENTRY_EVIDENCE>(
+                    project,calls,completed_visits.unwrap_or(&[]),target,spent,
+                    failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?,None,false,true,
+                )?;
+                continue;
+            }
             if (callbacks.is_some() || completed_visits.is_some())
                 && has_projected_unit_history_edge(calls,target,callbacks,completed_visits.is_some())
             {
                 let mut spent = 0;
                 if plan_finite_projected_history(project,calls,target,&mut closed_units,&mut spent,callbacks).is_some() {
-                    let observed = collect_complete_unit_history::<ENTRY_EVIDENCE>(
+                    let observed = collect_complete_finite_history::<ENTRY_EVIDENCE>(
                         project,calls,completed_visits.unwrap_or(&[]),target,spent,
-                        failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?,callbacks,
+                        failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?,callbacks,false,false,
                     )?;
                     active |= observed;
                     continue;
@@ -16834,6 +16862,7 @@ fn pruned_startup_independent_frame(
     project: &ScalarProject, calls: &ProjectCallSiteResults, root: PreparedCallable, body: &FunctionCallSites,
 ) -> bool {
     closed_independent_integer_leaf(body) || closed_independent_boolean_root(body)
+        || closed_pruned_projected_unit_guard(project, calls, root, body, &mut 0)
         || closed_independent_boolean_unit(body) || closed_conditional_scalar_unit(body)
         || closed_scoped_contextual_boolean_frame(body) || closed_scoped_contextual_integer_counter(body)
         || closed_independent_integer_graph(project, calls, root, body, &mut 0).is_some()
@@ -18051,6 +18080,24 @@ fn closed_independent_integer_graph(
     Some(())
 }
 
+/// Qualified Boolean predicate bodies may be entered without a stored
+/// namespace frame only through the already authenticated finite typed plan.
+#[cfg(feature = "internal-checker")]
+fn closed_pruned_projected_unit_guard(
+    project: &ScalarProject, calls: &ProjectCallSiteResults, root: PreparedCallable,
+    body: &FunctionCallSites, work: &mut usize,
+) -> bool {
+    if !closed_projected_unit_guard_root(body) { return false; }
+    let mut frames = HashSet::new();
+    plan_finite_projected_history(project, calls, root, &mut frames, work, None).is_some()
+        && frames.into_iter().all(|(namespace, item)| {
+            calls.function_body(namespace, item, None).is_some_and(|frame|
+                frame.structure.module_storage_uses.is_empty() &&
+                (namespace == root.0 || (frame.checker_pure_calling_frame()
+                    && closed_independent_boolean_root(frame))))
+        })
+}
+
 #[cfg(feature = "internal-checker")]
 fn completed_history_namespace(project: &ScalarProject, caller: usize, provider: usize, visits: &[InitializationVisit]) -> bool {
     let (Some(caller_module), Some(provider_module)) = (project.modules.get(caller), project.modules.get(provider))
@@ -18213,10 +18260,10 @@ fn has_projected_unit_history_edge(
 }
 
 #[cfg(feature = "internal-checker")]
-fn collect_complete_unit_history<const ENTRY_EVIDENCE: bool>(
+fn collect_complete_finite_history<const ENTRY_EVIDENCE: bool>(
     project: &ScalarProject, calls: &ProjectCallSiteResults, visits: &[InitializationVisit],
     target: PreparedCallable, spent: usize, effects: &mut OrderedFailures,
-    callbacks: Option<&source_call_census::PreparedAuthoredIncoming>,
+    callbacks: Option<&source_call_census::PreparedAuthoredIncoming>, discard_root_scalar: bool, planned_storage_free: bool,
 ) -> Result<bool, ProjectCheck> {
     use super::checker_flow::CallableHistoryCompletion;
     let work = std::cell::Cell::new(spent);
@@ -18236,7 +18283,7 @@ fn collect_complete_unit_history<const ENTRY_EVIDENCE: bool>(
     };
     let graph = ClosedAuthoredHistories { project, calls, visits, work: &work, observed: &nested_active, record: &record, callbacks };
     let CallableHistoryCompletion::Exhausted(active) =
-        graph.visit_unit(target).ok_or(ProjectCheck::Unsupported)?
+        graph.visit_with_qualified_scalars(target, discard_root_scalar, planned_storage_free).ok_or(ProjectCheck::Unsupported)?
     else { return Err(ProjectCheck::Unsupported); };
     Ok(active || nested_active.get())
 }
@@ -18859,6 +18906,13 @@ fn collect_unreached_authored_paths(
                 &work, None, false, super::checker_flow::HistoryFrameEffects::ClosedBooleanRoot, None,
                 |failure, steps| record((ordinal, item), failure, &[], steps))
                 .map(|(completion, _)| completion)
+        } else if proof_free_ranks && {
+            let mut planning_work = work.get();
+            let planned = closed_pruned_projected_unit_guard(project, calls, (ordinal, item), body, &mut planning_work);
+            if planned { work.set(planning_work); }
+            planned
+        } {
+            graph.visit_with_qualified_scalars((ordinal, item), false, true)
         } else if let Some(plan) = mixed_guard_plan(project, calls, (ordinal, item), body,
             !independent_entry && actual_visit == Some(&InitializationVisit::Completed))
         {
