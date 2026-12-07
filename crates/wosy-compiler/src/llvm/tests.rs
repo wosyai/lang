@@ -10285,6 +10285,44 @@ enum Data { one(u8); two(u8, u8); }
 }
 
 #[test]
+fn match_projects_all_lanes_into_a_multi_destination_assignment() {
+    let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    let text = "%%start
+enum Pick { before; after; }
+u8(Pick) collect = fn(choice) {
+    u8 count = 2;
+    f64 factor = 1.5;
+    u8 extra = 1;
+    count, factor, extra = match (choice) {
+        before { 4, 1.25 }
+        after { 9, 2.5 }
+    }, 3;
+    if (factor == 2.5) { count + extra } else { 0 }
+};
+Pick choice = Pick::after;
+u8 count = 2;
+f64 factor = 1.5;
+count, factor = match (choice) { before { 4, 1.25 } after { 9, 2.5 } };
+if (count != 9 || factor != 2.5 || collect(choice) != 12) { core.system_panic(); };
+%%end";
+    let parsed = crate::parse_source(source.clone(), text.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let declarations = crate::derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        let project = crate::prepare_scalar_project(
+            vec![(declarations, vec![])], vec![source.clone()],
+            crate::ScalarPreparationInputs { target_layout },
+        ).expect("validate both ordered assignment lanes");
+        let build = analyze_scalar_build(&project);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = emitted.expect("lower startup and local assignments").to_text();
+            assert!(llvm.contains("switch i32"));
+        }
+    }
+}
+
+#[test]
 fn moved_enum_retains_the_active_array_payload_across_calls() {
     let text = "%%start
 enum Data { empty; bytes(u8[]); }

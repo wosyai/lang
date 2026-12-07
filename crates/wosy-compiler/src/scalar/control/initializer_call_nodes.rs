@@ -593,6 +593,12 @@ impl<'a> InitializerFacts<'a> {
         })
     }
 
+    pub(crate) fn checked_match_outputs(&self, expression: &ScalarExpression) -> Option<&'a [ScalarType]> {
+        let ordinal = self.expression(expression).ok()?;
+        self.topology.structure.conditional_output_projections.get(&ordinal)
+            .map(|row| row.types.as_slice())
+    }
+
     pub(crate) fn checked_expression_type(
         &self,
         expression: &ScalarExpression,
@@ -928,6 +934,12 @@ impl<'a> CallableBodyCallNodes<'a> {
     ) -> Option<&'a DirectDestinationIdentity> {
         let ordinal = *self.proof_nodes.places.get(&std::ptr::from_ref(place))?;
         self.proof_nodes.calls?.prepared_direct_destination(ordinal)
+    }
+
+    pub(crate) fn checked_match_outputs(&self, expression: &ScalarExpression) -> Option<&'a [ScalarType]> {
+        let ordinal = self.proof_nodes.expressions.get(&std::ptr::from_ref(expression))?;
+        self.proof_nodes.calls?.structure.conditional_output_projections.get(ordinal)
+            .map(|row| row.types.as_slice())
     }
 
     pub(crate) fn checked_expression_type(

@@ -1377,6 +1377,33 @@ pub(super) fn block_item_type_in_module(
     }
 }
 
+// Assignment receivers constrain each result of the selected match arm,
+// not just the first value. A mixed RHS uses the explicit arm sequence width;
+// a sole RHS can also forward an already typed multi-result call from its arms.
+fn assignment_match_output_context(
+    expression: &ScalarExpression,
+    destinations: &[Option<ScalarType>],
+    start: usize,
+    sole_rhs: bool,
+) -> Option<Vec<ScalarOutput>> {
+    let ScalarExpression::Match { arms, span, .. } = expression else {
+        return None;
+    };
+    let remaining = destinations.get(start..)?;
+    let explicit_width = arms.iter().map(|arm| arm.body.final_output_values.len()).max()?;
+    let width = if sole_rhs && explicit_width == 1 {
+        remaining.len()
+    } else {
+        explicit_width
+    };
+    if width <= 1 {
+        return None;
+    }
+    remaining.get(..width)?.iter()
+        .map(|ty| Some(ScalarOutput { ty: ty.clone()?, span: *span }))
+        .collect()
+}
+
 fn assignment_type_in_module(
     assignment: &ScalarAssignment,
     scope: &mut BTreeMap<String, ScalarType>,
@@ -1423,6 +1450,16 @@ fn assignment_type_in_module(
         .values
         .iter()
         .map(|value| {
+            if let Some(context) = assignment_match_output_context(
+                value, &expected, position, assignment.values.len() == 1,
+            ) {
+                let types = tail_match_types(value, &context, scope, visible_names, folded_names,
+                    TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context,
+                    overloads, inference);
+                position += types.len();
+                return Some(types.into_iter().zip(context).map(|(ty, out)|
+                    ScalarOutput { ty, span: out.span }).collect());
+            }
             let actual = expression_type_in_module_expected(
                 value,
                 expected.get(position).and_then(Option::as_ref),
@@ -8216,6 +8253,16 @@ fn assignment_type(
         .values
         .iter()
         .map(|value| {
+            if let Some(context) = assignment_match_output_context(
+                value, &expected, position, assignment.values.len() == 1,
+            ) {
+                let types = tail_match_types(value, &context, scope, visible_names, folded_names,
+                    TailConditionalTyping::Program(program), diagnostics, unsafe_context,
+                    overloads, inference);
+                position += types.len();
+                return Some(types.into_iter().zip(context).map(|(ty, out)|
+                    ScalarOutput { ty, span: out.span }).collect());
+            }
             let actual = match expected.get(position).and_then(Option::as_ref) {
                 Some(expected) => expression_type_expected(
                     value,

@@ -1496,10 +1496,15 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let calls = self.call_sites;
         match expression {
             ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } => {
-                let output = calls.structure.checked_types.expressions.get(&ordinal);
-                self.match_result(scrutinee, arms, scrutinee_type.as_deref(), span, scope, parent,
-                    output.map(std::slice::from_ref))
-                    .map(|result| result.scalar.unwrap_or(ReferenceValue::Other))
+                let projection = calls.structure.conditional_output_projections.get(&ordinal);
+                let types = projection.map(|row| row.types.as_slice()).or_else(||
+                    calls.structure.checked_types.expressions.get(&ordinal).map(std::slice::from_ref));
+                let result = self.match_result(scrutinee, arms, scrutinee_type.as_deref(), span,
+                    scope, parent, types)?;
+                if projection.is_some() {
+                    self.projected_expression_outputs.insert(ordinal, result.output_points);
+                }
+                Ok(result.scalar.unwrap_or(ReferenceValue::Other))
             }
             ScalarExpression::EnumConstructor { arguments, .. } => {
                 for (index, argument) in arguments.iter().enumerate() {
@@ -7282,6 +7287,14 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             parent,
             edge,
         );
+        if matches!(expression, ScalarExpression::Match { .. })
+            && matches!(edge, OccurrenceEdge::AssignmentRhs { .. } | OccurrenceEdge::AssignmentExpressionRhs(_))
+        {
+            if let Some(types) = self.occurrence_typing.take_tail_conditional_outputs(expression) {
+                assert!(self.structure.conditional_output_projections
+                    .insert(ordinal, ConditionalOutputProjection { types }).is_none());
+            }
+        }
         if matches!(
             expression,
             ScalarExpression::RawAddress { .. } | ScalarExpression::CheckedAddress { .. }
@@ -8458,6 +8471,8 @@ impl StructuralWalker<'_, '_> {
                 for (producer, expression) in evaluations.iter().zip(&assignment.values) {
                     let lanes = match expression {
                         ScalarExpression::Assignment(previous) => previous.targets.len(),
+                        ScalarExpression::Match { .. } => self.structure.conditional_output_projections
+                            .get(&producer.expression).map_or(1, |row| row.types.len()),
                         ScalarExpression::Call { .. } => self.checked_call_signatures.get(&producer.expression)
                             .map(|signature| signature.outputs.outputs.len())
                             .unwrap_or_else(|| {

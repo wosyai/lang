@@ -4325,6 +4325,22 @@ fn emit_assignment<'ctx, 'module>(
         assignment.targets.len(),
         |position| expected.get(position).and_then(Option::as_ref),
         |state, value, expected, remaining| match expected {
+            _ if matches!(value, ScalarExpression::Match { .. }) => {
+                let outputs = state.body_call_nodes.and_then(|nodes| nodes.checked_match_outputs(value))
+                    .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.checked_match_outputs(value)));
+                if let Some(types) = outputs {
+                    let ScalarExpression::Match { span, .. } = value else { unreachable!() };
+                    let span = *span;
+                    let sequence = crate::ScalarOutputSequence { span, outputs: types.iter().cloned()
+                        .map(|ty| crate::scalar::ScalarOutput { ty, span }).collect() };
+                    expression::emit_ordered_match(context, state, value, &sequence, expression::ExpressionPath::Single)
+                } else {
+                    match expected {
+                        Some(ty) => emit_typed_expression(context, state, value, ty),
+                        None => emit_expression(context, state, value),
+                    }
+                }
+            },
             _ if matches!(value, ScalarExpression::Assignment(_)) => {
                 let ScalarExpression::Assignment(assignment) = value else { unreachable!() };
                 emit_assignment(context, state, assignment, remaining)
@@ -4464,6 +4480,22 @@ fn emit_project_assignment<'ctx, 'module>(
         assignment.targets.len(),
         |position| expected.get(position).and_then(|(ty, _)| ty.as_ref()),
         |state, value, expected, remaining| match expected {
+            _ if matches!(value, ScalarExpression::Match { .. }) => {
+                let outputs = state.body_call_nodes.and_then(|nodes| nodes.checked_match_outputs(value))
+                    .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.checked_match_outputs(value)));
+                if let Some(types) = outputs {
+                    let ScalarExpression::Match { span, .. } = value else { unreachable!() };
+                    let span = *span;
+                    let sequence = crate::ScalarOutputSequence { span, outputs: types.iter().cloned()
+                        .map(|ty| crate::scalar::ScalarOutput { ty, span }).collect() };
+                    expression::emit_ordered_match(context, state, value, &sequence, expression::ExpressionPath::Project { module, modules })
+                } else {
+                    match expected {
+                        Some(ty) => emit_project_typed_expression(context, state, value, ty, module, modules),
+                        None => emit_project_expression(context, state, value, module, modules),
+                    }
+                }
+            },
             _ if matches!(value, ScalarExpression::Assignment(_)) => {
                 let ScalarExpression::Assignment(assignment) = value else { unreachable!() };
                 emit_project_assignment(context, state, assignment, module, modules, remaining)
