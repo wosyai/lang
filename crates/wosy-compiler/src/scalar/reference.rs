@@ -1247,6 +1247,14 @@ impl<'a> ReferenceFlowBuilder<'a> {
             ScalarPlace::Index { .. } if aggregate::ordinary_value(inner)
                 && self.exact_guarded_index(place, occurrence, owner, site) == Some(inner.as_ref()) =>
                 Some(owner.clone()),
+            ScalarPlace::Field { .. } if aggregate::ordinary_value(inner)
+                && self.call_sites.structure.checked_types.places.get(&root.ordinal) == Some(&site.ty)
+                && self.call_sites.structure.checked_types.places.get(&occurrence) == Some(inner.as_ref())
+                && matches!(self.proof_place(place, occurrence).as_ref(),
+                    ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. }
+                        if matches!(base.as_ref(), ScalarPlace::Name { .. })
+                            && matches!(&site.ty, ScalarType::Struct(id) if id == &field.structure)) =>
+                Some(owner.clone()),
             _ => None,
         }
     }
@@ -14449,7 +14457,9 @@ fn transfer_reference_facts(
             }
             if let CfgPointKind::Borrow { place, .. } = &point.kind {
                 if let Some(bindings) = cfg.fallible_allocation_bindings {
-                    if bindings.get(&place.binding).is_some_and(|site| site.has_indexed_extent()) {
+                    if bindings.get(&place.binding).is_some_and(|site| site.has_indexed_extent()
+                        || (matches!(&site.ty, ScalarType::Struct(_)) && is_lexical_field_path(&place.projections)))
+                    {
                         require_available_fallible_read(bindings, &state, &place.binding, point, false, &mut errors);
                     }
                 }

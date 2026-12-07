@@ -9996,7 +9996,7 @@ fn guarded_fallible_struct_initializes_the_exact_backing_fields() {
 struct Record { u8 tag; i32 amount; }
 i32() observed = fn {
 	Record held =? { .tag = 241; .amount = 30001; };
-	if (&held == null) { 7 } else { held.amount = 17; core.int_extend<i32>(held.tag) + held.amount }
+	if (&held == null) { 7 } else { *u8 sibling = &held.tag; held.amount = 17; core.int_extend<i32>(*sibling) + held.amount }
 };
 if (observed() != 258) { core.system_panic(); };
 %%end"#;
@@ -10026,6 +10026,7 @@ if (observed() != 258) { core.system_panic(); };
                 && initialize.contains("getelementptr inbounds i8, ptr %allocation, i8 4"), "{body}");
             let (_, present) = body.split_once("store i32 17").expect("store through the original checked backing");
             assert!(!present.contains("@__wosy_core_alloc("), "{body}");
+            assert!(!body.contains("deref_is_null") && !body.contains("deref_null_panic"), "{body}");
             if let Some(output_dir) = std::env::var_os("WOSY_FALLIBLE_TEST_IR_DIR") {
                 let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
                 let path = format!("{target}-{}-struct.ll", if project_route { "project" } else { "standalone" });
@@ -10036,13 +10037,14 @@ if (observed() != 258) { core.system_panic(); };
             ("held.amount", "fallible allocation is not known to be available"),
             ("Record moved = held;\n\tif (&held == null) { 7 } else { moved.amount }", "fallible allocation is not known to be available"),
             ("if (&held == null) { 7 } else { Record moved = held; moved.amount + held.amount }", "read or move of unavailable place"),
-            ("if (&held == null) { 7 } else { *i32 alias = &held.amount; *alias }", "fallible allocation access is not a supported whole Copy overwrite or direct guarded read"),
+            ("*i32 alias = &held.amount;\n\tif (&held == null) { 7 } else { *alias }", "fallible allocation is not known to be available"),
+            ("if (&held == null) { 7 } else { *i32 alias = &held.amount; held.amount = 1; *alias }", "read or move of unavailable place"),
             ("held.amount = 1;\n\tif (&held == null) { 7 } else { held.amount }", "fallible allocation is not known to be available"),
             ("if (&held == null) { held.amount = 1; 7 } else { held.amount }", "fallible allocation is not known to be available"),
             ("if (&held == null) { 7 } else { Record moved = held; held.amount = 1; moved.amount }", "fallible allocation is not known to be available"),
         ] {
             let rejected = text.replace(
-                "if (&held == null) { 7 } else { held.amount = 17; core.int_extend<i32>(held.tag) + held.amount }",
+                "if (&held == null) { 7 } else { *u8 sibling = &held.tag; held.amount = 17; core.int_extend<i32>(*sibling) + held.amount }",
                 replacement,
             );
             let parsed = parse_source(source.clone(), rejected, &[]);
