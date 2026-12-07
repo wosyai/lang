@@ -692,3 +692,55 @@ source = "../bit-field-cast-reject.w"
 command = ["wosy", "build", "app"]
 exit = 1
 stderr_contains = ["a packed bit cast requires the exact unsigned backing type"]
+
+[[steps]]
+source = "../core-store.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../core-store.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../core-store.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../core-store-generic-record.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../core-store-generic-record.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../core-store-generic-record.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../core-store-mismatch.w"
+command = ["wosy", "build", "app"]
+exit = 1
+
+[[assert]]
+source = "../core-store-mismatch.w"
+command = ["wosy", "build", "app"]
+exit = 1
+stderr_contains = ["expression type does not match expected type"]
+
+[[steps]]
+source = "../core-store-unsafe-reject.w"
+command = ["wosy", "build", "app"]
+exit = 1
+
+[[assert]]
+source = "../core-store-unsafe-reject.w"
+command = ["wosy", "build", "app"]
+exit = 1
+stderr_contains = ["core.store requires an unsafe block"]

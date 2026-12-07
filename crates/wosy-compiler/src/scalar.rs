@@ -430,6 +430,7 @@ pub enum CoreOperationId {
     FloatRoundNearest,
     SizeOf,
     AlignOf,
+    Store,
 }
 
 impl CoreOperationId {
@@ -474,6 +475,7 @@ impl CoreOperationId {
             "bitcast" => Self::Bitcast,
             "offset" => Self::Offset,
             "load" => Self::Load,
+            "store" => Self::Store,
             "pointer_cast" => Self::PointerCast,
             "add_wrapping" => Self::AddWrapping,
             "sub_wrapping" => Self::SubWrapping,

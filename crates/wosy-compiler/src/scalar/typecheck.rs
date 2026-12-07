@@ -3427,7 +3427,7 @@ fn type_core_raw_memory_in_module(
         return ScalarType::Error;
     }
     let pointee = &type_arguments[0].ty;
-    if operation == "load"
+    if matches!(operation, "load" | "store")
         && matches!(
             pointee,
             ScalarType::Unit | ScalarType::Callable { .. } | ScalarType::Error
@@ -3436,7 +3436,7 @@ fn type_core_raw_memory_in_module(
         diagnostics.push(module_diagnostic(
             module,
             "B0003",
-            "core.load has an invalid pointee type",
+            &format!("core.{operation} has an invalid pointee type"),
             type_arguments[0].span,
         ));
         return ScalarType::Error;
@@ -3457,6 +3457,11 @@ fn type_core_raw_memory_in_module(
             "core.load requires one pointer",
             span,
         ));
+        return ScalarType::Error;
+    }
+    if operation == "store" && arguments.len() != 2 {
+        diagnostics.push(module_diagnostic(module,
+            "B0004", "core.store requires one pointer and one value", span));
         return ScalarType::Error;
     }
     let pointer = expression_type_in_module(
@@ -3496,45 +3501,33 @@ fn type_core_raw_memory_in_module(
             }
         }
     }
-    let count = if operation == "offset" {
-        let count = expression_type_in_module_expected(
-            &arguments[1],
-            Some(&ScalarType::I64),
-            scope,
-            visible_names,
-            folded_names,
-            module,
-            modules,
-            diagnostics,
-            unsafe_context,
-            overloads,
-            inference,
+    let expected_operand = match operation {
+        "offset" => Some(&ScalarType::I64),
+        "store" => Some(pointee),
+        _ => None,
+    };
+    let operand = expected_operand.map(|expected| {
+        let operand = expression_type_in_module_expected(
+            &arguments[1], Some(expected), scope, visible_names, folded_names, module, modules,
+            diagnostics, unsafe_context, overloads, inference,
         );
-        expect_module_type(
-            module,
-            &ScalarType::I64,
-            &count,
-            expression_span(&arguments[1]),
-            diagnostics,
-        );
-        if is_error_type(&count) {
+        expect_module_type(module, expected, &operand, expression_span(&arguments[1]), diagnostics);
+        if is_error_type(&operand) || !scalar_type_equal(&operand, expected) {
             valid = false;
         }
-        Some(count)
-    } else {
-        None
-    };
+        operand
+    });
     if !valid || is_error_type(&pointer) || is_error_type(pointee) {
         return ScalarType::Error;
     }
-    let result = if operation == "offset" {
-        ScalarType::RawPointer(Box::new(pointee.clone()))
-    } else {
-        pointee.clone()
+    let result = match operation {
+        "offset" => ScalarType::RawPointer(Box::new(pointee.clone())),
+        "store" => ScalarType::Unit,
+        _ => pointee.clone(),
     };
     if diagnostics.len() == diagnostics_before_call {
-        let parameters = match count {
-            Some(count) => vec![pointer, count],
+        let parameters = match operand {
+            Some(operand) => vec![pointer, operand],
             None => vec![pointer],
         };
         inference.record_core_call_signature(expression, parameters, &result, span);
@@ -3576,7 +3569,7 @@ fn type_core_raw_memory(
         return ScalarType::Error;
     }
     let pointee = &type_arguments[0].ty;
-    if operation == "load"
+    if matches!(operation, "load" | "store")
         && matches!(
             pointee,
             ScalarType::Unit | ScalarType::Callable { .. } | ScalarType::Error
@@ -3585,7 +3578,7 @@ fn type_core_raw_memory(
         diagnostics.push(diagnostic(
             program,
             "B0003",
-            "core.load has an invalid pointee type",
+            &format!("core.{operation} has an invalid pointee type"),
             type_arguments[0].span,
         ));
         return ScalarType::Error;
@@ -3606,6 +3599,11 @@ fn type_core_raw_memory(
             "core.load requires one pointer",
             span,
         ));
+        return ScalarType::Error;
+    }
+    if operation == "store" && arguments.len() != 2 {
+        diagnostics.push(diagnostic(program,
+            "B0004", "core.store requires one pointer and one value", span));
         return ScalarType::Error;
     }
     let pointer = expression_type(
@@ -3644,44 +3642,33 @@ fn type_core_raw_memory(
             }
         }
     }
-    let count = if operation == "offset" {
-        let count = expression_type_expected(
-            &arguments[1],
-            &ScalarType::I64,
-            scope,
-            visible_names,
-            folded_names,
-            program,
-            diagnostics,
-            unsafe_context,
-            overloads,
-            inference,
+    let expected_operand = match operation {
+        "offset" => Some(&ScalarType::I64),
+        "store" => Some(pointee),
+        _ => None,
+    };
+    let operand = expected_operand.map(|expected| {
+        let operand = expression_type_expected(
+            &arguments[1], expected, scope, visible_names, folded_names, program,
+            diagnostics, unsafe_context, overloads, inference,
         );
-        expect_type(
-            program,
-            &ScalarType::I64,
-            &count,
-            expression_span(&arguments[1]),
-            diagnostics,
-        );
-        if is_error_type(&count) {
+        expect_type(program, expected, &operand, expression_span(&arguments[1]), diagnostics);
+        if is_error_type(&operand) || !scalar_type_equal(&operand, expected) {
             valid = false;
         }
-        Some(count)
-    } else {
-        None
-    };
+        operand
+    });
     if !valid || is_error_type(&pointer) || is_error_type(pointee) {
         return ScalarType::Error;
     }
-    let result = if operation == "offset" {
-        ScalarType::RawPointer(Box::new(pointee.clone()))
-    } else {
-        pointee.clone()
+    let result = match operation {
+        "offset" => ScalarType::RawPointer(Box::new(pointee.clone())),
+        "store" => ScalarType::Unit,
+        _ => pointee.clone(),
     };
     if diagnostics.len() == diagnostics_before_call {
-        let parameters = match count {
-            Some(count) => vec![pointer, count],
+        let parameters = match operand {
+            Some(operand) => vec![pointer, operand],
             None => vec![pointer],
         };
         inference.record_core_call_signature(expression, parameters, &result, span);
@@ -5003,7 +4990,7 @@ fn check_expression_type_in_module(
                     inference,
                 );
             }
-            if receiver.as_deref() == Some("core") && matches!(name.as_str(), "offset" | "load") {
+            if receiver.as_deref() == Some("core") && matches!(name.as_str(), "offset" | "load" | "store") {
                 return type_core_raw_memory_in_module(
                     expression,
                     name,
@@ -10062,7 +10049,7 @@ fn check_expression_type(
                     inference,
                 );
             }
-            if receiver.as_deref() == Some("core") && matches!(name.as_str(), "offset" | "load") {
+            if receiver.as_deref() == Some("core") && matches!(name.as_str(), "offset" | "load" | "store") {
                 return type_core_raw_memory(
                     expression,
                     name,

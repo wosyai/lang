@@ -360,6 +360,9 @@ pub(super) fn emit_expression<'ctx, 'module>(
             if receiver == Some("core") && name == "offset" {
                 return emit_core_offset(context, state, type_arguments, arguments);
             }
+            if receiver == Some("core") && name == "store" {
+                return emit_core_store(context, state, type_arguments, arguments, ExpressionPath::Single);
+            }
             if receiver == Some("core") && name == "load" {
                 return emit_core_load(context, state, type_arguments, arguments);
             }
@@ -798,6 +801,9 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
                     modules,
                 );
             }
+            if receiver == Some("core") && name == "store" {
+                return emit_core_store(context, state, type_arguments, arguments, ExpressionPath::Project { module, modules });
+            }
             if receiver == Some("core") && name == "load" {
                 return emit_core_load_project(
                     context,
@@ -971,6 +977,7 @@ fn initializer_core_name(operation: CoreOperationId) -> &'static str {
         Bitcast => "bitcast",
         Offset => "offset",
         Load => "load",
+        Store => "store",
         PointerCast => "pointer_cast",
         AddWrapping => "add_wrapping",
         SubWrapping => "sub_wrapping",
@@ -2164,6 +2171,35 @@ fn emit_core_offset_values<'ctx, 'module>(
     }
     .map_err(builder_error)?;
     Ok(EmitValue::Basic(advanced.into()))
+}
+
+fn emit_core_store<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    type_arguments: &[crate::scalar::ScalarTypeArgument],
+    arguments: &[ScalarExpression],
+    path: ExpressionPath<'_>,
+) -> Result<EmitValue<'ctx>, String> {
+    let [type_argument] = type_arguments else {
+        return Err("checked core.store lost its pointee type".into());
+    };
+    let [pointer, value] = arguments else {
+        return Err("checked core.store lost its pointer or value".into());
+    };
+    let ty = match state.generic_substitutions {
+        Some(types) => crate::scalar::substitute_type(&type_argument.ty, types),
+        None => type_argument.ty.clone(),
+    };
+    let pointer = take_basic(path.emit(context, state, pointer)?)?.into_pointer_value();
+    let value = match path {
+        ExpressionPath::Single => emit_typed_expression(context, state, value, &ty)?,
+        ExpressionPath::Project { module, modules } =>
+            emit_project_typed_expression(context, state, value, &ty, module, modules)?,
+    };
+    // A raw store uses the author's address directly. Ordinary value typing
+    // and move transport are unchanged; no checked-place guard is inserted.
+    store_value(context, state, pointer, &ty, value)?;
+    Ok(EmitValue::Unit)
 }
 
 fn emit_core_load<'ctx, 'module>(
