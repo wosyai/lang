@@ -43,7 +43,7 @@ fn fixture(
             text.push_str(&format!("&?record.field_{peer}; "));
         }
         text.push_str(&format!(
-            "}}; record.field_{peer} }};\nbool() mode = fn {{ Mode.ready == Mode.ready }};\n%%end"
+            "}}; record.field_{peer} }};\nbool() mode_ready = fn {{ Mode.ready == Mode.ready }};\n%%end"
         ));
         let parsed = parse_source(module_source(ordinal), text.clone(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -349,7 +349,7 @@ fn project_places_keep_current_ordinal_and_first_complete_import_source_distinct
         for before in 0..tag {
             text.push_str(&format!("before_{before}; "));
         }
-        text.push_str("ready; }\nbool() mode = fn { Mode.ready == Mode.ready };\n%%end");
+        text.push_str("ready; }\nbool() mode_ready = fn { Mode.ready == Mode.ready };\n%%end");
         let parsed = parse_source(source, text, &[]);
         assert!(parsed.diagnostics.is_empty());
         let result = derive_scalar_program(&parsed.result);

@@ -2774,11 +2774,22 @@ fn typecheck_scalar_project_with_occurrences(
                 validate_module_type(&module.source, &field.ty, field.name_span, &mut diagnostics);
             }
         }
+        let mut declarations = BTreeMap::new();
+        let mut declaration_names = BTreeSet::new();
+        let mut folded_declarations = BTreeMap::new();
+        let mut nominal_names = BTreeSet::new();
         for declaration in module.enums {
+            validate_identifier_style(module.source, &declaration.name, declaration.name_span, &mut diagnostics);
+            if !declare_module_name(module, &declaration.name, declaration.span, &mut nominal_names,
+                &mut folded_declarations, &mut diagnostics) {
+                continue;
+            }
             let mut names = BTreeSet::new();
+            let mut folded = BTreeMap::new();
             for variant in &declaration.variants {
-                if !names.insert(&variant.name) {
-                    diagnostics.push(module_diagnostic(module, "B0002", "duplicate enum variant declaration", variant.name_span));
+                validate_identifier_style(module.source, &variant.name, variant.name_span, &mut diagnostics);
+                if !declare_module_name(module, &variant.name, variant.name_span, &mut names,
+                    &mut folded, &mut diagnostics) {
                     continue;
                 }
                 for ty in &variant.payload {
@@ -2786,9 +2797,6 @@ fn typecheck_scalar_project_with_occurrences(
                 }
             }
         }
-        let mut declarations = BTreeMap::new();
-        let mut declaration_names = BTreeSet::new();
-        let mut folded_declarations = BTreeMap::new();
         for item in items {
             let (name, span, ty) = match item {
                 ScalarItem::Namespace(namespace) => {

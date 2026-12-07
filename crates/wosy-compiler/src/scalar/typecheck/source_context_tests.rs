@@ -120,7 +120,7 @@ fn standalone_place_entry_borrows_actual_declarations_and_resolves_fields_withou
                     }
                     text.push_str("}; record.value };\n");
                 }
-                text.push_str("bool() mode = fn { Mode.ready == Mode.ready };\nu32(i32) bits = fn(value) { core.bitcast<u32>(value) };\n%%end");
+                text.push_str("bool() mode_ready = fn { Mode.ready == Mode.ready };\nu32(i32) bits = fn(value) { core.bitcast<u32>(value) };\n%%end");
                 let parsed = parse_source(source(), text.clone(), &[]);
                 assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
                 let public = layout::observations::Scope::new();

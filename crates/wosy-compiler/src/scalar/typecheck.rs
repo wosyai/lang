@@ -7182,12 +7182,15 @@ pub(super) fn validate(
         }
     }
     for declaration in program.enums {
+        validate_program_identifier_style(program, &declaration.name, declaration.name_span, &mut diagnostics);
         if !declare_program_name(program, &declaration.name, declaration.span, &mut struct_names,
             &mut folded_declarations, &mut diagnostics) { continue; }
         let mut names = BTreeSet::new();
+        let mut folded = BTreeMap::new();
         for variant in &declaration.variants {
-            if !names.insert(&variant.name) {
-                diagnostics.push(diagnostic(program, "B0002", "duplicate enum variant declaration", variant.name_span));
+            validate_program_identifier_style(program, &variant.name, variant.name_span, &mut diagnostics);
+            if !declare_program_name(program, &variant.name, variant.name_span, &mut names,
+                &mut folded, &mut diagnostics) {
                 continue;
             }
             for ty in &variant.payload {

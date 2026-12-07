@@ -10354,3 +10354,21 @@ fn match_reports_missing_cases_and_distinct_output_positions() {
         assert!(error.diagnostics.iter().any(|entry| entry.message.contains(expected)), "{:?}", error.diagnostics);
     }
 }
+
+#[test]
+fn enum_and_variant_names_obey_case_folding_in_their_own_namespaces() {
+    let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    for text in [
+        "%%start\nenum State { idle; }\nu8() state = fn { 0 };\n%%end",
+        "%%start\nenum State { idle; IDLE; }\n%%end",
+    ] {
+        let parsed = parse_source(source.clone(), text.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        declarations.clear_enum_development_gate_for_internal_test();
+        let result = prepare_scalar_project(vec![(declarations, Vec::new())], vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 });
+        let error = result.err().expect("reject ASCII equivalent names in the same namespace");
+        assert!(error.diagnostics.iter().any(|entry| entry.code == "B0008"), "{:?}", error.diagnostics);
+    }
+}
