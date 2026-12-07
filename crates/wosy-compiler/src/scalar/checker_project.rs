@@ -7865,7 +7865,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                                 Self::exact_boolean_narrow_body_has_supported_shape(completed.body)
                                     || closed_startup_bool_chain_frame(completed.body, completed.source),
                             ExactCallEffect::Scalar { binding: Some(_), ty, .. }
-                            | ExactCallEffect::TailInteger { ty, .. } if is_integer_type(ty) =>
+                            | ExactCallEffect::TailInteger { ty, .. }
+                            | ExactCallEffect::AssignmentScalar { ty, .. } if is_integer_type(ty) =>
                                 self.exact_integer_narrow_shape(completed.body, ty, collection.is_some()),
                             _ => false,
                         };
@@ -8676,7 +8677,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     && closed_startup_scalar_history(body)
                     || (is_integer_type(expected) && caller == &owner.source
                         && (closed_startup_integer_chain_frame(body, &owner.source)
-                            || (Observer::EXACT_INTEGER_LOCAL_WRITES && closed_startup_integer_local_write_frame(body))))
+                            || (Observer::EXACT_INTEGER_LOCAL_WRITES && closed_startup_integer_local_write_frame(body, Some(&owner.source)))))
                     || (is_integer_type(expected)
                         && closed_pure_integer_chain_frame(body, &owner.source))
                     || (module_bool_initializer && *expected == ScalarType::Bool && caller == &owner.source
@@ -16294,7 +16295,7 @@ fn plan_closed_authored_roots(
         for &(module,item) in &ordered {
             if module != root_module || owner.may_enter_independently((module,item)) { continue; }
             let body = calls.function_body(module,item,None).ok_or(ProjectCheck::Unsupported)?;
-            if !closed_startup_scalar_history(body) && !closed_startup_integer_local_write_frame(body) { continue; }
+            if !closed_startup_scalar_history(body) && !closed_startup_integer_local_write_frame(body, Some(root)) { continue; }
             let Some(ScalarItem::Function(function)) = project.modules[module].items.get(item) else { return Err(ProjectCheck::Unsupported); };
             candidates.push((item,function.name_span));
         }
@@ -16493,7 +16494,7 @@ fn plan_closed_authored_roots(
                     || closed_scoped_contextual_boolean_frame(body)
                     || closed_scoped_contextual_integer_counter(body)
                     || closed_conditional_scalar_unit(body)
-                    || (symbolic_initialized && closed_startup_integer_local_write_frame(body))
+                    || (symbolic_initialized && closed_startup_integer_local_write_frame(body, Some(&source.source)))
                     || (!owner.may_enter_independently((module, item))
                         && (closed_startup_scalar_history(body)
                             || closed_startup_integer_chain_frame(body, &source.source)))
@@ -16813,15 +16814,16 @@ fn closed_startup_scalar_history(body: &FunctionCallSites) -> bool {
 /// Authenticate shape only. The live exact cursor still checks each
 /// resolved edge, concrete typed entry, visited path, and returned value.
 #[cfg(feature = "internal-checker")]
-fn closed_startup_integer_local_write_frame(body: &FunctionCallSites) -> bool {
+fn closed_startup_integer_local_write_frame(body: &FunctionCallSites, owner: Option<&SourceIdentity>) -> bool {
     let structure = &body.structure;
     let Some(formals) = body.boundary.checker_parameter_bindings.as_deref() else { return false; };
     body.contextual_formal().is_none() && !body.assignments.is_empty()
         && body.boundary.parameters.iter().all(|p| is_integer_type(&p.ty))
         && matches!(body.boundary.results.as_slice(), [output] if is_integer_type(&output.ty))
         && structure.module_storage_uses.is_empty() && body.callable_escapes.is_empty()
-        && body.arms.is_empty() && body.call_occurrences.is_empty() && body.allocation_length_calls.is_empty()
-        && structure.checker_direct_targets.is_empty() && !structure.has_ordinary_contextual_places()
+        && body.arms.is_empty() && body.allocation_length_calls.is_empty()
+        && owner.map_or_else(|| body.call_occurrences.is_empty() && structure.checker_direct_targets.is_empty(),
+            |source| closed_lexical_assignment_call_sites(body, source)) && !structure.has_ordinary_contextual_places()
         && structure.checker_ordinary_directive_calls.is_empty() && structure.checker_selected_snapshots.is_empty()
         && structure.blocks.iter().all(|block| !block.unsafe_context)
         && !structure.checker_has_bool_contextual_declaration && !structure.checker_has_nonsimple_directive
@@ -16829,6 +16831,27 @@ fn closed_startup_integer_local_write_frame(body: &FunctionCallSites) -> bool {
         && body.assignments.keys().all(|&(block, item)| {
             super::checker_flow::exact_lexical_scalar_assignment_members(body, super::control::BlockPosition { block, item })
                 .is_some_and(|members| members.iter().all(|(binding, _, _, _)| !formals.contains(binding)))
+        })
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_lexical_assignment_call_sites(body: &FunctionCallSites, owner: &SourceIdentity) -> bool {
+    let mut assignment_sources = std::collections::HashSet::new();
+    for &(block, item) in body.assignments.keys() {
+        let Some(members) = super::checker_flow::exact_lexical_scalar_assignment_members(
+            body, super::control::BlockPosition { block, item },
+        ) else { return false; };
+        for (_, ty, expression, _) in members {
+            if is_integer_type(ty) { assignment_sources.insert(expression); }
+        }
+    }
+    body.call_occurrences.len() == body.structure.checker_direct_targets.len()
+        && body.call_occurrences.iter().all(|site| {
+            assignment_sources.contains(&site.ordinal) && body.structure.checker_direct_targets.contains_key(&site.ordinal)
+                && matches!(body.resolved_call_site(site.ordinal).map(|resolved| &resolved.target),
+                    Some(ResolvedCallTarget::ModuleCallable {
+                        source, concrete: ConcreteCallSelection::Declaration, ..
+                    }) if source == owner)
         })
 }
 
@@ -17711,7 +17734,12 @@ fn closed_local_startup_scalar_edge(
     // typed frame-local bindings, not to formals or shared places.
     let local_integer_continuation = || exact_local_writes
         && closed_startup_integer_chain_frame(parent, source)
-        && closed_startup_integer_local_write_frame(child);
+        && closed_startup_integer_local_write_frame(child, Some(source));
+    if let ExactCallEffect::AssignmentScalar { ty, .. } = effect {
+        return exact_local_writes && is_integer_type(ty) && closed_startup_integer_local_write_frame(parent, Some(source))
+            && (closed_startup_scalar_history(child) || closed_startup_integer_chain_frame(child, source)
+                || closed_startup_integer_local_write_frame(child, Some(source)));
+    }
     if let ExactCallEffect::TailInteger { ty, .. } = effect {
         // A direct tail result and a bound result use the same original
         // typed child frame. Neither form can skip the child's lexical writes
@@ -17844,7 +17872,7 @@ pub(super) fn closed_projected_integer_narrow_body(body: &FunctionCallSites) -> 
 
 #[cfg(feature = "internal-checker")]
 pub(super) fn closed_projected_integer_local_write_body(body: &FunctionCallSites) -> bool {
-    closed_startup_integer_local_write_frame(body)
+    closed_startup_integer_local_write_frame(body, None)
         && body.boundary.parameters.len() == 1 && body.structure.checker_directives.is_empty()
         && body.assignments.keys().all(|&(block, item)| {
             super::checker_flow::checked_scalar_assignment(body, super::control::BlockPosition { block, item })

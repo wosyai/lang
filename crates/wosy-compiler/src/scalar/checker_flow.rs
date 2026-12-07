@@ -9447,6 +9447,20 @@ struct ExactLexicalAssignment {
 }
 
 #[cfg(feature = "internal-checker")]
+enum ExactAssignmentProgress<'a> {
+    Done,
+    ValueArm(BlockOrdinal),
+    Call { occurrence: OccurrenceOrdinal, ty: &'a ScalarType },
+}
+
+#[cfg(feature = "internal-checker")]
+struct ExactAssignmentCall {
+    assignment: ExactLexicalAssignment,
+    occurrence: OccurrenceOrdinal,
+    ready: bool,
+}
+
+#[cfg(feature = "internal-checker")]
 struct ExactValueAssignment {
     pending: ExactLexicalAssignment,
     arm: BlockOrdinal,
@@ -10031,6 +10045,8 @@ struct IntegerBlockCursor {
     terminal: Vec<(BlockOrdinal, IntegerInputs, usize)>,
     #[cfg(feature = "internal-checker")]
     guard: Option<OrdinaryGuard>,
+    #[cfg(feature = "internal-checker")]
+    assignment_call: Option<ExactAssignmentCall>,
 }
 
 impl IntegerBlockCursor {
@@ -10038,6 +10054,8 @@ impl IntegerBlockCursor {
         Self { block, next: 0, depth, path, branches: Vec::new(), terminal: Vec::new(),
             #[cfg(feature = "internal-checker")]
             guard: None,
+            #[cfg(feature = "internal-checker")]
+            assignment_call: None,
         }
     }
 }
@@ -10102,10 +10120,29 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
     let IntegerBlockCursor { mut block, mut next, mut depth, mut path, mut branches, mut terminal,
         #[cfg(feature = "internal-checker")]
         mut guard,
+        #[cfg(feature = "internal-checker")]
+        mut assignment_call,
     } =
         std::mem::replace(cursor, IntegerBlockCursor::new(calls.structure.root, 0, IntegerInputs::default()));
     let structure = &calls.structure;
     loop {
+        #[cfg(feature = "internal-checker")]
+        if let Some(completed) = assignment_call.take() {
+            if !SUSPEND_CALL || !completed.ready || !roots.exact_returning_local_writes { return None; }
+            if !path.is_unreachable() {
+                match resume_exact_assignment(calls, roots, completed.assignment, path, block, next, depth, branches, terminal, guard)? {
+                    ExactAssignmentResume::Live(cursor_state) => {
+                        IntegerBlockCursor { block, next, depth, path, branches, terminal, guard, .. } = cursor_state;
+                    }
+                    ExactAssignmentResume::Suspended(cursor_state, effect) => {
+                        *cursor = cursor_state;
+                        return Some(IntegerControl::PendingCall(effect));
+                    }
+                }
+                continue;
+            }
+        }
+
         #[cfg(feature = "internal-checker")]
         if authored_return.discards_closed_float_output() && path.0.iter().any(IntegerRow::has_closed_radix) {
             path = path.close_radix_rows(false, roots.ordinary_local_work.get_or_insert(0))?;
@@ -10294,8 +10331,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     match active.advance(&mut path, roots)? {
                         GuardProgress::Call(call) => {
                             *cursor = IntegerBlockCursor {
-                                block, next: next.checked_sub(1)?, depth, path, branches, terminal, guard,
-                            };
+                                block, next: next.checked_sub(1)?, depth, path, branches, terminal, guard, assignment_call: None };
                             return Some(IntegerControl::PendingCall(ExactCallEffect::Scalar {
                                 call, binding: None, ty: &ScalarType::Bool,
                             }));
@@ -10780,7 +10816,10 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     path = passing;
                 } else if structure.checker_direct_targets.contains_key(&expression) {
                     if roots.park_history_call(expression) || SUSPEND_CALL {
-                        *cursor = IntegerBlockCursor { block, next, depth, path, branches, terminal, #[cfg(feature = "internal-checker")] guard };
+                        *cursor = IntegerBlockCursor { block, next, depth, path, branches, terminal,
+                            #[cfg(feature = "internal-checker")] guard,
+                            #[cfg(feature = "internal-checker")] assignment_call: None,
+                        };
                         return Some(IntegerControl::PendingCall(ExactCallEffect::Unit(expression)));
                     }
                     let handle = handle_call.as_mut()?;
@@ -11010,19 +11049,16 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     write.pending.evaluated.push((axis, value));
                     path.drop_locals(write.scope_depth);
                     roots.truncate(write.scope_depth);
-                    if let Some(arm) = write.pending.advance(calls, roots, &path, SUSPEND_CALL)? {
-                        write.arm = arm;
-                        frame.value_assignment = Some(write);
-                        branches.push(frame);
-                        block = arm;
-                        next = 0;
-                        depth = roots.axes.len();
-                        continue;
+                    match resume_exact_assignment(calls, roots, write.pending, path, frame.block, frame.next,
+                        frame.depth, branches, terminal, guard)? {
+                        ExactAssignmentResume::Live(cursor_state) => {
+                            IntegerBlockCursor { block, next, depth, path, branches, terminal, guard, .. } = cursor_state;
+                        }
+                        ExactAssignmentResume::Suspended(cursor_state, effect) => {
+                            *cursor = cursor_state;
+                            return Some(IntegerControl::PendingCall(effect));
+                        }
                     }
-                    path = write.pending.store(roots, path)?;
-                    block = frame.block;
-                    next = frame.next;
-                    depth = frame.depth;
                     continue;
                 }
                 #[cfg(feature = "internal-checker")]
@@ -11195,7 +11231,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     let [row] = path.0.as_slice() else { return None; };
                     if row.affine.is_some() || row.entry.is_some() { return None; }
                     charge_call_work(roots.ordinary_local_work.get_or_insert(0), 1)?;
-                    *cursor = IntegerBlockCursor { block, next, depth, path, branches, terminal, guard };
+                    *cursor = IntegerBlockCursor { block, next, depth, path, branches, terminal, guard, assignment_call: None };
                     return Some(IntegerControl::PendingCall(ExactCallEffect::TailInteger {
                         call: slot.expression, ty,
                     }));
@@ -11585,18 +11621,16 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     // Stage every output without changing its destinations. A
                     // value arm runs in the original ordered block cursor and
                     // joins this same pending assignment when it emits a value.
-                    let mut pending = ExactLexicalAssignment::new(calls, roots, group, &path)?;
-                    if let Some(arm) = pending.advance(calls, roots, &path, SUSPEND_CALL)? {
-                        let scope_depth = roots.axes.len();
-                        branches.push(IntegerBranchFrame {
-                            block, next, depth, axis: None, keep_arm_rows: false, alternate: None, first: None,
-                            value_assignment: Some(ExactValueAssignment { pending, arm, scope_depth }),
-                        });
-                        block = arm;
-                        next = 0;
-                        depth = scope_depth;
-                    } else {
-                        path = pending.store(roots, path)?;
+                    let pending = ExactLexicalAssignment::new(calls, roots, group, &path)?;
+                    if !SUSPEND_CALL { return None; }
+                    match resume_exact_assignment(calls, roots, pending, path, block, next, depth, branches, terminal, guard)? {
+                        ExactAssignmentResume::Live(cursor_state) => {
+                            IntegerBlockCursor { block, next, depth, path, branches, terminal, guard, .. } = cursor_state;
+                        }
+                        ExactAssignmentResume::Suspended(cursor_state, effect) => {
+                            *cursor = cursor_state;
+                            return Some(IntegerControl::PendingCall(effect));
+                        }
                     }
                     continue;
                 }
@@ -11719,8 +11753,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             None => {
                                 roots.checked_read_resume = Some(CheckedReadResume::Pending { place, read });
                                 *cursor = IntegerBlockCursor {
-                                    block, next: next.checked_sub(1)?, depth, path, branches, terminal, guard,
-                                };
+                                    block, next: next.checked_sub(1)?, depth, path, branches, terminal, guard, assignment_call: None };
                                 return Some(IntegerControl::PendingCall(ExactCallEffect::CheckedArrayRead { place, read }));
                             }
                             _ => return None,
@@ -12004,7 +12037,10 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     #[cfg(not(feature = "internal-checker"))]
                     let ordinary_contextual = false;
                     if roots.park_history_call(origin.call) || (SUSPEND_CALL && suspend_integer && (!contextual || ordinary_contextual)) {
-                        *cursor = IntegerBlockCursor { block, next, depth, path, branches, terminal, #[cfg(feature = "internal-checker")] guard };
+                        *cursor = IntegerBlockCursor { block, next, depth, path, branches, terminal,
+                            #[cfg(feature = "internal-checker")] guard,
+                            #[cfg(feature = "internal-checker")] assignment_call: None,
+                        };
                         return Some(IntegerControl::PendingCall(ExactCallEffect::Scalar {
                             call: origin.call, binding: Some(&origin.binding), ty: &receiver.ty,
                         }));
@@ -12356,8 +12392,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                                 None => {
                                                     roots.checked_read_resume = Some(CheckedReadResume::Pending { place, read });
                                                     *cursor = IntegerBlockCursor {
-                                                        block, next: next.checked_sub(1)?, depth, path, branches, terminal, guard,
-                                                    };
+                                                        block, next: next.checked_sub(1)?, depth, path, branches, terminal, guard, assignment_call: None };
                                                     return Some(IntegerControl::PendingCall(ExactCallEffect::CheckedArrayRead { place, read }));
                                                 }
                                                 _ => return None,
@@ -12414,7 +12449,10 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             }
                             super::reference::CheckerOrdinaryScalarLocalKind::BoolCall(call) => {
                                 if receiver.ty != ScalarType::Bool || !SUSPEND_CALL || !suspend_integer { return None; }
-                                *cursor = IntegerBlockCursor { block, next, depth, path, branches, terminal, #[cfg(feature = "internal-checker")] guard };
+                                *cursor = IntegerBlockCursor { block, next, depth, path, branches, terminal,
+                            #[cfg(feature = "internal-checker")] guard,
+                            #[cfg(feature = "internal-checker")] assignment_call: None,
+                        };
                                 return Some(IntegerControl::PendingCall(ExactCallEffect::Scalar {
                                     call: *call, binding: Some(&origin.binding), ty: &receiver.ty,
                                 }));
@@ -12565,6 +12603,8 @@ pub(super) enum ExactCallEffect<'a> {
     #[cfg(feature = "internal-checker")]
     TailInteger { call: OccurrenceOrdinal, ty: &'a ScalarType },
     #[cfg(feature = "internal-checker")]
+    AssignmentScalar { call: OccurrenceOrdinal, ty: &'a ScalarType },
+    #[cfg(feature = "internal-checker")]
     CheckedArrayRead { place: OccurrenceOrdinal, read: OccurrenceOrdinal },
 }
 
@@ -12573,7 +12613,7 @@ impl ExactCallEffect<'_> {
         match self {
             Self::Unit(call) | Self::Scalar { call, .. } => call,
             #[cfg(feature = "internal-checker")]
-            Self::TailInteger { call, .. } => call,
+            Self::TailInteger { call, .. } | Self::AssignmentScalar { call, .. } => call,
             #[cfg(feature = "internal-checker")]
             Self::CheckedArrayRead { place, .. } => place,
         }
@@ -12584,7 +12624,7 @@ impl ExactCallEffect<'_> {
             Self::Unit(_) => &ScalarType::Unit,
             Self::Scalar { ty, .. } => ty,
             #[cfg(feature = "internal-checker")]
-            Self::TailInteger { ty, .. } => ty,
+            Self::TailInteger { ty, .. } | Self::AssignmentScalar { ty, .. } => ty,
             #[cfg(feature = "internal-checker")]
             Self::CheckedArrayRead { .. } => &ScalarType::Unit,
         }
@@ -13466,6 +13506,26 @@ impl<'a> ExactCallCursor<'a> {
 
     pub(super) fn resume(&mut self, effect: ExactCallEffect<'a>, caller_axis: Option<usize>, result: ActualCallResult) -> Option<()> {
         match (effect, result) {
+            #[cfg(feature = "internal-checker")]
+            (ExactCallEffect::AssignmentScalar { call, ty }, result) => {
+                let pending = self.block.assignment_call.as_mut()?;
+                let (axis, expected_call) = pending.assignment.next()?;
+                if caller_axis.is_some() || pending.ready || pending.occurrence != call || expected_call != call
+                    || self.roots.axes.get(axis)?.1 != ty || !is_integer_type(ty)
+                {
+                    return None;
+                }
+                match result {
+                    ActualCallResult::Integer(value) => {
+                        let (min, max) = super::typecheck::integer_bounds(ty)?;
+                        if value < min || value > max { return None; }
+                        pending.assignment.evaluated.push((axis, Rc::new(IntegerSet::singleton(&value))));
+                    }
+                    ActualCallResult::EmptyScalar => self.block.path = IntegerInputs::default(),
+                    _ => return None,
+                }
+                pending.ready = true;
+            }
             #[cfg(feature = "internal-checker")]
             (ExactCallEffect::CheckedArrayRead { place, read }, result) => {
                 let axis = caller_axis?;
@@ -15175,22 +15235,27 @@ impl ExactLexicalAssignment {
         self.members.get(self.evaluated.len()).copied()
     }
 
-    fn advance(
-        &mut self, calls: &FunctionCallSites, roots: &mut IntegerRoots<'_>, path: &IntegerInputs, suspend: bool,
-    ) -> Option<Option<BlockOrdinal>> {
+    fn advance<'a>(
+        &mut self, calls: &'a FunctionCallSites, roots: &mut IntegerRoots<'_>, path: &IntegerInputs,
+    ) -> Option<ExactAssignmentProgress<'a>> {
         let [row] = path.0.as_slice() else { return None; };
         if roots.axes.len() != self.width || row.affine.is_some() || row.entry.is_some() { return None; }
         while let Some((axis, rhs)) = self.next() {
-            if suspend && matches!(calls.conditionals.get(&rhs), Some(ConditionalRegion::Value { .. })) {
+            if matches!(calls.conditionals.get(&rhs), Some(ConditionalRegion::Value { .. })) {
                 let (arm, condition, chosen) = exact_conditional_value_arm(calls, roots, row, rhs)?;
                 trace_exact_value_arm(calls, roots, condition, chosen)?;
-                return Some(Some(arm));
+                return Some(ExactAssignmentProgress::ValueArm(arm));
             }
             let &(_, ty) = roots.axes.get(axis)?;
+            if calls.structure.checker_direct_targets.contains_key(&rhs) {
+                let expected = calls.structure.checked_types.expressions.get(&rhs)?;
+                if !is_integer_type(expected) || ty != expected { return None; }
+                return Some(ExactAssignmentProgress::Call { occurrence: rhs, ty: expected });
+            }
             let value = exact_returning_local_write_value(calls, roots, row, rhs, ty)?;
             self.evaluated.push((axis, value));
         }
-        Some(None)
+        Some(ExactAssignmentProgress::Done)
     }
 
     fn store(self, roots: &mut IntegerRoots<'_>, mut path: IntegerInputs) -> Option<IntegerInputs> {
@@ -15210,6 +15275,47 @@ impl ExactLexicalAssignment {
             changes[axis] = Some(ParallelScalarSource::Literal(value));
         }
         path.parallel_overwrite(&changes, work)
+    }
+}
+
+#[cfg(feature = "internal-checker")]
+enum ExactAssignmentResume<'a> {
+    Live(IntegerBlockCursor),
+    Suspended(IntegerBlockCursor, ExactCallEffect<'a>),
+}
+
+#[cfg(feature = "internal-checker")]
+fn resume_exact_assignment<'a>(
+    calls: &'a FunctionCallSites, roots: &mut IntegerRoots<'_>, mut assignment: ExactLexicalAssignment, path: IntegerInputs,
+    block: BlockOrdinal, next: usize, depth: usize, mut branches: Vec<IntegerBranchFrame>,
+    terminal: Vec<(BlockOrdinal, IntegerInputs, usize)>, guard: Option<OrdinaryGuard>,
+) -> Option<ExactAssignmentResume<'a>> {
+    if guard.is_some() { return None; }
+    match assignment.advance(calls, roots, &path)? {
+        ExactAssignmentProgress::Done => {
+            let path = assignment.store(roots, path)?;
+            Some(ExactAssignmentResume::Live(IntegerBlockCursor {
+                block, next, depth, path, branches, terminal, guard, assignment_call: None,
+            }))
+        }
+        ExactAssignmentProgress::ValueArm(arm) => {
+            let scope_depth = roots.axes.len();
+            branches.push(IntegerBranchFrame {
+                block, next, depth, axis: None, keep_arm_rows: false, alternate: None, first: None,
+                value_assignment: Some(ExactValueAssignment { pending: assignment, arm, scope_depth }),
+            });
+            Some(ExactAssignmentResume::Live(IntegerBlockCursor {
+                block: arm, next: 0, depth: scope_depth, path, branches, terminal, guard, assignment_call: None,
+            }))
+        }
+        ExactAssignmentProgress::Call { occurrence, ty } => {
+            charge_call_work(roots.ordinary_local_work.get_or_insert(0), 1)?;
+            let cursor = IntegerBlockCursor {
+                block, next, depth, path, branches, terminal, guard,
+                assignment_call: Some(ExactAssignmentCall { assignment, occurrence, ready: false }),
+            };
+            Some(ExactAssignmentResume::Suspended(cursor, ExactCallEffect::AssignmentScalar { call: occurrence, ty }))
+        }
     }
 }
 

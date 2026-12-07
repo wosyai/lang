@@ -182,7 +182,32 @@ parallel_arm_effects = f"""%%start
     core.require(saved != 5, {report(190,"AFTER-PARALLEL")});
 %%end"""
 parallel_arm_narrow = parallel_arm_effects.replace("core.require(false,", "core.narrow(false,", 1)
+parallel_call_assignment = r'''%%start
+    i8(i8) source_value = fn(entry) {
+        core.require(entry != 7, { .stdout = ""; .stderr = "CALL"; .code = 181; .files = []; });
+        entry
+    };
+    i8(i8) revise = fn(entry) {
+        i8 current = 2;
+        i8 previous = 3;
+        current, previous = source_value(entry), current;
+        core.require(current != 7, { .stdout = ""; .stderr = "NEW"; .code = 182; .files = []; });
+        core.require(previous != 2, { .stdout = ""; .stderr = "PRIOR"; .code = 183; .files = []; });
+        current
+    };
+    i8 observed = revise(7);
+    core.require(observed != 7, { .stdout = ""; .stderr = "RETURN"; .code = 184; .files = []; });
+%%end
+'''
+parallel_call_assignment_pruned = parallel_call_assignment.replace("core.require(entry != 7", "core.narrow(entry != 7")
+parallel_call_assignment_ordered = parallel_call_assignment.replace(
+    "current, previous = source_value(entry), current;",
+    "current, previous = source_value(entry), source_value(current);",
+).replace('entry != 7, { .stdout = ""; .stderr = "CALL"', 'false, { .stdout = ""; .stderr = "CALL"')
 cases = (
+    ("ordered-direct-returns-not-replayed", parallel_call_assignment_ordered, (181,b"CALL",{}), (181,b"CALLCALLNEWPRIORRETURN",{})),
+    ("pruned-direct-return-skips-group", parallel_call_assignment_pruned, (181,b"CALL",{}), (181,b"CALL",{})),
+    ("parallel-call-assignment", parallel_call_assignment, (181,b"CALL",{}), (181,b"CALLNEWPRIORRETURN",{})),
     ("ordered-parallel-arms", parallel_arm_effects, (181,b"ARM-FIRST",{}),
         (181,b"ARM-FIRSTARM-SECONDFIRST-DESTSECOND-DESTTHIRD-DESTAFTER-PARALLEL",{})),
     ("narrow-stops-parallel-arms", parallel_arm_narrow, (181,b"ARM-FIRST",{}), (181,b"ARM-FIRST",{})),
