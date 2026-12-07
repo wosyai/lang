@@ -6270,7 +6270,7 @@ pub(super) enum CheckerIntegerCallArgument {
     #[cfg(feature = "internal-checker")]
     RankedSelfDescent,
     #[cfg(feature = "internal-checker")]
-    AffineLexical { source: OccurrenceOrdinal, reflected: bool, offset: BigInt },
+    AffineLexical { source: OccurrenceOrdinal, steps: Box<[(bool, BigInt)]> },
     #[cfg(feature = "internal-checker")]
     ExactBoolean,
 }
@@ -10757,6 +10757,39 @@ impl StructuralWalker<'_, '_> {
         Ok(BindingOutputs { primary, secondary })
     }
 
+    #[cfg(feature = "internal-checker")]
+    fn checked_affine_call_argument(
+        &self, mut site:OccurrenceOrdinal, mut expression:&ScalarExpression, ty:&ScalarType,
+    ) -> Option<CheckerIntegerCallArgument> {
+        use super::checker_flow::concrete_integer_literal;
+        let PlainNameFacts::Prepared(names)=&self.plain_names else{return None;};
+        let mut steps=Vec::new();
+        while let ScalarExpression::Binary{operator,left,right,..}=expression {
+            let parent=OccurrenceParent::Expression(site);
+            let OccurrenceNode::Expression(l)=self.structure.edges.get(&(parent,OccurrenceEdge::BinaryLeft))? else{return None;};
+            let OccurrenceNode::Expression(r)=self.structure.edges.get(&(parent,OccurrenceEdge::BinaryRight))? else{return None;};
+            if [site,*l,*r].iter().any(|at|self.structure.checked_types.expressions.get(at)!=Some(ty)){return None;}
+            let literal=|value:&ScalarExpression| {
+                let n=concrete_integer_literal(value)?;
+                super::typecheck::integer_literal_fits_type(&n,ty).then(||n.into_owned())
+            };
+            let (step,next,next_site)=match (operator,literal(left),literal(right)) {
+                (BinaryOperator::Add,None,Some(k))=>((false,k),left.as_ref(),*l),
+                (BinaryOperator::Add,Some(k),None)=>((false,k),right.as_ref(),*r),
+                (BinaryOperator::Subtract,None,Some(k))=>((false,-k),left.as_ref(),*l),
+                (BinaryOperator::Subtract,Some(k),None)=>((true,k),right.as_ref(),*r),
+                _=>return None,
+            };
+            steps.push(step);
+            expression=next;
+            site=next_site;
+        }
+        if steps.is_empty() || !matches!(expression,ScalarExpression::Name{..})
+            || !matches!(names.get(&site),Some(PlainNameIdentity::Lexical(_))) {return None;}
+        steps.reverse();
+        Some(CheckerIntegerCallArgument::AffineLexical {source:site,steps:steps.into_boxed_slice()})
+    }
+
     #[cfg(any(test, feature = "internal-checker"))]
     fn checker_integer_call_arguments(
         &self,
@@ -10797,19 +10830,7 @@ impl StructuralWalker<'_, '_> {
                     if arguments.len() == 1 && self.structure.checker_integer_call_subtractions.contains_key(argument) =>
                     CheckerIntegerCallArgument::RankedSelfDescent,
                 #[cfg(feature = "internal-checker")]
-                ScalarExpression::Binary { .. } => {
-                    let (op, [left, right]) = self.simple_integer_operation(*argument, expression, false)?;
-                    let (source, reflected, offset) = match (op, left, right) {
-                        (BinaryOperator::Add, (name,None), (_,Some(v)))
-                        | (BinaryOperator::Add, (_,Some(v)), (name,None)) => (name,false,v.into_owned()),
-                        (BinaryOperator::Subtract, (name,None), (_,Some(v))) => (name,false,-v.into_owned()),
-                        (BinaryOperator::Subtract, (_,Some(v)), (name,None)) => (name,true,v.into_owned()),
-                        _ => return None,
-                    };
-                    let PlainNameFacts::Prepared(names) = &self.plain_names else {return None;};
-                    if !matches!(names.get(&source),Some(PlainNameIdentity::Lexical(_))) {return None;}
-                    CheckerIntegerCallArgument::AffineLexical { source, reflected, offset }
-                }
+                ScalarExpression::Binary { .. } => self.checked_affine_call_argument(*argument,expression,parameter)?,
                 _ => return None,
             };
             Some((*argument, origin))

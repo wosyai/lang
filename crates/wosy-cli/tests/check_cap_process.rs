@@ -7563,6 +7563,13 @@ fn independent_derived_import_arguments_keep_the_sources_of_both_derived_values(
             let result=project.run(flags);
             assert_eq!(result.status.code(),Some(1),"{result:?}");
             assert!(String::from_utf8_lossy(&result.stderr).contains("consumer_claim"));
+            let inline_chain=inline.replace("choose(x+1,y-1,z)","choose(10-(9-x),(y-2)+1,z)");
+            fs::write(project.0.join("src/main.w"),&inline_chain).unwrap();
+            assert_terminal(&project.run(flags),0,b"",b"");
+            fs::write(project.0.join("src/main.w"),inline_chain.replace("y >= 2","y >= 1")).unwrap();
+            let result=project.run(flags);
+            assert_eq!(result.status.code(),Some(1),"{result:?}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("consumer_claim"));
             let shared = source.replace("depmod.down(y)", "depmod.down(x)")
                 .replace("wrap = fn(x,y,z)", "wrap = fn(x,z)")
                 .replace("i16(i16,i16,i16) wrap", "i16(i16,i16) wrap")

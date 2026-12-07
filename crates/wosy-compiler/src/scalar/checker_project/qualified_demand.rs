@@ -293,8 +293,8 @@ fn map_import_argument<'arg>(
     Some(match argument {
         CheckerIntegerCallArgument::Literal(v)=>ArgumentSource::Literal(v),
         CheckerIntegerCallArgument::PlainName=>ArgumentSource::Slot(slot(*site)?),
-        CheckerIntegerCallArgument::AffineLexical {source,reflected,offset} =>
-            ArgumentSource::Affine(slot(*source)?,IntegerAffineTransform::unit(*reflected,offset.clone())),
+        CheckerIntegerCallArgument::AffineLexical {source,steps} =>
+            ArgumentSource::Affine(slot(*source)?,steps.iter().map(|(r,k)|IntegerAffineTransform::unit(*r,k.clone())).collect()),
         _=>return None,
     })
 }
@@ -810,9 +810,9 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                     let domain = match argument {
                         CheckerIntegerCallArgument::PlainName | CheckerIntegerCallArgument::AffineLexical {..} => {
                             let (site, transform) = match argument {
-                                CheckerIntegerCallArgument::AffineLexical {source, reflected, offset} => {
+                                CheckerIntegerCallArgument::AffineLexical {source, steps} => {
                                     has_inline_affine = true;
-                                    (*source, Some(IntegerAffineTransform::unit(*reflected, offset.clone())))
+                                    (*source, Some(steps))
                                 }
                                 _ => (*expression, None),
                             };
@@ -827,11 +827,16 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                                         .iter().fold(true, |all, source| add_source(*source) && all) };
                                 if !independent || projected_outputs.contains(input) { correlated_arguments = true; }
                                 let original = formal_domains.get(input).or_else(|| outputs.get(input)).ok_or(ProjectCheck::Unsupported)?;
-                                if let Some(transform) = transform {
+                                if let Some(steps) = transform {
                                     let ty = body.structure.checked_types.expressions.get(expression).ok_or(ProjectCheck::Unsupported)?;
                                     let (min,max) = super::super::typecheck::integer_bounds(ty).ok_or(ProjectCheck::Unsupported)?;
-                                    transform.fits(original,&min,&max).ok_or(ProjectCheck::Unsupported)?;
-                                    Rc::new(transform.apply(original,false))
+                                    let mut values=Rc::clone(original);
+                                    for (reflected,offset) in steps.iter() {
+                                        let transform=IntegerAffineTransform::unit(*reflected,offset.clone());
+                                        transform.fits(&values,&min,&max).ok_or(ProjectCheck::Unsupported)?;
+                                        values=Rc::new(transform.apply(&values,false));
+                                    }
+                                    values
                                 } else { Rc::clone(original) }
                             }
                             _ => return Err(ProjectCheck::Unsupported),
