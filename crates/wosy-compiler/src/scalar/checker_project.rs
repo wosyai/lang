@@ -1301,6 +1301,22 @@ fn check_package_symbolic_roots<const COLLECT: bool, const ENTRY_EVIDENCE: bool,
         let module = &project.modules[ordinal];
         if let Some(selected) = module_roots(ordinal, module)? {
             if !completed {
+                #[cfg(feature = "internal-checker")]
+                if COLLECT && !Proof::ENABLED && visits[ordinal] == InitializationVisit::Started {
+                    let pending = selected.into_iter()
+                        .filter(|&item| !reached.contains(&(ordinal, item)))
+                        .collect::<HashSet<_>>();
+                    if pending.iter().any(|&item| !calls.function_body(ordinal, item, None)
+                        .is_some_and(pruned_startup_independent_frame))
+                    {
+                        return Err(ProjectCheck::Unsupported);
+                    }
+                    had_obligations |= check_unused_module::<COLLECT, ENTRY_EVIDENCE, _>(
+                        prepared, module, ordinal, &reached, pending, &HashSet::new(), &HashSet::new(),
+                        failures.as_deref_mut(), None, proof, None, &HashSet::new(),
+                    )?;
+                    continue;
+                }
                 if selected.into_iter().any(|item| !reached.contains(&(ordinal, item))) {
                     return Err(ProjectCheck::Unsupported);
                 }
@@ -16811,6 +16827,14 @@ fn closed_independent_boolean_unit(body: &FunctionCallSites) -> bool {
         && witness_history_directives_mode(body, true, true, false)
 }
 
+/// Function-local proof forms that cannot read any partially initialized
+/// storage. A pruned startup frame contributes no facts to these roots.
+#[cfg(feature = "internal-checker")]
+fn pruned_startup_independent_frame(body: &FunctionCallSites) -> bool {
+    closed_independent_integer_leaf(body) || closed_independent_boolean_root(body)
+        || closed_independent_boolean_unit(body) || closed_conditional_scalar_unit(body)
+}
+
 #[cfg(feature = "internal-checker")]
 fn closed_independent_integer_leaf(body: &FunctionCallSites) -> bool {
     matches!(body.boundary.results.as_slice(), [output] if is_integer_type(&output.ty))
@@ -18653,7 +18677,16 @@ fn collect_unreached_authored_paths(
     for &(ordinal, item) in callable_roots {
         if initialization.reached.contains(&(ordinal, item)) && !owner.may_enter_independently((ordinal, item)) { continue; }
         let expected = if ordinal < count { InitializationVisit::Completed } else { InitializationVisit::Unseen };
-        if initialization.visits.get(ordinal) != Some(&expected) {
+        let body = calls.function_body(ordinal, item, None).ok_or(ProjectCheck::Unsupported)?;
+        let actual_visit = initialization.visits.get(ordinal);
+        // An empty initialized lane leaves its open namespace frames
+        // Started. Stateless declarations still enter independently
+        // under package scopes, but a Started frame cannot supply values.
+        let pruned_independent = expected == InitializationVisit::Completed
+            && actual_visit == Some(&InitializationVisit::Started)
+            && proof_free_ranks
+            && pruned_startup_independent_frame(body);
+        if actual_visit != Some(&expected) && !pruned_independent {
             return Err(ProjectCheck::Unsupported);
         }
         let module = project.modules.get(ordinal).ok_or(ProjectCheck::Unsupported)?;
@@ -18678,10 +18711,9 @@ fn collect_unreached_authored_paths(
         // dormant obligation root reached.
         let nested_active = std::cell::Cell::new(false);
         let independent_entry = owner.may_enter_independently((ordinal,item));
-        let symbolic_visits = if independent_entry { &[][..] } else { initialization.visits.as_slice() };
+        let symbolic_visits = if independent_entry || pruned_independent { &[][..] } else { initialization.visits.as_slice() };
         let graph = ClosedAuthoredHistories { project, calls, visits: symbolic_visits, work: &work,
             observed: &nested_active, record: &record, callbacks:owner.callable_value_graph() };
-        let body = calls.function_body(ordinal, item, None).ok_or(ProjectCheck::Unsupported)?;
         if owns_independent_linked_read(project, body) {
             let mut local = OrderedFailures::default();
             active |= check_independent_linked_read(owner, (ordinal, item), &mut local)?;
@@ -18726,7 +18758,7 @@ fn collect_unreached_authored_paths(
             }
             continue;
         }
-        if expected==InitializationVisit::Completed && !owner.has_outside_dispatch() && stateful_independent_shape(body) {
+        if actual_visit == Some(&InitializationVisit::Completed) && !owner.has_outside_dispatch() && stateful_independent_shape(body) {
             let stable=stable_startup.get_or_insert_with(||independent_guard::CompletedSourceValues::authenticate(owner,initialization))
                 .as_ref().and_then(|snapshot|snapshot.for_module(ordinal));
             if let Some(stable)=stable {
@@ -18792,11 +18824,11 @@ fn collect_unreached_authored_paths(
                 |failure, steps| record((ordinal, item), failure, &[], steps))
                 .map(|(completion, _)| completion)
         } else if let Some(plan) = mixed_guard_plan(project, calls, (ordinal, item), body,
-            !independent_entry && expected == InitializationVisit::Completed)
+            !independent_entry && actual_visit == Some(&InitializationVisit::Completed))
         {
             super::checker_flow::search_mixed_float_guard_root(body, &plan, &work)
         } else if let Some(plan) = closed_dormant_float_plan(project, calls, (ordinal, item), body,
-            expected == InitializationVisit::Completed) {
+            actual_visit == Some(&InitializationVisit::Completed)) {
             search_closed_dormant_float(body, &plan, &work, |failure, steps| record((ordinal, item), failure, &[], steps))
         } else {
             graph.visit_unit((ordinal, item))

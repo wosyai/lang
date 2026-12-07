@@ -412,9 +412,7 @@ with tempfile.TemporaryDirectory(prefix="dev3-projected-narrow-") as path:
         (root/"wosy.toml").write_text(manifest.format(output=target))
         for name,text,code,stderr,later,files,other in cases:
             (root/"src/main.w").write_text(text)
-            scopes = (("--main-flow-only",),) if name.startswith("reached-multi-call-") else (
-                (), ("--main-flow-only",), ("--declared-package",),
-            )
+            scopes = ((), ("--main-flow-only",), ("--declared-package",))
             for scope in scopes:
                 for quota in ((),("--max-errors","2"),("--all-errors",)):
                     run=subprocess.run([cli,"check",*scope,*quota],cwd=root,capture_output=True,timeout=20)
