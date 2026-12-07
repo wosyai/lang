@@ -1771,6 +1771,58 @@ mod tests {
     }
 
     #[test]
+    fn qualified_symbolic_boolean_result_retains_argument_tags_and_full_integer_domains() {
+        let app = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "main".into());
+        let owner = SourceIdentity::new("project".into(), "package".into(), "src/gate.w".into(), "gate".into());
+        let main = r#"%%start
+            provider = namespace package "src/gate.w";
+            bool(bool,u128) selected = fn(flag, value) {
+                bool admitted = provider.gate(flag, value);
+                admitted
+            };
+            proof high for selected(flag, value) -> (out)
+                where (flag && value >= 128) ensures (out) {}
+            proof low for selected(flag, value) -> (out)
+                where (flag && value < 128) ensures (!out) {}
+            proof disabled for selected(flag, value) -> (out)
+                where (!flag) ensures (!out) {}
+        %%end"#;
+        let library = r#"%%start
+            bool(bool,u128) gate = fn(flag, value) {
+                if (flag && value >= 128) { true } else { false }
+            };
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let run = |main: &str, scope| {
+                let parse = |source: &SourceIdentity, text: &str| {
+                    crate::parse_proof_source(source.clone(), text.to_owned(), &[]).ok().unwrap().1
+                };
+                let edge = ScalarNamespaceBinding {
+                    binding: "provider".into(), target: owner.clone(), span: ByteSpan::new(0, 0),
+                };
+                check_loaded_scalar_ordered_local_proof_contexts(Vec::new(), [
+                    (parse(&app, main), vec![edge]), (parse(&owner, library), Vec::new()),
+                ], vec![app.clone(), owner.clone()], ScalarPreparationInputs { target_layout }, scope, Vec::new())
+            };
+            let package = ScalarCheckerScope::CurrentPackage;
+            let verified = run(main, package).unwrap();
+            assert!(verified.active && verified.directives.is_empty() && verified.symbolic_diagnostic.is_none());
+            let wrong = main.replace("value >= 128) ensures (out)", "value >= 127) ensures (out)");
+            let rejected = run(&wrong, package).unwrap();
+            assert!(rejected.directives.is_empty() && rejected.additional_symbolic_diagnostics.is_empty());
+            let failure = rejected.symbolic_diagnostic.unwrap();
+            assert_eq!(failure.proof.source, app);
+            assert_eq!(failure.returned, BigInt::from(0));
+            for (axis, expected) in [1, 127].into_iter().enumerate() {
+                let point = BigInt::from(expected);
+                assert!(failure.witness.intervals_at(0, axis).unwrap().eq([(&point, &point)]));
+            }
+            let dormant = run(&wrong, ScalarCheckerScope::MainFlowOnly).unwrap();
+            assert!(!dormant.active && dormant.directives.is_empty() && dormant.symbolic_diagnostic.is_none());
+        }
+    }
+
+    #[test]
     fn qualified_entry_dependent_summary_preserves_the_admitted_input_axis() {
         let app = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "main".into());
         let owner = SourceIdentity::new("project".into(), "package".into(), "src/lib.w".into(), "lib".into());
