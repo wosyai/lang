@@ -756,23 +756,23 @@ fn resolve_expression_places(
                 owners,
             );
         }
-        ScalarExpression::Member {
-            receiver,
-            name,
-            enum_tag,
-            ..
-        } => {
-            *enum_tag = program
-                .enums
-                .iter()
-                .find(|enumeration| enumeration.name == *receiver)
-                .and_then(|enumeration| {
-                    enumeration
-                        .variants
-                        .iter()
-                        .find(|variant| variant.name == *name)
-                })
-                .map(|variant| variant.tag);
+        ScalarExpression::Member { receiver, name, enum_tag, span, .. } => {
+            let selection = program.enums.iter().find(|entry| entry.name == *receiver)
+                .and_then(|shape| shape.variants.iter().find(|variant| variant.name == *name)
+                    .map(|variant| (shape, variant)));
+            if let Some((shape, variant)) = selection {
+                if shape.variants.iter().any(|arm| !arm.payload.is_empty()) {
+                    *expression = ScalarExpression::EnumConstructor {
+                        enumeration: receiver.clone(), variant: name.clone(), arguments: Vec::new(),
+                        resolved: Some(ScalarEnumConstructor { enumeration: shape.id.clone(),
+                            tag: variant.tag, payload: variant.payload.clone() }), span: *span,
+                    };
+                } else {
+                    *enum_tag = Some(variant.tag);
+                }
+            } else {
+                *enum_tag = None;
+            }
         }
         ScalarExpression::Name { .. }
         | ScalarExpression::Integer { .. }
@@ -1764,13 +1764,21 @@ fn resolve_expression_module_places(
                 owners,
             );
         }
-        ScalarExpression::Member {
-            receiver,
-            name,
-            enum_tag,
-            ..
-        } => {
-            *enum_tag = enum_member_in_module(module, modules, receiver, name).map(|(_, tag)| tag);
+        ScalarExpression::Member { receiver, name, enum_tag, span, .. } => {
+            let selection = enum_variant_in_module(module, modules, receiver, name);
+            if let Some((shape, variant)) = selection {
+                if shape.variants.iter().any(|arm| !arm.payload.is_empty()) {
+                    *expression = ScalarExpression::EnumConstructor {
+                        enumeration: receiver.clone(), variant: name.clone(), arguments: Vec::new(),
+                        resolved: Some(ScalarEnumConstructor { enumeration: shape.id.clone(),
+                            tag: variant.tag, payload: variant.payload.clone() }), span: *span,
+                    };
+                } else {
+                    *enum_tag = Some(variant.tag);
+                }
+            } else {
+                *enum_tag = None;
+            }
         }
         ScalarExpression::Name { .. }
         | ScalarExpression::Integer { .. }
