@@ -12121,6 +12121,19 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     path.append_local(values);
                     continue;
                 }
+                #[cfg(feature = "internal-checker")]
+                if let Some(group) = structure.checker_integer_call_groups.get(&(block, item.position)) {
+                    let (first, ty) = group.bindings.first()?;
+                    if !roots.park_history_call(group.call) { return None; }
+                    *cursor = IntegerBlockCursor { block, next, depth, path, branches, terminal,
+                        guard, assignment_call: None };
+                    // Scalar identifies the existing parked operation only.
+                    // The continuation recognizes the full typed binding group
+                    // and consumes all of its slots together before advancing.
+                    return Some(IntegerControl::PendingCall(ExactCallEffect::Scalar {
+                        call: group.call, binding: Some(first), ty,
+                    }));
+                }
                 if let Some(origin) = structure.checker_integer_call_locals.get(&(block, item.position)) {
                     if origin.arguments.as_slice().len() > 2 {
                         // Wide canonical calls are only consumed as enrolled

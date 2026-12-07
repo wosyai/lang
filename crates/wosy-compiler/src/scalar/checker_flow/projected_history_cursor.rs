@@ -177,6 +177,21 @@ pub(in super::super) fn drive_finite_history<'p>(
             let site = pending.effect.occurrence();
             let signature = body.checked_call_signatures.get(&site)?;
             let (roots, cursor) = frame.machine.parts();
+            if let Some(group) = cursor.next.checked_sub(1)
+                .and_then(|position| body.structure.checker_integer_call_groups.get(&(cursor.block, position)))
+                .filter(|group| group.call == site)
+            {
+                if pending.row != 0 || !pending.receipts.is_empty() || pending.route.is_some()
+                    || !matches!((pending.effect, group.bindings.first()),
+                        (ExactCallEffect::Scalar { binding: Some(first), ty, .. }, Some((binding, slot_ty)))
+                            if binding == first && slot_ty == ty)
+                { return None; }
+                let FiniteHistoryCall::Direct(provider) = resolve(target, body, site, signature)?
+                    else { return None; };
+                resume_plain_result_group(body, body_of(provider)?, group, signature, roots, cursor, &histories)?;
+                frame.pending = None;
+                continue;
+            }
             if let Some(row) = cursor.path.0.get(pending.row) {
                 if pending.route.is_none() {
                     pending.route = Some(resolve(target,body,site,signature)?);
@@ -429,6 +444,75 @@ pub(in super::super) fn drive_finite_history<'p>(
     }
 }
 
+
+/// A pure direct tuple of checked formals and literals has no callee
+/// effects to replay. Keep each caller row intact, sample its arguments once,
+/// and attach all returned atoms to that same row. A typed false branch can
+/// only refine the original coordinate, never a separately joined image.
+fn resume_plain_result_group<'a>(
+    caller: &FunctionCallSites, callee: &FunctionCallSites,
+    group: &'a super::super::reference::CheckerIntegerCallGroup,
+    signature: &CheckedCallSignature, roots: &mut IntegerRoots<'a>,
+    cursor: &mut IntegerBlockCursor, histories: &RefCell<CallableHistories<'a>>,
+) -> Option<()> {
+    enum Atom { Literal(BigInt), Axis(usize) }
+    let slots = super::super::checker_project::plain_integer_result_group(callee)?;
+    if slots.len() != group.bindings.len() || group.arguments.as_slice().len() != signature.parameters.len()
+        || group.bindings.iter().any(|(binding, _)| roots.lookup(binding).is_some())
+    { return None; }
+    let arguments = group.arguments.as_slice().iter().zip(&signature.parameters)
+        .map(|((site, origin), ty)| {
+            if caller.structure.checked_types.expressions.get(site)? != ty { return None; }
+            let value = match origin {
+                CheckerIntegerCallArgument::PlainName | CheckerIntegerCallArgument::ExactBoolean(None) => {
+                    let PlainNameIdentity::Lexical(binding) = caller.prepared_plain_name(*site)? else { return None; };
+                    let (axis, actual) = roots.lookup(binding)?;
+                    if actual != ty { return None; }
+                    return Some(Atom::Axis(axis));
+                }
+                CheckerIntegerCallArgument::Literal(value) => value.clone(),
+                CheckerIntegerCallArgument::ExactBoolean(Some(value)) if *ty == ScalarType::Bool =>
+                    BigInt::from(u8::from(*value)),
+                _ => return None,
+            };
+            if *ty == ScalarType::Bool {
+                bool_result_lane(&value)?;
+            } else if !super::super::typecheck::integer_literal_fits_type(&value, ty) {
+                return None;
+            }
+            Some(Atom::Literal(value))
+        }).collect::<Option<Vec<_>>>()?;
+    let outputs = slots.into_iter().zip(&group.bindings).map(|((source, actual), (_, ty))| {
+        if actual != ty { return None; }
+        use super::super::checker_project::PlainResultAtom;
+        match source {
+            PlainResultAtom::Formal(index) => match arguments.get(index)? {
+                Atom::Axis(axis) => Some(Atom::Axis(*axis)),
+                Atom::Literal(value) => Some(Atom::Literal(value.clone())),
+            },
+            PlainResultAtom::Literal(value) => Some(Atom::Literal(value)),
+        }
+    }).collect::<Option<Vec<_>>>()?;
+    let span = caller.occurrences.get(group.call.0)?.span;
+    let mut trace = histories.borrow_mut();
+    let entered = trace.boundary(span, false);
+    let returned = trace.boundary(span, true);
+    for row in &mut cursor.path.0 {
+        trace.charge(row.len().saturating_add(outputs.len()).saturating_add(2))?;
+        trace.append(row, entered.clone());
+        for output in &outputs {
+            match output {
+                Atom::Axis(axis) => row.append_alias(*axis, Rc::clone(row.get(*axis)?)),
+                Atom::Literal(value) => row.cells.push(Rc::new(IntegerSet::singleton(value))),
+            }
+        }
+        trace.append(row, returned.clone());
+    }
+    for (binding, ty) in &group.bindings { roots.add(binding, ty); }
+    // The grouped fields may immediately undergo a typed relation.
+    roots.ordinary_comparison_work.get_or_insert(0);
+    Some(())
+}
 
 fn resume_boolean_guard(
     body: &FunctionCallSites, site: OccurrenceOrdinal, signature: &CheckedCallSignature,

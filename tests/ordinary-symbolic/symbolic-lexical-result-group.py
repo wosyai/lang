@@ -1,0 +1,75 @@
+"""Expose joint output aliases of a direct typed call in a symbolic lexical scope."""
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+cli = Path(sys.argv[1]).resolve(strict=True)
+manifest = '''
+[package]
+name = "app"
+default_target = "app"
+source_root = "src"
+[comments]
+categories = []
+[builders]
+[runners]
+[targets.app]
+root = "src/main.w"
+[targets.app.artifacts.main]
+artifact = "RuntimeStdio"
+[targets.app.artifacts.main.profiles.dev]
+backend = "llvm"
+output = "{output}"
+builder = "never"
+run_runner = "never"
+[targets.app.profiles.dev]
+main_artifact = "main"
+'''
+
+def report(code, label, expression=None):
+    files = "[]" if expression is None else f'[{{ .path = "sample.json"; .state = {expression}; }}]'
+    return f'{{ .stdout = ""; .stderr = "{label}"; .code = {code}; .files = {files}; }}'
+
+cases = (
+    ("(i8, i8)(i8) pair = fn(value) { value, value };", "pair(input)",
+     "first == second", "first <= 0", "second"),
+    ("(i8, i8)(i8, i8) pair = fn(value, preset) { preset, value };", "pair(input, 7)",
+     "first == 7", "second <= 0", "second"),
+    ("(i8, i8, i8)(i8) pair = fn(value) { value, 9, value };", "pair(input)",
+     "first == third && second == 9", "first <= 0", "third"),
+)
+count = 0
+with tempfile.TemporaryDirectory(prefix="dev3-lexical-result-group-") as directory:
+    root = Path(directory)
+    (root / "src").mkdir()
+    for target in ("native", "wasm-wasip1"):
+        (root / "wosy.toml").write_text(manifest.format(output=target), encoding="utf-8")
+        for provider, call, invariant, tested, witness in cases:
+            receivers = "i8 first, i8 second, i8 third" if witness == "third" else "i8 first, i8 second"
+            source = f"""%%start
+{provider}
+unit(i8) audit = fn(input) {{
+    {receivers} = {call};
+    core.require({invariant}, {report(194, "LOST-GROUP")});
+    core.require({tested}, {report(195, "GROUP", witness)});
+}};
+%%end"""
+            (root / "src/main.w").write_text(source, encoding="utf-8")
+            for scope in ((), ("--declared-package",), ("--main-flow-only",)):
+                for quota in ((), ("--max-errors", "2"), ("--all-errors",)):
+                    proc = subprocess.run([cli, "check", *scope, *quota], cwd=root,
+                                          capture_output=True, timeout=20)
+                    output = root / ".wosy/outputs/check"
+                    files = {p.name: p.read_bytes() for p in output.glob("*.json")}
+                    positive = b'{"type":{"kind":"i8"},"value":{"kind":"range","minimum":1,"maximum":127}}\n'
+                    expected = (0, b"", b"", {}) if scope == ("--main-flow-only",) else (
+                        195, b"", b"GROUP", {"sample.json": positive}
+                    )
+                    assert (proc.returncode, proc.stdout, proc.stderr, files) == expected, (
+                        target, call, scope, quota, proc, files
+                    )
+                    for p in output.glob("*.json"):
+                        p.unlink()
+                    count += 1
+print(f"{count} exact projected lexical group result checks passed")

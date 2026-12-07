@@ -17985,12 +17985,64 @@ fn closed_actual_unit_history_shape(body: &FunctionCallSites, bound_scalar: bool
             }))
 }
 
+/// A typed, effect-free output atom. Formal indices stay relative to the
+/// single authenticated call, so multiple selected outputs can share one row.
+#[cfg(feature = "internal-checker")]
+pub(super) enum PlainResultAtom {
+    Formal(usize),
+    Literal(BigInt),
+}
+
+#[cfg(feature = "internal-checker")]
+pub(super) fn plain_integer_result_group(body: &FunctionCallSites) -> Option<Vec<(PlainResultAtom, &ScalarType)>> {
+    if !body.checker_pure_calling_frame() || !body.call_occurrences.is_empty() || !body.callable_escapes.is_empty()
+        || body.contextual_formal().is_some() || !body.structure.module_storage_uses.is_empty()
+        || body.boundary.results.len() < 2
+    { return None; }
+    let [block] = body.structure.blocks.as_slice() else { return None; };
+    let formals = body.boundary.checker_parameter_bindings.as_deref()?;
+    if body.structure.root.0 != 0 || block.unsafe_context || block.items.len() != body.boundary.results.len()
+        || body.boundary.root_outputs.len() != block.items.len() || formals.len() != body.boundary.parameters.len()
+    { return None; }
+    block.items.iter().zip(&body.boundary.root_outputs).zip(&body.boundary.results)
+        .enumerate().map(|(index, ((item, root), declared))| {
+            let BlockItemKind::FinalOutput(output) = item.kind else { return None; };
+            let ty = &declared.ty;
+            let site = output.expression;
+            if output.output != index || root.output != index || &root.ty != ty
+                || body.structure.checked_types.expressions.get(&site) != Some(ty)
+                || !(is_integer_type(ty) || *ty == ScalarType::Bool)
+            { return None; }
+            if let Some(super::reference::PlainNameIdentity::Lexical(binding)) = body.prepared_plain_name(site) {
+                let slot = formals.iter().position(|formal| formal == binding)?;
+                return (&body.boundary.parameters.get(slot)?.ty == ty).then_some((PlainResultAtom::Formal(slot), ty));
+            }
+            if *ty == ScalarType::Bool {
+                let value = *body.structure.observed_bool_literals.get(&site)?;
+                return Some((PlainResultAtom::Literal(BigInt::from(u8::from(value))), ty));
+            }
+            let value = body.structure.checker_integer_literals.get(&site)?;
+            integer_literal_fits_type(value, ty).then(|| (PlainResultAtom::Literal(value.clone()), ty))
+        }).collect()
+}
+
+#[cfg(feature = "internal-checker")]
+fn history_has_result_group(body: &FunctionCallSites, site: OccurrenceOrdinal) -> bool {
+    body.structure.checker_integer_call_groups.values().any(|group| group.call == site)
+}
+
 #[cfg(feature = "internal-checker")]
 fn symbolic_history_call_target(
     project: &ScalarProject, calls: &ProjectCallSiteResults, module: usize, caller: usize,
     body: &FunctionCallSites, site: OccurrenceOrdinal, signature: &CheckedCallSignature,
 ) -> Option<PreparedCallable> {
     let (owner, item) = *body.structure.checker_direct_targets.get(&site)?;
+    if history_has_result_group(body, site) {
+        if (owner, item) == (module, caller)
+            || plain_integer_result_group(calls.function_body(owner, item, None)?).is_none()
+        { return None; }
+        return authenticate_prepared_direct_edge(project, calls, module, body, site, signature);
+    }
     let [output] = signature.outputs.outputs.as_slice() else { return None; };
     let boolean_guard = output.ty == ScalarType::Bool && signature.parameters.len() == 1
         && closed_projected_unit_guard_root(body) && is_authored_unit_guard_call(body, site)
@@ -18012,7 +18064,6 @@ fn authenticate_prepared_direct_edge(
     body: &FunctionCallSites, site: OccurrenceOrdinal, signature: &CheckedCallSignature,
 ) -> Option<PreparedCallable> {
     let (owner,item) = *body.structure.checker_direct_targets.get(&site)?;
-    let [output] = signature.outputs.outputs.as_slice() else { return None; };
     let source = project.modules.get(owner)?;
     let caller_source = &project.modules.get(module)?.source;
     if source.source.project != caller_source.project || source.source.package != caller_source.package {
@@ -18025,7 +18076,8 @@ fn authenticate_prepared_direct_edge(
     if target_source != &source.source || *declaration_span != function.name_span
         || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
         || !leaf.boundary.parameters.iter().map(|parameter| &parameter.ty).eq(signature.parameters.iter())
-        || !matches!(leaf.boundary.results.as_slice(), [result] if result.ty == output.ty)
+        || !leaf.boundary.results.iter().map(|result| &result.ty)
+            .eq(signature.outputs.outputs.iter().map(|output| &output.ty))
     { return None; }
     Some((owner, item))
 }
@@ -18147,6 +18199,10 @@ fn projected_history_children(
 ) -> Option<Vec<PreparedCallable>> {
     let body = calls.function_body(target.0, target.1, None)?;
     if !body.checker_returns_unit() {
+        if plain_integer_result_group(body).is_some() {
+            super::checker_flow::charge_call_work(work, body.occurrences.len())?;
+            return Some(Vec::new());
+        }
         if closed_independent_boolean_root(body) && body.boundary.parameters.len() == 1
             && body.structure.checker_directives.values().all(|directive| directive.operation == CheckerOperation::Require)
         {
@@ -18165,6 +18221,9 @@ fn projected_history_children(
     let scalar_sites = body.structure.checker_integer_call_locals.values().map(|local| local.call).collect::<HashSet<_>>();
     body.structure.checker_direct_targets.keys().map(|&site| {
         let signature = body.checked_call_signatures.get(&site)?;
+        if history_has_result_group(body, site) {
+            return symbolic_history_call_target(project, calls, target.0, target.1, body, site, signature);
+        }
         let [out] = signature.outputs.outputs.as_slice() else { return None; };
         if out.ty != ScalarType::Unit && !scalar_sites.contains(&site)
             && !parallel_scalar_call_use(body, site)
@@ -18265,6 +18324,7 @@ fn has_projected_unit_history_edge(
     while let Some(target) = pending.pop() {
         if !visited.insert(target) { continue; }
         let Some(body) = calls.function_body(target.0, target.1, None) else { continue; };
+        if !body.structure.checker_integer_call_groups.is_empty() { return true; }
         if allow_legacy && body.boundary.parameters.iter().any(|p| matches!(p.ty, ScalarType::F32 | ScalarType::F64)) { return true; }
         for (&site, &child) in &body.structure.checker_direct_targets {
             let Some(signature) = body.checked_call_signatures.get(&site) else { continue; };
