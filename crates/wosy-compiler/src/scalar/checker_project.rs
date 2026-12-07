@@ -23921,14 +23921,16 @@ fn checked_old_output_relation(
     expression: &ScalarExpression, output: &str, inputs: &[String], body: &FunctionCallSites, result: &ScalarType,
 ) -> Option<Result<(usize, IntegerRelation), ProjectCheck>> {
     let ScalarExpression::Binary { operator, left, right, .. } = expression else { return None; };
-    let ScalarExpression::Call { receiver: Some(core), name: old, type_arguments, arguments, .. } = right.as_ref()
+    let is_old = |term: &ScalarExpression| matches!(term,
+        ScalarExpression::Call { receiver: Some(core), name, .. } if core == "core" && name == "old");
+    let (out, entry, reversed) = if is_old(right) { (left, right, false) }
+        else if is_old(left) { (right, left, true) }
         else { return None; };
-    if core != "core" || old != "old" {
-        return None;
-    }
+    let ScalarExpression::Call { type_arguments, arguments, .. } = entry.as_ref() else { return None; };
     Some((|| {
         let relation = IntegerRelation::from_operator(operator).ok_or(ProjectCheck::Unsupported)?;
-        let ScalarExpression::Name { name: out, .. } = left.as_ref() else { return Err(ProjectCheck::Unsupported); };
+        let relation = if reversed { relation.reversed() } else { relation };
+        let ScalarExpression::Name { name: out, .. } = out.as_ref() else { return Err(ProjectCheck::Unsupported); };
         let [ScalarExpression::Name { name: input, .. }] = arguments.as_slice() else { return Err(ProjectCheck::Unsupported); };
         if !type_arguments.is_empty() {
             return Err(ProjectCheck::Unsupported);
@@ -23963,9 +23965,13 @@ fn checked_affine_old_output(
     expression: &ScalarExpression, output: &str, inputs: &[String], body: &FunctionCallSites, result: &ScalarType,
 ) -> Option<TypedProofGoal> {
     let ScalarExpression::Binary { operator: comparison, left, right, .. } = expression else { return None; };
-    let ScalarExpression::Name { name, .. } = left.as_ref() else { return None; };
-    if name != output || is_null_literal_name(name) || !is_integer_type(result) { return None; }
-    let ScalarExpression::Binary { operator, left, right, .. } = right.as_ref() else { return None; };
+    if is_null_literal_name(output) || !is_integer_type(result) { return None; }
+    let is_output = |term: &ScalarExpression| matches!(term,
+        ScalarExpression::Name { name, .. } if name == output);
+    let (input_expression, reversed) = if is_output(left) { (right, false) }
+        else if is_output(right) { (left, true) }
+        else { return None; };
+    let ScalarExpression::Binary { operator, left, right, .. } = input_expression.as_ref() else { return None; };
     let old_slot = |expression: &ScalarExpression| {
         let ScalarExpression::Call { receiver: Some(core), name, type_arguments, arguments, .. } = expression else { return None; };
         let [ScalarExpression::Name { name: input, .. }] = arguments.as_slice() else { return None; };
@@ -23984,8 +23990,10 @@ fn checked_affine_old_output(
         (BinaryOperator::Subtract, None, Some(slot)) => (slot, true, literal(left)?),
         _ => return None,
     };
+    let relation = IntegerRelation::from_operator(comparison)?;
+    let relation = if reversed { relation.reversed() } else { relation };
     Some(TypedProofGoal::EntryAffine {
-        slot, relation: IntegerRelation::from_operator(comparison)?,
+        slot, relation,
         transform: Rc::new(super::checker_flow::IntegerAffineTransform::unit(reflected, offset)),
     })
 }
