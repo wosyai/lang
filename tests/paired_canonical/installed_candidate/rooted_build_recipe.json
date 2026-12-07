@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "1cdb997c5ebfa74049b260376d039bcf9c38bc61",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "45f969b4fbf7fa215110dc95944149a727c0c057d7e19a35098b2108dbfb3231",
+  "patch_sha256": "982da3fd2ff5c47293b04a7b46be708f8849c2f3421a368047f7e37308a20cc8",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -206,7 +206,7 @@
       "path": "crates/wosy-cli/src/artifact_reuse/signer.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "f21c1e10d105e5aa7ecec286f6c2965e034a1bc1cd7f69dbd5fb9b304b0849d2"
+      "sha256": "46fc36fce89e6f89357ed35ae19d73258cf9e7934b62ffa54699f618676de7a7"
     },
     {
       "path": "crates/wosy-cli/src/artifact_reuse.rs",
@@ -1526,7 +1526,7 @@
       "path": "crates/wosy-daemon/src/artifact_catalogue.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "0c3cf4df820a79e37c81ef3f586a9bfff4574c9ac9014a7a047c13ddc3f254d2"
+      "sha256": "88ad98d563032760d54cae66ee703139459e7bf0bbd79ca6ea073dcc5092d9bd"
     },
     {
       "path": "crates/wosy-daemon/src/authored_file_cache.rs",

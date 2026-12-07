@@ -793,10 +793,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..1854886
+index 0000000..82e0eab
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,694 @@
+@@ -0,0 +1,748 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -1122,6 +1122,10 @@ index 0000000..1854886
 +        }
 +        verified.push((input, provenance.content));
 +    }
++    let observed_locks = locks.iter().map(|(&name, identity)| (name, identity)).collect::<Vec<_>>();
++    if let Some(source) = source.filter(|_| !verified.is_empty()) {
++        store.verify_locked_artifact_source(source, &observed_locks)?;
++    }
 +    let mut selected = Vec::with_capacity(verified.len());
 +    for (input, digest) in verified {
 +        let object = cas.admit(input.bytes, digest, input.offer.binary_length)?;
@@ -1131,8 +1135,7 @@ index 0000000..1854886
 +        cas.sync_directory()?;
 +        let candidates = inputs.iter().map(|input| input.offer);
 +        if let Some(source) = source {
-+            let locks: Vec<_> = locks.iter().map(|(&name, identity)| (name, identity)).collect();
-+            store.remember_locked_artifact_roster_at_source(source, &locks, candidates).await?;
++            store.remember_locked_artifact_roster_at_source(source, &observed_locks, candidates).await?;
 +        } else {
 +            store.remember_artifact_roster(candidates).await?;
 +        }
@@ -1441,6 +1444,57 @@ index 0000000..1854886
 +        assert!(graph.artifact_candidate(other_offer.artifact_key, &other_offer.locked_revision, &other_offer.signing_key).unwrap().is_none());
 +        assert_eq!(runtime.block_on(record_catalogue_roster(
 +            &consumer, &roster_input(other_binary), &cas, &graph)).unwrap().unwrap().len(), 2);
++
++        // Root the signed receipt in a real consumer source selection
++        // whose immutable graph observed the exact same locked Git base.
++        let config_path = consumer.join("wosy.toml");
++        let original = std::fs::read_to_string(&config_path).unwrap();
++        let selected_manifest = original.replace("name = \"consumer\"", "name = \"consumer\"\ndefault_target = \"app\"\nsource_root = \"src\"");
++        assert_ne!(selected_manifest, original);
++        std::fs::write(&config_path, format!(r#"{selected_manifest}
++[comments]
++categories = []
++[builders.fixture]
++command = ["never"]
++toolchain_identity = "fixture"
++[runners.fixture]
++command = ["never"]
++[targets.app]
++root = "src/main.w"
++[targets.app.artifacts.main]
++artifact = "Main"
++[targets.app.artifacts.main.profiles.release]
++backend = "llvm"
++output = "native"
++builder = "fixture"
++run_runner = "fixture"
++[targets.app.profiles.release]
++main_artifact = "main"
++"#)).unwrap();
++        let source = consumer.join("src/main.w");
++        std::fs::create_dir(source.parent().unwrap()).unwrap();
++        let mut state = crate::source_state::SqliteSourceState::open(&consumer, crate::source_recovery::ClientSourceLimits {
++            nodes: 100_000, encoded_bytes: 16 << 20,
++        }).unwrap();
++        let publish = |state: &mut crate::source_state::SqliteSourceState, declaration: &str| {
++            use crate::source_state::ReplaySource;
++            let text = format!("%%start\nleaf = namespace leaf \"leaf.w\";\nu32 result = {declaration};\n%%end");
++            std::fs::write(&source, text).unwrap();
++            let staged = state.stage_local_proposal_with_authored_reader("app", &graph).unwrap();
++            let pending = staged.pending.unwrap();
++            let selected = state.replay("app", ReplaySource::Pending).unwrap().unwrap();
++            runtime.block_on(graph.publish(staged.root, &selected.source.delta)).unwrap();
++            assert!(state.acknowledge("app", pending).unwrap());
++            state.capture_acknowledged_source("app").unwrap().unwrap().selection().clone()
++        };
++        let selected = publish(&mut state, "leaf.value");
++        let newer = publish(&mut state, "leaf.value + 1");
++        assert_eq!(graph.plan_source_retention(newer.root, &[selected.root], &[], 20_000)
++            .unwrap().candidate_roots, 1);
++        assert_eq!(runtime.block_on(record_catalogue_roster_for_selected_source(
++            &selected, &roster_input(other_binary), &cas, &graph)).unwrap().unwrap().len(), 2);
++        assert_eq!(graph.plan_source_retention(newer.root, &[selected.root], &[], 20_000)
++            .unwrap().candidate_roots, 0, "the authenticated signed outputs must protect their authored closure");
 +        runtime.block_on(graph.close()).unwrap();
 +        let graph = runtime.block_on(async { wosy_daemon::SourceStore::open(&graph_path, 1 << 20) }).unwrap();
 +        assert_eq!(select_catalogue_artifact(&consumer, "leaf", &roots, &codegen, &cas, &graph)
@@ -15158,10 +15212,10 @@ index 4b59835..369ae84 100644
      let parsed = parse_source(source.clone(), text.into(), &[]);
 diff --git a/crates/wosy-daemon/src/artifact_catalogue.rs b/crates/wosy-daemon/src/artifact_catalogue.rs
 new file mode 100644
-index 0000000..dfea940
+index 0000000..de3f5c0
 --- /dev/null
 +++ b/crates/wosy-daemon/src/artifact_catalogue.rs
-@@ -0,0 +1,279 @@
+@@ -0,0 +1,303 @@
 +//! The durable index for candidate artifact metadata. This is deliberately
 +//! not an authorization boundary: a candidate pinned to a key does not
 +//! constitute signature, binary, or source-retention admission.
@@ -15206,6 +15260,23 @@ index 0000000..dfea940
 +fn check_offer(candidate: &ArtifactCatalogueOffer) -> Result<()> {
 +    if candidate.canonical_manifest.is_empty() || candidate.signature.len() != 64 || candidate.binary_length == 0 {
 +        return Err("artifact catalogue candidate has an incomplete signed manifest or binary descriptor".into());
++    }
++    Ok(())
++}
++
++fn require_selected_locks(
++    tx: &Transaction, selected: &BuildSourceSelection,
++    authorities: &[(&str, &wosy_project::packages::LockedInputId)],
++) -> Result<()> {
++    let (_, config) = super::source_reconciliation::checked_published_source_header_with_top(tx, selected.root)?;
++    if !super::source_proposal::matches_source_scope(&config, selected) {
++        return Err("accepted artifact source differs from its scoped workspace".into());
++    }
++    for (name, expected) in authorities {
++        let current = config.namespaces.get(*name).and_then(|package| package.git.as_ref());
++        if current.is_none_or(|package| package.locked != **expected) {
++            return Err("artifact signer lock does not belong to the selected source".into());
++        }
 +    }
 +    Ok(())
 +}
@@ -15255,6 +15326,22 @@ index 0000000..dfea940
 +        self.commit_artifact_roster(candidates, Some((selected, authorities))).await
 +    }
 +
++    /// Validate the selected graph before a signer consumer admits any
++    /// bytes. Publication checks this same authority again in its write
++    /// transaction because a preflight cannot pin a mutable selection.
++    #[doc(hidden)]
++    pub fn verify_locked_artifact_source(
++        &self, selected: &BuildSourceSelection,
++        authorities: &[(&str, &wosy_project::packages::LockedInputId)],
++    ) -> Result<()> {
++        if authorities.is_empty() {
++            return Err("signed artifact acceptance requires a rooted dependency authority".into());
++        }
++        let (tx, _read) = self.begin_source_read(selected.root)?
++            .ok_or("accepted artifact requires an already published source")?;
++        require_selected_locks(&tx, selected, authorities)
++    }
++
 +    async fn commit_artifact_roster<'a>(
 +        &self, candidates: impl IntoIterator<Item = &'a ArtifactCatalogueOffer>,
 +        selected: Option<(&BuildSourceSelection, &[(&str, &wosy_project::packages::LockedInputId)])>,
@@ -15278,16 +15365,7 @@ index 0000000..dfea940
 +                if !present {
 +                    return Err("accepted artifact requires an already published source".into());
 +                }
-+                let (_, config) = super::source_reconciliation::checked_published_source_header_with_top(&tx, selected.root)?;
-+                if !super::source_proposal::matches_source_scope(&config, selected) {
-+                    return Err("accepted artifact source differs from its scoped workspace".into());
-+                }
-+                for (name, expected) in authorities {
-+                    let current = config.namespaces.get(*name).and_then(|package| package.git.as_ref());
-+                    if current.is_none_or(|package| package.locked != **expected) {
-+                        return Err("artifact signer lock does not belong to the selected source".into());
-+                    }
-+                }
++                require_selected_locks(&tx, selected, authorities)?;
 +                (tx, Some(read))
 +            } else {
 +                (self.tree.begin_with_mode(Mode::ReadWrite)?, None)
