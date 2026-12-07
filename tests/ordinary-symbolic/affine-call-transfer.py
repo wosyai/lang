@@ -259,6 +259,11 @@ for name,program,correct,incorrect,code,label in [
     cases.extend([(name,program,0,b""),(name+"-witness",program.replace(correct,incorrect),code,label)])
 cases.extend([
     ("exact-startup-lexical-copy",startup_copy,60,b"STARTUP"),
+    ("exact-startup-local-scalar-pass",startup_copy.replace("snapshot(2)", "snapshot(3)"),0,b""),
+    ("exact-startup-local-scalar-transitive",startup_copy.replace(
+        "i8(i8) relay = fn(input) { i8 copy = input; copy };",
+        "i8(i8) leaf = fn(input) { input }; i8(i8) relay = fn(input) { i8 copied = leaf(input); copied };"),
+        60,b"STARTUP"),
     ("overwrite-affine-call-result",affine_write,0,b""),
     ("overwrite-affine-call-result-witness",affine_write.replace("saved == 3","saved == 7"),61,b"AFFINE-WRITE"),
     ("unguarded-inline-overflow",standalone_return.replace("copy = entry;", "copy = entry + 1;"),2,b"unsupported analysis"),
