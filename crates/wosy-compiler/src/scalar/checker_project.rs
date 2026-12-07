@@ -17585,7 +17585,8 @@ fn closed_conditional_scalar_unit(body: &FunctionCallSites) -> bool {
             body, super::control::BlockPosition { block, item },
         ).is_some_and(|members| members.len() > 1 && members.into_iter().all(|(_, ty, expr, _)| {
             matches!(body.prepared_plain_name(expr), Some(super::reference::PlainNameIdentity::Lexical(_)))
-                || (is_integer_type(ty) && structure.checker_integer_literals.contains_key(&expr))
+                || (is_integer_type(ty) && (structure.checker_integer_literals.contains_key(&expr)
+                    || structure.checker_integer_assignment_operations.contains_key(&expr)))
                 || (*ty == ScalarType::Bool && (structure.checker_ordinary_literal_atoms.contains_key(&expr)
                     || structure.checker_simple_bool_values.contains_key(&expr)
                     || structure.checker_ordinary_booleans.contains_key(&expr)

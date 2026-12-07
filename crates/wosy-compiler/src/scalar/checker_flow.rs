@@ -12184,6 +12184,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             }
                             match contextual_boolean_source(calls, roots, outputs.primary)? {
                                 ParallelScalarSource::Copy(axis) => path.append_ordinary_copy(axis, roots)?,
+                                ParallelScalarSource::Affine(..) => return None,
                                 ParallelScalarSource::Literal(value) => {
                                     let work = roots.ordinary_local_work.get_or_insert(0);
                                     for row in &path.0 {
@@ -14630,6 +14631,7 @@ fn exact_integer_entry_row(exact: &[&BigInt]) -> IntegerRow {
 enum ParallelScalarSource {
     Copy(usize),
     Literal(Rc<IntegerSet>),
+    Affine(usize, Rc<IntegerAffineTransform>),
 }
 
 #[cfg(feature = "internal-checker")]
@@ -14745,6 +14747,9 @@ fn ordinary_parallel_assignment<'a>(
     }
 
     let mut joined = IntegerInputs::default();
+    if lanes.iter().any(|(_, sources)| sources.iter().any(|source| matches!(source, ParallelScalarSource::Affine(..)))) {
+        roots.affine_work.get_or_insert(0);
+    }
     let work = roots.ordinary_local_work.get_or_insert(0);
     for (path, sources) in lanes {
         charge_call_work(work, width.saturating_add(sources.len()))?;
@@ -14766,11 +14771,48 @@ fn ordinary_parallel_leaf(
         return Some(vec![(lane, source)]);
     }
     let structure = &calls.structure;
-    if *ty != ScalarType::Bool || structure.checked_types.expressions.get(&expression) != Some(ty)
+    if structure.checked_types.expressions.get(&expression) != Some(ty)
         || structure.checker_contextual_occurrences.contains(&expression)
     {
         return None;
     }
+    if is_integer_type(ty) {
+        let (operator, [left, right]) = structure.checker_integer_assignment_operations.get(&expression)
+            .or_else(|| structure.checker_integer_final_operations.get(&expression))?;
+        let operand = |at: &OccurrenceOrdinal| {
+            if structure.checked_types.expressions.get(at) != Some(ty)
+                || structure.checker_contextual_occurrences.contains(at)
+            {
+                return None;
+            }
+            if let Some(literal) = structure.checker_integer_literals.get(at) {
+                return Some((Some(literal), None));
+            }
+            let PlainNameIdentity::Lexical(binding) = calls.prepared_plain_name(*at)? else { return None; };
+            let (axis, actual) = roots.lookup(binding)?;
+            (actual == ty).then_some((None, Some(axis)))
+        };
+        let left = operand(left)?;
+        let right = operand(right)?;
+        let operation = AuthoredIntegerOperation::checked(operator)?;
+        let (min, max) = super::typecheck::integer_bounds(ty)?;
+        let work = roots.ordinary_local_work.get_or_insert(0);
+        let mut output = Vec::new();
+        charge_call_work(work, lane.0.len().saturating_mul(5).saturating_add(1))?;
+        for row in lane.0 {
+            let source = match compute_row_integer_operation(&row, operation, left, right, &min, &max)? {
+                ComputedRowInteger::Singleton(value) =>
+                    ParallelScalarSource::Literal(Rc::new(IntegerSet::singleton(&value))),
+                ComputedRowInteger::Affine(axis, transform) if transform.identity_everywhere() =>
+                    ParallelScalarSource::Copy(axis),
+                ComputedRowInteger::Affine(axis, transform) =>
+                    ParallelScalarSource::Affine(axis, Rc::new(transform)),
+            };
+            output.push((IntegerInputs(vec![row]), source));
+        }
+        return Some(output);
+    }
+    if *ty != ScalarType::Bool { return None; }
     // Capture the Boolean produced by this RHS without changing any
     // destinations. Preserve real short-circuit decisions, but do not
     // introduce a branch event solely to encode a Boolean value.
@@ -14885,6 +14927,8 @@ fn lexical_parallel_operand(
 #[cfg(feature = "internal-checker")]
 impl IntegerInputs {
     fn parallel_overwrite(mut self, changes: &[Option<ParallelScalarSource>], work: &mut usize) -> Option<Self> {
+        let affine_count = changes.iter().filter(|change| matches!(change,
+            Some(ParallelScalarSource::Affine(..)))).count();
         for row in &mut self.0 {
             if row.entry.is_some() || row.len() != changes.len() { return None; }
             let levels = (usize::BITS - row.equal_axes().len().leading_zeros()) as usize;
@@ -14893,7 +14937,9 @@ impl IntegerInputs {
             // Build all new cells and equality classes from the complete
             // pre-write row. No destination changes until all RHS origins
             // for this row (including reused old destinations) are resolved.
-            let mut representatives = vec![None; width];
+            charge_call_work(work, affine_count)?;
+            let mut representatives = Vec::with_capacity(width.checked_add(affine_count)?);
+            representatives.resize(width, None);
             let mut cells = Vec::with_capacity(width);
             let mut aliases = Vec::new();
             for (axis, source) in changes.iter().enumerate() {
@@ -14903,6 +14949,17 @@ impl IntegerInputs {
                         continue;
                     }
                     Some(ParallelScalarSource::Copy(source)) => *source,
+                    Some(ParallelScalarSource::Affine(source, transform)) => {
+                        // Append a proven result to the old row, not a
+                        // destination. Other RHS origins still refer to the
+                        // original authored columns.
+                        let growth = if row.len() == row.cells.capacity() { row.len() } else { 0 };
+                        charge_call_work(work, growth.saturating_add(1))?;
+                        let plan = row.prepare_affine(*source, row.get(*source)?, transform, work)?;
+                        row.append_affine(plan);
+                        representatives.push(None);
+                        row.len() - 1
+                    }
                     None => axis,
                 };
                 let origin = row.canonical_axis(old);
@@ -14919,7 +14976,7 @@ impl IntegerInputs {
             // class on the first of its new representatives.
             let affine = if let Some(class) = &row.affine {
                 let lookup = (usize::BITS - class.members.len().leading_zeros()) as usize;
-                charge_call_work(work, width.saturating_mul(lookup.saturating_add(1)))?;
+                charge_call_work(work, representatives.len().saturating_mul(lookup.saturating_add(1)))?;
                 let mut surviving = representatives.iter().enumerate().filter_map(|(old, new)| {
                     new.filter(|_| class.contains(old)).map(|new| (new, old))
                 }).collect::<Vec<_>>();
@@ -15723,6 +15780,7 @@ fn exact_contextual_boolean_value(
 ) -> Option<Rc<IntegerSet>> {
     match contextual_boolean_source(calls, roots, rhs)? {
         ParallelScalarSource::Literal(value) => Some(value),
+        ParallelScalarSource::Affine(..) => None,
         ParallelScalarSource::Copy(axis) => {
             let value = row.get(axis)?;
             bool_result_lane(value.singleton_value()?)?;

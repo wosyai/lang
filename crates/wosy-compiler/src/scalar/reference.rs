@@ -6487,6 +6487,8 @@ pub(super) struct OccurrenceStructure {
     #[cfg(feature = "internal-checker")]
     pub(super) checker_integer_final_operations: HashMap<OccurrenceOrdinal, (BinaryOperator, [OccurrenceOrdinal; 2])>,
     #[cfg(feature = "internal-checker")]
+    pub(super) checker_integer_assignment_operations: HashMap<OccurrenceOrdinal, (BinaryOperator, [OccurrenceOrdinal; 2])>,
+    #[cfg(feature = "internal-checker")]
     pub(super) checker_exact_integer_values: HashMap<OccurrenceOrdinal, Vec<CheckerExactIntegerStep>>,
     #[cfg(feature = "internal-checker")]
     pub(super) checker_integer_call_subtractions: HashMap<OccurrenceOrdinal, (OccurrenceOrdinal, BigInt)>,
@@ -6748,6 +6750,8 @@ impl OccurrenceStructure {
             checker_literal_float_outputs: HashSet::new(),
             #[cfg(feature = "internal-checker")]
             checker_integer_final_operations: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            checker_integer_assignment_operations: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             checker_exact_integer_values: HashMap::new(),
             #[cfg(feature = "internal-checker")]
@@ -9632,9 +9636,11 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         if checker_enabled && matches!(self.mode, WalkMode::Callable(_))
             && matches!(edge, OccurrenceEdge::FinalOutput { .. } | OccurrenceEdge::AssignmentRhs { .. })
         {
-            if matches!(edge, OccurrenceEdge::FinalOutput { .. }) {
-                if let Some(operation) = self.record_integer_operation(ordinal, expression) {
+            if let Some(operation) = self.record_integer_operation(ordinal, expression) {
+                if matches!(edge, OccurrenceEdge::FinalOutput { .. }) {
                     self.structure.checker_integer_final_operations.insert(ordinal, operation);
+                } else {
+                    self.structure.checker_integer_assignment_operations.insert(ordinal, operation);
                 }
             }
             if self.structure.checked_types.expressions.get(&ordinal) == Some(&ScalarType::Bool) {

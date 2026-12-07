@@ -153,11 +153,22 @@ affine_forget = f"""%%start
         if (input == 2) {{ core.require(prev != 3, {report(196,"FAITHFUL",("branch.json","prev"))}); }};
     }};
 %%end"""
+affine_arithmetic_rhs = f"""%%start
+    unit(i8) audit = fn(input) {{
+        core.narrow(input >= 0 && input <= 4, {report(190,"NO-VALID-ENTRY")});
+        i8 first = input;
+        i8 second = 0;
+        first, second = first + 1, first;
+        if (first == 3) {{ core.require(second != 2, {report(196,"PRESTATE",("branch.json","second"))}); }};
+    }};
+%%end"""
 cases = (
     ("affine-reflected-origin", affine_reflect, 196, b"REFLECTED", b"",
         {"branch.json": b'{"type":{"kind":"i8"},"value":3}\n'}, {}),
     ("affine-overwrite-retains-sibling", affine_forget, 196, b"FAITHFUL", b"",
         {"branch.json": b'{"type":{"kind":"i8"},"value":3}\n'}, {}),
+    ("affine-arithmetic-rhs", affine_arithmetic_rhs, 196, b"PRESTATE", b"",
+        {"branch.json": b'{"type":{"kind":"i8"},"value":2}\n'}, {}),
     ("affine-coordinate-swap", affine_transfer, 196, b"HIGH", b"",
         {"branch.json": b'{"type":{"kind":"i8"},"value":2}\n'}, {}),
     ("plain-symbolic-writes", plain, 191, b"POSITIVE", b"NEGATIVE",
