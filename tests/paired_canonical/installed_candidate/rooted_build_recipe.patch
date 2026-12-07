@@ -3655,7 +3655,7 @@ index 0000000..5b66da3
 +}
 diff --git a/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
 new file mode 100644
-index 0000000..025c370
+index 0000000..30880c8
 --- /dev/null
 +++ b/crates/wosy-cli/src/declared_artifact_delivery.rs
 @@ -0,0 +1,390 @@
@@ -3855,7 +3855,7 @@ index 0000000..025c370
 +        let expected = wosy_daemon::selected_named_codegen_identity(
 +            target_name, profile, key, &declared.artifact, profile_config)?;
 +        if input.variant.selected_codegen != expected {
-+            return Err("selected artifact roster differs from its declared code-generation coordinates".into());
++            return Err(format!("selected artifact {key:?} differs from its declared code-generation coordinates").into());
 +        }
 +    }
 +    Ok(())
@@ -4096,10 +4096,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..ecf48a9
+index 0000000..c08b3e4
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1141 @@
+@@ -0,0 +1,1144 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -5063,6 +5063,9 @@ index 0000000..ecf48a9
 +                .profiles.get_mut("dev").unwrap().builder = "other-alias".into();
 +            assert!(changed_builder.observed_no_comptime_named_inputs(
 +                "secondary", &current, &alias, &builders["secondary"]).is_err());
++            assert_eq!(super::declared_artifact_delivery::check_selected_build_roster(
++                &changed_builder, "app", &alias.targets["app"]).unwrap_err().to_string(),
++                "selected artifact \"secondary\" differs from its declared code-generation coordinates");
 +
 +            assert_eq!(sibling_key_inputs.runtime_ir, blake3::hash(
 +                wosy_compiler::core_runtime(&sibling_key_inputs.backend, &sibling_key_inputs.output)
