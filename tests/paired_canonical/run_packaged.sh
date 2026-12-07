@@ -90,6 +90,7 @@ if [[ -n ${WOSY_BUILD_SLOT:-} ]]; then slot=("$WOSY_BUILD_SLOT"); shared_slot=ye
   git apply "$scripts/dev3-typed-boolean-query.patch"
   git apply "$scripts/dev3-typed-float-query.patch"
   git apply "$scripts/dev3-reached-boolean-atom.patch"
+  git apply "$scripts/dev3-distinct-typed-value-facts.patch"
   test "$before" != "$(git hash-object crates/wosy-cli/src/installed_main_flow.rs)"
   digest=$("${WOSY_B3SUM:-b3sum}" "$stage/libexec/wosy-main-flow-owner")
   export WOSY_INSTALLED_MAIN_FLOW_OWNER_BLAKE3=${digest%% *}

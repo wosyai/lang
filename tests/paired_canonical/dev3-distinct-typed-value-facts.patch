@@ -1,0 +1,368 @@
+--- a/crates/wosy-cli/src/installed_main_flow.rs
++++ b/crates/wosy-cli/src/installed_main_flow.rs
+@@ -128,13 +128,30 @@
+         first_error: RefCell<Option<String>>,
+     }
+     #[derive(serde::Serialize)]
+-    struct Query<'a> { id: [u8; 32], dependencies: &'a [[u8; 32]] }
++    struct Query { id: [u8; 32], dependencies: Vec<WireDependency> }
++    #[derive(serde::Serialize)]
++    #[serde(untagged)]
++    enum WireDependency {
++        Proof([u8; 32]),
++        ScalarFactOf { scalar_fact_of: [u8; 32] },
++    }
++    impl Query {
++        fn new(id: [u8; 32], dependencies: &[wosy_compiler::CheckMemoDependency]) -> Self {
++            Self { id, dependencies: dependencies.iter().map(|dep| {
++                if dep.scalar.is_some() { WireDependency::ScalarFactOf { scalar_fact_of: dep.producer } }
++                else { WireDependency::Proof(dep.producer) }
++            }).collect() }
++        }
++        fn legacy(id: [u8; 32], dependencies: &[[u8; 32]]) -> Self {
++            Self { id, dependencies: dependencies.iter().copied().map(WireDependency::Proof).collect() }
++        }
++    }
+     #[derive(serde::Serialize)]
+     #[serde(tag = "op", rename_all = "snake_case")]
+     enum Request<'a> {
+-        Load { query: Query<'a> },
+-        Restore { query: Query<'a> },
+-        Save { query: Query<'a>, proof: &'a [u8] },
++        Load { query: Query },
++        Restore { query: Query },
++        Save { query: Query, proof: &'a [u8], #[serde(skip_serializing_if = "Option::is_none")] scalar_fact: Option<wosy_compiler::ProducedCheckScalar> },
+         Done,
+     }
+     #[derive(serde::Deserialize)]
+@@ -168,7 +185,7 @@
+     }
+     impl wosy_compiler::ScalarCheckQueryStore for Queries {
+         fn load(&self, id: [u8; 32], dependencies: &[[u8; 32]]) -> Option<Vec<u8>> {
+-            match self.exchange(Request::Load { query: Query { id, dependencies } }) {
++            match self.exchange(Request::Load { query: Query::legacy(id, dependencies) }) {
+                 Ok(Reply::Loaded { proof }) => proof,
+                 Ok(_) => {
+                     self.first_error.replace(Some("invalid Check query response".into()));
+@@ -179,14 +196,34 @@
+         }
+ 
+         fn save(&self, id: [u8; 32], dependencies: &[[u8; 32]], proof: &[u8]) {
+-            self.expect_recorded(Request::Save { query: Query { id, dependencies }, proof });
++            self.expect_recorded(Request::Save { query: Query::legacy(id, dependencies), proof, scalar_fact: None });
+         }
+ 
+         fn restored(&self, id: [u8; 32], dependencies: &[[u8; 32]]) {
+-            self.expect_recorded(Request::Restore { query: Query { id, dependencies } });
++            self.expect_recorded(Request::Restore { query: Query::legacy(id, dependencies) });
+         }
+ 
+         fn evaluated(&self, _id: [u8; 32], _dependencies: &[[u8; 32]]) {}
++        fn accepts_typed_scalar_inputs(&self) -> bool { true }
++        fn load_typed(&self, id: [u8; 32], dependencies: &[wosy_compiler::CheckMemoDependency]) -> Option<Vec<u8>> {
++            match self.exchange(Request::Load { query: Query::new(id, dependencies) }) {
++                Ok(Reply::Loaded { proof }) => proof,
++                Ok(_) => {
++                    self.first_error.replace(Some("invalid Check query response".into()));
++                    None
++                }
++                Err(_) => None,
++            }
++        }
++        fn save_typed(&self, id: [u8; 32], dependencies: &[wosy_compiler::CheckMemoDependency], proof: &[u8], scalar: wosy_compiler::ProducedCheckScalar) {
++            self.expect_recorded(Request::Save { query: Query::new(id, dependencies), proof, scalar_fact: Some(scalar) });
++        }
++        fn restored_typed(&self, id: [u8; 32], dependencies: &[wosy_compiler::CheckMemoDependency]) {
++            self.expect_recorded(Request::Restore { query: Query::new(id, dependencies) });
++        }
++        fn evaluated_typed(&self, id: [u8; 32], dependencies: &[wosy_compiler::CheckMemoDependency]) {
++            self.evaluated(id, &dependencies.iter().map(|dep| dep.producer).collect::<Vec<_>>());
++        }
+     }
+     let queries = Rc::new(Queries {
+         wire: RefCell::new((channel.try_clone().map_err(|e| e.to_string())?, inbox)),
+--- a/crates/wosy-compiler/src/lib.rs
++++ b/crates/wosy-compiler/src/lib.rs
+@@ -36,7 +36,7 @@
+ 
+ #[cfg(feature = "internal-checker")]
+ #[doc(hidden)]
+-pub use scalar::{check_loaded_scalar_module_proof_call, check_loaded_scalar_ordered_proof_contexts, check_loaded_scalar_ordered_local_proof_contexts, prepare_loaded_scalar_ordered_local_proof_contexts, PreparedScalarOrderedCheck, ScalarCheckQueryStore, ScalarCheckQueryWork, PreparedStartupAuthoredCheck, StartupAuthoredContinuation, StartupAuthoredCompletion, MainFlowProofReceipt, ContextualProofDiagnostic, MainFlowProofDiagnostic, MainFlowProofInvocation, ScalarCheckerProofLiteral, SymbolicProofDiagnostic, ScalarCheckerIeeeEntry, ScalarCheckerIeeeValue, ScalarOrderedEntryEvidence, check_loaded_scalar_module_proof_selections, check_loaded_scalar_module_proofs, check_scalar_module_proof, check_scalar_module_proofs, ScalarProofDeclarations, ScalarProofCallOutcome, check_scalar_package, check_scalar_package_with_dormant_sources, check_scalar_package_ordered_with_dormant_sources, ScalarOrderedCheckerOutcome, ScalarOrderedCheckerFailure, ScalarProofModuleInput, ScalarModuleProofOutcome, ScalarCheckerFailure, ScalarCheckerIntegerWitness, ScalarCheckerOperation, ScalarCheckerOutcome, ScalarCheckerScope, ScalarCheckerTextFile, CheckedOutputTargets};
++pub use scalar::{check_loaded_scalar_module_proof_call, check_loaded_scalar_ordered_proof_contexts, check_loaded_scalar_ordered_local_proof_contexts, prepare_loaded_scalar_ordered_local_proof_contexts, PreparedScalarOrderedCheck, CheckMemoDependency, ProducedCheckScalar, ScalarCheckQueryStore, ScalarCheckQueryWork, PreparedStartupAuthoredCheck, StartupAuthoredContinuation, StartupAuthoredCompletion, MainFlowProofReceipt, ContextualProofDiagnostic, MainFlowProofDiagnostic, MainFlowProofInvocation, ScalarCheckerProofLiteral, SymbolicProofDiagnostic, ScalarCheckerIeeeEntry, ScalarCheckerIeeeValue, ScalarOrderedEntryEvidence, check_loaded_scalar_module_proof_selections, check_loaded_scalar_module_proofs, check_scalar_module_proof, check_scalar_module_proofs, ScalarProofDeclarations, ScalarProofCallOutcome, check_scalar_package, check_scalar_package_with_dormant_sources, check_scalar_package_ordered_with_dormant_sources, ScalarOrderedCheckerOutcome, ScalarOrderedCheckerFailure, ScalarProofModuleInput, ScalarModuleProofOutcome, ScalarCheckerFailure, ScalarCheckerIntegerWitness, ScalarCheckerOperation, ScalarCheckerOutcome, ScalarCheckerScope, ScalarCheckerTextFile, CheckedOutputTargets};
+ 
+ mod llvm;
+ 
+--- a/crates/wosy-compiler/src/scalar.rs
++++ b/crates/wosy-compiler/src/scalar.rs
+@@ -4306,7 +4306,7 @@
+ #[cfg(feature = "internal-checker")]
+ pub use checker_directive::{CheckedOutputTargets, ScalarCheckerTextFile};
+ #[cfg(feature = "internal-checker")]
+-pub use checker_project::{check_loaded_scalar_module_proof_call, check_loaded_scalar_ordered_proof_contexts, check_loaded_scalar_ordered_local_proof_contexts, prepare_loaded_scalar_ordered_local_proof_contexts, PreparedScalarOrderedCheck, ScalarCheckQueryStore, ScalarCheckQueryWork, PreparedStartupAuthoredCheck, StartupAuthoredContinuation, StartupAuthoredCompletion, MainFlowProofReceipt, ContextualProofDiagnostic, MainFlowProofDiagnostic, MainFlowProofInvocation, ScalarCheckerProofLiteral, SymbolicProofDiagnostic, ScalarCheckerIeeeEntry, ScalarCheckerIeeeValue, ScalarOrderedEntryEvidence, check_loaded_scalar_module_proof_selections, check_loaded_scalar_module_proofs, check_scalar_module_proof, check_scalar_module_proofs, ScalarProofDeclarations, ScalarProofCallOutcome, check_scalar_package, check_scalar_package_with_dormant_sources, check_scalar_package_ordered_with_dormant_sources, ScalarOrderedCheckerOutcome, ScalarOrderedCheckerFailure, ScalarProofModuleInput, ScalarModuleProofOutcome, ScalarCheckerFailure, ScalarCheckerIntegerWitness, ScalarCheckerOperation, ScalarCheckerOutcome, ScalarCheckerScope};
++pub use checker_project::{check_loaded_scalar_module_proof_call, check_loaded_scalar_ordered_proof_contexts, check_loaded_scalar_ordered_local_proof_contexts, prepare_loaded_scalar_ordered_local_proof_contexts, PreparedScalarOrderedCheck, CheckMemoDependency, ProducedCheckScalar, ScalarCheckQueryStore, ScalarCheckQueryWork, PreparedStartupAuthoredCheck, StartupAuthoredContinuation, StartupAuthoredCompletion, MainFlowProofReceipt, ContextualProofDiagnostic, MainFlowProofDiagnostic, MainFlowProofInvocation, ScalarCheckerProofLiteral, SymbolicProofDiagnostic, ScalarCheckerIeeeEntry, ScalarCheckerIeeeValue, ScalarOrderedEntryEvidence, check_loaded_scalar_module_proof_selections, check_loaded_scalar_module_proofs, check_scalar_module_proof, check_scalar_module_proofs, ScalarProofDeclarations, ScalarProofCallOutcome, check_scalar_package, check_scalar_package_with_dormant_sources, check_scalar_package_ordered_with_dormant_sources, ScalarOrderedCheckerOutcome, ScalarOrderedCheckerFailure, ScalarProofModuleInput, ScalarModuleProofOutcome, ScalarCheckerFailure, ScalarCheckerIntegerWitness, ScalarCheckerOperation, ScalarCheckerOutcome, ScalarCheckerScope};
+ #[cfg(feature = "internal-checker")]
+ pub(crate) use checker_project::derive_scalar_proof_declarations_from_cst;
+ #[cfg(feature = "internal-checker")]
+--- a/crates/wosy-compiler/src/scalar/checker_project.rs
++++ b/crates/wosy-compiler/src/scalar/checker_project.rs
+@@ -1,7 +1,7 @@
+ #[cfg(feature = "internal-checker")]
+ mod incremental_query;
+ #[cfg(feature = "internal-checker")]
+-pub use incremental_query::{ScalarCheckQueryStore, ScalarCheckQueryWork};
++pub use incremental_query::{CheckMemoDependency, ProducedCheckScalar, ScalarCheckQueryStore, ScalarCheckQueryWork};
+ use std::{borrow::Cow, cell::RefCell, rc::Rc, collections::{HashMap, HashSet}};
+ 
+ use num_bigint::BigInt;
+--- a/crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs
++++ b/crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs
+@@ -10,6 +10,20 @@
+ use num_bigint::Sign;
+ use std::cell::Cell;
+ 
++#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]
++#[serde(rename_all = "snake_case")]
++pub enum ProducedCheckScalar {
++    Bool(bool),
++    Signed { width: u8, bits: [u8; 16] },
++    Unsigned { width: u8, bits: [u8; 16] },
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub struct CheckMemoDependency {
++    pub producer: [u8; 32],
++    pub scalar: Option<ProducedCheckScalar>,
++}
++
+ /// Trusted, compiler-owned cache storage. A load is an offer; only
+ /// `restored` means the checker accepted and consumed it.
+ pub trait ScalarCheckQueryStore {
+@@ -17,6 +31,21 @@
+     fn save(&self, query: [u8; 32], dependencies: &[[u8; 32]], bytes: &[u8]);
+     fn restored(&self, _query: [u8; 32], _dependencies: &[[u8; 32]]) {}
+     fn evaluated(&self, _query: [u8; 32], _dependencies: &[[u8; 32]]) {}
++    // Compatibility for purely in-process observers at the compiler seam;
++    // authoritative installed owner implements the exact typed-fact methods.
++    fn accepts_typed_scalar_inputs(&self) -> bool { false }
++    fn load_typed(&self, query: [u8; 32], deps: &[CheckMemoDependency]) -> Option<Vec<u8>> {
++        self.load(query, &deps.iter().map(|dep| dep.producer).collect::<Vec<_>>())
++    }
++    fn save_typed(&self, query: [u8; 32], deps: &[CheckMemoDependency], bytes: &[u8], _scalar: ProducedCheckScalar) {
++        self.save(query, &deps.iter().map(|dep| dep.producer).collect::<Vec<_>>(), bytes)
++    }
++    fn restored_typed(&self, query: [u8; 32], deps: &[CheckMemoDependency]) {
++        self.restored(query, &deps.iter().map(|dep| dep.producer).collect::<Vec<_>>())
++    }
++    fn evaluated_typed(&self, query: [u8; 32], deps: &[CheckMemoDependency]) {
++        self.evaluated(query, &deps.iter().map(|dep| dep.producer).collect::<Vec<_>>())
++    }
+ }
+ 
+ #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+@@ -53,20 +82,20 @@
+         let Some((key, dependencies)) = self.identity(source, layout, name, ty, tape, storage, reads)
+             else { return evaluate(); };
+         let mut work = self.work.get();
+-        let value = if let Some(value) = self.store.load(key, &dependencies)
++        let value = if let Some(value) = self.store.load_typed(key, &dependencies)
+             .and_then(|bytes| restore(key, ty, &bytes))
+         {
+             work.restored = work.restored.saturating_add(1);
+             self.work.set(work);
+-            self.store.restored(key, &dependencies);
++            self.store.restored_typed(key, &dependencies);
+             value
+         } else {
+             work.evaluated = work.evaluated.saturating_add(1);
+             self.work.set(work);
+-            self.store.evaluated(key, &dependencies);
++            self.store.evaluated_typed(key, &dependencies);
+             let value = evaluate()?;
+             if let Some(bytes) = encode(key, ty, &value) {
+-                self.store.save(key, &dependencies, &bytes);
++                self.store.save_typed(key, &dependencies, &bytes, scalar_integer(ty, &value)?);
+             } else {
+                 return Some(value);
+             }
+@@ -107,28 +136,25 @@
+         if self.boolean_atom(&mut h, &mut dependencies, source, layout, atom, storage, reads).is_none() {
+             return evaluate();
+         }
+-        dependencies.sort_unstable();
+-        dependencies.dedup();
+-        h.update(&(dependencies.len() as u64).to_le_bytes());
+-        for dependency in &dependencies { h.update(dependency); }
++        self.hash_dependencies(&mut h, &mut dependencies);
+         self.restore_or_evaluate_boolean(*h.finalize().as_bytes(), &dependencies, evaluate)
+     }
+ 
+-    fn restore_or_evaluate_boolean(&self, key: [u8; 32], dependencies: &[[u8; 32]],
++    fn restore_or_evaluate_boolean(&self, key: [u8; 32], dependencies: &[CheckMemoDependency],
+         evaluate: impl FnOnce() -> Option<bool>,
+     ) -> Option<bool> {
+         let mut work = self.work.get();
+-        if let Some(value) = self.store.load(key, dependencies).and_then(|bytes| restore_bool(key, &bytes)) {
++        if let Some(value) = self.store.load_typed(key, dependencies).and_then(|bytes| restore_bool(key, &bytes)) {
+             work.restored = work.restored.saturating_add(1);
+             self.work.set(work);
+-            self.store.restored(key, dependencies);
++            self.store.restored_typed(key, dependencies);
+             Some(value)
+         } else {
+             work.evaluated = work.evaluated.saturating_add(1);
+             self.work.set(work);
+-            self.store.evaluated(key, dependencies);
++            self.store.evaluated_typed(key, dependencies);
+             let value = evaluate()?;
+-            self.store.save(key, dependencies, &encode_bool(key, value));
++            self.store.save_typed(key, dependencies, &encode_bool(key, value), ProducedCheckScalar::Bool(value));
+             Some(value)
+         }
+     }
+@@ -136,7 +162,7 @@
+     fn boolean_identity(
+         &self, source: &SourceIdentity, layout: ScalarTargetLayout, name: &str, predicate: &Predicate,
+         storage: &HashMap<ByteSpan, InitializerValue<'_>>, reads: QualifiedStartupReads<'_, '_>,
+-    ) -> Option<([u8;32], Vec<[u8;32]>)> {
++    ) -> Option<([u8;32], Vec<CheckMemoDependency>)> {
+         let mut h = blake3::Hasher::new_derive_key("wosy.check.typed-startup-boolean.v1");
+         hash_owner(&mut h, source);
+         string(&mut h, name);
+@@ -164,21 +190,19 @@
+         } else {
+             self.boolean_atom(&mut h, &mut dependencies, source, layout, predicate, storage, reads)?;
+         }
+-        dependencies.sort_unstable();
+-        dependencies.dedup();
+-        h.update(&(dependencies.len() as u64).to_le_bytes());
+-        for dependency in &dependencies { h.update(dependency); }
++        self.hash_dependencies(&mut h, &mut dependencies);
+         Some((*h.finalize().as_bytes(), dependencies))
+     }
+ 
+     fn boolean_atom(
+-        &self, h: &mut blake3::Hasher, dependencies: &mut Vec<[u8;32]>, source: &SourceIdentity,
++        &self, h: &mut blake3::Hasher, dependencies: &mut Vec<CheckMemoDependency>, source: &SourceIdentity,
+         layout: ScalarTargetLayout, predicate: &Predicate,
+         storage: &HashMap<ByteSpan, InitializerValue<'_>>, reads: QualifiedStartupReads<'_, '_>,
+     ) -> Option<()> {
+         let boolean_support = |key, at, value| self.boolean_outputs.borrow()
+             .get(&owner(key)).and_then(|outputs| outputs.get(&at))
+-            .filter(|(_, recorded)| *recorded == value).map(|(key, _)| *key);
++            .filter(|(_, recorded)| *recorded == value)
++            .map(|(key, _)| self.dependency(*key, ProducedCheckScalar::Bool(value)));
+         match predicate {
+             Predicate::Boolean(value) => { h.update(&[1, u8::from(*value)]); }
+             Predicate::BooleanStorage(span) => {
+@@ -202,14 +226,14 @@
+                         ComparisonOperand::Storage(span) => {
+                             let InitializerValue::Integer { ty, value } = storage.get(span)? else { return None; };
+                             h.update(&[2, integer_type(ty)?]); hash_value(h, value.as_ref());
+-                            dependencies.extend(self.integer_support(source, *span, value.as_ref()));
++                            dependencies.extend(self.integer_support(source, *span, ty, value.as_ref()));
+                         }
+                         ComparisonOperand::Qualified(slot) => {
+                             let ObservedExactValue::Integer(ty, value) = reads.observed(slot)? else { return None; };
+                             h.update(&[3, integer_type(&ty)?]);
+                             hash_owner(h, &slot.declaration.source);
+                             hash_value(h, &value);
+-                            dependencies.extend(self.integer_support(&slot.declaration.source, slot.declaration.range, &value));
++                            dependencies.extend(self.integer_support(&slot.declaration.source, slot.declaration.range, &ty, &value));
+                         }
+                         ComparisonOperand::Expression(tape) => {
+                             let ty = match tape.last()? {
+@@ -261,16 +285,43 @@
+         Some(())
+     }
+ 
+-    fn integer_support(&self, source: &SourceIdentity, at: ByteSpan, value: &BigInt) -> Option<[u8;32]> {
++    fn dependency(&self, producer: [u8; 32], scalar: ProducedCheckScalar) -> CheckMemoDependency {
++        CheckMemoDependency { producer, scalar: self.store.accepts_typed_scalar_inputs().then_some(scalar) }
++    }
++
++    fn hash_dependencies(&self, h: &mut blake3::Hasher, deps: &mut Vec<CheckMemoDependency>) {
++        if !self.store.accepts_typed_scalar_inputs() {
++            deps.sort_unstable_by_key(|dep| dep.producer);
++            deps.dedup_by_key(|dep| dep.producer);
++            h.update(&(deps.len() as u64).to_le_bytes());
++            for dep in deps.iter() { h.update(&dep.producer); }
++            return;
++        }
++        // In authoritative mode each observed source occurrence is already
++        // authenticated by the canonical walk. Ordered payloads, not the
++        // current producer's computation key, form the consumer identity.
++        h.update(b"typed-scalar-support-v1").update(&(deps.len() as u64).to_le_bytes());
++        for dep in deps.iter() {
++            match dep.scalar {
++                Some(ProducedCheckScalar::Bool(bit)) => { h.update(&[1, u8::from(bit)]); }
++                Some(ProducedCheckScalar::Signed { width, bits }) => { h.update(&[2, width]).update(&bits); }
++                Some(ProducedCheckScalar::Unsigned { width, bits }) => { h.update(&[3, width]).update(&bits); }
++                None => { h.update(&[4]).update(&dep.producer); }
++            }
++        }
++    }
++
++    fn integer_support(&self, source: &SourceIdentity, at: ByteSpan, ty: &ScalarType, value: &BigInt) -> Option<CheckMemoDependency> {
+         self.outputs.borrow().get(&owner(source)).and_then(|outputs| outputs.get(&at))
+-            .filter(|(_, recorded)| recorded == value).map(|(key, _)| *key)
++            .filter(|(_, recorded)| recorded == value)
++            .and_then(|(key, _)| Some(self.dependency(*key, scalar_integer(ty, value)?)))
+     }
+ 
+     fn identity(
+         &self, source: &SourceIdentity, layout: ScalarTargetLayout, name: &str,
+         ty: &ScalarType, tape: &[Step], storage: &HashMap<ByteSpan, InitializerValue<'_>>,
+         reads: QualifiedStartupReads<'_, '_>,
+-    ) -> Option<([u8;32], Vec<[u8;32]>)> {
++    ) -> Option<([u8;32], Vec<CheckMemoDependency>)> {
+         let mut h = blake3::Hasher::new_derive_key("wosy.check.typed-startup-integer.v1");
+         hash_owner(&mut h, source);
+         string(&mut h, name);
+@@ -294,7 +345,9 @@
+             let mut dependency = |source: &SourceIdentity, span, value: &BigInt| {
+                 if let Some((key, _)) = outputs.get(&owner(source)).and_then(|values| values.get(&span))
+                     .filter(|(_, proven)| proven == value)
+-                { dependencies.push(*key); }
++                { if let Some(scalar) = scalar_integer(ty, value) {
++                    dependencies.push(self.dependency(*key, scalar));
++                } }
+             };
+             match step {
+                 Step::Operand(_, Operand::Literal(value)) => hash_value(&mut h, value),
+@@ -316,10 +369,7 @@
+                 Step::Operation(_, operator) => { h.update(&[operator_code(operator)?]); }
+             }
+         }
+-        dependencies.sort_unstable();
+-        dependencies.dedup();
+-        h.update(&(dependencies.len() as u64).to_le_bytes());
+-        for dependency in &dependencies { h.update(dependency); }
++        self.hash_dependencies(&mut h, &mut dependencies);
+         Some((*h.finalize().as_bytes(), dependencies))
+     }
+ }
+@@ -357,6 +407,24 @@
+     })
+ }
+ 
++fn scalar_integer(ty: &ScalarType, value: &BigInt) -> Option<ProducedCheckScalar> {
++    if !integer_literal_fits_type(value, ty) { return None; }
++    let kind = integer_type(ty)?;
++    let signed = kind <= 5;
++    let (width, n) = [(8, 1), (16, 2), (32, 4), (64, 8), (128, 16)]
++        [usize::from((kind - 1) % 5)];
++    let source = if signed { value.to_signed_bytes_le() } else { value.to_bytes_le().1 };
++    // Positive signed minimum-width values may carry a redundant extension
++    // byte; invalid mathematical values were already rejected above.
++    let extension = if value.sign() == Sign::Minus { 0xff } else { 0 };
++    let mut bits = [0; 16];
++    bits[..n].fill(extension);
++    let copied = n.min(source.len());
++    bits[..copied].copy_from_slice(&source[..copied]);
++    Some(if signed { ProducedCheckScalar::Signed { width, bits } }
++        else { ProducedCheckScalar::Unsigned { width, bits } })
++}
++
+ fn operator_code(op: &BinaryOperator) -> Option<u8> {
+     use BinaryOperator::*;
+     Some(match op {

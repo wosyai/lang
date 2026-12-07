@@ -370,6 +370,7 @@ fn write_edge(tx: &mut Transaction, from: NodeId, role: Edge, to: NodeId) -> Res
 enum Expected {
     Cst,
     Exact(Kind),
+    CheckInput,
 }
 
 impl Expected {
@@ -377,6 +378,7 @@ impl Expected {
         let good = match self {
             Self::Cst => matches!(actual, Kind::Syntax | Kind::Token),
             Self::Exact(kind) => kind == actual,
+            Self::CheckInput => matches!(actual, Kind::SemanticCheckQuery | Kind::SemanticCheckQueryWithFact | Kind::SemanticCheckScalarFact),
         };
         if good { Ok(()) } else { Err("incompatible source graph edge".into()) }
     }
@@ -403,6 +405,8 @@ fn validate_shape(node: &Node) -> Result<()> {
         SemanticCheckPartial => count == 3,
         SemanticCheckModulePartial => count == 2,
         SemanticCheckQuery => node.data.len() >= 65,
+        SemanticCheckQueryWithFact => node.data.len() >= 65 && count != 0,
+        SemanticCheckScalarFact => wosy_protocol::canonical_check_value::ScalarFact::decode(node).is_some(),
     };
     if good { Ok(()) } else { Err("invalid base source schema or node shape".into()) }
 }
@@ -437,6 +441,7 @@ enum Edge {
     SemanticCheck,
     SemanticSource,
     SemanticCheckDependency,
+    SemanticCheckProducedValue,
 }
 
 fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
@@ -497,8 +502,11 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
         },
         SemanticComptime | SemanticBuild | SemanticCheck =>
             (Edge::SemanticSource, Exact(SourcePreparation)),
-        SemanticCheckQuery => (Edge::SemanticCheckDependency, Exact(SemanticCheckQuery)),
-        Token | Annotations | Config => unreachable!("validated leaf"),
+        SemanticCheckQueryWithFact if i == 0 =>
+            (Edge::SemanticCheckProducedValue, Exact(SemanticCheckScalarFact)),
+        SemanticCheckQuery | SemanticCheckQueryWithFact =>
+            (Edge::SemanticCheckDependency, Expected::CheckInput),
+        Token | Annotations | Config | SemanticCheckScalarFact => unreachable!("validated leaf"),
     }
 }
 

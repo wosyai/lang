@@ -106,6 +106,8 @@ pub enum Kind {
     SemanticCheckPartial,
     SemanticCheckModulePartial,
     SemanticCheckQuery,
+    SemanticCheckScalarFact,
+    SemanticCheckQueryWithFact,
 }
 
 impl Kind {
@@ -116,7 +118,7 @@ impl Kind {
             AnnotationTree, Dependencies, Module, Config, SourcePreparation, NamespaceFacts,
             BaseDeclarations, ModuleDeclarations, BuildDiagnosticReceipt, SavedBuildDiagnostic,
             SemanticSnapshot, SemanticComptime, SemanticBuild, SemanticCheck, SemanticCheckPartial, SemanticCheckModulePartial,
-            SemanticCheckQuery,
+            SemanticCheckQuery, SemanticCheckScalarFact, SemanticCheckQueryWithFact,
         ];
         tags.get(tag.checked_sub(1)? as usize).copied()
     }
@@ -625,3 +627,5 @@ impl FileEntry {
 pub mod main_flow_check;
 
 pub mod canonical_check_snapshot;
+
+pub mod canonical_check_value;

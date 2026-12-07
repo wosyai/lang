@@ -4,6 +4,7 @@ use crate::{key, read_verified_node_with, Kind, Node, NodeId, Result, SourceStor
 use crate::storage_worker::QueryPhases;
 use std::sync::Arc;
 use surrealkv::{Durability, Mode, Transaction};
+use wosy_protocol::canonical_check_value::ScalarFact;
 
 const CHECK_QUERY_BY_INPUT: u8 = 28;
 const HEADER: usize = 64;
@@ -25,6 +26,7 @@ pub struct CanonicalCheckQuery {
 pub struct CanonicalCheckQueryResult {
     pub node: NodeId,
     pub proof: Vec<u8>,
+    pub scalar_fact: Option<NodeId>,
 }
 
 impl CanonicalCheckQuery {
@@ -37,18 +39,32 @@ impl CanonicalCheckQuery {
         key(CHECK_QUERY_BY_INPUT, NodeId(*hash.finalize().as_bytes()))
     }
 
-    fn node(&self, proof: &[u8]) -> Node {
+    fn node(&self, proof: &[u8], fact: Option<NodeId>) -> Node {
         let mut data = Vec::with_capacity(HEADER + proof.len());
         data.extend_from_slice(&self.epoch.0);
         data.extend_from_slice(&self.input.0);
         data.extend_from_slice(proof);
-        Node { kind: Kind::SemanticCheckQuery, data, children: self.dependencies.clone() }
+        let mut children = Vec::with_capacity(self.dependencies.len() + usize::from(fact.is_some()));
+        let kind = if let Some(fact) = fact {
+            // The first edge is the produced value, not a prerequisite. All
+            // remaining edges retain the canonical evaluator's input order.
+            children.push(fact);
+            Kind::SemanticCheckQueryWithFact
+        } else {
+            Kind::SemanticCheckQuery
+        };
+        children.extend_from_slice(&self.dependencies);
+        Node { kind, data, children }
     }
 
     fn dependencies_exist(&self, tx: &Transaction) -> Result<()> {
         for &id in &self.dependencies {
             let node = read_verified_node_with(tx, id, |_| Ok(()))?;
-            if node.kind != Kind::SemanticCheckQuery || !node.data.starts_with(&self.epoch.0) {
+            if !node.data.starts_with(&self.epoch.0) || !match node.kind {
+                Kind::SemanticCheckQuery | Kind::SemanticCheckQueryWithFact => true,
+                Kind::SemanticCheckScalarFact => ScalarFact::decode(&node).is_some(),
+                _ => false,
+            } {
                 return Err("Check query dependency is not an immutable result in this evaluator scope".into());
             }
         }
@@ -59,14 +75,26 @@ impl CanonicalCheckQuery {
         let Some(value) = tx.get(&self.index())? else { return Ok(None); };
         let id = NodeId(value.as_slice().try_into().map_err(|_| "invalid Check query input index")?);
         let node = read_verified_node_with(tx, id, |_| Ok(()))?;
-        if node.kind != Kind::SemanticCheckQuery || node.data.len() <= HEADER
-            || node.data[..32] != self.epoch.0 || node.data[32..HEADER] != self.input.0
-            || node.children != self.dependencies
-        {
+        if node.data.len() <= HEADER || node.data[..32] != self.epoch.0 || node.data[32..HEADER] != self.input.0 {
             return Err("Check query index differs from its immutable result".into());
         }
+        let (dependencies, scalar_fact) = match node.kind {
+            Kind::SemanticCheckQuery => (node.children.as_slice(), None),
+            Kind::SemanticCheckQueryWithFact => {
+                let (last, dependencies) = node.children.split_first().ok_or("missing emitted scalar fact")?;
+                let fact = read_verified_node_with(tx, *last, |_| Ok(()))?;
+                if !ScalarFact::decode(&fact).is_some_and(|(epoch, _)| epoch == self.epoch) {
+                    return Err("invalid emitted scalar fact".into());
+                }
+                (dependencies, Some(*last))
+            }
+            _ => return Err("Check query index is not a result".into()),
+        };
+        if dependencies != self.dependencies {
+            return Err("Check query input dependencies do not match".into());
+        }
         self.dependencies_exist(tx)?;
-        Ok(Some(CanonicalCheckQueryResult { node: id, proof: node.data[HEADER..].to_vec() }))
+        Ok(Some(CanonicalCheckQueryResult { node: id, proof: node.data[HEADER..].to_vec(), scalar_fact }))
     }
 }
 
@@ -80,7 +108,15 @@ impl SourceStore {
     /// A different proof for identical inputs cannot overwrite an existing
     /// result. Publication of a command snapshot is a separate operation.
     pub async fn publish_canonical_check_query(&self, query: &CanonicalCheckQuery, proof: &[u8]) -> Result<NodeId> {
-        publish(QueryPhases::direct(self), query.clone(), proof.to_vec()).await
+        publish(QueryPhases::direct(self), query.clone(), proof.to_vec(), None).await
+    }
+
+    /// The canonical evaluator has produced or accepted this exact typed
+    /// observation. The store validates its shape but does not derive it.
+    pub async fn publish_canonical_check_scalar_query(
+        &self, query: &CanonicalCheckQuery, proof: &[u8], fact: ScalarFact,
+    ) -> Result<NodeId> {
+        publish(QueryPhases::direct(self), query.clone(), proof.to_vec(), Some(fact)).await
     }
 }
 
@@ -100,10 +136,20 @@ impl SourceStorageWorker {
     pub async fn save_canonical_check_query(
         &self, query: CanonicalCheckQuery, proof: Vec<u8>,
     ) -> Result<NodeId> {
+        Ok(self.save_canonical_check_query_with_fact(query, proof, None).await?.0)
+    }
+
+    pub async fn save_canonical_check_query_with_fact(
+        &self, query: CanonicalCheckQuery, proof: Vec<u8>, fact: Option<ScalarFact>,
+    ) -> Result<(NodeId, Option<NodeId>)> {
+        let fact_id = fact.map(|value| value.node(query.epoch)
+            .map(|record| Node::id(&record.encode()))
+            .ok_or("invalid typed scalar observation")).transpose()?;
         let slot = self.try_slot()?;
-        self.spawn_reserved_query(slot, None, move |worker| async move {
-            publish(QueryPhases::new(&worker.store, Some(&worker), None), query, proof).await
-        }).await?
+        let node = self.spawn_reserved_query(slot, None, move |worker| async move {
+            publish(QueryPhases::new(&worker.store, Some(&worker), None), query, proof, fact).await
+        }).await??;
+        Ok((node, fact_id))
     }
 }
 
@@ -113,7 +159,7 @@ enum Publication {
 }
 
 async fn publish(
-    phases: QueryPhases<'_>, query: CanonicalCheckQuery, proof: Vec<u8>,
+    phases: QueryPhases<'_>, query: CanonicalCheckQuery, proof: Vec<u8>, fact: Option<ScalarFact>,
 ) -> Result<NodeId> {
     if proof.is_empty() {
         return Err("empty canonical Check query proof".into());
@@ -124,7 +170,11 @@ async fn publish(
         let (query, proof) = (Arc::clone(&query), Arc::clone(&proof));
         let staged = phases.run(move |store| {
             let index = query.index();
-            let node = query.node(&proof);
+            let emitted = fact.map(|fact| {
+                fact.node(query.epoch).map(|node| (Node::id(&node.encode()), node))
+                    .ok_or("invalid typed scalar observation")
+            }).transpose()?;
+            let node = query.node(&proof, emitted.as_ref().map(|(id, _)| *id));
             let id = Node::id(&node.encode());
             let mut tx = store.tree.begin()?;
             tx.set_durability(Durability::Eventual);
@@ -137,6 +187,9 @@ async fn publish(
                 };
             }
             query.dependencies_exist(&tx)?;
+            if let Some((fact_id, scalar)) = emitted {
+                super::semantic_snapshot::intern(&mut tx, fact_id, &scalar)?;
+            }
             super::semantic_snapshot::intern(&mut tx, id, &node)?;
             tx.set(&index, &id.0)?;
             Ok(Publication::Staged(id, tx))
@@ -210,6 +263,28 @@ mod tests {
         assert_eq!(store.canonical_check_query(&c)?.unwrap().node, c_id);
         assert_eq!(store.canonical_check_query(&d)?.unwrap().node, d_id);
         assert_eq!(store.canonical_check_query(&a)?.unwrap().proof, b"a");
+
+        let primitive = ScalarFact::Signed { width: 32, bits: 4 };
+        let producer1 = query(9, vec![]);
+        let producer2 = query(10, vec![]);
+        let first = store.publish_canonical_check_scalar_query(&producer1, b"2 + 2", primitive).await?;
+        let second = store.publish_canonical_check_scalar_query(&producer2, b"3 + 1", primitive).await?;
+        assert_ne!(first, second);
+        let observed = store.canonical_check_query(&producer1)?.unwrap().scalar_fact.unwrap();
+        assert_eq!(store.canonical_check_query(&producer2)?.unwrap().scalar_fact, Some(observed));
+        let scalar_consumer = query(11, vec![observed]);
+        let reused = store.publish_canonical_check_query(&scalar_consumer, b"pure observer").await?;
+        let next_observed = store.canonical_check_query(&producer2)?.unwrap().scalar_fact.unwrap();
+        assert_eq!(store.canonical_check_query(&query(11, vec![next_observed]))?.unwrap().node, reused);
+        assert!(store.canonical_check_query(&query(11, vec![second]))?.is_none());
+
+        let changed = query(12, vec![]);
+        store.publish_canonical_check_scalar_query(&changed, b"3 + 2", ScalarFact::Signed { width: 32, bits: 5 }).await?;
+        let changed_fact = store.canonical_check_query(&changed)?.unwrap().scalar_fact.unwrap();
+        assert_ne!(changed_fact, observed);
+        assert!(store.canonical_check_query(&query(11, vec![changed_fact]))?.is_none());
+        let cross_epoch = CanonicalCheckQuery { epoch: NodeId([15; 32]), input: NodeId([11; 32]), dependencies: vec![observed] };
+        assert!(store.publish_canonical_check_query(&cross_epoch, b"foreign fact").await.is_err());
         store.close().await
     }
 }

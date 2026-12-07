@@ -464,11 +464,67 @@ def reject_modified_install(path):
         assert not (project / ".wosy").exists(), "failed package admission created project state"
 
 
+def equivalent_primitive_inputs(binary, incumbent):
+    """Observed producer computation may change without a consumer input change."""
+    binary, incumbent = (Path(path).absolute() for path in (binary, incumbent))
+    program = '%%start\na = namespace app "a.w";\nb = namespace app "b.w";\ni32 result = a.value + 9;\ncore.require(result == 13 && b.value == 6, {\n    .stdout = "changed"; .stderr = ""; .code = 19; .files = [];\n});\n%%end\n'
+    def source(typ, n): return '%%start\n'+typ+' value = '+n+';\n%%end\n'
+
+    boolean_program = program.replace('i32 result = a.value + 9;', 'bool result = !a.value;').replace(
+        'result == 13 && b.value == 6', 'result && b.value'
+    )
+    cases = (
+        ("i32", program, "2 + 4", "2 + 2", "3 + 1", "3 + 2"),
+        ("bool", boolean_program, "2 < 4", "5 > 7", "1 > 2", "5 > 3"),
+    )
+
+    for typ, entry, other, initial_lexeme, equal_lexeme, changed_lexeme in cases:
+        for profile in ("dev", "wasm"):
+            with tempfile.TemporaryDirectory(prefix="dev6-equal-typed-value-") as raw:
+                root = Path(raw)
+                warm, cold, trace = root/"warm", root/"cold", root/"events"
+                for project in (warm,cold):
+                    fixture(project,"true",single=True).write_text(entry)
+                    (project/"b.w").write_text(source(typ, other))
+                pids = set()
+                def invoke(value, expected, status):
+                    for project in (warm,cold):
+                        (project/"a.w").write_text(source(typ, value))
+                    r = subprocess.run([binary, "check", "app", "--profile",profile,"--main-flow-only","--all-errors"],
+                                       cwd=warm, capture_output=True, timeout=30, env=dict(os.environ,WOSY_TEST_RECEIPT_PATH=str(trace)))
+                    assert trace.is_file(), (profile, typ, value, r.returncode, r.stderr)
+                    rows = [json.loads(row) for row in trace.read_text().splitlines()]
+                    assert len({row[0] for row in rows}) == 1
+                    pids.add(rows[0][0])
+                    actual = [(row[1], row[2], row[3]) for row in rows]
+                    trace.unlink()
+                    outcome=(r.returncode,r.stdout,r.stderr)
+                    assert outcome == check(incumbent,cold,profile) == status, (profile,typ,value,outcome,actual)
+                    assert [row[0] for row in actual] == expected,(profile,typ,value,expected,actual)
+                    return actual
+                valid, invalid = (0, b"", b""), (19, b"changed", b"")
+                initial=invoke(initial_lexeme, ["evaluated"]*3, valid)
+                if typ == "i32":
+                    equal=invoke(equal_lexeme, ["evaluated","restored","restored"], valid)
+                    assert equal[0][1] != initial[0][1], "integer producer proof identity did not change"
+                else:
+                    # The canonical provider folds both integer comparisons
+                    # to the same exact Boolean atom before memoization.
+                    equal=invoke(equal_lexeme, ["restored"]*3, valid)
+                    assert equal[0][1] == initial[0][1]
+                assert equal[2][1] == initial[2][1]
+                unequal=invoke(changed_lexeme, ["evaluated","restored","evaluated"], invalid)
+                assert unequal[2][1] != equal[2][1]
+                assert len(pids) == 3, pids
+                print(profile, typ, "same typed value reused consumer; changed value recalculated with cold parity", flush=True)
+
+
 def observe_queries(binary, incumbent):
     proof_reuse(binary, incumbent)
     proof_reuse(binary, incumbent, boolean=True)
     proof_reuse(binary, incumbent, boolean=True, floating=True)
     reached_boolean_atoms(binary, incumbent)
+    equivalent_primitive_inputs(binary, incumbent)
 
 
 if __name__ == "__main__":

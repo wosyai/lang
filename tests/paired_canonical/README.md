@@ -41,6 +41,15 @@ the original Dev3 walk still selects the edge and does not visit skipped
 operands. Calls, lexical values and unobserved state remain evaluated normally. This is
 not the full Phase 6 graph.
 
+Pure consumers that depend only on an exact resolved primitive bind a typed
+value fact separately from the producer's proof receipt. The companion admits
+that fact only from a producer saved or accepted in the current evaluator
+exchange. The canonical evaluator still decides what was reached and
+observed. Equality preserves kind, width, exact bits and evaluator identity,
+not arbitrary normalized diagnostic or proof data. The installed matrix
+compares a rewritten producer yielding the same value and another yielding a
+different value, before checking cold diagnostic parity on both layouts.
+
 
 The separate `tests/ordinary_incremental_lifecycle.py` witness expects an
 installed executable that exposes the canonical Check provider and the
