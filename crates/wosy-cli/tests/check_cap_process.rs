@@ -7837,3 +7837,42 @@ fn composed_maximum_keeps_the_constraints_of_each_imported_return() {
         }
     }
 }
+
+#[test]
+fn direct_and_nonfinal_imported_selections_preserve_the_authored_return() {
+    let provider = r#"%%start
+        i16(i16,bool,i16) select = fn(a,enabled,b) {
+            if (enabled && a > b) { a } else { b }
+        };
+        proof provider_select for select(a,enabled,b) -> (out)
+            where (enabled) ensures (out >= core.old(a)) {}
+    %%end"#;
+    let bodies = [
+        ("i16 result_value = lib.select(x,gate,y); result_value", "out >= core.old(x)"),
+        ("i16 result_value = lib.select(x,gate,y); i16 later = lib.select(result_value,gate,z); result_value", "out >= core.old(x)"),
+        ("i16 result_value = lib.select(x,gate,y); i16 later = lib.select(result_value,gate,z); result_value", "out >= core.old(z)"),
+    ];
+    for layout in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("dep",layout,"dev","",provider);
+        for (index,(body,goal)) in bodies.iter().enumerate() {
+            let source = format!(r#"%%start
+                lib = namespace dep "main.w";
+                i16(i16,bool,i16,i16) choose = fn(x,gate,y,z) {{ {body} }};
+                proof consumer_select for choose(x,gate,y,z) -> (out)
+                    where (gate) ensures ({goal}) {{}}
+            %%end"#);
+            project.package("",layout,"dev","[dependencies.dep]\npath=\"dep\"",&source);
+            for flags in [&["--declared-package"][..], &["--declared-package", "--all-errors"]] {
+                let result=project.run(flags);
+                if index<2 {
+                    assert_terminal(&result,0,b"",b"");
+                } else {
+                    let message=String::from_utf8_lossy(&result.stderr);
+                    assert_eq!(result.status.code(),Some(1),"{result:?}");
+                    assert!(message.contains("consumer_select")&&message.contains("proof obligation failed"),"{message}");
+                }
+            }
+        }
+    }
+}
