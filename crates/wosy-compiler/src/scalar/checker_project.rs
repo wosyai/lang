@@ -19233,17 +19233,16 @@ fn run_private_named_after_startup(
             TypedProofGoal::EntryComparison { slot, .. } if matches!(body.boundary.parameters.as_slice(), [first, second]
                 if is_integer_type(&first.ty) && is_integer_type(&second.ty))
                 && body.boundary.parameters.get(*slot).is_some_and(|parameter| &parameter.ty == plan.typed.result_type));
-        // The ordinary rectangle recipe verifies each original operation
-        // and does not consume an authored startup path. Admission here is
-        // for dormant scalar goals only; actual calls must still enroll in
-        // the normal capped observation trace.
+        // The rectangle recipe verifies each original operation. Dormant
+        // obligations use the rectangle; reached obligations consume only
+        // observations from the ordinary capped startup trace.
         let rectangular_bound = automatic_relations && plan.proof_source == root
             && matches!(body.boundary.parameters.as_slice(), [first, second]
                 if is_integer_type(&first.ty) && is_integer_type(&second.ty))
             && plan.has_no_authored_steps()
             && matches!(&plan.typed.goal, TypedProofGoal::Literal { .. })
             && super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(body, plan.typed.result_type);
-        if binary_entry { binary_bare.push(plan.target); }
+        if binary_entry || rectangular_bound { binary_bare.push(plan.target); }
         let (goal_supported, typed_witness) = match &plan.typed.goal {
             // Independent pair theorems share the formal result observer
             // with an ordinary bounded authored scan. They spend no authored
