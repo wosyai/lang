@@ -681,6 +681,33 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
         Err(ProjectCheck::Unsupported)
     }
 
+    fn collect_closed_product_boolean(
+        &mut self,target:PreparedCallable,calls:&FunctionCallSites,function:&ScalarFunction,
+        source:&SourceIdentity,effects:&OrderedFailures,runtime:SymbolicProofRuntime<'_>,
+    ) -> Result<Option<bool>,ProjectCheck> {
+        if !closed_literal_proof_body(calls)||!product_boolean_proof_shape(calls){return Ok(None);}
+        let group=if self.watched.first.0==target {Some(&self.watched.first.1)}else{self.watched.other.get(&target)};
+        let Some(group)=group else{return Ok(None);};
+        let MainFlowProofCases::Bare{first,rest}=&group.cases else{return Ok(None);};
+        let mut observed=false;
+        for proof in std::iter::once(first).chain(rest) {
+            let Some(domains)=imported_proof_guard(&proof.guard,calls,&mut self.qualified.work)? else{continue;};
+            if domains.iter().any(IntegerSet::is_empty){continue;}
+            let input=domains.iter().cloned().map(Rc::new).collect::<Vec<_>>();
+            let result=capture_imported_rectangle(target,calls,source,&ScalarType::Bool,&input,false,runtime,&mut self.qualified.work)?;
+            let ActualCallResult::Product(receipt)=result else{return Err(ProjectCheck::Unsupported);};
+            let goal=super::super::checker_flow::PartitionedProofGoal::Literal(proof.relation()?,
+                proof.bound.literal().ok_or(ProjectCheck::Unsupported)?);
+            let verdict=receipt.verify(calls,&domains,goal,&mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
+            if !verdict.applicable {return Err(ProjectCheck::Unsupported);}
+            observed=true;
+            if let Some(failure)=verdict.failure {
+                self.record(proof,function,source,effects.records.len(),failure,None)?;
+            }
+        }
+        Ok(Some(observed))
+    }
+
     fn check_imported_entry(
         &mut self, target: PreparedCallable, body: &FunctionCallSites, function: &ScalarFunction,
         source: &SourceIdentity, effects: &OrderedFailures, runtime: SymbolicProofRuntime<'_>,
@@ -691,7 +718,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
         };
         use super::super::reference::{CheckerIntegerCallArgument, PlainNameIdentity};
         let group = |id| if self.watched.first.0 == id { Some(&self.watched.first.1) } else { self.watched.other.get(&id) };
-        if !body.boundary.results.first().is_some_and(|result|is_integer_type(&result.ty)) {
+        if !body.boundary.results.first().is_some_and(|result|is_integer_type(&result.ty)||result.ty==ScalarType::Bool) {
             return Ok(None);
         }
         let Some(consumer) = group(target) else { return Ok(None); };
@@ -1023,6 +1050,9 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
         ranked: &mut HashMap<PreparedCallable, RankedOrderedSymbolic<'_, 'proof>>,
     ) -> Result<Option<bool>, ProjectCheck> {
         if self.watched.qualified_catalog || !ranked.is_empty() {
+            if let Some(active)=self.collect_closed_product_boolean(target,calls,function,source,effects,runtime)? {
+                return Ok(Some(active));
+            }
             if let Some(active) = self.check_imported_entry(target, calls, function, source, effects, runtime)? {
                 return Ok(Some(active));
             }

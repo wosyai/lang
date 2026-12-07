@@ -7752,3 +7752,44 @@ fn imported_integer_products_preserve_boolean_arguments_at_their_actual_position
         }
     }
 }
+
+#[test]
+fn imported_boolean_proofs_retain_the_exact_joint_input_region() {
+    let provider=r#"%%start
+        bool(i16,bool,i16) accepted = fn(a,enabled,b) {
+            enabled && a > 0 && b > 0
+        };
+        proof provider_yes for accepted(a,enabled,b) -> (out)
+            where (enabled && a > 0 && b > 0) ensures (out) {}
+    %%end"#;
+    let caller=r#"%%start
+        depmod = namespace dep "main.w";
+        bool(i16,bool,i16) permitted = fn(x,gate,y) {
+            bool actual = depmod.accepted(x,gate,y);
+            actual
+        };
+        proof caller_yes for permitted(x,gate,y) -> (out)
+            where (gate && x > 0 && y > 0) ensures (out) {}
+    %%end"#;
+    for layout in ["native","wasm-wasip1"] {
+        let project=Fixture::new();
+        project.package("dep",layout,"dev","",provider);
+        project.package("",layout,"dev","[dependencies.dep]\npath=\"dep\"",caller);
+        for flags in [&["--declared-package"][..], &["--declared-package","--all-errors"]] {
+            for (source,lib,blame) in [
+                (caller.to_owned(),provider.to_owned(),None),
+                (caller.replace(" && y > 0",""),provider.to_owned(),Some("caller_yes")),
+                (caller.to_owned(),provider.replacen("b > 0","b > 1",1),Some("provider_yes")),
+            ] {
+                fs::write(project.0.join("src/main.w"),source).unwrap();
+                fs::write(project.0.join("dep/src/main.w"),lib).unwrap();
+                let result=project.run(flags);
+                if let Some(blame)=blame {
+                    let diagnostic=String::from_utf8_lossy(&result.stderr);
+                    assert_eq!(result.status.code(),Some(1),"{result:?}");
+                    assert!(diagnostic.contains(blame) && diagnostic.contains("proof obligation failed"),"{diagnostic}");
+                }else{assert_terminal(&result,0,b"",b"");}
+            }
+        }
+    }
+}

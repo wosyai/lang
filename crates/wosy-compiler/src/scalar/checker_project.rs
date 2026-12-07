@@ -12865,7 +12865,11 @@ impl<'a> MainFlowProofCase<'a> {
         }
         let literal_leaf = ProofLiteralType::of(plan.typed.result_type);
         if let Some(leaf) = literal_leaf {
-            if citation.is_some() || !pure_literal_proof_leaf(body, leaf) { return Err(ProjectCheck::Unsupported); }
+            let symbolic_boolean=leaf==ProofLiteralType::Boolean
+                && plan.has_no_authored_steps() && product_boolean_proof_shape(body);
+            if citation.is_some() || !(pure_literal_proof_leaf(body,leaf)||symbolic_boolean) {
+                return Err(ProjectCheck::Unsupported);
+            }
             match (plan.steps.items.as_slice(), plan.steps.terminated_items.as_slice()) {
                 ([], []) => {}
                 ([step], [true]) => { proof_show_expression(step, true)?; }
@@ -13015,7 +13019,10 @@ impl<'a> MainFlowProofCase<'a> {
         let body = plan.typed.body;
         let named_mixed = named_exact_mixed_pair(&body.boundary.parameters, |entry| &entry.ty)
             && citation_safe_calling_body(body);
-        let guard = if literal_leaf.is_some() {
+        let guard = if literal_leaf==Some(ProofLiteralType::Boolean) && product_boolean_proof_shape(body)
+            && plan.has_no_authored_steps() {
+            checked_scalar_guard_slots_with_arity::<true>(body,filter,true,true,body.boundary.parameters.len())
+        } else if literal_leaf.is_some() {
             let categorical_parameter = body.boundary.parameters.first()
                 .is_some_and(|parameter| matches!(parameter.ty, ScalarType::Bool | ScalarType::Char));
             checked_scalar_guard_slots::<true>(body, filter, categorical_parameter, true)
@@ -14816,8 +14823,7 @@ fn import_entry_catalog_plan(plan: &PlannedModuleProof<'_>) -> bool {
             || matches!(&plan.typed.goal, TypedProofGoal::EntryComparison { slot, .. }
                 | TypedProofGoal::EntryAffine { slot, .. }
                 if plan.typed.body.boundary.parameters.get(*slot).is_some_and(|input| &input.ty == plan.typed.result_type)))
-        && (*plan.typed.result_type==ScalarType::Bool
-            && pure_literal_proof_leaf(plan.typed.body,ProofLiteralType::Boolean)
+        && (*plan.typed.result_type==ScalarType::Bool && product_boolean_proof_shape(plan.typed.body)
             || match plan.typed.body.boundary.parameters.as_slice() {
             [input] => &input.ty == plan.typed.result_type && is_integer_type(&input.ty),
             inputs @ [_, _, ..] => is_integer_type(plan.typed.result_type)
@@ -22877,6 +22883,14 @@ impl ProofLiteralType {
             }
         }
     }
+}
+
+#[cfg(feature = "internal-checker")]
+fn product_boolean_proof_shape(body:&FunctionCallSites) -> bool {
+    matches!(body.boundary.results.as_slice(),[out] if out.ty==ScalarType::Bool)
+        && body.boundary.parameters.iter().all(|p|is_integer_type(&p.ty)||p.ty==ScalarType::Bool)
+        && body.checker_pure_calling_frame()
+        && (closed_literal_proof_body(body) || scalar_return_origins(body,true).is_some())
 }
 
 #[cfg(feature = "internal-checker")]
