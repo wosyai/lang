@@ -10436,3 +10436,24 @@ fn rejects_same_or_overlapping_previous_assignment_destinations() {
         assert!(error.diagnostics.iter().any(|entry| entry.message.contains(expected)), "{:?}", error.diagnostics);
     }
 }
+
+#[test]
+fn forwards_both_previous_values_into_an_enclosing_assignment() {
+    let text = "%%start
+u64() inspect = fn {
+    u64 left = 3;
+    u64 right = 8;
+    first, second = (left, right = right, left);
+    1000 * first + 100 * second + 10 * left + right
+};
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{layout:?}: {:?}", build.diagnostics());
+        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = emitted.expect("forward both previous values without re-executing assignment").to_text();
+            assert!(llvm.contains("extractvalue { i64, i64 }"));
+        }
+    }
+}

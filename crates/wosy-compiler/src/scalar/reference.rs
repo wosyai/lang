@@ -294,6 +294,7 @@ pub(super) struct ReferenceFlowBuilder<'a> {
     pub(super) enums: &'a [ScalarEnum],
     pub(super) generic_parameters: BTreeSet<String>,
     pub(super) dereference_points: HashMap<OccurrenceOrdinal, CfgPointId>,
+    assignment_previous_outputs: HashMap<OccurrenceOrdinal, Vec<CfgPointId>>,
     origin_index: ReferenceOriginIndex,
     pub(super) cfg: ScalarReferenceCfg,
     pub(super) next_scope: usize,
@@ -392,6 +393,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 .map(|parameter| parameter.name.clone())
                 .collect(),
             dereference_points: HashMap::new(),
+            assignment_previous_outputs: HashMap::new(),
             origin_index: ReferenceOriginIndex::default(),
             cfg: ScalarReferenceCfg {
                 primary_call_points: HashMap::new(),
@@ -1276,8 +1278,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
         &mut self,
         assignment: &ScalarAssignment,
         scope: ReferenceScopeId,
-        parent: OccurrenceParent,
+        ordinal: OccurrenceOrdinal,
     ) -> Result<ReferenceValue, ReferenceAnalysisError> {
+        let parent = OccurrenceParent::Expression(ordinal);
         let unsupported = || self.missing_context(assignment.span,
             ReferenceAnalysisErrorReason::AssignmentValueOwnershipNotImplemented);
         let scalar = |ty: &ScalarType| aggregate::ordinary_value(ty)
@@ -1304,12 +1307,19 @@ impl<'a> ReferenceFlowBuilder<'a> {
         for (position, rhs) in assignment.rhs().evaluations() {
             let ordinal = self.expression_ordinal(parent, OccurrenceEdge::AssignmentExpressionRhs(position));
             self.expression(rhs, scope, ordinal)?;
-            replacements.push(self.cursor.expect("evaluated assignment RHS"));
+            let point = self.cursor.expect("evaluated assignment RHS");
             self.move_value(rhs, scope, ordinal)?;
-        }
-        for position in assignment.rhs().projected_outputs() {
-            let projection = self.project_call_output(replacements[0], position);
-            replacements.push(projection);
+            if let Some(outputs) = self.assignment_previous_outputs.get(&ordinal) {
+                replacements.extend(outputs.iter().copied());
+            } else {
+                replacements.push(point);
+                if position == 0 && matches!(rhs, ScalarExpression::Call { .. }) {
+                    for position in assignment.rhs().projected_outputs() {
+                        let projection = self.project_call_output(point, position);
+                        replacements.push(projection);
+                    }
+                }
+            }
         }
         if assignment.targets.len() > replacements.len() {
             return Err(self.missing_context(assignment.span,
@@ -1329,6 +1339,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             };
             destinations.push(destination);
         }
+        let mut captured = Vec::with_capacity(destinations.len());
         for (target, saved) in assignment.targets.iter().zip(&destinations) {
             let (pointer_point, candidates) = match saved {
                 ReferenceAssignmentDestination::Resolved(place) => (None, vec![place.clone()]),
@@ -1336,10 +1347,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 ReferenceAssignmentDestination::EvaluationOnly => (None, Vec::new()),
                 _ => unreachable!("assignment expression has only existing storage"),
             };
-            self.point(CfgPointKind::ReadPlace {
+            captured.push(self.point(CfgPointKind::ReadPlace {
                 place: target.place.clone(), pointer_point, candidates, reads_origin: false,
-            }, target.target_span, scope, BTreeSet::new());
+            }, target.target_span, scope, BTreeSet::new()));
         }
+        self.assignment_previous_outputs.insert(ordinal, captured);
         for ((target, saved), rhs_point) in assignment.targets.iter().zip(destinations).zip(replacements) {
             let operation = match saved {
                 ReferenceAssignmentDestination::Resolved(target) => CfgPointKind::Assign {
@@ -1381,7 +1393,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 Ok(ReferenceValue::Other)
             }
             ScalarExpression::Assignment(assignment) =>
-                self.ordinary_previous_assignment(assignment, scope, parent),
+                self.ordinary_previous_assignment(assignment, scope, ordinal),
             ScalarExpression::If {
                 condition,
                 then_branch,
@@ -3102,6 +3114,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         scope: ReferenceScopeId,
         declared: &mut Vec<(String, ReferenceBindingId, Option<ReferenceBindingId>)>,
         call_producer: Option<CfgPointId>,
+        primary: OccurrenceOrdinal,
         receivers: &[BindingReceiverSlot],
         secondary: &[BindingOutput],
         position: BlockPosition,
@@ -3121,7 +3134,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     }
                 }
             }
-            let initializer = self.cursor.filter(|_| self.cursor != before);
+            let initializer = match &secondary[receiver.position - 1] {
+                BindingOutput::ProjectPrimary { output } => self.assignment_previous_outputs
+                    .get(&primary).and_then(|outputs| outputs.get(*output)).copied(),
+                BindingOutput::Evaluate { .. } => None,
+            }.or_else(|| self.cursor.filter(|_| self.cursor != before));
             let id = ReferenceBindingId {
                 source: self.source.clone(),
                 function_span: self.function_span,
@@ -3442,7 +3459,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     } else {
                         None
                     };
-                    let initializer = self.cursor.filter(|_| self.cursor != before);
+                    let initializer = self.assignment_previous_outputs.get(&primary_ordinal)
+                        .and_then(|outputs| outputs.first()).copied()
+                        .or_else(|| self.cursor.filter(|_| self.cursor != before));
                     if prepared_raw_null
                         && (self.aggregate_facts.local_array_copy_allocation.is_some()
                             || (scope == ReferenceScopeId(0) && calls.call_occurrences.len() == 2
@@ -3508,6 +3527,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 scope,
                                 &mut declared,
                                 call_producer,
+                                primary_ordinal,
                                 binding_region.receivers(),
                                 &outputs.secondary,
                                 position,
@@ -3546,6 +3566,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         scope,
                         &mut declared,
                         call_producer,
+                        primary_ordinal,
                         binding_region.receivers(),
                         &outputs.secondary,
                         position,
@@ -3625,13 +3646,18 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     for evaluation in group.rhs_evaluations() {
                         let value = &assignment.values[evaluation.position];
                         let result = self.expression(value, scope, evaluation.expression)?;
-                        let rhs_point = self.cursor.expect("evaluated assignment output");
+                        let rhs_point = self.assignment_previous_outputs.get(&evaluation.expression)
+                            .and_then(|outputs| outputs.first()).copied()
+                            .unwrap_or_else(|| self.cursor.expect("evaluated assignment output"));
                         self.move_value(value, scope, evaluation.expression)?;
                         values.push((result, rhs_point));
                     }
                     for projection in group.projected_outputs() {
                         let producer = values[projection.producer.position].1;
-                        let rhs_point = self.project_call_output(producer, projection.output);
+                        let rhs_point = match self.assignment_previous_outputs.get(&projection.producer.expression) {
+                            Some(outputs) => outputs[projection.output],
+                            None => self.project_call_output(producer, projection.output),
+                        };
                         values.push((ReferenceValue::Uncomputed, rhs_point));
                     }
                     let destinations = group

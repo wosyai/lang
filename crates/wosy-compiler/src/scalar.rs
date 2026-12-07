@@ -2082,7 +2082,7 @@ impl<'a> ScalarAssignmentRhs<'a> {
     }
 
     fn projected_outputs(&self) -> std::ops::Range<usize> {
-        if matches!(self.values, [ScalarExpression::Call { .. }]) {
+        if matches!(self.values, [ScalarExpression::Call { .. } | ScalarExpression::Assignment(_)]) {
             1..self.target_count
         } else {
             0..0
