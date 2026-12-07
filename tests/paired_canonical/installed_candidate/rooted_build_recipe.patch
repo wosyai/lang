@@ -621,10 +621,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..bff681e
+index 0000000..a1a646e
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,637 @@
+@@ -0,0 +1,648 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -691,9 +691,14 @@ index 0000000..bff681e
 +    verifier: &impl Ed25519Verifier,
 +) -> Result<Option<AcceptedLockedProvenance>> {
 +    let Some(key) = authority.keys.get(candidate.key) else { return Ok(None); };
-+    if !ArtifactProvenanceClaim::matches_selected(candidate.manifest, &authority.revision, roots, codegen, held_binary_digest)?
-+        || !verifier.verify(key, candidate.manifest, candidate.signature)
-+    { return Ok(None); }
++    // A candidate is optional derived data. A malformed or older claim
++    // cannot authorize reuse, but must not make a retained sibling (or the
++    // ordinary source build) unavailable.
++    if !ArtifactProvenanceClaim::matches_selected(
++        candidate.manifest, &authority.revision, roots, codegen, held_binary_digest,
++    ).unwrap_or(false) || !verifier.verify(key, candidate.manifest, candidate.signature) {
++        return Ok(None);
++    }
 +    Ok(Some(AcceptedLockedProvenance { revision: authority.revision.clone(), content: *held_binary_digest }))
 +}
 +
@@ -794,7 +799,7 @@ index 0000000..bff681e
 +    if expected.digest().as_bytes() != &offer.artifact_key.0 || authority.revision != offer.locked_revision {
 +        return Ok(None);
 +    }
-+    let signature = offer.signature.as_slice().try_into().map_err(|_| "invalid Ed25519 signature envelope length")?;
++    let Ok(signature) = offer.signature.as_slice().try_into() else { return Ok(None); };
 +    let candidate = SignedClaim { key: &offer.signing_key, manifest: &offer.canonical_manifest, signature };
 +    Ok(Some((candidate, blake3::Hash::from_bytes(offer.binary_digest.0))))
 +}
@@ -997,6 +1002,12 @@ index 0000000..bff681e
 +        let candidate = || SignedClaim { key: "fixture", manifest: &manifest, signature: &signature };
 +        let provider = OpenSsl3Ed25519;
 +        let good = authenticate_provenance(&authority, candidate(), &roots(), &codegen(), &digest, &provider).unwrap().unwrap();
++        let undecodable_claim = SignedClaim { manifest: b"{", ..candidate() };
++        assert!(authenticate_provenance(&authority, undecodable_claim, &roots(), &codegen(),
++            &digest, &provider).unwrap().is_none());
++        assert!(authenticate_provenance(&authority, candidate(), &roots(), &codegen(),
++            &digest, &provider).unwrap().is_some());
++
 +        assert_eq!(good.revision, "same-lock");
 +        assert_eq!(good.content, digest);
 +        assert!(authenticate_provenance(&authority, candidate(), &roots(), &codegen(),
