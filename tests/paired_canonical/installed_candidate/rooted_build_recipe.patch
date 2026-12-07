@@ -106,10 +106,35 @@ index 1fc5539..32bf780 100644
      check_target, CheckPublicationError, ConfiguredCheckLoadError, InternalCheckStatus,
      PlannedCheckEffect, PlannedCheckPublication,
 diff --git a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
-index 8d3e53e..2485c54 100644
+index 8d3e53e..c527128 100644
 --- a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
 +++ b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
-@@ -151,6 +151,22 @@ impl VerifiedCompilerPartition {
+@@ -71,6 +71,24 @@ impl ExecutedOrdinaryGeneration {
+         Ok(Self { source, inputs, prepared, builder_elapsed })
+     }
+
++    /// Execute the literal builder for one independently revalidated
++    /// named input. Enforce the complete immutable variant descriptor at
++    /// this boundary instead of accepting another variant's LLVM bytes.
++    /// The result has made no artifact current.
++    pub fn execute_declared_variant(
++        project: &Path, stage: StagedArtifactGeneration, inputs: PendingBuilderInputs,
++        profile: &str, source: AcknowledgedSourceGeneration, name: &str,
++        roster: &crate::declared_artifact_delivery::VerifiedDeclaredArtifacts,
++    ) -> Result<Self, String> {
++        let input = roster.variants().get(name).ok_or("declared compiler variant is absent")?;
++        let identity = &inputs.manifest.identity;
++        if identity.artifact_identity != input.variant.artifact || identity.output != input.variant.output {
++            return Err("literal builder input is not the verified artifact variant".into());
++        }
++        let verified = VerifiedCompilerPartition::from_declared_roster(roster, &source, profile, name)?;
++        Self::execute(project, stage, inputs, Some(&input.llvm), profile, source, &verified)
++    }
++
+     pub fn builder_elapsed(&self) -> Duration { self.builder_elapsed }
+
+     pub(crate) fn into_selected_parts(self)
+@@ -151,6 +169,22 @@ impl VerifiedCompilerPartition {
          Self { source, profile: profile.to_owned(), digest, key, retained: None }
      }
 
@@ -5937,7 +5962,7 @@ index 17d97ab..2426405 100644
      }
  }
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..6709a97 100644
+index df9c9fd..47aad88 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
 @@ -1,4 +1,4 @@
@@ -6150,7 +6175,7 @@ index df9c9fd..6709a97 100644
              eprintln!("incremental Build reused acknowledged authored CST for {restored} files in {target}");
          }
          Ok(partition)
-@@ -157,6 +222,44 @@ pub(super) fn build(
+@@ -157,6 +222,90 @@ pub(super) fn build(
      Ok(())
  }
 
@@ -6192,10 +6217,56 @@ index df9c9fd..6709a97 100644
 +    Ok(())
 +}
 +
++/// Hold every completed named builder generation without changing any
++/// public pointer. The enclosing generation's publisher must commit them
++/// as one selected set, and revalidate the authored source before doing so.
++#[cfg(all(feature = "internal-checker", feature = "installed-cache-fixture"))]
++#[allow(dead_code)]
++struct ExecutedDeclaredRoster {
++    source: AcknowledgedSourceGeneration,
++    outputs: BTreeMap<String, ExecutedOrdinaryGeneration>,
++}
++
++#[cfg(all(feature = "internal-checker", feature = "installed-cache-fixture"))]
++#[allow(dead_code)]
++fn execute_declared_plan(
++    root: &Path, state: &mut SqliteSourceState, profile: &str, generation_dir: &Path,
++    plan: crate::installed_main_flow::retained_builder_client::DeclaredBuildPlan,
++) -> Result<ExecutedDeclaredRoster, String> {
++    let window = Duration::from_secs(120);
++    let digests = plan.compiler.variants().iter().map(|(name, input)| (name.clone(), input.variant.llvm_digest)).collect();
++    if !state.revalidate_retained_named_inputs(&plan.source, profile, &digests, &plan.builders, generation_dir, window)
++        .map_err(|error| error.to_string())?
++    {
++        return Err("declared builder plans changed before execution".into());
++    }
++    let relative = generation_dir.strip_prefix(root).map_err(|_| "declared output is outside its workspace")?;
++    if relative.as_os_str().is_empty() || relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
++        return Err("declared output is not a canonical directory within its workspace".into());
++    }
++    require_private_directory(generation_dir)?;
++    let mut outputs = BTreeMap::new();
++    for (name, mut builder) in plan.builders {
++        let output = generation_dir.join(&name);
++        // A generation directory is a fresh private reservation. Unexpected
++        // existing variant entries cannot be repurposed as output custody.
++        fs::DirBuilder::new().mode(0o700).create(&output).map_err(|e| e.to_string())?;
++        let destination = sibling_store(&output);
++        private_directory(&destination)?;
++        let stage = StagedArtifactGeneration::create(&destination).map_err(|e| e.to_string())?;
++        builder.manifest.executable = stage.output_dir().join("main");
++        let executed = ExecutedOrdinaryGeneration::execute_declared_variant(
++            root, stage, builder, profile, plan.source.clone(), &name, &plan.compiler,
++        )?;
++        outputs.insert(name, executed);
++    }
++    Ok(ExecutedDeclaredRoster { source: plan.source, outputs })
++}
++
  struct SelectedOrdinarySource {
      state: SqliteSourceState,
      acknowledged: AcknowledgedSourceGeneration,
-@@ -382,7 +485,7 @@ fn publish_generation(
+@@ -382,7 +531,7 @@ fn publish_generation(
          return if warm && !selected_comptime { Ok(false) }
              else { Err("workspace changed before incremental build".into()) };
      }
@@ -6204,7 +6275,7 @@ index df9c9fd..6709a97 100644
          eprintln!("incremental build reused compiler LLVM for {}", selected.acknowledged.selection().root.hex());
      }
      let verified = if selected_comptime {
-@@ -399,7 +502,7 @@ fn publish_generation(
+@@ -399,7 +548,7 @@ fn publish_generation(
      {
          return Err("workspace changed during incremental build".into());
      }
@@ -6213,7 +6284,7 @@ index df9c9fd..6709a97 100644
          eprintln!("incremental build {} compiler LLVM after {} current comptime (LLVM {} us; evaluator tools {} us; final builder {} us)",
              if partition.reused() { "reused" } else { "compiled" },
              if partition.evaluator_reused() { "reusing" } else { "executing" }, partition.llvm_elapsed().as_micros(),
-@@ -456,9 +559,11 @@ fn selected_source(
+@@ -456,9 +605,11 @@ fn selected_source(
              store.close().await?;
              cut = observed?;
          }
