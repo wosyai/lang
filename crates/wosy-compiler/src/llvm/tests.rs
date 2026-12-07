@@ -19077,8 +19077,9 @@ if (observe(0) != 18 || observe(1) != 40 || mixed(0) != 7 || mixed(1) != 44) {
             }
         }
         let captures = text.replace("    u8()[2] ops = [fn() { 11 }", "    u8()[2] ops = [fn() { index }");
-        let error = parse(&captures).err().expect("capture cannot create a private arm");
-        assert!(error.diagnostics.iter().any(|diagnostic| diagnostic.code == "B0001"), "{:?}", error.diagnostics);
+        let captures = parse(&captures).unwrap_or_else(|error| panic!("shared typing must not qualify this inline arm: {:?}", error.diagnostics));
+        let error = analyze_scalar_build(&captures);
+        assert!(error.diagnostics().iter().any(|diagnostic| diagnostic.code == "B0001"), "{:?}", error.diagnostics());
         if let Some(out) = std::env::var_os("WOSY_DEV4_INLINE_CALLABLE_IR_DIR") {
             let target = if target == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
             let controlled = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
@@ -19296,7 +19297,9 @@ if (ordered(2,0) != 20 || ordered(0,1) != 1 || constant(0) != 7 || constant(1) !
             }
         }
         let capture = text.replace("fn() { index }", "fn() { first }");
-        let failures = parse(&capture).err().expect("outer captures are outside the private generated family").diagnostics.clone();
+        let capture = parse(&capture).unwrap_or_else(|error| panic!("shared typing must not qualify the generated arm: {:?}", error.diagnostics));
+        let failure = analyze_scalar_build(&capture);
+        let failures = failure.diagnostics();
         assert!(failures.iter().any(|error| error.code == "B0001"), "{failures:?}");
         if let Some(out) = std::env::var_os("WOSY_DEV4_GENERATED_CALLABLE_IR_DIR") {
             let target = if target == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
@@ -21484,8 +21487,9 @@ if (run(0,7) != 7 || run(1,7) != 9) { core.system_panic(); };
         assert_eq!(bodies.len(), 2);
         assert!(bodies.iter().all(|body| body.contains("load i8, ptr") && body.contains("ret i8")));
         let invalid = text.replacen("u8 owned = a; *u8 loan = &owned; *loan", "*u8 loan = null; *loan + a", 1);
-        let invalid = prepare(&invalid).err().expect("null arm cannot produce a checked scalar load");
-        assert!(invalid.diagnostics.iter().any(|d| d.message == "inline callable pool admits only closed scalar computation"), "{:?}", invalid.diagnostics);
+        let invalid = prepare(&invalid).unwrap_or_else(|error| panic!("shared typing must not qualify the null arm: {:?}", error.diagnostics));
+        let invalid = analyze_scalar_build(&invalid);
+        assert!(invalid.diagnostics().iter().any(|d| d.message == "inline callable pool admits only closed scalar computation"), "{:?}", invalid.diagnostics());
     }
 }
 
@@ -21563,7 +21567,9 @@ if (call(4,3,0) != 19) { core.system_panic(); };
         let helper = prepared.checked_access().unwrap();
         assert_eq!(body.matches(&project_function_name(&helper.source, &helper.in_extent)).count(), 2, "{body}");
         let invalid = text.replace("        owner.storage[i]\n", "        initial.storage[i] + owner.storage[i]\n");
-        let errors = prepare(&invalid).err().expect("the old envelope is no longer an owner").into_ordered_diagnostics();
+        let invalid = prepare(&invalid).unwrap_or_else(|error| panic!("typed storage must not consume old-owner analysis: {:?}", error.diagnostics));
+        let invalid = analyze_scalar_build(&invalid);
+        let errors = invalid.diagnostics();
         assert!(errors.iter().any(|d| d.message.contains("mov")), "{errors:?}");
         if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
             let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };

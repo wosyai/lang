@@ -694,6 +694,7 @@ pub(crate) struct RuntimeArrayFieldSite {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct CheckedRetirementFlow {
+    pub(crate) local_sites: BTreeSet<CfgPointId>,
     pub(crate) formal_sites: BTreeMap<CfgPointId, usize>,
     pub(crate) required_inputs: BTreeSet<usize>,
     pub(crate) call_requirements: HashMap<CfgPointId, BTreeSet<usize>>,

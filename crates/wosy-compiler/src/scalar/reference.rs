@@ -590,13 +590,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
         self.retirement_plan = plan;
         // Local checked releases also produce Build receipts without a
         // cross-call plan, but raw/unsafe release keeps its existing route.
-        let needs_local = || self.call_sites.call_occurrences.iter().any(|call| {
-            !self.call_sites.declared_unsafe_calls.contains(&call.ordinal.0)
-                && self.call_sites.sites.get(call.site).is_some_and(|site|
-                    site.target == ResolvedCallTarget::Core(CoreOperationId::Free))
-                && self.call_sites.checked_call_signatures.get(&call.ordinal).is_some_and(|signature|
-                    matches!(signature.parameters.as_slice(), [ScalarType::CheckedReference { .. }]))
-        });
+        let needs_local = || self.call_sites.call_occurrences.iter()
+            .any(|call| checked_retirement::exact_safe_release(self.call_sites, *call));
         self.cfg.checked_retirement = (enabled && (plan.is_some() || needs_local())).then(|| Box::new(CheckedRetirementFlow {
             required_inputs: plan.map(|plan| plan.required_inputs.clone()).unwrap_or_default(),
             ..Default::default()
@@ -2697,6 +2692,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             BTreeSet::new(),
                         );
                         if let Some(plan) = self.cfg.checked_retirement.as_deref_mut() {
+                            if checked_retirement::typed_safe_release_site(calls, ordinal, span) {
+                                plan.local_sites.insert(release);
+                            }
                             if let Some(&formal) = self.retirement_plan
                                 .and_then(|recipe| recipe.formal_release_sites.get(&ordinal))
                             {
@@ -17121,6 +17119,7 @@ pub(super) struct ModuleStorageInstall {
 pub(super) struct OccurrenceStructure {
     pub(super) root: BlockOrdinal,
     pub(super) blocks: Vec<BlockRegion>,
+    pub(super) unsafe_blocks: Vec<ByteSpan>,
     pub(super) edges: HashMap<(OccurrenceParent, OccurrenceEdge), OccurrenceNode>,
     pub(super) checked_types: CheckedOccurrenceTypes,
     pub(super) proven_index_values: HashMap<OccurrenceOrdinal, u64>,
@@ -17197,6 +17196,7 @@ impl OccurrenceStructure {
         Self {
             root: BlockOrdinal(0),
             blocks: vec![BlockRegion::new(span, Vec::new())],
+            unsafe_blocks: Vec::new(),
             edges: HashMap::new(),
             checked_types: CheckedOccurrenceTypes::default(),
             proven_index_values: HashMap::new(),
@@ -20043,6 +20043,7 @@ impl StructuralWalker<'_, '_> {
         self.structure
             .blocks
             .push(BlockRegion::new(block.span, Vec::new()));
+        if block.unsafe_context { self.structure.unsafe_blocks.push(block.span); }
         assert!(self
             .structure
             .edges

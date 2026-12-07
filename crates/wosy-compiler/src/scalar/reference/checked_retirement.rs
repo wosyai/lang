@@ -327,6 +327,19 @@ fn lexical_formal(
 // incoming argument may need a caller-supplied original owner. This only
 // nominates a site; the flow proof still requires the reaching origin,
 // correct lifetime, and validated actual owner at every invocation.
+pub(super) fn typed_safe_release_site(calls: &FunctionCallSites, ordinal: OccurrenceOrdinal, span: ByteSpan) -> bool {
+    !calls.declared_unsafe_calls.contains(&ordinal.0)
+        && !calls.structure.unsafe_blocks.iter().any(|block| block.start <= span.start && span.end <= block.end)
+        && calls.checked_call_signatures.get(&ordinal).is_some_and(|signature|
+            matches!(signature.parameters.as_slice(), [ScalarType::CheckedReference { .. }]))
+}
+
+pub(super) fn exact_safe_release(calls: &FunctionCallSites, call: CallOccurrence) -> bool {
+    calls.sites.get(call.site).is_some_and(|site|
+        site.target == ResolvedCallTarget::Core(CoreOperationId::Free)
+            && typed_safe_release_site(calls, call.ordinal, site.source_span.range))
+}
+
 fn nominal_release_sites(
     source: &SourceIdentity,
     function: &ScalarFunction,
@@ -334,15 +347,7 @@ fn nominal_release_sites(
     routes: &RetirementLexicalRoutes,
 ) -> HashMap<OccurrenceOrdinal, usize> {
     calls.call_occurrences.iter().filter_map(|call| {
-        if calls.sites.get(call.site)?.target != ResolvedCallTarget::Core(CoreOperationId::Free)
-            || calls.declared_unsafe_calls.contains(&call.ordinal.0)
-        {
-            return None;
-        }
-        let signature = calls.checked_call_signatures.get(&call.ordinal)?;
-        let [ScalarType::CheckedReference { .. }] = signature.parameters.as_slice() else {
-            return None;
-        };
+        if !exact_safe_release(calls, *call) { return None; }
         lexical_formal(source, function, calls, routes, call.ordinal, 0).map(|formal| (call.ordinal, formal))
     }).collect()
 }

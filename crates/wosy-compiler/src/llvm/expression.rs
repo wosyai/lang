@@ -1655,7 +1655,9 @@ fn emit_core_invalidation<'ctx, 'module>(
             return Err("inconsistent checked core.free inputs".to_owned());
         }
         let bindings: BTreeSet<_> = candidates.iter().map(|candidate| &candidate.place.binding).collect();
-        if bindings.len() > 1 {
+        if bindings.len() > 1 && state.checked_retirement.as_ref().is_some_and(|frame|
+            frame.local_release_sites.contains(&(span.start, span.end)))
+        {
             let owners: BTreeSet<_> = bindings.iter().map(|binding| {
                 let span = binding.declaration_span;
                 (span.start, span.end)

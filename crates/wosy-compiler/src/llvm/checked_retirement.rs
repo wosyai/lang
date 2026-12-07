@@ -67,6 +67,7 @@ pub(super) fn retire_incoming_owner<'ctx>(
 #[derive(Default)]
 pub(super) struct RetirementEmitter<'ctx> {
     pub(super) release_sites: BTreeMap<(u32, u32), usize>,
+    pub(super) local_release_sites: BTreeSet<(u32, u32)>,
     pub(super) outgoing: BTreeMap<(u32, u32), Vec<(usize, Vec<InvalidationCandidate>)>>,
     pub(super) incoming: BTreeMap<usize, PassedReleaseOwner<'ctx>>,
     pub(super) formal_slots: BTreeMap<(u32, u32), usize>,
@@ -105,9 +106,13 @@ impl<'ctx> RetirementEmitter<'ctx> {
                 source_candidates.extend(args.iter().map(|(_, candidates)| candidates.as_slice()));
             }
         }
-        for point in &cfg.points {
-            if let CfgPointKind::Release { target: ReleaseTarget::Checked { candidates, .. } } = &point.kind {
+        if let Some(plan) = plan {
+            for &event in &plan.local_sites {
+                let point = cfg.points.get(event.0).ok_or("local checked-release site has no prepared event")?;
+                let CfgPointKind::Release { target: ReleaseTarget::Checked { candidates, .. } } = &point.kind
+                    else { return Err("local checked-release event changed its prepared kind".into()); };
                 if candidates.iter().all(|candidate| cfg.allocations.contains(&candidate.place.binding)) {
+                    frame.local_release_sites.insert(key(point.source_span.range));
                     source_candidates.push(candidates);
                 }
             }
