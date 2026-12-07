@@ -55,9 +55,10 @@ proof leaf_goal for leaf(x) -> (out) ensures (out == 0) {}
 %%end"""
 
 
-def check(root, *options):
+def check(root, *options, bounded=False):
+    quota = [] if bounded else ["--all-errors"]
     return subprocess.run(
-        [CLI, "check", "--profile", "release", *options],
+        [CLI, "check", "--profile", "release", *quota, *options],
         cwd=root, capture_output=True, timeout=30,
     )
 
@@ -76,6 +77,13 @@ def run_case(root_output, leaf_output):
 
         root_only = check(root, "--main-flow-only")
         assert (root_only.returncode, root_only.stdout, root_only.stderr) == (0, b"authored root", b""), root_only
+        assert selected.read_text(encoding="utf-8") == "chosen by source"
+
+        # The authored root spends the single default output slot. The
+        # independently failed dependency proof still changes exit status.
+        selected.unlink()
+        bounded = check(root, "--declared-package", "--dependencies", bounded=True)
+        assert (bounded.returncode, bounded.stdout, bounded.stderr) == (1, b"authored root", b""), bounded
         assert selected.read_text(encoding="utf-8") == "chosen by source"
 
         for scope in ("--declared-package", "--main-flow-only"):
