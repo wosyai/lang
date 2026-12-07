@@ -7125,7 +7125,20 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 ordered.failures.borrow().startup_search.clone().map(|trace|(ordered,trace)));
             let plain=ordered_trace.as_ref().is_none_or(|(ordered,trace)| ACTUAL_STARTUP
                 && ordered.startup_site.is_some() && ordered.startup_site_source.is_some()
-                && trace.borrow().proof_free_scalar_initializers);
+                && {
+                    let trace = trace.borrow();
+                    trace.proof_free_scalar_initializers
+                        || ordered.startup_site_source.zip(ordered.scalar_initializer).is_some_and(|(caller, site)| {
+                            use failure_search::StartupProofRole::Bare;
+                            let Some(&(target, Bare)) = trace.required_site(caller, site.occurrence) else { return false; };
+                            // Verify the same prepared body carried by the
+                            // enrolled original site. The proof is replayed
+                            // against the returned value by the caller; it
+                            // never supplies that value.
+                            self.calls.function_body(target.0, target.1, None)
+                                .is_some_and(|prepared| std::ptr::eq(prepared, body))
+                        })
+                });
             if plain {
                 // One typed pure output has no internal branch, requirement
                 // or effect. Preserve the original ordered source events
