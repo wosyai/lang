@@ -162,11 +162,29 @@ affine_arithmetic_rhs = f"""%%start
         if (first == 3) {{ core.require(second != 2, {report(196,"PRESTATE",("branch.json","second"))}); }};
     }};
 %%end"""
+arm_local_write = f"""%%start
+    unit(i8) audit = fn(input) {{
+        i8 selected = 2;
+        i8 previous = 4;
+        selected, previous = if (input > 0) {{
+            i8 local = input;
+            core.require(local <= 127, {report(190,"BAD-BINDING")});
+            local = 9;
+            local
+        }} else {{ 5 }}, selected;
+        core.require(previous == 2, {report(191,"BAD-PRESTATE")});
+        if (input > 0) {{
+            core.require(selected != 9, {report(196,"LOCAL-WRITE",("branch.json","selected"))});
+        }};
+    }};
+%%end"""
 cases = (
     ("affine-reflected-origin", affine_reflect, 196, b"REFLECTED", b"",
         {"branch.json": b'{"type":{"kind":"i8"},"value":3}\n'}, {}),
     ("affine-overwrite-retains-sibling", affine_forget, 196, b"FAITHFUL", b"",
         {"branch.json": b'{"type":{"kind":"i8"},"value":3}\n'}, {}),
+    ("private-scalar-written-in-value-arm", arm_local_write, 196, b"LOCAL-WRITE", b"",
+        {"branch.json": b'{"type":{"kind":"i8"},"value":9}\n'}, {}),
     ("affine-arithmetic-rhs", affine_arithmetic_rhs, 196, b"PRESTATE", b"",
         {"branch.json": b'{"type":{"kind":"i8"},"value":2}\n'}, {}),
     ("affine-coordinate-swap", affine_transfer, 196, b"HIGH", b"",

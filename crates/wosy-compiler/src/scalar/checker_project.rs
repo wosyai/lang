@@ -17580,10 +17580,12 @@ fn closed_scoped_contextual_integer_counter(body: &FunctionCallSites) -> bool {
 fn closed_conditional_scalar_unit(body: &FunctionCallSites) -> bool {
     use super::reference::CheckerOrdinaryScalarLocalKind as LocalKind;
     let structure = &body.structure;
-    let symbolic_writes = !body.assignments.is_empty() && body.assignments.keys().all(|&(block, item)| {
-        super::checker_flow::exact_lexical_scalar_assignment_members(
-            body, super::control::BlockPosition { block, item },
-        ).is_some_and(|members| members.len() > 1 && members.into_iter().all(|(_, ty, expr, _)| {
+    let has_parallel_write = body.assignments.values().any(|assignment| assignment.destinations().len() > 1);
+    let symbolic_writes = has_parallel_write && body.assignments.keys().all(|&(block, item)| {
+        let position = super::control::BlockPosition { block, item };
+        super::checker_flow::private_literal_value_arm_assignment(body, position)
+        || super::checker_flow::exact_lexical_scalar_assignment_members(body, position)
+            .is_some_and(|members| members.len() > 1 && members.into_iter().all(|(_, ty, expr, _)| {
             matches!(body.prepared_plain_name(expr), Some(super::reference::PlainNameIdentity::Lexical(_)))
                 || (is_integer_type(ty) && (structure.checker_integer_literals.contains_key(&expr)
                     || structure.checker_integer_assignment_operations.contains_key(&expr)))

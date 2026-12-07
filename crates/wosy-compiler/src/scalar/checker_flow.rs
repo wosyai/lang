@@ -14831,6 +14831,31 @@ fn ordinary_parallel_leaf(
     }).collect())
 }
 
+/// A reached RHS may update storage introduced inside its own arm, but
+/// never an enclosing source coordinate while the group is evaluating.
+#[cfg(feature = "internal-checker")]
+pub(super) fn private_literal_value_arm_assignment(calls: &FunctionCallSites, position: BlockPosition) -> bool {
+    if !calls.conditionals.values().any(|conditional| matches!(conditional,
+        ConditionalRegion::Value { then_block, else_block, .. }
+            if *then_block == position.block || *else_block == position.block))
+    {
+        return false;
+    }
+    let Some((binding, ty, rhs, destination)) = checked_scalar_assignment(calls, position) else {
+        return false;
+    };
+    let structure = &calls.structure;
+    if !is_integer_type(ty) || !structure.checker_integer_literals.contains_key(&rhs)
+        || structure.checker_contextual_occurrences.contains(&destination)
+    {
+        return false;
+    }
+    structure.blocks.get(position.block.0).is_some_and(|block| block.items.iter()
+        .take_while(|item| item.position < position.item)
+        .any(|item| matches!(item.kind, BlockItemKind::Binding(_))
+            && structure.checker_integer_locals.get(&(position.block, item.position)) == Some(binding)))
+}
+
 #[cfg(feature = "internal-checker")]
 fn ordinary_parallel_scalar_arm<'a>(
     calls: &'a FunctionCallSites, roots: &mut IntegerRoots<'a>, arm: BlockOrdinal, ty: &'a ScalarType,
@@ -14846,6 +14871,7 @@ fn ordinary_parallel_scalar_arm<'a>(
         })) != Some(&OccurrenceNode::Expression(slot.expression))
         || !prefix.iter().all(|item| match &item.kind {
             BlockItemKind::Evaluation { expression } => structure.checker_directives.contains_key(expression),
+            BlockItemKind::Assignment { group } => private_literal_value_arm_assignment(calls, *group),
             BlockItemKind::Binding(binding) => match (binding.receivers(), &binding.initialization) {
                 ([receiver], BindingInitialization::Outputs(outputs))
                     if receiver.contextual_storage.is_none() && outputs.secondary.is_empty()
