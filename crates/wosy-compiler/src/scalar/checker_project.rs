@@ -17078,11 +17078,16 @@ fn closed_startup_lexical_literal_writes(body: &FunctionCallSites) -> bool {
 #[cfg(feature = "internal-checker")]
 fn closed_scoped_contextual_boolean_frame(body: &FunctionCallSites) -> bool {
     use super::checker_directive::{CheckerStateSelection, CheckerStateType};
-    use super::reference::PlainNameIdentity;
+    use super::reference::{CheckerOrdinaryBoolean as Boolean, PlainNameIdentity};
     let structure = &body.structure;
     let value = |site| structure.checked_types.expressions.get(&site) == Some(&ScalarType::Bool)
         && (structure.checker_ordinary_literal_atoms.contains_key(&site)
             || matches!(body.prepared_plain_name(site), Some(PlainNameIdentity::Lexical(_))));
+    let typed_boolean_atom = |site| {
+        let mut predicate = structure.checker_ordinary_booleans.get(&site);
+        while let Some(Boolean::Not(operand)) = predicate { predicate = Some(operand.as_ref()); }
+        matches!(predicate, Some(Boolean::Binding(_) | Boolean::ContextualBinding(_) | Boolean::Constant(_)))
+    };
     body.checker_returns_unit() && body.contextual_formal().is_none()
         && structure.checker_has_bool_contextual_declaration
         && structure.checker_contextual_declarations.is_empty()
@@ -17099,7 +17104,7 @@ fn closed_scoped_contextual_boolean_frame(body: &FunctionCallSites) -> bool {
                     && structure.checker_contextual_occurrences.contains(&destination) && value(rhs)))
         && structure.checker_directives.iter().all(|(site, directive)|
             directive.operation == CheckerOperation::Require
-                && (super::checker_flow::exact_startup_ordinary_atom(structure, *site)
+                && (typed_boolean_atom(*site)
                     || matches!(directive.predicate, Some(CheckerPredicate::Boolean(_))))
                 && matches!(directive.output.code_value, CheckerCode::Literal(_))
                 && !directive.output.has_module_values
@@ -18148,7 +18153,15 @@ fn collect_unreached_authored_paths(
                 }
             }
         }
-        let result = if proof_free_ranks && closed_independent_boolean_root(body) {
+        let result = if proof_free_ranks && closed_scoped_contextual_boolean_frame(body) {
+            // An independent callable starts with unrestricted entries. Keep
+            // lexical scope and overwritten values in its symbolic rows, and
+            // use the same history sink for the user's selected quota.
+            super::checker_flow::search_callable_history_frame(body, IntegerRequirementEntry::Arbitrary,
+                &work, None, false, super::checker_flow::HistoryFrameEffects::ScopedContextualBoolean, None,
+                |failure, steps| record((ordinal,item), failure, &[], steps))
+                .map(|(completion, _)| completion)
+        } else if proof_free_ranks && closed_independent_boolean_root(body) {
             // This declaration has no receiving call, but its return paths
             // and obligations must still be traced from unrestricted arguments.
             super::checker_flow::search_callable_history_frame(body, IntegerRequirementEntry::Arbitrary,
