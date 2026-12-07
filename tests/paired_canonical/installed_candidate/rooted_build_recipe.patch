@@ -3516,10 +3516,10 @@ index 0000000..5b66da3
 +}
 diff --git a/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
 new file mode 100644
-index 0000000..ff921c0
+index 0000000..ea34efe
 --- /dev/null
 +++ b/crates/wosy-cli/src/declared_artifact_delivery.rs
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,257 @@
 +//! The daemon's entire selected roster. An artifact index is not a binary
 +//! cache receipt: execution needs an independently verified variant result.
 +use std::{collections::BTreeMap, io};
@@ -3542,6 +3542,7 @@ index 0000000..ff921c0
 +    /// A compiler derivation witness, not authorization to reuse the final
 +    /// binary. Absent when the daemon cannot observe its linked runtime.
 +    pub retained_partition: Option<NodeId>,
++    pub comptime_absent: bool,
 +    pub llvm_digest: NodeId,
 +    pub llvm_length: usize,
 +}
@@ -3582,6 +3583,22 @@ index 0000000..ff921c0
 +    pub fn root(&self) -> NodeId { self.root }
 +    pub fn profile(&self) -> &str { &self.profile }
 +    pub fn variants(&self) -> &BTreeMap<String, ArtifactInput> { &self.variants }
++
++    /// Fill the compiler-owned part of a no-comptime candidate key from
++    /// the selected result, never from the candidate's own manifest. The
++    /// selected builder/environment and output bytes still need separate
++    /// verification. No result is returned for an unobserved comptime cut.
++    pub fn observed_no_comptime_artifact_roots(&self, name: &str) -> Option<crate::artifact_reuse::ArtifactRoots> {
++        let variant = &self.variants.get(name)?.variant;
++        if !variant.comptime_absent { return None; }
++        Some(crate::artifact_reuse::ArtifactRoots {
++            package_source: variant.package_sources.hex(),
++            patch_stacks: variant.locked_inputs_and_patches.hex(),
++            dependencies: variant.dependency_routes.hex(),
++            partitioned_ir: variant.retained_partition?.hex(),
++            comptime_results: None,
++        })
++    }
 +}
 +
 +/// Validate completeness against the authoritative manifest loaded for this
@@ -3709,7 +3726,7 @@ index 0000000..ff921c0
 +        let input = |artifact: &str, output: &str| ArtifactInput { llvm: Vec::new(), variant: Variant {
 +            artifact: artifact.into(), output: output.into(),
 +            package_sources: node, dependency_routes: node, locked_inputs_and_patches: node,
-+            selected_codegen: node, compiler_image: node, retained_partition: Some(node), llvm_digest: node, llvm_length: 0,
++            selected_codegen: node, compiler_image: node, retained_partition: Some(node), comptime_absent: true, llvm_digest: node, llvm_length: 0,
 +        }};
 +        let mut received = BTreeMap::from([("main".into(), input("Main", "native"))]);
 +        assert!(check_selected_variants(&received, &target, "dev").is_err());
@@ -3731,7 +3748,7 @@ index 0000000..ff921c0
 +        let variant = || Variant {
 +            artifact: "View".into(), output: "native".into(),
 +            package_sources: root, dependency_routes: root, locked_inputs_and_patches: root,
-+            selected_codegen: root, compiler_image: root, retained_partition: Some(root), llvm_digest: NodeId(*blake3::hash(&payload).as_bytes()),
++            selected_codegen: root, compiler_image: root, retained_partition: Some(root), comptime_absent: true, llvm_digest: NodeId(*blake3::hash(&payload).as_bytes()),
 +            llvm_length: payload.len(),
 +        };
 +        let header = Header { root, profile: "dev".into(), sequence: 7, replay_required: false,
@@ -3807,10 +3824,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..845786a
+index 0000000..6b73d81
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1107 @@
+@@ -0,0 +1,1111 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -4669,7 +4686,10 @@ index 0000000..845786a
 +            assert_eq!(cold_named.variants().len(), 2);
 +            assert!(!cold_named.variants()["main"].llvm.is_empty());
 +            assert!(!cold_named.variants()["secondary"].llvm.is_empty());
-+            assert!(cold_named.variants()["main"].variant.retained_partition.is_some());
++            let cold_compiler_inputs = cold_named.observed_no_comptime_artifact_roots("main").unwrap();
++            assert_eq!(cold_compiler_inputs.partitioned_ir,
++                cold_named.variants()["main"].variant.retained_partition.unwrap().hex());
++            assert!(cold_named.observed_no_comptime_artifact_roots("unknown").is_none());
 +            assert!(cold_named.variants()["secondary"].variant.retained_partition.is_some());
 +            assert_ne!(cold_named.variants()["main"].variant.selected_codegen,
 +                cold_named.variants()["secondary"].variant.selected_codegen);
@@ -4733,6 +4753,7 @@ index 0000000..845786a
 +            assert_retained_roster(builder_selection.clone());
 +            let changed_builder = named_artifacts(&root, builder_selection.root, 16 << 20, &worker).unwrap();
 +            assert_eq!(changed_builder.variants()["main"], restored.variants()["main"]);
++            assert_eq!(changed_builder.observed_no_comptime_artifact_roots("main").unwrap(), cold_compiler_inputs);
 +            assert_ne!(changed_builder.variants()["secondary"].variant.selected_codegen, restored.variants()["secondary"].variant.selected_codegen);
 +            assert_eq!(changed_builder.variants()["secondary"].llvm, restored.variants()["secondary"].llvm);
 +            assert_eq!(changed_builder.variants()["secondary"].variant.retained_partition,
@@ -7066,10 +7087,10 @@ index 0000000..aae9728
 +}
 diff --git a/crates/wosy-cli/src/retained_build_exchange.rs b/crates/wosy-cli/src/retained_build_exchange.rs
 new file mode 100644
-index 0000000..2a0165f
+index 0000000..e53da1e
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_build_exchange.rs
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,216 @@
 +//! Drive the existing rooted Build protocols on the one daemon graph.
 +//! This transport never calls an external builder or publishes a client file.
 +use std::{path::Path, time::{Duration, Instant}};
@@ -7216,7 +7237,8 @@ index 0000000..2a0165f
 +                artifact: artifact.artifact_identity, output: artifact.output,
 +                package_sources: source.package_sources, dependency_routes: source.dependency_routes,
 +                locked_inputs_and_patches: source.locked_inputs_and_patches, selected_codegen: source.selected_codegen,
-+                compiler_image: partition.compiler_image, retained_partition, llvm_digest: partition.digest, llvm_length: partition.bytes.len(),
++                compiler_image: partition.compiler_image, retained_partition, comptime_absent: partition.comptime_absent,
++                llvm_digest: partition.digest, llvm_length: partition.bytes.len(),
 +            }));
 +            bodies.insert(key, partition.bytes);
 +        }
@@ -14394,7 +14416,7 @@ index 5c3b482..e42312a 100644
              image, PROTECTED, limit, &mut marks)?;
          walk(&mut reader, candidates.iter().map(|&root| (root, WalkOrigin::Published)),
 diff --git a/crates/wosy-daemon/src/rooted_llvm.rs b/crates/wosy-daemon/src/rooted_llvm.rs
-index 2f4e297..87026a8 100644
+index 2f4e297..0c74fb5 100644
 --- a/crates/wosy-daemon/src/rooted_llvm.rs
 +++ b/crates/wosy-daemon/src/rooted_llvm.rs
 @@ -9,7 +9,7 @@ use super::{
@@ -14462,7 +14484,17 @@ index 2f4e297..87026a8 100644
  }
 
  impl RootedNamedArtifact {
-@@ -145,19 +164,34 @@ struct ProjectionEvidence {
+@@ -130,6 +149,9 @@ pub struct RootedLlvmPartition {
+     pub grammar_verified_files: usize,
+     pub grammar_reparsed_files: usize,
+     pub grammar_verification: Duration,
++    /// True only when every file in the reachable executable cut has
++    /// authenticated grammar evidence proving absence of comptime blocks.
++    pub comptime_absent: bool,
+ }
+
+ #[derive(Clone, Copy, PartialEq, Eq)]
+@@ -145,19 +167,34 @@ struct ProjectionEvidence {
  }
 
 
@@ -14499,7 +14531,7 @@ index 2f4e297..87026a8 100644
          ))?;
          serde_json::to_writer(&mut routes, &(
              &metadata.source.package, &metadata.source.path, metadata.imports.len(), module.imports.len(),
-@@ -170,18 +204,23 @@ fn named_artifact_source_input(
+@@ -170,18 +207,23 @@ fn named_artifact_source_input(
              routes.update(&(ordinal.0 as u64).to_le_bytes());
          }
      }
@@ -14528,7 +14560,7 @@ index 2f4e297..87026a8 100644
      })
  }
 
-@@ -205,6 +244,8 @@ pub(super) struct ScalarPlan {
+@@ -205,6 +247,8 @@ pub(super) struct ScalarPlan {
      order: RootedOrder,
      receipt_key: Option<ExecutableLlvmKey>,
      stable_symbols: bool,
@@ -14537,7 +14569,15 @@ index 2f4e297..87026a8 100644
  }
 
  pub(super) struct ScalarObservation<T> {
-@@ -360,6 +401,64 @@ impl SourceStore {
+@@ -216,6 +260,7 @@ pub(super) struct ScalarObservation<T> {
+     module_count: usize,
+     grammar_reparsed_files: usize,
+     grammar_verification: Duration,
++    comptime_absent: bool,
+ }
+
+ pub(super) enum ScalarOutcome<T> {
+@@ -360,6 +405,64 @@ impl SourceStore {
          Ok((answer, builder))
      }
 
@@ -14602,7 +14642,7 @@ index 2f4e297..87026a8 100644
      fn finish_ll(
          &self, lease: &SourceLease, result: &RootedLlvmProjection, evidence: ProjectionEvidence,
      ) -> Result<Option<Arc<ExecutableLlvmReceipt>>> {
-@@ -395,15 +494,51 @@ impl SourceStore {
+@@ -395,15 +498,51 @@ impl SourceStore {
          Ok(admitted.and_then(|(receipt, retired)| { drop(retired); receipt }))
      }
 
@@ -14656,7 +14696,7 @@ index 2f4e297..87026a8 100644
              &tx, lease.grant().root, profile, Some(&requested), limits, version,
              ExecutableReceiptPolicy::Derivation,
          )? {
-@@ -413,15 +548,41 @@ impl SourceStore {
+@@ -413,15 +552,41 @@ impl SourceStore {
                  return Ok(Projection::Unsupported(reason));
              }
          };
@@ -14701,7 +14741,7 @@ index 2f4e297..87026a8 100644
              RootedLlvmProjection::Unsupported(reason) => Projection::Unsupported(reason),
              RootedLlvmProjection::Rejected(reason) => Projection::Rejected(reason),
          })
-@@ -499,7 +660,7 @@ impl SourceStore {
+@@ -499,7 +664,7 @@ impl SourceStore {
          let receipt_key = if receipts != ExecutableReceiptPolicy::Derivation {
              None
          } else if let Some((_, _, source)) = &named_artifact {
@@ -14710,7 +14750,7 @@ index 2f4e297..87026a8 100644
          } else if identity == RootedLlvmIdentity::Executable {
              Some(ExecutableLlvmKey::new(image, config_id, executable, dependencies, &profile, &order))
          } else {
-@@ -508,7 +669,7 @@ impl SourceStore {
+@@ -508,7 +673,7 @@ impl SourceStore {
          let layout = ScalarTargetLayout { pointer_size: layout.pointer_size, pointer_alignment: layout.pointer_alignment };
          Ok(ScalarPlanning::Ready(ScalarPlan {
              named_artifact, root, profile, exports: artifact.exports, backend: artifact.backend, output: artifact.output, layout,
@@ -14719,7 +14759,7 @@ index 2f4e297..87026a8 100644
          }))
      }
 
-@@ -519,7 +680,9 @@ impl SourceStore {
+@@ -519,7 +684,9 @@ impl SourceStore {
          use RootedLlvmProjection as Projection;
          let exports = plan.exports.take();
          let identity = plan.identity;
@@ -14730,7 +14770,7 @@ index 2f4e297..87026a8 100644
              else { RootedLlvmOrigin::LiveExecutableReceipt };
          let receipt_key = plan.receipt_key;
          let ordinary = self.observe_planned_scalar(tx, plan, limits,
-@@ -532,7 +695,10 @@ impl SourceStore {
+@@ -532,12 +699,16 @@ impl SourceStore {
                          Ok(partition) => partition,
                          Err(error) => return Ok(Err(error)),
                      };
@@ -14742,7 +14782,13 @@ index 2f4e297..87026a8 100644
                  })?;
          let project = |bytes, digest, origin| Projection::Emitted(RootedLlvmPartition {
              source_root: ordinary.root, profile: ordinary.profile, compiler_image: ordinary.image, identity, origin, bytes, digest,
-@@ -566,7 +732,7 @@ impl SourceStore {
+             grammar_verified_files: ordinary.module_count, grammar_reparsed_files: ordinary.grammar_reparsed_files,
+             grammar_verification: ordinary.grammar_verification,
++            comptime_absent: ordinary.comptime_absent,
+         });
+         match ordinary.outcome {
+             ScalarOutcome::Unsupported(reason) => Ok(Projection::Unsupported(reason)),
+@@ -566,13 +737,15 @@ impl SourceStore {
          use RootedLlvmRejection as Rejection;
          use RootedLlvmUnsupported as Unsupported;
 
@@ -14751,30 +14797,64 @@ index 2f4e297..87026a8 100644
          let policy = parser.id();
          let module_count = order.modules.len();
          let mut grammar_verification = Duration::ZERO;
-@@ -600,7 +766,11 @@ impl SourceStore {
+         let mut grammar_reparsed_files = 0;
+-        let complete = |outcome, grammar_reparsed_files, grammar_verification| Ok(ScalarObservation {
++        let mut comptime_absent = true;
++        let complete = |outcome, grammar_reparsed_files, grammar_verification, comptime_absent| Ok(ScalarObservation {
+             outcome, root, profile, image, workspace, module_count, grammar_reparsed_files, grammar_verification,
++            comptime_absent,
+         });
+         let cache_hit = llvm_memo.as_ref().is_some_and(|(receipt, _)| receipt.is_some());
+         let compile_modules = if !cache_hit { module_count } else { 0 };
+@@ -586,7 +759,7 @@ impl SourceStore {
+             if module.file.metadata.source.path.as_path().to_str().is_none_or(|path| path.contains('\\')) {
+                 // Legacy ordinary Build rewrites the display path. This is
+                 // not the same identity as the rooted native path.
+-                return complete(ScalarOutcome::Unsupported(Unsupported::LegacySourcePath), 0, Duration::ZERO);
++                return complete(ScalarOutcome::Unsupported(Unsupported::LegacySourcePath), 0, Duration::ZERO, false);
+             }
+             if !cache_hit {
+                 let (owner, authored) = identity.owner(file_source(&module.file)?, module.file.executable, stable_symbols);
+@@ -600,7 +773,12 @@ impl SourceStore {
          let mut authored_sources = HashMap::new();
          let mut original_owners = original_owners.into_iter();
          for (ordinal, module) in order.modules.into_iter().enumerate() {
 -            let grammar_known = llvm_memo.is_some() && self.grammar_receipts.contains(&module.file);
 +            let grammar = llvm_memo.as_ref().and_then(|_| self.grammar_receipts.authored_comptime(&module.file));
 +            let grammar_known = grammar.is_some();
++            comptime_absent &= grammar != Some(true);
 +            if no_comptime && grammar == Some(true) {
-+                return complete(ScalarOutcome::Unsupported(Unsupported::RequiresSelectedComptime), grammar_reparsed_files, grammar_verification);
++                return complete(ScalarOutcome::Unsupported(Unsupported::RequiresSelectedComptime), grammar_reparsed_files, grammar_verification, false);
 +            }
              let trees = match (cache_hit, grammar_known) {
                  (true, true) => FileTree::None,
                  (true, false) => FileTree::Authored,
-@@ -619,6 +789,9 @@ impl SourceStore {
+@@ -615,10 +793,14 @@ impl SourceStore {
+             if !grammar_known {
+                 let verification = Instant::now();
+                 let Some(present) = verified_authored_comptime(&module.file, &parser.categories, &checked)? else {
+-                    return complete(ScalarOutcome::Unsupported(Unsupported::AuthoredGrammarNotVerified), grammar_reparsed_files, grammar_verification);
++                    return complete(ScalarOutcome::Unsupported(Unsupported::AuthoredGrammarNotVerified), grammar_reparsed_files, grammar_verification, false);
                  };
++                comptime_absent &= !present;
                  grammar_verification += verification.elapsed();
                  grammar_reparsed_files += 1;
 +                if no_comptime && present {
-+                    return complete(ScalarOutcome::Unsupported(Unsupported::RequiresSelectedComptime), grammar_reparsed_files, grammar_verification);
++                    return complete(ScalarOutcome::Unsupported(Unsupported::RequiresSelectedComptime), grammar_reparsed_files, grammar_verification, false);
 +                }
                  if let Some((_, grammar)) = llvm_memo.as_mut() { grammar.verified(&module.file, present); }
              }
              if cache_hit { continue; }
-@@ -722,6 +895,26 @@ mod tests {
+@@ -663,7 +845,7 @@ impl SourceStore {
+             };
+             input.push((declarations, bindings));
+         }
+-        let result = |outcome| complete(outcome, grammar_reparsed_files, grammar_verification);
++        let result = |outcome| complete(outcome, grammar_reparsed_files, grammar_verification, comptime_absent);
+         if cache_hit {
+             // This branch never prepares compiler state and is available
+             // only to LLVM projection, not to historical diagnostics.
+@@ -722,6 +904,26 @@ mod tests {
      use std::task::Poll;
      use wosy_protocol::BuildSourceSelection;
 
