@@ -160,6 +160,34 @@ def malformed_parity(binary,incumbent):
         assert check(binary,root,"dev")==oracle
 
 
+def standard_command_parity(binary, incumbent):
+    binary, incumbent = (Path(path).absolute() for path in (binary, incumbent))
+    cases = (
+        ("check", "app", "--profile", "dev", "--all-errors"),
+        ("check", "app", "--profile", "no_such_profile", "--main-flow-only", "--all-errors"),
+        ("check", "no_such_target", "--profile", "dev", "--main-flow-only", "--all-errors"),
+        ("build", "app", "--profile", "dev"),
+    )
+    with tempfile.TemporaryDirectory(prefix="wosy-standard-cli-") as work:
+        prefix = Path(work)
+        (prefix / "bin").mkdir()
+        no_companion = prefix / "bin/wosy"
+        os.link(binary, no_companion)
+        project = prefix / "project"
+        fixture(project, "true", single=True)
+
+        def run(tool, argv):
+            done = subprocess.run([tool, *argv], cwd=project, capture_output=True, timeout=30)
+            return done.returncode, done.stdout, done.stderr
+
+        for argv in cases:
+            oracle = run(incumbent, argv)
+            assert run(binary, argv) == oracle, (argv, oracle, run(binary, argv))
+            if argv[0] == "build" or "--main-flow-only" not in argv:
+                received = run(no_companion, argv)
+                assert received == oracle, (argv, oracle, received)
+
+
 def reject_modified_install(path):
     binary = Path(path).absolute()
     # Use a private disposable staging prefix on the same filesystem.
@@ -193,3 +221,4 @@ if __name__ == "__main__":
     reject_modified_install(sys.argv[1])
     proof_parity(sys.argv[1], sys.argv[2])
     malformed_parity(sys.argv[1], sys.argv[2])
+    standard_command_parity(sys.argv[1], sys.argv[2])
