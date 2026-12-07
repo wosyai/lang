@@ -4071,7 +4071,10 @@ fn stage_joined_assignment_owners<'ctx>(
     assignment: &ScalarAssignment,
     values: &[AssignmentValue<'ctx>],
     previous: &mut [Option<JoinedAssignmentPrevious<'ctx>>],
+    previous_count: usize,
 ) -> Result<Vec<Option<inkwell::values::IntValue<'ctx>>>, String> {
+    let retained = previous.iter().take(previous_count).flatten()
+        .map(|old| (old.owner_slot, old.storage)).collect::<std::collections::HashSet<_>>();
     let mut owners = vec![None; previous.len()];
     let mut transferred = HashMap::new();
     let mut sources = Vec::new();
@@ -4096,6 +4099,10 @@ fn stage_joined_assignment_owners<'ctx>(
                 )
             })?;
         if matches!(classification, CheckedAssignmentOwner::Borrowed) {
+            continue;
+        }
+        if retained.contains(&(source.owner_slot, source.storage)) {
+            owners[position] = Some(context.bool_type().const_zero());
             continue;
         }
         if source.owner_slot == previous.owner_slot && source.storage == previous.storage {
@@ -4332,7 +4339,7 @@ fn emit_assignment<'ctx, 'module>(
         })
         .collect::<Result<Vec<_>, String>>()?;
     let owners =
-        stage_joined_assignment_owners(context, state, assignment, &values, &mut previous)?;
+        stage_joined_assignment_owners(context, state, assignment, &values, &mut previous, previous_count)?;
     if previous_count > 0 {
         for previous in previous.iter_mut().take(previous_count).flatten() {
             previous.owner = context.bool_type().const_zero();
@@ -4485,7 +4492,7 @@ fn emit_project_assignment<'ctx, 'module>(
         })
         .collect::<Result<Vec<_>, String>>()?;
     let owners =
-        stage_joined_assignment_owners(context, state, assignment, &values, &mut previous)?;
+        stage_joined_assignment_owners(context, state, assignment, &values, &mut previous, previous_count)?;
     if previous_count > 0 {
         for previous in previous.iter_mut().take(previous_count).flatten() {
             previous.owner = context.bool_type().const_zero();
@@ -4624,6 +4631,9 @@ fn stage_discarded_checked_assignment_owners<'ctx>(
         releases.push(release);
     }
     for source in transfers {
+        if let Some((owner, _)) = state.joined_return_bindings.get(source) {
+            state.builder.build_store(*owner, context.bool_type().const_zero()).map_err(builder_error)?;
+        }
         state.automatic_return_result_owners.remove(source);
         state.checked_owner_flags.remove(source);
     }
@@ -5215,6 +5225,8 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
                 match expression {
                     ScalarExpression::Assignment(assignment) => state.assignment_checked_receipts
                         .get(&(assignment.span.start, assignment.span.end, output_position)).copied().flatten(),
+                    ScalarExpression::Name { .. } if joined_source.is_some() =>
+                        joined_source.map(|source| source.owned),
                     ScalarExpression::Name { name, .. } if state.automatic_return_result_owners.contains_key(name) =>
                         Some(state.checked_owner_flags.get(name).copied()
                             .unwrap_or_else(|| context.bool_type().const_int(1, false))),
