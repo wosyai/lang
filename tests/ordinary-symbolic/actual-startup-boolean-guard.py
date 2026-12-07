@@ -51,8 +51,8 @@ guard_dead = f"""%%start
 
 def test():
     alternatives = (
-        ("startup-unreached-rhs", guard_dead.replace("startup();", "startup();\ncheck(4);"), 0, True),
-        ("startup-reached-rhs", guard_dead.replace("startup();", "startup();\ncheck(4);").replace("entry > 4 &&","entry >= 4 &&"),136,True),
+        ("startup-unreached-rhs", guard_dead.replace("startup();", "startup();\ncheck(4);"), 0),
+        ("startup-reached-rhs", guard_dead.replace("startup();", "startup();\ncheck(4);").replace("entry > 4 &&","entry >= 4 &&"),136),
     )
     with tempfile.TemporaryDirectory(prefix="dev3-bool-guard-") as path:
         root=Path(path)
@@ -60,13 +60,12 @@ def test():
         for target in ("native","wasm-wasip1"):
             (root/"wosy.toml").write_text(manifest.format(output=target))
             for scope in ("--main-flow-only","--declared-package"):
-                for case, source, expected, startup in alternatives:
+                for case, source, expected_code in alternatives:
                     (root/"src/main.w").write_text(source)
                     for quota in ((), ("--all-errors",)):
                         result=subprocess.run([cli,"check",scope,*quota],cwd=root,capture_output=True,timeout=20)
-                        exact = expected if startup or scope == "--declared-package" else 0
-                        expected = (exact, b"REACHED-CALLEE" if exact else b"")
-                        print(target,scope,quota,case, result.returncode, exact, result.stderr, flush=True)
+                        expected = (expected_code, b"REACHED-CALLEE" if expected_code else b"")
+                        print(target, scope, quota, case, result.returncode, expected_code, result.stderr, flush=True)
                         assert (result.returncode, result.stderr) == expected and not result.stdout, result
                         assert {str(p.relative_to(root)) for p in root.rglob("*")} == {
                             'src', 'src/main.w', 'wosy.toml',
