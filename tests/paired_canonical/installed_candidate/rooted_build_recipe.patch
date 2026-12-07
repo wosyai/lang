@@ -3348,10 +3348,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..61260a0
+index 0000000..6d78053
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,910 @@
+@@ -0,0 +1,914 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -4205,9 +4205,9 @@ index 0000000..61260a0
 +            // This clone of the owner was created after the persistent store
 +            // reopened. Neither lexical result nor its LLVM body can come from
 +            // a previous process-local named-artifact memo.
-+            runtime.block_on(async {
++            let assert_retained_roster = |selection: wosy_protocol::BuildSourceSelection| runtime.block_on(async {
 +                let budget = std::time::Duration::from_secs(20);
-+                let session = worker.open_build_diagnostics(comment_selection.clone(), budget)
++                let session = worker.open_build_diagnostics(selection, budget)
 +                    .await.unwrap().unwrap();
 +                let limits = wosy_daemon::BaseCstAdmissionLimits {
 +                    records: 100_000, record_bytes: 16 << 20, graph_edges: 100_000,
@@ -4225,6 +4225,7 @@ index 0000000..61260a0
 +                    assert_eq!(artifact.partition.digest, cold_named[&key].variant.llvm_digest);
 +                }
 +            });
++            assert_retained_roster(comment_selection.clone());
 +            let restored = named_artifacts(&root, comment_selection.root, 16 << 20, &worker).unwrap();
 +            for name in ["main", "secondary"] {
 +                assert_eq!(restored[name].llvm, cold_named[name].llvm);
@@ -4239,6 +4240,7 @@ index 0000000..61260a0
 +            fs::write(root.join("wosy.toml"), builder_change).unwrap();
 +            let builder_selection = publish_build_source(&root, &annotation, &mut state, &reopened);
 +            assert_ne!(builder_selection.root, comment_selection.root);
++            assert_retained_roster(builder_selection.clone());
 +            let changed_builder = named_artifacts(&root, builder_selection.root, 16 << 20, &worker).unwrap();
 +            assert_eq!(changed_builder["main"], restored["main"]);
 +            assert_ne!(changed_builder["secondary"].variant.selected_codegen, restored["secondary"].variant.selected_codegen);
@@ -4256,6 +4258,8 @@ index 0000000..61260a0
 +            }
 +            assert!(!root.join(".wosy/incremental-daemon").exists());
 +            assert!(!root.join(".wosy/artifacts/app/dev/main/incremental/artifact-manifest.json").exists());
++            // The already completed closure borrows the worker; no later
++            // use may race closing its graph owner.
 +            drop(worker);
 +            runtime.block_on(Arc::try_unwrap(reopened).ok().unwrap().close()).unwrap();
 +        }
