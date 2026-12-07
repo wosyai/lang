@@ -61,7 +61,11 @@ impl ExecutedOrdinaryGeneration {
         if let Some(key) = verified.key.as_ref() {
             // Only retained compiler LLVM; never emit a tool or binary
             // cache receipt from an ordinary, unsealed tool environment.
-            let _ = stage.record_compiler_partition(key, &identity.llvm_input_identity);
+            let recorded = stage.record_compiler_partition(key, &identity.llvm_input_identity)
+                .map_err(|error| format!("cannot record verified compiler partition: {error}"))?;
+            if !recorded {
+                return Err("verified compiler partition did not match the staged bytes".into());
+            }
         }
         let prepared = stage.prepare_with_output(&inputs.manifest, output).map_err(|error| error.to_string())?;
         Ok(Self { source, inputs, prepared, builder_elapsed })
