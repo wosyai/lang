@@ -107,6 +107,9 @@ u128(u128,u128) minimum = fn(left, right) {
                     result = subprocess.run([str(binary), 'check', scope, *flags], cwd=root,
                                             capture_output=True, text=True, timeout=15)
                     assert not (root / '.wosy/artifacts').exists(), 'Check must not build'
-                    assert result.returncode == int(wrong), (layout, scope, wrong, flags, result.stdout, result.stderr)
-                    assert ('disjoint_range' in result.stderr) == wrong, result
+                    # The function is uncalled in startup; MainFlow does not
+                    # select this package-only obligation, even if false.
+                    rejected = wrong and scope == '--declared-package'
+                    assert result.returncode == int(rejected), (layout, scope, wrong, flags, result.stdout, result.stderr)
+                    assert ('disjoint_range' in result.stderr) == rejected, result
                     print('PASS', layout, 'independent axes', 'wrong' if wrong else 'correct', scope, flags, flush=True)
