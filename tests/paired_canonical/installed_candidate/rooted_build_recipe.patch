@@ -7393,7 +7393,7 @@ index 17d97ab..2426405 100644
      }
  }
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..925a057 100644
+index df9c9fd..0e12362 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
 @@ -1,4 +1,4 @@
@@ -7606,7 +7606,7 @@ index df9c9fd..925a057 100644
              eprintln!("incremental Build reused acknowledged authored CST for {restored} files in {target}");
          }
          Ok(partition)
-@@ -157,6 +222,251 @@ pub(super) fn build(
+@@ -157,6 +222,252 @@ pub(super) fn build(
      Ok(())
  }
 
@@ -7694,7 +7694,8 @@ index df9c9fd..925a057 100644
 +    plan: &crate::installed_main_flow::retained_builder_client::DeclaredBuildPlan,
 +) -> Result<bool, String> {
 +    let selected = plan.source.selection();
-+    let namespace = stage.store_path();
++    let output = stage.output_dir();
++    let namespace = output.parent().ok_or("staged artifact roster has no parent")?;
 +    let names = plan.builders.keys().cloned().collect();
 +    let configuration = ProjectConfiguration::load(root).map_err(|error| error.to_string())?;
 +    let mut candidates = Vec::new();
@@ -7858,7 +7859,7 @@ index df9c9fd..925a057 100644
  struct SelectedOrdinarySource {
      state: SqliteSourceState,
      acknowledged: AcknowledgedSourceGeneration,
-@@ -382,7 +692,7 @@ fn publish_generation(
+@@ -382,7 +693,7 @@ fn publish_generation(
          return if warm && !selected_comptime { Ok(false) }
              else { Err("workspace changed before incremental build".into()) };
      }
@@ -7867,7 +7868,7 @@ index df9c9fd..925a057 100644
          eprintln!("incremental build reused compiler LLVM for {}", selected.acknowledged.selection().root.hex());
      }
      let verified = if selected_comptime {
-@@ -399,7 +709,7 @@ fn publish_generation(
+@@ -399,7 +710,7 @@ fn publish_generation(
      {
          return Err("workspace changed during incremental build".into());
      }
@@ -7876,7 +7877,7 @@ index df9c9fd..925a057 100644
          eprintln!("incremental build {} compiler LLVM after {} current comptime (LLVM {} us; evaluator tools {} us; final builder {} us)",
              if partition.reused() { "reused" } else { "compiled" },
              if partition.evaluator_reused() { "reusing" } else { "executing" }, partition.llvm_elapsed().as_micros(),
-@@ -456,9 +766,11 @@ fn selected_source(
+@@ -456,9 +767,11 @@ fn selected_source(
              store.close().await?;
              cut = observed?;
          }
@@ -16461,10 +16462,10 @@ index 1f77394..941b642 100644
          openat2(libc::AT_FDCWD, path, FILE_FLAGS | libc::O_DIRECTORY, NO_LINKS)
      }
 diff --git a/crates/wosy-project/src/packages/artifact_generation.rs b/crates/wosy-project/src/packages/artifact_generation.rs
-index 7f7dada..173159a 100644
+index 7f7dada..d7387dc 100644
 --- a/crates/wosy-project/src/packages/artifact_generation.rs
 +++ b/crates/wosy-project/src/packages/artifact_generation.rs
-@@ -44,6 +44,227 @@ pub struct StagedArtifactGeneration {
+@@ -44,6 +44,225 @@ pub struct StagedArtifactGeneration {
      builder_inputs: Option<HeldBuilderInputs>,
  }
 
@@ -16540,8 +16541,6 @@ index 7f7dada..173159a 100644
 +    }
 +
 +    pub fn output_dir(&self) -> PathBuf { self.parent_path.join(&self.name) }
-+
-+    pub fn store_path(&self) -> &Path { &self.parent_path }
 +
 +    /// Flush successful outputs into an invisible generation. The final
 +    /// authored-source reservation does not have to cover this I/O.
@@ -16692,7 +16691,7 @@ index 7f7dada..173159a 100644
  /// A materialized manifest and pointer candidate, not yet visible as current.
  #[doc(hidden)]
  pub struct PreparedArtifactGeneration(StagedArtifactGeneration, StagedOutput);
-@@ -453,6 +674,24 @@ impl StagedArtifactGeneration {
+@@ -453,6 +672,24 @@ impl StagedArtifactGeneration {
          Ok(())
      }
 
@@ -16717,7 +16716,7 @@ index 7f7dada..173159a 100644
      pub fn capture_output(&self) -> io::Result<StagedOutput> {
          let file = self.dir.source(Path::new(OUTPUT)).map_err(io::Error::other)?
              .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "artifact generation has no executable"))?;
-@@ -551,7 +790,11 @@ impl PreparedArtifactGeneration {
+@@ -551,7 +788,11 @@ impl PreparedArtifactGeneration {
      /// The caller holds its final selected source/configuration reservation
      /// around this short cut. Return the specific generation manifest, not
      /// the mutable current path. Atomic replacement, not crash durability.
@@ -16730,7 +16729,7 @@ index 7f7dada..173159a 100644
          let mut stage = self.0;
          let current_parent = GitDirectory::new(GitDirectory::open_absolute(&stage.parent_path)?)
              .map_err(io::Error::other)?;
-@@ -569,10 +812,22 @@ impl PreparedArtifactGeneration {
+@@ -569,10 +810,22 @@ impl PreparedArtifactGeneration {
          publication.pointer.verify_at(&stage.parent, &stage.name.with_extension("manifest"))
              .map_err(|error| io::Error::other(format!("prepared generation pointer changed: {error}")))?;
          self.1.verify_at(&stage.dir, Path::new(OUTPUT))?;
@@ -16754,7 +16753,7 @@ index 7f7dada..173159a 100644
          Ok(generation_path)
      }
  }
-@@ -704,6 +959,7 @@ mod tests {
+@@ -704,6 +957,7 @@ mod tests {
              source_observations: Vec::new(),
              comptime: None,
              committed_builder_output: None,
