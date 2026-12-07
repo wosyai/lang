@@ -11721,6 +11721,34 @@ if (select(make()) != 12 || select(make_value()) != 12) {
     }
 }
 
+
+#[test]
+fn generated_enum_values_resolve_static_variants_inside_callable_branches() {
+    let text = r#"%%start
+enum Data { empty; pair(u64,u64); }
+u64() size = fn { 2 };
+Data[] values = [fn(position) {
+    if (position == 0) { Data::pair(position + 2, position + 3) } else { Data::empty }
+}; size()];
+u64 first = match (&values[0]) { empty { 0 } pair(left,right) { *left + *right } };
+u64 second = match (&values[1]) { empty { 0 } pair(left,right) { *left + *right } };
+if (first != 5 || second != 0) { core.system_panic(); };
+%%end"#;
+    for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for emitted in [
+            emit_scalar_build_single_module_llvm(&build),
+            emit_scalar_build_project_llvm(&build),
+        ] {
+            let ir = emitted.expect("materialize nullary and payload enum variants").to_text();
+            assert!(ir.contains("switch i32"), "{ir}");
+            assert!(ir.contains("enum_variant"), "{ir}");
+        }
+    }
+}
+
 #[test]
 fn passive_enum_payload_moves_through_typed_indirect_calls() {
     let text = r#"%%start

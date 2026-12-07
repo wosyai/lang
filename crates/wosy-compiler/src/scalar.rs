@@ -4793,13 +4793,32 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                     _ => None,
                 })
                 .collect();
+            let receiver = if identifiers.len() == 3 {
+                format!("{}.{}", identifiers[0].text(), identifiers[1].text())
+            } else {
+                identifiers[0].text().to_owned()
+            };
+            let name = identifiers.last().expect("qualified member name");
+            // Static enum selection is a zero-argument constructor, not an
+            // instance field. In particular lexical callable bodies acquire
+            // checked types without the outer module's member rewrite.
+            if actual.children_with_tokens().any(|element| {
+                element.into_token().is_some_and(|token| {
+                    token.kind() == SyntaxKind::Punctuation
+                        && matches!(token.text(), ":" | "::")
+                })
+            }) {
+                return ScalarExpression::EnumConstructor {
+                    enumeration: receiver,
+                    variant: name.text().to_owned(),
+                    arguments: Vec::new(),
+                    resolved: None,
+                    span: wosy_syntax::byte_span(actual),
+                };
+            }
             ScalarExpression::Member {
-                receiver: if identifiers.len() == 3 {
-                    format!("{}.{}", identifiers[0].text(), identifiers[1].text())
-                } else {
-                    identifiers[0].text().to_owned()
-                },
-                name: identifiers.last().expect("qualified member name").text().to_owned(),
+                receiver,
+                name: name.text().to_owned(),
                 enum_tag: None,
                 receiver_span: token_span(&identifiers[0]),
                 name_span: token_span(identifiers.last().expect("qualified member name")),
