@@ -210,7 +210,7 @@ fn resolve_expression_types(
 
 fn resolve_assignment_selector_types(
     place: &mut ScalarPlace,
-    resolve: &mut impl FnMut(&mut ScalarExpression),
+    resolve: &mut dyn FnMut(&mut ScalarExpression),
 ) {
     match place {
         ScalarPlace::Name { .. } => {}
