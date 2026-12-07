@@ -8361,7 +8361,9 @@ impl StructuralWalker<'_, '_> {
             WalkMode::Callable(_)
                 | WalkMode::CallableAllocationLength(_)
                 | WalkMode::ModuleInitialization { .. }
-        ) {
+        ) && !(matches!(self.mode, WalkMode::ModuleInitialization { .. })
+            && position.block == self.structure.root)
+        {
             for receiver in &binding.receivers {
                 scope
                     .types
@@ -8754,11 +8756,6 @@ fn walk_module_initialization(
                     binding.span,
                     &mut startup_scope,
                 )?;
-                for receiver in &binding.receivers {
-                    if let Some(binding) = startup_scope.names.get_mut(&receiver.name) {
-                        binding.module_storage = true;
-                    }
-                }
                 if let (WalkMode::ModuleInitialization { source, declarations },
                     BindingInitialization::Outputs(outputs), [receiver]) =
                     (&walker.mode, &binding_region.initialization, binding.receivers.as_slice())

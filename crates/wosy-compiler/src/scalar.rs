@@ -2896,8 +2896,8 @@ fn typecheck_scalar_project_with_occurrences(
                                 length,
                                 Some(&ScalarType::U64),
                                 &startup_types,
-                                &startup_names,
-                                &startup_folded,
+                                &BTreeSet::new(),
+                                &BTreeMap::new(),
                                 module,
                                 &modules,
                                 &mut diagnostics,
@@ -2916,7 +2916,7 @@ fn typecheck_scalar_project_with_occurrences(
                         continue;
                     }
                     let actual = TailConditionalTyping::Module { module, modules: &modules }
-                        .binding_primary_type(binding, &startup_types, &startup_names, &startup_folded,
+                        .binding_primary_type(binding, &startup_types, &BTreeSet::new(), &BTreeMap::new(),
                             &mut diagnostics, false, &overloads, &mut inference);
                     validate_output_receivers_in_module(
                         &binding.value,
@@ -2943,8 +2943,8 @@ fn typecheck_scalar_project_with_occurrences(
                     .validate_secondary_binding_initializers(
                         binding,
                         &startup_types,
-                        &startup_names,
-                        &startup_folded,
+                        &BTreeSet::new(),
+                        &BTreeMap::new(),
                         &mut diagnostics,
                         false,
                         &overloads,

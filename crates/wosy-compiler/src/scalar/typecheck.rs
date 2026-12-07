@@ -7512,8 +7512,8 @@ pub(super) fn validate(
                             length,
                             &ScalarType::U64,
                             &scope,
-                            &startup_names,
-                            &startup_folded,
+                            &BTreeSet::new(),
+                            &BTreeMap::new(),
                             program,
                             &mut diagnostics,
                             false,
@@ -7531,7 +7531,7 @@ pub(super) fn validate(
                     continue;
                 }
                 let actual = TailConditionalTyping::Program(program).binding_primary_type(
-                    binding, &scope, &startup_names, &startup_folded,
+                    binding, &scope, &BTreeSet::new(), &BTreeMap::new(),
                     &mut diagnostics, false, overloads, inference,
                 );
                 validate_output_receivers(
@@ -7554,8 +7554,8 @@ pub(super) fn validate(
                 TailConditionalTyping::Program(program).validate_secondary_binding_initializers(
                     binding,
                     &scope,
-                    &startup_names,
-                    &startup_folded,
+                    &BTreeSet::new(),
+                    &BTreeMap::new(),
                     &mut diagnostics,
                     false,
                     overloads,
