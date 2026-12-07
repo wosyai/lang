@@ -456,7 +456,7 @@ pub(super) fn refuting_point(
             return Some(None);
         }
     }
-    let image = |expr,d: Option<usize>| -> Option<IntegerSet> {
+    let image = |expr: &IntegerPairPartitionOutput,d: Option<usize>| -> Option<IntegerSet> {
         Some(match expr {
             IntegerPairPartitionOutput::Singleton(v) => v.as_ref().clone(),
             _ => axis_transform(expr, &identity)?.apply(inputs.get(d?)?, false),

@@ -496,6 +496,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
         }
         let MainFlowProofCases::Bare { first, rest } = &consumer.cases else { return Err(ProjectCheck::Unsupported); };
         let identity = IntegerAffineTransform::unit(false, BigInt::default());
+        let identity_transform = Rc::new(IntegerAffineTransform::unit(false, BigInt::default()));
         let mut any_active = false;
         for case in std::iter::once(first).chain(rest) {
             let domains = case.guard.integer_rectangle(body, &mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
@@ -659,6 +660,8 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                         MainFlowProofBound::Literal(bound) => PartitionedProofGoal::Literal(claim.relation()?, bound),
                         MainFlowProofBound::Entry(slot) if claim.relation == IntegerRelation::from_operator(&BinaryOperator::Equal) =>
                             PartitionedProofGoal::EntryEquality(slot),
+                        MainFlowProofBound::Entry(slot) =>
+                            PartitionedProofGoal::EntryAffineComparison { slot, transform: &identity_transform, relation: claim.relation()? },
                         MainFlowProofBound::EntryAffine { slot, transform } =>
                             PartitionedProofGoal::EntryAffineComparison { slot, transform, relation: claim.relation()? },
                         _ => return Err(ProjectCheck::Unsupported),
@@ -721,6 +724,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
             let eq = IntegerRelation::from_operator(&BinaryOperator::Equal);
             let composable_goal = match case.bound {
                 MainFlowProofBound::Entry(slot) if case.relation == eq => Some(PartitionedProofGoal::EntryEquality(slot)),
+                MainFlowProofBound::Entry(slot) => Some(PartitionedProofGoal::EntryAffineComparison { slot, transform: &identity_transform, relation: case.relation()? }),
                 MainFlowProofBound::EntryAffine {slot,transform} =>
                     Some(PartitionedProofGoal::EntryAffineComparison {slot,transform,relation: case.relation()?}),
                 MainFlowProofBound::Literal(bound) => Some(PartitionedProofGoal::Literal(case.relation()?,bound)),
