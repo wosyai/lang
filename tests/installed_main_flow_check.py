@@ -330,8 +330,7 @@ def run_ordinary(tool, arguments, *, cwd, env=None):
     if len(command) == len(arguments) + 1:
         return subprocess.run(command, cwd=cwd, env=env, capture_output=True, timeout=240)
     capacity = b"Shared build needs 1600 MiB free; found "
-    cutoff = time.monotonic() + 180
-    warned = False
+    cutoff = None
     while True:
         result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, timeout=900)
         if result.returncode != 73 or result.stdout or not result.stderr.startswith(capacity):
@@ -340,9 +339,9 @@ def run_ordinary(tool, arguments, *, cwd, env=None):
         free, separator, unit = suffix.partition(b" ")
         if not separator or not free.isdigit() or unit != b"MiB.\n":
             return result
-        if not warned:
+        if cutoff is None:
             print(f"waiting for ordinary Build capacity: {tool} (first refusal: {free.decode()} MiB)", flush=True)
-            warned = True
+            cutoff = time.monotonic() + 180
         if time.monotonic() >= cutoff:
             raise AssertionError(("shared capacity stayed below the Build floor", arguments, result.stderr))
         time.sleep(5)
