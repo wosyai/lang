@@ -558,6 +558,17 @@ if __name__ == "__main__":
     cli = str(Path(sys.argv[1]).resolve())
     cases = [(name, body, (a, b)) for name, (body, a, b) in VALID.items()]
     cases.extend((name, body, None) for name, body in INVALID.items())
+    cases.append(("guarded nominal borrowed across a non-owning call then updated", """
+        Cell available =? { .value = 7; };
+        if (&available == null) { 0 } else {
+            Cell moved = available;
+            u8 observed = observe_cell(&moved);
+            moved.value = 12;
+            observed + moved.value
+        }
+    """, (19, 19), """
+        u8(*Cell) observe_cell = fn(item) { (*item).value };
+    """))
     cases.extend([
         ("callee moves intact field through exclusive aggregate loan", """
             Holder item = { .cell = { .value = 2; }; .other = 5; };
