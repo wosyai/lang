@@ -1428,6 +1428,7 @@ fn assignment_match_arm_types(
     typing: TailConditionalTyping<'_>,
     diagnostics: &mut Vec<Diagnostic>,
     unsafe_context: bool,
+    unsafe_context: bool,
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> Vec<ScalarType> {

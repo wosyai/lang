@@ -10311,7 +10311,9 @@ u8(Pick) forward = fn(which) {
     if (first == 9 && second == 2.5 && third == 2) { 1 } else { 0 }
 };
 u8(Pick) infer = fn(which) {
-    first, second = match (which) { before { 4, 1.25 } after { 9, 2.5 } };
+    first, second = match (which) { before { 4, 1.25 } after {
+        if (which == Pick::after) { 9, 2.5 } else { 5, 1.5 }
+    } };
     if (first == 9 && second == 2.5) { 1 } else { 0 }
 };
 Pick global_choice = Pick::after;
