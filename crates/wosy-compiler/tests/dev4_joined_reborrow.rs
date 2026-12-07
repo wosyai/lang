@@ -1166,7 +1166,7 @@ fn joined_child_is_read_by_pure_conditional_callee() {
         "first = 3; u8 observed = pointer(child);");
     assert_ne!(live, program);
     check(&live, Expected::LiveConflict);
-    let opaque = program.replace("{ *value + 2 }", "{ u8 local = *value; local = local + 1; local + 1 }");
+    let opaque = program.replace("{ *value + 2 }", "{ u8 local = *value; if (local == 0) { core.system_panic(); }; local + 2 }");
     assert_ne!(opaque, program);
     check(&opaque, Expected::NullParent);
     // The larger expression preserves the value and all typed read effects.
@@ -1192,7 +1192,7 @@ fn selected_loan_reader_uses_exact_independent_boolean_formal() {
         "first = 3; u8 high = pointer(false, child);");
     assert_ne!(live, program);
     check(&live, Expected::LiveConflict);
-    let uncertified = program.replace("{ *value + 2 }", "{ u8 local = *value; local = local + 1; local + 1 }");
+    let uncertified = program.replace("{ *value + 2 }", "{ u8 local = *value; if (local == 0) { core.system_panic(); }; local + 2 }");
     assert_ne!(uncertified, program);
     check(&uncertified, Expected::NullParent);
 }
@@ -2063,6 +2063,39 @@ if (inspect(true) != 11 || inspect(false) != 9) { core.system_panic(); };
         "read_selected(choose && offset > 0, child, offset + 1)",
         "read_selected(choose && offset > 0, child, if (choose) { first = 22; offset + 1 } else { offset + 1 })",
     );
+    assert_ne!(program, effectful);
+    check(&effectful, Expected::Declined);
+}
+
+#[test]
+fn shared_reader_can_assign_only_its_resolved_local_scalar_storage() {
+    let program = r#"%%start
+u8 global = 0;
+u8(bool,*u8) read_selected = fn(adjust, value) {
+    u8 scratch = *value;
+    if (adjust) {
+        u8 scratch = 2;
+        scratch = scratch + 3;
+        scratch
+    } else {
+        scratch = scratch + 1;
+        scratch
+    }
+};
+u8(bool) inspect = fn(choose) {
+    u8 first = 7;
+    u8 second = 9;
+    *!u8 owner = null;
+    if (choose) { owner = &!first; } else { owner = &!second; };
+    *u8 child = &(*owner);
+    u8 observed = read_selected(choose, child);
+    first = 22;
+    if (first == 22) { observed } else { 0 }
+};
+if (inspect(true) != 5 || inspect(false) != 10) { core.system_panic(); };
+%%end"#;
+    check_case(program, Expected::Valid, Some("WOSY_JOINED_LOCAL_WRITE_IR_DIR"));
+    let effectful = program.replace("scratch = scratch + 3;", "global = scratch + 3;");
     assert_ne!(program, effectful);
     check(&effectful, Expected::Declined);
 }

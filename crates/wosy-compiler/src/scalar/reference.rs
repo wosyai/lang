@@ -16254,6 +16254,7 @@ fn exact_joined_reader_tree<'a>(
     legacy_inner: Option<&ScalarType>,
     formal_name: &impl Fn(OccurrenceOrdinal, ByteSpan) -> bool,
     lexical_name: &impl Fn(OccurrenceOrdinal, ByteSpan, ByteSpan) -> bool,
+    local_write: &impl Fn(BlockOrdinal, usize, &ScalarAssignment, ByteSpan, ByteSpan, &ScalarType) -> Option<OccurrenceOrdinal>,
 ) -> Option<bool> {
     struct LocalScalar<'a> {
         region: ByteSpan,
@@ -16271,6 +16272,21 @@ fn exact_joined_reader_tree<'a>(
                 let (ScalarBlockItem::Expression(output), prefix) = block.items.split_last()? else { return None };
                 if block.unsafe_context || region.span != block.span { return None; }
                 for (item, row) in prefix.iter().enumerate() {
+                    if let ScalarBlockItem::Assignment(assignment) = row {
+                        let [rhs] = assignment.values.as_slice() else { return None };
+                        let mut cursor = scope;
+                        let rhs = loop {
+                            let local = locals.get(cursor?)?;
+                            if let Some(rhs_node) = local_write(
+                                ordinal, item, assignment, local.region, local.declaration, local.ty,
+                            ) {
+                                break (rhs, rhs_node);
+                            }
+                            cursor = local.outer;
+                        };
+                        pending.push((ReaderTree::Expression(rhs.0, rhs.1), scope));
+                        continue;
+                    }
                     let ScalarBlockItem::LocalBinding(binding) = row else { return None };
                     let [receiver] = binding.receivers.as_slice() else { return None };
                     if binding.is_allocation || binding.fallible_assignment.is_some()
@@ -16389,7 +16405,7 @@ fn exact_joined_scalar_reader(
 ) -> Option<()> {
     // Existing certificates do not authorize a lexical scalar.
     (!exact_joined_reader_tree(ReaderTree::Expression(expression, ordinal), structure,
-        parameters, ordinary_formals, legacy_inner, formal_name, &|_, _, _| false)?).then_some(())
+        parameters, ordinary_formals, legacy_inner, formal_name, &|_, _, _| false, &|_, _, _, _, _, _| None)?).then_some(())
 }
 
 // Record a local rank edge separately from its certified false-entry read.
@@ -16479,6 +16495,32 @@ impl SharedScalarReadEffect {
                     && binding.kind == ReferenceBindingKind::Declared)
         };
         let formal_name = |occurrence, span| lexical_name(occurrence, function.body.span, span);
+        // A scalar temporary may be overwritten within the reader without
+        // touching the borrowed owner. Resolve the write from the same typed
+        // occurrence graph, never from the spelling of the local.
+        let local_write = |block, item, assignment: &ScalarAssignment, block_span, declaration_span, ty: &ScalarType| {
+            let [target] = assignment.targets.as_slice() else { return None };
+            if !matches!(target.place, ScalarPlace::Name { .. }) || !aggregate::ordinary_value(ty) {
+                return None;
+            }
+            let group = calls.assignments.get(&(block, item))?;
+            let evaluations = group.rhs_evaluations();
+            let destinations = group.destinations();
+            let ([rhs], [destination]) = (evaluations.as_slice(), destinations.as_slice()) else { return None };
+            if !group.projected_outputs().is_empty()
+                || !matches!(&destination.replacement, AssignmentReplacement::Resolved(actual) if actual == ty)
+                || structure.checked_types.places.get(&destination.destination) != Some(ty)
+                || structure.checked_types.expressions.get(&rhs.expression) != Some(ty)
+                || !matches!(calls.prepared_direct_destination(destination.destination), Some(DirectDestinationIdentity::Existing(binding))
+                    if binding.source == *source && binding.function_span == function.span
+                        && binding.block_span == block_span && binding.declaration_span == declaration_span
+                        && binding.kind == ReferenceBindingKind::Declared)
+            {
+                return None;
+            }
+            Some(rhs.expression)
+        };
+
         let parameters = calls.boundary.parameters.as_slice();
         if aggregate::ordinary_value(&result.ty) && calls.call_occurrences.is_empty()
             && parameters.iter().all(|slot| shared_scalar_formal_type(&slot.ty) || aggregate::ordinary_value(&slot.ty))
@@ -16487,7 +16529,7 @@ impl SharedScalarReadEffect {
                 parameters.iter().partition(|slot| shared_scalar_formal_type(&slot.ty));
             if !borrowed.is_empty() && exact_joined_reader_tree(
                 ReaderTree::Block(&function.body, structure.root, &result.ty), structure,
-                &borrowed, &values, None, &formal_name, &lexical_name,
+                &borrowed, &values, None, &formal_name, &lexical_name, &local_write,
             ) == Some(true) {
                 let narrow_receipt = matches!(parameters, [formal]
                     if matches!(&formal.ty, ScalarType::CheckedReference { inner, .. }
