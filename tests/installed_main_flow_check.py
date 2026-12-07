@@ -519,6 +519,62 @@ def equivalent_primitive_inputs(binary, incumbent):
                 print(profile, typ, "same typed value reused consumer; changed value recalculated with cold parity", flush=True)
 
 
+def contextual_boolean_parity(binary, incumbent):
+    """Use the original evaluator for changed scoped context on both layouts."""
+    binary, incumbent = (Path(path).absolute() for path in (binary, incumbent))
+    program = """%%start
+unit() startup = fn {
+    bool initial = [INPUT];
+    bool core.context.ready = initial;
+    if (core.context.ready) {
+        bool core.context.ready = core.context.ready;
+        core.context.ready = false;
+        core.require(core.context.ready, {
+            .stdout = ""; .stderr = "INNER-FALSE"; .code = 220;
+            .files = [{ .path = "inner.json"; .state = core.context.ready; }];
+        });
+    };
+    core.require(!core.context.ready, {
+        .stdout = ""; .stderr = "OUTER-TRUE"; .code = 221;
+        .files = [{ .path = "outer.json"; .state = core.context.ready; }];
+    });
+};
+startup();
+%%end
+"""
+    inner = b'{"type":{"kind":"bool"},"value":false}\n'
+    outer = b'{"type":{"kind":"bool"},"value":true}\n'
+
+    def invoke(cli, project, profile, flags):
+        result = subprocess.run([cli, "check", "app", "--profile", profile, *flags],
+                                cwd=project, capture_output=True, timeout=30)
+        files = {p.name: p.read_bytes()
+                 for p in (project / ".wosy/outputs/check").glob("*.json")}
+        return result.returncode, result.stdout, result.stderr, files
+
+    for profile, all_errors in product(("dev", "wasm"), (False, True)):
+        flags = ["--main-flow-only"] + (["--all-errors"] if all_errors else [])
+        expected = (220, b"", b"INNER-FALSE", {"inner.json": inner})
+        if all_errors:
+            expected = (220, b"", b"INNER-FALSEOUTER-TRUE", {"inner.json": inner, "outer.json": outer})
+        with tempfile.TemporaryDirectory(prefix="wosy-contextual-check-") as raw:
+            root = Path(raw)
+            warm, cold, reference = (root / name for name in ("warm", "cold", "incumbent"))
+            entry = fixture(warm, "true", single=True)
+            entry.write_text(program.replace("[INPUT]", "false"))
+            initial = invoke(binary, warm, profile, flags)
+            assert initial == (0, b"", b"", {}), (profile, flags, initial)
+            assert (warm / ".wosy/incremental-daemon").is_dir()
+            for project in (cold, reference):
+                fixture(project, "true", single=True).write_text(program.replace("[INPUT]", "true"))
+            entry.write_text(program.replace("[INPUT]", "true"))
+            actual = invoke(binary, warm, profile, flags)
+            assert actual == invoke(binary, cold, profile, flags) == invoke(incumbent, reference, profile, flags) == expected, (
+                profile, flags, actual, expected)
+            assert invoke(binary, warm, profile, flags) == expected
+    print("scoped Boolean state and first/all diagnostics matched warm and cold on both layouts")
+
+
 def observe_queries(binary, incumbent):
     proof_reuse(binary, incumbent)
     proof_reuse(binary, incumbent, boolean=True)
@@ -538,6 +594,7 @@ if __name__ == "__main__":
         main(binary, incumbent)
         reject_modified_install(binary)
         proof_parity(binary, incumbent)
+        contextual_boolean_parity(binary, incumbent)
         if observed or "--observe-reuse" in options:
             observe_queries(observed or binary, incumbent)
         if observed or "--include-lifecycle" in options:

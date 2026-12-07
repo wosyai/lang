@@ -20,6 +20,14 @@ verify_dev6_pin
 dev3=$(cd "$1" && pwd)
 export CARGO_TARGET_DIR=$(cd "$2" && pwd)
 parent=$(cd "$3" && pwd)
+# The package pins exact Cargo executable inodes without copying images.
+# Reject cross-device configurations before staging or compiling a binary.
+target_device=$(stat -c %d -- "$CARGO_TARGET_DIR")
+parent_device=$(stat -c %d -- "$parent")
+if [[ $target_device != "$parent_device" ]]; then
+  printf 'Packaged acceptance needs STAGING_PARENT on the same filesystem as SHARED_CARGO_TARGET (%s).\n' "$CARGO_TARGET_DIR" >&2
+  exit 64
+fi
 stage=$(mktemp -d "$parent/wosy-canonical-release.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 mkdir -p "$stage"/{sources,bin,libexec,observed/bin,observed/libexec}
