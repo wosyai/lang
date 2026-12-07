@@ -15099,7 +15099,14 @@ fn exact_returning_local_write_value(
     if let Some(value) = scalar_call_literal(structure, selected, ty, true) {
         return Some(Rc::new(IntegerSet::singleton(value)));
     }
-    if let Some((operator, operands)) = structure.checker_integer_write_operations.get(&selected) {
+    let operation = if selected == rhs {
+        structure.checker_integer_write_operations.get(&selected)
+    } else {
+        // The selected conditional block was authenticated as a single
+        // result expression. Its prepared arithmetic is a final output.
+        structure.checker_integer_final_operations.get(&selected)
+    };
+    if let Some((operator, operands)) = operation {
         // The destination is not written until both operands have read the
         // reached pre-write row. Its aliases retain their old values.
         let value = exact_row_integer_operation(calls, roots, row, ty, operator, operands)?;

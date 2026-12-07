@@ -92,6 +92,16 @@ computed_write = nested.replace("current = entry;", "current = current + entry;"
 computed_write_files = dict(nested_files, **{
     "current.json": b'{"type":{"kind":"i8"},"value":9}\n',
 })
+reversed_write = computed_write.replace("current + entry", "current - entry").replace("saved != 9", "saved != -5")
+reversed_write_files = dict(nested_files, **{
+    "current.json": b'{"type":{"kind":"i8"},"value":-5}\n',
+})
+# Both lanes yield 9 from different operations. Evaluating the siblings on
+# the wrong concrete tuple instead would yield -5.
+conditional_computed_write = computed_write.replace(
+    "current + entry", "if (entry > 0) { current + entry } else { current - entry }",
+)
+conditional_negative_write = conditional_computed_write.replace("forward(7)", "forward(-7)")
 cases = (
     ("unreached-effect", conditional,
         (196, b"PRIOR", {}), (196, b"PRIORUNCHANGED-OLDRETURNED-SELECTED",
@@ -103,6 +113,12 @@ cases = (
         (188, b"REVISED", {}), (188, b"REVISEDREVISEDAFTER-WRITE", {})),
     ("sequential-computed-returns", sequential_computed,
         (188, b"REVISED", {}), (188, b"REVISEDREVISEDAFTER-WRITE", {})),
+    ("reversed-lexical-write", reversed_write,
+        (188, b"REVISED", reversed_write_files), (188, b"REVISEDAFTER-WRITE", reversed_write_files)),
+    ("computed-branch-positive", conditional_computed_write,
+        (188, b"REVISED", computed_write_files), (188, b"REVISEDAFTER-WRITE", computed_write_files)),
+    ("computed-branch-negative", conditional_negative_write,
+        (188, b"REVISED", computed_write_files), (188, b"REVISEDAFTER-WRITE", computed_write_files)),
     ("computed-lexical-write", computed_write,
         (188, b"REVISED", computed_write_files), (188, b"REVISEDAFTER-WRITE", computed_write_files)),
     ("nested-local-write", nested,
