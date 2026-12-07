@@ -8604,7 +8604,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             let matches_plain_snapshot = snapshot_candidate
                 && closed_snapshot_history(body, linked_fixed_snapshot);
             let plain_unit_tree = search.proof_free_scalar_initializers && *expected == ScalarType::Unit
-                && !body.call_occurrences.is_empty() && closed_actual_unit_with_scalar_history_frame(body);
+                && (!body.call_occurrences.is_empty() || closed_startup_lexical_literal_writes(body))
+                && closed_actual_unit_with_scalar_history_frame(body);
             let ordinary_qualified = search.proof_free_scalar_initializers
                 && (matches_plain_scalar || plain_unit_tree || (*expected == ScalarType::Unit
                     && body.checker_named_route_frame() && literal_history_directives(body)));
@@ -8632,7 +8633,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 || !ordered.startup_site.is_some_and(|site|
                     std::ptr::eq(&site.topology.structure, structure) && site.occurrence == call)
                 || (!matches_plain_scalar && !matches_plain_snapshot && !matches_context_entry && !matches_pointee_entry
-                    && !closed_array_extent_history(body) && !body.checker_named_route_frame()) || (!matches_ranked && !matches_cited && !matches_context_entry && !matches_pointee_entry && !matches_plain_scalar && !plain_scalar_wrapper && !plain_unit_tree && (!body.call_occurrences.is_empty()
+                    && !plain_unit_tree && !closed_array_extent_history(body) && !body.checker_named_route_frame()) || (!matches_ranked && !matches_cited && !matches_context_entry && !matches_pointee_entry && !matches_plain_scalar && !plain_scalar_wrapper && !plain_unit_tree && (!body.call_occurrences.is_empty()
                     || !body.structure.checker_direct_targets.is_empty()))
                 || (!matches_plain_snapshot && !body.structure.checker_selected_snapshots.is_empty())
                 || !body.structure.module_storage_uses.is_empty()
@@ -16942,6 +16943,27 @@ fn closed_callable_history_body(body: &FunctionCallSites) -> bool {
     closed_callable_history_shape(body, false)
 }
 
+/// Admission for a reached typed body only. Each checked assignment writes
+/// a literal into an authenticated lexical scalar; evaluation still follows
+/// only reached branches and verifies lifetime of the lexical binding.
+#[cfg(feature = "internal-checker")]
+fn closed_startup_lexical_literal_writes(body: &FunctionCallSites) -> bool {
+    !body.assignments.is_empty()
+        && body.arms.is_empty()
+        && body.allocation_length_calls.is_empty()
+        && !body.structure.has_ordinary_contextual_places()
+        && !body.structure.checker_has_bool_contextual_declaration
+        && body.structure.checker_selected_snapshots.is_empty()
+        && body.structure.checker_ordinary_directive_calls.is_empty()
+        && body.structure.blocks.iter().all(|block| !block.unsafe_context)
+        && body.assignments.keys().all(|&(block, item)|
+            super::checker_flow::checked_scalar_assignment(body, super::control::BlockPosition { block, item })
+                .is_some_and(|(_, ty, rhs, destination)| is_integer_type(ty)
+                    && !body.structure.checker_contextual_occurrences.contains(&destination)
+                    && body.structure.checker_integer_literals.get(&rhs)
+                        .is_some_and(|value| integer_literal_fits_type(value, ty))))
+}
+
 #[cfg(feature = "internal-checker")]
 fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool {
     let scoped_context = body.structure.has_ordinary_contextual_places()
@@ -16958,7 +16980,8 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
                     && body.structure.checker_integer_literals.contains_key(&rhs)
                     && body.structure.checker_contextual_occurrences.contains(&destination))
         });
-    body.checker_returns_unit() && forwarded_float_history_frame(body) && (body.checker_named_route_frame() || scoped_context)
+    body.checker_returns_unit() && forwarded_float_history_frame(body)
+        && (body.checker_named_route_frame() || scoped_context || (actual && closed_startup_lexical_literal_writes(body)))
         && body.contextual_formal().is_none() && body.boundary.parameters.iter().all(|parameter|
             is_integer_type(&parameter.ty) || matches!(parameter.ty, ScalarType::F32 | ScalarType::F64)
             || (parameter.ty == ScalarType::Bool && (actual || body.checker_has_authored_match_history())))
