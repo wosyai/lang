@@ -47,6 +47,7 @@ fn callable_array_factory_contract_through_checked_llvm_lowering() {
     let cases = [
         ("fixed zero and order at startup", include_str!("../../../../tests/fixtures/build/array_factory_order/fixed-zero-and-observable-order.w")),
         ("fixed zero and order in a callable", include_str!("../../../../tests/fixtures/build/array_factory_order/fixed-zero-and-observable-order-lexical.w")),
+        ("widen fixed factory output with managed elements", include_str!("../../../../tests/fixtures/build/array_factory_order/fixed-callable-widening.w")),
         ("captured index factory at startup", include_str!("../../../../tests/fixtures/build/array_factory_order/runtime-captured-factory.w")),
         ("captured index factory in a callable", include_str!("../../../../tests/fixtures/build/array_factory_order/runtime-captured-factory-lexical.w")),
         ("factory selection before count at startup", include_str!("../../../../tests/fixtures/build/array_factory_order/selection-before-count.w")),
