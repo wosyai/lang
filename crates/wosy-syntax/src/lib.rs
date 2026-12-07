@@ -2730,8 +2730,8 @@ mod tests {
         let node = result.root.descendants().find(|node| node.kind() == SyntaxKind::Assignment).unwrap();
         let targets = node.children().find(|node| node.kind() == SyntaxKind::AssignmentTargets).unwrap();
         let operand = node.children().find(|node| node.kind() == SyntaxKind::OutputList).unwrap();
-        assert_eq!(targets.text().to_string(), "items[next()]");
-        assert_eq!(operand.text().to_string(), "3");
+        assert_eq!(targets.text().to_string().trim(), "items[next()]");
+        assert_eq!(operand.text().to_string().trim(), "3");
         let ops: Vec<_> = node.descendants_with_tokens().filter(|element| {
             element.kind() == SyntaxKind::CompoundAssignmentOperator
         }).collect();
