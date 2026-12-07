@@ -107,7 +107,7 @@ index 1fc5539..32bf780 100644
      PlannedCheckEffect, PlannedCheckPublication,
 diff --git a/crates/wosy-cli/src/artifact_inputs/builder_entry.rs b/crates/wosy-cli/src/artifact_inputs/builder_entry.rs
 new file mode 100644
-index 0000000..f803c71
+index 0000000..035cfc9
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_inputs/builder_entry.rs
 @@ -0,0 +1,46 @@
@@ -116,7 +116,7 @@ index 0000000..f803c71
 +use std::{fs::{File, Metadata}, io::Read, os::unix::fs::MetadataExt, path::{Component, Path}};
 +use rustix::fs::{self, Mode, OFlags, ResolveFlags};
 +
-+#[derive(Debug, Eq, PartialEq)]
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 +pub struct ObservedDirectBuilder {
 +    pub bytes: blake3::Hash,
 +}
@@ -158,13 +158,25 @@ index 0000000..f803c71
 +    }
 +}
 diff --git a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
-index 8d3e53e..1634573 100644
+index 8d3e53e..cba9e08 100644
 --- a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
 +++ b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
-@@ -71,6 +71,25 @@ impl ExecutedOrdinaryGeneration {
-         Ok(Self { source, inputs, prepared, builder_elapsed })
-     }
+@@ -12,6 +12,7 @@ pub struct ExecutedOrdinaryGeneration {
+     inputs: PendingBuilderInputs,
+     prepared: PreparedArtifactGeneration,
+     builder_elapsed: Duration,
++    direct_builder_entry: Option<super::ObservedDirectBuilder>,
+ }
 
+ impl ExecutedOrdinaryGeneration {
+@@ -68,7 +69,33 @@ impl ExecutedOrdinaryGeneration {
+             }
+         }
+         let prepared = stage.prepare_with_output(&inputs.manifest, output).map_err(|error| error.to_string())?;
+-        Ok(Self { source, inputs, prepared, builder_elapsed })
++        Ok(Self { source, inputs, prepared, builder_elapsed, direct_builder_entry: None })
++    }
++
 +    /// Execute the literal builder for one independently revalidated
 +    /// named input. Enforce the complete immutable variant descriptor at
 +    /// this boundary instead of accepting another variant's LLVM bytes.
@@ -181,13 +193,18 @@ index 8d3e53e..1634573 100644
 +            return Err("literal builder input is not the verified artifact variant".into());
 +        }
 +        let verified = VerifiedCompilerPartition::from_declared_roster(roster, &source, profile, name)?;
-+        Self::execute(project, stage, inputs, Some(&input.llvm), profile, source, &verified)
++        let direct_builder_entry = super::ObservedDirectBuilder::observe(project, &inputs.builder);
++        let mut executed = Self::execute(project, stage, inputs, Some(&input.llvm), profile, source, &verified)?;
++        executed.direct_builder_entry = direct_builder_entry;
++        Ok(executed)
 +    }
 +
-     pub fn builder_elapsed(&self) -> Duration { self.builder_elapsed }
++    pub(crate) fn direct_builder_entry(&self) -> Option<&super::ObservedDirectBuilder> {
++        self.direct_builder_entry.as_ref()
+     }
 
-     pub(crate) fn into_selected_parts(self)
-@@ -151,6 +170,22 @@ impl VerifiedCompilerPartition {
+     pub fn builder_elapsed(&self) -> Duration { self.builder_elapsed }
+@@ -151,6 +178,22 @@ impl VerifiedCompilerPartition {
          Self { source, profile: profile.to_owned(), digest, key, retained: None }
      }
 
@@ -4167,10 +4184,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..9027282
+index 0000000..bcc8b2b
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1159 @@
+@@ -0,0 +1,1175 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -5239,8 +5256,12 @@ index 0000000..9027282
 +            fs::write(&builder, builder_source).unwrap();
 +
 +            let mut command = Vec::new();
-+            if let Some(slot) = &real_slot { command.push(slot.to_str().expect("UTF-8 fixture slot")); }
-+            command.push(builder.to_str().unwrap());
++            if let Some(slot) = &real_slot {
++                command.push(slot.to_str().expect("UTF-8 fixture slot"));
++                command.push(builder.to_str().unwrap());
++            } else {
++                command.push("./fixture-builder");
++            }
 +            let manifest_path = root.join("wosy.toml");
 +            let fixture_manifest = fs::read_to_string(&manifest_path).unwrap()
 +                .replacen("command = [\"never\"]", &format!("command = {}", serde_json::to_string(&command).unwrap()), 1);
@@ -5310,6 +5331,18 @@ index 0000000..9027282
 +            assert_eq!(fs::read(store.join("current-artifact-roster.json")).unwrap(), before);
 +
 +            if real_slot.is_none() {
++                // A project builder's own edit does not change the authored
++                // source projection. Its direct entry still changed, so
++                // no part of this replacement roster becomes current.
++                fs::write(&manifest_path, &fixture_manifest).unwrap();
++                fs::write(&builder, format!("{builder_source}\nprintf '%s\n' '# entry changed' >> ./fixture-builder\n")).unwrap();
++                let live_before = publish_build_source(&root, &edited, &mut state, &reopened);
++                let (result, stale_generation) = qualify(&mut state, live_before.root);
++                let error = result.unwrap_err();
++                assert!(error.contains("builder entry changed"), "{error}");
++                assert!(!stale_generation.exists());
++                assert_eq!(fs::read(store.join("current-artifact-roster.json")).unwrap(), before);
++
 +                // Successful fixture builders must not publish a generation
 +                // whose source changed while the build was running.
 +                fs::write(&manifest_path, &fixture_manifest).unwrap();
@@ -8272,7 +8305,7 @@ index 08efbcc..e2e5843 100644
          current.delta.nodes.retain(|id, _| closure.nodes.contains(id));
          Ok(Self { current, files, usage: closure.usage(), limits })
 diff --git a/crates/wosy-cli/src/source_state/diagnostic_report.rs b/crates/wosy-cli/src/source_state/diagnostic_report.rs
-index 07db628..8189573 100644
+index 07db628..41aacf6 100644
 --- a/crates/wosy-cli/src/source_state/diagnostic_report.rs
 +++ b/crates/wosy-cli/src/source_state/diagnostic_report.rs
 @@ -20,7 +20,7 @@ use wosy_protocol::{
@@ -8364,7 +8397,7 @@ index 07db628..8189573 100644
          #[cfg(target_os = "linux")]
          profile: projection.profile,
          #[cfg(all(target_os = "linux", feature = "native-diagnostics"))]
-@@ -1240,6 +1269,108 @@ impl SqliteSourceState {
+@@ -1240,6 +1269,120 @@ impl SqliteSourceState {
              &selected.target, profile, artifact, config, observed.source, partition.to_owned(), output)?))
      }
 
@@ -8443,7 +8476,11 @@ index 07db628..8189573 100644
 +            return Ok(false);
 +        }
 +        let mut published = BTreeMap::new();
++        let mut direct_entries = BTreeMap::new();
 +        for (name, result) in completed {
++            if let Some(entry) = result.direct_builder_entry() {
++                direct_entries.insert(name.clone(), *entry);
++            }
 +            let (selected, executed, prepared) = result.into_selected_parts();
 +            let expected = &issued[&name];
 +            let manifest = &executed.manifest;
@@ -8465,6 +8502,14 @@ index 07db628..8189573 100644
 +            return Ok(false);
 +        }
 +        let Some(_held) = self.hold_publication_selection(source)? else { return Ok(false); };
++        let project = Path::new(&source.selection().project);
++        // A known local entry is an independent publication precondition.
++        // This says nothing about unobserved tools or their transitive reads.
++        for (name, before) in direct_entries {
++            if crate::artifact_inputs::ObservedDirectBuilder::observe(project, &issued[&name].builder) != Some(before) {
++                return Err(format!("observed builder entry changed during Build for artifact {name:?}").into());
++            }
++        }
 +        require_diagnostic_time(deadline)?;
 +        prepared.publish()?;
 +        Ok(true)
@@ -8473,7 +8518,7 @@ index 07db628..8189573 100644
      /// Reobserve exact ordinary inputs while the caller holds its artifact
      /// writer reservation. This does not exclude non-participating editors.
      pub fn revalidate_ordinary_build_inputs(
-@@ -1602,7 +1733,7 @@ main_artifact = "main"
+@@ -1602,7 +1745,7 @@ main_artifact = "main"
          fs::write(&inputs.manifest.executable, b"storage-only fixture bytes").unwrap();
          (AcknowledgedOrdinaryBuilderInputs {
              source: captured.source, project: observed.project, paths, inputs,
