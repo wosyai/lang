@@ -2690,7 +2690,7 @@ if (prepare_value(2) != 7) { core.system_panic(); };
             }];
             prepare_scalar_project(vec![(root, bindings),
                 (declarations(&chosen, implementation), vec![]), (declarations(&decoy, other), vec![])],
-                vec![chosen.clone(), decoy.clone(), app.clone()], ScalarPreparationInputs { target_layout }).unwrap()
+                vec![app.clone(), chosen.clone(), decoy.clone()], ScalarPreparationInputs { target_layout }).unwrap()
         };
         let valid = prepare(program, release, reader);
         let build = analyze_scalar_build(&valid);
@@ -2706,5 +2706,43 @@ if (prepare_value(2) != 7) { core.system_panic(); };
         let invalid = prepare(&later, release, reader);
         let build = analyze_scalar_build(&invalid);
         assert!(build.diagnostics().iter().any(|d| d.code == "B0003"), "{target}: {:?}", build.diagnostics());
+    }
+}
+
+#[test]
+fn local_checked_release_reuses_the_exact_owner_selected_at_borrow() {
+    use wosy_compiler::emit_scalar_build_single_module_llvm;
+
+    let program = r#"%%start
+u8(u64, bool) selected = fn(count, choose) {
+    u8[count] first;
+    u8[count] second;
+    first[1] = 7;
+    second[1] = 9;
+    *!u8 view = if (choose) { &!first[1] } else { &!second[1] };
+    u8 old = *view;
+    core.free(view);
+    old
+};
+if (selected(4,true) != 7 || selected(4,false) != 9) { core.system_panic(); };
+%%end"#;
+    for (target, layout) in [("native64", ScalarTargetLayout::NATIVE64), ("wasm32", ScalarTargetLayout::WASM32)] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), program.to_owned(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{target}: {:?}", parsed.diagnostics);
+        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        let prepared = prepare_scalar_project(vec![(declarations, vec![])], vec![source],
+            ScalarPreparationInputs { target_layout: layout }).unwrap();
+        let result = analyze_scalar_build(&prepared);
+        assert!(result.diagnostics().is_empty(), "{target}: {:?}", result.diagnostics());
+        let single = emit_scalar_build_single_module_llvm(&result).expect("direct selected standalone").to_text();
+        let project = emit_scalar_build_project_llvm(&result).expect("direct selected project").to_text();
+        for (route, ir) in [("standalone", single), ("project", project)] {
+            assert!(ir.contains("retire.selected_owner"), "{target} {route}: {ir}");
+            assert!(!ir.contains("core_effect_target"), "{target} {route} recomputed a checked projection");
+            if let Some(out) = std::env::var_os("WOSY_CHECKED_LOCAL_RELEASE_IR_DIR") {
+                std::fs::write(std::path::PathBuf::from(&out).join(format!("{target}-{route}.ll")), ir).unwrap();
+            }
+        }
     }
 }

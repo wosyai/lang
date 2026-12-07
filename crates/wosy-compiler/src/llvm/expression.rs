@@ -1654,6 +1654,21 @@ fn emit_core_invalidation<'ctx, 'module>(
         if !matches!(inputs, InvalidationInputs::Free) || arguments.len() != 1 {
             return Err("inconsistent checked core.free inputs".to_owned());
         }
+        let bindings: BTreeSet<_> = candidates.iter().map(|candidate| &candidate.place.binding).collect();
+        if bindings.len() > 1 {
+            let owners: BTreeSet<_> = bindings.iter().map(|binding| {
+                let span = binding.declaration_span;
+                (span.start, span.end)
+            }).collect();
+            if owners.len() == bindings.len() {
+                let actual = EmitValue::Basic(address.into());
+                if let Some(receipt) = super::checked_retirement::selected_owner_argument(state, &actual, &owners) {
+                    let owner = super::checked_retirement::open_owner_sidecar(context, state.builder, receipt.into())?;
+                    super::checked_retirement::retire_incoming_owner(context, state, owner)?;
+                    return Ok(EmitValue::Unit);
+                }
+            }
+        }
         declare_core_runtime(context, state.module);
         let deallocator = state
             .module

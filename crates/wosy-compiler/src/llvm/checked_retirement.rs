@@ -88,34 +88,44 @@ impl<'ctx> RetirementEmitter<'ctx> {
         value: FunctionValue<'ctx>,
         cfg: &ScalarReferenceCfg,
     ) -> Result<Option<Box<Self>>, String> {
-        let Some(plan) = &cfg.checked_retirement else { return Ok(None) };
+        let plan = cfg.checked_retirement.as_deref();
         let key = |span: ByteSpan| (span.start, span.end);
         let mut frame = Box::new(Self::default());
-        for (&event, &formal) in &plan.formal_sites {
-            let site = cfg.points.get(event.0).ok_or("checked-release site has no prepared event")?;
-            frame.release_sites.insert(key(site.source_span.range), formal);
+        let mut source_candidates = Vec::new();
+        if let Some(plan) = plan {
+            for (&event, &formal) in &plan.formal_sites {
+                let site = cfg.points.get(event.0).ok_or("checked-release site has no prepared event")?;
+                frame.release_sites.insert(key(site.source_span.range), formal);
+            }
+            for (&event, args) in &plan.outgoing {
+                let site = cfg.points.get(event.0).ok_or("checked-release call has no prepared event")?;
+                frame.outgoing.insert(key(site.source_span.range), args.clone());
+                source_candidates.extend(args.iter().map(|(_, candidates)| candidates.as_slice()));
+            }
         }
-        for (&event, args) in &plan.outgoing {
-            let site = cfg.points.get(event.0).ok_or("checked-release call has no prepared event")?;
-            frame.outgoing.insert(key(site.source_span.range), args.clone());
-        }
-        let mut seeds = BTreeMap::new();
-        for args in plan.outgoing.values() {
-            for (_, candidates) in args {
-                let bindings: BTreeSet<_> = candidates.iter().map(|candidate| &candidate.place.binding).collect();
-                if bindings.len() < 2 { continue; }
-                for candidate in candidates {
-                    let loan = &candidate.loan;
-                    if loan.parent.is_none() && cfg.allocations.contains(&candidate.place.binding) {
-                        let value = candidate.place.binding.declaration_span;
-                        let site = key(loan.creation_span);
-                        seeds.entry(site).and_modify(|earlier: &mut Option<ByteSpan>| {
-                            if *earlier != Some(value) { *earlier = None; }
-                        }).or_insert(Some(value));
-                    }
+        for point in &cfg.points {
+            if let CfgPointKind::Release { target: ReleaseTarget::Checked { candidates, .. } } = &point.kind {
+                if candidates.iter().all(|candidate| cfg.allocations.contains(&candidate.place.binding)) {
+                    source_candidates.push(candidates);
                 }
             }
         }
+        let mut seeds = BTreeMap::new();
+        for candidates in source_candidates {
+            let bindings: BTreeSet<_> = candidates.iter().map(|candidate| &candidate.place.binding).collect();
+            if bindings.len() < 2 { continue; }
+            for candidate in candidates {
+                let loan = &candidate.loan;
+                if loan.parent.is_none() && cfg.allocations.contains(&candidate.place.binding) {
+                    let value = candidate.place.binding.declaration_span;
+                    let site = key(loan.creation_span);
+                    seeds.entry(site).and_modify(|earlier: &mut Option<ByteSpan>| {
+                        if *earlier != Some(value) { *earlier = None; }
+                    }).or_insert(Some(value));
+                }
+            }
+        }
+        if plan.is_none() && seeds.is_empty() { return Ok(None); }
         frame.address_seeds = seeds.into_iter().filter_map(|(span, owner)| owner.map(|owner| (span, owner))).collect();
         if !frame.address_seeds.is_empty() {
             for point in &cfg.points {
@@ -137,14 +147,16 @@ impl<'ctx> RetirementEmitter<'ctx> {
                 frame.exposed.extend(frame.rebound.iter().copied());
             }
         }
-        let count = value.count_params() as usize;
-        let base = count.checked_sub(plan.required_inputs.len()).ok_or("missing retirement formals")?;
-        for (position, &formal) in plan.required_inputs.iter().enumerate() {
-            let arg = value.get_nth_param((base + position) as u32).ok_or("missing retirement owner")?;
-            let passed = open_owner_sidecar(context, builder, arg)?;
-            frame.incoming.insert(formal, passed);
-            let span = function.parameter_spans.get(formal).ok_or("missing retirement formal span")?;
-            frame.formal_slots.insert(key(*span), formal);
+        if let Some(plan) = plan {
+            let count = value.count_params() as usize;
+            let base = count.checked_sub(plan.required_inputs.len()).ok_or("missing retirement formals")?;
+            for (position, &formal) in plan.required_inputs.iter().enumerate() {
+                let arg = value.get_nth_param((base + position) as u32).ok_or("missing retirement owner")?;
+                let passed = open_owner_sidecar(context, builder, arg)?;
+                frame.incoming.insert(formal, passed);
+                let span = function.parameter_spans.get(formal).ok_or("missing retirement formal span")?;
+                frame.formal_slots.insert(key(*span), formal);
+            }
         }
         Ok(Some(frame))
     }
