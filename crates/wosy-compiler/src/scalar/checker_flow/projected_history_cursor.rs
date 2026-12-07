@@ -72,6 +72,8 @@ impl<'a> Machine<'a> {
             if symbolic && super::super::checker_project::closed_projected_integer_narrow_body(body) {
                 cursor.allow_empty_projected_integer()?;
                 cursor.roots.projected_history_prunes = Some(RefCell::new(Vec::new()));
+            } else if symbolic && super::super::checker_project::closed_projected_integer_local_write_body(body) {
+                cursor.allow_projected_scalar_local_write()?;
             }
             return Some(Self::Scalar { cursor, inputs });
         }
@@ -356,6 +358,8 @@ pub(in super::super) fn drive_finite_history<'p>(
                     cursor.advance::<true>(body, None, false, false, false, true, &mut sink)
                 } else if cursor.roots.projected_history_prunes.is_some() {
                     cursor.advance::<true>(body, None, false, false, false, false, &mut sink)
+                } else if cursor.roots.projected_scalar_local_write {
+                    cursor.advance::<false>(body, None, false, false, false, true, &mut sink)
                 } else {
                     cursor.advance::<false>(body, Some(&mut apply), false, arithmetic, arithmetic, false, &mut sink)
                 };

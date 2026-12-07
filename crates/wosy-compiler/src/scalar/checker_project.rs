@@ -17499,13 +17499,25 @@ pub(super) fn closed_projected_integer_narrow_body(body: &FunctionCallSites) -> 
 }
 
 #[cfg(feature = "internal-checker")]
+pub(super) fn closed_projected_integer_local_write_body(body: &FunctionCallSites) -> bool {
+    closed_startup_integer_local_write_frame(body)
+        && body.boundary.parameters.len() == 1 && body.structure.checker_directives.is_empty()
+        && body.assignments.keys().all(|&(block, item)| {
+            super::checker_flow::checked_scalar_assignment(body, super::control::BlockPosition { block, item })
+                .is_some_and(|(_, ty, _, _)| is_integer_type(ty))
+        })
+}
+
+#[cfg(feature = "internal-checker")]
 fn projected_scalar_history_children(
     project: &ScalarProject, calls: &ProjectCallSiteResults, target: PreparedCallable, work: &mut usize,
 ) -> Option<Vec<PreparedCallable>> {
     let body = calls.function_body(target.0, target.1, None)?;
     super::checker_flow::charge_call_work(work, body.occurrences.len())?;
     let [output] = body.boundary.results.as_slice() else { return None; };
-    if closed_projected_integer_narrow_body(body) { return Some(Vec::new()); }
+    if closed_projected_integer_narrow_body(body) || closed_projected_integer_local_write_body(body) {
+        return Some(Vec::new());
+    }
     if !(1..=2).contains(&body.boundary.parameters.len())
         || !body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty)) || !is_integer_type(&output.ty) || !body.checker_pure_calling_frame()
         || body.contextual_formal().is_some() || !body.structure.module_storage_uses.is_empty() || !body.callable_escapes.is_empty()
