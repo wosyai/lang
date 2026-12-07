@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "1cdb997c5ebfa74049b260376d039bcf9c38bc61",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "66a127f79025ba70182d38805bc34629048666547fa159ff47a89f4abfac711f",
+  "patch_sha256": "779bde4c1985426fa02715fbd2bcce057275e29e985e53d44fc396730a2880bc",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -182,13 +182,13 @@
       "path": "crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs",
       "base": "dev6",
       "base_sha256": "ddfe5a1114bc8b19a6524404b8b57afe0a10daf1e1b13f1aef7f558ede14b25c",
-      "sha256": "15a54855eaebd7ebb6a06812808ba300ad460d04d15d6067e9c27ae41db22400"
+      "sha256": "d83e465154536fbaa2e0fdabad81d89569b463be5ff62570c7cbcff54d0e95b1"
     },
     {
       "path": "crates/wosy-cli/src/artifact_inputs.rs",
       "base": "dev6",
       "base_sha256": "83888d990571ccbb06ffe1a90eecb16e6c320e233db48344a9fd5cc97b870b70",
-      "sha256": "b5f80b012fa6fda4d0e3a6cdf8735b545256977af817a9e4c7e127d372fb816a"
+      "sha256": "9557734ee2393e8f57159663d638865f358c4530b1513332ef2e9761e3015565"
     },
     {
       "path": "crates/wosy-cli/src/artifact_reuse/objects.rs",
@@ -356,7 +356,7 @@
       "path": "crates/wosy-cli/src/installed_main_flow.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "ed6de4cdcbb13be4eef14b3c3f30c255de59e3248baa09f47835568b56c6acdd"
+      "sha256": "034aa56c9d782a7ac5d13abbd5a27af2384a5cc6e9466c21a1a169d5fb866cb0"
     },
     {
       "path": "crates/wosy-cli/src/lib.rs",
@@ -398,7 +398,7 @@
       "path": "crates/wosy-cli/src/main.rs",
       "base": "dev3",
       "base_sha256": "c6bb8c6ecc487b217e429963ae60a298de0d9f9ed1ff8a1f593796f0147ef5f4",
-      "sha256": "7361603e72b822e30d5a7b0aa5a3e3fe3033e32282212c3effad3ca52b4e50f7"
+      "sha256": "bb27b33e313c501a99745e4571c060a8451d25ff00fe61fa0420332159dbe733"
     },
     {
       "path": "crates/wosy-cli/src/main_flow_owner.rs",
@@ -506,7 +506,7 @@
       "path": "crates/wosy-cli/src/source_state/diagnostic_report.rs",
       "base": "dev6",
       "base_sha256": "928e5ed3747b060c5de7de8790eab47ec252032be7eeadc0a0b8e374ce04acd4",
-      "sha256": "6d5160906baa4c537c0a45b7f573961732968834a7d05856c6a1fc59a7d23347"
+      "sha256": "60f6d0c200cd1869ca1ef013759df354353bd3ffcf7bdbcbc6823b1c8e1f7429"
     },
     {
       "path": "crates/wosy-cli/src/source_state/diagnostics.rs",

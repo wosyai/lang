@@ -158,7 +158,7 @@ index 0000000..035cfc9
 +    }
 +}
 diff --git a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
-index 8d3e53e..23932fa 100644
+index 8d3e53e..b09be2e 100644
 --- a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
 +++ b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
 @@ -12,15 +12,24 @@ pub struct ExecutedOrdinaryGeneration {
@@ -188,11 +188,13 @@ index 8d3e53e..23932fa 100644
              return Err("ordinary builder observation must come from this execution".into());
          }
          if Path::new(&source.selection().project) != project {
-@@ -67,8 +76,33 @@ impl ExecutedOrdinaryGeneration {
+@@ -67,8 +76,35 @@ impl ExecutedOrdinaryGeneration {
                  return Err("verified compiler partition did not match the staged bytes".into());
              }
          }
 +        inputs.manifest.direct_builder_entry = direct_builder_entry.map(|entry| *entry.bytes.as_bytes());
++        inputs.manifest.identity.builder_identity = super::bound_artifact_builder_identity(
++            &inputs.manifest.identity.builder_identity, inputs.manifest.direct_builder_entry);
          let prepared = stage.prepare_with_output(&inputs.manifest, output).map_err(|error| error.to_string())?;
 -        Ok(Self { source, inputs, prepared, builder_elapsed })
 +        Ok(Self { source, inputs, prepared, builder_elapsed, direct_builder_entry })
@@ -223,7 +225,7 @@ index 8d3e53e..23932fa 100644
      }
 
      pub fn builder_elapsed(&self) -> Duration { self.builder_elapsed }
-@@ -151,6 +185,22 @@ impl VerifiedCompilerPartition {
+@@ -151,6 +187,22 @@ impl VerifiedCompilerPartition {
          Self { source, profile: profile.to_owned(), digest, key, retained: None }
      }
 
@@ -247,7 +249,7 @@ index 8d3e53e..23932fa 100644
          comparison: crate::local_build_daemon::ComparedOrdinaryLlvm, cut: Option<&OrdinaryCompilerCut>,
      ) -> Self {
 diff --git a/crates/wosy-cli/src/artifact_inputs.rs b/crates/wosy-cli/src/artifact_inputs.rs
-index dfe6ec2..cfc56a6 100644
+index dfe6ec2..89bc7f0 100644
 --- a/crates/wosy-cli/src/artifact_inputs.rs
 +++ b/crates/wosy-cli/src/artifact_inputs.rs
 @@ -3,6 +3,11 @@ use std::{borrow::Cow, path::{Path, PathBuf}};
@@ -271,6 +273,25 @@ index dfe6ec2..cfc56a6 100644
          builder: builder.clone(),
      })
  }
+@@ -157,6 +162,18 @@ pub fn project_configuration_identity(
+     Ok(identity.to_hex().to_string())
+ }
+
++/// The observed direct entry is part of the final builder identity, not
++/// an uncommitted optional hint. A reader that does not recognize this
++/// final identity cannot silently accept it as the old literal command.
++pub fn bound_artifact_builder_identity(
++    literal: &str, direct_entry: Option<[u8; 32]>,
++) -> String {
++    match direct_entry {
++        None => literal.to_owned(),
++        Some(entry) => format!("{literal}:observed-direct-entry-v1:{}", blake3::Hash::from_bytes(entry).to_hex()),
++    }
++}
++
+ fn artifact_identity<'a>(
+     configuration_identity: String,
+     configuration: &'a ProjectConfiguration,
 diff --git a/crates/wosy-cli/src/artifact_reuse/objects.rs b/crates/wosy-cli/src/artifact_reuse/objects.rs
 new file mode 100644
 index 0000000..67f123d
@@ -4212,10 +4233,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..3b2e0df
+index 0000000..7117881
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1188 @@
+@@ -0,0 +1,1192 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -5325,6 +5346,10 @@ index 0000000..3b2e0df
 +                    assert_eq!(member.manifest().direct_builder_entry, Some(*blake3::hash(builder_source.as_bytes()).as_bytes()));
 +                    let config = wosy_project::ProjectConfiguration::load(&root).unwrap();
 +                    let local = &config.builders["never"];
++                    assert_eq!(member.manifest().identity.builder_identity,
++                        wosy_cli::artifact_inputs::bound_artifact_builder_identity(
++                            &serde_json::to_string(local).unwrap(), member.manifest().direct_builder_entry));
++                    assert_ne!(member.manifest().identity.builder_identity, serde_json::to_string(local).unwrap());
 +                    crate::validate_run_builder_entry(&root, member.manifest(), local).unwrap();
 +                    fs::write(&builder, format!("{builder_source}\n# builder edited after Build")).unwrap();
 +                    assert_eq!(crate::validate_run_builder_entry(&root, member.manifest(), local).unwrap_err(),
@@ -5637,7 +5662,7 @@ index 0000000..6ea7244
 +    }
 +}
 diff --git a/crates/wosy-cli/src/main.rs b/crates/wosy-cli/src/main.rs
-index 9974f86..ce9ce1b 100644
+index 9974f86..1fd64bc 100644
 --- a/crates/wosy-cli/src/main.rs
 +++ b/crates/wosy-cli/src/main.rs
 @@ -14,8 +14,6 @@ use std::io::{BufWriter, Write};
@@ -6089,7 +6114,7 @@ index 9974f86..ce9ce1b 100644
      let current_observations = manifest
          .source_observations
          .iter()
-@@ -473,6 +544,7 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -473,16 +544,17 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
          .runners
          .get(&artifact_profile.run_runner)
          .ok_or_else(|| format!("runner {} is missing", artifact_profile.run_runner))?;
@@ -6097,8 +6122,12 @@ index 9974f86..ce9ce1b 100644
      let identity = &manifest.identity;
      if identity.source_identity != wosy_project::source_identity(&current_observations)
          || identity.artifact_identity != format!("{target_name}:{profile}:{}", artifact.artifact)
-@@ -482,7 +554,7 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
-             != serde_json::to_string(builder).map_err(|error| error.to_string())?
+         || identity.backend != artifact_profile.backend
+         || identity.output != artifact_profile.output
+-        || identity.builder_identity
+-            != serde_json::to_string(builder).map_err(|error| error.to_string())?
++        || identity.builder_identity != wosy_cli::artifact_inputs::bound_artifact_builder_identity(
++            &serde_json::to_string(builder).map_err(|error| error.to_string())?, manifest.direct_builder_entry)
          || identity.runner_identity
              != serde_json::to_string(runner).map_err(|error| error.to_string())?
 -        || identity.compiler_identity != compiler_identity()
@@ -8374,7 +8403,7 @@ index 08efbcc..e2e5843 100644
          current.delta.nodes.retain(|id, _| closure.nodes.contains(id));
          Ok(Self { current, files, usage: closure.usage(), limits })
 diff --git a/crates/wosy-cli/src/source_state/diagnostic_report.rs b/crates/wosy-cli/src/source_state/diagnostic_report.rs
-index 07db628..41aacf6 100644
+index 07db628..6ab4ae6 100644
 --- a/crates/wosy-cli/src/source_state/diagnostic_report.rs
 +++ b/crates/wosy-cli/src/source_state/diagnostic_report.rs
 @@ -20,7 +20,7 @@ use wosy_protocol::{
@@ -8466,7 +8495,7 @@ index 07db628..41aacf6 100644
          #[cfg(target_os = "linux")]
          profile: projection.profile,
          #[cfg(all(target_os = "linux", feature = "native-diagnostics"))]
-@@ -1240,6 +1269,120 @@ impl SqliteSourceState {
+@@ -1240,6 +1269,125 @@ impl SqliteSourceState {
              &selected.target, profile, artifact, config, observed.source, partition.to_owned(), output)?))
      }
 
@@ -8554,8 +8583,13 @@ index 07db628..41aacf6 100644
 +            let expected = &issued[&name];
 +            let manifest = &executed.manifest;
 +            let before = &expected.manifest;
++            let mut expected_identity = before.identity.clone();
++            let direct_entry = direct_entries.get(&name).map(|entry| *entry.bytes.as_bytes());
++            expected_identity.builder_identity = crate::artifact_inputs::bound_artifact_builder_identity(
++                &before.identity.builder_identity, direct_entry);
 +            if selected.selection() != source.selection() || selected.generation() != source.generation()
-+                || manifest.identity != before.identity || manifest.source_observations != before.source_observations
++                || manifest.direct_builder_entry != direct_entry || manifest.identity != expected_identity
++                || manifest.source_observations != before.source_observations
 +                || manifest.comptime != before.comptime || manifest.committed_builder_output.is_none()
 +                || executed.builder != expected.builder
 +            {
@@ -8587,7 +8621,7 @@ index 07db628..41aacf6 100644
      /// Reobserve exact ordinary inputs while the caller holds its artifact
      /// writer reservation. This does not exclude non-participating editors.
      pub fn revalidate_ordinary_build_inputs(
-@@ -1602,7 +1745,7 @@ main_artifact = "main"
+@@ -1602,7 +1750,7 @@ main_artifact = "main"
          fs::write(&inputs.manifest.executable, b"storage-only fixture bytes").unwrap();
          (AcknowledgedOrdinaryBuilderInputs {
              source: captured.source, project: observed.project, paths, inputs,
