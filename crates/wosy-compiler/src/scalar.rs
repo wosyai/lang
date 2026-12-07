@@ -4111,68 +4111,40 @@ fn derive_type(node: &CstNode) -> ScalarType {
             type_from_name(token.text(), token_span(&token))
         }
     };
-    for suffix in node
-        .children()
-        .filter(|child| child.kind() == SyntaxKind::FixedArraySuffix)
-    {
-        let length = suffix
-            .children()
-            .find(|child| child.kind() == SyntaxKind::FixedArrayLength)
-            .expect("fixed array length");
-        let token = direct_token(&length, SyntaxKind::Integer).expect("fixed array length token");
-        let length_span = wosy_syntax::byte_span(&length);
-        let negative = length
-            .children_with_tokens()
-            .any(|element| matches!(element, NodeOrToken::Token(token) if token.kind() == SyntaxKind::Punctuation && token.text() == "-"));
-        if negative {
-            return ScalarType::Error;
-        }
-        let Some(length) = parse_integer(token.text()).and_then(|value| u64::try_from(value).ok())
-        else {
-            return ScalarType::Error;
-        };
-        ty = ScalarType::Array {
-            element: Box::new(ty),
-            length,
-            length_span,
-            span: wosy_syntax::byte_span(node),
-        };
-    }
-    for _ in node
-        .children()
-        .filter(|child| child.kind() == SyntaxKind::ErasedArraySuffix)
-    {
-        ty = ScalarType::RuntimeArray {
-            element: Box::new(ty),
-            span: wosy_syntax::byte_span(node),
-        };
-    }
-    if !matches!(ty, ScalarType::Callable { .. }) {
-        let erased_suffixes = node.text().to_string().match_indices("[]").count();
-        for _ in runtime_array_suffix_count(&ty)..erased_suffixes {
-            ty = ScalarType::RuntimeArray {
-                element: Box::new(ty),
-                span: wosy_syntax::byte_span(node),
-            };
+    // Empty erased suffixes are legitimate CST tokens. Walk the direct
+    // suffixes, in authored order, without searching text inside a callable
+    // signature; an argument/return array is not an array of that callable.
+    for suffix in node.children_with_tokens() {
+        match suffix.kind() {
+            SyntaxKind::FixedArraySuffix => {
+                let suffix = suffix.into_node().expect("structured fixed array suffix");
+                let length = suffix.children()
+                    .find(|child| child.kind() == SyntaxKind::FixedArrayLength)
+                    .expect("fixed array length");
+                let token = direct_token(&length, SyntaxKind::Integer).expect("fixed array length token");
+                let length_span = wosy_syntax::byte_span(&length);
+                let negative = length.children_with_tokens().any(|element| {
+                    matches!(element, NodeOrToken::Token(token)
+                        if token.kind() == SyntaxKind::Punctuation && token.text() == "-")
+                });
+                if negative {
+                    return ScalarType::Error;
+                }
+                let Some(length) = parse_integer(token.text()).and_then(|value| u64::try_from(value).ok())
+                else {
+                    return ScalarType::Error;
+                };
+                ty = ScalarType::Array {
+                    element: Box::new(ty), length, length_span, span: wosy_syntax::byte_span(node),
+                };
+            }
+            SyntaxKind::ErasedArraySuffix => {
+                ty = ScalarType::RuntimeArray { element: Box::new(ty), span: wosy_syntax::byte_span(node) };
+            }
+            _ => {}
         }
     }
     ty
-}
-
-fn runtime_array_suffix_count(ty: &ScalarType) -> usize {
-    match ty {
-        ScalarType::RuntimeArray { element, .. } => 1 + runtime_array_suffix_count(element),
-        ScalarType::RawPointer(inner)
-        | ScalarType::CheckedReference { inner, .. }
-        | ScalarType::Array { element: inner, .. } => runtime_array_suffix_count(inner),
-        ScalarType::Callable { outputs, parameters } => outputs
-            .outputs
-            .iter()
-            .map(|output| runtime_array_suffix_count(&output.ty))
-            .chain(parameters.iter().map(runtime_array_suffix_count))
-            .sum(),
-        _ => 0,
-    }
 }
 
 fn derive_callable_array_type(node: &CstNode) -> ScalarType {
