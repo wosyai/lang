@@ -256,7 +256,22 @@ ordinary_call_rhs = f"""%%start
         core.require(first <= 0, {report(196,"CALL-RHS",("branch.json","first"))});
     }};
 %%end"""
+affine_bound_call = f"""%%start
+    i8(i8) advance = fn(argument) {{ argument + 1 }};
+    unit(i8) audit = fn(input) {{
+        core.narrow(input >= 0 && input <= 4, {report(190,"NO-ENTRY")});
+        i8 first = 2;
+        i8 second = 4;
+        i8 forwarded = advance(input);
+        first, second = forwarded, input;
+        if (first == 3) {{
+            core.require(second != 2, {report(196,"AFFINE-CALL",("branch.json","second"))});
+        }};
+    }};
+%%end"""
 cases = (
+    ("affine-bound-call-followed-by-simultaneous-transfer", affine_bound_call,
+        196, b"AFFINE-CALL", b"", {"branch.json": b'{"type":{"kind":"i8"},"value":2}\n'}, {}),
     ("bound-symbolic-call-followed-by-simultaneous-transfer", ordinary_call_rhs,
         196, b"CALL-RHS", b"", {"branch.json": interval(1,127)}, {}),
     ("captured-singleton-before-outer-clobber", prior_singleton_before_clobber,
