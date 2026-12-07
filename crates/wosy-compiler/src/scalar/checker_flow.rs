@@ -6358,10 +6358,7 @@ impl ProjectedUnitHistory<'_> {
                         aliases.insert(canonical, slot);
                         if let Some(class) = self.row.affine.as_ref().filter(|class| class.contains(canonical)) {
                             if let Some((parent_anchor, child_anchor)) = projected_affine {
-                                let identity = IntegerAffineTransform::unit(false, BigInt::default());
-                                let member = class.member(canonical).map_or(&identity, Rc::as_ref);
-                                let origin = class.member(parent_anchor).map_or(&identity, Rc::as_ref);
-                                let projection = Rc::new(member.compose(&origin.inverse()));
+                                let projection = class.between(parent_anchor, canonical)?;
                                 let plan = row.prepare_affine(child_anchor, domain, &projection, &mut charged)?;
                                 row.append_affine(plan);
                                 if row.get(slot)?.as_ref() != domain.as_ref() { return None; }
