@@ -874,12 +874,13 @@ if (true) { flag, number = reverse(); };
 #[test]
 fn prepared_shared_scalar_read_effect_is_exact_to_declaration_and_formal() {
     let reader = "u8(*u8) sample = fn(value) { *value };";
-    let non_reader = "u8(*u8) sample = fn(value) { *value + *value };";
+    let joined_only_reader = "u8(*u8) sample = fn(value) { *value + *value };";
+    let opaque = "u8(*u8, bool) opaque = fn(value, ready) { if (!ready) { core.system_panic(); }; *value };";
     let other = "        *u8(*u8) escape = fn(value) { value };\n        u8(*u8) alias = fn(value) { *u8 copy = value; *copy };\n        u8(*!u8) exclusive = fn(value) { *value };\n        u8(u8) by_value = fn(value) { value };";
     let native = ScalarTargetLayout::NATIVE64;
     let raw = project(vec![
         raw_module("reader.w", &format!("%%start\n{reader}\n{other}\n%%end"), native),
-        raw_module("other.w", &format!("%%start\n{non_reader}\n%%end"), native),
+        raw_module("other.w", &format!("%%start\n{joined_only_reader}\n{opaque}\n%%end"), native),
     ]);
     let (typed, occurrences) = typecheck_scalar_project_with_occurrences(raw);
     assert!(typed.diagnostics.is_empty(), "{:?}", typed.diagnostics);
@@ -906,5 +907,20 @@ fn prepared_shared_scalar_read_effect_is_exact_to_declaration_and_formal() {
     assert!(calls.has_closed_shared_scalar_reader(0, reader_span));
     assert!(!calls.has_closed_shared_scalar_reader(0, identity_span));
     assert!(!calls.has_closed_shared_scalar_reader(1, reader_span));
-    assert!(other_call_sites.shared_scalar_read_effects.is_empty());
+    assert_eq!(
+        other_call_sites.shared_scalar_read_effects,
+        HashMap::from([(
+            declaration(&modules[1], "sample"),
+            SharedScalarReadEffect {
+                parameter: 0,
+                descriptor: false,
+                joined_only: true,
+                bool_prefix: false,
+                returns_formal: false,
+                staged_local_forward: false,
+                complete_shared_inputs: false,
+            },
+        )]),
+    );
+    assert!(!calls.has_closed_shared_scalar_reader(1, declaration(&modules[1], "opaque")));
 }
