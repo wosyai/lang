@@ -831,10 +831,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..34c9197
+index 0000000..1296229
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,817 @@
+@@ -0,0 +1,847 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -1574,13 +1574,43 @@ index 0000000..34c9197
 +        assert_eq!(graph.plan_source_retention(newer.root, &[selected.root], &[], 20_000)
 +            .unwrap().candidate_roots, 0, "the authenticated signed outputs must protect their authored closure");
 +        runtime.block_on(graph.close()).unwrap();
-+        let graph = runtime.block_on(async { wosy_daemon::SourceStore::open(&graph_path, 1 << 20) }).unwrap();
++        let graph = std::sync::Arc::new(runtime.block_on(async {
++            wosy_daemon::SourceStore::open(&graph_path, 1 << 20)
++        }).unwrap());
 +        assert_eq!(select_catalogue_artifact(&consumer, "leaf", &roots, &codegen, &cas, &graph)
 +            .unwrap().unwrap().image.digest, digest);
 +        let rooted_variants = [
 +            DependencyArtifactVariant { dependency: "leaf", roots: &roots, codegen: &codegen },
 +            DependencyArtifactVariant { dependency: "leaf", roots: &other_roots, codegen: &other_codegen },
 +        ];
++        let locks = observe_locked_git_roster(&consumer, ["leaf", "twig"]).unwrap();
++        let exact = wosy_protocol::LockedArtifactCatalogueRequest {
++            namespace: "leaf".into(), locked: locks["leaf"].0.locked().clone(),
++            artifact_key: offer.artifact_key, locked_revision: offer.locked_revision.clone(),
++            signing_keys: vec![offer.signing_key.clone(), offer.signing_key.clone()],
++        };
++        let wrong_lock = wosy_protocol::LockedArtifactCatalogueRequest {
++            locked: locks["twig"].0.locked().clone(), ..exact.clone()
++        };
++        let missed = wosy_protocol::LockedArtifactCatalogueRequest {
++            artifact_key: wosy_protocol::NodeId([0; 32]), ..exact.clone()
++        };
++        let one = std::num::NonZeroUsize::new(1).unwrap();
++        let worker = wosy_daemon::SourceStorageWorker::new(
++            graph.clone(), runtime.handle().clone(), one, one, one,
++        ).unwrap();
++        runtime.block_on(async {
++            let owner = worker.open_build_diagnostics(selected.clone(), std::time::Duration::from_secs(10))
++                .await.unwrap().unwrap();
++            let bytes = serde_json::to_vec(&offer).unwrap().len();
++            assert_eq!(owner.signed_artifact_candidates(vec![exact.clone(), missed], bytes).await.unwrap(),
++                vec![vec![offer.clone()], vec![]]);
++            assert!(owner.signed_artifact_candidates(vec![exact], bytes - 1).await.unwrap_err()
++                .to_string().contains("metadata budget"));
++            assert!(owner.signed_artifact_candidates(vec![wrong_lock], bytes).await.unwrap_err()
++                .to_string().contains("leased source"));
++        });
++        drop(worker);
 +        let rooted = select_catalogue_roster_for_selected_source(&selected, &rooted_variants, &cas, &graph).unwrap();
 +        assert_eq!(rooted.iter().map(|variant| variant.as_ref().map(|selected| selected.image.digest)).collect::<Vec<_>>(),
 +            vec![Some(digest), Some(other_digest)]);
@@ -1648,7 +1678,7 @@ index 0000000..34c9197
 +            "mutable checkout must not change signer authority");
 +        assert!(!matches!(select_catalogue_artifact(&consumer, "leaf", &roots, &codegen, &cas, &graph),
 +            Ok(Some(_))), "warm reuse does not adopt a locally edited signer declaration");
-+        runtime.block_on(graph.close()).unwrap();
++        runtime.block_on(std::sync::Arc::try_unwrap(graph).ok().unwrap().close()).unwrap();
 +    }
 +
 +}
@@ -15356,10 +15386,10 @@ index 4b59835..369ae84 100644
      let parsed = parse_source(source.clone(), text.into(), &[]);
 diff --git a/crates/wosy-daemon/src/artifact_catalogue.rs b/crates/wosy-daemon/src/artifact_catalogue.rs
 new file mode 100644
-index 0000000..55960e3
+index 0000000..80f758b
 --- /dev/null
 +++ b/crates/wosy-daemon/src/artifact_catalogue.rs
-@@ -0,0 +1,326 @@
+@@ -0,0 +1,370 @@
 +//! The durable index for candidate artifact metadata. This is deliberately
 +//! not an authorization boundary: a candidate pinned to a key does not
 +//! constitute signature, binary, or source-retention admission.
@@ -15595,6 +15625,44 @@ index 0000000..55960e3
 +        Self::artifact_roster_candidates_in(&tx, requests)
 +    }
 +
++    /// Borrow one already authenticated Build lease, instead of asking a
++    /// local daemon client to reopen the owner's SurrealKV directory. Every
++    /// request must name an exact Git lock in that leased namespace graph.
++    pub(super) fn locked_artifact_roster_candidates_for_lease(
++        &self, lease: &super::retention_plan::SourceLease,
++        requests: Vec<wosy_protocol::LockedArtifactCatalogueRequest>,
++        max_bytes: usize,
++    ) -> Result<Vec<Vec<ArtifactCatalogueOffer>>> {
++        let grant = lease.grant();
++        let (tx, _read) = self.begin_leased_source(grant, Mode::ReadOnly)?
++            .ok_or(super::build_session::BuildRequestRejection::Expired)?;
++        let (_, config) = super::source_reconciliation::checked_published_source_header_with_top(&tx, grant.root)?;
++        for request in &requests {
++            let bound = config.namespaces.get(&request.namespace).and_then(|ns| ns.git.as_ref());
++            if !bound.is_some_and(|git| git.locked == request.locked) {
++                return Err("artifact signer lock does not belong to the leased source".into());
++            }
++        }
++        let mut remaining = max_bytes;
++        let mut observed = Vec::with_capacity(requests.len());
++        for request in requests {
++            let mut variants = Vec::new();
++            let mut distinct = std::collections::BTreeSet::new();
++            for signer in &request.signing_keys {
++                if !distinct.insert(signer) { continue; }
++                let slot = catalogue_slot(request.artifact_key, &request.locked_revision, signer)?;
++                if let Some(bytes) = tx.get(&slot)? {
++                    remaining = remaining.checked_sub(bytes.len()).ok_or("artifact catalogue reply exceeds its metadata budget")?;
++                    variants.push(Self::decode_artifact_candidate(
++                        bytes, request.artifact_key, &request.locked_revision, signer,
++                    )?);
++                }
++            }
++            observed.push(variants);
++        }
++        lease.finish_current(|| observed).ok_or_else(|| super::build_session::BuildRequestRejection::Expired.into())
++    }
++
 +    fn artifact_roster_candidates_in<'a>(
 +        tx: &Transaction, requests: &[(NodeId, &'a str, Vec<&'a str>)],
 +    ) -> Result<Vec<Vec<ArtifactCatalogueOffer>>> {
@@ -15623,6 +15691,12 @@ index 0000000..55960e3
 +    ) -> Result<Option<ArtifactCatalogueOffer>> {
 +        let slot = catalogue_slot(artifact, revision, signer)?;
 +        let Some(bytes) = tx.get(&slot)? else { return Ok(None); };
++        Self::decode_artifact_candidate(bytes, artifact, revision, signer).map(Some)
++    }
++
++    fn decode_artifact_candidate(
++        bytes: Vec<u8>, artifact: NodeId, revision: &str, signer: &str,
++    ) -> Result<ArtifactCatalogueOffer> {
 +        let offer: ArtifactCatalogueOffer = serde_json::from_slice(&bytes)?;
 +        check_offer(&offer)?;
 +        if offer.artifact_key != artifact || offer.locked_revision != revision || offer.signing_key != signer
@@ -15630,7 +15704,7 @@ index 0000000..55960e3
 +        {
 +            return Err("artifact catalogue candidate differs from its canonical slot".into());
 +        }
-+        Ok(Some(offer))
++        Ok(offer)
 +    }
 +}
 +
@@ -15765,10 +15839,10 @@ index 1f659ed..0fb5a46 100644
 
  struct BoundedDeclarationBytes<'a> {
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
-index df53c57..50ce1aa 100644
+index df53c57..8f0164e 100644
 --- a/crates/wosy-daemon/src/build_session.rs
 +++ b/crates/wosy-daemon/src/build_session.rs
-@@ -751,10 +751,64 @@ impl BuildDiagnosticSession<'_> {
+@@ -751,10 +751,78 @@ impl BuildDiagnosticSession<'_> {
      pub async fn project_named_root_artifact(
          &self, profile: String, artifact: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
      ) -> Result<super::RootedNamedArtifactProjection> {
@@ -15789,13 +15863,26 @@ index df53c57..50ce1aa 100644
 +        }).await?
 +    }
 +
++    /// Retrieve candidates from exact locked dependencies through the
++    /// same live lifetime as the artifact descriptor. These envelopes
++    /// are hints, not authorization to read or run the artifact.
++    #[doc(hidden)]
++    pub async fn signed_artifact_candidates(
++        &self, requests: Vec<wosy_protocol::LockedArtifactCatalogueRequest>, max_bytes: usize,
++    ) -> Result<Vec<Vec<wosy_protocol::ArtifactCatalogueOffer>>> {
++        let slot = self.worker.try_slot()?;
++        let lease = Arc::clone(&self.lease);
++        self.worker.spawn_reserved(slot, move |store| {
++            store.locked_artifact_roster_candidates_for_lease(&lease, requests, max_bytes)
++        }).await?
++    }
++
 +    pub async fn inspect_retained_declared_artifacts(
 +        &self, profile: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
 +    ) -> Result<Option<super::RetainedDeclaredRoster>> {
-         let slot = self.worker.try_slot()?;
-         let lease = Arc::clone(&self.lease);
-         self.worker.spawn_reserved(slot, move |store| {
--            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
++        let slot = self.worker.try_slot()?;
++        let lease = Arc::clone(&self.lease);
++        self.worker.spawn_reserved(slot, move |store| {
 +            store.inspect_declared_ll_for_lease(&lease, profile, limits, output_bytes)
 +        }).await?
 +    }
@@ -15803,9 +15890,10 @@ index df53c57..50ce1aa 100644
 +    pub async fn load_inspected_declared_artifact(
 +        &self, selected: super::RetainedDeclaredArtifact,
 +    ) -> Result<Vec<u8>> {
-+        let slot = self.worker.try_slot()?;
-+        let lease = Arc::clone(&self.lease);
-+        self.worker.spawn_reserved(slot, move |store| {
+         let slot = self.worker.try_slot()?;
+         let lease = Arc::clone(&self.lease);
+         self.worker.spawn_reserved(slot, move |store| {
+-            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
 +            store.load_declared_body_for_lease(&lease, &selected)
 +        }).await?
 +    }
@@ -15834,7 +15922,7 @@ index df53c57..50ce1aa 100644
          }).await?
      }
 
-@@ -798,6 +852,29 @@ impl BuildDiagnosticSession<'_> {
+@@ -798,6 +866,29 @@ impl BuildDiagnosticSession<'_> {
          }).await?
      }
 
@@ -15864,7 +15952,7 @@ index df53c57..50ce1aa 100644
      pub(super) async fn dispatch_framed(&self, request: BuildDiagnosticRequest) -> Result<BuildDiagnosticResponse<Diagnostic>> {
          self.dispatch(request).await
      }
-@@ -1074,6 +1151,21 @@ mod tests {
+@@ -1074,6 +1165,21 @@ mod tests {
      }
  }
 
@@ -19075,7 +19163,7 @@ index a7c2a89..85a5681 100644
 +    }
 +}
 diff --git a/crates/wosy-protocol/src/lib.rs b/crates/wosy-protocol/src/lib.rs
-index acc34ef..3b85fec 100644
+index acc34ef..9db5351 100644
 --- a/crates/wosy-protocol/src/lib.rs
 +++ b/crates/wosy-protocol/src/lib.rs
 @@ -7,7 +7,8 @@ use wosy_project::{ArtifactProfile, ByteSpan, PackageRelativePath, SourceIdentit
@@ -19097,7 +19185,7 @@ index acc34ef..3b85fec 100644
  };
  #[cfg(all(target_os = "linux", feature = "native-diagnostics"))]
  pub mod native_diagnostics;
-@@ -79,6 +80,22 @@ impl NodeId {
+@@ -79,6 +80,34 @@ impl NodeId {
      }
  }
 
@@ -19117,10 +19205,22 @@ index acc34ef..3b85fec 100644
 +    pub binary_length: u64,
 +}
 +
++/// Variant lookup in one already selected immutable source. A request
++/// identifies a hint; the client still owns signature and binary admission.
++#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
++#[serde(deny_unknown_fields)]
++pub struct LockedArtifactCatalogueRequest {
++    pub namespace: String,
++    pub locked: wosy_project::packages::LockedInputId,
++    pub artifact_key: NodeId,
++    pub locked_revision: String,
++    pub signing_keys: Vec<String>,
++}
++
  #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
  #[repr(u8)]
  pub enum Kind {
-@@ -108,6 +125,11 @@ pub enum Kind {
+@@ -108,6 +137,11 @@ pub enum Kind {
      SemanticCheckQuery,
      SemanticCheckScalarFact,
      SemanticCheckQueryWithFact,
@@ -19132,7 +19232,7 @@ index acc34ef..3b85fec 100644
  }
 
  impl Kind {
-@@ -119,6 +141,7 @@ impl Kind {
+@@ -119,6 +153,7 @@ impl Kind {
              BaseDeclarations, ModuleDeclarations, BuildDiagnosticReceipt, SavedBuildDiagnostic,
              SemanticSnapshot, SemanticComptime, SemanticBuild, SemanticCheck, SemanticCheckPartial, SemanticCheckModulePartial,
              SemanticCheckQuery, SemanticCheckScalarFact, SemanticCheckQueryWithFact,
