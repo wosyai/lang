@@ -4522,10 +4522,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..7e1b7da
+index 0000000..e652ec6
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1273 @@
+@@ -0,0 +1,1274 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -5607,7 +5607,7 @@ index 0000000..7e1b7da
 +wasm-ld --no-entry --allow-undefined --export=_start "$2/partition-fixture.o" "$2/runtime-fixture.o" -o "$2/main"
 +chmod 700 "$2/main"
 +"#,
-+                _ => "#!/bin/sh\nset -eu\ntest -s \"$1\"\ntest -s \"$3\"\nprintf x >> .wosy/named-builder-invocations\nprintf '#!/bin/sh\\nexit 0\\n' > \"$2/main\"\nchmod 700 \"$2/main\"\n",
++                _ => "#!/bin/sh\nset -eu\ntest -s \"$1\"\ntest -s \"$3\"\nmember=\"${2%/incremental/*}\"\nprintf '%s\\n' \"${member##*/}\" >> .wosy/named-builder-invocations\nprintf '#!/bin/sh\\nexit 0\\n' > \"$2/main\"\nchmod 700 \"$2/main\"\n",
 +            };
 +            fs::write(&builder, builder_source).unwrap();
 +            fs::set_permissions(&builder, fs::Permissions::from_mode(0o700)).unwrap();
@@ -5710,10 +5710,10 @@ index 0000000..7e1b7da
 +                let pointer = store.join("current-artifact-roster.json");
 +                let old = fs::read(&pointer).unwrap();
 +                let invocation_log = root.join(".wosy/named-builder-invocations");
-+                assert_eq!(fs::read(&invocation_log).unwrap(), b"xx");
++                assert_eq!(fs::read(&invocation_log).unwrap(), b"main\nsecondary\n");
 +                let (repeated, unused_directory) = qualify(&mut state, selection.root);
 +                repeated.unwrap();
-+                assert_eq!(fs::read(&invocation_log).unwrap(), b"xx",
++                assert_eq!(fs::read(&invocation_log).unwrap(), b"main\nsecondary\n",
 +                    "a verified repeat must not invoke either builder again");
 +                assert_eq!(fs::read(pointer).unwrap(), old);
 +                assert!(!unused_directory.exists(), "retaining existing bytes creates no additional output tree");
@@ -5728,7 +5728,8 @@ index 0000000..7e1b7da
 +                fs::rename(&old_binary, &withheld).unwrap();
 +                let (recovered, regenerated_directory) = qualify(&mut state, selection.root);
 +                recovered.unwrap();
-+                assert_eq!(fs::read(&invocation_log).unwrap(), b"xxxx");
++                assert!(fs::read(&invocation_log).unwrap().starts_with(b"main\nsecondary\nmain\n"),
++                    "recovery has to re-run the missing artifact builder");
 +                let (_, rebuilt) = wosy_project::StagedArtifactRoster::open_variant(
 +                    &store, "app", "dev", "main", &names).unwrap().unwrap();
 +                assert!(rebuilt.manifest_path().starts_with(&regenerated_directory));
