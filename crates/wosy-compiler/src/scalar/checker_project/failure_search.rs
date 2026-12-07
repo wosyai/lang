@@ -135,6 +135,7 @@ pub(in super::super) struct StartUpSearch {
     pub(super) proof_free_scalar_initializers: bool,
     pub(super) has_bare_startup: bool,
     pub(super) multi_scalar_bare: HashSet<PreparedCallable>,
+    pub(super) forwarding_bare: HashSet<PreparedCallable>,
     pub(super) named_cross_source: bool,
     pub(super) named_observations: Vec<StartupProofObservation>,
     required_sites: HashMap<SourceIdentity, HashMap<OccurrenceOrdinal, (PreparedCallable, StartupProofRole)>>,
@@ -165,7 +166,7 @@ impl StartUpSearch {
             selected_in_order: Vec::new(),
             work: 0, invalid: false,
             #[cfg(test)]
-            plain_history_frames: 0, proof_free_scalar_initializers: false, has_bare_startup: false, multi_scalar_bare: HashSet::new(), named_cross_source: false, named_observations: Vec::new(), required_sites: HashMap::new(), retain_after_cutoff: false, finish_dormant_startup, metered_frames: false, cited_routes: HashMap::new(),
+            plain_history_frames: 0, proof_free_scalar_initializers: false, has_bare_startup: false, multi_scalar_bare: HashSet::new(), forwarding_bare: HashSet::new(), named_cross_source: false, named_observations: Vec::new(), required_sites: HashMap::new(), retain_after_cutoff: false, finish_dormant_startup, metered_frames: false, cited_routes: HashMap::new(),
             pointee_route: None, contextual_roster: None, mixed_context: None, ranked_target: None, ranked_observations: Vec::new(), wide_rank_recipe: None, wide_rank_observations: Vec::new(), pending_wide_forward: None,
             #[cfg(test)]
             ranked_entries: Vec::new(),
@@ -324,7 +325,7 @@ impl StartUpSearch {
     pub(super) fn checkpoint_work(&self, root: &SourceIdentity, cap: NonZeroUsize) -> Option<usize> {
         let Self {
             remaining, prefix, selected, work, invalid, proof_free_scalar_initializers,
-            has_bare_startup, multi_scalar_bare, named_cross_source, named_observations,
+            has_bare_startup, multi_scalar_bare, forwarding_bare, named_cross_source, named_observations,
             required_sites, retain_after_cutoff, finish_dormant_startup, metered_frames,
             cited_routes, pointee_route, contextual_roster, mixed_context, ranked_target,
             ranked_observations, wide_rank_recipe, wide_rank_observations, pending_wide_forward,
@@ -334,7 +335,7 @@ impl StartUpSearch {
         } = self;
         (*remaining == cap.get() && matches!(prefix.as_slice(), [PathStep::Startup(source)] if source == root)
             && selected.is_empty() && !invalid && *proof_free_scalar_initializers
-            && !has_bare_startup && multi_scalar_bare.is_empty() && !named_cross_source
+            && !has_bare_startup && multi_scalar_bare.is_empty() && forwarding_bare.is_empty() && !named_cross_source
             && named_observations.is_empty() && required_sites.is_empty()
             && !retain_after_cutoff && !finish_dormant_startup && !metered_frames
             && cited_routes.is_empty() && pointee_route.is_none() && contextual_roster.is_none()
