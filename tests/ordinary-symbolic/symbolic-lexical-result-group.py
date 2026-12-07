@@ -151,12 +151,13 @@ with tempfile.TemporaryDirectory(prefix="dev3-affine-group-") as directory:
     root = Path(directory)
     (root / "src").mkdir()
     sample = root / "src/main.w"
-    for target, assigned, offset, reached in product(
-        ("native", "wasm-wasip1"), (False, True), (1, -1), (None, 3, -4)
+    for target, assigned, offset, reached, compound in product(
+        ("native", "wasm-wasip1"), (False, True), (1, -1), (None, 3, -4), (False, True)
     ):
         (root / "wosy.toml").write_text(manifest.format(output=target), encoding="utf-8")
         argument = "input + 2" if offset == 1 else "2 - input"
-        guard = "input < 120" if offset == 1 else "input > -120"
+        guard = ("input > -120 && input < 120" if compound else
+                 ("input < 120" if offset == 1 else "input > -120"))
         receiver = ("i8 first = 0; i8 second = 0; first, second = " if assigned
                     else "i8 first, i8 second = ")
         sample.write_text(f"""%%start
@@ -186,7 +187,7 @@ unit(i8) audit = fn(input) {{
                 expected = ((195,b"",b"SHIFTED",{"sample.json":positive}) if point > 0
                             else (0,b"",b"",{}))
             assert (proc.returncode, proc.stdout, proc.stderr, files) == expected, (
-                target, assigned, offset, reached, scope, quota, proc, files
+                target, assigned, offset, reached, compound, scope, quota, proc, files
             )
             for p in out.glob("*.json"):
                 p.unlink()

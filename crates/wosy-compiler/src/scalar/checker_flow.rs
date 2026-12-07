@@ -9360,6 +9360,35 @@ impl IntegerInputs {
         result
     }
 
+    fn exact_startup_compound_branch(
+        &self, calls: &FunctionCallSites, condition: OccurrenceOrdinal, roots: &mut IntegerRoots<'_>,
+    ) -> Option<Option<[Self; 2]>> {
+        let Some((source, trace)) = roots.startup_trace.as_ref().filter(|(_, trace)|
+            trace.borrow().admits_typed_ordinary_startup()) else { return Some(None); };
+        let Some(tree) = calls.structure.checker_ordinary_booleans.get(&condition)
+            .filter(|tree| call_free_history_boolean(tree)) else { return Some(None); };
+        let [row] = self.0.as_slice() else { return None; };
+        if row.iter().any(|domain| domain.singleton_value().is_none()) { return None; }
+        let mut work = roots.ordinary_comparison_work?;
+        charge_call_work(&mut work,row.len())?;
+        let mut events = Vec::new();
+        let rows = self.ordinary_boolean_recorded(tree,roots,[true,true],&mut work,Some((calls,condition)),
+            |span, lanes, work| {
+                let taken = match (lanes[0].0.as_slice(),lanes[1].0.as_slice()) {
+                    ([_],[]) => false, ([],[_]) => true, _ => return None,
+                };
+                charge_call_work(work,1)?;
+                events.push((span,taken));
+                Some(())
+            })?;
+        if rows[0].is_unreachable() == rows[1].is_unreachable() { return None; }
+        for (span,taken) in events {
+            trace.try_borrow_mut().ok()?.branch(wosy_syntax::SourceSpan::new((*source).clone(),span),taken)?;
+        }
+        roots.ordinary_comparison_work = Some(work);
+        Some(Some(rows))
+    }
+
     fn callable_compound_branch(
         &self, calls: &FunctionCallSites, condition: OccurrenceOrdinal, roots: &IntegerRoots<'_>, selected: [bool; 2],
     ) -> Option<Option<[Self; 2]>> {
@@ -10961,8 +10990,13 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     let observed_call_guard = evaluated_guard.0.is_some()
                         && structure.checker_ordinary_call_guards.contains_key(condition);
                     #[cfg(feature = "internal-checker")]
+                    let exact_compound = path.exact_startup_compound_branch(calls,*condition,roots)?;
+                    #[cfg(feature = "internal-checker")]
+                    let compound_recorded = exact_compound.is_some();
+                    #[cfg(feature = "internal-checker")]
                     let ordinary = {
-                        let comparison = if let Some(projected) = path.observed_boolean_guard(calls, *condition, roots)? {
+                        let comparison = if exact_compound.is_some() { exact_compound }
+                        else if let Some(projected) = path.observed_boolean_guard(calls, *condition, roots)? {
                             Some(projected)
                         } else if let Some(projected) = path.observed_float_guard(calls, *condition, roots)? {
                             Some(projected)
@@ -11011,7 +11045,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                 || (roots.allow_exact_contextual_bool
                                     && exact_startup_contextual_boolean_atom(structure, *condition))
                                 || structure.checker_ordinary_integer_comparisons.contains_key(condition)
-                                || observed_call_guard);
+                                || observed_call_guard || compound_recorded);
                         if evaluated_guard.1.is_some()
                             || !(ordinary_exact_guard || matches!(structure.checker_branches.get(condition),
                                 Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_))))
@@ -11124,8 +11158,13 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         [*else_block, *then_block].map(|arm| !closed_literal_float_arm(structure, arm, expected))
                     } else { [true, true] };
                     #[cfg(feature = "internal-checker")]
+                    let exact_compound = path.exact_startup_compound_branch(calls,*condition,roots)?;
+                    #[cfg(feature = "internal-checker")]
+                    let compound_recorded = exact_compound.is_some();
+                    #[cfg(feature = "internal-checker")]
                     let ordinary = {
-                        let comparison = if evaluated_guard.0.is_some() {
+                        let comparison = if exact_compound.is_some() { exact_compound }
+                        else if evaluated_guard.0.is_some() {
                             evaluated_guard.0
                         } else if authored_return.prefer_legacy_root_compound(calls, block, *condition, roots) {
                             None
@@ -11174,7 +11213,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                 Some(super::reference::CheckerOrdinaryBoolean::Binding(_)))
                                 || (roots.allow_exact_contextual_bool
                                     && exact_startup_contextual_boolean_atom(structure, *condition))
-                                || structure.checker_ordinary_integer_comparisons.contains_key(condition));
+                                || structure.checker_ordinary_integer_comparisons.contains_key(condition) || compound_recorded);
                         if evaluated_guard.1.is_some()
                             || !(ordinary_exact_guard || matches!(structure.checker_branches.get(condition),
                                 Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_))))
