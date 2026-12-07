@@ -11426,3 +11426,57 @@ update();
         assert!(ir.contains(&project_global_name(&child, "values")), "{ir}");
     }
 }
+
+#[test]
+fn ordinary_callable_value_uses_an_exact_typed_entry_in_both_emitters() {
+    let text = r#"%%start
+u8(u8) first = fn(value) { value + 10 };
+u8(u8) second = fn(value) { value + 20 };
+u8(bool, u8) choose = fn(flag, input) {
+    u8(u8) selected = if (flag) { first } else { second };
+    selected(input)
+};
+u8(u8) alias = first;
+u8 observed = alias(23);
+if (observed != 33 || choose(false, 3) != 23) { core.system_panic(); };
+%%end"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for emitted in [
+            emit_scalar_build_single_module_llvm(&build),
+            emit_scalar_build_project_llvm(&build),
+        ] {
+            let ir = emitted.expect("ordinary callable value emits").to_text();
+            assert!(ir.contains("define private i8 @wosy_callable_entry"), "{ir}");
+            assert!(ir.contains("call i8 %callable_code"), "{ir}");
+            assert!(ir.lines().any(|line| line.contains("call i8 %callable_code")
+                && line.contains("ptr %callable_context")), "{ir}");
+        }
+    }
+}
+
+#[test]
+fn callable_field_uses_the_resolved_record_slot_in_both_emitters() {
+    let text = r#"%%start
+struct Work { u8() step; u8 id; }
+u8() first = fn { 11 };
+Work ready = { .step = first; .id = 1; };
+u8 start = ready.step();
+u8((u8())) apply = fn(step) { step() };
+if (start != 11 || apply(first) != 11) { core.system_panic(); };
+%%end"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for emitted in [
+            emit_scalar_build_single_module_llvm(&build),
+            emit_scalar_build_project_llvm(&build),
+        ] {
+            let ir = emitted.expect("resolved callable field emits").to_text();
+            assert!(ir.contains("call i8 %callable_code"), "{ir}");
+        }
+    }
+}
