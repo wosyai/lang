@@ -4013,18 +4013,22 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         } else {
                             &block.final_output_values[slot.output].ty
                         };
-                        // For a forwarded tuple of ordinary scalars the producing
-                        // evaluation is shared by all slots. The conditional
-                        // join still creates a separate point per output position.
+                        // The typed call can contribute a segment of the
+                        // ordered arm, not just produce its only expression.
                         let forwarded = matches!(expression, ScalarExpression::Call { .. })
-                            && projected_origins && block.final_output_values.len() == 1;
+                            && projected_origins;
                         if let Some(signature) = calls.checked_call_signatures.get(&ordinal).filter(|sig|
                             forwarded && sig.outputs.outputs.len() > 1
-                            && sig.outputs.outputs.iter().all(|out| aggregate::ordinary_value(&out.ty))
                         ) {
-                            result.output_points.extend(
-                                signature.outputs.outputs.iter().map(|_| value_point)
-                            );
+                            result.output_points.push(value_point);
+                            for (position, output) in signature.outputs.outputs.iter().enumerate().skip(1) {
+                                let point = if matches!(output.ty, ScalarType::CheckedReference { .. }) {
+                                    self.project_call_output(value_point, position)
+                                } else {
+                                    value_point
+                                };
+                                result.output_points.push(point);
+                            }
                         } else {
                             result.output_points.push(value_point);
                         }

@@ -18,24 +18,34 @@ pub(super) fn record_forwarded_return_owner<'ctx>(
     expression: &ScalarExpression,
     output: usize,
 ) -> Result<(), String> {
-    if !state.return_owner_slots.contains_key(&output) {
+    record_forwarded_return_owner_at(context, state, expression, output, output)
+}
+
+pub(super) fn record_forwarded_return_owner_at<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    expression: &ScalarExpression,
+    source_output: usize,
+    destination: usize,
+) -> Result<(), String> {
+    if !state.return_owner_slots.contains_key(&destination) {
         return Ok(());
     }
     let owner = match expression {
         ScalarExpression::Assignment(assignment) => {
-            let key = (assignment.span.start, assignment.span.end, output);
+            let key = (assignment.span.start, assignment.span.end, source_output);
             state.assignment_checked_receipts.get(&key)
-                .ok_or_else(|| format!("missing validated previous return owner at {:?}, output {output}", assignment.span))?
+                .ok_or_else(|| format!("missing validated previous return owner at {:?}, output {source_output}", assignment.span))?
                 .unwrap_or_else(|| context.bool_type().const_zero())
         }
         ScalarExpression::Call { span, .. } => match state
             .checked_call_owners
-            .get(&(span.start, span.end, output))
+            .get(&(span.start, span.end, source_output))
             .ok_or_else(|| format!("missing checked return call at {span:?}"))?
         {
             CheckedCallOwner::Mixed => state
                 .call_owner_flags
-                .get(&output)
+                .get(&source_output)
                 .copied()
                 .ok_or_else(|| format!("missing mixed return owner at {span:?}"))?,
             CheckedCallOwner::Fresh => context.bool_type().const_int(1, false),
@@ -50,7 +60,7 @@ pub(super) fn record_forwarded_return_owner<'ctx>(
         },
         _ => return Ok(()),
     };
-    state.return_owner_flags.insert(output, owner);
+    state.return_owner_flags.insert(destination, owner);
     Ok(())
 }
 
