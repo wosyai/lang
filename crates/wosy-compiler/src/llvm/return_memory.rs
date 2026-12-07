@@ -22,6 +22,12 @@ pub(super) fn record_forwarded_return_owner<'ctx>(
         return Ok(());
     }
     let owner = match expression {
+        ScalarExpression::Assignment(assignment) => {
+            let key = (assignment.span.start, assignment.span.end, output);
+            state.assignment_checked_receipts.get(&key)
+                .ok_or_else(|| format!("missing validated previous return owner at {:?}, output {output}", assignment.span))?
+                .unwrap_or_else(|| context.bool_type().const_zero())
+        }
         ScalarExpression::Call { span, .. } => match state
             .checked_call_owners
             .get(&(span.start, span.end, output))

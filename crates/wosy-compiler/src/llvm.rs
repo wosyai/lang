@@ -3487,8 +3487,16 @@ fn emit_final_outputs<'ctx, 'module>(
     if let (Some(expression), Some(outputs)) = (block.tail_assignment(), emission.ordered_outputs()) {
         let previous = emit_expression(context, state, expression)?;
         let arity = outputs.outputs.len();
-        let values = (0..arity).map(|position| extract_output(state, &previous, position))
-            .collect::<Result<Vec<_>, _>>()?;
+        let values = (0..arity).map(|position| {
+            record_forwarded_return_owner(context, state, expression, position)?;
+            extract_output(state, &previous, position)
+        }).collect::<Result<Vec<_>, String>>()?;
+        if let EmitValue::Aggregate { outputs: prior, .. } = &previous {
+            for (position, ty) in prior.iter().enumerate().skip(arity) {
+                let value = extract_output(state, &previous, position)?;
+                release_discarded_assignment_output(context, state, expression, position, ty, value)?;
+            }
+        }
         return build_aggregate(context, state, outputs, values);
     }
     if let (Some(expression), Some(outputs)) = (block.tail_match(), emission.ordered_outputs()) {
@@ -3617,8 +3625,16 @@ fn emit_project_final_outputs<'ctx, 'module>(
     if let (Some(expression), Some(outputs)) = (block.tail_assignment(), emission.ordered_outputs()) {
         let previous = emit_project_expression(context, state, expression, module, modules)?;
         let arity = outputs.outputs.len();
-        let values = (0..arity).map(|position| extract_output(state, &previous, position))
-            .collect::<Result<Vec<_>, _>>()?;
+        let values = (0..arity).map(|position| {
+            record_forwarded_return_owner(context, state, expression, position)?;
+            extract_output(state, &previous, position)
+        }).collect::<Result<Vec<_>, String>>()?;
+        if let EmitValue::Aggregate { outputs: prior, .. } = &previous {
+            for (position, ty) in prior.iter().enumerate().skip(arity) {
+                let value = extract_output(state, &previous, position)?;
+                release_discarded_assignment_output(context, state, expression, position, ty, value)?;
+            }
+        }
         return build_aggregate(context, state, outputs, values);
     }
     if let (Some(expression), Some(outputs)) = (block.tail_match(), emission.ordered_outputs()) {
