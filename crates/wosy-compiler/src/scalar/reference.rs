@@ -6233,6 +6233,17 @@ pub(super) struct CheckerIntegerCallOrigin {
     pub(super) arguments: CheckerIntegerCallArguments,
 }
 
+/// All ordered lexical destinations of one checked call. The walker
+/// validates structure and identity here; the symbolic continuation owns
+/// reachability, the joint returned row, and publication.
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CheckerIntegerCallGroup {
+    pub(super) bindings: Vec<(ReferenceBindingId, ScalarType)>,
+    pub(super) call: OccurrenceOrdinal,
+    pub(super) arguments: CheckerIntegerCallArguments,
+}
+
 #[cfg(any(test, feature = "internal-checker"))]
 type CheckerIntegerArgumentSite = (OccurrenceOrdinal, CheckerIntegerCallArgument);
 
@@ -6540,6 +6551,8 @@ pub(super) struct OccurrenceStructure {
     pub(super) checker_contextual_read_locals: HashMap<(BlockOrdinal, usize), ReferenceBindingId>,
     #[cfg(any(test, feature = "internal-checker"))]
     pub(super) checker_integer_call_locals: HashMap<(BlockOrdinal, usize), CheckerIntegerCallOrigin>,
+    #[cfg(feature = "internal-checker")]
+    pub(super) checker_integer_call_groups: HashMap<(BlockOrdinal, usize), CheckerIntegerCallGroup>,
     pub(super) literal_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
     pub(super) value_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
     #[cfg(feature = "internal-checker")]
@@ -6804,6 +6817,8 @@ impl OccurrenceStructure {
             checker_contextual_read_locals: HashMap::new(),
             #[cfg(any(test, feature = "internal-checker"))]
             checker_integer_call_locals: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            checker_integer_call_groups: HashMap::new(),
             literal_fields: HashMap::new(),
             value_fields: HashMap::new(),
             #[cfg(feature = "internal-checker")]
@@ -10902,6 +10917,14 @@ impl StructuralWalker<'_, '_> {
             || output.ty != binding.declared_type {
             return None;
         }
+        self.checker_integer_call_argument_sites(arguments, call, signature)
+    }
+
+    #[cfg(any(test, feature = "internal-checker"))]
+    fn checker_integer_call_argument_sites(
+        &self, arguments: &[ScalarExpression], call: OccurrenceOrdinal,
+        signature: &CheckedCallSignature,
+    ) -> Option<CheckerIntegerCallArguments> {
         let describe = |slot, expression: &ScalarExpression, parameter: &ScalarType| {
             let OccurrenceNode::Expression(argument) = self.structure.edges.get(&(
                 OccurrenceParent::Expression(call),
@@ -10934,7 +10957,7 @@ impl StructuralWalker<'_, '_> {
             };
             Some((*argument, origin))
         };
-        match (arguments.as_slice(), signature.parameters.as_slice()) {
+        match (arguments, signature.parameters.as_slice()) {
             #[cfg(feature = "internal-checker")]
             ([], []) if self.structure.checker_direct_targets.contains_key(&call) => Some(CheckerIntegerCallArguments::Nullary),
             ([argument], [parameter]) => Some(CheckerIntegerCallArguments::Single(describe(0, argument, parameter)?)),
@@ -11094,6 +11117,35 @@ impl StructuralWalker<'_, '_> {
             }
             _ => None,
         };
+        #[cfg(feature = "internal-checker")]
+        if let (BindingInitialization::Outputs(outputs), WalkMode::Callable(callable),
+                ScalarExpression::Call { arguments, .. }) = (&initialization, &self.mode, &binding.value)
+        {
+            if self.occurrence_typing.checker_directives_enabled() && binding.receivers.len() >= 2
+                && outputs.secondary.len() + 1 == binding.receivers.len()
+                && outputs.secondary.iter().enumerate().all(|(slot, origin)|
+                    matches!(origin, BindingOutput::ProjectPrimary { output } if *output == slot + 1))
+                && binding.receivers.iter().all(|r| r.contextual_storage.is_none()
+                    && (is_integer_type(&r.ty) || r.ty == ScalarType::Bool))
+            {
+                if let Some(signature) = self.checked_call_signatures.get(&outputs.primary)
+                    .filter(|signature| self.structure.checker_direct_targets.contains_key(&outputs.primary)
+                        && signature.outputs.outputs.iter().map(|slot| &slot.ty)
+                            .eq(binding.receivers.iter().map(|r| &r.ty)))
+                {
+                    if let Some(arguments) = self.checker_integer_call_argument_sites(arguments, outputs.primary, signature) {
+                        let resolver = callable.target_resolver;
+                        let bindings = binding.receivers.iter().map(|receiver| {
+                            let lexical = WalkBinding { declaration_span: receiver.name_span, block_span,
+                                introduced_by_assignment: false };
+                            (lexical.reference_id(resolver.source, resolver.function_span), receiver.ty.clone())
+                        }).collect();
+                        self.structure.checker_integer_call_groups.insert((position.block, position.item),
+                            CheckerIntegerCallGroup { call: outputs.primary, bindings, arguments });
+                    }
+                }
+            }
+        }
         #[cfg(feature = "internal-checker")]
         let mut ordinary_local = match (&initialization, &self.mode, &self.plain_names, binding.receivers.as_slice()) {
             (BindingInitialization::Outputs(outputs), WalkMode::Callable(callable), PlainNameFacts::Prepared(names), [receiver])

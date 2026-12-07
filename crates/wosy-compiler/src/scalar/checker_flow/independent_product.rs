@@ -374,15 +374,25 @@ impl ProductComposition {
         Some(self.lanes.first()?.1.len())
     }
     pub(in super::super) fn finish_frame(&mut self, base:usize, result:usize) -> Option<usize> {
-        // Expressions point to original entry axes, not lexical slot indices.
-        // Only the selected result survives this invocation's lexical scope.
-        for (_,slots,_) in &mut self.lanes {
-            if base>slots.len(){return None;}
-            let output=slots.get(result)?.clone();
+        self.finish_frame_outputs(base, &[result]).map(|outputs| outputs.start)
+    }
+
+    pub(in super::super) fn finish_frame_outputs(
+        &mut self, base: usize, results: &[usize],
+    ) -> Option<std::ops::Range<usize>> {
+        // Every tuple component belongs to the same surviving lane and
+        // refers to its original entry axes. Project against the intact
+        // frame, then retire its locals and publish the receipt together.
+        let end = base.checked_add(results.len())?;
+        if self.lanes.iter().any(|(_, slots, _)| base > slots.len()
+            || results.iter().any(|&result| result >= slots.len()))
+        { return None; }
+        for (_, slots, _) in &mut self.lanes {
+            let outputs = results.iter().map(|&result| slots[result].clone()).collect::<Vec<_>>();
             slots.truncate(base);
-            slots.push(output);
+            slots.extend(outputs);
         }
-        Some(base)
+        Some(base..end)
     }
     pub(in super::super) fn last_slot(&self) -> Option<usize> {
         self.lanes.first()?.1.len().checked_sub(1)
