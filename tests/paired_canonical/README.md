@@ -58,3 +58,11 @@ commands with incremental mode enabled on one workspace. It requires Check
 and Parse to leave the selected Build generation untouched and verifies
 the unchanged LLVM is actually restored for a second Build. It does not
 claim that an opaque configured builder was skipped.
+
+The ordinary tool-input matrix qualifies the unified executable separately
+from the Check observation image. It exercises real native and WASI builders
+when command contents, recursively read files, or the environment change
+without changing the retained LLVM. It also changes authored source and
+runner configuration after a successful builder run and verifies that neither
+candidate can replace the previously selected generation. A runner change can
+leave the LLVM unchanged without authorizing reuse of an opaque builder's binary.
