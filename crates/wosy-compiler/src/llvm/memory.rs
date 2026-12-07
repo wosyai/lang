@@ -135,6 +135,22 @@ fn storage_representation<'ctx>(
             };
             (storage.into(), Some(layout.alignment), native.then_some(layout.size))
         }
+        ScalarType::Enum(id) => {
+            let layout = &layouts.enumeration(id)
+                .ok_or_else(|| format!("LLVM enum {} has no valid layout", id.index))?.layout;
+            if layout.size == 4 && layout.alignment == 4 {
+                (context.i32_type().into(), None, native.then_some(4))
+            } else {
+                let byte = context.i8_type();
+                let storage = if native {
+                    native_array_storage(byte.into(), layout.size, layout.size)?
+                } else {
+                    byte.array_type(u32::try_from(layout.size)
+                        .map_err(|_| "enum layout exceeds LLVM array size")?)
+                };
+                (storage.into(), Some(layout.alignment), native.then_some(layout.size))
+            }
+        }
         ScalarType::RuntimeArray { .. } => {
             let layout = crate::scalar::runtime_array_descriptor_layout(target_layout);
             (super::runtime_array::descriptor_type(context).into(), Some(layout.alignment), native.then_some(layout.size))
@@ -215,7 +231,9 @@ fn allocation_leaf_layout(
         | ScalarType::ArtifactId => {
             Ok((target_layout.pointer_size, target_layout.pointer_alignment))
         }
-        ScalarType::Enum(_) => Ok((4, 4)),
+        ScalarType::Enum(id) => layouts.enumeration(id)
+            .map(|enumeration| (enumeration.layout.size, enumeration.layout.alignment))
+            .ok_or_else(|| format!("runtime allocation has no layout for enum {}", id.index)),
         ScalarType::Struct(id) => layouts
             .aggregate(id)
             .and_then(|structure| structure.layout.as_ref())
