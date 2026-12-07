@@ -2792,14 +2792,13 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     if !effect.complete_shared_inputs { return None; }
                     let parameter_types = signature?.parameters.as_slice();
                     let [output] = signature?.outputs.outputs.as_slice() else { return None; };
-                    if argument_points.len() < 2 || argument_points.len() != parameter_types.len()
+                    if argument_points.len() != parameter_types.len()
                         || effect.parameter + 1 != parameter_types.len()
-                        || !parameter_types.iter().all(|ty| matches!(ty,
-                            ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner }
-                                if aggregate::ordinary_value(inner)))
+                        || !parameter_types.iter().all(|ty| shared_scalar_formal_type(ty) || aggregate::ordinary_value(ty))
                         || !aggregate::ordinary_value(&output.ty)
                     { return None; }
-                    for (index, &point) in argument_points.iter().enumerate() {
+                    let mut shared_reads = Vec::new();
+                    for (index, (&point, parameter)) in argument_points.iter().zip(parameter_types).enumerate() {
                         let occurrence = self.expression_ordinal(parent, OccurrenceEdge::CallArgument(index));
                         let actual = self.cfg.points.get(point.0)?;
                         let ordered = match argument_points.get(index + 1) {
@@ -2807,14 +2806,22 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             // The call CFG point will be appended immediately after the final argument.
                             None => actual.successors.is_empty(),
                         };
+                        let shared = shared_scalar_formal_type(parameter);
+                        let plain_name = matches!((&actual.kind, calls.prepared_plain_name(occurrence)),
+                            (CfgPointKind::Read { binding }, Some(PlainNameIdentity::Lexical(expected)))
+                            if binding == expected);
+                        let scalar_literal = !shared && matches!(&actual.kind, CfgPointKind::Evaluate(
+                            ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. }
+                                | ScalarExpression::Float { .. } | ScalarExpression::Char { .. }));
                         if actual.scope != scope || !ordered
-                            || calls.structure.checked_types.expressions.get(&occurrence) != parameter_types.get(index)
-                            || !matches!((&actual.kind, calls.prepared_plain_name(occurrence)),
-                                (CfgPointKind::Read { binding }, Some(PlainNameIdentity::Lexical(expected)))
-                                if binding == expected)
+                            || calls.structure.checked_types.expressions.get(&occurrence) != Some(parameter)
+                            || !(plain_name || scalar_literal)
                         { return None; }
+                        if shared {
+                            shared_reads.push(point);
+                        }
                     }
-                    Some(argument_points.clone())
+                    (shared_reads.len() >= 2).then_some(shared_reads)
                 })();
                 let read_effect_argument = if !calls.declared_unsafe_calls.contains(&ordinal.0)
                 {
@@ -12259,7 +12266,9 @@ fn joined_root_reborrow_binding<'a>(
                         // Existing proof metadata covers the full argument chain.
                         // Accept only its exact consecutive reads, never other reads
                         // between the producer and the invocation.
-                        CfgPointKind::Read { .. } if read_calls.get(&deref.id) == Some(&call) =>
+                        CfgPointKind::Read { .. }
+                        | CfgPointKind::Evaluate(ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. }
+                            | ScalarExpression::Float { .. } | ScalarExpression::Char { .. }) =>
                             points.get(call.0).is_some_and(|point| matches!(&point.kind,
                                 CfgPointKind::Call { output: 0, argument_points, .. }
                                     if argument_points.windows(2).any(|pair| pair == [rest.id, deref.id]))),
@@ -16184,6 +16193,11 @@ struct SharedScalarReadEffect {
     complete_shared_inputs: bool,
 }
 
+fn shared_scalar_formal_type(ty: &ScalarType) -> bool {
+    matches!(ty, ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner }
+        if aggregate::ordinary_value(inner))
+}
+
 // A total typed walk of a pure scalar reader. Ordinary unary readers
 // retain the narrower generic-reference certificate; this walk authorizes
 // only the joined-loan path and never opaque callees.
@@ -16192,7 +16206,7 @@ fn exact_joined_scalar_reader(
     ordinal: OccurrenceOrdinal,
     structure: &OccurrenceStructure,
     parameters: &[&ParameterSlot],
-    ordinary_formal: Option<&ParameterSlot>,
+    ordinary_formals: &[&ParameterSlot],
     legacy_inner: Option<&ScalarType>,
     formal_name: &impl Fn(OccurrenceOrdinal, ByteSpan) -> bool,
 ) -> Option<()> {
@@ -16213,8 +16227,8 @@ fn exact_joined_scalar_reader(
             ScalarExpression::Float { .. } if legacy_inner.is_none() && matches!(ty, ScalarType::F32 | ScalarType::F64) => {},
             ScalarExpression::Char { .. } if legacy_inner.is_none() && *ty == ScalarType::Char => {},
             ScalarExpression::Boolean { .. } if *ty == ScalarType::Bool => {},
-            ScalarExpression::Name { .. } if *ty == ScalarType::Bool
-                && ordinary_formal.is_some_and(|formal| formal_name(ordinal, formal.span)) => {},
+            ScalarExpression::Name { .. } if (legacy_inner.is_none() || *ty == ScalarType::Bool)
+                && ordinary_formals.iter().any(|formal| formal.ty == *ty && formal_name(ordinal, formal.span)) => {},
             ScalarExpression::Dereference { place: ScalarPlace::Dereference { pointer, .. }, .. }
                 if legacy_inner.is_none_or(|inner| ty == inner) && matches!(pointer.as_ref(), ScalarExpression::Name { .. }) =>
             {
@@ -16327,7 +16341,7 @@ fn exact_ranked_scalar_reader_edge(
         return None;
     }
     exact_joined_scalar_reader(base, branch_output(OccurrenceEdge::ElseBranch)?,
-        structure, &[parameter], None, Some(inner), formal_name)?;
+        structure, &[parameter], &[], Some(inner), formal_name)?;
     Some(*declaration_span)
 }
 
@@ -16356,19 +16370,20 @@ impl SharedScalarReadEffect {
                     && binding.kind == ReferenceBindingKind::Declared)
         };
         let parameters = calls.boundary.parameters.as_slice();
-        if parameters.len() >= 2 && parameters.iter().all(|slot| matches!(&slot.ty,
-            ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner }
-                if aggregate::ordinary_value(inner)))
+        if parameters.len() >= 2
+            && parameters.iter().all(|slot| shared_scalar_formal_type(&slot.ty) || aggregate::ordinary_value(&slot.ty))
         {
-            if !aggregate::ordinary_value(&result.ty) || !calls.call_occurrences.is_empty()
-                || structure.checked_types.expressions.get(&output) != Some(&result.ty)
-            {
-                return None;
+            let (borrowed, values): (Vec<_>, Vec<_>) = parameters.iter().partition(|slot| shared_scalar_formal_type(&slot.ty));
+            if borrowed.len() >= 2 {
+                if !aggregate::ordinary_value(&result.ty) || !calls.call_occurrences.is_empty()
+                    || structure.checked_types.expressions.get(&output) != Some(&result.ty)
+                {
+                    return None;
+                }
+                exact_joined_scalar_reader(expression, output, structure, &borrowed, &values, None, &formal_name)?;
+                return Some(Self { parameter: parameters.last()?.ordinal, descriptor: false, joined_only: true,
+                    bool_prefix: false, returns_formal: false, staged_local_forward: false, complete_shared_inputs: true });
             }
-            let formals = parameters.iter().collect::<Vec<_>>();
-            exact_joined_scalar_reader(expression, output, structure, &formals, None, None, &formal_name)?;
-            return Some(Self { parameter: parameters.last()?.ordinal, descriptor: false, joined_only: true,
-                bool_prefix: false, returns_formal: false, staged_local_forward: false, complete_shared_inputs: true });
         }
         let (scalar, parameter) = match parameters {
             [parameter] => (None, parameter),
@@ -16411,7 +16426,7 @@ impl SharedScalarReadEffect {
         };
         if !descriptor && composed_reader && calls.call_occurrences.is_empty()
         {
-            exact_joined_scalar_reader(expression, output, structure, &[parameter], scalar,
+            exact_joined_scalar_reader(expression, output, structure, &[parameter], scalar.as_slice(),
                 Some(inner), &formal_name)?;
             return Some(Self { parameter: parameter.ordinal, descriptor: false,
                 joined_only: true, bool_prefix: scalar.is_some(), returns_formal: false, staged_local_forward: false, complete_shared_inputs: false });

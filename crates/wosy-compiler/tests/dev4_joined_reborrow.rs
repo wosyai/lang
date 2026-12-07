@@ -1846,3 +1846,43 @@ if (inspect(true) != 13 || inspect(false) != 0) { core.system_panic(); };
             && d.labels.iter().skip(1).any(|label| label.span.range.start == loan)), "{target}: {:?}", build.diagnostics());
     }
 }
+
+
+#[test]
+fn complete_shared_reader_checks_refs_around_exact_ordinary_value_arguments() {
+    let program = r#"%%start
+u8(bool,*i32,u8,*u8,u8) tune = fn(flag, code, gain, item, trim) {
+    if (flag) { if (*code > 0) { gain + *item + trim } else { gain + trim } } else { gain + trim }
+};
+u8(bool) inspect = fn(choose) {
+    i32 first_left = 1;
+    i32 first_right = -1;
+    u8 second_left = 11;
+    u8 second_right = 13;
+    u8 gain = 5;
+    *!i32 first = null;
+    *!u8 second = null;
+    if (choose) { first = &!first_left; } else { first = &!first_right; };
+    if (choose) { second = &!second_right; } else { second = &!second_left; };
+    *i32 child = &(*first);
+    *u8 distinct = &(*second);
+    u8 seen = tune(true, child, gain, distinct, 2);
+    first_left = 17;
+    second_left = 19;
+    seen
+};
+if (inspect(true) != 20 || inspect(false) != 7) { core.system_panic(); };
+%%end"#;
+    check_case(program, Expected::Valid, Some("WOSY_JOINED_MIXED_VALUE_READER_IR_DIR"));
+    for (write, expected) in [
+        ("first_left = 17;", Expected::LiveAcrossIndependentJoinedFamilies),
+        ("second_left = 19;", Expected::LiveAcrossSecondJoinedFamily),
+    ] {
+        let early = program.replace(&format!("    {write}\n"), "").replace(
+            "    u8 seen = tune(true, child, gain, distinct, 2);",
+            &format!("    {write}\n    u8 seen = tune(true, child, gain, distinct, 2);"),
+        );
+        assert_ne!(program, early);
+        check(&early, expected);
+    }
+}
