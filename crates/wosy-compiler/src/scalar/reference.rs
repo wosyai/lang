@@ -11974,6 +11974,29 @@ struct JoinedReborrowShape<'a> {
     descendants: BTreeMap<CfgPointId, (CfgPointId, &'a ReferenceBindingId)>,
     returned_aliases: BTreeMap<CfgPointId, (&'a ReferenceBindingId, CfgPointId)>,
     nested_exit: Option<&'a super::control::ScopeExitBindings>,
+    requires_owned: bool,
+}
+
+/// A release may be assigned to a family only when its checked address is a
+/// read of a resolved lexical carrier. If that cannot be established for any
+/// release, keep the joined proof conservative.
+fn joined_releases_by_carrier<'a>(
+    points: &'a [ReferenceFlowPoint],
+    releases: &[CfgPointId],
+) -> Option<HashMap<&'a ReferenceBindingId, Vec<CfgPointId>>> {
+    let mut carriers = HashMap::<_, Vec<_>>::new();
+    for &release in releases {
+        let CfgPointKind::Release {
+            target: ReleaseTarget::Checked { address_point, address_span, .. },
+        } = &points.get(release.0)?.kind else { return None };
+        let read = points.get(address_point.0)?;
+        let CfgPointKind::Read { binding } = &read.kind else { return None };
+        if read.id >= release || &read.source_span != address_span {
+            return None;
+        }
+        carriers.entry(binding).or_default().push(release);
+    }
+    Some(carriers)
 }
 
 fn joined_root_reborrow_binding<'a>(
@@ -11986,7 +12009,7 @@ fn joined_root_reborrow_binding<'a>(
     read_calls: &[(CfgPointId, CfgPointId)],
     write_moves: &[(CfgPointId, CfgPointId, CfgPointId)],
     return_calls: &[(CfgPointId, CfgPointId)],
-    checked_releases: &[CfgPointId],
+    checked_releases: &HashMap<&ReferenceBindingId, Vec<CfgPointId>>,
     scope_exits: Option<&'a HashMap<CfgPointId, super::control::ScopeExitBindings>>,
     scalar_stores: &[CfgPointId],
     grouped_installs: &BTreeSet<CfgPointId>,
@@ -12015,7 +12038,8 @@ fn joined_root_reborrow_binding<'a>(
         return None;
     }
     let mutable = *mode == ScalarReferenceMutability::Mutable;
-    let carrier_move = match checked_releases {
+    let carrier_releases = checked_releases.get(binding).map_or(&[][..], Vec::as_slice);
+    let carrier_move = match carrier_releases {
         [] => None,
         [release] if *release > point.id => {
             let release = points.get(release.0)?;
@@ -12201,7 +12225,8 @@ fn joined_root_reborrow_binding<'a>(
     // A descendant of another family neither belongs here nor invalidates
     // this shape. Replay still requires a proved family for every issuance.
     (observed_root && (!nested || nested_exit.is_some()))
-        .then_some(JoinedReborrowShape { parent: binding, holders, descendants, returned_aliases, nested_exit })
+        .then_some(JoinedReborrowShape { parent: binding, holders, descendants, returned_aliases,
+            nested_exit, requires_owned: !carrier_releases.is_empty() })
 }
 
 struct JoinedLoanFamily<'a> {
@@ -13417,6 +13442,7 @@ fn transfer_reference_facts(
     }
     let mut forward_cursor = 0;
     let mut joined_families = Vec::<JoinedLoanFamily<'_>>::new();
+    let joined_carrier_releases = joined_releases_by_carrier(original_points, cfg.joined_checked_releases);
     let mut forward_single_observation = None;
     let ordinary_forward = strictly_forward && pending.is_none() && descriptor.is_none();
     let mut errors = Vec::new();
@@ -13620,12 +13646,12 @@ fn transfer_reference_facts(
             && cfg.joined_reborrow_descendants.binary_search(&id).is_err()
             && matches!(initial_point.kind, CfgPointKind::ReborrowThrough { .. })
         {
-            joined_root_reborrow_binding(
+            joined_carrier_releases.as_ref().and_then(|releases| joined_root_reborrow_binding(
                 original_points, initial_point, cfg.checked_binding_initializers, cfg.checked_pointee_reads,
                 cfg.joined_shared_aliases, cfg.joined_reborrow_descendants, cfg.shared_scalar_read_calls,
-                cfg.exclusive_scalar_write_moves, cfg.joined_shared_return_calls, cfg.joined_checked_releases, cfg.scope_exit_bindings,
+                cfg.exclusive_scalar_write_moves, cfg.joined_shared_return_calls, releases, cfg.scope_exit_bindings,
                 cfg.checked_named_scalar_stores, &grouped_installs, cfg.raw_address_exposures,
-            )
+            ))
         } else {
             None
         };
@@ -13633,7 +13659,7 @@ fn transfer_reference_facts(
             (CfgPointKind::ReborrowThrough { pointer_point, .. }, Some(shape)) =>
                 checked_joined_reborrow_parents(
                     original_points, initial_point, cfg.facts, cfg.allocations, *pointer_point,
-                    states.as_slice(), shape.parent, !cfg.joined_checked_releases.is_empty(), shape.nested_exit,
+                    states.as_slice(), shape.parent, shape.requires_owned, shape.nested_exit,
                 ),
             _ => None,
         };

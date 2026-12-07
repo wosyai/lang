@@ -1438,3 +1438,36 @@ if (inspect(true) != 137 || inspect(false) != 119) { core.system_panic(); };
     assert_ne!(program, overlap);
     check(&overlap, Expected::LiveAcrossIndependentJoinedFamilies);
 }
+
+
+#[test]
+fn releasing_one_joined_family_does_not_require_an_owning_second_family() {
+    let program = r#"%%start
+u8(*u8) observe = fn(view) { *view };
+u8(u64,bool) selected = fn(count, choose) {
+    u8[count] first_heap;
+    u8[count] second_heap;
+    first_heap[0] = 7;
+    second_heap[0] = 9;
+    u8 first_local = 11;
+    u8 second_local = 13;
+    *!u8 heap = null;
+    *!u8 local = null;
+    if (choose) { heap = &!first_heap[0]; } else { heap = &!second_heap[0]; };
+    if (choose) { local = &!second_local; } else { local = &!first_local; };
+    *u8 heap_child = &(*heap);
+    *u8 local_child = &(*local);
+    u8 first = observe(heap_child);
+    unsafe { core.free(heap); };
+    first + 10 * observe(local_child)
+};
+if (selected(2, true) != 137 || selected(2, false) != 119) { core.system_panic(); };
+%%end"#;
+    check_case(program, Expected::Valid, Some("WOSY_JOINED_INDEPENDENT_RELEASE_IR_DIR"));
+    let live = program.replace(
+        "    u8 first = observe(heap_child);\n    unsafe { core.free(heap); };",
+        "    unsafe { core.free(heap); };\n    u8 first = observe(heap_child);",
+    );
+    assert_ne!(program, live);
+    check(&live, Expected::Declined);
+}
