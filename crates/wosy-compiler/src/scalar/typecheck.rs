@@ -893,6 +893,15 @@ impl TailConditionalTyping<'_> {
         overloads: &ScalarTypingView<'_>,
         inference: &mut ScalarInferenceBuilder<'_>,
     ) -> ScalarType {
+        for receiver in &binding.receivers {
+            if let Some(length) = &receiver.allocation_length {
+                diagnostics.push(self.diagnostic(
+                    "B0003",
+                    "initialized runtime arrays take their extent from the initializer; declare the receiver with []",
+                    expression_span(length),
+                ));
+            }
+        }
         if binding.output_origin == ScalarBindingOutputOrigin::SingleExpression
             && binding.receivers.len() > 1
             && matches!(binding.value, ScalarExpression::Match { .. })

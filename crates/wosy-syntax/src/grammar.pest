@@ -76,7 +76,7 @@ compound_operator = @{ "+=" | "-=" | "*=" | "/=" }
 compound_value = { expression }
 assignment_targets = { assignment_target ~ ("," ~ assignment_target)* }
 assignment_target = { indexed_value_place | dereference | qualified_member | dereferenced_field | identifier }
-receiver_list = { receiver ~ ("," ~ receiver)* }
+receiver_list = { (receiver | runtime_receiver) ~ ("," ~ (receiver | runtime_receiver))* }
 receiver = { type_spec ~ identifier }
 output_list = { expression ~ ("," ~ expression)* }
 logical_or = { logical_and ~ (or_operator ~ logical_and)* }

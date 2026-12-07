@@ -8097,6 +8097,29 @@ u64 value = operations[0](1);
 }
 
 #[test]
+fn rejects_initialized_dynamic_receivers_in_build_validation_not_parse() {
+    let header = "%%start\nu64() count = fn { 2 };\nu64(u64) identity = fn(index) { index };\n";
+    let message = "initialized runtime arrays take their extent from the initializer; declare the receiver with []";
+    for (body, amount) in [
+        ("u64[count()] values = [identity; count()];", 1),
+        ("u64 first, u64[count()] values = 7, [identity; count()];", 1),
+        ("unit() example = fn { u64[count()] values = [identity; count()]; core.array_len(&values); };", 1),
+        ("u64[count()] values;", 0),
+        ("u64[2] values = [identity; 2];", 0),
+        ("u64[] values = [identity; count()];", 0),
+    ] {
+        let text = format!("{header}{body}\n%%end");
+        let single = validate_text(&text);
+        let module = ScalarModule::from_program(single.program, Vec::new());
+        let project = validate_scalar_project(ScalarProject::new(vec![module], vec![source()]));
+        for diagnostics in [&single.diagnostics, &project.diagnostics] {
+            let matches = diagnostics.iter().filter(|diagnostic| diagnostic.message == message);
+            assert_eq!(matches.count(), amount, "{body}: {diagnostics:?}");
+        }
+    }
+}
+
+#[test]
 fn uninitialized_arrays_reject_by_value_callable_elements_without_rejecting_indirection() {
     let invalid = "%%start
 struct Holder { u64() action; }
