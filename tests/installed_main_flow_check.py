@@ -187,7 +187,7 @@ proof unchanged for same(entry) -> (out) ensures (out == core.old(entry)) {}
                 return pid, (result.returncode, result.stdout, result.stderr)
 
             first_pid, first = run(warm, (False, False, True))
-            second_pid, second = run(warm, (True, True, True))
+            second_pid, second = run(warm, (True, True, False))
             assert first_pid != second_pid
             assert first == second == check(incumbent, cold, profile) == (0, b"", b"")
             changed = source.replace("out ==", "out !=")
@@ -196,7 +196,7 @@ proof unchanged for same(entry) -> (out) ensures (out == core.old(entry)) {}
             oracle = check(incumbent, cold, profile)
             assert oracle[0] == 1 and b"proof obligation failed" in oracle[2], (profile, transitive, oracle)
             changed_pid, result = run(warm, (False, False, True))
-            resumed_pid, resumed = run(warm, (True, True, True))
+            resumed_pid, resumed = run(warm, (True, True, False))
             _, independently_cold = run(cold, (False, False, True))
             assert changed_pid != resumed_pid
             assert result == resumed == independently_cold == oracle
