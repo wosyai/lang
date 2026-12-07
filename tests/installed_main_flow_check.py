@@ -213,7 +213,10 @@ core.require(d == 21 && b.value == 6 && c.value == 13, {
                 changed_pid, changed, updated = run(warm)
                 _, without_cache, independently_cold = run(cold)
                 assert changed_pid != warm_pid and changed == warm_events
-                assert without_cache == first and updated == independently_cold
+                # Independent roots can legitimately have different provider
+                # query IDs. Compare actual cold work and the public results.
+                assert [(op, deps) for op, _, deps in without_cache] == [("evaluated", [])], without_cache
+                assert updated == independently_cold, (profile, updated, independently_cold)
                 assert updated == check(incumbent, cold, profile) == (19, b"changed", b""), (profile, updated)
                 print(f"{profile}: Boolean edit follows cold Check; only independent integer C restored")
                 continue
@@ -223,6 +226,23 @@ core.require(d == 21 && b.value == 6 && c.value == 13, {
             warm_pid, restarts, same = run(warm)
             assert same == initial and warm_pid != first_pid
             assert restarts == [("restored", key, deps) for _, key, deps in first], restarts
+
+            manifest = warm / "wosy.toml"
+            before_manifest = manifest.read_text()
+            updated_manifest = before_manifest.replace("fixture-must-not-run", "changed-unused-runner")
+            assert updated_manifest != before_manifest
+            manifest.write_text(updated_manifest)
+            _, unrelated, same = run(warm)
+            assert same == initial and unrelated == restarts, (profile, unrelated)
+
+            # Parser policy really is part of the scoped evaluator identity,
+            # unlike an unrelated runner declaration in the same manifest.
+            manifest.write_text(updated_manifest.replace('["WHY"]', '["WHY", "TYPE"]'))
+            _, changed_policy, same = run(warm)
+            assert same == initial and changed_policy == first, (profile, changed_policy)
+            manifest.write_text(before_manifest)
+            _, reverted_policy, same = run(warm)
+            assert same == initial and reverted_policy == restarts, (profile, reverted_policy)
 
             (warm / "a.w").write_text(new_a)
             changed_pid, changed, updated = run(warm)

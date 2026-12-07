@@ -18,7 +18,10 @@ pub(super) fn read<T:serde::de::DeserializeOwned>(r:&mut impl BufRead)->Result<T
 struct Selected {
     target:String,profile:String,layout:wosy_project::TargetLayout,categories:Vec<String>,
     opaque_artifact:bool,exports:Option<std::collections::BTreeMap<String,String>>,
-    manifest_digest:[u8;32], graph:wosy_project::SourceGraph,texts:Vec<String>,
+    // Compatibility field from the selected cut, not a dependency of
+    // typed Check evaluation. Runner and formatting edits can change this digest.
+    #[serde(rename = "manifest_digest")]
+    _manifest_digest:[u8;32], graph:wosy_project::SourceGraph,texts:Vec<String>,
 }
 pub(super) async fn run(root:&Path,target:Option<&str>,profile:&str,image:[u8;32],
                         r:&mut impl BufRead,w:&mut impl Write)->Result<()> {
@@ -46,8 +49,8 @@ pub(super) async fn run(root:&Path,target:Option<&str>,profile:&str,image:[u8;32
         }
         // Scope by the selected configuration and evaluator build, never by
         // source text, module paths, or the complete selected source revision.
-        let mut digest=blake3::Hasher::new_derive_key("WOSY packaged typed Check query epoch v3");
-        serde_json::to_writer(&mut digest,&(&image,&selected.manifest_digest,&selected.target,&selected.profile,
+        let mut digest=blake3::Hasher::new_derive_key("WOSY packaged typed Check query epoch v4");
+        serde_json::to_writer(&mut digest,&(&image,&selected.target,&selected.profile,
             &selected.layout,&selected.categories,selected.opaque_artifact,&selected.exports))?;
         let epoch=NodeId(*digest.finalize().as_bytes());
         send(w,&"selected")?;
