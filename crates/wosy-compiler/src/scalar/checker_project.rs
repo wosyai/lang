@@ -8755,7 +8755,9 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     std::ptr::eq(&site.topology.structure, structure) && site.occurrence == call)
                 || (!matches_plain_scalar && !matches_plain_snapshot && !matches_context_entry && !matches_pointee_entry
                     && !plain_unit_tree && !scoped_context && !closed_array_extent_history(body) && !body.checker_named_route_frame()) || (!matches_ranked && !matches_cited && !matches_context_entry && !matches_pointee_entry && !matches_plain_scalar && !plain_scalar_wrapper && !plain_unit_tree
-                    && forwarded_arithmetic.is_none() && (!body.call_occurrences.is_empty()
+                    && forwarded_arithmetic.is_none()
+                    && !(matches_named && super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(body, expected))
+                    && (!body.call_occurrences.is_empty()
                     || !body.structure.checker_direct_targets.is_empty()))
                 || (!matches_plain_snapshot && !body.structure.checker_selected_snapshots.is_empty())
                 || !body.structure.module_storage_uses.is_empty()
@@ -8796,7 +8798,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         });
         #[cfg(feature = "internal-checker")]
         let ordinary_named_wide = ACTUAL_STARTUP && named_outer.is_some()
-            && signature.parameters.len() > 2 && signature.parameters.iter().all(is_integer_type)
+            && (signature.parameters.len() > 2 || !body.call_occurrences.is_empty())
+            && signature.parameters.iter().all(is_integer_type)
             && named_watch.is_some_and(|watch|
                 !watch.citation && !watch.case_citation && !watch.result_pair && watch.literal_leaf.is_none())
             && collection.is_some_and(|(caller, _)| caller == &owner.source)
@@ -12363,7 +12366,9 @@ impl SelectedSymbolicProof<'_, '_> {
             return Ok(None);
         }
         if let MainFlowProofCases::Bare { first, rest } = &group.cases {
-            let exact_source = if calls.call_occurrences.is_empty() {
+            let exact_source = if calls.call_occurrences.is_empty() || calls.boundary.results.first().is_some_and(|result|
+                super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(calls, &result.ty))
+            {
                 Some((calls, None))
             } else if let [result] = calls.boundary.results.as_slice() {
                 closed_symbolic_arithmetic_forwarder(runtime.project, runtime.calls, target, calls, &result.ty)
@@ -19522,7 +19527,7 @@ fn run_private_named_after_startup(
         // authenticates the exact typed witness and sole permitted step.
         if !goal_supported || (!typed_witness && !plan.has_no_authored_steps())
             || ((!valid_arbitrary_proof_body(body) || !body.structure.checker_direct_targets.is_empty())
-                && !(rectangular_bound && dependent_rectangle))
+                && !(rectangular_bound && (dependent_rectangle || pure_rectangle)))
             || !names.insert((plan.proof_source, plan.name))
         { return Err(ProjectCheck::Unsupported); }
         // Existing observer combines independently checked bare cases on

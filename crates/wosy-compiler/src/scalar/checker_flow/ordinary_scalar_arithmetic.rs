@@ -132,13 +132,12 @@ impl Recipe<'_> {
 
 fn ordered_recipe<'a>(body: &'a FunctionCallSites, expected: &'a ScalarType) -> Option<Recipe<'a>> {
     if let Some((term, output)) = exact_pure_return_plan(body, expected) {
-        if term.casts == 0 { return Some(Recipe { terms: vec![term], output }); }
-        return None;
+        return Some(Recipe { terms: vec![term], output });
     }
     let st = &body.structure;
     if integer_tail_type(body)? != expected || !body.checker_pure_calling_frame()
         || !body.callable_escapes.is_empty() || !st.module_storage_uses.is_empty()
-        || !body.call_occurrences.is_empty() || !body.assignments.is_empty()
+        || !st.checker_direct_targets.is_empty() || !body.assignments.is_empty()
     { return None; }
     let [block] = st.blocks.as_slice() else { return None; };
     if block.unsafe_context || st.root.0 != 0 { return None; }
@@ -167,14 +166,14 @@ fn ordered_recipe<'a>(body: &'a FunctionCallSites, expected: &'a ScalarType) -> 
                 OccurrenceEdge::BindingRoot { item: item.position, output: 0 }))
                 != Some(&OccurrenceNode::Expression(outputs.primary))
         { return None; }
-        let term = exact_integer_tree(body, &roots, outputs.primary, &recv.ty)?;
-        if term.casts != 0 { return None; }
+        let term = exact_integer_tree_mode(body, &roots, outputs.primary, &recv.ty, true)?;
         roots.add(binding, &recv.ty);
         terms.push(term);
     }
-    let term = exact_integer_tree(body, &roots, slot.expression, expected)?;
-    if term.casts != 0 { return None; }
+    let term = exact_integer_tree_mode(body, &roots, slot.expression, expected, true)?;
     terms.push(term);
+    let casts = terms.iter().try_fold(0usize, |count, term| count.checked_add(term.casts))?;
+    if casts != body.call_occurrences.len() { return None; }
     Some(Recipe { terms, output: slot.span })
 }
 
@@ -183,6 +182,7 @@ enum ValueIdentity<'a> {
     Axis(usize),
     Integer(&'a BigInt),
     Operation { operation: u8, left: usize, right: usize, min: &'a BigInt, max: &'a BigInt },
+    Conversion { input: usize, min: &'a BigInt, max: &'a BigInt },
 }
 
 fn intern<'a>(identities: &mut HashMap<ValueIdentity<'a>, usize>, identity: ValueIdentity<'a>) -> usize {
@@ -244,7 +244,27 @@ fn envelope<'a>(
                 });
                 stack.push((low, high, key));
             }
-            Convert(_) => return None,
+            Convert(layout) => {
+                let (low, high, input) = stack.pop()?;
+                let (_, min, max, modulus) = tape.layouts.get(layout)?;
+                if &low >= min && &high <= max {
+                    stack.push((low, high, input));
+                    continue;
+                }
+                let converted_low = reinterpret_exact_integer(low.clone(), min, max, modulus);
+                let converted_high = reinterpret_exact_integer(high.clone(), min, max, modulus);
+                // Conversion is a translation if the entire original interval
+                // lies in one consecutive modular segment. Crossing a fold
+                // needs a wider envelope; the exact tape is used for witnesses.
+                let (converted_low, converted_high) =
+                    if &high - &low == &converted_high - &converted_low {
+                        (converted_low, converted_high)
+                    } else {
+                        (min.clone(), max.clone())
+                    };
+                let key = intern(identities, ValueIdentity::Conversion { input, min, max });
+                stack.push((converted_low, converted_high, key));
+            },
         }
     }
     if stack.len() != 1 { return None; }
