@@ -254,6 +254,30 @@ impl ProductComposition {
     pub(in super::super) fn new(entry: Vec<Rc<IntegerSet>>) -> Self {
         Self { lanes: vec![(entry.clone(),(0..entry.len()).map(IntegerPairPartitionOutput::InputAlias).collect())],entry }
     }
+    pub(in super::super) fn argument_images(
+        &self, args: &[ArgumentSource<'_>], parameters: &[ScalarType],
+        work: &mut usize,
+    ) -> Option<Vec<Rc<IntegerSet>>> {
+        if args.len()!=parameters.len() {return None;}
+        args.iter().zip(parameters).map(|(arg,parameter)| {
+            let (lo,hi)=super::super::typecheck::integer_bounds(parameter)?;
+            let mut values=Vec::with_capacity(self.lanes.len());
+            for (inputs,binding) in &self.lanes {
+                let image=match argument_expression(arg,binding)? {
+                    IntegerPairPartitionOutput::Singleton(value)=>value.as_ref().clone(),
+                    IntegerPairPartitionOutput::InputAlias(axis)=>inputs.get(axis)?.as_ref().clone(),
+                    IntegerPairPartitionOutput::InputAffine(axis,t)=>{
+                        let input=inputs.get(axis)?;
+                        t.fits(input,&lo,&hi)?;
+                        t.apply(input,false)
+                    }
+                };
+                charge_call_work(work,image.interval_count().saturating_add(1))?;
+                values.push(image);
+            }
+            Some(Rc::new(IntegerSet::union(values.iter())))
+        }).collect()
+    }
     pub(in super::super) fn invoke(&mut self, call: &ActualCallResult, args: &[ArgumentSource<'_>], work: &mut usize) -> Option<()> {
         let mut next=Vec::new();
         let mut visit=|inputs:&[Rc<IntegerSet>], output:&IntegerPairPartitionOutput| -> Option<()> {

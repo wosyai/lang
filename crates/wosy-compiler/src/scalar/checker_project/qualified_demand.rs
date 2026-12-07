@@ -655,6 +655,17 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                     };
                     supplied.push(domain);
                 }
+                if correlated_arguments {
+                    // Reproject from the exact caller lanes, not from an
+                    // earlier activation-wide image that can contain values
+                    // requiring mutually exclusive input combinations.
+                    let (plan,slots,_)=compose(&returns,&mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
+                    let mapped=arguments.iter().map(|arg|map_import_argument(body,&slots,arg)).collect::<Option<Vec<_>>>()
+                        .ok_or(ProjectCheck::Unsupported)?;
+                    let signature=body.checked_call_signatures.get(&origin.call).ok_or(ProjectCheck::MissingRootOccurrences)?;
+                    supplied=plan.argument_images(&mapped,&signature.parameters,&mut self.qualified.work)
+                        .ok_or(ProjectCheck::Unsupported)?;
+                }
                 shared_source |= correlated_arguments;
                 let actual = capture_imported_rectangle(
                     provider, provider_body, &owner.source, &result.ty, &supplied, repeated, runtime, &mut self.qualified.work,
