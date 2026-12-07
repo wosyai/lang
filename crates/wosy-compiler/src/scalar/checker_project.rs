@@ -19557,7 +19557,7 @@ fn run_private_named_after_startup(
         // An independently selected provider is not a premise of
         // the caller's proof. Permit an exact ordinary lexical edge
         // only when both proof roots will remain independently dormant.
-        if rectangular_bound && !has_dormant && scope != ScalarCheckerScope::MainFlowOnly {
+        if rectangular_bound && !has_dormant {
             if let Some(([peer], peer_body, _)) = dependent_forwarder.as_ref()
                 .map(|(chain, body, output)| (chain.as_slice(), body, output))
             {
