@@ -4,7 +4,7 @@
 use std::{io::{BufRead,Write},path::Path};
 use serde::{Deserialize,Serialize};
 use wosy_cli::local_build_daemon::SourceStoreCustody;
-use wosy_protocol::canonical_check_snapshot::{canonical_check_modules,NodeId};
+use wosy_protocol::{canonical_check_snapshot::canonical_check_modules, NodeId};
 pub(super) type Result<T>=std::result::Result<T,Box<dyn std::error::Error+Send+Sync>>;
 pub(super) fn send(w:&mut impl Write,x:&impl Serialize)->Result<()> {serde_json::to_writer(&mut *w,x)?;w.write_all(b"\n")?;w.flush()?;Ok(())}
 pub(super) fn read<T:serde::de::DeserializeOwned>(r:&mut impl BufRead)->Result<T> {
