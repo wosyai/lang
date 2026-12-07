@@ -4522,10 +4522,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..3825de7
+index 0000000..7e1b7da
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1256 @@
+@@ -0,0 +1,1273 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -5717,6 +5717,23 @@ index 0000000..3825de7
 +                    "a verified repeat must not invoke either builder again");
 +                assert_eq!(fs::read(pointer).unwrap(), old);
 +                assert!(!unused_directory.exists(), "retaining existing bytes creates no additional output tree");
++
++                // Binary storage is recomputable, unlike the source/graph
++                // authority. A valid roster and key must not make a missing
++                // blob into a hit or prevent regenerating it.
++                let (_, member) = wosy_project::StagedArtifactRoster::open_variant(
++                    &store, "app", "dev", "main", &names).unwrap().unwrap();
++                let old_binary = member.manifest().executable.clone();
++                let withheld = old_binary.with_extension("withheld-for-test");
++                fs::rename(&old_binary, &withheld).unwrap();
++                let (recovered, regenerated_directory) = qualify(&mut state, selection.root);
++                recovered.unwrap();
++                assert_eq!(fs::read(&invocation_log).unwrap(), b"xxxx");
++                let (_, rebuilt) = wosy_project::StagedArtifactRoster::open_variant(
++                    &store, "app", "dev", "main", &names).unwrap().unwrap();
++                assert!(rebuilt.manifest_path().starts_with(&regenerated_directory));
++                rebuilt.verify_committed_builder_output().unwrap();
++                fs::rename(withheld, old_binary).unwrap();
 +            }
 +            let before = fs::read(store.join("current-artifact-roster.json")).unwrap();
 +            // Restarting a reader must not silently accept a partial roster.
@@ -16462,7 +16479,7 @@ index 1f77394..941b642 100644
          openat2(libc::AT_FDCWD, path, FILE_FLAGS | libc::O_DIRECTORY, NO_LINKS)
      }
 diff --git a/crates/wosy-project/src/packages/artifact_generation.rs b/crates/wosy-project/src/packages/artifact_generation.rs
-index 7f7dada..d7387dc 100644
+index 7f7dada..467ef00 100644
 --- a/crates/wosy-project/src/packages/artifact_generation.rs
 +++ b/crates/wosy-project/src/packages/artifact_generation.rs
 @@ -44,6 +44,225 @@ pub struct StagedArtifactGeneration {
@@ -16691,7 +16708,29 @@ index 7f7dada..d7387dc 100644
  /// A materialized manifest and pointer candidate, not yet visible as current.
  #[doc(hidden)]
  pub struct PreparedArtifactGeneration(StagedArtifactGeneration, StagedOutput);
-@@ -453,6 +672,24 @@ impl StagedArtifactGeneration {
+@@ -240,7 +459,11 @@ impl SelectedArtifactGeneration {
+         receipt.read_exact(&mut bytes)?;
+         if &bytes[..32] != key.as_bytes() || bytes[32..] != expected.digest { return Ok(None); }
+         // Verify the output and committed generation manifest under shared custody.
+-        self.hold_for_run().map(Some)
++        match self.hold_for_run() {
++            Ok(held) => Ok(Some(held)),
++            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
++            Err(error) => Err(error),
++        }
+     }
+
+     /// A persisted receipt without owned output custody cannot authorize reuse.
+@@ -285,7 +508,7 @@ impl SelectedArtifactGeneration {
+     pub fn verify_committed_builder_output(&self) -> io::Result<()> {
+         let Some(expected) = &self.manifest.committed_builder_output else { return Ok(()); };
+         let file = self._directory.source(Path::new(OUTPUT)).map_err(io::Error::other)?
+-            .ok_or_else(|| io::Error::other("committed builder output is missing"))?;
++            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "committed builder output is missing"))?;
+         let meta = file.metadata()?;
+         if !meta.is_file() || meta.uid() != owner() || meta.nlink() != 1 || expected.bytes != meta.len() {
+             return Err(io::Error::other("committed builder output custody changed"));
+@@ -453,6 +676,24 @@ impl StagedArtifactGeneration {
          Ok(())
      }
 
@@ -16716,7 +16755,7 @@ index 7f7dada..d7387dc 100644
      pub fn capture_output(&self) -> io::Result<StagedOutput> {
          let file = self.dir.source(Path::new(OUTPUT)).map_err(io::Error::other)?
              .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "artifact generation has no executable"))?;
-@@ -551,7 +788,11 @@ impl PreparedArtifactGeneration {
+@@ -551,7 +792,11 @@ impl PreparedArtifactGeneration {
      /// The caller holds its final selected source/configuration reservation
      /// around this short cut. Return the specific generation manifest, not
      /// the mutable current path. Atomic replacement, not crash durability.
@@ -16729,7 +16768,7 @@ index 7f7dada..d7387dc 100644
          let mut stage = self.0;
          let current_parent = GitDirectory::new(GitDirectory::open_absolute(&stage.parent_path)?)
              .map_err(io::Error::other)?;
-@@ -569,10 +810,22 @@ impl PreparedArtifactGeneration {
+@@ -569,10 +814,22 @@ impl PreparedArtifactGeneration {
          publication.pointer.verify_at(&stage.parent, &stage.name.with_extension("manifest"))
              .map_err(|error| io::Error::other(format!("prepared generation pointer changed: {error}")))?;
          self.1.verify_at(&stage.dir, Path::new(OUTPUT))?;
@@ -16753,7 +16792,7 @@ index 7f7dada..d7387dc 100644
          Ok(generation_path)
      }
  }
-@@ -704,6 +957,7 @@ mod tests {
+@@ -704,6 +961,7 @@ mod tests {
              source_observations: Vec::new(),
              comptime: None,
              committed_builder_output: None,
