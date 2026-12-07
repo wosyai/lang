@@ -6369,12 +6369,13 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
         let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &mutated), Vec::new())],
             vec![source.clone()], ScalarPreparationInputs { target_layout },
             Some(wosy_stdlib_source::CheckedAccessComponent::linked()));
-        let rejection = match prepared {
-            Ok(_) => panic!("mutated direct checked callable table entered preparation"),
-            Err(rejection) => rejection,
-        };
-        assert!(rejection.diagnostics.iter().any(|diagnostic| diagnostic.message.contains("unclosed use")),
-            "{target_layout:?}: {:?}", rejection.diagnostics);
+        // Typed preparation is common to Check and Build, and must not run ownership.
+        let prepared = prepared.unwrap_or_else(|failure| panic!(
+            "ownership witness must reach Build for {target_layout:?}: {:?}", failure.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().iter().any(|diagnostic| diagnostic.code == "B0003"
+            && diagnostic.message.contains("unclosed use")),
+            "{target_layout:?}: {:?}", build.diagnostics());
     }
 }
 
@@ -6529,13 +6530,14 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
         let prepared = prepare_scalar_project_with_access(vec![(declarations(&overlap_source, &overlapping), Vec::new())],
             vec![overlap_source.clone()], ScalarPreparationInputs { target_layout },
             Some(wosy_stdlib_source::CheckedAccessComponent::linked()));
-        let rejection = match prepared {
-            Ok(_) => panic!("simultaneous shared/exclusive owners entered preparation"),
-            Err(rejection) => rejection,
-        };
-        assert!(rejection.diagnostics.iter().any(|diagnostic| diagnostic.message.contains("unavailable place")
+        // Typed preparation is common to Check and Build, and must not run ownership.
+        let prepared = prepared.unwrap_or_else(|failure| panic!(
+            "ownership witness must reach Build for {target_layout:?}: {:?}", failure.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().iter().any(|diagnostic| diagnostic.code == "B0003"
+            && diagnostic.message.contains("unavailable place")
             && diagnostic.labels.iter().any(|label| &overlapping[label.span.range.start as usize..label.span.range.end as usize] == "&root")),
-            "{target_layout:?}: {:?}", rejection.diagnostics);
+            "{target_layout:?}: {:?}", build.diagnostics());
     }
     let stale_holder = text.replace("*chosen = 37; *chosen", "*!u64 moved = chosen; *chosen = 37; *moved");
     let source = source("checked_projected_inline_family_exclusive_move", "src/main.w");
