@@ -74,8 +74,11 @@ impl<'a> Machine<'a> {
         let ids = body.boundary.checker_parameter_bindings.as_deref()?;
         if ids.len() != body.boundary.parameters.len() { return None; }
         let snapshots = !body.structure.checker_selected_snapshots.is_empty();
+        let projected_guards = symbolic && super::super::checker_project::closed_projected_unit_guard_root(body);
         let mut roots = IntegerRoots { callable_history: Some(tracker), observed_float_field_read: field_read, observed_f32_array_read: array_read, observed_float_call: math_call, observed_scalar_getter: scalar_getter, observed_provider_call: provider_call, allow_snapshot_history: snapshots,
             allow_symbolic_history_locals: symbolic,
+            allow_projected_guard_calls: projected_guards,
+            ordinary_comparison_work: projected_guards.then_some(0),
             allow_ordinary_affine_overwrites: snapshots,
             allow_ordinary_contextual_places: !snapshots && body.structure.has_ordinary_contextual_places(),
             ..IntegerRoots::default() };
@@ -189,7 +192,9 @@ pub(in super::super) fn drive_finite_history<'p>(
                         work.set(fuel);
                         ProjectedUnitHistory { operands: &operands, row: path.0.first()? }.entry(signature.parameters.get(offset..)?, work)?
                     }
-                    ExactCallEffect::Scalar { binding: Some(_), .. } => {
+                    ExactCallEffect::Scalar { binding, ty, .. }
+                        if binding.is_some() || (roots.allow_projected_guard_calls && *ty == ScalarType::Bool
+                            && signature.parameters.len() == 1 && cursor.guard.is_some()) => {
                         let arg = match signature.parameters.len() {
                             1 => actual_nested_argument(body, site, roots, &path, true, false, None),
                             2 => nested_pair_argument(body, site, roots, &path, true, false, true, false, None)?,
@@ -248,6 +253,14 @@ pub(in super::super) fn drive_finite_history<'p>(
                 continue;
             }
             if pending.row != cursor.path.0.len() || pending.receipts.len() != pending.row { return None; }
+            if matches!(pending.effect, ExactCallEffect::Scalar { binding: None, ty, .. } if *ty == ScalarType::Bool) {
+                if !roots.allow_projected_guard_calls || !pending.computed.is_empty()
+                    || pending.route.as_ref()?.scalar_offset() != 0
+                { return None; }
+                resume_boolean_guard(body, site, signature, roots, cursor, std::mem::take(&mut pending.receipts), &histories)?;
+                frame.pending = None;
+                continue;
+            }
             // The call item was parked before evaluating a row or emitting an effect.
             // Visit that item once with the now-owned receipts, then continue normally.
             cursor.next = cursor.next.checked_sub(1)?;
@@ -319,9 +332,18 @@ pub(in super::super) fn drive_finite_history<'p>(
                 // independent input axis or permit an unauthenticated call.
                 let arithmetic = inputs.len() == 1 && body.checker_pure_calling_frame()
                     && body.call_occurrences.is_empty() && body.structure.module_storage_uses.is_empty();
-                match cursor.advance::<false>(body, Some(&mut apply), false, arithmetic, arithmetic, false, &mut sink)? {
+                let boolean = cursor.tail == Some(&ScalarType::Bool);
+                let progress = if boolean {
+                    cursor.advance::<true>(body, None, false, false, false, true, &mut sink)
+                } else {
+                    cursor.advance::<false>(body, Some(&mut apply), false, arithmetic, arithmetic, false, &mut sink)
+                };
+                if unpublishable { return None; }
+                if histories.borrow().stopped { return Some(CallableHistoryCompletion::LimitReached); }
+                match progress? {
                     ExactCallProgress::Pending(effect) => Outcome::Park(effect),
-                    ExactCallProgress::Done { active: false, result } => {
+                    ExactCallProgress::Done { active, result } if boolean || !active => {
+                        observed.set(observed.get() || active);
                         let Machine::Scalar { cursor, inputs } = stack.pop()?.machine else { return None; };
                         if !ready.is_empty() { return None; }
                         let receipt = finish_closed_scalar_history(cursor, inputs, result, &histories)?;
@@ -373,4 +395,67 @@ pub(in super::super) fn drive_finite_history<'p>(
             }
         }
     }
+}
+
+
+fn resume_boolean_guard(
+    body: &FunctionCallSites, site: OccurrenceOrdinal, signature: &CheckedCallSignature,
+    roots: &mut IntegerRoots<'_>, cursor: &mut IntegerBlockCursor,
+    receipts: VecDeque<CallableHistoryCall>, histories: &RefCell<CallableHistories<'_>>,
+) -> Option<()> {
+    let guard = cursor.guard.as_mut()?;
+    if guard.next.is_some() || guard.returned.is_some() { return None; }
+    let [input_ty] = signature.parameters.as_slice() else { return None; };
+    let span = body.occurrences.get(site.0)?.span;
+    let mut lanes = [IntegerInputs::default(), IntegerInputs::default()];
+    for (row, receipt) in std::mem::take(&mut cursor.path.0).into_iter().zip(receipts) {
+        let original = IntegerInputs(vec![row]);
+        let arguments = actual_nested_argument(body, site, roots, &original, true, false, None);
+        let [Some(argument), None] = arguments.callable_history_operands()? else { return None; };
+        let CallableHistoryCall::ScalarPartitions(pieces, steps) = receipt else { return None; };
+        if pieces.len() != steps.len() { return None; }
+        let mut trace = histories.borrow_mut();
+        let mut work = trace.work.get();
+        for (piece, steps) in pieces.into_iter().zip(steps) {
+            let mut joined = ScalarOutputRows::Guard {
+                lanes: [IntegerInputs::default(), IntegerInputs::default()], work,
+            };
+            match argument {
+                CallableHistoryOperand::Axis(_, axis) => {
+                    transfer_unary_return_partitions(&original.0, axis, input_ty, &ScalarType::Bool,
+                        roots.axes.len(), std::slice::from_ref(&piece), &mut joined,
+                        &mut roots.affine_work, Some(&mut work))?;
+                }
+                CallableHistoryOperand::Exact((ty, value)) if ty == input_ty => {
+                    charge_call_work(&mut work, piece.input.interval_count().saturating_add(1))?;
+                    if !piece.input.contains(value) { continue; }
+                    let literal = match &piece.output {
+                        IntegerPartitionOutput::Singleton(output) => Rc::clone(output),
+                        IntegerPartitionOutput::InputAlias if *input_ty == ScalarType::Bool =>
+                            Rc::new(IntegerSet::singleton(value)),
+                        _ => return None,
+                    };
+                    joined.push_singleton(original.0.first()?.clone(), literal)?;
+                }
+                _ => return None,
+            }
+            let ScalarOutputRows::Guard { lanes: rows, work: transfer_work } = joined else { return None; };
+            // Both meters start from the same carried total. Add both
+            // increments before restoring the structural return history.
+            let before = trace.work.get();
+            trace.work.set(work.checked_add(transfer_work.checked_sub(before)?)?);
+            for (result, mut rows) in rows.into_iter().enumerate() {
+                for row in &mut rows.0 {
+                    trace.resume_history(row, &steps)?;
+                    let returned = trace.boundary(span, true);
+                    trace.append(row, returned);
+                }
+                lanes[result].0.extend(rows.0);
+            }
+            work = trace.work.get();
+        }
+    }
+    roots.ordinary_comparison_work = Some(roots.ordinary_comparison_work?.max(histories.borrow().work.get()));
+    guard.returned = Some(lanes);
+    Some(())
 }

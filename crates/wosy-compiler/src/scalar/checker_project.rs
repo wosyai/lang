@@ -17089,6 +17089,14 @@ fn parent_exact_predicate(
 }
 
 #[cfg(feature = "internal-checker")]
+pub(super) fn closed_projected_unit_guard_root(body: &FunctionCallSites) -> bool {
+    body.checker_returns_unit() && body.checker_closed_calling_frame()
+        && !body.structure.checker_ordinary_call_guards.is_empty()
+        && body.structure.checker_ordinary_directive_calls.is_empty()
+        && closed_actual_unit_with_scalar_history_frame(body)
+}
+
+#[cfg(feature = "internal-checker")]
 fn is_authored_unit_guard_call(body: &FunctionCallSites, site: OccurrenceOrdinal) -> bool {
     use super::reference::CheckerOrdinaryBoolean as B;
     body.conditionals.iter().any(|(expression, region)| {
@@ -17184,10 +17192,16 @@ fn symbolic_history_call_target(
 ) -> Option<PreparedCallable> {
     let (owner, item) = *body.structure.checker_direct_targets.get(&site)?;
     let [output] = signature.outputs.outputs.as_slice() else { return None; };
+    let boolean_guard = output.ty == ScalarType::Bool && signature.parameters.len() == 1
+        && closed_projected_unit_guard_root(body) && is_authored_unit_guard_call(body, site)
+        && calls.function_body(owner, item, None).is_some_and(|child|
+            closed_independent_boolean_root(child) && child.structure.checker_directives.values()
+                .all(|directive| directive.operation == CheckerOperation::Require));
     if (owner == module && caller == item)
-        || !(output.ty == ScalarType::Unit || is_integer_type(&output.ty))
+        || !(output.ty == ScalarType::Unit || is_integer_type(&output.ty) || boolean_guard)
         || (output.ty != ScalarType::Unit && !(1..=2).contains(&signature.parameters.len()))
-        || !signature.parameters.iter().all(|ty| is_integer_type(ty) || (output.ty == ScalarType::Unit && matches!(ty, ScalarType::F32 | ScalarType::F64)))
+        || !signature.parameters.iter().all(|ty| is_integer_type(ty) || (boolean_guard && *ty == ScalarType::Bool)
+            || (output.ty == ScalarType::Unit && matches!(ty, ScalarType::F32 | ScalarType::F64)))
     { return None; }
     authenticate_prepared_direct_edge(project,calls,module,body,site,signature)
 }
@@ -17256,17 +17270,25 @@ fn projected_history_children(
 ) -> Option<Vec<PreparedCallable>> {
     let body = calls.function_body(target.0, target.1, None)?;
     if !body.checker_returns_unit() {
+        if closed_independent_boolean_root(body) && body.boundary.parameters.len() == 1
+            && body.structure.checker_directives.values().all(|directive| directive.operation == CheckerOperation::Require)
+        {
+            super::checker_flow::charge_call_work(work, body.occurrences.len())?;
+            return Some(Vec::new());
+        }
         return projected_scalar_history_children(project, calls, target, work);
     }
     super::checker_flow::charge_call_work(work, body.occurrences.len()
         .saturating_add(body.structure.checker_integer_call_locals.len())
         .saturating_add(body.structure.checker_direct_targets.len()))?;
-    if !closed_callable_history_body(body) && !closed_affine_snapshot_history(body) { return None; }
+    if !closed_callable_history_body(body) && !closed_affine_snapshot_history(body)
+        && !closed_projected_unit_guard_root(body) { return None; }
     let scalar_sites = body.structure.checker_integer_call_locals.values().map(|local| local.call).collect::<HashSet<_>>();
     body.structure.checker_direct_targets.keys().map(|&site| {
         let signature = body.checked_call_signatures.get(&site)?;
         let [out] = signature.outputs.outputs.as_slice() else { return None; };
-        if out.ty != ScalarType::Unit && !scalar_sites.contains(&site) { return None; }
+        if out.ty != ScalarType::Unit && !scalar_sites.contains(&site)
+            && !(out.ty == ScalarType::Bool && is_authored_unit_guard_call(body, site)) { return None; }
         if let Some(route) = callbacks.and_then(|graph| graph.callback_route(target,site)) {
             return Some(route.callback);
         }

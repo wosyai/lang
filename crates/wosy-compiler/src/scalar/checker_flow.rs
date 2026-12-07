@@ -2677,6 +2677,8 @@ struct IntegerRoots<'a> {
     #[cfg(feature = "internal-checker")]
     allow_symbolic_history_locals: bool,
     #[cfg(feature = "internal-checker")]
+    allow_projected_guard_calls: bool,
+    #[cfg(feature = "internal-checker")]
     allow_ordinary_affine_overwrites: bool,
     #[cfg(feature = "internal-checker")]
     exact_returning_local_writes: bool,
@@ -10111,11 +10113,14 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
         #[cfg(feature = "internal-checker")]
         let mut evaluated_guard = {
             let mut result = (None, None);
-            if SUSPEND_CALL && suspend_integer && roots.ordinary_comparison_work.is_some()
-                && (!structure.checker_ordinary_call_guards.is_empty() || !structure.checker_ordinary_directive_calls.is_empty())
+            if (SUSPEND_CALL && suspend_integer || roots.allow_projected_guard_calls)
+                && roots.ordinary_comparison_work.is_some()
+                && (!structure.checker_ordinary_call_guards.is_empty()
+                    || (SUSPEND_CALL && !structure.checker_ordinary_directive_calls.is_empty()))
             {
                 let condition = match &item.kind {
-                    BlockItemKind::Evaluation { expression } if structure.checker_ordinary_directive_calls.contains_key(expression) =>
+                    BlockItemKind::Evaluation { expression }
+                        if SUSPEND_CALL && structure.checker_ordinary_directive_calls.contains_key(expression) =>
                         Some(*expression),
                     BlockItemKind::Evaluation { expression } => match calls.conditionals.get(expression) {
                         Some(ConditionalRegion::Unit { condition, .. }) => Some(*condition),
