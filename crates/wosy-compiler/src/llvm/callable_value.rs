@@ -18,11 +18,19 @@ fn ordinary_entry_type<'ctx>(
         }
     }
 
+    fn ordinary_value(ty: &ScalarType) -> bool {
+        match ty {
+            // A dynamic array is by value here: its descriptor and ownership
+            // are transferred by the same route as a direct authored call.
+            ScalarType::RuntimeArray { element, .. } => fixed_passive(element),
+            _ => fixed_passive(ty),
+        }
+    }
     let ScalarType::Callable { parameters, outputs } = signature else {
         return Err("callable value has no authored signature".into());
     };
-    if !parameters.iter().all(fixed_passive)
-        || !outputs.outputs.iter().all(|output| fixed_passive(&output.ty))
+    if !parameters.iter().all(ordinary_value)
+        || !outputs.outputs.iter().all(|output| ordinary_value(&output.ty))
     {
         return Err("callable value requires a different ownership convention".into());
     }
