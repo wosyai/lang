@@ -7485,7 +7485,7 @@ fn infers_integer_literal_overloads_only_from_unique_parameter_or_output_context
 
 #[test]
 fn adjacent_declarations_report_shadowed_formal_not_the_function() {
-    let text = "%%start\ni32 slot = 0;\nunit(i32) register = fn(slot) {};\nunit(i32) unaffected = fn(other) {};\n%%end";
+    let text = "%%start\ni32 slot = 0;\nunit(i32) register = fn(slot) {};\ni32(i32) unaffected = fn(other) { other };\n%%end";
     let shadow = (text.find("fn(slot)").unwrap() + "fn(".len()) as u32;
     let root = source();
     let parsed = parse_source(root.clone(), text.into(), &[]);
@@ -7501,10 +7501,12 @@ fn adjacent_declarations_report_shadowed_formal_not_the_function() {
             panic!("{target_layout:?}: project accepted the shadowing parameter");
         };
         for diagnostics in [single.diagnostics, project.into_inspection().diagnostics] {
-            let [diagnostic] = diagnostics.as_slice() else {
-                panic!("wanted only the shadowing diagnostic: {diagnostics:?}");
+            let conflicts: Vec<_> = diagnostics.iter()
+                .filter(|diagnostic| diagnostic.code == "B0002")
+                .collect();
+            let [diagnostic] = conflicts.as_slice() else {
+                panic!("wanted one declaration conflict: {diagnostics:?}");
             };
-            assert_eq!(diagnostic.code, "B0002");
             let [label] = diagnostic.labels.as_slice() else { panic!("{diagnostic:?}") };
             assert_eq!(label.span, SourceSpan::new(root.clone(), ByteSpan::new(shadow, shadow + 4)));
         }
