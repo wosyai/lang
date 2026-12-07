@@ -10531,3 +10531,27 @@ u8() inspect = fn {
         }
     }
 }
+
+#[test]
+fn old_move_only_storage_is_not_read_after_the_rhs_consumes_it() {
+    let text = "%%start
+struct Cell { u8 value; }
+u8() inspect = fn {
+    Cell left = { .value = 3; };
+    Cell right = { .value = 8; };
+    Cell old_left, Cell old_right = (left, right = right, left);
+    old_left.value + old_right.value + left.value + right.value
+};
+%%end";
+    let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), text.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+    let prepared = prepare_scalar_project(vec![(declarations, Vec::new())], vec![source],
+        ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 });
+    let diagnostics = match prepared {
+        Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+        Err(error) => error.diagnostics,
+    };
+    assert!(!diagnostics.is_empty(), "a move-only previous value cannot be recovered after the RHS takes it");
+}
