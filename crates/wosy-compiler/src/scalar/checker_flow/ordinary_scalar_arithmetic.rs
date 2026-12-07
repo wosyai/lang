@@ -68,17 +68,18 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
         RectangleBound::Literal(bound) => (None, bound),
         RectangleBound::Entry(slot, transform) => (Some((slot, transform)), &zero),
     };
-    if let Some((slot, Some(transform))) = entry {
+    let bounds_have_type = |hulls: &[(BigInt, BigInt)]| -> Option<bool> {
+        let Some((slot, Some(transform))) = entry else { return Some(true); };
         let axis = *dimension_at.get(slot)?;
         let (low, high) = hulls.get(axis)?;
         let ty = &parameters.get(slot)?.ty;
-        // Match the actual-call gate: an unrepresentable transformed
-        // entry is not a defined typed comparison. Both ends suffice
-        // for an order-preserving or reflecting unit transform.
-        if [low, high].into_iter().any(|end| !super::super::typecheck::integer_literal_fits_type(
+        // These endpoints are from the admitted region, not from the
+        // independent pre-guard type/domain. An order-only guard can
+        // rule out unrepresentable transformed values.
+        Some([low, high].into_iter().all(|end| super::super::typecheck::integer_literal_fits_type(
             &transform.apply_point(end), ty,
-        )) { return None; }
-    }
+        )))
+    };
     let entry_dimension = match entry {
         Some((slot, transform)) => Some((*dimension_at.get(slot)?, transform)),
         None => None,
@@ -95,7 +96,7 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
         };
         !relation.accepts(ordering)
     };
-    if orders.is_empty() && range(&recipe, &hulls, None)
+    if orders.is_empty() && bounds_have_type(&hulls)? && range(&recipe, &hulls, None)
         .is_some_and(|(low, high)| relation.accepts_closed(&low, &high, comparison_bound))
     {
         return Some((true, None));
@@ -132,6 +133,7 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
                 };
                 applicable = true;
                 let hulls = closed.as_ref().map_or(current, DifferenceBounds::hull);
+                if !bounds_have_type(&hulls)? { return None; }
                 if range(&recipe, &hulls, closed.as_ref())
                     .is_some_and(|(low, high)| relation.accepts_closed(&low, &high, comparison_bound))
                 {
