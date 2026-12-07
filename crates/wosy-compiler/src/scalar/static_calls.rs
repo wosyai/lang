@@ -382,6 +382,10 @@ impl PreparedScalarProject {
         Ok(facts)
     }
 
+    pub(crate) fn root_array_uses(&self) -> &reference::ClosedRootArrayUses {
+        &self.root_array_uses
+    }
+
     pub(crate) fn module_extent_declarations(&self) -> std::collections::HashMap<wosy_syntax::SourceSpan, reference::ModuleArrayExtentSource> {
         self.calls.module_extent_declarations(self)
     }
