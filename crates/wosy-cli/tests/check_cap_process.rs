@@ -7528,6 +7528,20 @@ fn independent_derived_import_arguments_keep_the_sources_of_both_derived_values(
             let diagnostic=String::from_utf8_lossy(&result.stderr);
             assert!(diagnostic.contains("inner_claim") && diagnostic.contains("proof obligation failed"),"{diagnostic}");
             fs::write(project.0.join("dep/src/main.w"),provider).unwrap();
+            let nested_conditional=nested_provider.replace("                        actual\n",
+                "                        if (actual < b) { actual } else { b }\n")
+                .replace("proof select_claim for choose(a,b,c) -> (out)\n                        where (a > 0 && b > 0) ensures (out == core.old(c)) {}",
+                    "proof select_claim for choose(a,b,c) -> (out)\n                        where (a > 0 && b > 0) ensures (out <= core.old(c)) {}");
+            let nested_bound=source.replace("out == core.old(z)","out <= 4");
+            fs::write(project.0.join("src/main.w"),&nested_bound).unwrap();
+            fs::write(project.0.join("dep/src/main.w"),&nested_conditional).unwrap();
+            assert_terminal(&project.run(flags),0,b"",b"");
+            fs::write(project.0.join("dep/src/main.w"),nested_conditional.replace("{ actual } else { b }","{ b } else { actual }")).unwrap();
+            let result=project.run(flags);
+            assert_eq!(result.status.code(),Some(1),"{result:?}");
+            let diagnostic=String::from_utf8_lossy(&result.stderr);
+            assert!(diagnostic.contains("select_claim") && diagnostic.contains("proof obligation failed"),"{diagnostic}");
+            fs::write(project.0.join("dep/src/main.w"),provider).unwrap();
             let inline = source.lines().filter(|line| !line.contains("i16 first") && !line.contains("i16 second"))
                 .collect::<Vec<_>>().join("\n")
                 .replace("depmod.choose(first,second,z)", "depmod.choose(x+1,y-1,z)");

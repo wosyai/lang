@@ -1,7 +1,7 @@
 //! Exact return receipts for independent formal arguments, irrespective of arity.
 use super::*;
 
-type ProductLane = (Vec<Rc<IntegerSet>>, Vec<IntegerPairPartitionOutput>);
+type ProductLane = (Vec<Rc<IntegerSet>>, Vec<IntegerPairPartitionOutput>, Vec<difference::DifferenceCut>);
 pub(in super::super) struct ProductPiece {
     inputs: Vec<Rc<IntegerSet>>, span: super::super::ByteSpan, output: IntegerPairPartitionOutput,
     cuts: Vec<difference::DifferenceCut>,
@@ -252,11 +252,11 @@ fn restrict_argument(
 
 impl ProductComposition {
     pub(in super::super) fn new(entry: Vec<Rc<IntegerSet>>) -> Self {
-        Self { lanes: vec![(entry.clone(),(0..entry.len()).map(IntegerPairPartitionOutput::InputAlias).collect())],entry }
+        Self { lanes: vec![(entry.clone(),(0..entry.len()).map(IntegerPairPartitionOutput::InputAlias).collect(),Vec::new())],entry }
     }
     pub(in super::super) fn bind_arguments(&mut self,args:&[ArgumentSource<'_>]) -> Option<Vec<usize>> {
         let start=self.lanes.first()?.1.len();
-        for (_,slots) in &mut self.lanes {
+        for (_,slots,_) in &mut self.lanes {
             if slots.len()!=start {return None;}
             let bindings=args.iter().map(|arg|argument_expression(arg,slots)).collect::<Option<Vec<_>>>()?;
             slots.extend(bindings);
@@ -268,18 +268,19 @@ impl ProductComposition {
     }
     pub(in super::super) fn verify_bound_result<'a>(
         &self, provider:&'a FunctionCallSites, arguments:&[usize], result:usize,
-        span:super::super::ByteSpan, guard:&[IntegerSet], goal:PartitionedProofGoal<'_>, work:&mut usize,
+        spans:&[super::super::ByteSpan], guard:&[IntegerSet], goal:PartitionedProofGoal<'_>, work:&mut usize,
     ) -> Option<Option<SymbolicLiteralFailure<'a>>> {
         let params=&provider.boundary.parameters;
         let bindings=provider.boundary.checker_parameter_bindings.as_deref()?;
-        if arguments.len()!=guard.len() || arguments.len()!=params.len() || arguments.len()!=bindings.len() {
+        if arguments.len()!=guard.len() || arguments.len()!=params.len() || arguments.len()!=bindings.len() || spans.len()!=self.lanes.len() {
             return None;
         }
-        'lanes: for (entry,slots) in &self.lanes {
+        'lanes: for ((entry,slots,cuts),&span) in self.lanes.iter().zip(spans) {
             let mut domains=entry.clone();
             for (&slot,actual) in arguments.iter().zip(guard) {
                 if !restrict_argument(&mut domains,slots.get(slot)?.clone(),actual,work)? {continue 'lanes;}
             }
+            if !cuts.is_empty() && difference::feasible_point(&domains,cuts,work)?.is_none(){continue;}
             let output=slots.get(result)?;
             let (relation,expected)=match goal {
                 PartitionedProofGoal::Literal(r,v)=>(r,IntegerPairPartitionOutput::Singleton(Rc::new(IntegerSet::singleton(v)))),
@@ -290,7 +291,7 @@ impl ProductComposition {
             };
             let [declared]=provider.boundary.results.as_slice()else{return None;};
             ensure_expression_type(&expected,&domains,&declared.ty)?;
-            let Some(point)=constrained_point(domains,&[],output,relation.complement(),&expected,work)?
+            let Some(point)=constrained_point(domains,cuts,output,relation.complement(),&expected,work)?
                 else{continue;};
             let cells=arguments.iter().map(|i|Some(Rc::new(IntegerSet::singleton(&evaluate_at(slots.get(*i)?,&point)?))))
                 .collect::<Option<Vec<_>>>()?;
@@ -307,7 +308,7 @@ impl ProductComposition {
     ) -> Option<Vec<Vec<Rc<IntegerSet>>>> {
         if args.len()!=parameters.len() {return None;}
         let mut boxes=Vec::with_capacity(self.lanes.len());
-        for (inputs,binding) in &self.lanes {
+        for (inputs,binding,_) in &self.lanes {
             let mut row=Vec::with_capacity(args.len());
             for (arg,parameter) in args.iter().zip(parameters) {
                 let (lo,hi)=super::super::typecheck::integer_bounds(parameter)?;
@@ -341,7 +342,7 @@ impl ProductComposition {
         let mut next=Vec::new();
         let mut visit=|inputs:&[Rc<IntegerSet>], output:&IntegerPairPartitionOutput| -> Option<()> {
             if inputs.len()!=args.len() {return None;}
-            'lanes: for (before, bindings) in &self.lanes {
+            'lanes: for (before, bindings,cuts) in &self.lanes {
                 let mut domains=before.clone();
                 let source = |arg: &ArgumentSource<'_>| argument_expression(arg, bindings);
                 for (arg, wanted) in args.iter().zip(inputs) {
@@ -355,8 +356,9 @@ impl ProductComposition {
                     IntegerPairPartitionOutput::InputAffine(i,t) =>
                         transform_expression(&source(args.get(*i)?)?, t)?,
                 };
+                if !cuts.is_empty() && difference::feasible_point(&domains,cuts,work)?.is_none(){continue;}
                 let mut outputs=bindings.clone();outputs.push(out);
-                next.push((domains,outputs));
+                next.push((domains,outputs,cuts.clone()));
             }
             Some(())
         };
@@ -383,7 +385,7 @@ impl ProductComposition {
         &self, args: &[ArgumentSource<'_>], restrictions: &[IntegerSet], work: &mut usize,
     ) -> Option<Option<Vec<BigInt>>> {
         if args.len() != restrictions.len() { return None; }
-        for (before, bindings) in &self.lanes {
+        for (before, bindings,cuts) in &self.lanes {
             let mut domains = before.clone();
             let mut expressions = Vec::with_capacity(args.len());
             for (arg, wanted) in args.iter().zip(restrictions) {
@@ -394,13 +396,8 @@ impl ProductComposition {
                 expressions.push(expression);
             }
             if expressions.len() != args.len() { continue; }
-            let point = expressions.into_iter().map(|expr| match expr {
-                IntegerPairPartitionOutput::Singleton(v) => v.singleton_value().cloned(),
-                IntegerPairPartitionOutput::InputAlias(axis) =>
-                    domains.get(axis)?.extremes().map(|(first, _)| first.clone()),
-                IntegerPairPartitionOutput::InputAffine(axis, t) =>
-                    domains.get(axis)?.extremes().map(|(first, _)| t.apply_point(first)),
-            }).collect::<Option<Vec<_>>>()?;
+            let Some(witness)=difference::feasible_point(&domains,cuts,work)?else{continue;};
+            let point=expressions.iter().map(|expr|evaluate_at(expr,&witness)).collect::<Option<Vec<_>>>()?;
             return Some(Some(point));
         }
         Some(None)
@@ -411,7 +408,7 @@ impl ProductComposition {
     ) -> Option<Option<SymbolicLiteralFailure<'a>>> {
         let mut visit = |span, inputs: &[Rc<IntegerSet>], result: &IntegerPairPartitionOutput| {
             if inputs.len() != args.len() || guard.len() != args.len() { return None; }
-            'lanes: for (entry, bindings) in &self.lanes {
+            'lanes: for (entry, bindings,cuts) in &self.lanes {
                 let mut domains = entry.clone();
                 let values = args.iter().map(|a| argument_expression(a, bindings)).collect::<Option<Vec<_>>>()?;
                 for ((value, available), allowed) in values.iter().zip(inputs).zip(guard) {
@@ -420,40 +417,25 @@ impl ProductComposition {
                         continue 'lanes;
                     }
                 }
+                if !cuts.is_empty() && difference::feasible_point(&domains,cuts,work)?.is_none(){continue;}
                 let output = match result {
                     IntegerPairPartitionOutput::Singleton(_) => result.clone(),
                     IntegerPairPartitionOutput::InputAlias(axis) => values.get(*axis)?.clone(),
                     IntegerPairPartitionOutput::InputAffine(axis, t) => transform_expression(values.get(*axis)?, t)?,
                 };
-                let point = match goal {
-                    PartitionedProofGoal::EntryEquality(axis) => unequal_point(&domains, &output, values.get(axis)?)?,
+                let (relation,wanted) = match goal {
+                    PartitionedProofGoal::EntryEquality(axis) =>
+                        (IntegerRelation::from_operator(&BinaryOperator::Equal)?, values.get(axis)?.clone()),
                     PartitionedProofGoal::EntryAffineComparison {slot, transform, relation} => {
-                        let wanted = transform_expression(values.get(slot)?, transform)?;
-                        let [declared] = provider.boundary.results.as_slice() else {return None;};
+                        let wanted=transform_expression(values.get(slot)?,transform)?;
+                        let [declared]=provider.boundary.results.as_slice() else{return None;};
                         ensure_expression_type(&wanted,&domains,&declared.ty)?;
-                        refuting_point(&domains, &output, relation, &wanted, work)?
+                        (relation,wanted)
                     }
-                    PartitionedProofGoal::Literal(relation, bound) => {
-                        let wanted = match &output {
-                            IntegerPairPartitionOutput::Singleton(n) =>
-                                !relation.accepts(n.singleton_value()?.cmp(bound)),
-                            IntegerPairPartitionOutput::InputAlias(axis) => {
-                                let domain = domains.get_mut(*axis)?;
-                                *domain = Rc::new(domain.keep_relation(relation.complement(), bound));
-                                !domain.is_empty()
-                            }
-                            IntegerPairPartitionOutput::InputAffine(axis, t) => {
-                                let domain = domains.get_mut(*axis)?;
-                                let (r, cut) = t.pull_back_cut(relation.complement(), bound);
-                                *domain = Rc::new(domain.keep_relation(r, &cut));
-                                !domain.is_empty()
-                            }
-                        };
-                        if wanted {
-                            Some(domains.iter().map(|d| d.extremes().map(|(lo, _)| lo.clone())).collect::<Option<Vec<_>>>()?)
-                        } else { None }
-                    }
+                    PartitionedProofGoal::Literal(relation,bound)=>
+                        (relation,IntegerPairPartitionOutput::Singleton(Rc::new(IntegerSet::singleton(bound)))),
                 };
+                let point=constrained_point(domains,cuts,&output,relation.complement(),&wanted,work)?;
                 let Some(point) = point else { continue; };
                 let cells = values.iter().map(|v| Some(Rc::new(IntegerSet::singleton(&evaluate_at(v, &point)?))))
                     .collect::<Option<Vec<_>>>()?;
@@ -529,10 +511,10 @@ impl ProductComposition {
         true
     }
 
-    pub(in super::super) fn finish_output(
-        self, caller: &FunctionCallSites, root: FinalOutputSlot,
+    fn select_output(
+        &mut self, caller: &FunctionCallSites, root: FinalOutputSlot,
         slots: &HashMap<&ReferenceBindingId, usize>, work: &mut usize,
-    ) -> Option<ProductReceipt> {
+    ) -> Option<(usize,Vec<super::super::ByteSpan>)> {
         use super::super::{control::BlockItem, reference::{CheckerOrdinaryBoolean as Bool, PlainNameIdentity}};
         type BranchDomain = (Vec<Rc<IntegerSet>>, Vec<difference::DifferenceCut>);
         fn split(
@@ -620,7 +602,9 @@ impl ProductComposition {
                                 }
                             }
                         }
-                        _ => next.push((selected,cuts.clone())),
+                        _ if cuts.is_empty() || difference::feasible_point(&selected,&cuts,work)?.is_some() =>
+                            next.push((selected,cuts.clone())),
+                        _ => (),
                     }
                 }
                 Some(next)
@@ -630,12 +614,16 @@ impl ProductComposition {
             Some((yes,no))
         }
         if !covers_independent_integer_product(&self.entry,
-            self.lanes.iter().map(|(inputs,_)|inputs.as_slice()),work)? { return None; }
-        let mut pieces=Vec::new();
-        let mut stack=self.lanes.into_iter().map(|(cells, values)|((cells,Vec::new()),Rc::new(values),root)).collect::<Vec<_>>();
+            self.lanes.iter().map(|(inputs,_,_)|inputs.as_slice()),work)? { return None; }
+        let mut lanes=Vec::new();
+        let mut stack=std::mem::take(&mut self.lanes).into_iter()
+            .map(|(cells,values,cuts)|((cells,cuts),Rc::new(values),root)).collect::<Vec<_>>();
         while let Some((domain,binding,tail))=stack.pop() {
             if let Some(PlainNameIdentity::Lexical(id))=caller.prepared_plain_name(tail.expression) {
-                pieces.push(ProductPiece { inputs:domain.0, cuts:domain.1, span:tail.span, output:binding.get(*slots.get(id)?)?.clone() });
+                let output=binding.get(*slots.get(id)?)?.clone();
+                let mut values=Rc::unwrap_or_clone(binding);
+                values.push(output);
+                lanes.push((domain.0,values,domain.1,tail.span));
                 continue;
             }
             let ConditionalRegion::Value{condition,then_block,else_block,..}=caller.conditionals.get(&tail.expression)?
@@ -656,13 +644,32 @@ impl ProductComposition {
                 stack.extend(boxen.into_iter().map(|cells|(cells,Rc::clone(&binding),*slot)));
             }
         }
-        // Every selected condition was divided into its exact yes/no domains.
-        // No proof is allowed unless the call-derived entry cover is complete.
-        Some(ProductReceipt {entry:self.entry,pieces})
+        let mut spans=Vec::with_capacity(lanes.len());
+        self.lanes=lanes.into_iter().map(|(inputs,values,cuts,span)| {
+            spans.push(span);
+            (inputs,values,cuts)
+        }).collect();
+        Some((self.last_slot()?,spans))
+    }
+    pub(in super::super) fn bind_output(
+        &mut self, caller:&FunctionCallSites, tail:FinalOutputSlot,
+        slots:&HashMap<&ReferenceBindingId,usize>, work:&mut usize,
+    ) -> Option<(usize,Vec<super::super::ByteSpan>)> {
+        self.select_output(caller,tail,slots,work)
+    }
+    pub(in super::super) fn finish_output(
+        mut self,caller:&FunctionCallSites,tail:FinalOutputSlot,
+        slots:&HashMap<&ReferenceBindingId,usize>,work:&mut usize,
+    ) -> Option<ProductReceipt> {
+        let (_,spans)=self.bind_output(caller,tail,slots,work)?;
+        Some(ProductReceipt{entry:self.entry,pieces:self.lanes.into_iter().zip(spans).map(|((inputs,mut values,cuts),span)| {
+            // The lane retains all its original branch constraints.
+            Some(ProductPiece{inputs, cuts, span, output:values.pop()?})
+        }).collect::<Option<_>>()?})
     }
     pub(in super::super) fn finish(self, span: super::super::ByteSpan, work: &mut usize)->Option<ProductReceipt> {
-        let product=ProductReceipt {entry:self.entry, pieces:self.lanes.into_iter().map(|(inputs,mut outputs)| {
-            Some(ProductPiece{span,inputs,output:outputs.pop()?,cuts:Vec::new()})
+        let product=ProductReceipt {entry:self.entry, pieces:self.lanes.into_iter().map(|(inputs,mut outputs,cuts)| {
+            Some(ProductPiece{span,inputs,output:outputs.pop()?,cuts})
         }).collect::<Option<_>>()?};
         product.covers(&product.entry,work)?.then_some(product)
     }

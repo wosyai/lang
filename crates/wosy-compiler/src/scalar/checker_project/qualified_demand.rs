@@ -562,9 +562,9 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                         .ok_or(ProjectCheck::Unsupported)?;
                     return Ok(ActualCallResult::Product(returned));
                 };
-                let Some(super::super::reference::PlainNameIdentity::Lexical(id))=
-                    completed.body.prepared_plain_name(last.expression) else {return Err(ProjectCheck::Unsupported);};
-                let returned=*completed.slots.get(id).ok_or(ProjectCheck::Unsupported)?;
+                if !ProductComposition::supports_output(completed.body,*last){return Err(ProjectCheck::Unsupported);}
+                let (returned,spans)=plan.bind_output(completed.body,*last,&completed.slots,&mut self.qualified.work)
+                    .ok_or(ProjectCheck::Unsupported)?;
                 let module=runtime.project.modules.get(completed.target.0).ok_or(ProjectCheck::MissingRoot)?;
                 let ScalarItem::Function(function)=module.items.get(completed.target.1).ok_or(ProjectCheck::MissingRoot)? else {
                     return Err(ProjectCheck::Unsupported);
@@ -579,7 +579,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                             MainFlowProofBound::EntryAffine{slot,transform}=>PartitionedProofGoal::EntryAffineComparison {slot,transform,relation:claim.relation()?},
                             _=>return Err(ProjectCheck::Unsupported),
                         };
-                        if let Some(failure)=plan.verify_bound_result(completed.body,&completed.formals,returned,last.span,
+                        if let Some(failure)=plan.verify_bound_result(completed.body,&completed.formals,returned,&spans,
                             &guard,goal,&mut self.qualified.work).ok_or(ProjectCheck::Unsupported)? {
                             if self.qualified.reported_import_failures.insert((completed.target,claim.proof,guard)) {
                                 self.record(claim,function,&module.source,failure_position,failure,None)?;
