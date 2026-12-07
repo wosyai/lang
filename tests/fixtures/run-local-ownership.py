@@ -840,6 +840,33 @@ if __name__ == "__main__":
             }
         """, None, guarded_observer),
     ])
+    guarded_editor = """
+        u8(*!Cell) edit_guarded_cell = fn(item) {
+            (*item).value = 13;
+            (*item).value
+        };
+    """
+    cases.extend([
+        ("exclusive call loan edits the known present original backing", """
+            Cell available =? { .value = 7; };
+            if (&available == null) { 0 } else {
+                u8 observed = edit_guarded_cell(&!available);
+                observed + available.value
+            }
+        """, (26, 26), guarded_editor),
+        ("live shared peer prevents a guarded exclusive call loan", """
+            Cell available =? { .value = 7; };
+            if (&available == null) { 0 } else {
+                *Cell peer = &available;
+                u8 observed = edit_guarded_cell(&!available);
+                observed + (*peer).value
+            }
+        """, None, guarded_editor),
+        ("direct exclusive call loan must prove guarded original exists", """
+            Cell available =? { .value = 7; };
+            edit_guarded_cell(&!available)
+        """, None, guarded_editor),
+    ])
     identity_cell = "Cell(Cell) relay_cell = fn(value) { value };"
     cases.extend([
         ("known guarded nominal owner moves through a same-owner relay", """

@@ -430,7 +430,7 @@ enum ExpressionReadMode {
     ArrayLengthArgument,
     ExclusiveRuntimeCallArgument,
     GuardedWholeReleaseArgument,
-    GuardedNominalBorrowArgument(ByteSpan),
+    GuardedNominalBorrowArgument(ByteSpan, ScalarReferenceMutability),
     GuardedNominalTransfer(ByteSpan),
     GuardedNominalRelay(ByteSpan),
     WidenedBorrowAddress(ByteSpan),
@@ -2492,9 +2492,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     }
                     let array_length = target == ResolvedCallTarget::Core(CoreOperationId::ArrayLen);
                     let fixed_module_extent = array_length && self.module_extent_operand(argument, ordinal);
-                    // An ordinary checked scalar observer may borrow the whole
-                    // original nominal backing. The borrow still needs an
-                    // available-before-this-occurrence flow fact.
+                    // A checked direct callee may borrow the original nominal
+                    // backing temporarily. The loan retains its exact mode and
+                    // still needs an available-before-this-occurrence flow fact.
                     let guarded_nominal_borrow = (|| {
                         // A scalar return alone does not characterize effects:
                         // a call with a checked retirement contract can consume
@@ -2508,7 +2508,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             })
                         { return None; }
                         let ScalarExpression::CheckedAddress {
-                            mutability: ScalarReferenceMutability::Shared,
+                            mutability: requested,
                             place: ScalarPlace::Name { span, .. },
                             ..
                         } = argument else { return None; };
@@ -2517,8 +2517,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             aggregate::ordinary_value(&output.ty) || output.ty == ScalarType::Unit)
                         { return None; }
                         let ScalarType::CheckedReference {
-                            mutability: ScalarReferenceMutability::Shared, inner,
+                            mutability: formal, inner,
                         } = signature.parameters.get(position)? else { return None; };
+                        if requested != formal { return None; }
                         let at = self.place_ordinal(OccurrenceParent::Expression(ordinal), OccurrenceEdge::ExpressionPlace);
                         let PreparedPlaceRoot::Lexical(binding) = self.prepared_place_root(at, *span).ok().flatten()?
                             else { return None; };
@@ -2526,7 +2527,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         (matches!(&site.ty, ScalarType::Struct(_)) && !site.whole_copy
                             && inner.as_ref() == &site.ty
                             && calls.structure.checked_types.places.get(&at) == Some(&site.ty))
-                            .then_some(binding.declaration_span)
+                            .then_some((binding.declaration_span, *requested))
                     })();
                     if fixed_module_extent {
                         // This intrinsic observes metadata without making the
@@ -2547,9 +2548,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 ReferenceAnalysisErrorReason::MissingGuardedAllocationProof));
                         }
                         self.expression_with_read_mode(argument, scope, ordinal, ExpressionReadMode::GuardedNominalTransfer(owner))?;
-                    } else if let Some(owner) = guarded_nominal_borrow {
+                    } else if let Some((owner, mode)) = guarded_nominal_borrow {
                         self.expression_with_read_mode(argument, scope, ordinal,
-                            ExpressionReadMode::GuardedNominalBorrowArgument(owner))?;
+                            ExpressionReadMode::GuardedNominalBorrowArgument(owner, mode))?;
                     } else if let Some(owner) = widened_borrow {
                         self.expression_with_read_mode(
                             argument, scope, ordinal, ExpressionReadMode::WidenedBorrowAddress(owner),
@@ -3814,7 +3815,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                     && matches!(self.binding_types.get(binding), Some(ScalarType::Struct(_)))));
                 if !guarded_length && !borrowed_installed_record && !matches!(read_mode, ExpressionReadMode::FallibleAliasInitializer
                     | ExpressionReadMode::GuardedWholeReleaseArgument
-                    | ExpressionReadMode::GuardedNominalBorrowArgument(_)) {
+                    | ExpressionReadMode::GuardedNominalBorrowArgument(..)) {
                     self.reject_fallible_address(place, place_ordinal, span)?;
                 }
                 let proof_place = self.proof_place(place, place_ordinal);
@@ -4199,10 +4200,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         creation_span: span,
                         parent: parent_loan.map(Box::new),
                     };
-                    if let ExpressionReadMode::GuardedNominalBorrowArgument(owner) = read_mode {
+                    if let ExpressionReadMode::GuardedNominalBorrowArgument(owner, mode) = read_mode {
                         if loan.origin_place.declaration_span != owner || parent_id.is_some()
                             || !loan.origin_place.projections.is_empty()
-                            || *mutability != ScalarReferenceMutability::Shared
+                            || *mutability != mode
                         {
                             return Err(self.missing_context(span, ReferenceAnalysisErrorReason::MissingRequiredDereferenceOrigin));
                         }
@@ -4268,7 +4269,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         scope,
                         BTreeSet::from([id]),
                     );
-                    if matches!(read_mode, ExpressionReadMode::GuardedNominalBorrowArgument(_)) {
+                    if matches!(read_mode, ExpressionReadMode::GuardedNominalBorrowArgument(..)) {
                         self.proof_points.fallible_present_borrows.insert(borrow);
                     }
                     if let Some(includes_fields) = local_borrow_extent {
