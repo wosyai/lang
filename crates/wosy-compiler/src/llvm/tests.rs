@@ -955,7 +955,7 @@ i64 extended = core.int_extend<i64>(echo(55));
 }
 
 #[test]
-fn prepared_initializer_preserves_unsupported_indirect_call_diagnostics() {
+fn prepared_initializer_rejects_a_changed_module_callable_alias_in_both_emitters() {
     let text = "%%start\ni32() direct = fn { 11 };\ni32() indirect = direct;\ni32 result = indirect();\n%%end";
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepared = prepare_initializer_test(text, layout);
@@ -977,15 +977,17 @@ fn prepared_initializer_preserves_unsupported_indirect_call_diagnostics() {
             &project,
             prepared.initialization_region(0).unwrap(),
         );
-        assert_eq!(single.err().unwrap(), "unknown LLVM callable indirect",);
-        let source = &prepared.project().modules[0].source;
-        assert_eq!(
-            project.err().unwrap(),
-            format!(
-                "unknown LLVM callable {}",
-                project_function_name(source, "indirect")
-            ),
-        );
+        // This source is legal before the artificial mutation. The prepared
+        // alias still identifies `direct`, but the supplied initializer now
+        // carries an integer, so emission must reject the stale alias before
+        // trying to lower its dependent call.
+        for emitted in [single, project] {
+            assert_eq!(
+                emitted.err().unwrap(),
+                "module scalar alias lost its prepared function value",
+                "{layout:?}"
+            );
+        }
     }
 }
 
