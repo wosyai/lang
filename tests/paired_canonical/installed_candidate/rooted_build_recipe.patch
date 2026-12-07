@@ -4581,10 +4581,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..6cc8a6a
+index 0000000..d69e8b8
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1328 @@
+@@ -0,0 +1,1397 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -4994,6 +4994,75 @@ index 0000000..6cc8a6a
 +        });
 +        assert!(state.acknowledge("app", attempt).unwrap());
 +        state.capture_acknowledged_source("app").unwrap().unwrap().selection().clone()
++    }
++
++    #[test]
++    fn accepted_artifact_keeps_its_authored_closure_after_catalogue_reopen() {
++        use wosy_cli::source_state::SqliteSourceState;
++        use wosy_protocol::ArtifactCatalogueOffer;
++        let temp = super::local_daemon_socket::TestScratch::new().unwrap();
++        let project = temp.path().join("project");
++        fs::create_dir_all(project.join("src")).unwrap();
++        fs::write(project.join("wosy.toml"), r#"
++[package]
++name = "artifact_owner"
++default_target = "app"
++source_root = "src"
++[comments]
++categories = []
++[builders.local]
++command = ["never"]
++toolchain_identity = "fixture"
++[runners.local]
++command = ["never"]
++[targets.app]
++root = "src/main.w"
++[targets.app.artifacts.main]
++artifact = "Main"
++[targets.app.artifacts.main.profiles.dev]
++backend = "llvm"
++output = "native"
++builder = "local"
++run_runner = "local"
++[targets.app.profiles.dev]
++main_artifact = "main"
++"#).unwrap();
++        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
++        let _entry = runtime.enter();
++        let path = temp.path().join("graph");
++        fs::create_dir(&path).unwrap();
++        let open = || runtime.block_on(SourceStore::open(&path, 8 << 20)).unwrap();
++        let store = open();
++        let mut state = SqliteSourceState::open(&project, wosy_cli::source_recovery::ClientSourceLimits {
++            nodes: 100_000, encoded_bytes: 16 << 20,
++        }).unwrap();
++        let accepted = publish_build_source(&project, "%%start\ni32 n = 1;\n%%end", &mut state, &store);
++        let current = publish_build_source(&project, "%%start\ni32 n = 2;\n%%end", &mut state, &store);
++        let offer = ArtifactCatalogueOffer {
++            artifact_key: NodeId([7; 32]), locked_revision: "fixture-source".into(),
++            signing_key: "fixture-key".into(), canonical_manifest: b"qualified outside graph store".to_vec(),
++            signature: vec![4; 64], binary_digest: NodeId([19; 32]), binary_length: 2,
++        };
++        runtime.block_on(store.remember_artifact_candidate(&offer)).unwrap();
++        let before = store.plan_source_retention(current.root, &[accepted.root], &[], 20_000).unwrap();
++        assert_eq!(before.candidate_roots, 1, "an unqualified offer cannot retain source");
++        let mut wrong = accepted.clone();
++        wrong.target = "other".into();
++        assert!(runtime.block_on(store.remember_artifact_roster_at_source(&wrong, [&offer])).is_err());
++        let after = store.plan_source_retention(current.root, &[accepted.root], &[], 20_000).unwrap();
++        assert_eq!(before, after, "an invalid scope cannot install only a pin or only metadata");
++        runtime.block_on(store.remember_artifact_roster_at_source(&accepted, [&offer])).unwrap();
++        let different = ArtifactCatalogueOffer { binary_digest: NodeId([11; 32]), ..offer.clone() };
++        assert!(runtime.block_on(store.remember_artifact_candidate(&different)).is_err());
++        runtime.block_on(store.close()).unwrap();
++
++        let reopened = open();
++        assert_eq!(reopened.artifact_candidate(offer.artifact_key, &offer.locked_revision, &offer.signing_key)
++            .unwrap(), Some(offer));
++        let after = reopened.plan_source_retention(current.root, &[accepted.root], &[], 20_000).unwrap();
++        assert_eq!(after.candidate_roots, 0, "the accepted artifact retains its source through restart");
++        assert_ne!(after.protection_epoch, before.protection_epoch);
++        runtime.block_on(reopened.close()).unwrap();
 +    }
 +
 +    fn selected_builder_projection(
@@ -14556,18 +14625,41 @@ index 4b59835..369ae84 100644
      let parsed = parse_source(source.clone(), text.into(), &[]);
 diff --git a/crates/wosy-daemon/src/artifact_catalogue.rs b/crates/wosy-daemon/src/artifact_catalogue.rs
 new file mode 100644
-index 0000000..66c0781
+index 0000000..63eb05d
 --- /dev/null
 +++ b/crates/wosy-daemon/src/artifact_catalogue.rs
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,259 @@
 +//! The durable index for candidate artifact metadata. This is deliberately
 +//! not an authorization boundary: a candidate pinned to a key does not
 +//! constitute signature, binary, or source-retention admission.
 +use crate::{key, NodeId, Result, SourceStore};
 +use surrealkv::{Durability, Mode, Transaction};
-+use wosy_protocol::ArtifactCatalogueOffer;
++use wosy_protocol::{ArtifactCatalogueOffer, BuildSourceSelection};
 +
 +const ARTIFACT_CANDIDATES: u8 = 32;
++pub(super) const ACCEPTED_ARTIFACT_ROOTS: u8 = 33;
++
++/// This row can only be installed alongside the corresponding catalogue
++/// offer. Unqualified candidate metadata does not hold an authored root.
++pub(super) fn accepted_artifact_root(
++    tx: &Transaction, root_slot: &[u8], value: &[u8],
++) -> Result<NodeId> {
++    let [ACCEPTED_ARTIFACT_ROOTS, tail @ ..] = root_slot else {
++        return Err("invalid accepted artifact root index".into());
++    };
++    let id = NodeId(tail.try_into()?);
++    let root = NodeId(value.try_into()?);
++    let bytes = tx.get(&key(ARTIFACT_CANDIDATES, id))?
++        .ok_or("accepted artifact root is missing its catalogue offer")?;
++    let offer: ArtifactCatalogueOffer = serde_json::from_slice(&bytes)?;
++    check_offer(&offer)?;
++    let slot = catalogue_slot(offer.artifact_key, &offer.locked_revision, &offer.signing_key)?;
++    if &slot[1..] != tail || serde_json::to_vec(&offer)? != bytes {
++        return Err("accepted artifact root has a different catalogue slot".into());
++    }
++    Ok(root)
++}
++
 +
 +fn catalogue_slot(artifact: NodeId, revision: &str, signer: &str) -> Result<[u8; 33]> {
 +    if revision.is_empty() || signer.is_empty() {
@@ -14602,6 +14694,24 @@ index 0000000..66c0781
 +    pub async fn remember_artifact_roster<'a>(
 +        &self, candidates: impl IntoIterator<Item = &'a ArtifactCatalogueOffer>,
 +    ) -> Result<()> {
++        self.commit_artifact_roster(candidates, None).await
++    }
++
++    /// Record a caller-verified signed Build result after all binaries are
++    /// in durable owned CAS custody. Publish metadata and source retention
++    /// together; an unqualified offer must never acquire this protection.
++    #[doc(hidden)]
++    pub async fn remember_artifact_roster_at_source<'a>(
++        &self, selected: &BuildSourceSelection,
++        candidates: impl IntoIterator<Item = &'a ArtifactCatalogueOffer>,
++    ) -> Result<()> {
++        self.commit_artifact_roster(candidates, Some(selected)).await
++    }
++
++    async fn commit_artifact_roster<'a>(
++        &self, candidates: impl IntoIterator<Item = &'a ArtifactCatalogueOffer>,
++        selected: Option<&BuildSourceSelection>,
++    ) -> Result<()> {
 +        let mut rows = std::collections::BTreeMap::new();
 +        for candidate in candidates {
 +            check_offer(candidate)?;
@@ -14616,10 +14726,33 @@ index 0000000..66c0781
 +        }
 +        if rows.is_empty() { return Ok(()); }
 +        loop {
-+            let mut tx = self.tree.begin_with_mode(Mode::ReadWrite)?;
++            let (mut tx, _source_guard) = if let Some(selected) = selected {
++                let (tx, read, present) = self.begin_pin_update(selected.root)?;
++                if !present {
++                    return Err("accepted artifact requires an already published source".into());
++                }
++                let (_, config) = super::source_reconciliation::checked_published_source_header_with_top(&tx, selected.root)?;
++                if !super::source_proposal::matches_source_scope(&config, selected) {
++                    return Err("accepted artifact source differs from its scoped workspace".into());
++                }
++                (tx, Some(read))
++            } else {
++                (self.tree.begin_with_mode(Mode::ReadWrite)?, None)
++            };
 +            for (slot, encoded) in &rows {
 +                let old = tx.get_for_update(slot)?;
-+                if old.as_deref() != Some(encoded.as_slice()) {
++                let mut root_slot = *slot;
++                root_slot[0] = ACCEPTED_ARTIFACT_ROOTS;
++                let pinned = tx.get_for_update(&root_slot)?;
++                let same_offer = old.as_deref() == Some(encoded.as_slice());
++                if let Some(selected) = selected {
++                    if !same_offer || pinned.is_none() {
++                        tx.set(&root_slot, &selected.root.0)?;
++                    }
++                } else if !same_offer && pinned.is_some() {
++                    return Err("unqualified catalogue offer cannot replace an accepted artifact".into());
++                }
++                if !same_offer {
 +                    tx.set(slot, encoded)?;
 +                }
 +            }
@@ -15534,10 +15667,39 @@ index 0000000..4d65e39
 +
 +}
 diff --git a/crates/wosy-daemon/src/retention_plan.rs b/crates/wosy-daemon/src/retention_plan.rs
-index 5c3b482..e42312a 100644
+index 5c3b482..dc0fdae 100644
 --- a/crates/wosy-daemon/src/retention_plan.rs
 +++ b/crates/wosy-daemon/src/retention_plan.rs
-@@ -1041,6 +1041,35 @@ impl SourceStore {
+@@ -806,6 +806,10 @@ impl SourceStore {
+         // No writer for an exact candidate can enter while this guard is
+         // live. Both old direct and mirrored pins use the same reservation.
+         pins::exclude_named_source_roots(&tx, &scope.project, &mut marker_changes)?;
++        rows(&tx, super::artifact_catalogue::ACCEPTED_ARTIFACT_ROOTS, |slot, value| {
++            marker_changes.remove(&super::artifact_catalogue::accepted_artifact_root(&tx, slot, value)?);
++            Ok(())
++        })?;
+         rows(&tx, super::semantic_snapshot::SEMANTIC_ROOTS, |catalog, value| {
+             let id = decode_id(&catalog[1..])?;
+             if value != id.0 { return Err("incomplete semantic snapshot marker".into()); }
+@@ -1030,6 +1034,17 @@ impl SourceStore {
+             Ok(())
+         })?;
+
++        rows(&tx, super::artifact_catalogue::ACCEPTED_ARTIFACT_ROOTS, |slot, value| {
++            if pin_count >= limit { return Err("source retention plan exceeded pin budget".into()); }
++            pin_count += 1;
++            let root = super::artifact_catalogue::accepted_artifact_root(&tx, slot, value)?;
++            if !published.contains(&root) { return Err("accepted artifact is outside published roots".into()); }
++            pinned.insert(root);
++            framed_hash(&mut epoch, slot);
++            framed_hash(&mut epoch, value);
++            Ok(())
++        })?;
++
+         let mut candidates = BTreeSet::new();
+         for &root in &nominated {
+             let candidate_owner = reader.root_owner(root)?;
+@@ -1041,6 +1056,35 @@ impl SourceStore {
              }
          }
 
