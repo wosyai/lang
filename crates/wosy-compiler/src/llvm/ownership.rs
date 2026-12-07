@@ -1321,20 +1321,26 @@ pub(super) fn move_guarded_runtime_owner<'ctx>(
         || receiver.ty != sites.sites[target].ty
         || !matches!(state.storage.get(name), Some((backing, ty)) if *backing == owner.backing && *ty == sites.sites[source].ty)
     { return Err("guarded move differs from its checked operands".into()); }
-    if executing {
-        let name = super::guarded_nominal_return_symbol(state.direct_aggregate_symbol(&binding.value, None)?);
-        let definition = *state.functions.get(&name).ok_or("missing guarded executing nominal definition")?;
-        let signature = state.signatures.get(&name).ok_or("missing guarded nominal callable signature")?;
-        let slot = relay.ok_or("missing guarded executing nominal argument slot")?;
-        if super::guarded_nominal_abi_slot(signature) != Some(slot)
-            || !matches!(definition.get_type().get_return_type(), Some(inkwell::types::BasicTypeEnum::PointerType(_)))
-        {
-            return Err("guarded executing nominal definition changed its exact pointer ABI".into());
+    if let Some(slot) = relay {
+        let original = state.direct_aggregate_symbol(&binding.value, None)?;
+        let signature = state.signatures.get(original).ok_or("missing guarded nominal callable signature")?;
+        if super::guarded_nominal_abi_slot(signature) != Some(slot) {
+            return Err("guarded nominal definition changed its exact pointer ABI".into());
         }
+        let definition = if executing {
+            let name = super::guarded_nominal_return_symbol(original);
+            let value = *state.functions.get(&name).ok_or("missing guarded executing nominal definition")?;
+            if !matches!(value.get_type().get_return_type(), Some(inkwell::types::BasicTypeEnum::PointerType(_))) {
+                return Err("guarded executing nominal definition changed its exact pointer result".into());
+            }
+            Some(value)
+        } else { None };
         let ScalarType::Callable { parameters, .. } = signature else { unreachable!("checked callable signature") };
         let parameters = parameters.clone();
         let ScalarExpression::Call { arguments, .. } = &binding.value else { unreachable!("proved relay call") };
-        if arguments.len() != parameters.len() || arguments.len() != definition.count_params() as usize {
+        if arguments.len() != parameters.len()
+            || definition.is_some_and(|definition| arguments.len() != definition.count_params() as usize)
+        {
             return Err("guarded nominal arguments differ from the checked callable".into());
         }
         let mut operands = Vec::<BasicMetadataValueEnum<'ctx>>::with_capacity(arguments.len());
@@ -1350,8 +1356,12 @@ pub(super) fn move_guarded_runtime_owner<'ctx>(
             };
             operands.push(value.into());
         }
-        state.builder.build_call(definition, &operands, "guarded_nominal_in_place")
-            .map_err(builder_error)?;
+        // Even an erased identity call evaluates all authored scalar
+        // companion expressions once, in their original argument order.
+        if let Some(definition) = definition {
+            state.builder.build_call(definition, &operands, "guarded_nominal_in_place")
+                .map_err(builder_error)?;
+        }
     }
     transfer_guarded_runtime_owner(context, state, source, target, &receiver.name, false)?;
     Ok(true)

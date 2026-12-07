@@ -10515,12 +10515,19 @@ fn closed_aggregates<'a>(
             let checked = (|| {
                 let point = body.cfg.points.get(call.0)?;
                 let CfgPointKind::Call { argument_points, .. } = &point.kind else { return None; };
-                let first = body.cfg.points.get(argument_points.first()?.0)?;
                 let ordinal = OccurrenceOrdinal(receipt.rhs);
                 let signature = body.sites.checked_call_signatures.get(&ordinal)?;
-                let (resolved, moved_slot, moved) = exact_owning_call_arguments(&body.cfg.points,
-                    first, point.scope, body.sites, ordinal, &signature.parameters, &receipt.source, &receipt.target_ty)?;
-                (resolved.id == call && slot == moved_slot && moved == receipt.moved).then_some(())
+                let parameter = signature.parameters.get(slot)?;
+                let read = body.cfg.points.get(argument_points.get(slot)?.0)?;
+                let moved = body.cfg.points.get(receipt.moved.0)?;
+                let owner = exact_call_argument_head(body.sites, ordinal, slot,
+                    parameter, read, point.scope)?;
+                (nominal_return_formal_slot(&signature.parameters, &receipt.target_ty) == Some(slot)
+                    && argument_points.len() == signature.parameters.len()
+                    && exact_direct_call(point, argument_points.as_slice())
+                    && matches!(owner, Some(PlainNameIdentity::Lexical(binding)) if binding == &receipt.source)
+                    && read.successors.as_slice() == [moved.id]
+                    && exact_call_argument_move(read, moved, &receipt.source, parameter)).then_some(())
             })();
             if checked.is_none() {
                 return Err("guarded nominal call has no exact ordered owning argument proof".into());

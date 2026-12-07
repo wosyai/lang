@@ -1045,6 +1045,45 @@ Cell(u8, Cell, u8) adjust = fn(before, item, after) {
                 answer
             }
         """, (13, 13), owner_companions))
+    run_companion_calls = "%%start\n" + TYPES + """
+u8 calls = 0;
+u8() observe = fn() {
+    calls = calls + 1;
+    4
+};
+Cell(Cell, u8) keep = fn(item, argument) {
+    argument;
+    item
+};
+Cell(u8, Cell, u8) change = fn(left, item, right) {
+    item.value = item.value + left + right;
+    item
+};
+u8() identity = fn() {
+    Cell first =? { .value = 7; };
+    if (&first == null) { 0 } else {
+        Cell result = keep(first, observe());
+        u8 answer = result.value;
+        core.free(&result);
+        answer
+    }
+};
+u8() edit = fn() {
+    Cell first =? { .value = 7; };
+    if (&first == null) { 0 } else {
+        Cell result = change(observe(), first, 1 + 2);
+        u8 answer = result.value;
+        core.free(&result);
+        answer
+    }
+};
+if (identity() != 7 || calls != 1) { core.system_panic(); };
+if (edit() != 14 || calls != 2) { core.system_panic(); };
+%%end
+"""
+    results.extend(check_source(cli, target,
+        "scalar companion calls execute exactly once even when a pure owner relay is erased",
+        run_companion_calls) for target in ("host", "wasi"))
     pair_function = """
 u8(Cell, Cell) consume_pair = fn(a, b) {
     a.value + b.value
