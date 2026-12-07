@@ -11637,7 +11637,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 #[cfg(feature = "internal-checker")]
                 if calls.assignments.get(&(group.block, group.item))?.destinations().len() > 1 {
                     if !COLLECT || USE_IMPORTED_BOUND { return None; }
-                    path = ordinary_parallel_assignment(calls, roots, group, path)?;
+                    path = ordinary_parallel_assignment(calls, roots, group, path, failures)?;
                     continue;
                 }
                 let allow_contextual_local_transfers = || COLLECT && !USE_IMPORTED_BOUND
@@ -14633,9 +14633,14 @@ enum ParallelScalarSource {
 }
 
 #[cfg(feature = "internal-checker")]
-fn ordinary_parallel_assignment(
-    calls: &FunctionCallSites, roots: &mut IntegerRoots<'_>, position: BlockPosition, state: IntegerInputs,
+fn ordinary_parallel_assignment<'a>(
+    calls: &'a FunctionCallSites, roots: &mut IntegerRoots<'a>, position: BlockPosition, state: IntegerInputs,
+    failures: &mut Option<&mut IntegerFailureCollection<'a, '_>>,
 ) -> Option<IntegerInputs> {
+    enum Value {
+        Expression(OccurrenceOrdinal),
+        Arm(BlockOrdinal),
+    }
     let authored = exact_lexical_scalar_assignment_members(calls, position)?;
     if authored.len() < 2 || roots.projected_entry_axis.is_some() { return None; }
 
@@ -14657,6 +14662,7 @@ fn ordinary_parallel_assignment(
     // and correlated choices refine the same old row, not a new value.
     let mut lanes = vec![(state, Vec::<ParallelScalarSource>::new())];
     for &(_, ty, rhs) in &members {
+        if lanes.is_empty() { break; }
         if !matches!(calls.conditionals.get(&rhs), Some(ConditionalRegion::Value { .. })) {
             let value = lexical_parallel_operand(calls, roots, ty, rhs)?;
             for (_, sources) in &mut lanes {
@@ -14671,14 +14677,34 @@ fn ordinary_parallel_assignment(
             // children in reverse so the selected then-arm is visited first.
             // Sources are old binding identities, not values captured before
             // a nested decision can refine them.
-            let mut pending = vec![(path, rhs, None::<(OccurrenceOrdinal, bool)>)];
-            while let Some((mut lane, expression, decision)) = pending.pop() {
+            let mut pending = vec![(path, Value::Expression(rhs), None::<(OccurrenceOrdinal, bool)>)];
+            while let Some((mut lane, value, decision)) = pending.pop() {
                 if let Some((condition, accepted)) = decision {
                     if let Some(history) = roots.callable_history {
                         let at = calls.occurrences.get(condition.0)?.span;
                         history.borrow_mut().append_rows(&mut lane, at, accepted)?;
                     }
                 }
+                let expression = match value {
+                    Value::Expression(expression) => expression,
+                    Value::Arm(arm) => {
+                        if let Some(leaf) = checked_conditional_scalar_leaf(&calls.structure, arm) {
+                            leaf
+                        } else {
+                            // A directive can refine an old coordinate but
+                            // does not replace it. The ordinary cursor must
+                            // see the actual authored prefix before any RHS
+                            // result is selected.
+                            for (output, operand) in ordinary_parallel_directive_arm(calls, roots, arm, ty, lane, failures)? {
+                                charge_call_work(roots.ordinary_local_work.get_or_insert(0), sources.len().saturating_add(1))?;
+                                let mut extended = sources.clone();
+                                extended.push(operand);
+                                selected.push((output, extended));
+                            }
+                            continue;
+                        }
+                    }
+                };
                 if let Some(ConditionalRegion::Value { condition, then_block, else_block, resume, .. }) =
                     calls.conditionals.get(&expression)
                 {
@@ -14701,11 +14727,8 @@ fn ordinary_parallel_assignment(
                     };
                     for (branch, (child, arm)) in branches.into_iter().enumerate().rev() {
                         if child.is_unreachable() { continue; }
-                        // Blocks with statements require the ordinary
-                        // block cursor, never this pure-leaf transfer.
-                        let leaf = checked_conditional_scalar_leaf(&calls.structure, arm)?;
                         charge_call_work(roots.ordinary_local_work.get_or_insert(0), 1)?;
-                        pending.push((child, leaf, Some((*condition, branch == 0))));
+                        pending.push((child, Value::Arm(arm), Some((*condition, branch == 0))));
                     }
                     continue;
                 }
@@ -14730,6 +14753,45 @@ fn ordinary_parallel_assignment(
         joined.0.append(&mut updated.0);
     }
     Some(joined)
+}
+
+#[cfg(feature = "internal-checker")]
+fn ordinary_parallel_directive_arm<'a>(
+    calls: &'a FunctionCallSites, roots: &mut IntegerRoots<'a>, arm: BlockOrdinal, ty: &'a ScalarType,
+    lane: IntegerInputs, failures: &mut Option<&mut IntegerFailureCollection<'a, '_>>,
+) -> Option<Vec<(IntegerInputs, ParallelScalarSource)>> {
+    let structure = &calls.structure;
+    let region = structure.blocks.get(arm.0)?;
+    let (tail, prefix) = region.items.split_last()?;
+    let BlockItemKind::FinalOutput(slot) = tail.kind else { return None; };
+    if region.unsafe_context || prefix.is_empty() || slot.output != 0 || region.final_outputs().nth(1).is_some()
+        || structure.edges.get(&(OccurrenceParent::Block(arm), OccurrenceEdge::FinalOutput {
+            item: slot.item, output: 0,
+        })) != Some(&OccurrenceNode::Expression(slot.expression))
+        || !prefix.iter().all(|item| matches!(item.kind, BlockItemKind::Evaluation { expression }
+            if structure.checker_directives.contains_key(&expression)))
+    {
+        return None;
+    }
+    charge_call_work(roots.ordinary_local_work.get_or_insert(0), prefix.len())?;
+    let source = lexical_parallel_operand(calls, roots, ty, slot.expression)?;
+    let mut output = Vec::new();
+    let depth = roots.axes.len();
+    let mut cursor = IntegerBlockCursor::new(arm, depth, lane);
+    let mut capture_work = 0;
+    let mut imports: &mut [Option<ImportedLocal<'a>>] = &mut [];
+    let result = drive_integer_block::<false, true, _, false>(calls, roots, &mut cursor,
+        Some(ty), Some(&mut output), &mut None, failures, &mut imports, (), false, Some(&mut capture_work), None, None)?;
+    charge_call_work(roots.ordinary_local_work.get_or_insert(0), capture_work)?;
+    match result {
+        IntegerControl::Returned => {},
+        IntegerControl::Continue(empty) if empty.is_unreachable() && output.is_empty() => return Some(Vec::new()),
+        _ => return None,
+    }
+    if roots.axes.len() != depth { return None; }
+    output.into_iter().map(|path| {
+        (path.ty == ty && path.axes.len() == depth).then(|| (path.state, source.clone()))
+    }).collect()
 }
 
 #[cfg(feature = "internal-checker")]

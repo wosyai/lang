@@ -84,6 +84,38 @@ boolean_values = f"""%%start
         }};
     }};
 %%end"""
+effectful_symbolic = f"""%%start
+    unit(i8) audit = fn(input) {{
+        i8 current = 2;
+        i8 sibling = 4;
+        current, sibling = if (input > 0) {{
+            core.narrow(input > 2, {report(190,"WRONG-NARROW")});
+            core.require(input < 4, {report(191,"ARM",("arm.json","input"))});
+            input
+        }} else {{ 5 }}, if (input > 0) {{ current }} else {{ input }};
+        if (input > 0) {{
+            core.require(sibling == 2, {report(192,"BAD-PRESTATE")});
+            core.require(current > 2, {report(193,"LOST-NARROW")});
+        }} else {{
+            core.require(current == 5, {report(194,"WRONG-ARM")});
+            core.require(sibling > 0, {report(195,"NEGATIVE",("branch.json","sibling"))});
+        }};
+    }};
+%%end"""
+pruned_both = f"""%%start
+    unit(i8) audit = fn(input) {{
+        i8 current = 2;
+        i8 sibling = 4;
+        current, sibling = if (input > 0) {{
+            core.narrow(input <= 0, {report(198,"THEN-PRUNED")});
+            5
+        }} else {{
+            core.narrow(input > 0, {report(199,"ELSE-PRUNED")});
+            6
+        }}, current;
+        core.require(false, {report(200,"UNREACHABLE-ASSIGNMENT-CONTINUATION")});
+    }};
+%%end"""
 cases = (
     ("plain-symbolic-writes", plain, 191, b"POSITIVE", b"NEGATIVE",
         {"state.json": interval(1,127)}, {"branch.json": interval(-128,0)}),
@@ -95,6 +127,9 @@ cases = (
     ("disjoint-values-share-one-structural-path", nonzero_paths, 194, b"BOTH", b"BOTH", {}, {}),
     ("simultaneous-booleans-keep-old-destination", boolean_values, 196, b"NEGATIVE", b"POSITIVE",
         {"branch.json": interval(-128,0)}, {"state.json": interval(1,127)}),
+    ("symbolic-directives-in-value-arm", effectful_symbolic, 191, b"ARM", b"NEGATIVE",
+        {"arm.json": interval(4,127)}, {"branch.json": interval(-128,0)}),
+    ("narrow-prunes-both-value-arms", pruned_both, 198, b"THEN-PRUNED", b"ELSE-PRUNED", {}, {}),
 )
 
 count=0
