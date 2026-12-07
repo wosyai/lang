@@ -1290,7 +1290,7 @@ fn joined_child_uses_only_the_certified_imported_reader() {
     let imported = SourceIdentity::new("project".into(), "package".into(), "src/reader.w".into(), "r1".into());
     let decoy = SourceIdentity::new("project".into(), "package".into(), "src/decoy.w".into(), "r1".into());
     let certified = "%%start\nu8(*u8) read = fn(view) { *view };\n%%end";
-    let uncertified = certified.replace("{ *view }", "{ u8 observed = *view; observed = observed + 1; observed }");
+    let uncertified = certified.replace("{ *view }", "{ u8 observed = *view; if (observed == 0) { core.system_panic(); }; observed }");
     let program = joined("parent = &!second;", true, "",
         "u8 observed = reader.read(child); first = 3;")
         .replace("%%start", "%%start\nreader = namespace package \"src/reader.w\";")
@@ -1345,7 +1345,7 @@ fn joined_reader_wrapper_is_grounded_across_exact_module_declarations() {
     let terminal = source("src/terminal.w");
     let decoy = source("src/decoy.w");
     let certified = "%%start\nu8(*u8) read = fn(view) { *view };\n%%end";
-    let uncertified = certified.replace("{ *view }", "{ u8 local = *view; local = local + 1; local }");
+    let uncertified = certified.replace("{ *view }", "{ u8 local = *view; if (local == 0) { core.system_panic(); }; local }");
     let wrapper = "%%start\nend_reader = namespace package \"src/terminal.w\";\n\
         u8(*u8) read = fn(view) { end_reader.read(view) };\n%%end";
     let program = joined("parent = &!second;", true, "",

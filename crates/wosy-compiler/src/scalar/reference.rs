@@ -16262,7 +16262,7 @@ fn exact_joined_reader_tree<'a>(
         ty: &'a ScalarType,
         outer: Option<usize>,
     }
-    let mut pending = vec![(root, None)];
+    let mut pending: Vec<(ReaderTree<'a>, Option<usize>)> = vec![(root, None)];
     let mut locals = Vec::<LocalScalar<'a>>::new();
     while let Some((task, mut scope)) = pending.pop() {
         let (expression, ordinal) = match task {
@@ -16507,7 +16507,7 @@ impl SharedScalarReadEffect {
             let evaluations = group.rhs_evaluations();
             let destinations = group.destinations();
             let ([rhs], [destination]) = (evaluations.as_slice(), destinations.as_slice()) else { return None };
-            if !group.projected_outputs().is_empty()
+            if group.projected_outputs().len() != 0
                 || !matches!(&destination.replacement, AssignmentReplacement::Resolved(actual) if actual == ty)
                 || structure.checked_types.places.get(&destination.destination) != Some(ty)
                 || structure.checked_types.expressions.get(&rhs.expression) != Some(ty)
