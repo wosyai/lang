@@ -64,10 +64,9 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
     // Each axis is a normalized union of disjoint typed intervals. Their
     // Cartesian product covers exactly the guard, without filling holes.
     let regions = segments.iter().try_fold(1usize, |n, part| n.checked_mul(part.len()))?;
-    let count = 1usize.checked_shl(u32::try_from(hulls.len()).ok()?)?;
-    let mut complete = true;
+    let point_work = cost.checked_add(domains.len())?;
     for mut region in 0..regions {
-        charge_call_work(&mut work, cost.checked_add(hulls.len())?)?;
+        charge_call_work(&mut work, point_work)?;
         for (hull, part) in hulls.iter_mut().zip(&segments) {
             let (low, high) = part[region % part.len()];
             region /= part.len();
@@ -76,25 +75,63 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
         if range(&recipe, &hulls).is_some_and(|(low, high)| relation.accepts_closed(&low, &high, bound)) {
             continue;
         }
-        charge_call_work(&mut work, count.checked_mul(cost.checked_add(hulls.len())?)?)?;
-        for corner in 0..count {
-            let point: Vec<_> = dimension_at.iter().map(|&axis| {
-                let (low, high) = &hulls[axis];
-                if (corner >> axis) & 1 == 0 { low } else { high }
-            }).collect();
+        let witness = |coordinates: &[&BigInt]| {
+            let point: Vec<_> = dimension_at.iter().map(|&axis| coordinates[axis]).collect();
             let row = exact_integer_entry_row(&point);
-            if let Some(returned) = recipe.exact(&row).filter(|value| !relation.accepts(value.cmp(bound))) {
-                return Some(Some(SymbolicLiteralFailure {
-                    output: recipe.output, returned, witness_outside_domain: false,
-                    state: IntegerInputs(vec![row]), axes,
-                }));
+            recipe.exact(&row).map(|value| (value, row))
+        };
+        let rejected = |returned, row| SymbolicLiteralFailure {
+            output: recipe.output, returned, witness_outside_domain: false,
+            state: IntegerInputs(vec![row]), axes: axes.clone(),
+        };
+        // Extremes are inexpensive opportunities for a concrete witness,
+        // not a verdict about what happens in the interior.
+        let width = hulls.len();
+        for choice in 0..2usize.checked_mul(width.checked_add(1)?)? {
+            charge_call_work(&mut work, point_work)?;
+            let changed = choice % (width + 1);
+            let high_side = choice > width;
+            let coordinates: Vec<_> = hulls.iter().enumerate().map(|(axis, (low, high))|
+                if (changed == axis + 1) != high_side { high } else { low }).collect();
+            if let Some((value, row)) = witness(&coordinates).filter(|(value, _)| !relation.accepts(value.cmp(bound))) {
+                return Some(Some(rejected(value, row)));
             }
         }
-        // A hull and its corners do not prove the image visits, or omits,
-        // a point strictly inside the overapproximation.
-        complete = false;
+        // This is a partition of the admitted typed states, not a list of
+        // extra guesses about the range. Close a whole subregion when its
+        // envelope allows it; otherwise subdivide until an exact tuple.
+        let mut pending = vec![hulls.clone()];
+        while let Some(mut current) = pending.pop() {
+            charge_call_work(&mut work, point_work)?;
+            if range(&recipe, &current).is_some_and(|(low, high)| relation.accepts_closed(&low, &high, bound)) {
+                continue;
+            }
+            let middle: Vec<_> = current.iter().map(|(lo, hi)| lo + ((hi - lo) >> 1u8)).collect();
+            let coordinates = middle.iter().collect::<Vec<_>>();
+            let evaluated = if let Some((value, row)) = witness(&coordinates) {
+                if !relation.accepts(value.cmp(bound)) {
+                    return Some(Some(rejected(value, row)));
+                }
+                true
+            } else { false };
+            let splitter = current.iter().enumerate()
+                .filter(|(_, (lo, hi))| lo < hi)
+                .map(|(axis, (lo, hi))| (axis, hi - lo))
+                .max_by(|left, right| left.1.cmp(&right.1)).map(|(axis, _)| axis);
+            if let Some(axis) = splitter {
+                let mut upper = current.clone();
+                upper[axis].0 = &middle[axis] + 1u8;
+                current[axis].1 = middle[axis].clone();
+                pending.push(upper);
+                pending.push(current);
+            } else if !evaluated {
+                // Failure to evaluate an original typed point is not proof
+                // that the point was unreachable or that the clause held.
+                return None;
+            }
+        }
     }
-    complete.then_some(None)
+    Some(None)
 }
 
 struct Recipe<'a> {
