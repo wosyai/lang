@@ -1,12 +1,12 @@
 {
   "version": 1,
-  "dev3_commit": "169efd84b5303675fc7a47ad229195b4ffaf18b9",
+  "dev3_commit": "1cdb997c5ebfa74049b260376d039bcf9c38bc61",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "97573f0cacd03a1a50b20635897fe9ede97adce39a93f2465ddfeb673fe24202",
+  "patch_sha256": "b8550767a5d7afded94d72ed1d2a069cd3ccc793d9d3e0283c23d65c7f11073e",
   "files": [
     {
       "path": ".cargo/config.toml",
-      "base": "dev3",
+      "base": "dev6",
       "base_sha256": "a8964a8a7ba46141509e5ad593d0f1f3286284c1033635b5ec2fdaab301ebe5f",
       "sha256": "a8964a8a7ba46141509e5ad593d0f1f3286284c1033635b5ec2fdaab301ebe5f"
     },
@@ -827,6 +827,12 @@
       "sha256": "ee90ff1122912c8cfb84c42dc3037e4bd52f4e3a07d170ac377cc20dc750c49d"
     },
     {
+      "path": "crates/wosy-compiler/src/scalar/checker_flow/ordinary_scalar_arithmetic.rs",
+      "base": "dev3",
+      "base_sha256": "fabcb75d80f518e501dd6063e08d0b633d8e9ed78a01a70927b2b2a9af4eeaf9",
+      "sha256": "fabcb75d80f518e501dd6063e08d0b633d8e9ed78a01a70927b2b2a9af4eeaf9"
+    },
+    {
       "path": "crates/wosy-compiler/src/scalar/checker_flow/projected_f32.rs",
       "base": "dev3",
       "base_sha256": "2a762b55697b13b255abb0ac4decbdbcee71249789edfbf5a9be74dec3cc2e74",
@@ -835,8 +841,8 @@
     {
       "path": "crates/wosy-compiler/src/scalar/checker_flow/projected_history_cursor.rs",
       "base": "dev3",
-      "base_sha256": "e52aa6015498d5a4055cfce7bf16b30f29284bb3c7e4101833288594d3815316",
-      "sha256": "e52aa6015498d5a4055cfce7bf16b30f29284bb3c7e4101833288594d3815316"
+      "base_sha256": "c1400a157b67c0f2b39437cebe7d5c7225a5adc6611825d393cf11b4c3b34550",
+      "sha256": "c1400a157b67c0f2b39437cebe7d5c7225a5adc6611825d393cf11b4c3b34550"
     },
     {
       "path": "crates/wosy-compiler/src/scalar/checker_flow/storage_delta.rs",
@@ -847,8 +853,8 @@
     {
       "path": "crates/wosy-compiler/src/scalar/checker_flow.rs",
       "base": "dev3",
-      "base_sha256": "116bdd3357ce9c2b240651765cc9afed819392f7915357f1f435652c2ee3d09b",
-      "sha256": "b209fb1f00a8c300514a738147e3bd4b4f8d57a56ae50a9ec68aa7022d47f031"
+      "base_sha256": "eae2529f087e3867e4913c1e187b558ed8d20e2a2ac2be8628724732049a5537",
+      "sha256": "67f3edab49dc66b0dcc436c12af3113816e36b163e4d8c909ac592106bb49b04"
     },
     {
       "path": "crates/wosy-compiler/src/scalar/checker_project/array_quantifier.rs",
@@ -907,8 +913,8 @@
     {
       "path": "crates/wosy-compiler/src/scalar/checker_project/qualified_demand.rs",
       "base": "dev3",
-      "base_sha256": "42056adc161e61223eac092c254bf4e6635ad282ee38196f6ae6d481208f0bd4",
-      "sha256": "f03990969ff01c0132df9a15f14653313cc3698d617c8b945bd86cd2b05f2da9"
+      "base_sha256": "8b9900b4848761dfaacbb2d4c6e15fa18fe8d198a60b7218072f3d2ae3c12f20",
+      "sha256": "cce5bea7d2a2a1f9698d82f030d413de5b5daa287bad34a1f00a352f7cf06a24"
     },
     {
       "path": "crates/wosy-compiler/src/scalar/checker_project/range_envelopes.rs",
@@ -961,8 +967,8 @@
     {
       "path": "crates/wosy-compiler/src/scalar/checker_project.rs",
       "base": "dev3",
-      "base_sha256": "f78d44cdd69382cb558e4ef066d4a10d09185ee332fb739266ae08b333101844",
-      "sha256": "be7f710346aa300033e28dd2f250d52cc013b74e44b2d02eb2b5e1b8ce624d57"
+      "base_sha256": "c43e91f55017d23588929cd3dcb6fb381a8de9152e4d3101b05031520b71cc97",
+      "sha256": "22f6dafba253bbf73dd1e9761bc7440a7dc7494c8a7cefdcf9ca8da07ad61d0c"
     },
     {
       "path": "crates/wosy-compiler/src/scalar/comptime/direct/exported.rs",
@@ -1243,8 +1249,8 @@
     {
       "path": "crates/wosy-compiler/src/scalar/reference.rs",
       "base": "dev3",
-      "base_sha256": "cfb869a3bdef72c9a4ac5b44c8d71a04dd1cc14f71ca709834708fb8eea76ceb",
-      "sha256": "8abbe58b153a7907c72f19d8692e7ec7812816a847fa35c6dc12801bc6f26a0f"
+      "base_sha256": "a141cb1aedcefb9fba09de901b77f98085ed72a2ac6bfb2470bdf74f9296d837",
+      "sha256": "5cebbc99d0c110f5c5ff1246e68299dff88539d56dd34cc1923c2b74127d5e6d"
     },
     {
       "path": "crates/wosy-compiler/src/scalar/resolution.rs",
