@@ -665,6 +665,19 @@ pub(super) enum TailConditionalTyping<'a> {
 }
 
 impl TailConditionalTyping<'_> {
+    fn expect_type(
+        self,
+        expected: &ScalarType,
+        actual: &ScalarType,
+        span: ByteSpan,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        match self {
+            Self::Program(program) => expect_type(program, expected, actual, span, diagnostics),
+            Self::Module { module, .. } => expect_module_type(module, expected, actual, span, diagnostics),
+        }
+    }
+
     pub(super) fn binding_primary_type(
         self,
         binding: &ScalarBinding,
@@ -3622,6 +3635,9 @@ pub(super) fn tail_match_types(
         |block, scope, names, diagnostics| conditional_arm_types(block, expected,
             scope, names, folded_names, typing, diagnostics, unsafe_context, overloads, inference));
     actual.resize(expected.len(), ScalarType::Error);
+    for (expected, actual) in expected.iter().zip(&actual) {
+        typing.expect_type(&expected.ty, actual, *span, diagnostics);
+    }
     if let Some(first) = actual.first() {
         inference.record_expression_type(expression, first, true);
     }
@@ -7497,12 +7513,9 @@ pub(super) fn validate(
                                 &scope.names, &scope.folded_names, typing, &mut diagnostics,
                                 function.body.unsafe_context, overloads, inference);
                         } else if let Some(expression) = function.body.tail_match() {
-                            let actual = tail_match_types(expression, &outputs.outputs, &scope.types,
+                            tail_match_types(expression, &outputs.outputs, &scope.types,
                                 &scope.names, &scope.folded_names, typing, &mut diagnostics,
                                 unsafe_context, overloads, inference);
-                            for (expected, actual) in outputs.outputs.iter().zip(&actual) {
-                                expect_type(program, &expected.ty, actual, expression_span(expression), &mut diagnostics);
-                            }
                         } else if function.body.final_output_values.len() == 1
                             && matches!(
                                 function

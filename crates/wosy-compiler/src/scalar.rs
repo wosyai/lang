@@ -3049,12 +3049,9 @@ fn typecheck_scalar_project_with_occurrences(
                                     &visible_names, &folded_names, typing, &mut diagnostics,
                                     function.body.unsafe_context, &overloads, &mut inference);
                             } else if let Some(expression) = function.body.tail_match() {
-                                let actual = typecheck::tail_match_types(expression, &outputs.outputs, &scope,
+                                typecheck::tail_match_types(expression, &outputs.outputs, &scope,
                                     &visible_names, &folded_names, typing, &mut diagnostics,
                                     unsafe_context, &overloads, &mut inference);
-                                for (expected, actual) in outputs.outputs.iter().zip(&actual) {
-                                    expect_module_type(module, &expected.ty, actual, expression_span(expression), &mut diagnostics);
-                                }
                             } else if function.body.final_output_values.len() == 1
                                 && matches!(
                                     function
