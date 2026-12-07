@@ -162,7 +162,7 @@ index 0000000..035cfc9
 +    }
 +}
 diff --git a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
-index 8d3e53e..3a62bb9 100644
+index 8d3e53e..018bd56 100644
 --- a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
 +++ b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
 @@ -12,15 +12,25 @@ pub struct ExecutedOrdinaryGeneration {
@@ -245,7 +245,7 @@ index 8d3e53e..3a62bb9 100644
      }
 
      pub fn builder_elapsed(&self) -> Duration { self.builder_elapsed }
-@@ -80,6 +123,89 @@ impl ExecutedOrdinaryGeneration {
+@@ -80,6 +123,90 @@ impl ExecutedOrdinaryGeneration {
      }
  }
 
@@ -272,7 +272,8 @@ index 8d3e53e..3a62bb9 100644
 +    /// dependency ownership before choosing the signed input. No builder
 +    /// command runs here and the roster publication remains atomic.
 +    #[cfg(feature = "trusted-openssl3-verifier")]
-+    pub(crate) fn accept_signed(
++    #[doc(hidden)]
++    pub fn accept_signed(
 +        mut stage: StagedArtifactGeneration, name: &str, mut inputs: PendingBuilderInputs,
 +        source: AcknowledgedSourceGeneration,
 +        roster: &crate::declared_artifact_delivery::VerifiedDeclaredArtifacts,
@@ -335,7 +336,7 @@ index 8d3e53e..3a62bb9 100644
  /// Exact rooted no-comptime compiler projection. It is not evidence that
  /// a particular LLVM partition was produced until comparison or readback.
  pub struct OrdinaryCompilerCut {
-@@ -151,6 +277,22 @@ impl VerifiedCompilerPartition {
+@@ -151,6 +278,22 @@ impl VerifiedCompilerPartition {
          Self { source, profile: profile.to_owned(), digest, key, retained: None }
      }
 
@@ -831,10 +832,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..1296229
+index 0000000..a70e45b
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,847 @@
+@@ -0,0 +1,916 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -940,7 +941,8 @@ index 0000000..1296229
 +/// Variant-specific signed selection, holding the verified bytes rather
 +/// than reopening a filename at execution. The caller's already selected
 +/// Run plan owns runner, arguments and mounts; none can select another blob.
-+pub(crate) struct SelectedLockedArtifact {
++#[doc(hidden)]
++pub struct SelectedLockedArtifact {
 +    pub(super) variant: super::ArtifactKey,
 +    pub(super) image: super::objects::ImmutableArtifactImage,
 +}
@@ -960,6 +962,74 @@ index 0000000..1296229
 +        let output = stage.install_verified_output(file, &observation)?;
 +        stage.record_captured_cache_receipt(expected.digest(), &output)?;
 +        Ok(Some((output, observation)))
++    }
++}
++
++/// Authority and independently observed compiler/tool inputs for the
++/// optional signed lookup on this consumer Build. This never chooses
++/// dependency builder commands or permits a candidate to supply a key.
++#[doc(hidden)]
++pub struct PreparedSignedCatalogue {
++    slots: BTreeMap<String, (wosy_protocol::LockedArtifactCatalogueRequest, LockedArtifactAuthority, ArtifactRoots, ArtifactCodegen)>,
++    cas: super::objects::ArtifactObjects,
++}
++
++impl PreparedSignedCatalogue {
++    pub fn prepare(
++        project: &Path,
++        variants: Vec<(String, wosy_protocol::LockedArtifactOwner, crate::declared_artifact_delivery::ObservedNamedArtifactInputs)>,
++    ) -> Result<Option<Self>> {
++        if variants.is_empty() { return Ok(None); }
++        let path = project.join(".wosy/cas/artifacts");
++        let cas = match super::objects::ArtifactObjects::open(&path) {
++            Ok(cas) => cas,
++            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
++            Err(error) => return Err(error.into()),
++        };
++        let locked = observe_locked_git_roster(project, variants.iter().map(|(_, owner, _)| owner.namespace.as_str()))?;
++        let mut slots = BTreeMap::new();
++        for (name, owner, observed) in &variants {
++            let Some((git, manifest)) = locked.get(owner.namespace.as_str()) else { continue; };
++            if git.locked() != &owner.locked {
++                return Err("signed artifact owner differs from the consumer's exact locked package".into());
++            }
++            let Some(authority) = LockedArtifactAuthority::from_observed_manifest(git.revision(), manifest.clone())? else { continue; };
++            let Some(codegen) = observed.codegen_with_observed_entry() else { continue; };
++            let key = super::ArtifactKey::from_selected_inputs(&observed.roots, &codegen)?;
++            let request = wosy_protocol::LockedArtifactCatalogueRequest {
++                namespace: owner.namespace.clone(), locked: owner.locked.clone(),
++                artifact_key: wosy_protocol::NodeId(*key.digest().as_bytes()),
++                locked_revision: authority.revision.clone(),
++                signing_keys: authority.keys.keys().cloned().collect(),
++            };
++            if slots.insert(name.clone(), (request, authority, observed.roots.clone(), codegen)).is_some() {
++                return Err("duplicate compiler-selected signed variant".into());
++            }
++        }
++        Ok((!slots.is_empty()).then_some(Self { slots, cas }))
++    }
++
++    pub fn requests(&self) -> Vec<(String, wosy_protocol::LockedArtifactCatalogueRequest)> {
++        self.slots.iter().map(|(name, (request, ..))| (name.clone(), request.clone())).collect()
++    }
++
++    pub fn select(
++        self, catalogued: Vec<(String, Vec<wosy_protocol::ArtifactCatalogueOffer>)>,
++    ) -> Result<BTreeMap<String, SelectedLockedArtifact>> {
++        if !catalogued.iter().map(|(name, _)| name).eq(self.slots.keys()) {
++            return Err("signed metadata did not cover the exact demanded roster".into());
++        }
++        let mut result = BTreeMap::new();
++        for (name, offers) in catalogued {
++            let (_, authority, roots, codegen) = &self.slots[&name];
++            for offer in offers {
++                if let Some(candidate) = select_retained_offer_under_authority(authority, roots, codegen, &offer, &self.cas)? {
++                    result.insert(name, candidate);
++                    break;
++                }
++            }
++        }
++        Ok(result)
 +    }
 +}
 +
@@ -1683,9 +1753,18 @@ index 0000000..1296229
 +
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse.rs b/crates/wosy-cli/src/artifact_reuse.rs
-index a4d17d6..86256f9 100644
+index a4d17d6..d2894c3 100644
 --- a/crates/wosy-cli/src/artifact_reuse.rs
 +++ b/crates/wosy-cli/src/artifact_reuse.rs
+@@ -6,7 +6,7 @@ use wosy_project::BuilderConfig;
+
+ /// Root identities from the selected Build projection. These must be taken
+ /// from the same acknowledged snapshot and artifact variant.
+-#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
++#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+ #[serde(deny_unknown_fields)]
+ pub struct ArtifactRoots {
+     pub package_source: String,
 @@ -22,6 +22,12 @@ pub struct ArtifactRoots {
  pub struct ArtifactCodegen {
      pub target: String,
@@ -1786,7 +1865,7 @@ index a4d17d6..86256f9 100644
      }
 
      #[test]
-@@ -176,3 +197,15 @@ mod tests {
+@@ -176,3 +197,16 @@ mod tests {
          assert_eq!(ArtifactKey::from_selected_inputs(&roots, &codegen).unwrap().digest(), &old);
      }
  }
@@ -1801,7 +1880,8 @@ index a4d17d6..86256f9 100644
 +mod signer;
 +
 +#[cfg(all(target_os = "linux", feature = "trusted-openssl3-verifier"))]
-+pub(crate) use signer::SelectedLockedArtifact;
++#[doc(hidden)]
++pub use signer::{PreparedSignedCatalogue, SelectedLockedArtifact};
 diff --git a/crates/wosy-cli/src/authored_cst_wire.rs b/crates/wosy-cli/src/authored_cst_wire.rs
 new file mode 100644
 index 0000000..cf97800
@@ -5202,10 +5282,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..f5d2b95
+index 0000000..85c287a
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1581 @@
+@@ -0,0 +1,1585 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -6494,7 +6574,11 @@ index 0000000..f5d2b95
 +                    DemandedArtifactDelivery::Selected(compiler) => {
 +                        transferred.borrow_mut().push(compiler.variants().iter().filter_map(|(key, body)|
 +                            body.llvm.as_ref().map(|_| key.clone())).collect::<Vec<_>>());
-+                        let plan = super::retained_builder_client::DeclaredBuildPlan { source, compiler, builders: planned.unwrap() };
++                        let plan = super::retained_builder_client::DeclaredBuildPlan {
++                            source, compiler, builders: planned.unwrap(),
++                            #[cfg(feature = "trusted-openssl3-verifier")]
++                            signed: std::collections::BTreeMap::new(),
++                        };
 +                        crate::ordinary_incremental::complete_declared_plan(&root, state, "dev", roster, plan)
 +                    }
 +                    DemandedArtifactDelivery::NoBodiesRequested => {
@@ -8398,7 +8482,7 @@ index 17d97ab..2426405 100644
      }
  }
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..1541d63 100644
+index df9c9fd..90427f2 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
 @@ -1,4 +1,4 @@
@@ -8611,7 +8695,7 @@ index df9c9fd..1541d63 100644
              eprintln!("incremental Build reused acknowledged authored CST for {restored} files in {target}");
          }
          Ok(partition)
-@@ -157,6 +222,316 @@ pub(super) fn build(
+@@ -157,6 +222,326 @@ pub(super) fn build(
      Ok(())
  }
 
@@ -8886,6 +8970,8 @@ index df9c9fd..1541d63 100644
 +        entries.insert(name.as_str(), (entry, local_cache_key));
 +    }
 +    let mut outputs = BTreeMap::new();
++    #[cfg(feature = "trusted-openssl3-verifier")]
++    let mut signed = plan.signed;
 +    let store = generation_dir.parent().ok_or("staged artifact roster has no parent")?;
 +    let names = plan.builders.keys().cloned().collect();
 +    let target = &plan.source.selection().target;
@@ -8900,6 +8986,14 @@ index df9c9fd..1541d63 100644
 +        let mut stage = StagedArtifactGeneration::create(&destination).map_err(|e| e.to_string())?;
 +        builder.manifest.executable = stage.output_dir().join("main");
 +        let (entry, local_cache_key) = entries[name.as_str()];
++        #[cfg(feature = "trusted-openssl3-verifier")]
++        if let Some(candidate) = signed.remove(name) {
++            let selected = wosy_cli::artifact_inputs::SelectedDeclaredOutput::accept_signed(
++                stage, name, builder, plan.source.clone(), &plan.compiler, &config, candidate,
++            )?.ok_or("verified signed artifact no longer matches its Build variant")?;
++            outputs.insert(name.clone(), selected);
++            continue;
++        }
 +        if let (Some(entry), Some(key)) = (entry, local_cache_key) {
 +            if let Some((_, prior)) = wosy_project::StagedArtifactRoster::open_variant_for_build(
 +                store, target, profile, name, &names,
@@ -8928,7 +9022,7 @@ index df9c9fd..1541d63 100644
  struct SelectedOrdinarySource {
      state: SqliteSourceState,
      acknowledged: AcknowledgedSourceGeneration,
-@@ -382,7 +757,7 @@ fn publish_generation(
+@@ -382,7 +767,7 @@ fn publish_generation(
          return if warm && !selected_comptime { Ok(false) }
              else { Err("workspace changed before incremental build".into()) };
      }
@@ -8937,7 +9031,7 @@ index df9c9fd..1541d63 100644
          eprintln!("incremental build reused compiler LLVM for {}", selected.acknowledged.selection().root.hex());
      }
      let verified = if selected_comptime {
-@@ -399,7 +774,7 @@ fn publish_generation(
+@@ -399,7 +784,7 @@ fn publish_generation(
      {
          return Err("workspace changed during incremental build".into());
      }
@@ -8946,7 +9040,7 @@ index df9c9fd..1541d63 100644
          eprintln!("incremental build {} compiler LLVM after {} current comptime (LLVM {} us; evaluator tools {} us; final builder {} us)",
              if partition.reused() { "reused" } else { "compiled" },
              if partition.evaluator_reused() { "reusing" } else { "executing" }, partition.llvm_elapsed().as_micros(),
-@@ -456,9 +831,11 @@ fn selected_source(
+@@ -456,9 +841,11 @@ fn selected_source(
              store.close().await?;
              cut = observed?;
          }
@@ -9411,10 +9505,10 @@ index 0000000..1dc8500
 +}
 diff --git a/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
-index 0000000..f521bdb
+index 0000000..2dfc8fe
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_builder_client.rs
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,370 @@
 +use std::{fs::File, future::Future, path::PathBuf, time::Duration};
 +use tokio::io::{AsyncRead, AsyncWrite};
 +use wosy_cli::source_state::{
@@ -9667,7 +9761,10 @@ index 0000000..f521bdb
 +    lifetime: Duration,
 +    sequence: u64,
 +    max_bytes: usize,
-+    demand: impl FnOnce(&super::declared_artifact_delivery::DeclaredArtifactSummary)
++    catalogue: impl FnOnce(&super::declared_artifact_delivery::DeclaredArtifactSummary)
++        -> Result<Vec<(String, wosy_protocol::LockedArtifactCatalogueRequest)>>,
++    demand: impl FnOnce(&super::declared_artifact_delivery::DeclaredArtifactSummary,
++        Vec<(String, Vec<wosy_protocol::ArtifactCatalogueOffer>)>)
 +        -> Result<super::declared_artifact_delivery::ArtifactBodyRequest>,
 +) -> Result<super::declared_artifact_delivery::DemandedArtifactDelivery> {
 +    tokio::time::timeout(lifetime, async {
@@ -9677,8 +9774,8 @@ index 0000000..f521bdb
 +        owner.seek(SeekFrom::Start(0))?;
 +        let root = selected.root;
 +        let mut stream = activate(owner, selected, profile, lifetime, sequence, BuildCommand::DeclaredInputs { max_bytes }).await?;
-+        super::declared_artifact_delivery::read_with_body_demand(
-+            &mut stream, root, profile, sequence, image, max_bytes, demand,
++        super::declared_artifact_delivery::read_with_catalogue_and_body_demand(
++            &mut stream, root, profile, sequence, image, max_bytes, catalogue, demand,
 +        ).await
 +    }).await?
 +}
@@ -9689,6 +9786,8 @@ index 0000000..f521bdb
 +    pub(crate) source: wosy_cli::source_state::AcknowledgedSourceGeneration,
 +    pub(crate) compiler: super::declared_artifact_delivery::VerifiedDeclaredArtifacts,
 +    pub(crate) builders: std::collections::BTreeMap<String, wosy_cli::artifact_inputs::PendingBuilderInputs>,
++    #[cfg(feature = "trusted-openssl3-verifier")]
++    pub(crate) signed: std::collections::BTreeMap<String, wosy_cli::artifact_reuse::SelectedLockedArtifact>,
 +}
 +
 +pub(crate) async fn plan_declared(
@@ -9702,6 +9801,11 @@ index 0000000..f521bdb
 +    let (target_config, _, _, _) = config.artifact_profile(target, profile)?;
 +    let mut restored = false;
 +    let mut planned_builders = None;
++    let planned_demand = std::cell::RefCell::new(None);
++    #[cfg(feature = "trusted-openssl3-verifier")]
++    let signing = std::cell::RefCell::new(None::<wosy_cli::artifact_reuse::PreparedSignedCatalogue>);
++    #[cfg(feature = "trusted-openssl3-verifier")]
++    let mut signed = std::collections::BTreeMap::new();
 +    let compiler = loop {
 +        sequence += 1;
 +        match select_declared_inputs(owner.try_clone()?, source.selection().clone(), profile,
@@ -9719,8 +9823,44 @@ index 0000000..f521bdb
 +                        root, profile, output, &source, &builders, summary,
 +                    )?
 +                };
++                #[cfg(feature = "trusted-openssl3-verifier")]
++                let queries = {
++                    let mut remote = Vec::new();
++                    if let ArtifactBodyRequest::Build(needed) = &demand {
++                        for (name, variant) in summary.selected_variants() {
++                            let Some(owner) = &variant.dependency_owner else { continue; };
++                            if !needed.iter().any(|want| want == name) { continue; }
++                            if let Some(observed) = summary.observed_no_comptime_named_inputs(
++                                name, &source, &config, &builders[name],
++                            )? {
++                                remote.push((name.to_owned(), owner.clone(), observed));
++                            }
++                        }
++                    }
++                    let plan = wosy_cli::artifact_reuse::PreparedSignedCatalogue::prepare(root, remote)?;
++                    let queries = plan.as_ref().map(|plan| plan.requests()).unwrap_or_default();
++                    *signing.borrow_mut() = plan;
++                    queries
++                };
++                #[cfg(not(feature = "trusted-openssl3-verifier"))]
++                let queries = Vec::new();
 +                planned_builders = Some(builders);
-+                Ok(demand)
++                *planned_demand.borrow_mut() = Some(demand);
++                Ok(queries)
++            }, |_summary, offers| {
++                let plan = planned_demand.borrow_mut().take().ok_or("artifact roster was not independently prepared")?;
++                #[cfg(feature = "trusted-openssl3-verifier")]
++                if let Some(catalogue) = signing.borrow_mut().take() {
++                    signed = catalogue.select(offers)?;
++                    return match plan {
++                        ArtifactBodyRequest::Build(needed) => Ok(ArtifactBodyRequest::Build(
++                            needed.into_iter().filter(|name| !signed.contains_key(name)).collect(),
++                        )),
++                        ArtifactBodyRequest::KeepCurrent => Err("unchanged roster requested a signed alternative".into()),
++                    };
++                }
++                if !offers.is_empty() { return Err("unexpected signed artifact metadata".into()); }
++                Ok(plan)
 +            }).await? {
 +            DemandedArtifactDelivery::Selected(roster) => break roster,
 +            DemandedArtifactDelivery::NoBodiesRequested => return Ok(None),
@@ -9734,7 +9874,10 @@ index 0000000..f521bdb
 +        }
 +    };
 +    let builders = planned_builders.ok_or("compiler returned an artifact body without a selected plan")?;
-+    Ok(Some(DeclaredBuildPlan { source, compiler, builders }))
++    Ok(Some(DeclaredBuildPlan { source, compiler, builders,
++        #[cfg(feature = "trusted-openssl3-verifier")]
++        signed,
++    }))
 +}
 diff --git a/crates/wosy-cli/src/retained_daemon_client.rs b/crates/wosy-cli/src/retained_daemon_client.rs
 new file mode 100644
