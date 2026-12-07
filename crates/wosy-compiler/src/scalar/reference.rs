@@ -16335,11 +16335,6 @@ fn exact_joined_reader_tree<'a>(
             } => {
                 pending.push((ReaderTree::Expression(operand.as_ref(), child(OccurrenceEdge::UnaryOperand)?), scope));
             }
-            ScalarExpression::Block(block) => {
-                let OccurrenceNode::Block(ordinal) =
-                    *structure.edges.get(&(parent, OccurrenceEdge::BlockBody))? else { return None };
-                pending.push((ReaderTree::Block(block, ordinal, ty), scope));
-            }
             ScalarExpression::If { condition, then_branch, else_branch, .. } => {
                 let condition_node = child(OccurrenceEdge::Condition)?;
                 if structure.checked_types.expressions.get(&condition_node) != Some(&ScalarType::Bool) {
