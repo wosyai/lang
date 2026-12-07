@@ -15,7 +15,9 @@ Cold paths still use the same evaluator; other Check states are not covered
 by this codec until their evaluator supplies typed identities and receipts.
 
 Run `run_packaged.sh DEV3_GIT_DIR SHARED_CARGO_TARGET STAGING_PARENT`. In the
-development environment set `WOSY_BUILD_SLOT` to the Linux build wrapper;
+development environment set `WOSY_BUILD_SLOT` to the Linux build wrapper
+and make the installed Clang available on the parent command's `PATH`
+for the real configured Build/Run fixture;
 only compile/link sections acquire it. The tests exercise installed
 custody and stdout/stderr/exit parity, malformed input, mixed warm/cold
 query work across fresh processes, and build/run independence. Test-only

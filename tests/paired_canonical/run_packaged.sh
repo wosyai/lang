@@ -4,6 +4,10 @@
 # or game source is edited. Run with shared Cargo output on the same filesystem.
 set -euo pipefail
 if [[ $# != 3 ]]; then echo 'usage: run_packaged.sh DEV3_GIT_DIR SHARED_CARGO_TARGET STAGING_PARENT' >&2; exit 64; fi
+if ! command -v clang >/dev/null; then
+  echo 'The public Build/Run fixture requires clang on PATH before staging the paired CLI.' >&2
+  exit 69
+fi
 scripts=$(cd "$(dirname "$0")" && pwd)
 dev6=$(cd "$scripts/../.." && pwd)
 dev3=$(cd "$1" && pwd)

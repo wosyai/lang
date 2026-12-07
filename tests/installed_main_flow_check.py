@@ -340,3 +340,4 @@ if __name__ == "__main__":
         proof_reuse(sys.argv[1], sys.argv[2])
     malformed_parity(sys.argv[1], sys.argv[2])
     standard_command_parity(sys.argv[1], sys.argv[2])
+    print("installed Check custody, diagnostic parity and requested public lifecycle tests passed")
