@@ -214,3 +214,39 @@ with tempfile.TemporaryDirectory(prefix="dev3-pruned-module-") as path:
                         generated.unlink()
                     count += 1
 print(f"{count} exact pruned import / dormant module checks passed")
+
+
+# Qualified float helpers are authenticated by their declaration and their
+# storage-free body. The initializer is neither inferred nor speculatively run.
+qualified_float = float_reflection.replace(
+    "    f64(f64) mirror = fn(value) { -value };", ""
+).replace("mirror(left)", "n.mirror(left)")
+with tempfile.TemporaryDirectory(prefix="dev3-pruned-float-provider-") as path:
+    root = Path(path)
+    src = root / "src"
+    src.mkdir()
+    import_decl = 'n = namespace app "aux.w";'
+    stop = f'core.narrow(false, {report(194, "FIRST-PRUNE")});'
+    provider = f"core.require(false, {report(196, 'IMPORT-ACTION')});"
+    (src / "aux.w").write_text(f"%%start\nf64(f64) mirror = fn(value) {{ -value }};\n{provider}\n%%end")
+    count = 0
+    for target in ("native", "wasm-wasip1"):
+        (root / "wosy.toml").write_text(manifest.format(output=target))
+        for clauses, startup in (
+            ((import_decl, qualified_float), [(196, b"IMPORT-ACTION")]),
+            ((import_decl, qualified_float, stop), [(196, b"IMPORT-ACTION"), (194, b"FIRST-PRUNE")]),
+            ((stop, import_decl, qualified_float), [(194, b"FIRST-PRUNE")]),
+        ):
+            (src / "main.w").write_text("%%start\n" + "\n".join(clauses) + "\n%%end")
+            for scope in ((), ("--main-flow-only",), ("--declared-package",), ("--dependencies",)):
+                for quota, limit in (((), 1), (("--max-errors", "2"), 2), (("--all-errors",), None)):
+                    selected = (startup if scope == ("--main-flow-only",) else startup + [(195, b"FLOAT")])[:limit]
+                    checked = subprocess.run([cli, "check", *scope, *quota], cwd=root,
+                                             capture_output=True, timeout=20)
+                    inv = (checked.returncode, checked.stdout, checked.stderr)
+                    assert inv == (selected[0][0], b"", b"".join(label for _, label in selected)), (
+                        target, scope, quota, clauses, inv, selected
+                    )
+                    assert not list((root / ".wosy/outputs/check").glob("*.json"))
+                    count += 1
+print(f"{count} exact qualified pruned float helper checks passed")

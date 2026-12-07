@@ -16837,10 +16837,10 @@ fn pruned_startup_independent_frame(
         || closed_independent_boolean_unit(body) || closed_conditional_scalar_unit(body)
         || closed_scoped_contextual_boolean_frame(body) || closed_scoped_contextual_integer_counter(body)
         || closed_independent_integer_graph(project, calls, root, body, &mut 0).is_some()
-        // The existing float-pair planner authenticates storage-free unary
-        // helpers. A pruned namespace does not authorize another namespace.
-        || (body.structure.checker_direct_targets.values().all(|&(namespace, _)| namespace == root.0)
-            && finite_float_pairs::Plan::new(project, calls, body).is_some())
+        // This planner admits only declaration-identified unary helpers
+        // whose entire body returns a formal or its negation. No namespace
+        // snapshot is needed, including for a qualified helper.
+        || finite_float_pairs::Plan::new(project, calls, body).is_some()
         || {
             // A finite Unit call graph can be entered without any namespace
             // snapshot only if every transitive frame is local and storage-free.
