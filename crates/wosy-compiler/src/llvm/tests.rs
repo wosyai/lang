@@ -10305,11 +10305,21 @@ u8(Pick) owned = fn(which) {
     buffer, index = match (which) { before { [7,8], 0 } after { [3,9], 1 } };
     buffer[index]
 };
+(u8,f64)(u8) pair = fn(value) { value, 2.5 };
+u8(Pick) forward = fn(which) {
+    first, second, third = match (which) { before { pair(4) } after { pair(9) } }, 2;
+    if (first == 9 && second == 2.5 && third == 2) { 1 } else { 0 }
+};
+u8(Pick) infer = fn(which) {
+    first, second = match (which) { before { 4, 1.25 } after { 9, 2.5 } };
+    if (first == 9 && second == 2.5) { 1 } else { 0 }
+};
 Pick global_choice = Pick::after;
 u8 global_count = 2;
 f64 global_factor = 1.5;
 global_count, global_factor = match (global_choice) { before { 4, 1.25 } after { 9, 2.5 } };
-if (global_count != 9 || global_factor != 2.5 || collect(global_choice) != 12 || owned(Pick::after) != 9) { core.system_panic(); };
+if (global_count != 9 || global_factor != 2.5 || collect(global_choice) != 12 || owned(Pick::after) != 9
+    || forward(Pick::after) != 1 || infer(Pick::after) != 1) { core.system_panic(); };
 %%end";
     let parsed = crate::parse_source(source.clone(), text.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
