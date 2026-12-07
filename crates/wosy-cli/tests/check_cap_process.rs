@@ -7541,7 +7541,7 @@ fn independent_derived_import_arguments_keep_the_sources_of_both_derived_values(
             let repeated_app = correlated.replace("            selected",
                 "            i16 same = depmod.coincident(selected,selected,selected);\n            same")
                 .replace("out == core.old(x) + 1", "out >= 4");
-            let repeated_provider = provider.replace("if (b > 0)", "if (b > 1)").replace("%%end", r#"
+            let repeated_provider = provider.replace("b > 0", "b > 1").replace("%%end", r#"
                 i16(i16,i16,i16) coincident = fn(a,b,c) {
                     if (a == 3) { if (b == 3) { 7 } else { c } } else { c }
                 };
