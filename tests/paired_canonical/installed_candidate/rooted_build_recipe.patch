@@ -3353,10 +3353,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..0953fe7
+index 0000000..3e2710c
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,931 @@
+@@ -0,0 +1,947 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -4251,6 +4251,22 @@ index 0000000..0953fe7
 +            assert_eq!(changed_builder["main"], restored["main"]);
 +            assert_ne!(changed_builder["secondary"].variant.selected_codegen, restored["secondary"].variant.selected_codegen);
 +            assert_eq!(changed_builder["secondary"].llvm, restored["secondary"].llvm);
++            let current = state.capture_acknowledged_source("app").unwrap().unwrap();
++            assert_eq!(current.selection().root, builder_selection.root);
++            let outputs = root.join(".wosy/artifacts/app/dev");
++            let timeout = std::time::Duration::from_secs(20);
++            let mut digests: std::collections::BTreeMap<_, _> = changed_builder.iter()
++                .map(|(key, input)| (key.clone(), input.variant.llvm_digest)).collect();
++            let builders = state.prepare_retained_named_inputs(&current, "dev", &digests, &outputs, timeout)
++                .unwrap().unwrap();
++            assert_eq!(builders["main"].builder.toolchain_identity, "fixture-no-external-builder");
++            assert_eq!(builders["secondary"].builder.toolchain_identity, "other-builder");
++            assert_eq!(builders["secondary"].manifest.executable, outputs.join("secondary/main"));
++            assert_eq!(builders["secondary"].manifest.identity.llvm_input_identity,
++                blake3::hash(&changed_builder["secondary"].llvm).to_hex().to_string());
++            assert!(!outputs.exists(), "planning a roster cannot reserve or publish artifacts");
++            digests.remove("secondary");
++            assert!(state.prepare_retained_named_inputs(&current, "dev", &digests, &outputs, timeout).is_err());
 +            if output == "wasm-wasip1" {
 +                // Codegen inputs are scoped to this precise variant, unlike
 +                // a builder-only change, which only moves the artifact key.
@@ -6522,10 +6538,10 @@ index 0000000..99d4d99
 +}
 diff --git a/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
-index 0000000..3456f7d
+index 0000000..97f6a54
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_builder_client.rs
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,290 @@
 +use std::{fs::File, future::Future, path::PathBuf, time::Duration};
 +use tokio::io::{AsyncRead, AsyncWrite};
 +use wosy_cli::source_state::{
@@ -6693,17 +6709,15 @@ index 0000000..3456f7d
 +    Ok(())
 +}
 +
-+/// The editor's source authority remains local. The retained owner is asked
-+/// for one canonical Build projection, never a comparison with a second
-+/// local lowering. Stages are still published by the ordinary Build caller.
-+pub(crate) async fn plan(
++/// The editor's source authority remains local. Both projection consumers
++/// acquire this exact captured cut through the same retained preparation.
++async fn prepare_source(
 +    state: &mut SqliteSourceState, root: &std::path::Path, target: &str, profile: &str,
-+    artifact_output: PathBuf,
-+) -> Result<AcknowledgedOrdinaryBuilderInputs> {
++    lifetime: Duration,
++) -> Result<(File, wosy_cli::source_state::AcknowledgedSourceGeneration, u64)> {
 +    use super::retained_authored_client::BuildAuthoredFiles;
 +    use wosy_cli::source_state::PendingBasePublication;
 +    use wosy_protocol::BuildSessionCommandId;
-+    let lifetime = Duration::from_secs(120);
 +    let owner = super::open_packaged_owner(super::PACKAGED_OWNER_BLAKE3.ok_or("Build requires installed companion")?)?;
 +    let mut sequence = 0u64;
 +    // An interrupted command may already own a durable pending generation.
@@ -6738,6 +6752,17 @@ index 0000000..3456f7d
 +    }
 +    let captured = state.capture_acknowledged_source(target)?.ok_or("retained Build has no acknowledged source")?;
 +    if captured.selection().root != stage.root { return Err("retained Build source changed after preparation".into()); }
++    Ok((owner, captured, sequence))
++}
++
++/// The owner supplies one canonical projection, never a comparison with a
++/// second local lowering. Stages are published by the ordinary caller.
++pub(crate) async fn plan(
++    state: &mut SqliteSourceState, root: &std::path::Path, target: &str, profile: &str,
++    artifact_output: PathBuf,
++) -> Result<AcknowledgedOrdinaryBuilderInputs> {
++    let lifetime = Duration::from_secs(120);
++    let (owner, captured, mut sequence) = prepare_source(state, root, target, profile, lifetime).await?;
 +    for retry in [false, true] {
 +        sequence += 1;
 +        let image = &owner;
@@ -6782,6 +6807,30 @@ index 0000000..3456f7d
 +        super::declared_artifact_delivery::check_selected_variants(&inputs, target_config, profile)?;
 +        Ok(inputs)
 +    }).await?
++}
++
++/// Authenticated delivery plus literal builder planning for every declared
++/// variant. No output has been produced or selected at this stage.
++pub(super) struct DeclaredBuildPlan {
++    pub(super) source: wosy_cli::source_state::AcknowledgedSourceGeneration,
++    pub(super) compiler: std::collections::BTreeMap<String, super::declared_artifact_delivery::ArtifactInput>,
++    pub(super) builders: std::collections::BTreeMap<String, wosy_cli::artifact_inputs::PendingBuilderInputs>,
++}
++
++pub(super) async fn plan_declared(
++    state: &mut SqliteSourceState, root: &std::path::Path, target: &str, profile: &str,
++    output: &std::path::Path, max_bytes: usize,
++) -> Result<DeclaredBuildPlan> {
++    let lifetime = Duration::from_secs(120);
++    let (owner, source, sequence) = prepare_source(state, root, target, profile, lifetime).await?;
++    let (config, _) = wosy_project::ProjectConfiguration::load_with_manifest(root)?;
++    let (target_config, _, _, _) = config.artifact_profile(target, profile)?;
++    let compiler = select_declared_inputs(owner, source.selection().clone(), profile, target_config,
++        lifetime, sequence + 1, max_bytes).await?;
++    let digests = compiler.iter().map(|(key, input)| (key.clone(), input.variant.llvm_digest)).collect();
++    let builders = state.prepare_retained_named_inputs(&source, profile, &digests, output, lifetime)?
++        .ok_or("live workspace changed during declared artifact selection")?;
++    Ok(DeclaredBuildPlan { source, compiler, builders })
 +}
 diff --git a/crates/wosy-cli/src/retained_daemon_client.rs b/crates/wosy-cli/src/retained_daemon_client.rs
 new file mode 100644
@@ -7044,7 +7093,7 @@ index 08efbcc..e2e5843 100644
          current.delta.nodes.retain(|id, _| closure.nodes.contains(id));
          Ok(Self { current, files, usage: closure.usage(), limits })
 diff --git a/crates/wosy-cli/src/source_state/diagnostic_report.rs b/crates/wosy-cli/src/source_state/diagnostic_report.rs
-index 07db628..861529d 100644
+index 07db628..721e407 100644
 --- a/crates/wosy-cli/src/source_state/diagnostic_report.rs
 +++ b/crates/wosy-cli/src/source_state/diagnostic_report.rs
 @@ -20,7 +20,7 @@ use wosy_protocol::{
@@ -7136,7 +7185,56 @@ index 07db628..861529d 100644
          #[cfg(target_os = "linux")]
          profile: projection.profile,
          #[cfg(all(target_os = "linux", feature = "native-diagnostics"))]
-@@ -1602,7 +1631,7 @@ main_artifact = "main"
+@@ -1240,6 +1269,48 @@ impl SqliteSourceState {
+             &selected.target, profile, artifact, config, observed.source, partition.to_owned(), output)?))
+     }
+
++    /// Rebind a complete compiler-selected roster to the same live authored
++    /// cut. This prepares literal builder inputs; it does not grant tool or
++    /// publication authority and never treats a receipt as a binary.
++    pub fn prepare_retained_named_inputs(
++        &mut self, source: &AcknowledgedSourceGeneration, profile: &str,
++        partitions: &BTreeMap<String, NodeId>, output: &Path, timeout: Duration,
++    ) -> Result<Option<BTreeMap<String, PendingBuilderInputs>>> {
++        let deadline = diagnostic_deadline(timeout)?;
++        let selected = source.selection();
++        let Ok(live) = self.capture_live(&selected.target, profile, deadline, usize::MAX, true)? else {
++            return Ok(None);
++        };
++        if live.captured.selection() != selected || live.captured.source.generation() != source.generation() {
++            return Ok(None);
++        }
++        let Some(observed) = live.builder else { return Ok(None); };
++        let (target, _, _, target_profile) = observed.configuration.artifact_profile(&selected.target, profile)?;
++        let declared = target.artifacts.iter().filter_map(|(key, artifact)| {
++            artifact.profiles.get(profile).map(|config| (key, artifact, config))
++        });
++        if !partitions.contains_key(&target_profile.main_artifact)
++            || !declared.clone().map(|(key, _, _)| key).eq(partitions.keys())
++        {
++            return Err("compiler partitions do not cover the exact live artifact roster".into());
++        }
++        let mut prepared = BTreeMap::new();
++        for (key, artifact, config) in declared {
++            let mut name = Path::new(key).components();
++            if !matches!(name.next(), Some(std::path::Component::Normal(value)) if value == std::ffi::OsStr::new(key))
++                || name.next().is_some()
++            {
++                return Err("artifact key does not name a single path component".into());
++            }
++            let inputs = pending_builder_inputs(&observed.configuration, observed.configuration_identity.clone(),
++                &selected.target, profile, artifact, config, observed.source.clone(),
++                blake3::Hash::from(partitions[key].0).to_hex().to_string(), &output.join(key))?;
++            prepared.insert(key.clone(), inputs);
++        }
++        require_diagnostic_time(deadline)?;
++        Ok(Some(prepared))
++    }
++
+     /// Reobserve exact ordinary inputs while the caller holds its artifact
+     /// writer reservation. This does not exclude non-participating editors.
+     pub fn revalidate_ordinary_build_inputs(
+@@ -1602,7 +1673,7 @@ main_artifact = "main"
          fs::write(&inputs.manifest.executable, b"storage-only fixture bytes").unwrap();
          (AcknowledgedOrdinaryBuilderInputs {
              source: captured.source, project: observed.project, paths, inputs,
