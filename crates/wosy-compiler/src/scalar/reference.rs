@@ -384,7 +384,14 @@ pub(crate) struct GuardedScalarAllocation {
     guards: Box<[GuardedScalarBranch]>,
     alias_accesses: Box<[usize]>,
     runtime_moves: Box<[GuardedRuntimeMove]>,
-    releases: Box<[(ReferenceBindingId, ByteSpan)]>,
+    releases: Box<[GuardedOwnerRelease]>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct GuardedOwnerRelease {
+    pub(crate) binding: ReferenceBindingId,
+    pub(crate) span: ByteSpan,
+    pub(crate) named_alias: Option<ByteSpan>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -398,7 +405,7 @@ impl GuardedScalarAllocation {
     pub(crate) fn binding(&self) -> &ReferenceBindingId { &self.binding }
     pub(crate) fn ty(&self) -> &ScalarType { &self.ty }
     pub(crate) fn runtime_moves(&self) -> &[GuardedRuntimeMove] { &self.runtime_moves }
-    pub(crate) fn releases(&self) -> &[(ReferenceBindingId, ByteSpan)] { &self.releases }
+    pub(crate) fn releases(&self) -> &[GuardedOwnerRelease] { &self.releases }
     pub(crate) fn runtime_returned(&self) -> bool { self.runtime_returned }
     pub(crate) fn runtime_literal_length(&self) -> Option<u64> { self.runtime_literal_length }
     #[cfg(test)]
@@ -22870,14 +22877,33 @@ fn seal_guarded_scalar_allocations(
         { return None; }
         moves_by_owner.entry(root).or_default().push(receipt.clone());
     }
-    let mut releases_by_owner = HashMap::<&ReferenceBindingId, Vec<(ReferenceBindingId, ByteSpan)>>::new();
+    let mut releases_by_owner = HashMap::<&ReferenceBindingId, Vec<GuardedOwnerRelease>>::new();
     for (point, binding) in &points.guarded_releases {
         let root = if bindings.contains_key(binding) { binding } else { installed_records.get(binding)?.0 };
         let release = cfg.points.get(point.0)?;
         let CfgPointKind::Release { target: ReleaseTarget::Checked { candidates, .. } } = &release.kind else { return None; };
         let [candidate] = candidates.as_slice() else { return None; };
         if &candidate.place.binding != binding || !candidate.place.projections.is_empty() { return None; }
-        releases_by_owner.entry(root).or_default().push((binding.clone(), release.source_span.range));
+        releases_by_owner.entry(root).or_default().push(GuardedOwnerRelease {
+            binding: binding.clone(), span: release.source_span.range, named_alias: None,
+        });
+    }
+    // The solved release, not the lexical name, determines the owner.
+    // Accept a named loan only for one exact, whole installed backing.
+    for release in &cfg.points {
+        let CfgPointKind::Release {
+            target: ReleaseTarget::Checked { address_point, candidates, .. },
+        } = &release.kind else { continue; };
+        if points.guarded_releases.contains_key(&release.id) { continue; }
+        let [candidate] = candidates.as_slice() else { continue; };
+        let binding = &candidate.place.binding;
+        let Some(&(root, _)) = installed_records.get(binding) else { continue; };
+        if !candidate.place.projections.is_empty() { continue; }
+        let address = cfg.initial_points.get(address_point.0)?;
+        let CfgPointKind::Read { binding: alias } = &address.kind else { continue; };
+        releases_by_owner.entry(root).or_default().push(GuardedOwnerRelease {
+            binding: binding.clone(), span: release.source_span.range, named_alias: Some(alias.declaration_span),
+        });
     }
     owners.into_iter().map(|(binding, mut guards, mut accesses)| {
         let declared = bindings.get(binding)?;

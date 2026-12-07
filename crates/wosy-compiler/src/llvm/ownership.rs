@@ -1180,7 +1180,7 @@ pub(super) struct GuardedScalarSites<'ctx> {
     aliases: HashMap<usize, usize>,
     runtime_moves: HashMap<(u32, u32), (usize, usize, usize)>,
     runtime_replacements: HashMap<usize, (usize, usize, usize)>,
-    releases: HashMap<(u32, u32), usize>,
+    releases: HashMap<(u32, u32), (usize, Option<ByteSpan>)>,
     active: Vec<Option<GuardedScalarOwner<'ctx>>>,
     lexical: Vec<usize>,
 }
@@ -1205,7 +1205,7 @@ impl<'ctx> GuardedScalarSites<'ctx> {
         }
         let live_sources = proofs.iter().flat_map(|proof|
             proof.runtime_moves().iter().map(|receipt| &receipt.source)
-                .chain(proof.releases().iter().map(|(binding, _)| binding))
+                .chain(proof.releases().iter().map(|release| &release.binding))
         ).map(|binding| {
             let span = binding.declaration_span;
             (span.start, span.end)
@@ -1234,10 +1234,10 @@ impl<'ctx> GuardedScalarSites<'ctx> {
             }
         }
         for proof in proofs {
-            for (owner, span) in proof.releases() {
-                let decl = owner.declaration_span;
+            for release in proof.releases() {
+                let decl = release.binding.declaration_span;
                 let &index = declarations.get(&(decl.start, decl.end))?;
-                if releases.insert((span.start, span.end), index).is_some() { return None; }
+                if releases.insert((release.span.start, release.span.end), (index, release.named_alias)).is_some() { return None; }
             }
         }
         let mut runtime_replacements = HashMap::new();
@@ -1630,17 +1630,25 @@ pub(super) fn release_guarded_owner_at<'ctx>(
     candidates: &[crate::scalar::InvalidationCandidate],
 ) -> Result<bool, String> {
     let Some(sites) = state.guarded_scalar.as_ref().filter(|sites| !sites.releases.is_empty()) else { return Ok(false); };
-    let Some(&index) = sites.releases.get(&(span.start, span.end)) else { return Ok(false); };
-    let [ScalarExpression::CheckedAddress { place: place @ crate::ScalarPlace::Name { name, .. }, .. }] = arguments
-        else { return Err("guarded release lost its exact lexical address".into()); };
+    let Some(&(index, alias)) = sites.releases.get(&(span.start, span.end)) else { return Ok(false); };
     let [candidate] = candidates else { return Err("guarded release has no singular owner".into()); };
-    let declaration = state.body_call_nodes.and_then(|nodes| nodes.lexical_place_declaration(place))
-        .ok_or("guarded release has no prepared lexical root")?;
+    let declaration = candidate.place.binding.declaration_span;
+    let nodes = state.body_call_nodes.ok_or("guarded release has no prepared lexical operand")?;
     let owner = sites.active[index].ok_or("guarded release has no active owner")?;
-    if candidate.place.binding.declaration_span != declaration || !candidate.place.projections.is_empty()
+    let exact_operand = match (arguments, alias) {
+        ([ScalarExpression::CheckedAddress { place: place @ crate::ScalarPlace::Name { name, .. }, .. }], None) =>
+            nodes.lexical_place_declaration(place) == Some(declaration)
+                && matches!(state.storage.get(name), Some((backing, ty))
+                    if *backing == owner.backing && *ty == sites.sites[index].ty),
+        ([argument @ ScalarExpression::Name { name, .. }], Some(alias)) =>
+            nodes.lexical_expression_declaration(argument) == Some(alias)
+                && matches!(state.storage.get(name), Some((_, ScalarType::CheckedReference { inner, .. }))
+                    if inner.as_ref() == &sites.sites[index].ty),
+        _ => false,
+    };
+    if !candidate.place.projections.is_empty()
         || sites.declarations.get(&(declaration.start, declaration.end)) != Some(&index)
-        || !matches!(state.storage.get(name), Some((backing, ty))
-            if *backing == owner.backing && *ty == sites.sites[index].ty)
+        || !exact_operand
     { return Err("guarded release differs from its checked backing".into()); }
     let live = owner.live_slot.ok_or("guarded release lacks its lifetime slot")?;
     // Presence and all conflicting loans were resolved on this exact edge.
