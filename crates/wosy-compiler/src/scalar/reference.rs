@@ -587,9 +587,16 @@ impl<'a> ReferenceFlowBuilder<'a> {
         plan: Option<&'a checked_retirement::PreparedRetirement>,
     ) {
         self.retirement_plan = plan;
-        // Local checked releases also produce Build receipts. They need no
-        // cross-call plan, but still retire and clear the exact local owner.
-        self.cfg.checked_retirement = enabled.then(|| Box::new(CheckedRetirementFlow {
+        // Local checked releases also produce Build receipts without a
+        // cross-call plan, but raw/unsafe release keeps its existing route.
+        let needs_local = || self.call_sites.call_occurrences.iter().any(|call| {
+            !self.call_sites.declared_unsafe_calls.contains(&call.ordinal.0)
+                && self.call_sites.sites.get(call.site).is_some_and(|site|
+                    site.target == ResolvedCallTarget::Core(CoreOperationId::Free))
+                && self.call_sites.checked_call_signatures.get(&call.ordinal).is_some_and(|signature|
+                    matches!(signature.parameters.as_slice(), [ScalarType::CheckedReference { .. }]))
+        });
+        self.cfg.checked_retirement = (enabled && (plan.is_some() || needs_local())).then(|| Box::new(CheckedRetirementFlow {
             required_inputs: plan.map(|plan| plan.required_inputs.clone()).unwrap_or_default(),
             ..Default::default()
         }));
