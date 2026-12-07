@@ -448,7 +448,7 @@ fn scalar_local_assignments_are_independent(
     function: &ScalarFunction,
     body: &FunctionCallSites,
 ) -> bool {
-    body.assignments.values().all(|group| group.destinations().iter().all(|destination| {
+    body.assignments.values().all(|group| group.destinations().all(|destination| {
         let AssignmentReplacement::Resolved(ty) = &destination.replacement
             else { return false; };
         aggregate::ordinary_value(ty)
