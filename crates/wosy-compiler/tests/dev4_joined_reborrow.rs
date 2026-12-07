@@ -2512,3 +2512,41 @@ if (selected(4,true) != 7 || selected(4,false) != 9) { core.system_panic(); };
         }
     }
 }
+
+#[test]
+fn recursive_release_uses_one_original_owner_across_every_prepared_call() {
+    use wosy_compiler::emit_scalar_build_single_module_llvm;
+
+    let program = r#"%%start
+unit(*!u8, u8) release_recursively = fn(view, remaining) {
+    if (remaining == 0) { core.free(view); }
+    else { release_recursively(view, remaining - 1); };
+};
+u8(u64) prepare_value = fn(count) {
+    u8[count] bytes;
+    bytes[0] = 7;
+    *!u8 view = &!bytes[0];
+    u8 value = *view;
+    release_recursively(view, 3);
+    value
+};
+if (prepare_value(2) != 7) { core.system_panic(); };
+%%end"#;
+    for (target, layout) in [("native64", ScalarTargetLayout::NATIVE64), ("wasm32", ScalarTargetLayout::WASM32)] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), program.to_owned(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{target}: {:?}", parsed.diagnostics);
+        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        let prepared = prepare_scalar_project(vec![(declarations, vec![])], vec![source],
+            ScalarPreparationInputs { target_layout: layout }).unwrap();
+        let result = analyze_scalar_build(&prepared);
+        assert!(result.diagnostics().is_empty(), "{target}: {:?}", result.diagnostics());
+        let single = emit_scalar_build_single_module_llvm(&result).expect("recursive standalone retirement ABI").to_text();
+        let project = emit_scalar_build_project_llvm(&result).expect("recursive project retirement ABI").to_text();
+        if let Some(out) = std::env::var_os("WOSY_CHECKED_RECURSIVE_RELEASE_IR_DIR") {
+            for (route, ir) in [("standalone", single), ("project", project)] {
+                std::fs::write(std::path::PathBuf::from(&out).join(format!("{target}-{route}.ll")), ir).unwrap();
+            }
+        }
+    }
+}
