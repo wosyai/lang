@@ -94,7 +94,8 @@ fn check_case(text: &str, expected: Expected, witness_dir: Option<&str>) {
                         "{target}/{route}: {diagnostics:?}");
                 }
                 Expected::LiveAcrossDirectReaderArgument => {
-                    let mutation = text.find("direct_owner = 19;").unwrap() as u32;
+                    let mutation = text.find("direct_owner = 19;")
+                        .or_else(|| text.find("direct_owner = false;")).unwrap() as u32;
                     let loan = text.find("&direct_owner").unwrap() as u32;
                     assert!(diagnostics.iter().any(|d| d.code == "B0003"
                         && d.labels.first().is_some_and(|label| label.span.range.start == mutation)
@@ -178,7 +179,7 @@ fn check_case(text: &str, expected: Expected, witness_dir: Option<&str>) {
                 }
             }
         }
-        if matches!(expected, Expected::Valid) && text.contains("child") {
+        if matches!(expected, Expected::Valid) && (text.contains("child") || witness_dir.is_some()) {
             let standalone = emit_scalar_llvm(&single).expect("standalone LLVM").to_text();
             let project = emit_scalar_project_llvm(&project).expect("project LLVM").to_text();
             if let Some(out) = witness_dir.and_then(std::env::var_os) {
@@ -1722,4 +1723,47 @@ if (selected(2, true) != 137 || selected(2, false) != 119) { core.system_panic()
     assert_ne!(program, not_allocated);
     check(&early, Expected::Declined);
     check(&not_allocated, Expected::Declined);
+}
+
+
+#[test]
+fn shared_reader_checks_the_individual_types_of_heterogeneous_arguments() {
+    let program = r#"%%start
+u8(*i32,*u8,*bool) pick = fn(code, item, permitted) {
+    if (*code > 0) { if (*permitted) { *item } else { 0 } } else { 0 }
+};
+u8(bool) inspect = fn(choose) {
+    i32 first_left = 1;
+    i32 first_right = -1;
+    u8 second_left = 11;
+    u8 second_right = 13;
+    bool direct_owner = true;
+    *!i32 first = null;
+    *!u8 second = null;
+    if (choose) { first = &!first_left; } else { first = &!first_right; };
+    if (choose) { second = &!second_right; } else { second = &!second_left; };
+    *i32 child = &(*first);
+    *u8 distinct = &(*second);
+    *bool direct = &direct_owner;
+    u8 seen = pick(child, distinct, direct);
+    first_left = 17;
+    second_left = 19;
+    direct_owner = false;
+    seen
+};
+if (inspect(true) != 13 || inspect(false) != 0) { core.system_panic(); };
+%%end"#;
+    check_case(program, Expected::Valid, Some("WOSY_JOINED_HETEROGENEOUS_READER_IR_DIR"));
+    for (write, expected) in [
+        ("first_left = 17;", Expected::LiveAcrossIndependentJoinedFamilies),
+        ("second_left = 19;", Expected::LiveAcrossSecondJoinedFamily),
+        ("direct_owner = false;", Expected::LiveAcrossDirectReaderArgument),
+    ] {
+        let early = program.replace(&format!("    {write}\n"), "").replace(
+            "    u8 seen = pick(child, distinct, direct);",
+            &format!("    {write}\n    u8 seen = pick(child, distinct, direct);"),
+        );
+        assert_ne!(program, early);
+        check(&early, expected);
+    }
 }
