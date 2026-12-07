@@ -394,7 +394,7 @@ fn reads_every_assignment_destination_projection_and_rhs_on_both_routes() {
 
 #[test]
 fn dynamic_second_destination_index_is_used_even_when_distinctness_is_rejected() {
-    let text = "%%start\nu8[2] values = [1, 1];\nunit(u64, u8, u8) set = fn(index, first, second) { u8[2] local = [1, 1]; local[0], values[index] = first, second; };\n%%end";
+    let text = "%%start\nu8[2] values = [1, 1];\nunit(u64, u8, u8) set = fn(index, first, second) { values[0], values[index] = first, second; };\n%%end";
     let root = source();
     let parsed = parse_source(root.clone(), text.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
