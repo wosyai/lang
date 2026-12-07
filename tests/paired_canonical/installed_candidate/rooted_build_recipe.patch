@@ -41,15 +41,16 @@ index 28b84a1..bd0b06e 100644
  name = "wosy-syntax"
  version = "0.1.0"
 diff --git a/crates/wosy-cli/Cargo.toml b/crates/wosy-cli/Cargo.toml
-index 6a1a461..f5bd72e 100644
+index 6a1a461..5771ca2 100644
 --- a/crates/wosy-cli/Cargo.toml
 +++ b/crates/wosy-cli/Cargo.toml
-@@ -5,12 +5,20 @@ edition.workspace = true
+@@ -5,12 +5,21 @@ edition.workspace = true
  license.workspace = true
 
  [features]
 +default = ["internal-checker"]
 +installed-cache-fixture = []
++trusted-openssl3-verifier = ["dep:toml_edit"]
 +internal-checker = ["wosy-compiler/internal-checker", "wosy-project/internal-checker", "dep:toml_edit"]
  native-diagnostics = ["wosy-protocol/native-diagnostics", "wosy-daemon/native-diagnostics"]
 
@@ -65,7 +66,7 @@ index 6a1a461..f5bd72e 100644
  [dependencies]
  wosy-daemon = { path = "../wosy-daemon" }
  rowan.workspace = true
-@@ -21,18 +29,21 @@ clap.workspace = true
+@@ -21,18 +30,21 @@ clap.workspace = true
  codespan-reporting.workspace = true
  serde.workspace = true
  serde_json.workspace = true
@@ -91,6 +92,436 @@ index 6a1a461..f5bd72e 100644
 
  [dev-dependencies]
  tokio = { version = "1", features = ["io-std", "macros", "rt-multi-thread", "time"] }
+diff --git a/crates/wosy-cli/src/artifact_reuse/objects.rs b/crates/wosy-cli/src/artifact_reuse/objects.rs
+new file mode 100644
+index 0000000..3273c65
+--- /dev/null
++++ b/crates/wosy-cli/src/artifact_reuse/objects.rs
+@@ -0,0 +1,150 @@
++//! Candidate CAS admission for bytes whose exact artifact inputs and signer
++//! have already been checked. This module neither selects nor runs an artifact.
++use std::{
++    fs::{File, Permissions},
++    io::{self, Read, Write},
++    os::unix::fs::{MetadataExt, PermissionsExt},
++    path::Path,
++    sync::atomic::{AtomicU64, Ordering},
++};
++
++pub(super) struct ArtifactObjects {
++    directory: File,
++}
++
++pub(super) struct ArtifactObject {
++    // Keep ownership while the selected Run holds its execution plan. Never
++    // return a cache directory the caller has to independently resolve.
++    file: File,
++    pub(super) digest: blake3::Hash,
++    pub(super) length: u64,
++}
++
++impl ArtifactObject {
++    pub(super) fn owned_file(&self) -> &File { &self.file }
++}
++
++impl ArtifactObjects {
++    pub(super) fn open(path: &Path) -> io::Result<Self> {
++        use rustix::fs::{open, Mode, OFlags};
++        let directory = File::from(open(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
++            Mode::empty())?);
++        let metadata = directory.metadata()?;
++        if !metadata.is_dir() || metadata.uid() != rustix::process::geteuid().as_raw()
++            || metadata.permissions().mode() & 0o777 != 0o700
++        {
++            return Err(io::Error::other("artifact CAS requires its privately owned directory"));
++        }
++        Ok(Self { directory })
++    }
++
++    /// A missing object is a cache miss and never a current manifest.
++    pub(super) fn retain(&self, digest: blake3::Hash, length: u64) -> io::Result<Option<ArtifactObject>> {
++        use rustix::fs::{openat, Mode, OFlags};
++        let mut input = match openat(&self.directory, digest.to_hex().as_str(), OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
++            Mode::empty())
++        {
++            Ok(file) => File::from(file),
++            Err(rustix::io::Errno::NOENT) => return Ok(None),
++            Err(error) => return Err(error.into()),
++        };
++        input.lock_shared()?;
++        let current = input.metadata()?;
++        let owner = rustix::process::geteuid().as_raw();
++        if !current.is_file() || current.uid() != owner || current.len() != length || current.nlink() != 1
++            || current.permissions().mode() & 0o222 != 0
++        {
++            return Err(io::Error::other("artifact CAS object does not match its committed custody"));
++        }
++        let mut data = (&mut input).take(length);
++        let observed = blake3::Hasher::new().update_reader(&mut data)?.finalize();
++        if data.limit() != 0 || observed != digest || input.metadata()?.ctime_nsec() != current.ctime_nsec()
++            || input.metadata()?.ctime() != current.ctime()
++        {
++            return Err(io::Error::other("artifact CAS object differs from its selected binary digest"));
++        }
++        use std::io::Seek;
++        input.rewind()?;
++        Ok(Some(ArtifactObject { file: input, digest, length }))
++    }
++
++    // The digest and length come from the allowed signed or locally observed
++    // artifact manifest. Incomplete input never becomes an immutable object.
++    // Create at most one object for the same bytes even for many variants.
++    pub(super) fn admit(&self, mut bytes: impl Read, digest: blake3::Hash, length: u64) -> io::Result<ArtifactObject> {
++        if let Some(known) = self.retain(digest, length)? { return Ok(known); }
++        static NONCE: AtomicU64 = AtomicU64::new(0);
++        use rustix::fs::{openat, unlinkat, AtFlags, Mode, OFlags};
++        let (temporary, mut output) = loop {
++            let serial = NONCE.fetch_add(1, Ordering::Relaxed);
++            let temporary = format!(".artifact-{}-{serial}", std::process::id());
++            match openat(&self.directory, temporary.as_str(), OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL
++                | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::RUSR | Mode::WUSR)
++            {
++                Ok(output) => break (temporary, File::from(output)),
++                Err(rustix::io::Errno::EXIST) => continue,
++                Err(error) => return Err(error.into()),
++            }
++        };
++        struct RemoveTemporary<'a>(&'a File, String);
++        impl Drop for RemoveTemporary<'_> {
++            fn drop(&mut self) { let _ = unlinkat(self.0, self.1.as_str(), AtFlags::empty()); }
++        }
++        let stage = RemoveTemporary(&self.directory, temporary);
++        let mut hash = blake3::Hasher::new();
++        let mut remaining = length;
++        let mut buffer = [0u8; 32 * 1024];
++        while remaining != 0 {
++            let amount = remaining.min(buffer.len() as u64) as usize;
++            let read = bytes.read(&mut buffer[..amount])?;
++            if read == 0 { return Err(io::Error::other("artifact download ended before its expected length")); }
++            output.write_all(&buffer[..read])?;
++            hash.update(&buffer[..read]);
++            remaining -= read as u64;
++        }
++        if bytes.read(&mut buffer[..1])? != 0 || hash.finalize() != digest {
++            return Err(io::Error::other("artifact download differs from its signed binary digest"));
++        }
++        output.set_permissions(Permissions::from_mode(0o500))?;
++        output.sync_all()?;
++        drop(output);
++        match rustix::fs::renameat_with(&self.directory, stage.1.as_str(), &self.directory, digest.to_hex().as_str(),
++            rustix::fs::RenameFlags::NOREPLACE)
++        {
++            Ok(()) => self.directory.sync_all()?,
++            Err(rustix::io::Errno::EXIST) => {}
++            Err(error) => return Err(error.into()),
++        }
++        self.retain(digest, length)?.ok_or_else(|| io::Error::other("artifact disappeared at CAS admission"))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn verified_content_is_retained_once_without_reopening_payload() {
++        use std::os::unix::fs::DirBuilderExt;
++        let scratch = std::env::temp_dir().join(format!("wosy-artifact-cas-{}", std::process::id()));
++        std::fs::DirBuilder::new().mode(0o700).create(&scratch).unwrap();
++        struct Clean(std::path::PathBuf);
++        impl Drop for Clean {
++            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
++        }
++        let _clean = Clean(scratch.clone());
++        let cas = ArtifactObjects::open(&scratch).unwrap();
++        let digest = blake3::hash(b"emitted artifact");
++        assert!(cas.admit(&b"tampered output!"[..], digest, 16).is_err());
++        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
++        assert!(cas.retain(digest, 16).unwrap().is_none());
++        let held = cas.admit(&b"emitted artifact"[..], digest, 16).unwrap();
++        assert_eq!(held.digest, digest);
++        assert_eq!(held.length, 16);
++        let other = cas.admit(std::io::empty(), digest, 16).unwrap();
++        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 1);
++        use std::os::unix::fs::MetadataExt;
++        assert_eq!(other.owned_file().metadata().unwrap().ino(), held.owned_file().metadata().unwrap().ino());
++        assert_eq!(other.owned_file().metadata().unwrap().permissions().mode() & 0o222, 0);
++    }
++}
+diff --git a/crates/wosy-cli/src/artifact_reuse/openssl.rs b/crates/wosy-cli/src/artifact_reuse/openssl.rs
+new file mode 100644
+index 0000000..929763e
+--- /dev/null
++++ b/crates/wosy-cli/src/artifact_reuse/openssl.rs
+@@ -0,0 +1,109 @@
++//! Ed25519 verification through the trusted package's linked OpenSSL 3.
++//! The candidate never selects a library, executable or algorithm.
++#![allow(dead_code)]
++use std::{ffi::{c_char, c_int, c_void}, ptr::{self, NonNull}};
++
++#[link(name = "crypto")]
++unsafe extern "C" {
++    fn EVP_PKEY_new_raw_public_key_ex(context: *mut c_void, algorithm: *const c_char, query: *const c_char,
++        key: *const u8, key_len: usize) -> *mut c_void;
++    fn EVP_PKEY_new_raw_private_key_ex(context: *mut c_void, algorithm: *const c_char, query: *const c_char,
++        key: *const u8, key_len: usize) -> *mut c_void;
++    fn EVP_PKEY_free(key: *mut c_void);
++    fn EVP_MD_CTX_new() -> *mut c_void;
++    fn EVP_MD_CTX_free(context: *mut c_void);
++    fn EVP_DigestVerifyInit(context: *mut c_void, key_context: *mut *mut c_void, digest: *const c_void,
++        engine: *mut c_void, key: *mut c_void) -> c_int;
++    fn EVP_DigestSignInit(context: *mut c_void, key_context: *mut *mut c_void, digest: *const c_void,
++        engine: *mut c_void, key: *mut c_void) -> c_int;
++    fn EVP_DigestSign(context: *mut c_void, signature: *mut u8, signature_len: *mut usize,
++        message: *const u8, message_len: usize) -> c_int;
++    fn EVP_DigestVerify(context: *mut c_void, signature: *const u8, signature_len: usize,
++        message: *const u8, message_len: usize) -> c_int;
++}
++
++struct Key(NonNull<c_void>);
++impl Drop for Key {
++    fn drop(&mut self) {
++        // SAFETY: this is the owned allocation of new_raw_public_key_ex.
++        unsafe { EVP_PKEY_free(self.0.as_ptr()) };
++    }
++}
++struct Context(NonNull<c_void>);
++impl Drop for Context {
++    fn drop(&mut self) {
++        // SAFETY: this is the owned allocation of EVP_MD_CTX_new.
++        unsafe { EVP_MD_CTX_free(self.0.as_ptr()) };
++    }
++}
++
++pub(super) struct OpenSsl3Ed25519;
++
++impl OpenSsl3Ed25519 {
++    pub(super) fn verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
++        // SAFETY: the algorithm name is static and null-terminated, the raw
++        // key is exactly 32 readable bytes, and null requests the package's
++        // default OpenSSL provider. No supplied bytes are a pointer/control.
++        let Some(key) = NonNull::new(unsafe {
++            EVP_PKEY_new_raw_public_key_ex(ptr::null_mut(), c"ED25519".as_ptr(),
++                ptr::null(), public_key.as_ptr(), public_key.len())
++        }).map(Key) else { return false; };
++        // SAFETY: allocation has no preconditions; RAII owns its lifetime.
++        let Some(context) = NonNull::new(unsafe { EVP_MD_CTX_new() }).map(Context) else { return false; };
++        // SAFETY: both handles are alive. Ed25519 requires a null digest;
++        // verification is one-shot and does not retain caller slices.
++        if unsafe { EVP_DigestVerifyInit(context.0.as_ptr(), ptr::null_mut(), ptr::null(),
++            ptr::null_mut(), key.0.as_ptr()) } != 1 { return false; }
++        unsafe { EVP_DigestVerify(context.0.as_ptr(), signature.as_ptr(), signature.len(),
++            message.as_ptr(), message.len()) == 1 }
++    }
++    /// Sign only canonical manifest bytes. Loading or granting custody of a
++    /// private signer is deliberately not part of manifest admission.
++    pub(super) fn sign(seed: &[u8; 32], message: &[u8]) -> Option<[u8;64]> {
++        // SAFETY: the owned key handle copies exactly 32 bytes from the fixed
++        // seed, and the algorithm is a package constant.
++        let key = Key(NonNull::new(unsafe {
++            EVP_PKEY_new_raw_private_key_ex(ptr::null_mut(), c"ED25519".as_ptr(),
++                ptr::null(), seed.as_ptr(), seed.len())
++        })?);
++        // SAFETY: allocation has no preconditions; RAII owns its lifetime.
++        let context = Context(NonNull::new(unsafe { EVP_MD_CTX_new() })?);
++        // SAFETY: both handles are alive. The null digest is required for
++        // Ed25519 and no caller input selects a provider.
++        if unsafe { EVP_DigestSignInit(context.0.as_ptr(), ptr::null_mut(), ptr::null(),
++            ptr::null_mut(), key.0.as_ptr()) } != 1 { return None; }
++        let mut signature = [0u8;64];
++        let mut written = signature.len();
++        // SAFETY: fixed writable output and input buffers have the declared
++        // lengths, and the context was initialized above.
++        let verified = unsafe { EVP_DigestSign(context.0.as_ptr(), signature.as_mut_ptr(), &mut written,
++            message.as_ptr(), message.len()) };
++        (verified == 1 && written == signature.len()).then_some(signature)
++    }
++
++}
++
++#[cfg(test)]
++mod tests {
++    use super::OpenSsl3Ed25519;
++
++    fn bytes<const N: usize>(text: &str) -> [u8; N] {
++        assert_eq!(text.len(), N * 2);
++        std::array::from_fn(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap())
++    }
++
++    #[test]
++    fn rfc8032_vector_and_changed_bytes() {
++        let key = bytes("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c");
++        let mut signature = bytes(concat!(
++            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da",
++            "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
++        ));
++        let seed = bytes("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb");
++        assert_eq!(OpenSsl3Ed25519::sign(&seed, &[0x72]), Some(signature));
++        assert!(OpenSsl3Ed25519::verify(&key, &[0x72], &signature));
++        assert!(!OpenSsl3Ed25519::verify(&key, &[0x71], &signature));
++        signature[21] ^= 0xff;
++        assert!(!OpenSsl3Ed25519::verify(&key, &[0x72], &signature));
++    }
++}
+diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
+new file mode 100644
+index 0000000..04a4401
+--- /dev/null
++++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
+@@ -0,0 +1,136 @@
++//! Compare before accepting a signed dependency artifact. Authorization
++//! comes only from the verified locked Git revision, not the candidate.
++use std::collections::BTreeMap;
++use std::path::Path;
++use super::{ArtifactCodegen, ArtifactProvenanceClaim, ArtifactRoots};
++use wosy_project::packages::observe_locked_git_manifest;
++
++type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
++
++pub(super) struct LockedArtifactAuthority {
++    revision: String,
++    keys: BTreeMap<String, [u8; 32]>,
++}
++
++impl LockedArtifactAuthority {
++    /// Public-key table only; this never opens a signing private key or a
++    /// writable dependency worktree. The locked helper checks repository and
++    /// tree custody before returning the exact committed manifest bytes.
++    pub(super) fn read(project: &Path, dependency: &str) -> Result<Option<Self>> {
++        let Some((base, bytes)) = observe_locked_git_manifest(project, dependency)? else { return Ok(None); };
++        let manifest = toml_edit::ImDocument::parse(String::from_utf8(bytes)?)?;
++        let Some(signing) = manifest.get("artifact-signing") else { return Ok(None); };
++        let keys = signing.get("ed25519-pubkeys").and_then(toml_edit::Item::as_table)
++            .ok_or("locked artifact signing requires its declared Ed25519 public-key table")?;
++        let mut authorized = BTreeMap::new();
++        for (name, encoded) in keys.iter() {
++            let text = encoded.as_str().ok_or("locked artifact public key must be hexadecimal")?;
++            // Canonical lower-case hex keeps equal key declarations stable.
++            let raw = blake3::Hash::from_hex(text).map_err(|_| "locked artifact public key is not exactly 32 bytes")?;
++            if raw.to_hex().as_str() != text { return Err("artifact public key is not canonical".into()); }
++            if name.is_empty() { return Err("locked artifact signing key has an empty identifier".into()); }
++            authorized.insert(name.to_owned(), *raw.as_bytes());
++        }
++        Ok(Some(Self { revision: base.revision().to_owned(), keys: authorized }))
++    }
++}
++
++pub(super) struct SignedClaim<'a> {
++    pub(super) key: &'a str,
++    pub(super) manifest: &'a [u8],
++    pub(super) signature: &'a [u8; 64],
++}
++
++/// The cryptographic backend belongs to the trusted package; the caller
++/// cannot supply algorithms, keys or verifier commands from its artifact.
++pub(super) trait Ed25519Verifier {
++    fn verify(&self, public_key: &[u8; 32], canonical_manifest: &[u8], signature: &[u8; 64]) -> bool;
++}
++
++pub(super) struct AcceptedLockedProvenance {
++    // Bound to the declared exact locked revision and the immutable candidate
++    // bytes already hashed by CAS. Not an executable or artifact selection.
++    pub(super) revision: String,
++    pub(super) content: blake3::Hash,
++}
++
++pub(super) fn authenticate_provenance(
++    authority: &LockedArtifactAuthority, candidate: SignedClaim<'_>,
++    roots: &ArtifactRoots, codegen: &ArtifactCodegen, held_binary_digest: &blake3::Hash,
++    verifier: &impl Ed25519Verifier,
++) -> Result<Option<AcceptedLockedProvenance>> {
++    let Some(key) = authority.keys.get(candidate.key) else { return Ok(None); };
++    if !ArtifactProvenanceClaim::matches_selected(candidate.manifest, roots, codegen, held_binary_digest)?
++        || !verifier.verify(key, candidate.manifest, candidate.signature)
++    { return Ok(None); }
++    Ok(Some(AcceptedLockedProvenance { revision: authority.revision.clone(), content: *held_binary_digest }))
++}
++
++impl Ed25519Verifier for super::openssl::OpenSsl3Ed25519 {
++    fn verify(&self, public_key: &[u8; 32], canonical_manifest: &[u8], signature: &[u8; 64]) -> bool {
++        Self::verify(public_key, canonical_manifest, signature)
++    }
++}
++
++/// This helper admits immutable bytes to local custody. The locked package
++/// selection and the artifact's proposed key are checked before reading the
++/// payload. A manifest cannot authenticate a different blob or select Run.
++pub(super) fn admit_locked_artifact(
++    project: &Path, dependency: &str,
++    roots: &ArtifactRoots, codegen: &ArtifactCodegen,
++    candidate: SignedClaim<'_>, claimed_digest: blake3::Hash,
++    expected_length: u64, payload: impl std::io::Read, cas: &super::objects::ArtifactObjects,
++) -> Result<Option<super::objects::ArtifactObject>> {
++    let Some(authority) = LockedArtifactAuthority::read(project, dependency)? else { return Ok(None); };
++    let Some(authenticated) = authenticate_provenance(&authority, candidate, roots, codegen,
++        &claimed_digest, &super::openssl::OpenSsl3Ed25519)? else { return Ok(None); };
++    let held = cas.admit(payload, authenticated.content, expected_length)?;
++    if held.digest != authenticated.content || authenticated.revision != authority.revision {
++        return Err("artifact bytes were not admitted under their exact locked authority".into());
++    }
++    Ok(Some(held))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use super::super::openssl::OpenSsl3Ed25519;
++    use wosy_project::BuilderConfig;
++
++    #[test]
++    fn signature_cannot_admit_another_binary_or_another_declared_builder() {
++        // Public RFC fixture only. No installed signing configuration or
++        // private user key is necessary to test real signatures.
++        let key = *blake3::Hash::from_hex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
++            .unwrap().as_bytes();
++        let seed = *blake3::Hash::from_hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
++            .unwrap().as_bytes();
++        let authority = LockedArtifactAuthority { revision: "same-lock".into(), keys: BTreeMap::from([("fixture".into(), key)]) };
++        let roots = || ArtifactRoots { package_source: "tree".into(), patch_stacks: "patches".into(), dependencies: "resolved".into(),
++            partitioned_ir: "partition".into(), comptime_results: None };
++        let codegen = || ArtifactCodegen {
++            target: "app".into(), artifact: "main".into(), profile: "debug".into(), backend: "llvm".into(),
++            output: "native".into(), compiler: "compiler".into(), compiler_image: "image".into(), llvm: "LLVM".into(),
++            builder_name: "fixture".into(), builder: BuilderConfig {
++                command: vec!["build".into()], args: Vec::new(), toolchain_identity: "verified".into(),
++            }, observed_builder_files: "observed".into(), runtime_ir: "runtime".into(), comptime_parameters: "none".into(),
++        };
++        let digest = blake3::hash(b"selected executable");
++        let manifest = ArtifactProvenanceClaim::from_build(roots(), codegen(), &digest).unwrap().canonical_bytes().unwrap();
++        let signature = OpenSsl3Ed25519::sign(&seed, &manifest).unwrap();
++        let candidate = || SignedClaim { key: "fixture", manifest: &manifest, signature: &signature };
++        let provider = OpenSsl3Ed25519;
++        let good = authenticate_provenance(&authority, candidate(), &roots(), &codegen(), &digest, &provider).unwrap().unwrap();
++        assert_eq!(good.revision, "same-lock");
++        assert_eq!(good.content, digest);
++        assert!(authenticate_provenance(&authority, candidate(), &roots(), &codegen(),
++            &blake3::hash(b"different executable"), &provider).unwrap().is_none());
++        let mut changed = codegen();
++        changed.builder.args.push("changed".into());
++        assert!(authenticate_provenance(&authority, candidate(), &roots(), &changed, &digest, &provider).unwrap().is_none());
++        let mut signature = signature;
++        signature[0] ^= 1;
++        let invalid = SignedClaim { key: "fixture", manifest: &manifest, signature: &signature };
++        assert!(authenticate_provenance(&authority, invalid, &roots(), &codegen(), &digest, &provider).unwrap().is_none());
++    }
++}
+diff --git a/crates/wosy-cli/src/artifact_reuse.rs b/crates/wosy-cli/src/artifact_reuse.rs
+index a4d17d6..72f94b8 100644
+--- a/crates/wosy-cli/src/artifact_reuse.rs
++++ b/crates/wosy-cli/src/artifact_reuse.rs
+@@ -176,3 +176,12 @@ mod tests {
+         assert_eq!(ArtifactKey::from_selected_inputs(&roots, &codegen).unwrap().digest(), &old);
+     }
+ }
++
++#[cfg(all(target_os = "linux", feature = "trusted-openssl3-verifier"))]
++mod objects;
++
++#[cfg(all(target_os = "linux", feature = "trusted-openssl3-verifier"))]
++mod openssl;
++
++#[cfg(all(target_os = "linux", feature = "trusted-openssl3-verifier"))]
++mod signer;
 diff --git a/crates/wosy-cli/src/authored_cst_wire.rs b/crates/wosy-cli/src/authored_cst_wire.rs
 new file mode 100644
 index 0000000..eb0b069
@@ -640,7 +1071,7 @@ index 4627236..87ca664 100644
      }
  }
 diff --git a/crates/wosy-cli/src/canonical_loader.rs b/crates/wosy-cli/src/canonical_loader.rs
-index 648189b..76af45f 100644
+index 648189b..8cbdecd 100644
 --- a/crates/wosy-cli/src/canonical_loader.rs
 +++ b/crates/wosy-cli/src/canonical_loader.rs
 @@ -104,6 +104,16 @@ pub(crate) fn parse_canonical_ordinary_source(
@@ -811,8 +1242,138 @@ index 648189b..76af45f 100644
                  (text, CanonicalSourceDeclarations::Ordinary(declarations))
              }
          };
+@@ -490,7 +574,7 @@ pub(crate) fn load_canonical_project_inputs(
+         } else {
+             nodes.push(node);
+         }
+-        declarations_by_path.insert((package, path), declarations);
++        declarations_by_path.insert(graph_source.clone(), declarations);
+         texts.insert(graph_source, text);
+     }
+     drop((discovered, pending));
+@@ -504,6 +588,18 @@ pub(crate) fn load_canonical_project_inputs(
+         Ok(graph) => graph,
+         Err(error) => return Err(CanonicalLoadFailure::Graph { error, texts }),
+     };
++    assemble_canonical_project_inputs(&project.package, graph, texts, |node| {
++        declarations_by_path.remove(&node.source)
++            .ok_or_else(|| format!("missing canonical CST for {}", node.source.path.as_path().display()))
++    })
++}
++
++fn assemble_canonical_project_inputs(
++    package: &str, graph: wosy_project::SourceGraph, texts: BTreeMap<ProjectSourceIdentity, String>,
++    mut declaration: impl FnMut(&wosy_project::ReachableSourceNode) -> Result<CanonicalSourceDeclarations, String>,
++) -> Result<CanonicalProjectInputs, CanonicalLoadFailure> {
++    #[cfg(not(feature = "internal-checker"))]
++    let _ = package;
+     let source_identities: Vec<_> = graph.nodes.iter()
+         .map(|node| compiler_source_identity(&node.source, &node.content_revision))
+         .collect();
+@@ -514,14 +610,7 @@ pub(crate) fn load_canonical_project_inputs(
+     let mut reached_dependency_proofs = Vec::new();
+     let mut derivation_diagnostics = Vec::new();
+     for node in &graph.nodes {
+-        let declarations = declarations_by_path
+-            .remove(&(node.source.package.as_str(), node.source.path.clone()))
+-            .ok_or_else(|| {
+-                format!(
+-                    "missing canonical CST for {}",
+-                    node.source.path.as_path().display()
+-                )
+-            })?;
++        let declarations = declaration(node)?;
+         derivation_diagnostics.extend_from_slice(declarations.declarations().diagnostics());
+         let namespace_bindings = node
+             .namespace_edges
+@@ -536,7 +625,7 @@ pub(crate) fn load_canonical_project_inputs(
+             CanonicalSourceDeclarations::Ordinary(declarations) => project_declarations.push((declarations, namespace_bindings)),
+             #[cfg(feature = "internal-checker")]
+             CanonicalSourceDeclarations::Proof(declarations) => {
+-                if node.source.package == project.package {
++                if node.source.package == package {
+                     proofs.insert(node.source.path.clone(), (declarations, namespace_bindings));
+                 } else {
+                     reached_dependency_proofs.push((declarations, namespace_bindings));
+@@ -564,6 +653,76 @@ pub(crate) fn load_canonical_project_inputs(
+     })
+ }
+
++/// Derive Check declarations once from the admitted CST, then verify every
++/// namespace route by rebuilding the ordinary project graph. The wire graph
++/// is a claimed selection, never authority to inject a namespace binding.
++#[cfg(feature = "internal-checker")]
++pub(crate) fn load_captured_configured_check(
++    project: &ProjectContext, configuration: &ProjectConfiguration,
++    graph: wosy_project::SourceGraph,
++    mut files: BTreeMap<ProjectSourceIdentity, wosy_syntax::CanonicalCstRoot>,
++    declared_package: bool, dormant_roots: &[ProjectSourceIdentity],
++) -> Result<CanonicalProjectInputs, CanonicalLoadFailure> {
++    use wosy_project::{ContentRevision, NamespaceEdgeInput, SourceNodeInput, SourceSpan};
++    let root = graph.nodes.first().ok_or("captured Check graph has no startup root".to_owned())?;
++    let primary = PackageRelativePath::new(project.source_root.clone())?;
++    if root.source.package != project.package || root.source.path != primary
++        || std::path::Path::new(&root.source.project) != project.root
++    {
++        return Err("captured Check graph starts outside its selected project".to_owned().into());
++    }
++    if !declared_package && !dormant_roots.is_empty() {
++        return Err("captured main-flow Check contains unselected dormant roots".to_owned().into());
++    }
++    let mut texts = BTreeMap::new();
++    let mut nodes = Vec::with_capacity(graph.nodes.len());
++    let mut by_source = BTreeMap::new();
++    for (position, item) in graph.nodes.iter().enumerate() {
++        let cst = files.remove(&item.source).ok_or("captured Check graph has no authored body for a declared source".to_owned())?;
++        if cst.source != compiler_source_identity(&item.source, &item.content_revision) {
++            return Err("captured Check graph changed the authored source identity".to_owned().into());
++        }
++        // Identical role conditions as the configured loaders above.
++        let declarations = if declared_package || item.source.package == project.package {
++            CanonicalSourceDeclarations::Proof(wosy_compiler::derive_configured_proofs_from_authored_cst(&cst, position == 0))
++        } else {
++            CanonicalSourceDeclarations::Ordinary(wosy_compiler::derive_scalar_check_declarations_from_cst(&cst))
++        };
++        let edges = declarations.declarations().namespaces().map(|ns| {
++            let path = serde_json::from_str::<String>(&ns.path).map_err(|error| error.to_string())?;
++            Ok::<_, String>(NamespaceEdgeInput {
++                origin: ns.package.clone(), path: PackageRelativePath::new(path.into())?, binding: ns.binding.clone(),
++                span: SourceSpan { source: item.source.clone(), range: wosy_project::ByteSpan::new(ns.span.start, ns.span.end) },
++            })
++        }).collect::<Result<Vec<_>, _>>()?;
++        nodes.push(SourceNodeInput { source: item.source.clone(),
++            content_revision: ContentRevision(cst.source.revision.clone()), namespace_edges: edges });
++        texts.insert(item.source.clone(), cst.root.text().to_string());
++        if by_source.insert(item.source.clone(), declarations).is_some() {
++            return Err("duplicate authored source in captured Check scope".to_owned().into());
++        }
++    }
++    if !files.is_empty() {
++        return Err("captured Check roster contains unauthorized extra sources".to_owned().into());
++    }
++    let main = nodes.remove(0);
++    let packages = NamespacePackages {
++        root_name: &project.package,
++        root_source: configuration.module_source_root.as_ref(),
++        dependencies: &configuration.resolved_packages,
++    };
++    let rebuilt = match wosy_project::load_source_graph_with_dormant_roots(&packages, main, nodes, dormant_roots) {
++        Ok(rebuilt) => rebuilt,
++        Err(error) => return Err(CanonicalLoadFailure::Graph { error, texts }),
++    };
++    if rebuilt != graph {
++        return Err("captured Check graph differs from the actual authored namespace closure".to_owned().into());
++    }
++    assemble_canonical_project_inputs(&project.package, rebuilt, texts, |node| {
++        by_source.remove(&node.source).ok_or("missing captured Check declarations".to_owned())
++    })
++}
++
+ pub(crate) fn compiler_source_identity(
+     source: &ProjectSourceIdentity,
+     revision: &ContentRevision,
 diff --git a/crates/wosy-cli/src/configured_check.rs b/crates/wosy-cli/src/configured_check.rs
-index dcd5e49..6654ea5 100644
+index dcd5e49..29f9489 100644
 --- a/crates/wosy-cli/src/configured_check.rs
 +++ b/crates/wosy-cli/src/configured_check.rs
 @@ -9,7 +9,7 @@ use wosy_compiler::{
@@ -846,16 +1407,16 @@ index dcd5e49..6654ea5 100644
 
 -fn prepare_target_from_manifest(
 +pub(crate) fn prepare_target_from_manifest(
-+    root: &Path, configuration: &ProjectConfiguration, manifest: &toml_edit::ImDocument<String>,
-+    target: Option<&str>, profile: &str, scope: ScalarCheckerScope, dormant_paths: Option<Vec<&OsStr>>,
+     root: &Path, configuration: &ProjectConfiguration, manifest: &toml_edit::ImDocument<String>,
+     target: Option<&str>, profile: &str, scope: ScalarCheckerScope, dormant_paths: Option<Vec<&OsStr>>,
 +) -> Result<PreparedConfiguredCheckReceipt, ConfiguredCheckLoadError> {
 +    prepare_target_from_manifest_with_cst(root, configuration, manifest, target, profile, scope, dormant_paths,
 +        |_, _| Ok(None), |_, _| Ok(()))
 +}
 +
 +pub(crate) fn prepare_target_from_manifest_with_cst(
-     root: &Path, configuration: &ProjectConfiguration, manifest: &toml_edit::ImDocument<String>,
-     target: Option<&str>, profile: &str, scope: ScalarCheckerScope, dormant_paths: Option<Vec<&OsStr>>,
++    root: &Path, configuration: &ProjectConfiguration, manifest: &toml_edit::ImDocument<String>,
++    target: Option<&str>, profile: &str, scope: ScalarCheckerScope, dormant_paths: Option<Vec<&OsStr>>,
 +    retained: impl FnMut(&wosy_project::SourceIdentity, &wosy_syntax::SourceIdentity)
 +        -> Result<Option<wosy_syntax::CanonicalCstRoot>, String>,
 +    observe: impl FnMut(&wosy_project::SourceIdentity, &wosy_syntax::FreshParseResult) -> Result<(), String>,
@@ -887,19 +1448,19 @@ index dcd5e49..6654ea5 100644
          (scope == ScalarCheckerScope::MainFlowOnly).then(Vec::new))?;
 -    Ok(run_private_prepared_owners(vec![prepared], limit))
 +    Ok(run_private_prepared_owners(vec![prepared], limit, None))
- }
-
--fn run_private_prepared_owners(
++}
++
 +pub(crate) fn run_private_prepared_owners(
-     prepared: Vec<PreparedConfiguredCheckReceipt>, limit: std::num::NonZeroUsize,
++    prepared: Vec<PreparedConfiguredCheckReceipt>, limit: std::num::NonZeroUsize,
 +    queries: Option<std::rc::Rc<dyn wosy_compiler::ScalarCheckQueryStore>>,
 +) -> Vec<ConfiguredCheckReceipt> {
 +    run_private_prepared_owners_with_sessions(prepared, limit,
 +        |index| (index == 0).then(|| queries.clone()).flatten())
-+}
-+
+ }
+
+-fn run_private_prepared_owners(
 +pub(crate) fn run_private_prepared_owners_with_sessions(
-+    prepared: Vec<PreparedConfiguredCheckReceipt>, limit: std::num::NonZeroUsize,
+     prepared: Vec<PreparedConfiguredCheckReceipt>, limit: std::num::NonZeroUsize,
 +    mut sessions: impl FnMut(usize) -> Option<std::rc::Rc<dyn wosy_compiler::ScalarCheckQueryStore>>,
  ) -> Vec<ConfiguredCheckReceipt> {
      // Input failures precede selection and any staged output, even if a
@@ -982,7 +1543,7 @@ index dcd5e49..6654ea5 100644
      )
  }
 
-@@ -431,6 +473,9 @@ fn prepare_configured_proof_scope(
+@@ -431,12 +473,12 @@ fn prepare_configured_proof_scope(
      checkout: Option<&wosy_project::packages::GitDirectory>,
      opaque_artifact: bool,
      exports: Option<&BTreeMap<String, String>>,
@@ -992,7 +1553,13 @@ index dcd5e49..6654ea5 100644
  ) -> Result<PreparedConfiguredCheckReceipt, ConfiguredCheckLoadError> {
      use ConfiguredCheckLoadError as LoadError;
      let root = project.root.as_path();
-@@ -455,13 +500,15 @@ fn prepare_configured_proof_scope(
+-    let target_layout = ScalarTargetLayout {
+-        pointer_size: layout.pointer_size, pointer_alignment: layout.pointer_alignment,
+-    };
+     let (purpose, dormant_paths) = match selection {
+         DormantSelection::Explicit(paths) => {
+             if checkout.is_some() { return Err(LoadError::DormantPath); }
+@@ -455,14 +497,32 @@ fn prepare_configured_proof_scope(
              (CanonicalLoadPurpose::PackageProofs(sources, checkout.cloned()), (paths, true))
          }
      };
@@ -1008,14 +1575,31 @@ index dcd5e49..6654ea5 100644
 +    let dormant = load_explicit_dormant_proof_sources(root, project, configuration, paths, &mut loaded.texts, checkout,
 +        &mut retained, &mut observe)
          .map_err(LoadError::Dormant)?;
++    Ok(prepare_configured_check_captured(root, loaded, dormant, layout, scope,
++        opaque_artifact, exports))
++}
++
++/// The configured checker consumes compiler declarations for both sources:
++/// live authored graph discovery or an already validated daemon CST cut.
++/// Neither can select a different compiler algorithm or publication order.
++pub(crate) fn prepare_configured_check_captured(
++    root: &Path, loaded: super::canonical_loader::CanonicalProjectInputs,
++    dormant: Vec<wosy_compiler::ScalarProofDeclarations>,
++    layout: wosy_project::TargetLayout, scope: ScalarCheckerScope,
++    opaque_artifact: bool, exports: Option<&BTreeMap<String, String>>,
++) -> PreparedConfiguredCheckReceipt {
++    let target_layout = ScalarTargetLayout {
++        pointer_size: layout.pointer_size, pointer_alignment: layout.pointer_alignment,
++    };
      let selected_root = loaded.graph.nodes.first().map(|entry| crate::canonical_loader::compiler_source_identity(&entry.source, &entry.content_revision));
      let check = prepare_loaded_scalar_ordered_local_proof_contexts(
-@@ -476,7 +523,7 @@ fn prepare_configured_proof_scope(
+         loaded.declarations, loaded.proofs.into_values().chain(loaded.reached_dependency_proofs), loaded.initialization_order,
+@@ -476,7 +536,7 @@ fn prepare_configured_proof_scope(
          Some(_) => Ok(prepared),
          None => Err(ScalarOrderedCheckerOutcome::Unsupported),
      });
 -    Ok(PreparedConfiguredCheckReceipt { root: root.to_owned(), check, texts: loaded.texts })
-+    Ok(PreparedConfiguredCheckReceipt { root: root.to_owned(), check, texts: loaded.texts, graph: loaded.graph })
++    PreparedConfiguredCheckReceipt { root: root.to_owned(), check, texts: loaded.texts, graph: loaded.graph }
  }
 
  #[derive(Debug, PartialEq)]
@@ -9832,7 +10416,7 @@ index dc22c3a..f3664c5 100644
                          }},
                      Ok(Completed::OrdinaryLlvm(..)) => Reply::Refused { reason: Refusal::OrdinaryLlvmUnavailable },
 diff --git a/crates/wosy-daemon/src/lib.rs b/crates/wosy-daemon/src/lib.rs
-index 3398902..717b257 100644
+index 3398902..305a478 100644
 --- a/crates/wosy-daemon/src/lib.rs
 +++ b/crates/wosy-daemon/src/lib.rs
 @@ -60,6 +60,7 @@ mod native_diagnostics;
@@ -9872,27 +10456,30 @@ index 3398902..717b257 100644
      let mut visited = HashMap::new();
      let mut inserted = 0;
      while let Some((id, expected)) = work.pop() {
-@@ -404,6 +406,10 @@ fn validate_shape(node: &Node) -> Result<()> {
+@@ -404,6 +406,12 @@ fn validate_shape(node: &Node) -> Result<()> {
          SemanticComptime | SemanticBuild | SemanticCheck => count == 1,
          SemanticCheckPartial => count == 3,
          SemanticCheckModulePartial => count == 2,
 +        SemanticCheckSelection => count == 2 && canonical_check_selection::SelectionBasis::decode(&node.data).is_some(),
 +        CheckSelectionFiles => count != 0 && node.data.is_empty(),
 +        CheckSelectionQueries => node.data.is_empty(),
-+        RetainedExecutableLlvm => count == 2 && node.data.len() > 64,
++        RetainedExecutableLlvm => (count == 2 && node.data.len() > 64)
++            || (count == 3 && node.data.len() == 64),
++        RetainedExecutableLlvmBody => count == 0 && !node.data.is_empty(),
          SemanticCheckQuery => node.data.len() >= 65,
          SemanticCheckQueryWithFact => node.data.len() >= 65 && count != 0,
          SemanticCheckScalarFact => wosy_protocol::canonical_check_value::ScalarFact::decode(node).is_some(),
-@@ -442,6 +448,8 @@ enum Edge {
+@@ -442,6 +450,9 @@ enum Edge {
      SemanticSource,
      SemanticCheckDependency,
      SemanticCheckProducedValue,
 +    CheckSelectionFiles,
 +    CheckSelectionQueries,
++    RetainedLlvmBody,
  }
 
  fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
-@@ -502,6 +510,12 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -502,11 +513,18 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
          },
          SemanticComptime | SemanticBuild | SemanticCheck =>
              (Edge::SemanticSource, Exact(SourcePreparation)),
@@ -9901,11 +10488,18 @@ index 3398902..717b257 100644
 +        CheckSelectionFiles => (Edge::Files, Exact(File)),
 +        CheckSelectionQueries => (Edge::SemanticCheckDependency, Expected::CheckInput),
 +        RetainedExecutableLlvm if i == 0 => (Edge::Executable, Exact(Executables)),
-+        RetainedExecutableLlvm => (Edge::Dependencies, Exact(Dependencies)),
++        RetainedExecutableLlvm if i == 1 => (Edge::Dependencies, Exact(Dependencies)),
++        RetainedExecutableLlvm => (Edge::RetainedLlvmBody, Exact(RetainedExecutableLlvmBody)),
          SemanticCheckQueryWithFact if i == 0 =>
              (Edge::SemanticCheckProducedValue, Exact(SemanticCheckScalarFact)),
          SemanticCheckQuery | SemanticCheckQueryWithFact =>
-@@ -939,6 +953,7 @@ struct ConfiguredSourceView {
+             (Edge::SemanticCheckDependency, Expected::CheckInput),
+-        Token | Annotations | Config | SemanticCheckScalarFact => unreachable!("validated leaf"),
++        Token | Annotations | Config | SemanticCheckScalarFact | RetainedExecutableLlvmBody => unreachable!("validated leaf"),
+     }
+ }
+
+@@ -939,6 +957,7 @@ struct ConfiguredSourceView {
  }
 
  pub struct AuthoredFile {
@@ -9913,7 +10507,7 @@ index 3398902..717b257 100644
      pub cst: CanonicalCstRoot,
      pub comments: Vec<TypedComment>,
  }
-@@ -1070,6 +1085,7 @@ impl SourceView {
+@@ -1070,6 +1089,7 @@ impl SourceView {
      pub fn authored(&self, key: &FileKey) -> Result<AuthoredFile> {
          let file = self.files.get(key).ok_or("file outside selected source root")?;
          Ok(AuthoredFile {
@@ -9921,7 +10515,7 @@ index 3398902..717b257 100644
              cst: CanonicalCstRoot::new(file_source(file)?, read_cst(&self.tx, file.authored)?),
              comments: read_comments(&self.tx, file.annotation)?,
          })
-@@ -1080,5 +1096,7 @@ mod main_flow_check_wire;
+@@ -1080,5 +1100,7 @@ mod main_flow_check_wire;
  pub use main_flow_check_wire::ActivatedMainFlow;
 
 
@@ -9931,10 +10525,10 @@ index 3398902..717b257 100644
  pub use canonical_check_queries::{CanonicalCheckQuery, CanonicalCheckQueryResult};
 diff --git a/crates/wosy-daemon/src/persisted_executable_llvm.rs b/crates/wosy-daemon/src/persisted_executable_llvm.rs
 new file mode 100644
-index 0000000..86c748f
+index 0000000..8ec912d
 --- /dev/null
 +++ b/crates/wosy-daemon/src/persisted_executable_llvm.rs
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,163 @@
 +//! Recomputable executable LLVM derivation. Publication never selects an
 +//! artifact, runs a tool, or retains an authored workspace generation.
 +use crate::{key, read_verified_node_with, Kind, Node, NodeId, Result};
@@ -9967,16 +10561,35 @@ index 0000000..86c748f
 +    pub(super) fn load(self, tx: &Transaction, limit: usize) -> Result<Option<Arc<ExecutableLlvmReceipt>>> {
 +        let Some(value) = tx.get(&self.index())? else { return Ok(None); };
 +        let node_id = NodeId(value.as_slice().try_into().map_err(|_| "incorrect retained executable LLVM index")?);
++        // Accept the earlier inline form without invalidating an already
++        // admitted graph. Newly admitted cuts refer to one shared IR body.
 +        let node = read_verified_node_with(tx, node_id, |len| {
-+            if len.saturating_sub(137) <= limit { Ok(()) } else { Err("retained executable LLVM exceeds the selected output budget".into()) }
++            if len <= limit.saturating_add(137).max(169) { Ok(()) }
++            else { Err("retained executable LLVM exceeds the selected output budget".into()) }
 +        })?;
-+        if node.kind != Kind::RetainedExecutableLlvm || node.children != [self.executable, self.dependencies]
-+            || node.data.len() <= 64 || node.data[..32] != self.identity.0
++        if node.kind != Kind::RetainedExecutableLlvm || !node.children.starts_with(&[self.executable, self.dependencies])
++            || node.data.len() < 64 || node.data[..32] != self.identity.0
 +        {
 +            return Err("retained executable LLVM differs from its immutable dependency cut".into());
 +        }
-+        let bytes = &node.data[64..];
-+        if bytes.len() > limit { return Err("retained executable LLVM exceeds the selected output budget".into()); }
++        let body;
++        let bytes = match node.children.as_slice() {
++            [_, _] if node.data.len() > 64 => &node.data[64..],
++            [_, _, body_id] if node.data.len() == 64 => {
++                body = read_verified_node_with(tx, *body_id, |len| {
++                    if len.saturating_sub(9) <= limit { Ok(()) }
++                    else { Err("retained LLVM body exceeds the selected output budget".into()) }
++                })?;
++                if body.kind != Kind::RetainedExecutableLlvmBody || !body.children.is_empty() {
++                    return Err("retained executable LLVM has an invalid content body".into());
++                }
++                &body.data
++            }
++            _ => return Err("retained executable LLVM has an invalid projection shape".into()),
++        };
++        if bytes.len() > limit || bytes.is_empty() {
++            return Err("retained executable LLVM has no bytes within its selected output budget".into());
++        }
 +        let digest = NodeId(*blake3::hash(bytes).as_bytes());
 +        if node.data[32..64] != digest.0 { return Err("retained executable LLVM content digest differs".into()); }
 +        self.verify_children(tx)?;
@@ -10001,12 +10614,14 @@ index 0000000..86c748f
 +                    };
 +                }
 +                self.verify_children(&tx)?;
-+                let mut data = Vec::with_capacity(64 + bytes.len());
++                let mut data = Vec::with_capacity(64);
 +                data.extend_from_slice(&self.identity.0);
 +                data.extend_from_slice(&digest.0);
-+                data.extend_from_slice(&bytes);
++                let body = Node { kind: Kind::RetainedExecutableLlvmBody, data: bytes.to_vec(), children: Vec::new() };
++                let body_id = Node::id(&body.encode());
++                super::semantic_snapshot::intern(&mut tx, body_id, &body)?;
 +                let node = Node {
-+                    kind: Kind::RetainedExecutableLlvm, data, children: vec![self.executable, self.dependencies],
++                    kind: Kind::RetainedExecutableLlvm, data, children: vec![self.executable, self.dependencies, body_id],
 +                };
 +                let id = Node::id(&node.encode());
 +                super::semantic_snapshot::intern(&mut tx, id, &node)?;
@@ -10020,6 +10635,61 @@ index 0000000..86c748f
 +                Err(error) => return Err(error.into()),
 +            }
 +        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::atomic::{AtomicU64, Ordering};
++    use surrealkv::Mode;
++
++    #[tokio::test]
++    async fn distinct_cut_roots_intern_one_equal_ir_body() -> Result<()> {
++        static COUNT: AtomicU64 = AtomicU64::new(0);
++        let scratch = std::env::temp_dir().join(format!("wosy-structured-ir-{}-{}", std::process::id(),
++            COUNT.fetch_add(1, Ordering::Relaxed)));
++        std::fs::create_dir(&scratch)?;
++        struct Clean(std::path::PathBuf);
++        impl Drop for Clean {
++            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
++        }
++        let _clean = Clean(scratch.clone());
++        let store = crate::SourceStore::open(&scratch, 8 << 20)?;
++        let (executable, dependencies) = {
++            let mut tx = store.tree.begin()?;
++            let mut seed = |kind| -> Result<NodeId> {
++                let node = Node { kind, data: Vec::new(), children: Vec::new() };
++                let id = Node::id(&node.encode());
++                crate::semantic_snapshot::intern(&mut tx, id, &node)?;
++                Ok(id)
++            };
++            let roots = (seed(Kind::Executables)?, seed(Kind::Dependencies)?);
++            tx.commit().await?;
++            roots
++        };
++        let cut = |flags: &[u8]| DependencyCut { identity: NodeId(*blake3::hash(flags).as_bytes()), executable, dependencies };
++        let bytes: Arc<[u8]> = Arc::from(b"serialized identical LLVM IR".as_slice());
++        let digest = NodeId(*blake3::hash(&bytes).as_bytes());
++        for selected in [cut(b"A"), cut(b"B")] {
++            selected.publish(QueryPhases::direct(&store), bytes.clone(), digest).await?;
++        }
++        {
++            let tx = store.tree.begin_with_mode(Mode::ReadOnly)?;
++            let select = |cut: DependencyCut| -> Result<Node> {
++                let row = tx.get(&cut.index())?.ok_or("missing test cut")?;
++                let id = NodeId(row.as_slice().try_into()?);
++                read_verified_node_with(&tx, id, |_| Ok(()))
++            };
++            let left = select(cut(b"A"))?;
++            let right = select(cut(b"B"))?;
++            assert_ne!(left.data, right.data);
++            assert_eq!(left.children[2], right.children[2]);
++            assert_eq!(cut(b"B").load(&tx, bytes.len())?.unwrap().bytes.as_ref(), bytes.as_ref());
++            assert!(cut(b"B").load(&tx, bytes.len() - 1).is_err());
++        }
++        store.close().await?;
++        Ok(())
 +    }
 +}
 diff --git a/crates/wosy-daemon/src/retention_plan.rs b/crates/wosy-daemon/src/retention_plan.rs
@@ -10759,7 +11429,7 @@ index 942cdb6..e662584 100644
 +    }
 +}
 diff --git a/crates/wosy-protocol/src/lib.rs b/crates/wosy-protocol/src/lib.rs
-index acc34ef..bc67c65 100644
+index acc34ef..d7009b1 100644
 --- a/crates/wosy-protocol/src/lib.rs
 +++ b/crates/wosy-protocol/src/lib.rs
 @@ -23,7 +23,7 @@ pub use build_diagnostics::{
@@ -10771,7 +11441,7 @@ index acc34ef..bc67c65 100644
  };
  #[cfg(all(target_os = "linux", feature = "native-diagnostics"))]
  pub mod native_diagnostics;
-@@ -108,6 +108,10 @@ pub enum Kind {
+@@ -108,6 +108,11 @@ pub enum Kind {
      SemanticCheckQuery,
      SemanticCheckScalarFact,
      SemanticCheckQueryWithFact,
@@ -10779,14 +11449,15 @@ index acc34ef..bc67c65 100644
 +    CheckSelectionFiles,
 +    CheckSelectionQueries,
 +    RetainedExecutableLlvm,
++    RetainedExecutableLlvmBody,
  }
 
  impl Kind {
-@@ -119,6 +123,7 @@ impl Kind {
+@@ -119,6 +124,7 @@ impl Kind {
              BaseDeclarations, ModuleDeclarations, BuildDiagnosticReceipt, SavedBuildDiagnostic,
              SemanticSnapshot, SemanticComptime, SemanticBuild, SemanticCheck, SemanticCheckPartial, SemanticCheckModulePartial,
              SemanticCheckQuery, SemanticCheckScalarFact, SemanticCheckQueryWithFact,
-+            SemanticCheckSelection, CheckSelectionFiles, CheckSelectionQueries, RetainedExecutableLlvm,
++            SemanticCheckSelection, CheckSelectionFiles, CheckSelectionQueries, RetainedExecutableLlvm, RetainedExecutableLlvmBody,
          ];
          tags.get(tag.checked_sub(1)? as usize).copied()
      }
