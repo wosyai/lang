@@ -107,7 +107,7 @@ pub(super) fn emit_expression<'ctx, 'module>(
                     }
                     Ok(value)
                 }),
-        ScalarExpression::Assignment(assignment) => super::emit_assignment(context, state, assignment, true),
+        ScalarExpression::Assignment(assignment) => super::emit_assignment(context, state, assignment, 1),
         ScalarExpression::Name { name, .. } => {
             if name == "null" {
                 return Ok(EmitValue::Basic(
@@ -440,7 +440,7 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
                     }
                     Ok(value)
                 }),
-        ScalarExpression::Assignment(assignment) => super::emit_project_assignment(context, state, assignment, module, modules, true),
+        ScalarExpression::Assignment(assignment) => super::emit_project_assignment(context, state, assignment, module, modules, 1),
         ScalarExpression::Member {
             receiver,
             name,

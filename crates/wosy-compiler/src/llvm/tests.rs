@@ -10772,3 +10772,27 @@ u8() inspect = fn {
         }
     }
 }
+
+#[test]
+fn a_discarded_previous_lane_does_not_read_a_destination_moved_on_the_rhs() {
+    let text = "%%start
+struct Cell { u8 value; }
+u8() inspect = fn {
+    Cell left = { .value = 3; };
+    Cell right = { .value = 8; };
+    Cell next = { .value = 9; };
+    Cell old_left = (left, right = right, next);
+    old_left.value + 2 * left.value + 4 * right.value
+};
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{layout:?}: {:?}", build.diagnostics());
+        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = emitted.expect("do not read a moved destination just to discard it").to_text();
+            assert!(llvm.contains("assignment_previous"));
+            assert!(!llvm.contains("insertvalue { [1 x i8], [1 x i8] }"));
+        }
+    }
+}

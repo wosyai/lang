@@ -1019,7 +1019,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         row: &ConditionalOutputProjection,
     ) -> Result<ReferenceBlockResult, ReferenceAnalysisError> {
         if let ScalarExpression::Assignment(assignment) = expression {
-            let scalar = self.ordinary_previous_assignment(assignment, scope, primary.expression)?;
+            let scalar = self.ordinary_previous_assignment(assignment, scope, primary.expression, row.types.len())?;
             let mut output_points = self.assignment_previous_outputs[&primary.expression].clone();
             output_points.truncate(row.types.len());
             return Ok(ReferenceBlockResult { scalar: Some(scalar), output_points });
@@ -1302,6 +1302,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         assignment: &ScalarAssignment,
         scope: ReferenceScopeId,
         ordinal: OccurrenceOrdinal,
+        previous_count: usize,
     ) -> Result<ReferenceValue, ReferenceAnalysisError> {
         let parent = OccurrenceParent::Expression(ordinal);
         let unsupported = || self.missing_context(assignment.span,
@@ -1324,7 +1325,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     ScalarPlace::Name { .. } | ScalarPlace::Dereference { .. } => break false,
                 }
             };
-            if moves_element {
+            if position < previous_count && moves_element {
                 match copy_policy(ty, self.structs, self.enums, &self.generic_parameters)
                     .map_err(|_| self.missing_context(target.target_span, ReferenceAnalysisErrorReason::MissingResolvedBinding))?
                 {
@@ -1335,7 +1336,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 }
             }
             let checked = matches!(ty, ScalarType::CheckedReference { .. });
-            if !checked && !self.assignment_previous_is_plain(ty) {
+            if position < previous_count && !checked && !self.assignment_previous_is_plain(ty) {
                 return Err(unsupported());
             }
             checked_outputs.push(checked);
@@ -1343,7 +1344,12 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let mut replacements = Vec::with_capacity(assignment.targets.len());
         for (position, rhs) in assignment.rhs().evaluations() {
             let ordinal = self.expression_ordinal(parent, OccurrenceEdge::AssignmentExpressionRhs(position));
-            let value = self.expression(rhs, scope, ordinal)?;
+            let value = if let ScalarExpression::Assignment(nested) = rhs {
+                let remaining = assignment.targets.len().saturating_sub(replacements.len());
+                self.ordinary_previous_assignment(nested, scope, ordinal, remaining)?
+            } else {
+                self.expression(rhs, scope, ordinal)?
+            };
             let point = self.cursor.expect("evaluated assignment RHS");
             self.move_value(rhs, scope, ordinal)?;
             if let Some(outputs) = self.assignment_previous_outputs.get(&ordinal) {
@@ -1401,7 +1407,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 target.target_span, scope, BTreeSet::new());
         }
         let mut captured = Vec::with_capacity(destinations.len());
-        for ((target, saved), &checked) in assignment.targets.iter().zip(&destinations).zip(&checked_outputs) {
+        for ((target, saved), &checked) in assignment.targets.iter().zip(&destinations).zip(&checked_outputs).take(previous_count) {
             if checked {
                 if let ReferenceAssignmentDestination::Resolved(place) = saved {
                     if place.projections.is_empty() {
@@ -1469,7 +1475,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 writes.push(write);
             }
         }
-        if checked_outputs.first() == Some(&true) {
+        if previous_count > 0 && checked_outputs.first() == Some(&true) {
             self.uncomputed_point(CfgPointKind::AssignmentOutputForward { captured: first_previous.expect("first previous value") },
                 assignment.span, scope);
             Ok(ReferenceValue::Uncomputed)
@@ -1502,7 +1508,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 Ok(ReferenceValue::Other)
             }
             ScalarExpression::Assignment(assignment) =>
-                self.ordinary_previous_assignment(assignment, scope, ordinal),
+                self.ordinary_previous_assignment(assignment, scope, ordinal, 1),
             ScalarExpression::If {
                 condition,
                 then_branch,
@@ -3570,6 +3576,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             BTreeSet::new(),
                         );
                         ReferenceValue::Other
+                    } else if let (ScalarBindingOutputOrigin::SingleExpression,
+                        ScalarExpression::Assignment(assignment)) = (&binding.output_origin, primary)
+                    {
+                        self.ordinary_previous_assignment(assignment, scope, primary_ordinal, binding.receivers.len())?
                     } else {
                         self.expression(primary, scope, primary_ordinal)?
                     };
@@ -3777,14 +3787,19 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     let mut values = Vec::new();
                     for evaluation in group.rhs_evaluations() {
                         let value = &assignment.values[evaluation.position];
-                        let result = self.expression(value, scope, evaluation.expression)?;
+                        let result = if let ScalarExpression::Assignment(nested) = value {
+                            let remaining = assignment.targets.len().saturating_sub(values.len());
+                            self.ordinary_previous_assignment(nested, scope, evaluation.expression, remaining)?
+                        } else {
+                            self.expression(value, scope, evaluation.expression)?
+                        };
                         let rhs_point = self.assignment_previous_outputs.get(&evaluation.expression)
                             .and_then(|outputs| outputs.first()).copied()
                             .unwrap_or_else(|| self.cursor.expect("evaluated assignment output"));
                         self.move_value(value, scope, evaluation.expression)?;
                         let produces_values = self.call_sites.checked_call_signatures.get(&evaluation.expression)
                             .is_none_or(|signature| !signature.outputs.outputs.is_empty());
-                        if produces_values {
+                        if produces_values && values.len() < assignment.targets.len() {
                             values.push((result, rhs_point));
                         }
                         for projection in group.projected_outputs().filter(|projection| projection.producer == *evaluation) {

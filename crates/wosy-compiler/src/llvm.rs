@@ -1945,6 +1945,11 @@ fn emit_binding_value<'ctx, 'module>(
     state: &mut EmitState<'ctx, 'module>,
     binding: &crate::ScalarBinding,
 ) -> Result<EmitValue<'ctx>, String> {
+    if let ScalarExpression::Assignment(assignment) = &binding.value {
+        if binding.output_origin == ScalarBindingOutputOrigin::SingleExpression {
+            return emit_assignment(context, state, assignment, binding.receivers.len());
+        }
+    }
     if binding.output_sequence.outputs.len() == 1 {
         return emit_typed_expression(context, state, &binding.value, &binding.declared_type);
     }
@@ -2381,6 +2386,11 @@ fn emit_project_binding_value<'ctx, 'module>(
     module: &ScalarModule,
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
+    if let ScalarExpression::Assignment(assignment) = &binding.value {
+        if binding.output_origin == ScalarBindingOutputOrigin::SingleExpression {
+            return emit_project_assignment(context, state, assignment, module, modules, binding.receivers.len());
+        }
+    }
     if binding.output_sequence.outputs.len() == 1 {
         return emit_project_typed_expression(
             context,
@@ -3449,7 +3459,7 @@ fn emit_project_block_at<'ctx, 'module>(
                 emit_project_expression(context, state, expression, module, modules)?;
             }
             ScalarBlockItem::Assignment(assignment) => {
-                emit_project_assignment(context, state, assignment, module, modules, false)?;
+                emit_project_assignment(context, state, assignment, module, modules, 0)?;
             }
         }
     }
@@ -3504,8 +3514,9 @@ fn emit_final_outputs<'ctx, 'module>(
     emission: BlockEmission<'_>,
 ) -> Result<EmitValue<'ctx>, String> {
     if let (Some(expression), Some(outputs)) = (block.tail_assignment(), emission.ordered_outputs()) {
-        let previous = emit_expression(context, state, expression)?;
+        let ScalarExpression::Assignment(assignment) = expression else { unreachable!() };
         let arity = outputs.outputs.len();
+        let previous = emit_assignment(context, state, assignment, arity)?;
         let values = (0..arity).map(|position| {
             record_forwarded_return_owner(context, state, expression, position)?;
             extract_output(state, &previous, position)
@@ -3642,8 +3653,9 @@ fn emit_project_final_outputs<'ctx, 'module>(
     emission: BlockEmission<'_>,
 ) -> Result<EmitValue<'ctx>, String> {
     if let (Some(expression), Some(outputs)) = (block.tail_assignment(), emission.ordered_outputs()) {
-        let previous = emit_project_expression(context, state, expression, module, modules)?;
+        let ScalarExpression::Assignment(assignment) = expression else { unreachable!() };
         let arity = outputs.outputs.len();
+        let previous = emit_project_assignment(context, state, assignment, module, modules, arity)?;
         let values = (0..arity).map(|position| {
             record_forwarded_return_owner(context, state, expression, position)?;
             extract_output(state, &previous, position)
@@ -3908,7 +3920,7 @@ fn stage_runtime_array_assignments<'ctx>(
     assignment: &ScalarAssignment,
     values: &[AssignmentValue<'ctx>],
     destinations: &[AssignmentDestination<'ctx>],
-    capture_result: bool,
+    previous_count: usize,
 ) -> Result<Vec<Option<RuntimeArrayAssignment<'ctx>>>, String> {
     let mut owns = values
         .iter()
@@ -3971,7 +3983,7 @@ fn stage_runtime_array_assignments<'ctx>(
             let AssignmentDestination::Existing(slot) = destination else {
                 return Err("runtime array field assignment requires existing storage".into());
             };
-            let previous = if capture_result || transferred.contains(slot) || retains_storage[position] {
+            let previous = if position < previous_count || transferred.contains(slot) || retains_storage[position] {
                 None
             } else {
                 let mut previous = ownership::capture_runtime_array_slot_release(context, state, *slot)?;
@@ -4013,7 +4025,7 @@ fn stage_runtime_array_assignments<'ctx>(
         }
         let protected = retains_storage[position]
             || matches!(destination, AssignmentDestination::Existing(slot) if transferred.contains(slot));
-        let previous = if capture_result || protected {
+        let previous = if position < previous_count || protected {
             None
         } else {
             if let Some((global, ScalarType::RuntimeArray { .. })) = state.globals.get(name) {
@@ -4215,11 +4227,11 @@ fn capture_previous_assignment_outputs<'ctx>(
     assignment: &ScalarAssignment,
     values: &[AssignmentValue<'ctx>],
     destinations: &[AssignmentDestination<'ctx>],
-    capture_result: bool,
+    previous_count: usize,
 ) -> Result<Vec<(ScalarType, EmitValue<'ctx>)>, String> {
     let mut saved = Vec::new();
-    if capture_result {
-        for ((target, staged), destination) in assignment.targets.iter().zip(values).zip(destinations) {
+    {
+        for ((target, staged), destination) in assignment.targets.iter().zip(values).zip(destinations).take(previous_count) {
             if matches!(staged.ty, ScalarType::RuntimeArray { .. })
                 && matches!(destination, AssignmentDestination::Existing(_))
             {
@@ -4279,7 +4291,7 @@ fn emit_assignment<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     assignment: &ScalarAssignment,
-    capture_result: bool,
+    previous_count: usize,
 ) -> Result<EmitValue<'ctx>, String> {
     let expected = assignment
         .targets
@@ -4290,9 +4302,13 @@ fn emit_assignment<'ctx, 'module>(
         context,
         state,
         &assignment.values,
+        assignment.targets.len(),
         |position| expected.get(position).and_then(Option::as_ref),
-        |state, value, expected| match expected {
-            _ if matches!(value, ScalarExpression::Assignment(_)) => emit_expression(context, state, value),
+        |state, value, expected, remaining| match expected {
+            _ if matches!(value, ScalarExpression::Assignment(_)) => {
+                let ScalarExpression::Assignment(assignment) = value else { unreachable!() };
+                emit_assignment(context, state, assignment, remaining)
+            },
             Some(ty) => emit_typed_expression(context, state, value, ty),
             None => emit_expression(context, state, value),
         },
@@ -4304,7 +4320,7 @@ fn emit_assignment<'ctx, 'module>(
         .map(|(target, value)| retain_assignment_destination(context, state, target, &value.ty, None))
         .collect::<Result<Vec<_>, String>>()?;
     let mut saved = capture_previous_assignment_outputs(
-        context, state, assignment, &values, &destinations, capture_result,
+        context, state, assignment, &values, &destinations, previous_count,
     )?;
     let mut previous = assignment
         .targets
@@ -4317,13 +4333,13 @@ fn emit_assignment<'ctx, 'module>(
         .collect::<Result<Vec<_>, String>>()?;
     let owners =
         stage_joined_assignment_owners(context, state, assignment, &values, &mut previous)?;
-    if capture_result {
-        for previous in previous.iter_mut().flatten() {
+    if previous_count > 0 {
+        for previous in previous.iter_mut().take(previous_count).flatten() {
             previous.owner = context.bool_type().const_zero();
         }
     }
     let runtime_arrays =
-        stage_runtime_array_assignments(context, state, assignment, &values, &destinations, capture_result)?;
+        stage_runtime_array_assignments(context, state, assignment, &values, &destinations, previous_count)?;
     let discarded = values.split_off(assignment.targets.len().min(values.len()));
     for (position, (((((target, staged), destination), previous), joined_owner), runtime_array)) in
         assignment
@@ -4353,7 +4369,7 @@ fn emit_assignment<'ctx, 'module>(
         else {
             continue;
         };
-        if !capture_result && replaces_existing && memory::uses_address_value(&ty, state.layouts) {
+        if position >= previous_count && replaces_existing && memory::uses_address_value(&ty, state.layouts) {
             runtime_array::drop_inline_owners(context, state, destination, &ty)?;
         }
         let expression = &assignment.values[source_expression];
@@ -4370,7 +4386,7 @@ fn emit_assignment<'ctx, 'module>(
             joined_owner,
         )?;
         transition_runtime_array_assignment(context, state, target, runtime_array)?;
-        if capture_result {
+        if previous_count > 0 {
             install_checked_replacement_for_previous_assignment(state, target, expression, &ty, checked_replacement_owner);
         }
         store_value(context, state, destination, &ty, value)?;
@@ -4394,7 +4410,7 @@ fn emit_project_assignment<'ctx, 'module>(
     assignment: &ScalarAssignment,
     module: &ScalarModule,
     modules: &[&ScalarModule],
-    capture_result: bool,
+    previous_count: usize,
 ) -> Result<EmitValue<'ctx>, String> {
     let names = state.project_names.expect("project emission names");
     let scope = names.for_module(module);
@@ -4418,9 +4434,13 @@ fn emit_project_assignment<'ctx, 'module>(
         context,
         state,
         &assignment.values,
+        assignment.targets.len(),
         |position| expected.get(position).and_then(|(ty, _)| ty.as_ref()),
-        |state, value, expected| match expected {
-            _ if matches!(value, ScalarExpression::Assignment(_)) => emit_project_expression(context, state, value, module, modules),
+        |state, value, expected, remaining| match expected {
+            _ if matches!(value, ScalarExpression::Assignment(_)) => {
+                let ScalarExpression::Assignment(assignment) = value else { unreachable!() };
+                emit_project_assignment(context, state, assignment, module, modules, remaining)
+            },
             Some(ty) => emit_project_typed_expression(context, state, value, ty, module, modules),
             None => emit_project_expression(context, state, value, module, modules),
         },
@@ -4446,7 +4466,7 @@ fn emit_project_assignment<'ctx, 'module>(
         })
         .collect::<Result<Vec<_>, String>>()?;
     let mut saved = capture_previous_assignment_outputs(
-        context, state, assignment, &values, &destinations, capture_result,
+        context, state, assignment, &values, &destinations, previous_count,
     )?;
     let mut previous = assignment
         .targets
@@ -4459,13 +4479,13 @@ fn emit_project_assignment<'ctx, 'module>(
         .collect::<Result<Vec<_>, String>>()?;
     let owners =
         stage_joined_assignment_owners(context, state, assignment, &values, &mut previous)?;
-    if capture_result {
-        for previous in previous.iter_mut().flatten() {
+    if previous_count > 0 {
+        for previous in previous.iter_mut().take(previous_count).flatten() {
             previous.owner = context.bool_type().const_zero();
         }
     }
     let runtime_arrays =
-        stage_runtime_array_assignments(context, state, assignment, &values, &destinations, capture_result)?;
+        stage_runtime_array_assignments(context, state, assignment, &values, &destinations, previous_count)?;
     let discarded = values.split_off(assignment.targets.len().min(values.len()));
     for (position, (((((target, staged), destination), previous), joined_owner), runtime_array)) in
         assignment
@@ -4495,7 +4515,7 @@ fn emit_project_assignment<'ctx, 'module>(
         else {
             continue;
         };
-        if !capture_result && replaces_existing && memory::uses_address_value(&ty, state.layouts) {
+        if position >= previous_count && replaces_existing && memory::uses_address_value(&ty, state.layouts) {
             runtime_array::drop_inline_owners(context, state, destination, &ty)?;
         }
         let expression = &assignment.values[source_expression];
@@ -4512,7 +4532,7 @@ fn emit_project_assignment<'ctx, 'module>(
             joined_owner,
         )?;
         transition_runtime_array_assignment(context, state, target, runtime_array)?;
-        if capture_result {
+        if previous_count > 0 {
             install_checked_replacement_for_previous_assignment(state, target, expression, &ty, checked_replacement_owner);
         }
         store_value(context, state, destination, &ty, value)?;
@@ -5059,11 +5079,13 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     expressions: &[ScalarExpression],
+    output_capacity: usize,
     expected: impl Fn(usize) -> Option<&'expected ScalarType>,
     emit: impl FnMut(
         &mut EmitState<'ctx, 'module>,
         &ScalarExpression,
         Option<&ScalarType>,
+        usize,
     ) -> Result<EmitValue<'ctx>, String>,
 ) -> Result<Vec<AssignmentValue<'ctx>>, String> {
     let mut emit = emit;
@@ -5075,7 +5097,7 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
                 .is_some_and(|ordinal| aggregate.same_array_rebind(ordinal))
         });
         let expected_type = expected(position);
-        let value = emit(state, expression, expected_type)?;
+        let value = emit(state, expression, expected_type, output_capacity.saturating_sub(position))?;
         let joined_source = if let ScalarExpression::Name { name, .. } = expression {
             if let Some((owner_slot, _)) = state.joined_return_bindings.get(name) {
                 let storage = state
@@ -5220,9 +5242,9 @@ fn emit_block_item<'ctx, 'module>(
             Ok(EmitValue::Unit)
         }
         ScalarBlockItem::Expression(ScalarExpression::Assignment(assignment)) =>
-            emit_assignment(context, state, assignment, false),
+            emit_assignment(context, state, assignment, 0),
         ScalarBlockItem::Expression(expression) => emit_expression(context, state, expression),
-        ScalarBlockItem::Assignment(assignment) => emit_assignment(context, state, assignment, false),
+        ScalarBlockItem::Assignment(assignment) => emit_assignment(context, state, assignment, 0),
     }
 }
 
@@ -5264,12 +5286,12 @@ fn emit_project_block_item<'ctx, 'module>(
             Ok(EmitValue::Unit)
         }
         ScalarBlockItem::Expression(ScalarExpression::Assignment(assignment)) =>
-            emit_project_assignment(context, state, assignment, module, modules, false),
+            emit_project_assignment(context, state, assignment, module, modules, 0),
         ScalarBlockItem::Expression(expression) => {
             emit_project_expression(context, state, expression, module, modules)
         }
         ScalarBlockItem::Assignment(assignment) => {
-            emit_project_assignment(context, state, assignment, module, modules, false)
+            emit_project_assignment(context, state, assignment, module, modules, 0)
         }
     }
 }

@@ -1375,7 +1375,6 @@ fn assignment_type_in_module(
                 diagnostics,
                 overloads,
                 inference,
-                capture_result,
             )
         })
         .collect::<Vec<_>>();
@@ -1496,7 +1495,6 @@ fn assignment_target_type_in_module(
     diagnostics: &mut Vec<super::Diagnostic>,
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
-    capture_result: bool,
 ) -> Option<ScalarType> {
     if let Some(receiver) = &target.receiver {
         if let Some(namespace) = module
@@ -1568,7 +1566,6 @@ fn assignment_target_type_in_module(
             diagnostics,
             overloads,
             inference,
-            capture_result,
         )),
     }
 }
@@ -5669,18 +5666,6 @@ fn checked_address_type_in_module(
     }
 }
 
-fn is_writable_array_element(place: &ScalarPlace) -> bool {
-    let ScalarPlace::Index { base, .. } = place else { return false };
-    let mut root = base.as_ref();
-    loop {
-        match root {
-            ScalarPlace::Name { name, .. } => return !is_const_binding_name(name),
-            ScalarPlace::Dereference { .. } => return true, // writable path checked mutability
-            ScalarPlace::Field { base, .. } | ScalarPlace::Index { base, .. } => root = base,
-        }
-    }
-}
-
 fn place_is_direct_const_projection(mut place: &ScalarPlace) -> bool {
     loop {
         match place {
@@ -5699,7 +5684,6 @@ fn writable_place_type(
     diagnostics: &mut Vec<super::Diagnostic>,
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
-    capture_result: bool,
 ) -> ScalarType {
     if place_is_direct_const_projection(place) {
         diagnostics.push(diagnostic(program, "B0007",
@@ -5723,18 +5707,6 @@ fn writable_place_type(
         return ScalarType::Error;
     }
     let ty = projected_path_type(ProjectedAccess::Write, place, scope, program, diagnostics, overloads, inference);
-    if capture_result && is_writable_array_element(place)
-        && copy_policy(&ty, program.structs, program.enums, &BTreeSet::new())
-                == Ok(CopyPolicy::Move)
-    {
-        diagnostics.push(diagnostic(
-            program,
-            "B0003",
-            "array elements cannot be moved individually",
-            target_span,
-        ));
-        return ScalarType::Error;
-    }
     ty
 }
 
@@ -5747,7 +5719,6 @@ fn writable_place_type_in_module(
     diagnostics: &mut Vec<super::Diagnostic>,
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
-    capture_result: bool,
 ) -> ScalarType {
     if place_is_direct_const_projection(place) {
         diagnostics.push(module_diagnostic(module, "B0007",
@@ -5780,26 +5751,6 @@ fn writable_place_type_in_module(
         overloads,
         inference,
     );
-    if capture_result && is_writable_array_element(place)
-        && copy_policy_with(
-                &ty,
-                &BTreeSet::new(),
-                &mut |id| modules.iter().find(|candidate| candidate.source == &id.source)
-                    .and_then(|owner| owner.structs.iter().find(|structure| structure.id == *id))
-                    .map(|structure| structure.copy_policy),
-                &mut |id| modules.iter().find(|candidate| candidate.source == &id.source)
-                    .and_then(|owner| owner.enums.iter().find(|enumeration| enumeration.id == *id))
-                    .map(|enumeration| enumeration.copy_policy),
-            ) == Ok(CopyPolicy::Move)
-    {
-        diagnostics.push(module_diagnostic(
-            module,
-            "B0003",
-            "array elements cannot be moved individually",
-            target_span,
-        ));
-        return ScalarType::Error;
-    }
     ty
 }
 
@@ -8223,7 +8174,7 @@ fn assignment_type(
         .targets
         .iter()
         .map(|target| {
-            assignment_target_type(target, scope, program, diagnostics, overloads, inference, capture_result)
+            assignment_target_type(target, scope, program, diagnostics, overloads, inference)
         })
         .collect::<Vec<_>>();
     let previous = capture_result.then(|| {
@@ -8354,7 +8305,6 @@ fn assignment_target_type(
     diagnostics: &mut Vec<super::Diagnostic>,
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
-    capture_result: bool,
 ) -> Option<ScalarType> {
     match &target.place {
         ScalarPlace::Name { name, span } => {
@@ -8380,7 +8330,6 @@ fn assignment_target_type(
             diagnostics,
             overloads,
             inference,
-            capture_result,
         )),
     }
 }
