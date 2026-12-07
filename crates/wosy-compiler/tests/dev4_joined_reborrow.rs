@@ -1916,3 +1916,38 @@ if (inspect(true) != 247 || inspect(false) != 159) { core.system_panic(); };
     assert_ne!(repeated, PROGRAM);
     check(&repeated, Expected::Declined);
 }
+
+#[test]
+fn selected_sibling_partial_move_can_be_reinitialized_through_exact_carrier() {
+    let program = r#"%%start
+struct Cell { i32 value; }
+struct Board { i32 left; Cell right; }
+i32(bool) inspect = fn(choose) {
+    Cell right_one = { .value = 24; };
+    Cell right_two = { .value = 15; };
+    Board first = { .left = 7; .right = right_one; };
+    Board second = { .left = 9; .right = right_two; };
+    *!Board parent = null;
+    if (choose) { parent = &!first; } else { parent = &!second; };
+    *i32 child = &(*parent).left;
+    Cell taken = (*parent).right;
+    Cell replacement = { .value = 31; };
+    (*parent).right = replacement;
+    i32 seen = *child;
+    Board rebuilt = *parent;
+    10000 * seen + 100 * taken.value + rebuilt.right.value
+};
+if (inspect(true) != 72431 || inspect(false) != 91531) { core.system_panic(); };
+%%end
+"#;
+    check_case(program, Expected::Valid, Some("WOSY_JOINED_PARTIAL_REINITIALIZE_IR_DIR"));
+    let no_reinitialize = program.replace("    (*parent).right = replacement;\n", "");
+    let parent_before_child_last_read = program.replace(
+        "    i32 seen = *child;\n    Board rebuilt = *parent;",
+        "    Board rebuilt = *parent;\n    i32 seen = *child;",
+    );
+    for negative in [&no_reinitialize, &parent_before_child_last_read] {
+        assert_ne!(program, *negative);
+        check(negative, Expected::Declined);
+    }
+}
