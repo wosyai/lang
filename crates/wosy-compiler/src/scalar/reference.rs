@@ -2391,7 +2391,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 let mut indexed_root_release = None;
                 let mut named_release_binding = None;
                 let mut argument_points = Vec::new();
+                let mut argument_entries = Vec::new();
                 let signature = calls.checked_call_signatures.get(&ordinal);
+                let record_argument_entries = self.joined_local_reborrow && signature.is_some_and(|signature|
+                    signature.parameters.iter().any(shared_scalar_formal_type));
                 let widened_borrow = (|| {
                     let owners = self.widened_arrays.as_ref()?;
                     if !self.generic_parameters.is_empty()
@@ -2433,6 +2436,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 for (position, argument) in arguments.iter().enumerate() {
                     let ordinal =
                         self.expression_ordinal(parent, OccurrenceEdge::CallArgument(position));
+                    if record_argument_entries {
+                        argument_entries.push(CfgPointId(self.cfg.points.len()));
+                    }
                     let array_length = target == ResolvedCallTarget::Core(CoreOperationId::ArrayLen);
                     let fixed_module_extent = array_length && self.module_extent_operand(argument, ordinal);
                     if fixed_module_extent {
@@ -2800,25 +2806,46 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     let mut shared_reads = Vec::new();
                     for (index, (&point, parameter)) in argument_points.iter().zip(parameter_types).enumerate() {
                         let occurrence = self.expression_ordinal(parent, OccurrenceEdge::CallArgument(index));
+                        let entry = *argument_entries.get(index)?;
+                        let next = argument_entries.get(index + 1).copied();
                         let actual = self.cfg.points.get(point.0)?;
-                        let ordered = match argument_points.get(index + 1) {
-                            Some(successor) => actual.successors.as_slice() == [*successor],
-                            // The call CFG point will be appended immediately after the final argument.
-                            None => actual.successors.is_empty(),
-                        };
-                        let shared = shared_scalar_formal_type(parameter);
-                        let plain_name = matches!((&actual.kind, calls.prepared_plain_name(occurrence)),
-                            (CfgPointKind::Read { binding }, Some(PlainNameIdentity::Lexical(expected)))
-                            if binding == expected);
-                        let scalar_literal = !shared && matches!(&actual.kind, CfgPointKind::Evaluate(
-                            ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. }
-                                | ScalarExpression::Float { .. } | ScalarExpression::Char { .. }));
-                        if actual.scope != scope || !ordered
+                        if actual.scope != scope
                             || calls.structure.checked_types.expressions.get(&occurrence) != Some(parameter)
-                            || !(plain_name || scalar_literal)
                         { return None; }
-                        if shared {
+                        match (next, actual.successors.as_slice()) {
+                            (Some(entry), [successor]) if entry == *successor => {},
+                            // The call point will be appended after the last
+                            // argument, when the exact typed inputs are known.
+                            (None, []) => {},
+                            _ => return None,
+                        }
+                        if shared_scalar_formal_type(parameter) {
+                            if entry != point || !matches!((&actual.kind, calls.prepared_plain_name(occurrence)),
+                                (CfgPointKind::Read { binding }, Some(PlainNameIdentity::Lexical(expected)))
+                                if binding == expected)
+                            { return None; }
                             shared_reads.push(point);
+                        } else {
+                            // Permit a pure computed scalar only when its
+                            // entire authored evaluation stays in this exact
+                            // interval and exits through the typed result.
+                            let pure = self.cfg.points.get(entry.0..=point.0)?.iter().all(|operation| {
+                                operation.scope == scope
+                                    && (operation.id == point || !operation.successors.is_empty()
+                                        && operation.successors.iter().all(|successor|
+                                            operation.id < *successor && *successor <= point))
+                                    && match &operation.kind {
+                                        CfgPointKind::Read { binding } =>
+                                            self.binding_types.get(binding).is_some_and(aggregate::ordinary_value),
+                                        CfgPointKind::Evaluate(ScalarExpression::Integer { .. }
+                                            | ScalarExpression::Boolean { .. } | ScalarExpression::Float { .. }
+                                            | ScalarExpression::Char { .. } | ScalarExpression::Binary { .. }
+                                            | ScalarExpression::Unary { .. }) => true,
+                                        CfgPointKind::Branch { .. } | CfgPointKind::Join => true,
+                                        _ => false,
+                                    }
+                            });
+                            if !pure { return None; }
                         }
                     }
                     (!shared_reads.is_empty()).then_some(shared_reads)
@@ -12271,20 +12298,19 @@ fn joined_root_reborrow_binding<'a>(
                     continue;
                 }
                 if !writable && read_calls.get(&rest.id).is_some_and(|&call| {
-                    match &deref.kind {
+                    points.get(call.0).is_some_and(|point| match &point.kind {
                         CfgPointKind::Call { output: 0, argument_points, .. } =>
-                            call == deref.id && argument_points.last() == Some(&rest.id),
-                        // Existing proof metadata covers the full argument chain.
-                        // Accept only its exact consecutive reads, never other reads
-                        // between the producer and the invocation.
-                        CfgPointKind::Read { .. }
-                        | CfgPointKind::Evaluate(ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. }
-                            | ScalarExpression::Float { .. } | ScalarExpression::Char { .. }) =>
-                            points.get(call.0).is_some_and(|point| matches!(&point.kind,
-                                CfgPointKind::Call { output: 0, argument_points, .. }
-                                    if argument_points.windows(2).any(|pair| pair == [rest.id, deref.id]))),
+                            if argument_points.last() == Some(&rest.id) {
+                                deref.id == call
+                            } else {
+                                // The exact authored argument receipt has
+                                // certified this successor as the entry to
+                                // the next typed argument evaluation.
+                                argument_points.windows(2).any(|pair|
+                                    pair[0] == rest.id && rest.id < deref.id && deref.id <= pair[1])
+                            },
                         _ => false,
-                    }
+                    })
                 }) {
                     continue;
                 }

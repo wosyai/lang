@@ -2030,3 +2030,39 @@ if (inspect(true) != 14 || inspect(false) != 12) { core.system_panic(); };
     assert_ne!(program, early_write);
     check(&early_write, Expected::Declined);
 }
+
+
+#[test]
+fn shared_reader_uses_exact_computed_actual_scalar_intervals() {
+    let program = r#"%%start
+u8(bool,*u8,u8) read_selected = fn(adjust, value, offset) {
+    u8 observed = *value;
+    if (adjust) { observed + offset } else { observed }
+};
+u8(bool) inspect = fn(choose) {
+    u8 first = 7;
+    u8 second = 9;
+    u8 offset = 3;
+    *!u8 owner = null;
+    if (choose) { owner = &!first; } else { owner = &!second; };
+    *u8 child = &(*owner);
+    u8 observed = read_selected(choose && offset > 0, child, offset + 1);
+    first = 22;
+    if (first == 22) { observed } else { 0 }
+};
+if (inspect(true) != 11 || inspect(false) != 9) { core.system_panic(); };
+%%end"#;
+    check_case(program, Expected::Valid, Some("WOSY_JOINED_COMPUTED_SCALAR_ARGUMENTS_IR_DIR"));
+    let mutation = program.replace(
+        "    u8 observed = read_selected(choose && offset > 0, child, offset + 1);\n    first = 22;",
+        "    first = 22;\n    u8 observed = read_selected(choose && offset > 0, child, offset + 1);",
+    );
+    assert_ne!(program, mutation);
+    check(&mutation, Expected::Declined);
+    let effectful = program.replace(
+        "read_selected(choose && offset > 0, child, offset + 1)",
+        "read_selected(choose && offset > 0, child, if (choose) { first = 22; offset + 1 } else { offset + 1 })",
+    );
+    assert_ne!(program, effectful);
+    check(&effectful, Expected::Declined);
+}
