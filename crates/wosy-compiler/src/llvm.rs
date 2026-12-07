@@ -37,7 +37,7 @@ use crate::{
 pub enum LlvmValueType {
     Void,
     Aggregate(Vec<LlvmValueType>),
-    InlineBytes(u32),
+    InlineBytes(u64),
     I1,
     I16,
     I32,
@@ -1675,8 +1675,11 @@ fn finish_partition<'ctx>(
     let text = module.print_to_string().to_string();
     let metadata = match metadata {
         PartitionMetadata::ExternsOnly => Vec::new(),
-        PartitionMetadata::Full => functions
-            .iter()
+        PartitionMetadata::Full => {
+            let target_data = inkwell::targets::TargetData::create(
+                module.get_data_layout().as_str().to_str().map_err(|error| error.to_string())?,
+            );
+            functions.iter()
             .filter_map(|(name, function)| {
                 let (result, parameters) = if name == "main" {
                     (LlvmValueType::I32, &[][..])
@@ -1685,7 +1688,7 @@ fn finish_partition<'ctx>(
                         return None;
                     };
                     (match function.get_type().get_return_type() {
-                        Some(BasicTypeEnum::ArrayType(bytes)) => LlvmValueType::InlineBytes(bytes.len()),
+                        Some(BasicTypeEnum::ArrayType(bytes)) => LlvmValueType::InlineBytes(target_data.get_store_size(&bytes)),
                         _ => function_value_result(outputs).ok()?,
                     }, parameters.as_slice())
                 };
@@ -1706,7 +1709,8 @@ fn finish_partition<'ctx>(
                     body: String::new(),
                 })
             })
-            .collect(),
+            .collect()
+        },
     };
     let first_external_group = if externs.is_empty() {
         0
@@ -1862,6 +1866,13 @@ impl<'a> InlineResultShapes<'a> {
         let ScalarType::Callable { outputs, .. } = signature else { return Ok(None); };
         let [output] = outputs.outputs.as_slice() else { return Ok(None); };
         if matches!(output.ty, ScalarType::Enum(_)) && memory::uses_address_value(&output.ty, layouts) {
+            return Ok(Some(storage_type(context, &output.ty, layouts, target_layout)?));
+        }
+        if matches!(output.ty, ScalarType::Array { .. })
+            && self.fixed_inline(&output.ty, &mut HashMap::new(), true)
+        {
+            // Fixed-size array results, like records, need value storage
+            // transferred to the caller before the source frame disappears.
             return Ok(Some(storage_type(context, &output.ty, layouts, target_layout)?));
         }
         let ScalarType::Struct(id) = &output.ty else { return Ok(None); };

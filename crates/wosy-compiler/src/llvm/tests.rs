@@ -11314,3 +11314,29 @@ if (inspect() != 42 || current.value != 42) { core.system_panic(); };
         }
     }
 }
+
+#[test]
+fn fixed_array_return_inherits_branch_literal_type_and_transfers_owned_storage() {
+    let text = "%%start
+u64[2](i32) make = fn(mode) {
+    if (mode == 1) { [5, 102] } else { [12, 116] }
+};
+u64(u64[2]) inspect = fn(values) { values[0] + values[1] };
+u64(i32) run = fn(mode) { inspect(make(mode)) };
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        for emitted in [
+            emit_scalar_build_single_module_llvm(&checked),
+            emit_scalar_build_project_llvm(&checked),
+        ] {
+            let partition = emitted.expect("inline array returns");
+            let llvm = partition.to_text();
+            assert!(llvm.contains("ret [2 x i64]"), "{llvm}");
+            assert!(llvm.contains("inline_result_storage"), "{llvm}");
+            assert!(partition.functions.iter().any(|function| function.result == LlvmValueType::InlineBytes(16)));
+        }
+    }
+}
