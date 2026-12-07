@@ -203,7 +203,7 @@ pub(super) struct ScalarInferenceBuilder<'a> {
     in_module_initialization: bool,
     lexical_callable: Option<ByteSpan>,
     suppress_checked_occurrences: bool,
-    call_receivers: Option<(*const ScalarExpression, Vec<Option<ScalarType>>, bool)>,
+    call_receivers: Option<(*const ScalarExpression, Vec<Option<ScalarType>>, OverloadReceivers)>,
 }
 
 impl<'a> ScalarInferenceBuilder<'a> {
@@ -442,10 +442,10 @@ impl<'a> ScalarInferenceBuilder<'a> {
         &mut self,
         expression: &ScalarExpression,
         receivers: Vec<Option<ScalarType>>,
-        exact_arity: bool,
+        receiver_shape: OverloadReceivers,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        let previous = self.call_receivers.replace((std::ptr::from_ref(expression), receivers, exact_arity));
+        let previous = self.call_receivers.replace((std::ptr::from_ref(expression), receivers, receiver_shape));
         let result = f(self);
         self.call_receivers = previous;
         result
@@ -458,10 +458,10 @@ impl<'a> ScalarInferenceBuilder<'a> {
         arguments: &[ScalarOverloadArgument],
         expected: Option<&ScalarType>,
     ) -> Result<(ScalarType, ScalarOverloadSelection), &'static str> {
-        if let Some((site, receivers, exact_arity)) = &self.call_receivers {
+        if let Some((site, receivers, receiver_shape)) = &self.call_receivers {
             if *site == std::ptr::from_ref(expression) {
                 let receivers = receivers.iter().map(Option::as_ref).collect::<Vec<_>>();
-                return resolve_overload_candidate_for_receivers(overload, arguments, &receivers, *exact_arity);
+                return resolve_overload_candidate_for_receivers(overload, arguments, &receivers, *receiver_shape);
             }
         }
         resolve_overload_candidate(overload, arguments, expected)

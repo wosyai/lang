@@ -157,6 +157,66 @@ source = "../ordered-overload-match-call-segment.w"
 command = ["wosy", "run", "app"]
 exit = 0
 
+[[steps]]
+source = "../ordered-overload-varying-segment.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-overload-varying-segment.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-overload-varying-segment.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-overload-varying-if-segment.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-overload-varying-if-segment.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-overload-varying-if-segment.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-aggregate-if-segment.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-aggregate-if-segment.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-aggregate-if-segment.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-aggregate-if-segment-fallback.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-aggregate-if-segment-fallback.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-aggregate-if-segment-fallback.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
 [[assert]]
 source = "../body-overload-nongeneric.w"
 command = ["wosy", "run", "app"]

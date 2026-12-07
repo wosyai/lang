@@ -1660,6 +1660,17 @@ fn infer_overload_argument(
     }
 }
 
+/// How the receiving context bounds a checked overload's output segment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverloadReceivers {
+    /// The last operand must fill the otherwise unfilled receivers.
+    RequiredPrefix,
+    /// A tail call must produce precisely the declared output sequence.
+    Exact,
+    /// Earlier operands use only the positions occupied by this candidate.
+    AvailableSegment,
+}
+
 fn resolve_overload_candidate(
     overload: &ScalarOverloadHeader,
     arguments: &[ScalarOverloadArgument],
@@ -1667,7 +1678,7 @@ fn resolve_overload_candidate(
 ) -> Result<(ScalarType, ScalarOverloadSelection), &'static str> {
     let receiver = expected.map(Some);
     resolve_overload_candidate_for_receivers(
-        overload, arguments, receiver.as_slice(), false,
+        overload, arguments, receiver.as_slice(), OverloadReceivers::RequiredPrefix,
     )
 }
 
@@ -1675,7 +1686,7 @@ fn resolve_overload_candidate_for_receivers(
     overload: &ScalarOverloadHeader,
     arguments: &[ScalarOverloadArgument],
     receivers: &[Option<&ScalarType>],
-    exact_arity: bool,
+    receiver_shape: OverloadReceivers,
 ) -> Result<(ScalarType, ScalarOverloadSelection), &'static str> {
     #[cfg(test)]
     overload::observations::record_candidate();
@@ -1709,8 +1720,8 @@ fn resolve_overload_candidate_for_receivers(
             }
             continue;
         }
-        if receivers.len() > outputs.outputs.len()
-            || (exact_arity && receivers.len() != outputs.outputs.len())
+        if (receiver_shape == OverloadReceivers::RequiredPrefix && receivers.len() > outputs.outputs.len())
+            || (receiver_shape == OverloadReceivers::Exact && receivers.len() != outputs.outputs.len())
             || !outputs.outputs.iter().zip(receivers).all(|(output, expected)| {
                 expected.is_none_or(|expected| infer_overload_substitutions(
                     &output.ty,

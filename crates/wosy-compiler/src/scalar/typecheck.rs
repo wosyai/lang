@@ -921,7 +921,8 @@ impl TailConditionalTyping<'_> {
             && matches!(binding.value, ScalarExpression::Call { .. })
         {
             return inference.with_call_receivers(
-                &binding.value, binding.receivers.iter().map(|r| Some(r.ty.clone())).collect(), false,
+                &binding.value, binding.receivers.iter().map(|r| Some(r.ty.clone())).collect(),
+                OverloadReceivers::RequiredPrefix,
                 |inference| self.expression_type(&binding.value, Some(&binding.declared_type), scope,
                     visible_names, folded_names, diagnostics, unsafe_context, overloads, inference),
             );
@@ -954,7 +955,8 @@ impl TailConditionalTyping<'_> {
         };
         let diagnostics_before_call = diagnostics.len();
         let actual = inference.with_call_receivers(
-            expression, outputs.outputs.iter().map(|output| Some(output.ty.clone())).collect(), true,
+            expression, outputs.outputs.iter().map(|output| Some(output.ty.clone())).collect(),
+            OverloadReceivers::Exact,
             |inference| self.expression_type(
                 expression, expected, scope, visible_names, folded_names, diagnostics,
                 false, overloads, inference,
@@ -1785,7 +1787,7 @@ fn assignment_branch_arm_types(
                 diagnostics, unsafe_context, overloads, inference)
         };
         let actual = match receivers {
-            Some(receivers) => inference.with_call_receivers(value, receivers, false, type_value),
+            Some((receivers, shape)) => inference.with_call_receivers(value, receivers, shape, type_value),
             None => type_value(inference),
         };
         let lanes = inference.assignment_result(value)
@@ -1808,34 +1810,23 @@ fn assignment_branch_arm_types(
     outputs
 }
 
-/// Each RHS supplies an ordered segment of destination values. When another
-/// RHS follows, this call may use only the prefix belonging to it, never the
-/// next operand's destinations. Uniform declared arity makes that prefix known
-/// without choosing an overload arm first.
+/// An output candidate may use the receiver context for its own segment,
+/// but the positions after that segment belong to later operands. Candidate
+/// signatures define segment width even when overload arms have different arities.
 fn assignment_call_receivers(
     value: &ScalarExpression,
     source: &SourceIdentity,
     overloads: &ScalarTypingView<'_>,
     remaining: &[Option<ScalarType>],
     last: bool,
-) -> Option<Vec<Option<ScalarType>>> {
+) -> Option<(Vec<Option<ScalarType>>, OverloadReceivers)> {
     let ScalarExpression::Call { receiver, name, .. } = value else { return None; };
     if remaining.len() < 2 {
         return None;
     }
-    let overload = overloads.for_call(source, receiver.as_deref(), name)?;
-    if last {
-        return Some(remaining.to_vec());
-    }
-    let mut arities = overload.arms.iter().map(|arm| match &arm.signature {
-        ScalarType::Callable { outputs, .. } => Some(outputs.outputs.len()),
-        _ => None,
-    });
-    let arity = arities.next()??;
-    if arity < 2 || !arities.all(|candidate| candidate == Some(arity)) {
-        return None;
-    }
-    Some(remaining[..arity.min(remaining.len())].to_vec())
+    overloads.for_call(source, receiver.as_deref(), name)?;
+    let shape = if last { OverloadReceivers::RequiredPrefix } else { OverloadReceivers::AvailableSegment };
+    Some((remaining.to_vec(), shape))
 }
 
 pub(super) fn assignment_type_in_module(
@@ -1922,7 +1913,7 @@ pub(super) fn assignment_type_in_module(
                 operand + 1 == assignment.values.len(),
             );
             let actual = match receivers {
-                Some(receivers) => inference.with_call_receivers(value, receivers, false, type_value),
+                Some((receivers, shape)) => inference.with_call_receivers(value, receivers, shape, type_value),
                 None => type_value(inference),
             };
             let sequence = match inference.assignment_result(value)
@@ -8932,7 +8923,7 @@ pub(super) fn assignment_type(
                 operand + 1 == assignment.values.len(),
             );
             let actual = match receivers {
-                Some(receivers) => inference.with_call_receivers(value, receivers, false, type_value),
+                Some((receivers, shape)) => inference.with_call_receivers(value, receivers, shape, type_value),
                 None => type_value(inference),
             };
             let sequence = match inference.assignment_result(value)
