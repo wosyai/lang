@@ -4095,9 +4095,11 @@ fn emit_assignment<'ctx, 'module>(
             let value = match destination {
                 AssignmentDestination::Unit => EmitValue::Unit,
                 AssignmentDestination::Existing(pointer) => {
-                    if matches!(staged.ty, ScalarType::Struct(_) | ScalarType::Array { .. }) {
+                    if memory::uses_address_value(&staged.ty, state.layouts) {
                         let snapshot = entry_storage_alloca(context, state, &staged.ty, "assignment_previous")?;
-                        store_value(context, state, snapshot, &staged.ty, EmitValue::Basic((*pointer).into()))?;
+                        // A previous-value observation is a read. The old
+                        // destination is still intact until every snapshot is saved.
+                        memory::copy_fixed_aggregate(context, state, snapshot, *pointer, &staged.ty)?;
                         EmitValue::Basic(snapshot.into())
                     } else {
                         let ty = memory::basic_type(context, &staged.ty, state.target_layout)?;
@@ -4237,9 +4239,11 @@ fn emit_project_assignment<'ctx, 'module>(
             let value = match destination {
                 AssignmentDestination::Unit => EmitValue::Unit,
                 AssignmentDestination::Existing(pointer) => {
-                    if matches!(staged.ty, ScalarType::Struct(_) | ScalarType::Array { .. }) {
+                    if memory::uses_address_value(&staged.ty, state.layouts) {
                         let snapshot = entry_storage_alloca(context, state, &staged.ty, "assignment_previous")?;
-                        store_value(context, state, snapshot, &staged.ty, EmitValue::Basic((*pointer).into()))?;
+                        // A previous-value observation is a read. The old
+                        // destination is still intact until every snapshot is saved.
+                        memory::copy_fixed_aggregate(context, state, snapshot, *pointer, &staged.ty)?;
                         EmitValue::Basic(snapshot.into())
                     } else {
                         let ty = memory::basic_type(context, &staged.ty, state.target_layout)?;
