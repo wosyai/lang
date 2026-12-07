@@ -14386,7 +14386,11 @@ pub(super) fn has_exact_pure_return_conversions(calls: &FunctionCallSites) -> bo
 pub(super) fn exact_pure_integer_tree_return(
     calls: &FunctionCallSites, expected: &ScalarType, arguments: &[&BigInt],
 ) -> Option<(BigInt, super::ByteSpan)> {
-    let (tape, output) = exact_pure_return_plan(calls, expected)?;
+    let Some((tape, output)) = exact_pure_return_plan(calls, expected) else {
+        // Ordered immutable locals use the same exact typed operation tape,
+        // with each binding installed before its dependents are evaluated.
+        return ordinary_scalar_arithmetic::exact_return_at_entry(calls, expected, arguments);
+    };
     let parameters = &calls.boundary.parameters;
     if arguments.len() != parameters.len() || !parameters.iter().zip(arguments)
         .all(|(parameter, argument)| super::typecheck::integer_literal_fits_type(argument, &parameter.ty))

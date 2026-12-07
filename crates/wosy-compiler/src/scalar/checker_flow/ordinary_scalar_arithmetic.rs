@@ -8,6 +8,18 @@ pub(in crate::scalar) fn has_checked_recipe(body: &FunctionCallSites, expected: 
     ordered_recipe(body, expected).is_some()
 }
 
+pub(super) fn exact_return_at_entry(
+    body: &FunctionCallSites, expected: &ScalarType, arguments: &[&BigInt],
+) -> Option<(BigInt, super::super::ByteSpan)> {
+    let recipe = ordered_recipe(body, expected)?;
+    let parameters = &body.boundary.parameters;
+    if parameters.len() != arguments.len() || !parameters.iter().zip(arguments).all(|(parameter, value)|
+        super::super::typecheck::integer_literal_fits_type(value, &parameter.ty))
+    { return None; }
+    let value = recipe.exact(&exact_integer_entry_row(arguments))?;
+    Some((value, recipe.output))
+}
+
 pub(in crate::scalar) fn prove_rectangle<'a>(
     calls: &'a FunctionCallSites,
     expected: &'a ScalarType,
