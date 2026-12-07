@@ -3773,6 +3773,8 @@ struct JoinedAssignmentSource<'ctx> {
 }
 
 struct AssignmentValue<'ctx> {
+    source_expression: usize,
+    source_output: usize,
     value: EmitValue<'ctx>,
     ty: ScalarType,
     provenance: RuntimeArrayAssignmentProvenance,
@@ -3921,7 +3923,8 @@ fn stage_runtime_array_assignments<'ctx>(
             state.runtime_array_owners.insert(name.clone(), false);
         }
     }
-    for (expression, value) in assignment.values.iter().zip(values) {
+    for value in values {
+        let expression = &assignment.values[value.source_expression];
         if !matches!(value.ty, ScalarType::RuntimeArray { .. }) {
             continue;
         }
@@ -4150,6 +4153,8 @@ fn emit_assignment<'ctx, 'module>(
             .enumerate()
     {
         let AssignmentValue {
+            source_expression,
+            source_output,
             value,
             ty,
             provenance: _,
@@ -4162,17 +4167,13 @@ fn emit_assignment<'ctx, 'module>(
         else {
             continue;
         };
-        let expression = if assignment.values.len() == 1 {
-            &assignment.values[0]
-        } else {
-            &assignment.values[position]
-        };
+        let expression = &assignment.values[source_expression];
         let value = transition_joined_checked_assignment(
             context,
             state,
             target,
             expression,
-            position,
+            source_output,
             previous,
             &ty,
             value,
@@ -4294,6 +4295,8 @@ fn emit_project_assignment<'ctx, 'module>(
             .enumerate()
     {
         let AssignmentValue {
+            source_expression,
+            source_output,
             value,
             ty,
             provenance: _,
@@ -4306,17 +4309,13 @@ fn emit_project_assignment<'ctx, 'module>(
         else {
             continue;
         };
-        let expression = if assignment.values.len() == 1 {
-            &assignment.values[0]
-        } else {
-            &assignment.values[position]
-        };
+        let expression = &assignment.values[source_expression];
         let value = transition_joined_checked_assignment(
             context,
             state,
             target,
             expression,
-            position,
+            source_output,
             previous,
             &ty,
             value,
@@ -4850,7 +4849,7 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
     let mut emit = emit;
     let mut position = 0;
     let mut values = Vec::new();
-    for expression in expressions {
+    for (source_expression, expression) in expressions.iter().enumerate() {
         let same_array_rebind = state.aggregate.as_ref().is_some_and(|aggregate| {
             state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression))
                 .is_some_and(|ordinal| aggregate.same_array_rebind(ordinal))
@@ -4903,6 +4902,8 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
             let value = extract_output(state, &value, output_position)?;
             if ty == ScalarType::Unit {
                 values.push(AssignmentValue {
+                    source_expression,
+                    source_output: output_position,
                     value: EmitValue::Unit,
                     ty,
                     provenance: provenance.clone(),
@@ -4931,6 +4932,8 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
                 )
             };
             values.push(AssignmentValue {
+                source_expression,
+                source_output: output_position,
                 value,
                 ty,
                 provenance: provenance.clone(),

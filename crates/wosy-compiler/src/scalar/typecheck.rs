@@ -1391,11 +1391,11 @@ fn assignment_type_in_module(
         ScalarOutputSequence { outputs, span: assignment.span }
     });
     validate_assignment_target_distinctness_in_module(assignment, module, diagnostics);
+    let mut position = 0;
     let outputs = assignment
         .values
         .iter()
-        .enumerate()
-        .map(|(position, value)| {
+        .map(|value| {
             let actual = expression_type_in_module_expected(
                 value,
                 expected.get(position).and_then(Option::as_ref),
@@ -1409,7 +1409,7 @@ fn assignment_type_in_module(
                 overloads,
                 inference,
             );
-            match inference.assignment_result(value).cloned().or_else(|| call_output_sequence_in_module(value, scope, module, modules, overloads)) {
+            let sequence = match inference.assignment_result(value).cloned().or_else(|| call_output_sequence_in_module(value, scope, module, modules, overloads)) {
                 Some(outputs) => Some(outputs.outputs),
                 None if matches!(value, ScalarExpression::Call { .. })
                     && is_error_type(&actual) =>
@@ -1420,7 +1420,9 @@ fn assignment_type_in_module(
                     ty: actual,
                     span: expression_span(value),
                 }]),
-            }
+            };
+            position += sequence.as_ref().map_or(1, Vec::len);
+            sequence
         })
         .collect::<Option<Vec<_>>>()
         .map(|outputs| ScalarOutputSequence {
@@ -8214,11 +8216,11 @@ fn assignment_type(
         ScalarOutputSequence { outputs, span: assignment.span }
     });
     validate_assignment_target_distinctness(assignment, program, diagnostics);
+    let mut position = 0;
     let outputs = assignment
         .values
         .iter()
-        .enumerate()
-        .map(|(position, value)| {
+        .map(|value| {
             let actual = match expected.get(position).and_then(Option::as_ref) {
                 Some(expected) => expression_type_expected(
                     value,
@@ -8244,7 +8246,7 @@ fn assignment_type(
                     inference,
                 ),
             };
-            match inference.assignment_result(value).cloned().or_else(|| call_output_sequence(value, scope, program, overloads)) {
+            let sequence = match inference.assignment_result(value).cloned().or_else(|| call_output_sequence(value, scope, program, overloads)) {
                 Some(outputs) => Some(outputs.outputs),
                 None if matches!(value, ScalarExpression::Call { .. })
                     && is_error_type(&actual) =>
@@ -8255,7 +8257,9 @@ fn assignment_type(
                     ty: actual,
                     span: expression_span(value),
                 }]),
-            }
+            };
+            position += sequence.as_ref().map_or(1, Vec::len);
+            sequence
         })
         .collect::<Option<Vec<_>>>()
         .map(|outputs| ScalarOutputSequence {
