@@ -92,6 +92,19 @@ index 6a1a461..5771ca2 100644
 
  [dev-dependencies]
  tokio = { version = "1", features = ["io-std", "macros", "rt-multi-thread", "time"] }
+diff --git a/crates/wosy-cli/examples/inspect-ordered-check.rs b/crates/wosy-cli/examples/inspect-ordered-check.rs
+index 1fc5539..32bf780 100644
+--- a/crates/wosy-cli/examples/inspect-ordered-check.rs
++++ b/crates/wosy-cli/examples/inspect-ordered-check.rs
+@@ -10,6 +10,8 @@ mod canonical_loader;
+ #[allow(dead_code)]
+ #[path = "../src/configured_check.rs"]
+ mod configured_check;
++#[path = "../src/configured_check_delivery.rs"]
++mod configured_check_delivery;
+ use configured_check::{
+     check_target, CheckPublicationError, ConfiguredCheckLoadError, InternalCheckStatus,
+     PlannedCheckEffect, PlannedCheckPublication,
 diff --git a/crates/wosy-cli/src/artifact_reuse/objects.rs b/crates/wosy-cli/src/artifact_reuse/objects.rs
 new file mode 100644
 index 0000000..e04b115
@@ -3080,6 +3093,151 @@ index 0000000..5b66da3
 +        }
 +    }
 +}
+diff --git a/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
+new file mode 100644
+index 0000000..486f2be
+--- /dev/null
++++ b/crates/wosy-cli/src/declared_artifact_delivery.rs
+@@ -0,0 +1,139 @@
++//! The daemon's entire selected roster. An artifact index is not a binary
++//! cache receipt: execution needs an independently verified variant result.
++use std::{collections::BTreeMap, io};
++use serde::{Deserialize, Serialize};
++use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
++use wosy_protocol::{NodeId, SessionFrameReader, encode_session_frame, write_encoded_session_frame};
++
++type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
++
++#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(super) struct Variant {
++    pub(super) artifact: String,
++    pub(super) output: String,
++    pub(super) package_sources: NodeId,
++    pub(super) dependency_routes: NodeId,
++    pub(super) locked_inputs_and_patches: NodeId,
++    pub(super) selected_codegen: NodeId,
++    pub(super) compiler_image: NodeId,
++    pub(super) llvm_digest: NodeId,
++    pub(super) llvm_length: usize,
++}
++
++#[derive(Debug, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(super) struct Header {
++    pub(super) root: NodeId,
++    pub(super) profile: String,
++    pub(super) sequence: u64,
++    // Vec intentionally rejects repeated keys after decoding; JSON maps
++    // may otherwise keep only the last occurrence of a duplicate key.
++    pub(super) variants: Vec<(String, Variant)>,
++}
++
++#[derive(Debug, Eq, PartialEq)]
++pub(super) struct ArtifactInput {
++    pub(super) variant: Variant,
++    pub(super) llvm: Vec<u8>,
++}
++
++pub(super) async fn send(
++    wire: &mut (impl AsyncWrite + Unpin),
++    header: &Header,
++    body: BTreeMap<String, Vec<u8>>,
++) -> Result<()> {
++    if body.len() != header.variants.len() {
++        return Err("artifact payload differs from its selected roster".into());
++    }
++    let framed = encode_session_frame(header)?;
++    if !write_encoded_session_frame(wire, &framed, || true).await? {
++        return Err("artifact roster delivery interrupted".into());
++    }
++    for (key, variant) in &header.variants {
++        let llvm = body.get(key).ok_or("selected artifact has no LLVM payload")?;
++        if llvm.len() != variant.llvm_length || blake3::hash(llvm).as_bytes() != &variant.llvm_digest.0 {
++            return Err("artifact LLVM differs from its selected receipt".into());
++        }
++        wire.write_all(llvm).await?;
++    }
++    wire.shutdown().await?;
++    Ok(())
++}
++
++pub(super) async fn read(
++    wire: &mut (impl AsyncRead + Unpin),
++    root: NodeId,
++    profile: &str,
++    sequence: u64,
++    max_bytes: usize,
++) -> Result<BTreeMap<String, ArtifactInput>> {
++    let Some(header) = SessionFrameReader::default().read::<_, Header>(wire).await? else {
++        return Err("artifact roster has no selected header".into());
++    };
++    if header.root != root || header.profile != profile || header.sequence != sequence {
++        return Err("artifact roster does not belong to the selected activation".into());
++    }
++    let mut prior: Option<&str> = None;
++    let mut remaining = max_bytes;
++    for (key, variant) in &header.variants {
++        if key.is_empty() || prior.is_some_and(|last| last >= key.as_str()) {
++            return Err("artifact roster keys are not in unique canonical order".into());
++        }
++        prior = Some(key);
++        remaining = remaining.checked_sub(variant.llvm_length)
++            .ok_or("artifact roster exceeds the aggregate LLVM byte budget")?;
++    }
++    let mut accepted = BTreeMap::new();
++    for (key, variant) in header.variants {
++        let mut llvm = Vec::new();
++        llvm.try_reserve_exact(variant.llvm_length)?;
++        (&mut *wire).take(variant.llvm_length.try_into()?).read_to_end(&mut llvm).await?;
++        if llvm.len() != variant.llvm_length || blake3::hash(&llvm).as_bytes() != &variant.llvm_digest.0 {
++            return Err("received corrupt or truncated artifact LLVM".into());
++        }
++        accepted.insert(key, ArtifactInput { variant, llvm });
++    }
++    if wire.read_u8().await.err().is_none_or(|e| e.kind() != io::ErrorKind::UnexpectedEof) {
++        return Err("artifact roster did not terminate at the selected payload".into());
++    }
++    Ok(accepted)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn roster_is_atomic_and_tied_to_activation_and_aggregate_budget() {
++        let root = NodeId([17; 32]);
++        let payload = b"LLVM-fixture".to_vec();
++        let variant = || Variant {
++            artifact: "View".into(), output: "native".into(),
++            package_sources: root, dependency_routes: root, locked_inputs_and_patches: root,
++            selected_codegen: root, compiler_image: root, llvm_digest: NodeId(*blake3::hash(&payload).as_bytes()),
++            llvm_length: payload.len(),
++        };
++        let header = Header { root, profile: "dev".into(), sequence: 7,
++            variants: vec![("main".into(), variant()), ("view".into(), variant())] };
++        let mut bytes = Vec::new();
++        send(&mut bytes, &header, BTreeMap::from([
++            ("main".into(), payload.clone()), ("view".into(), payload.clone()),
++        ])).await.unwrap();
++        let total = payload.len() * 2;
++        let result = read(&mut &bytes[..], root, "dev", 7, total).await.unwrap();
++        assert_eq!(result["view"].llvm, payload);
++        assert!(read(&mut &bytes[..], root, "dev", 7, total - 1).await.is_err());
++        assert!(read(&mut &bytes[..], root, "dev", 6, total).await.is_err());
++        assert!(read(&mut &bytes[..bytes.len() - 1], root, "dev", 7, total).await.is_err());
++        let mut changed = bytes.clone();
++        *changed.last_mut().unwrap() ^= 1;
++        assert!(read(&mut changed.as_slice(), root, "dev", 7, total).await.is_err());
++        let mut trailing = bytes.clone();
++        trailing.push(0);
++        assert!(read(&mut trailing.as_slice(), root, "dev", 7, total).await.is_err());
++        let duplicate = Header { variants: vec![("main".into(), variant()), ("main".into(), variant())], ..header };
++        let duplicate = encode_session_frame(&duplicate).unwrap();
++        assert!(read(&mut duplicate.as_slice(), root, "dev", 7, total).await.is_err());
++    }
++}
 diff --git a/crates/wosy-cli/src/embedded_check/INSTALLATION_CONTRACT.md b/crates/wosy-cli/src/embedded_check/INSTALLATION_CONTRACT.md
 index ae9c58c..e5f0ee8 100644
 --- a/crates/wosy-cli/src/embedded_check/INSTALLATION_CONTRACT.md
@@ -3127,10 +3285,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..2c7f448
+index 0000000..2ea9539
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,819 @@
+@@ -0,0 +1,822 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -3145,6 +3303,9 @@ index 0000000..2c7f448
 +#[cfg(all(target_os = "linux", feature = "installed-cache-fixture"))]
 +#[path = "retained_builder_client.rs"]
 +pub(crate) mod retained_builder_client;
++#[cfg(all(target_os = "linux", feature = "installed-cache-fixture"))]
++#[path = "declared_artifact_delivery.rs"]
++mod declared_artifact_delivery;
 +
 +
 +// The bound companion is the single installed release selection. There is
@@ -5293,10 +5454,10 @@ index 9974f86..799d930 100644
          root: &std::path::Path,
          project: &ProjectContext,
 diff --git a/crates/wosy-cli/src/main_flow_owner.rs b/crates/wosy-cli/src/main_flow_owner.rs
-index 17d97ab..a1f5d76 100644
+index 17d97ab..891f54d 100644
 --- a/crates/wosy-cli/src/main_flow_owner.rs
 +++ b/crates/wosy-cli/src/main_flow_owner.rs
-@@ -1,36 +1,65 @@
+@@ -1,36 +1,67 @@
  //! Installed one-shot Check custody helper. No project or command-line provider selector.
  use std::process::ExitCode;
 
@@ -5326,6 +5487,8 @@ index 17d97ab..a1f5d76 100644
 +mod daemon_authored_exchange;
 +#[cfg(target_os = "linux")]
 +mod retained_build_exchange;
++#[cfg(target_os = "linux")]
++mod declared_artifact_delivery;
 +
 
  #[cfg(target_os = "linux")]
@@ -5335,7 +5498,7 @@ index 17d97ab..a1f5d76 100644
          path::PathBuf, process::ExitCode, time::Duration};
 +    #[derive(Clone, Copy, Default, Deserialize)]
 +    #[serde(rename_all = "snake_case")]
-+    enum Operation { #[default] Check, Authored, BuildAuthored, PrepareBuildDelta, ReplayBuildSource, OrdinaryBuilderInputs }
++    enum Operation { #[default] Check, Authored, BuildAuthored, PrepareBuildDelta, ReplayBuildSource, OrdinaryBuilderInputs, DeclaredArtifactInputs }
 +
      #[derive(Deserialize)]
      #[serde(deny_unknown_fields)]
@@ -5369,7 +5532,7 @@ index 17d97ab..a1f5d76 100644
          }
          let own = std::env::current_exe()?;
          let libexec = own.parent().ok_or("missing Check owner installation directory")?;
-@@ -51,7 +80,8 @@ mod linux {
+@@ -51,7 +82,8 @@ mod linux {
          std::io::BufRead::read_until(&mut (&mut reader).take(32769),b'\n',&mut bytes)?;
          if bytes.len() > 32768 { return Err("oversized Check owner request".into()); }
          let request: Request = serde_json::from_slice(&bytes)?;
@@ -5379,7 +5542,7 @@ index 17d97ab..a1f5d76 100644
              || !request.root.is_absolute()
              || request.root.canonicalize()? != request.root {
              return Err("invalid installed Check owner request".into());
-@@ -63,10 +93,121 @@ mod linux {
+@@ -63,10 +95,123 @@ mod linux {
          let actual=blake3::Hasher::new().update_reader(&provider)?.finalize();
          if actual!=hash{return Err("canonical evaluator differs from its declared image".into())}
          socket.set_read_timeout(None)?;
@@ -5425,6 +5588,8 @@ index 17d97ab..a1f5d76 100644
 +                super::retained_build_exchange::prepare_base_delta(root, target, selected, limits, storage, stream).await,
 +            Operation::OrdinaryBuilderInputs =>
 +                super::retained_build_exchange::select_ordinary_inputs(root, target, profile, selected, limits, storage, &mut stream).await,
++            Operation::DeclaredArtifactInputs =>
++                super::retained_build_exchange::select_declared_inputs(root, target, profile, selected, limits, storage, &mut stream).await,
 +            Operation::ReplayBuildSource =>
 +                super::retained_build_exchange::replay_complete_base(root, target, selected, graph, &mut stream).await,
 +            _ => Err("unknown retained Build session".into()),
@@ -5471,7 +5636,7 @@ index 17d97ab..a1f5d76 100644
 +                                    &request.root, target, graph, &mut reader, &mut socket,
 +                                ))
 +                            }
-+                            Operation::PrepareBuildDelta | Operation::ReplayBuildSource | Operation::OrdinaryBuilderInputs => {
++                            Operation::PrepareBuildDelta | Operation::ReplayBuildSource | Operation::OrdinaryBuilderInputs | Operation::DeclaredArtifactInputs => {
 +                                let (Some(selected), Some(target)) = (request.selected_build, request.target.as_deref())
 +                                    else { continue; };
 +                                if reader.buffer().is_empty() {
@@ -5961,10 +6126,10 @@ index 0000000..aae9728
 +}
 diff --git a/crates/wosy-cli/src/retained_build_exchange.rs b/crates/wosy-cli/src/retained_build_exchange.rs
 new file mode 100644
-index 0000000..2f9bb82
+index 0000000..455773f
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_build_exchange.rs
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,205 @@
 +//! Drive the existing rooted Build protocols on the one daemon graph.
 +//! This transport never calls an external builder or publishes a client file.
 +use std::{path::Path, time::{Duration, Instant}};
@@ -6064,6 +6229,52 @@ index 0000000..2f9bb82
 +
 +}
 +
++/// The daemon projects the entire declared roster from an authenticated
++/// source lease. The client may not pick a convenient or cached subset.
++pub(super) async fn select_declared_inputs(
++    root: &Path, target: &str, profile: &str, activating: SelectedBuildOwner,
++    limits: BaseCstAdmissionLimits, storage: &SourceStorageWorker,
++    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
++) -> Result<()> {
++    use super::declared_artifact_delivery::{self as delivery, Header, Variant};
++    use wosy_daemon::{RootedDeclaredArtifacts, RootedNamedArtifactProjection};
++    if profile.is_empty() { return Err("artifact roster has no selected profile".into()); }
++    let selection = selected(root, target, activating.source_root)?;
++    let deadline = tokio::time::Instant::now().checked_add(activating.deadline_budget)
++        .ok_or("artifact roster deadline overflow")?;
++    tokio::time::timeout_at(deadline, async {
++        let session = storage.open_build_diagnostics(selection, activating.deadline_budget).await?
++            .ok_or("artifact roster cannot open the selected Build root")?;
++        let RootedDeclaredArtifacts::Selected { root, profile, variants } =
++            session.project_declared_root_artifacts(profile.into(), limits, usize::MAX).await?
++            else { return Err("artifact roster has no selected profile in this root".into()); };
++        let mut index = Vec::with_capacity(variants.len());
++        let mut bodies = std::collections::BTreeMap::new();
++        for (key, projected) in variants {
++            let artifact = match projected {
++                RootedNamedArtifactProjection::Emitted(artifact) => artifact,
++                RootedNamedArtifactProjection::Unsupported(reason) =>
++                    return Err(format!("artifact {key} could not be selected: {reason:?}").into()),
++                RootedNamedArtifactProjection::Rejected(reason) =>
++                    return Err(format!("artifact {key} was rejected: {reason:?}").into()),
++            };
++            let source = artifact.source_input();
++            if artifact.manifest_key != key || artifact.partition.source_root != root
++                || artifact.partition.profile != profile
++            { return Err("selected artifact belongs to a different build activation".into()); }
++            let partition = artifact.partition;
++            index.push((key.clone(), Variant {
++                artifact: artifact.artifact_identity, output: artifact.output,
++                package_sources: source.package_sources, dependency_routes: source.dependency_routes,
++                locked_inputs_and_patches: source.locked_inputs_and_patches, selected_codegen: source.selected_codegen,
++                compiler_image: partition.compiler_image, llvm_digest: partition.digest, llvm_length: partition.bytes.len(),
++            }));
++            bodies.insert(key, partition.bytes);
++        }
++        delivery::send(stream, &Header { root, profile, sequence: activating.operation_sequence, variants: index }, bodies).await
++    }).await?
++}
++
 +/// Service-side admission of one sparse source generation. The daemon
 +/// resolves and validates its immutable predecessor; SQLite selection and
 +/// publication remain the client's responsibility.
@@ -6126,10 +6337,10 @@ index 0000000..2f9bb82
 +}
 diff --git a/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
-index 0000000..0235c85
+index 0000000..bb1f0d5
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_builder_client.rs
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,242 @@
 +use std::{fs::File, future::Future, path::PathBuf, time::Duration};
 +use tokio::io::{AsyncRead, AsyncWrite};
 +use wosy_cli::source_state::{
@@ -6185,7 +6396,7 @@ index 0000000..0235c85
 +/// Activate a framed rooted Build operation after verifying the same
 +/// installed companion inode as Parse and Check, without a side process.
 +#[derive(Clone, Copy)]
-+pub(super) enum BuildCommand { PrepareDelta, Replay, Inputs }
++pub(super) enum BuildCommand { PrepareDelta, Replay, Inputs, DeclaredInputs }
 +
 +pub(super) async fn activate(
 +    owner: File, selected: BuildSourceSelection, profile: &str, lifetime: Duration,
@@ -6220,6 +6431,7 @@ index 0000000..0235c85
 +            BuildCommand::PrepareDelta => "prepare_build_delta",
 +            BuildCommand::Replay => "replay_build_source",
 +            BuildCommand::Inputs => "ordinary_builder_inputs",
++            BuildCommand::DeclaredInputs => "declared_artifact_inputs",
 +        },
 +        version: 9, root: &selected.project, target: Some(&selected.target), profile,
 +        demand: super::CheckDemand { main_flow_only: false, limit: None, dependencies: false },
@@ -6353,6 +6565,23 @@ index 0000000..0235c85
 +        }
 +    }
 +    Err("selected Build root was not retained by the owner".into())
++}
++
++/// Acquire all compiler-authorized variants before considering an artifact
++/// cache entry. The operation carries no caller-supplied variant or IR.
++pub(super) async fn select_declared_inputs(
++    owner: File,
++    selected: BuildSourceSelection,
++    profile: &str,
++    lifetime: Duration,
++    sequence: u64,
++    max_bytes: usize,
++) -> Result<std::collections::BTreeMap<String, super::declared_artifact_delivery::ArtifactInput>> {
++    tokio::time::timeout(lifetime, async {
++        let root = selected.root;
++        let mut stream = activate(owner, selected, profile, lifetime, sequence, BuildCommand::DeclaredInputs).await?;
++        super::declared_artifact_delivery::read(&mut stream, root, profile, sequence, max_bytes).await
++    }).await?
 +}
 diff --git a/crates/wosy-cli/src/retained_daemon_client.rs b/crates/wosy-cli/src/retained_daemon_client.rs
 new file mode 100644
