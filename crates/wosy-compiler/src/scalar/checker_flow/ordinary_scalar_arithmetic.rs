@@ -22,6 +22,12 @@ pub(in crate::scalar) fn exact_return_at_entry(
     Some((value, recipe.output))
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::scalar) enum RectangleBound<'a> {
+    Literal(&'a BigInt),
+    Entry(usize),
+}
+
 pub(in crate::scalar) fn prove_rectangle<'a>(
     calls: &'a FunctionCallSites,
     expected: &'a ScalarType,
@@ -29,7 +35,7 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
     classes: &[usize],
     orders: &[(usize, IntegerRelation, usize)],
     relation: IntegerRelation,
-    bound: &BigInt,
+    bound: RectangleBound<'_>,
 ) -> Option<(bool, Option<SymbolicLiteralFailure<'a>>)> {
     let recipe = ordered_recipe(calls, expected)?;
     let parameters = &calls.boundary.parameters;
@@ -57,12 +63,25 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
     }
     let cost = recipe.terms.iter().try_fold(0usize, |cost, term| cost.checked_add(term.steps.len()))?;
     charge_call_work(&mut work, cost)?;
+    let zero = BigInt::default();
+    let (entry, comparison_bound) = match bound {
+        RectangleBound::Literal(bound) => (None, bound),
+        RectangleBound::Entry(entry) => (Some(entry), &zero),
+    };
+    let entry_dimension = match entry {
+        Some(slot) => Some(*dimension_at.get(slot)?),
+        None => None,
+    };
     let range = |recipe: &Recipe<'_>, hulls: &[(BigInt, BigInt)], closed: Option<&DifferenceBounds>| {
         let original = dimension_at.iter().map(|dimension| hulls[*dimension].clone()).collect::<Vec<_>>();
-        recipe.range(&original, classes, &dimension_at, closed)
+        recipe.range(&original, classes, &dimension_at, closed, entry)
+    };
+    let violates = |returned: &BigInt, coordinates: &[&BigInt]| {
+        let bound = entry_dimension.map_or(comparison_bound, |dimension| coordinates[dimension]);
+        !relation.accepts(returned.cmp(bound))
     };
     if orders.is_empty() && range(&recipe, &hulls, None)
-        .is_some_and(|(low, high)| relation.accepts_closed(&low, &high, bound))
+        .is_some_and(|(low, high)| relation.accepts_closed(&low, &high, comparison_bound))
     {
         return Some((true, None));
     }
@@ -99,7 +118,7 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
                 applicable = true;
                 let hulls = closed.as_ref().map_or(current, DifferenceBounds::hull);
                 if range(&recipe, &hulls, closed.as_ref())
-                    .is_some_and(|(low, high)| relation.accepts_closed(&low, &high, bound))
+                    .is_some_and(|(low, high)| relation.accepts_closed(&low, &high, comparison_bound))
                 {
                     continue;
                 }
@@ -109,7 +128,7 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
                             charge_call_work(&mut work, point_work)?;
                             let actual = closed.sample(pivot)?;
                             let coordinates = actual.iter().collect::<Vec<_>>();
-                            if let Some((value, row)) = witness(&coordinates).filter(|(value, _)| !relation.accepts(value.cmp(bound))) {
+                            if let Some((value, row)) = witness(&coordinates).filter(|(value, _)| violates(value, &coordinates)) {
                                 return Some((true, Some(rejected(value, row))));
                             }
                         }
@@ -123,7 +142,7 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
                             let high_side = choice > width;
                             let coordinates: Vec<_> = hulls.iter().enumerate().map(|(axis, (low, high))|
                                 if (changed == axis + 1) != high_side { high } else { low }).collect();
-                            if let Some((value, row)) = witness(&coordinates).filter(|(value, _)| !relation.accepts(value.cmp(bound))) {
+                            if let Some((value, row)) = witness(&coordinates).filter(|(value, _)| violates(value, &coordinates)) {
                                 return Some((true, Some(rejected(value, row))));
                             }
                         }
@@ -134,7 +153,7 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
                 let evaluated = arcs.iter().all(|arc|
                     coordinates[arc.left] - coordinates[arc.right] <= BigInt::from(arc.limit))
                     && if let Some((value, row)) = witness(&coordinates) {
-                        if !relation.accepts(value.cmp(bound)) {
+                        if violates(&value, &coordinates) {
                             return Some((true, Some(rejected(value, row))));
                         }
                         true
@@ -204,7 +223,7 @@ struct Recipe<'a> {
 impl Recipe<'_> {
     fn range(
         &self, inputs: &[(BigInt, BigInt)], classes: &[usize], dimensions: &[usize],
-        closed: Option<&DifferenceBounds>,
+        closed: Option<&DifferenceBounds>, entry: Option<usize>,
     ) -> Option<(BigInt, BigInt)> {
         let mut identities = HashMap::new();
         let mut axis_by_id = HashMap::new();
@@ -219,8 +238,16 @@ impl Recipe<'_> {
         for term in initializers {
             environment.push(envelope(term, &environment, &mut identities, order)?);
         }
-        let (low, high, _) = envelope(returned, &environment, &mut identities, order)?;
-        Some((low, high))
+        let (low, high, result_key) = envelope(returned, &environment, &mut identities, order)?;
+        let Some(entry) = entry else { return Some((low, high)); };
+        let (entry_low, entry_high, entry_key) = environment.get(entry)?;
+        if result_key == *entry_key { return Some((BigInt::default(), BigInt::default())); }
+        if let Some(exact) = closed.and_then(|bounds| bounds.difference(*axis_by_id.get(&result_key)?, *dimensions.get(entry)?)) {
+            return Some(exact);
+        }
+        // This subtraction is only a mathematical comparison, not an
+        // authored integer operation; it cannot overflow the source type.
+        Some((low - entry_high, high - entry_low))
     }
 
     fn exact(&self, entry: &IntegerRow) -> Option<BigInt> {
@@ -317,6 +344,12 @@ fn envelope<'a>(
                 // This identifies a value from the same validated input
                 // expression; equal ranges alone do not create identity.
                 let same_value = left_key == right_key;
+                let zero = BigInt::default();
+                let neutral = match operation {
+                    Add | Subtract if rl == zero && rh == zero => Some(left_key),
+                    Add if ll == zero && lh == zero => Some(right_key),
+                    _ => None,
+                };
                 let (low, high) = match operation {
                     Add => (ll + rl, lh + rh),
                     Subtract if same_value => (BigInt::default(), BigInt::default()),
@@ -352,9 +385,9 @@ fn envelope<'a>(
                     Multiply => (2, left_key.min(right_key), left_key.max(right_key)),
                     _ => return None,
                 };
-                let key = intern(identities, ValueIdentity::Operation {
+                let key = neutral.unwrap_or_else(|| intern(identities, ValueIdentity::Operation {
                     operation: tag, left, right, min, max,
-                });
+                }));
                 stack.push((low, high, key));
             }
             Convert(layout) => {

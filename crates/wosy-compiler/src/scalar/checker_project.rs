@@ -12390,7 +12390,12 @@ impl SelectedSymbolicProof<'_, '_> {
                     super::checker_flow::charge_call_work(&mut work, 1)?;
                     let (domains, classes) = proof.guard.arithmetic_integer_axes(calls, &mut work)?;
                     let relation = proof.relation().ok()?;
-                    let bound = proof.bound.literal()?;
+                    use super::checker_flow::ordinary_scalar_arithmetic::RectangleBound;
+                    let bound = match &proof.bound {
+                        MainFlowProofBound::Entry(slot) if calls.boundary.parameters.get(*slot)?.ty == result.ty =>
+                            RectangleBound::Entry(*slot),
+                        other => RectangleBound::Literal(other.literal()?),
+                    };
                     if domains.iter().any(IntegerSet::is_empty) {
                         // An empty clause contributes no fact. Do not skip independent
                         // obligations in an arbitrary body simply because its clause is empty.
@@ -19541,7 +19546,9 @@ fn run_private_named_after_startup(
             && body.boundary.parameters.len() >= 2
             && body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty))
             && plan.has_no_authored_steps()
-            && matches!(&plan.typed.goal, TypedProofGoal::Literal { .. })
+            && (matches!(&plan.typed.goal, TypedProofGoal::Literal { .. })
+                || matches!(&plan.typed.goal, TypedProofGoal::EntryComparison { slot, .. }
+                    if body.boundary.parameters.get(*slot).is_some_and(|parameter| &parameter.ty == plan.typed.result_type)))
             && (pure_rectangle || dependent_rectangle);
         dependent_rectangle_roster |= rectangular_bound && dependent_rectangle;
         let exact_forwarding = rectangular_bound && dependent_forwarder.as_ref().is_some_and(|(chain, ..)|
@@ -19583,7 +19590,7 @@ fn run_private_named_after_startup(
             TypedProofGoal::ResultPair(_) => (ordinary_relations && !has_dormant && plan.proof_source == root, true),
             TypedProofGoal::Literal { operator: BinaryOperator::Equal, .. } => (true, false),
             TypedProofGoal::EntryComparison { slot: 0, .. } if plain_unary => (true, false),
-            TypedProofGoal::EntryComparison { .. } => (binary_entry, false),
+            TypedProofGoal::EntryComparison { .. } => (binary_entry || rectangular_bound, false),
             TypedProofGoal::Literal { .. } if rectangular_bound => (true, false),
             TypedProofGoal::Literal { .. }
                 | TypedProofGoal::EntryAffine { slot: 0, .. }
