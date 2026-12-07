@@ -16452,7 +16452,8 @@ fn plan_closed_authored_roots(
             continue;
         }
         let symbolic_initialized = module < startup_count && !owner.may_enter_independently((module,item));
-        if allow_startup_scalars && (closed_independent_boolean_root(body) || closed_independent_integer_leaf(body)) {
+        if allow_startup_scalars && (closed_independent_boolean_root(body) || closed_independent_boolean_unit(body)
+            || closed_independent_integer_leaf(body)) {
             // Keep the candidate in declaration order. Authenticated concrete
             // startup may discharge it; otherwise traverse its full input domain.
             callable_roots.push((module, item));
@@ -16768,6 +16769,19 @@ fn closed_independent_boolean_root(body: &FunctionCallSites) -> bool {
     matches!(body.boundary.results.as_slice(), [output] if output.ty == ScalarType::Bool)
         && body.call_occurrences.is_empty() && closed_startup_scalar_history(body)
         && !body.structure.has_ordinary_contextual_places()
+}
+
+/// A call-free Unit observer has no returned atom, but Boolean entry
+/// predicates and their authored witness bindings are still typed jointly.
+#[cfg(feature = "internal-checker")]
+fn closed_independent_boolean_unit(body: &FunctionCallSites) -> bool {
+    body.checker_returns_unit() && body.checker_named_route_frame()
+        && body.boundary.parameters.iter().any(|parameter| parameter.ty == ScalarType::Bool)
+        && body.boundary.parameters.iter().all(|parameter| parameter.ty == ScalarType::Bool || is_integer_type(&parameter.ty))
+        && body.contextual_formal().is_none()
+        && body.call_occurrences.is_empty() && body.structure.checker_direct_targets.is_empty()
+        && body.structure.module_storage_uses.is_empty() && body.callable_escapes.is_empty()
+        && witness_history_directives_mode(body, true, true, false)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -18665,7 +18679,7 @@ fn collect_unreached_authored_paths(
             planned
         } {
             graph.visit((ordinal, item), true)
-        } else if proof_free_ranks && closed_independent_boolean_root(body) {
+        } else if proof_free_ranks && (closed_independent_boolean_root(body) || closed_independent_boolean_unit(body)) {
             // This declaration has no receiving call, but its return paths
             // and obligations must still be traced from unrestricted arguments.
             super::checker_flow::search_callable_history_frame(body, IntegerRequirementEntry::Arbitrary,

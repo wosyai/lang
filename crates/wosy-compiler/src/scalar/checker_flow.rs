@@ -4582,7 +4582,9 @@ pub(super) fn search_callable_history_frame(
         accept_callable_history_return(&histories, returned, expected)
     };
     let result = if matches!(frame_effects, HistoryFrameEffects::ClosedBooleanRoot) {
-        if allow_calls || capture_unit || ordinary_tail_type(calls, true) != Some(&ScalarType::Bool) { return None; }
+        if allow_calls || capture_unit
+            || (!calls.checker_returns_unit() && ordinary_tail_type(calls, true) != Some(&ScalarType::Bool))
+        { return None; }
         collect_integer_requirement_failures_in_scope(calls, entry, None, false, false,
             &mut sink, TrackCallableHistory::<true>(&histories, frame_effects))
     } else if matches!(frame_effects, HistoryFrameEffects::ScopedContextualScalar | HistoryFrameEffects::ClosedConditionalScalar) {
