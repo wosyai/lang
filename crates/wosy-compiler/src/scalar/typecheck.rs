@@ -3705,6 +3705,7 @@ fn match_output_sequences_equal(left: &[ScalarType], right: &[ScalarType]) -> bo
         is_error_type(left) || is_error_type(right) || scalar_type_equal(left, right))
 }
 
+#[cfg(test)]
 fn check_match_arms<'a>(
     scrutinee: ScalarType,
     enums: impl Iterator<Item = &'a ScalarEnum>,
@@ -3768,30 +3769,14 @@ pub(super) fn tail_match_types(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> Vec<ScalarType> {
-    let ScalarExpression::Match { scrutinee, arms, span, .. } = expression else {
-        unreachable!("expected a multi-output match expression");
-    };
-    let diagnostics_before = diagnostics.len();
-    let ty = typing.expression_type(scrutinee, None, scope, visible_names, folded_names,
-        diagnostics, unsafe_context, overloads, inference);
-    let enums: Box<dyn Iterator<Item = &ScalarEnum> + '_> = match typing {
-        TailConditionalTyping::Program(program) => Box::new(program.enums.iter()),
-        TailConditionalTyping::Module { module, modules } =>
-            Box::new(module.enums.iter().chain(modules.iter().flat_map(|entry| entry.enums))),
-    };
-    let mut actual = check_match_arm_sequences(ty, enums, arms, *span, scope, visible_names, folded_names, typing, diagnostics,
-        |block, scope, names, folded_names, diagnostics| conditional_arm_types(block, expected,
-            scope, names, folded_names, typing, diagnostics, unsafe_context, overloads, inference));
-    actual.resize(expected.len(), ScalarType::Error);
-    for (expected, actual) in expected.iter().zip(&actual) {
-        typing.expect_type(&expected.ty, actual, *span, diagnostics);
+    let context: Vec<_> = expected.iter().map(|output| Some(output.ty.clone())).collect();
+    let mut actual = assignment_match_types(expression, &context, scope, visible_names,
+        folded_names, typing, diagnostics, unsafe_context, overloads, inference);
+    if actual.len() < expected.len() {
+        diagnostics.push(typing.diagnostic("B0004", "match has fewer outputs than receiving positions", expression_span(expression)));
+        actual.resize(expected.len(), ScalarType::Error);
     }
-    if let Some(first) = actual.first() {
-        inference.record_expression_type(expression, first, true);
-    }
-    if diagnostics.len() == diagnostics_before && actual.iter().all(|ty| !is_error_type(ty)) {
-        inference.record_tail_conditional_outputs(expression, &actual);
-    }
+    actual.truncate(expected.len());
     actual
 }
 
@@ -3808,13 +3793,10 @@ fn check_expression_type_in_module(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
     match expression {
-        ScalarExpression::Match { scrutinee, arms, span, .. } => {
-            let ty = expression_type_in_module(scrutinee, scope, visible_names, folded_names,
-                module, modules, diagnostics, unsafe_context, overloads, inference);
-            check_match_arms(ty, module.enums.iter().chain(modules.iter().flat_map(|entry| entry.enums)), arms, *span, scope,
-                visible_names, folded_names, TailConditionalTyping::Module { module, modules }, diagnostics,
-                |block, scope, names, folded_names, diagnostics| block_type_in_module(block, scope, names, folded_names,
-                    module, modules, diagnostics, unsafe_context, overloads, inference))
+        ScalarExpression::Match { .. } => {
+            assignment_match_types(expression, &[], scope, visible_names, folded_names,
+                TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference)
+                .into_iter().next().unwrap_or(ScalarType::Error)
         }
         ScalarExpression::EnumConstructor { enumeration, variant, arguments, span, .. } => {
             let Some((declaration, arm)) = super::resolution::enum_variant_in_module(module, modules, enumeration, variant) else {
@@ -4875,13 +4857,10 @@ fn check_expression_type_in_module_expected(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
-    if let ScalarExpression::Match { scrutinee, arms, span, .. } = expression {
-        let ty = expression_type_in_module(scrutinee, scope, visible_names, folded_names,
-            module, modules, diagnostics, unsafe_context, overloads, inference);
-        return check_match_arms(ty, module.enums.iter().chain(modules.iter().flat_map(|entry| entry.enums)),
-            arms, *span, scope, visible_names, folded_names, TailConditionalTyping::Module { module, modules }, diagnostics,
-            |block, scope, names, folded_names, diagnostics| block_type_in_module_expected(block, expected, scope, names, folded_names,
-                module, modules, diagnostics, unsafe_context, overloads, inference));
+    if let ScalarExpression::Match { .. } = expression {
+            return assignment_match_types(expression, &[expected.cloned()], scope, visible_names, folded_names,
+                TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference)
+                .into_iter().next().unwrap_or(ScalarType::Error);
     }
 
     if expected.is_some_and(is_error_type) {
@@ -8626,13 +8605,10 @@ fn check_expression_type(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
     match expression {
-        ScalarExpression::Match { scrutinee, arms, span, .. } => {
-            let ty = expression_type(scrutinee, scope, visible_names, folded_names,
-                program, diagnostics, unsafe_context, overloads, inference);
-            check_match_arms(ty, program.enums.iter(), arms, *span, scope,
-                visible_names, folded_names, TailConditionalTyping::Program(program), diagnostics,
-                |block, scope, names, folded_names, diagnostics| block_type(block, scope, names, folded_names,
-                    program, diagnostics, unsafe_context, overloads, inference))
+        ScalarExpression::Match { .. } => {
+            assignment_match_types(expression, &[], scope, visible_names, folded_names,
+                TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference)
+                .into_iter().next().unwrap_or(ScalarType::Error)
         }
         ScalarExpression::EnumConstructor { enumeration, variant, arguments, span, .. } => {
             let Some((declaration, arm)) = program.enums.iter().find(|item| item.name == *enumeration).and_then(|item| item.variants.iter().find(|arm| arm.name == *variant).map(|arm| (item, arm))) else {
@@ -9652,13 +9628,10 @@ fn check_expression_type_expected(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
-    if let ScalarExpression::Match { scrutinee, arms, span, .. } = expression {
-        let ty = expression_type(scrutinee, scope, visible_names, folded_names,
-            program, diagnostics, unsafe_context, overloads, inference);
-        return check_match_arms(ty, program.enums.iter(), arms, *span, scope, visible_names, folded_names,
-            TailConditionalTyping::Program(program), diagnostics,
-            |block, scope, names, folded_names, diagnostics| block_type_expected(block, expected, scope, names, folded_names,
-                program, diagnostics, unsafe_context, overloads, inference));
+    if let ScalarExpression::Match { .. } = expression {
+            return assignment_match_types(expression, &[Some(expected.clone())], scope, visible_names, folded_names,
+                TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference)
+                .into_iter().next().unwrap_or(ScalarType::Error);
     }
 
     if is_error_type(expected) {

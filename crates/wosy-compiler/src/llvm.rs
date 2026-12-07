@@ -1953,6 +1953,10 @@ fn emit_binding_value<'ctx, 'module>(
     if binding.output_origin == ScalarBindingOutputOrigin::SingleExpression
         && binding.receivers.len() > 1 && matches!(binding.value, ScalarExpression::Match { .. })
     {
+        if let Some(result) = expression::emit_projected_match(context, state, &binding.value,
+            binding.receivers.len(), expression::ExpressionPath::Single)? {
+            return Ok(result);
+        }
         return expression::emit_ordered_match(context, state, &binding.value,
             &binding.output_sequence, expression::ExpressionPath::Single);
     }
@@ -2401,6 +2405,10 @@ fn emit_project_binding_value<'ctx, 'module>(
     if binding.output_origin == ScalarBindingOutputOrigin::SingleExpression
         && binding.receivers.len() > 1 && matches!(binding.value, ScalarExpression::Match { .. })
     {
+        if let Some(result) = expression::emit_projected_match(context, state, &binding.value,
+            binding.receivers.len(), expression::ExpressionPath::Project { module, modules })? {
+            return Ok(result);
+        }
         return expression::emit_ordered_match(context, state, &binding.value,
             &binding.output_sequence, expression::ExpressionPath::Project { module, modules });
     }
@@ -3469,7 +3477,10 @@ fn emit_project_block_at<'ctx, 'module>(
                 store_binding_outputs(context, state, binding, value)?;
             }
             ScalarBlockItem::Expression(expression) => {
-                emit_project_expression(context, state, expression, module, modules)?;
+                if expression::emit_projected_match(context, state, expression, 0,
+                    expression::ExpressionPath::Project { module, modules })?.is_none() {
+                    emit_project_expression(context, state, expression, module, modules)?;
+                }
             }
             ScalarBlockItem::Assignment(assignment) => {
                 emit_project_assignment(context, state, assignment, module, modules, 0)?;
@@ -3543,6 +3554,10 @@ fn emit_final_outputs<'ctx, 'module>(
         return build_aggregate(context, state, outputs, values);
     }
     if let (Some(expression), Some(outputs)) = (block.tail_match(), emission.ordered_outputs()) {
+        if let Some(result) = expression::emit_projected_match(context, state, expression,
+            outputs.outputs.len(), expression::ExpressionPath::Single)? {
+            return Ok(result);
+        }
         return expression::emit_ordered_match(context, state, expression, outputs, expression::ExpressionPath::Single);
     }
     let inline = emission.return_outputs().is_some() && return_memory::inline_return_storage(state).is_some();
@@ -3682,6 +3697,10 @@ fn emit_project_final_outputs<'ctx, 'module>(
         return build_aggregate(context, state, outputs, values);
     }
     if let (Some(expression), Some(outputs)) = (block.tail_match(), emission.ordered_outputs()) {
+        if let Some(result) = expression::emit_projected_match(context, state, expression,
+            outputs.outputs.len(), expression::ExpressionPath::Project { module, modules })? {
+            return Ok(result);
+        }
         return expression::emit_ordered_match(context, state, expression, outputs, expression::ExpressionPath::Project { module, modules });
     }
     let inline = emission.return_outputs().is_some() && return_memory::inline_return_storage(state).is_some();
@@ -5374,7 +5393,12 @@ fn emit_block_item<'ctx, 'module>(
         }
         ScalarBlockItem::Expression(ScalarExpression::Assignment(assignment)) =>
             emit_assignment(context, state, assignment, 0),
-        ScalarBlockItem::Expression(expression) => emit_expression(context, state, expression),
+        ScalarBlockItem::Expression(expression) => {
+            if let Some(result) = expression::emit_projected_match(context, state, expression, 0, expression::ExpressionPath::Single)? {
+                return Ok(result);
+            }
+            emit_expression(context, state, expression)
+        },
         ScalarBlockItem::Assignment(assignment) => emit_assignment(context, state, assignment, 0),
     }
 }
@@ -5419,6 +5443,10 @@ fn emit_project_block_item<'ctx, 'module>(
         ScalarBlockItem::Expression(ScalarExpression::Assignment(assignment)) =>
             emit_project_assignment(context, state, assignment, module, modules, 0),
         ScalarBlockItem::Expression(expression) => {
+            if let Some(result) = expression::emit_projected_match(context, state, expression, 0,
+                expression::ExpressionPath::Project { module, modules })? {
+                return Ok(result);
+            }
             emit_project_expression(context, state, expression, module, modules)
         }
         ScalarBlockItem::Assignment(assignment) => {
