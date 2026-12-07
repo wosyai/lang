@@ -14695,7 +14695,7 @@ fn ordinary_parallel_assignment<'a>(
                             // does not replace it. The ordinary cursor must
                             // see the actual authored prefix before any RHS
                             // result is selected.
-                            for (output, operand) in ordinary_parallel_directive_arm(calls, roots, arm, ty, lane, failures)? {
+                            for (output, operand) in ordinary_parallel_scalar_arm(calls, roots, arm, ty, lane, failures)? {
                                 charge_call_work(roots.ordinary_local_work.get_or_insert(0), sources.len().saturating_add(1))?;
                                 let mut extended = sources.clone();
                                 extended.push(operand);
@@ -14756,7 +14756,7 @@ fn ordinary_parallel_assignment<'a>(
 }
 
 #[cfg(feature = "internal-checker")]
-fn ordinary_parallel_directive_arm<'a>(
+fn ordinary_parallel_scalar_arm<'a>(
     calls: &'a FunctionCallSites, roots: &mut IntegerRoots<'a>, arm: BlockOrdinal, ty: &'a ScalarType,
     lane: IntegerInputs, failures: &mut Option<&mut IntegerFailureCollection<'a, '_>>,
 ) -> Option<Vec<(IntegerInputs, ParallelScalarSource)>> {
@@ -14768,13 +14768,24 @@ fn ordinary_parallel_directive_arm<'a>(
         || structure.edges.get(&(OccurrenceParent::Block(arm), OccurrenceEdge::FinalOutput {
             item: slot.item, output: 0,
         })) != Some(&OccurrenceNode::Expression(slot.expression))
-        || !prefix.iter().all(|item| matches!(item.kind, BlockItemKind::Evaluation { expression }
-            if structure.checker_directives.contains_key(&expression)))
+        || !prefix.iter().all(|item| match &item.kind {
+            BlockItemKind::Evaluation { expression } => structure.checker_directives.contains_key(expression),
+            BlockItemKind::Binding(binding) => match (binding.receivers(), &binding.initialization) {
+                ([receiver], BindingInitialization::Outputs(outputs))
+                    if receiver.contextual_storage.is_none() && outputs.secondary.is_empty()
+                        && (is_integer_type(&receiver.ty) || receiver.ty == ScalarType::Bool)
+                        && structure.checked_types.expressions.get(&outputs.primary) == Some(&receiver.ty)
+                        && !structure.checker_contextual_occurrences.contains(&outputs.primary) =>
+                    scalar_call_literal(structure, outputs.primary, &receiver.ty, true).is_some()
+                        || matches!(calls.prepared_plain_name(outputs.primary), Some(PlainNameIdentity::Lexical(_))),
+                _ => false,
+            },
+            _ => false,
+        })
     {
         return None;
     }
     charge_call_work(roots.ordinary_local_work.get_or_insert(0), prefix.len())?;
-    let source = lexical_parallel_operand(calls, roots, ty, slot.expression)?;
     let mut output = Vec::new();
     let depth = roots.axes.len();
     let mut cursor = IntegerBlockCursor::new(arm, depth, lane);
@@ -14789,9 +14800,36 @@ fn ordinary_parallel_directive_arm<'a>(
         _ => return None,
     }
     if roots.axes.len() != depth { return None; }
-    output.into_iter().map(|path| {
-        (path.ty == ty && path.axes.len() == depth).then(|| (path.state, source.clone()))
-    }).collect()
+    let mut projected = Vec::new();
+    for IntegerReturningPath { ty: actual, state, axes, value, .. } in output {
+        if actual != ty || axes.len() < depth { return None; }
+        let source = match value {
+            IntegerReturn::Alias(binding) => Some(axes.iter().position(|&axis| axis == binding)?),
+            IntegerReturn::Const(_) => None,
+        };
+        for mut row in state.0 {
+            charge_call_work(roots.ordinary_local_work.get_or_insert(0), axes.len().saturating_add(1))?;
+            let operand = if let Some(source) = source {
+                let origin = row.canonical_axis(source);
+                if origin < depth {
+                    ParallelScalarSource::Copy(origin)
+                } else {
+                    // Discard a local coordinate only if its value is exact
+                    // or it has a surviving representative. Retaining only
+                    // the marginal domain could discard a real relation.
+                    let domain = row.get(origin)?;
+                    domain.singleton_value()?;
+                    ParallelScalarSource::Literal(Rc::clone(domain))
+                }
+            } else {
+                let IntegerReturn::Const(value) = value else { return None; };
+                ParallelScalarSource::Literal(Rc::new(IntegerSet::singleton(value)))
+            };
+            row.truncate(depth);
+            projected.push((IntegerInputs(vec![row]), operand));
+        }
+    }
+    Some(projected)
 }
 
 #[cfg(feature = "internal-checker")]

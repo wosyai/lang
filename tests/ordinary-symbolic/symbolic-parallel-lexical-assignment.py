@@ -102,6 +102,13 @@ effectful_symbolic = f"""%%start
         }};
     }};
 %%end"""
+arm_scoped_coordinates = effectful_symbolic.replace(
+    "core.narrow(input > 2,", "i8 captured = input;\n            core.narrow(captured > 2,",
+).replace(
+    "core.require(input < 4,", "core.require(captured < 4,",
+).replace(".state = input;", ".state = captured;").replace(
+    "            input\n        } else { 5 }", "            captured\n        } else { i8 local = 5; local }",
+)
 pruned_both = f"""%%start
     unit(i8) audit = fn(input) {{
         i8 current = 2;
@@ -128,6 +135,8 @@ cases = (
     ("simultaneous-booleans-keep-old-destination", boolean_values, 196, b"NEGATIVE", b"POSITIVE",
         {"branch.json": interval(-128,0)}, {"state.json": interval(1,127)}),
     ("symbolic-directives-in-value-arm", effectful_symbolic, 191, b"ARM", b"NEGATIVE",
+        {"arm.json": interval(4,127)}, {"branch.json": interval(-128,0)}),
+    ("symbolic-arm-lexicals-project-to-parent", arm_scoped_coordinates, 191, b"ARM", b"NEGATIVE",
         {"arm.json": interval(4,127)}, {"branch.json": interval(-128,0)}),
     ("narrow-prunes-both-value-arms", pruned_both, 198, b"THEN-PRUNED", b"ELSE-PRUNED", {}, {}),
 )
