@@ -886,6 +886,7 @@ pub(super) enum InputOrigin {
     ConditionalFormal(usize),
     Immediate(CfgPointId),
     Plain(CfgPointId),
+    InlineNominal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -2592,6 +2593,7 @@ impl AggregateFlowFacts {
                                     }
                                 }
                                 Some(Value::Plain(origin)) => { state.input_moves.insert(id, InputOrigin::Plain(origin)); }
+                                Some(Value::ScalarCell) => { state.input_moves.insert(id, InputOrigin::InlineNominal); }
                                 _ => {}
                             }
                         } else {
@@ -2723,6 +2725,7 @@ impl AggregateFlowFacts {
                                 let actual = match value {
                                     Some(Value::Aggregate { backing, .. }) => Some(InputOrigin::Owner(*backing)),
                                     Some(Value::Plain(origin)) => Some(InputOrigin::Plain(*origin)),
+                                    Some(Value::ScalarCell) => Some(InputOrigin::InlineNominal),
                                     _ => None,
                                 };
                                 let source = match moved {
@@ -11295,6 +11298,18 @@ fn closed_aggregates<'a>(
             }
         }
     }
+    // An inline record is non-owning only for the selected guarded-nominal
+    // convention. Do not widen any legacy aggregate/descriptor input lane.
+    for (&receiver @ (_, slot), users) in &input_users {
+        if users.iter().any(|&(caller, point, ordinal, _, _)|
+            guarded_inputs.contains_key(&(caller, point, ordinal, slot)))
+            && users.iter().any(|(_, _, _, moved, origins)|
+                matches!(moved, ArgumentProvenance::WholeMove(_))
+                    && origins.len() == 1 && origins.contains(&Some(InputOrigin::InlineNominal)))
+        {
+            modes.get_mut(&receiver).ok_or("guarded nominal call lost its owning formal")?.1 = true;
+        }
+    }
     let mut guarded_nominal_owner_formals = BTreeMap::<BodyKey, BTreeSet<usize>>::new();
     let mut nominal_formal_releases = BTreeMap::<BodyKey, BTreeMap<(u32, u32), (usize, ByteSpan)>>::new();
     let mut input_plans = BTreeMap::<BodyKey, BTreeMap<usize, (Option<(CfgPointId, usize)>, bool)>>::new();
@@ -11552,9 +11567,11 @@ fn closed_aggregates<'a>(
             guarded_inputs.contains_key(&(caller, point, ordinal, slot)));
         if guarded_nominal {
             if release.is_none() || multiple || initializer_users.contains_key(&(callee, slot))
-                || users.iter().any(|&(caller, point, ordinal, _, origins)|
+                || users.iter().any(|&(caller, point, ordinal, moved, origins)|
                     !guarded_inputs.contains_key(&(caller, point, ordinal, slot))
-                    && !(origins.len() == 1 && matches!(origins.iter().next(), Some(Some(InputOrigin::Plain(_))))))
+                    && !(origins.len() == 1 && (matches!(origins.iter().next(), Some(Some(InputOrigin::Plain(_))))
+                        || (matches!(moved, ArgumentProvenance::WholeMove(_))
+                            && origins.contains(&Some(InputOrigin::InlineNominal))))))
             {
                 return Err(format!("guarded nominal input has no single terminal backing convention in {:?}", body.source));
             }
@@ -11611,6 +11628,9 @@ fn closed_aggregates<'a>(
                 Some(Some(InputOrigin::Plain(_))) => if guarded_nominal {
                     ClosedInput::GuardedPlain
                 } else { ClosedInput::Plain },
+                Some(Some(InputOrigin::InlineNominal))
+                    if guarded_nominal && matches!(moved, ArgumentProvenance::WholeMove(_)) =>
+                        ClosedInput::GuardedPlain,
                 Some(Some(InputOrigin::Formal(formal))) if matches!(moved, ArgumentProvenance::WholeMove(_))
                     && forward_edges.get(&(caller, *formal)) == Some(&(callee, slot))
                     && modes.get(&(caller, *formal)).is_some_and(|mode| mode.0)
