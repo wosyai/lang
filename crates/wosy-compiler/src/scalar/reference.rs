@@ -3583,8 +3583,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         ScalarExpression::Assignment(assignment)) = (&binding.output_origin, primary)
                     {
                         self.ordinary_previous_assignment(assignment, scope, primary_ordinal, binding.receivers.len())?
-                    } else if let ScalarExpression::Match { scrutinee, arms, scrutinee_type, span } = primary
-                        && let Some(row) = self.call_sites.structure.conditional_output_projections.get(&primary_ordinal)
+                    } else if let (ScalarExpression::Match { scrutinee, arms, scrutinee_type, span }, Some(row)) =
+                        (primary, self.call_sites.structure.conditional_output_projections.get(&primary_ordinal))
                     {
                         let result = self.match_result(scrutinee, arms, scrutinee_type.as_deref(),
                             *span, scope, OccurrenceParent::Expression(primary_ordinal), Some(&row.types))?;
@@ -8314,11 +8314,11 @@ impl StructuralWalker<'_, '_> {
             };
             secondary.push(output);
         }
-        if matches!(&binding.value, ScalarExpression::Match { .. })
-            && let Some(types) = self.occurrence_typing.take_tail_conditional_outputs(&binding.value)
-        {
-            assert!(self.structure.conditional_output_projections
-                .insert(primary, ConditionalOutputProjection { types }).is_none());
+        if matches!(&binding.value, ScalarExpression::Match { .. }) {
+            if let Some(types) = self.occurrence_typing.take_tail_conditional_outputs(&binding.value) {
+                assert!(self.structure.conditional_output_projections
+                    .insert(primary, ConditionalOutputProjection { types }).is_none());
+            }
         }
         Ok(BindingOutputs { primary, secondary })
     }
