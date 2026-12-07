@@ -14683,10 +14683,10 @@ index 1f77394..d83194a 100644
          openat2(libc::AT_FDCWD, path, FILE_FLAGS | libc::O_DIRECTORY, NO_LINKS)
      }
 diff --git a/crates/wosy-project/src/packages/artifact_generation.rs b/crates/wosy-project/src/packages/artifact_generation.rs
-index 7f7dada..bc7d7a5 100644
+index 7f7dada..0793b4e 100644
 --- a/crates/wosy-project/src/packages/artifact_generation.rs
 +++ b/crates/wosy-project/src/packages/artifact_generation.rs
-@@ -44,6 +44,145 @@ pub struct StagedArtifactGeneration {
+@@ -44,6 +44,164 @@ pub struct StagedArtifactGeneration {
      builder_inputs: Option<HeldBuilderInputs>,
  }
 
@@ -14806,14 +14806,33 @@ index 7f7dada..bc7d7a5 100644
 +            .and_then(|id| uuid::Uuid::parse_str(id).ok());
 +        if pointer.target != target || pointer.profile != profile || !one_name(&pointer.generation)
 +            || generation.is_none() || !expected_members.iter().eq(pointer.members.keys())
++            || serde_json::to_vec(&pointer).map_err(io::Error::other)? != bytes
 +        {
 +            return Err(io::Error::other("artifact roster pointer belongs to another selection"));
++        }
++        let held = parent.directory(&pointer.generation).map_err(io::Error::other)?
++            .ok_or_else(|| io::Error::other("selected artifact roster generation is missing"))?;
++        for (key, manifest) in &pointer.members {
++            let mut pieces = manifest.components();
++            use std::path::Component::Normal;
++            if !one_name(Path::new(key))
++                || pieces.next() != Some(Normal(std::ffi::OsStr::new(key)))
++                || pieces.next() != Some(Normal(std::ffi::OsStr::new("incremental")))
++                || !matches!(pieces.next(), Some(Normal(name)) if name.to_str().and_then(|name| name.strip_prefix("build-"))
++                    .and_then(|id| uuid::Uuid::parse_str(id).ok()).is_some())
++                || pieces.next() != Some(Normal(std::ffi::OsStr::new(MANIFEST)))
++                || pieces.next().is_some() || held.source(manifest).map_err(io::Error::other)?.is_none()
++            {
++                return Err(io::Error::other("selected artifact roster has an absent or invalid member"));
++            }
 +        }
 +        let expected = pointer.members.get(variant).ok_or_else(|| io::Error::other("artifact variant was not published"))?;
 +        let directory = parent_path.join(&pointer.generation);
 +        let selected = SelectedArtifactGeneration::open(&directory.join(variant).join("incremental"))?
 +            .ok_or_else(|| io::Error::other("selected roster member's generation is missing"))?;
-+        if selected.manifest_path() != directory.join(expected) {
++        if selected.manifest_path() != directory.join(expected)
++            || GitDirectory::new(GitDirectory::open_absolute(&directory)?).map_err(io::Error::other)? != held
++        {
 +            return Err(io::Error::other("selected roster member has a different manifest"));
 +        }
 +        Ok(Some((pointer.source, selected)))
