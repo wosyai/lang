@@ -1,3 +1,7 @@
+#[cfg(feature = "internal-checker")]
+mod incremental_query;
+#[cfg(feature = "internal-checker")]
+pub use incremental_query::{ScalarCheckQueryStore, ScalarCheckQueryWork};
 use std::{borrow::Cow, cell::RefCell, rc::Rc, collections::{HashMap, HashSet}};
 
 use num_bigint::BigInt;
@@ -620,7 +624,8 @@ fn run_prepared_ordered_check_profiles<E: OrderedRunEvidence, const PASSIVE_MIXE
     // finalization. CurrentPackage still consumes projected module storage
     // and completed arrays while checking independent symbolic roots.
     let mut checkpoint = checkpoint.filter(|_| scope == ScalarCheckerScope::MainFlowOnly);
-    let restored = checkpoint.as_deref_mut().and_then(|exchange|
+    effects.incremental_queries = checkpoint.as_ref().and_then(|exchange| exchange.queries.clone());
+    let restored = checkpoint.as_deref_mut().filter(|exchange| exchange.queries.is_none()).and_then(|exchange|
         exchange.restore(project, root, startup_count, &ordinals, &mut evidence));
     let (initialization, mut evidence) = if let Some((initialization, output_work, passive_work, contextual_work)) = restored {
         effects.startup_output_work = output_work;
@@ -646,7 +651,7 @@ fn run_prepared_ordered_check_profiles<E: OrderedRunEvidence, const PASSIVE_MIXE
                 prepared, root, ordinals, evidence, Some(&mut effects),
             ),
         }?;
-        if let Some(exchange) = checkpoint {
+        if let Some(exchange) = checkpoint.filter(|exchange| exchange.queries.is_none()) {
             exchange.capture(project, root, startup_count, &completed.0, &effects, &completed.1);
         }
         completed
@@ -2256,9 +2261,14 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
             #[cfg(feature = "internal-checker")]
             let passive_integer = passive_receiver.filter(|receiver| is_integer_type(&receiver.ty)).and_then(|receiver| {
                 if let Some(tape)=structure.checker_initializer_integer_tapes.get(&outputs.primary) {
-                    evaluate_startup_integer_expression(tape,storage,
-                        Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:None}))
-                        .map(Cow::Owned)
+                    let reads = QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:None};
+                    let evaluate = || evaluate_startup_integer_expression(tape, storage, Some(reads));
+                    let session = failures.as_ref().and_then(|effects| effects.incremental_queries.as_ref());
+                    let value = if let Some(session) = session {
+                        session.evaluate(source, module.target_layout, &binding.name, receiver.span,
+                            &receiver.ty, tape, storage, reads, evaluate)
+                    } else { evaluate() };
+                    value.map(Cow::Owned)
                 } else if matches!(&binding.value, ScalarExpression::Member { .. }) {
                     let Some(ObservedExactValue::Integer(_, value)) = qualified_scalar.as_ref() else { return None; };
                     Some(Cow::Owned(value.clone()))
@@ -9614,6 +9624,8 @@ fn select_checked_root<'a>(
 struct OrderedFailures {
     records: Vec<ScalarOrderedCheckerFailure>,
     #[cfg(feature = "internal-checker")]
+    incremental_queries: Option<Rc<incremental_query::Session>>,
+    #[cfg(feature = "internal-checker")]
     startup_search: Option<Rc<RefCell<failure_search::StartUpSearch>>>,
     payloads: OrderedFailurePayloads,
     #[cfg(feature = "internal-checker")]
@@ -15139,7 +15151,29 @@ impl PreparedScalarOrderedCheck {
         if self.scope != ScalarCheckerScope::MainFlowOnly {
             return self.run().map(|receipt| (receipt, None, false));
         }
-        let mut exchange = MainFlowStartupExchange { key, cached, captured: None, reused: false };
+        let mut exchange = MainFlowStartupExchange { key, cached, captured: None, reused: false, queries: None };
+        let run = self.run_main_flow_with_exchange(&mut exchange)?;
+        Ok((run, exchange.captured, exchange.reused))
+    }
+
+    /// Runs the ordinary checker while exchanging authenticated typed queries.
+    /// The receipt counts actual evaluator calls and accepted restores, not
+    /// storage hits. No whole-selection checkpoint is loaded or produced.
+    pub fn run_main_flow_with_queries(self, store: Rc<dyn ScalarCheckQueryStore>)
+        -> (Result<MainFlowProofReceipt, ScalarOrderedCheckerOutcome>, ScalarCheckQueryWork)
+    {
+        let session = Rc::new(incremental_query::Session::new(store));
+        let mut exchange = MainFlowStartupExchange {
+            key: [0; 32], cached: None, captured: None, reused: false, queries: Some(Rc::clone(&session)),
+        };
+        let run = self.run_main_flow_with_exchange(&mut exchange);
+        (run, session.work())
+    }
+
+    fn run_main_flow_with_exchange(self, exchange: &mut MainFlowStartupExchange<'_>)
+        -> Result<MainFlowProofReceipt, ScalarOrderedCheckerOutcome>
+    {
+        if self.scope != ScalarCheckerScope::MainFlowOnly { return self.run(); }
         let (owner, startup_count) = match self.owner {
             PreparedConfiguredCheck::Plain { owner, startup_count } => (owner, startup_count),
             // Same exact admission as the unbounded named runner when no
@@ -15149,18 +15183,18 @@ impl PreparedScalarOrderedCheck {
                     (owner.prepared, startup_count),
             PreparedConfiguredCheck::Named { owner, startup_count } => {
                 let run = run_named_configured_check_with_checkpoint::<true>(
-                    &owner, self.scope, startup_count, Some(&mut exchange),
+                    &owner, self.scope, startup_count, Some(exchange),
                 ).map_err(configured_ordered_error)?;
-                return Ok((run, exchange.captured, exchange.reused));
+                return Ok(run);
             }
             owner => return run_configured_ordered_check::<true>(owner, self.scope)
-                .map(|receipt| (receipt, None, false)).map_err(configured_ordered_error),
+                .map_err(configured_ordered_error),
         };
         let run = run_prepared_ordered_check_profiles::<_, false, false>(
             &owner, self.scope, startup_count, OrderedReachPolicy::Closed,
-            ProofFreeOrderedEvidence, OrderedFailures::default(), Some(&mut exchange),
+            ProofFreeOrderedEvidence, OrderedFailures::default(), Some(exchange),
         ).and_then(plain_ordered_receipt).map_err(configured_ordered_error)?;
-        Ok((run, exchange.captured, exchange.reused))
+        Ok(run)
     }
 
     /// Executes the single checked owner captured by preparation.
@@ -17346,6 +17380,7 @@ struct MainFlowStartupExchange<'a> {
     cached: Option<&'a [u8]>,
     captured: Option<Vec<u8>>,
     reused: bool,
+    queries: Option<Rc<incremental_query::Session>>,
 }
 
 #[cfg(feature = "internal-checker")]
@@ -27991,6 +28026,71 @@ i32(i32) transform=fn(x) { x };
                 }
             }
             assert_eq!(walks(), before + 3);
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn ordinary_typed_query_reuse_survives_sibling_edit_and_reanchors_current_report() {
+        #[derive(Default)]
+        struct Store {
+            offers: RefCell<HashMap<[u8;32], Vec<u8>>>,
+            loaded: RefCell<Vec<[u8;32]>>,
+            called: RefCell<Vec<([u8;32], Vec<[u8;32]>)>>,
+        }
+        impl ScalarCheckQueryStore for Store {
+            fn load(&self, query: [u8;32], _: &[[u8;32]]) -> Option<Vec<u8>> {
+                self.offers.borrow().get(&query).cloned()
+            }
+            fn save(&self, query: [u8;32], _: &[[u8;32]], bytes: &[u8]) {
+                self.offers.borrow_mut().insert(query, bytes.to_vec());
+            }
+            fn restored(&self, query: [u8;32], _: &[[u8;32]]) { self.loaded.borrow_mut().push(query); }
+            fn evaluated(&self, query: [u8;32], dependencies: &[[u8;32]]) {
+                self.called.borrow_mut().push((query, dependencies.to_vec()));
+            }
+        }
+        let before = r#"%%start
+            i32 a = 5 + 7;
+            i32 b = 2 + 4;
+            i32 c = a + 9;
+            core.require(c == b, { .stdout = "current"; .stderr = ""; .code = 11; .files = []; });
+        %%end"#;
+        let after = before.replace("5 + 7", "155 + 7");
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let prepare = |text: &str, revision| {
+                let app = source("src/main.w", revision);
+                prepare_loaded_scalar_ordered_local_proof_contexts(
+                    vec![(declarations(&app,text), Vec::new())], [], vec![app.clone()],
+                    ScalarPreparationInputs { target_layout }, ScalarCheckerScope::MainFlowOnly, Vec::new(),
+                ).unwrap()
+            };
+            let store = Rc::new(Store::default());
+            let (cold, work) = prepare(before,"r1").run_main_flow_with_queries(store.clone());
+            assert_eq!(cold.unwrap().directives.len(), 1);
+            assert_eq!(work, ScalarCheckQueryWork { evaluated: 3, restored: 0 });
+            let old = store.called.take();
+            assert_eq!(old[2].1, [old[0].0]);
+            let (mixed, work) = prepare(&after,"r2").run_main_flow_with_queries(store.clone());
+            assert_eq!(work, ScalarCheckQueryWork { evaluated: 2, restored: 1 });
+            assert_eq!(store.loaded.take(), [old[1].0]);
+            let different = store.called.take();
+            assert_ne!(different[0].0, old[0].0);
+            assert_eq!(different[1].1, [different[0].0]);
+            let mixed = mixed.unwrap();
+            let ordinary = prepare(&after,"r2").run().unwrap();
+            assert_eq!(mixed.directives, ordinary.directives);
+            assert_eq!(mixed.active, ordinary.active);
+            assert_eq!(mixed.directives.len(), 1);
+
+            // A cache offer under the right slot but from a different query
+            // must not replace the current one, even if the types match.
+            let alien = store.offers.borrow()[&different[0].0].clone();
+            store.offers.borrow_mut().insert(old[1].0, alien);
+            let (repair, work) = prepare(&after,"r2").run_main_flow_with_queries(store.clone());
+            assert_eq!(work, ScalarCheckQueryWork { evaluated: 1, restored: 2 });
+            assert_eq!(store.called.take()[0].0, old[1].0);
+            assert_eq!(repair.unwrap().directives, ordinary.directives);
         }
     }
 
