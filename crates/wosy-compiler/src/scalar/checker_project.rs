@@ -12220,6 +12220,28 @@ impl SelectedSymbolicProof<'_, '_> {
             return self.verify_case_citation_cohort(target, calls, function, source, effects, runtime, cases, cohort);
         }
         if let MainFlowProofCases::Bare { first, rest } = &group.cases {
+            if calls.call_occurrences.is_empty() && calls.boundary.parameters.iter().all(|p| is_integer_type(&p.ty)) {
+                let proofs = std::iter::once(first).chain(rest);
+                let mut work = 0;
+                let exact = proofs.clone().map(|proof| {
+                    let [result] = calls.boundary.results.as_slice() else { return None; };
+                    super::checker_flow::charge_call_work(&mut work, 1)?;
+                    let domains = proof.guard.integer_rectangle(calls, &mut work)?;
+                    super::checker_flow::ordinary_scalar_arithmetic::prove_rectangle(
+                        calls, &result.ty, &domains, proof.relation().ok()?, proof.bound.literal()?,
+                    )
+                }).collect::<Option<Vec<_>>>();
+                if let Some(exact) = exact {
+                    for (proof, failure) in proofs.zip(exact) {
+                        if let Some(failure) = failure {
+                            self.record(proof, function, source, effects.records.len(), failure, None)?;
+                        }
+                    }
+                    return Ok(Some(true));
+                }
+            }
+        }
+        if let MainFlowProofCases::Bare { first, rest } = &group.cases {
             if rest.is_empty() && calls.boundary.parameters.len() == 1 && first.bound.literal().is_some()
                 && first.relation != IntegerRelation::from_operator(&BinaryOperator::Equal)
             {

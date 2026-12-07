@@ -1,5 +1,7 @@
 use std::{borrow::Cow, collections::HashMap, rc::Rc};
 #[cfg(feature = "internal-checker")]
+pub(super) mod ordinary_scalar_arithmetic;
+#[cfg(feature = "internal-checker")]
 use std::collections::HashSet;
 
 use num_bigint::BigInt;
