@@ -595,7 +595,7 @@ fn run_prepared_ordered_check_with_effects<E: OrderedRunEvidence>(
 fn run_prepared_ordered_check_profiles<E: OrderedRunEvidence, const PASSIVE_MIXED_STARTUP: bool, const FIXED_INDEX_OBSERVATION: bool>(
     prepared: &PreparedCheckerProject, scope: ScalarCheckerScope, startup_count: usize,
     policy: OrderedReachPolicy, mut evidence: E, mut effects: OrderedFailures,
-    mut checkpoint: Option<&mut MainFlowStartupExchange<'_>>,
+    checkpoint: Option<&mut MainFlowStartupExchange<'_>>,
 ) -> Result<PreparedOrderedRun<E>, ProjectCheck> {
     let (project, _) = prepared.parts();
     let (root, ordinals) = package_startup_order(project, &project.modules[..startup_count])?;
@@ -616,6 +616,10 @@ fn run_prepared_ordered_check_profiles<E: OrderedRunEvidence, const PASSIVE_MIXE
     {
         prove_typed_local_roots(prepared, &mut authored_roots)?
     } else { Vec::new() };
+    // Only MainFlow ends after this walk and goes directly to proof/report
+    // finalization. CurrentPackage still consumes projected module storage
+    // and completed arrays while checking independent symbolic roots.
+    let mut checkpoint = checkpoint.filter(|_| scope == ScalarCheckerScope::MainFlowOnly);
     let restored = checkpoint.as_deref_mut().and_then(|exchange|
         exchange.restore(project, root, startup_count, &ordinals, &mut evidence));
     let (initialization, mut evidence) = if let Some((initialization, output_work, passive_work, contextual_work)) = restored {
@@ -17410,10 +17414,11 @@ impl MainFlowStartupExchange<'_> {
 
     fn capture<E: OrderedRunEvidence>(&mut self, project: &ScalarProject, root: &SourceIdentity, count: usize,
         initialization: &CheckedInitialization<'_>, effects: &OrderedFailures, evidence: &E) {
-        let CheckedInitialization { visits, reached, ordinals: _, had_obligations, projected_storage, completed_arrays } = initialization;
+        let CheckedInitialization {
+            visits, reached, ordinals: _, had_obligations, projected_storage: _, completed_arrays: _,
+        } = initialization;
         if visits.len() != project.modules.len() || visits.iter().enumerate().any(|(index, visit)|
             *visit != if index < count { InitializationVisit::Completed } else { InitializationVisit::Unseen })
-            || *projected_storage != Default::default() || !completed_arrays.is_empty()
         { return; }
         let Some(work) = checkpoint_work_counters(effects) else { return; };
         let Some(evidence) = evidence.checkpoint_evidence() else { return; };
