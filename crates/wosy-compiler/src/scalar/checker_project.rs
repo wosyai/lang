@@ -7624,8 +7624,12 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                         let local_scalar = trace.borrow().proof_free_scalar_initializers
                             && frame.source == child.source && !std::ptr::eq(frame.body, child.body)
                             && matches!(call, ExactCallEffect::Scalar { binding: Some(_), ty, .. } if is_integer_type(ty))
-                            && closed_pure_integer_chain_frame(frame.body, frame.source)
+                            && (closed_pure_integer_chain_frame(frame.body, frame.source)
+                                || (frame.plain_unit_frame && closed_actual_unit_with_scalar_history_frame(frame.body)))
                             && closed_pure_integer_chain_frame(child.body, child.source);
+                        if local_scalar && frame.plain_unit_frame {
+                            trace.borrow_mut().charge_plain_history_frame(child.body).ok_or(ProjectCheck::Unsupported)?;
+                        }
                         if !(qualified_scalar || local_scalar || exact_self || context_edge || cited_helper || wide_forward || plain_unit_edge
                             || (rank_self && frame.source == child.source)) {
                             return Err(ProjectCheck::Unsupported);
@@ -7798,7 +7802,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                         let local_scalar = trace_state.proof_free_scalar_initializers
                             && parent.source == completed.source && !std::ptr::eq(parent.body, completed.body)
                             && matches!(effect, ExactCallEffect::Scalar { binding: Some(_), ty, .. } if is_integer_type(ty))
-                            && closed_pure_integer_chain_frame(parent.body, parent.source)
+                            && (closed_pure_integer_chain_frame(parent.body, parent.source)
+                                || (parent.plain_unit_frame && closed_actual_unit_with_scalar_history_frame(parent.body)))
                             && closed_pure_integer_chain_frame(completed.body, completed.source);
                         let eligible_return = if plain_unit_return {
                             matches!(&result, ActualCallResult::Unit)
