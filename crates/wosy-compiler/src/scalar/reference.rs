@@ -1328,8 +1328,15 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 replacements.extend(outputs.iter().map(|&point| (point, ReferenceValue::Uncomputed)));
             } else {
                 replacements.push((point, value));
-                if position == 0 && matches!(rhs, ScalarExpression::Call { .. }) {
-                    for position in assignment.rhs().projected_outputs() {
+                if matches!(rhs, ScalarExpression::Call { .. }) {
+                    let lanes = self.call_sites.checked_call_signatures.get(&ordinal)
+                        .map(|signature| signature.outputs.outputs.len());
+                    let projected = match lanes {
+                        Some(lanes) => 1..lanes,
+                        None if position == 0 => assignment.rhs().projected_outputs(),
+                        None => 1..1,
+                    };
+                    for position in projected {
                         let projection = self.project_call_output(point, position);
                         replacements.push((projection, ReferenceValue::Uncomputed));
                     }
@@ -3732,15 +3739,18 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             .and_then(|outputs| outputs.first()).copied()
                             .unwrap_or_else(|| self.cursor.expect("evaluated assignment output"));
                         self.move_value(value, scope, evaluation.expression)?;
-                        values.push((result, rhs_point));
-                    }
-                    for projection in group.projected_outputs() {
-                        let producer = values[projection.producer.position].1;
-                        let rhs_point = match self.assignment_previous_outputs.get(&projection.producer.expression) {
-                            Some(outputs) => outputs[projection.output],
-                            None => self.project_call_output(producer, projection.output),
-                        };
-                        values.push((ReferenceValue::Uncomputed, rhs_point));
+                        let produces_values = self.call_sites.checked_call_signatures.get(&evaluation.expression)
+                            .is_none_or(|signature| !signature.outputs.outputs.is_empty());
+                        if produces_values {
+                            values.push((result, rhs_point));
+                        }
+                        for projection in group.projected_outputs().filter(|projection| projection.producer == *evaluation) {
+                            let projected = match self.assignment_previous_outputs.get(&evaluation.expression) {
+                                Some(outputs) => outputs[projection.output],
+                                None => self.project_call_output(rhs_point, projection.output),
+                            };
+                            values.push((ReferenceValue::Uncomputed, projected));
+                        }
                     }
                     let destinations = group
                         .destinations()
@@ -8359,14 +8369,23 @@ impl StructuralWalker<'_, '_> {
                         expression,
                     });
                 }
-                let projections = assignment
-                    .rhs()
-                    .projected_outputs()
-                    .map(|output| AssignmentProjection {
-                        producer: evaluations[0],
-                        output,
-                    })
-                    .collect();
+                let mut remaining = assignment.targets.len();
+                let mut projections = Vec::new();
+                for (producer, expression) in evaluations.iter().zip(&assignment.values) {
+                    let lanes = match expression {
+                        ScalarExpression::Assignment(previous) => previous.targets.len(),
+                        ScalarExpression::Call { .. } => self.checked_call_signatures.get(&producer.expression)
+                            .map(|signature| signature.outputs.outputs.len())
+                            .unwrap_or_else(|| {
+                                if assignment.values.len() == 1 {
+                                    assignment.rhs().projected_outputs().len() + 1
+                                } else { 1 }
+                            }),
+                        _ => 1,
+                    }.min(remaining);
+                    projections.extend((1..lanes).map(|output| AssignmentProjection { producer: *producer, output }));
+                    remaining -= lanes;
+                }
                 let mut module_outputs = match &mut self.mode {
                     WalkMode::ModuleInitialization { .. } => {
                         self.occurrence_typing.take_assignment(assignment)
