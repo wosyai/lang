@@ -14735,7 +14735,7 @@ fn parallel_assignment_call<'a>(
     calls: &'a FunctionCallSites, roots: &mut IntegerRoots<'_>, position: BlockPosition,
 ) -> Option<(ParallelAssignmentCall, &'a ReferenceBindingId, &'a ScalarType)> {
     let group = calls.assignments.get(&(position.block, position.item))?;
-    if !group.rhs_evaluations().iter().any(|right| calls.structure.checker_direct_targets.contains_key(&right.expression)) {
+    if !group.rhs_evaluations().any(|right| calls.structure.checker_direct_targets.contains_key(&right.expression)) {
         return None;
     }
     let authored = exact_lexical_scalar_assignment_members(calls, position)?;

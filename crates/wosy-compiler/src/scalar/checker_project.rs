@@ -17582,7 +17582,7 @@ fn parallel_scalar_call_use(body: &FunctionCallSites, site: OccurrenceOrdinal) -
     let Some(ty) = body.structure.checked_types.expressions.get(&site) else { return false; };
     super::checker_flow::parallel_scalar_call_operand(body, site, ty)
         && body.assignments.values().any(|group| group.destinations().len() > 1
-            && group.rhs_evaluations().iter().any(|rhs| rhs.expression == site))
+            && group.rhs_evaluations().any(|rhs| rhs.expression == site))
 }
 
 #[cfg(feature = "internal-checker")]
