@@ -10584,3 +10584,33 @@ u8() inspect = fn {
         }
     }
 }
+
+#[test]
+fn two_call_lanes_then_a_single_lane_replace_three_destinations_once() {
+    let text = "%%start
+u8 order = 0;
+(u8,u8)() produce_pair = fn { order = 1; 4, 7 };
+u8() produce_last = fn {
+    if (order != 1) { core.system_panic(); };
+    order = 2;
+    9
+};
+u8() inspect = fn {
+    u8 left = 3;
+    u8 middle = 8;
+    u8 right = 5;
+    u8 first, u8 second, u8 third = (left, middle, right = produce_pair(), produce_last());
+    first + second + third + left + middle + right + order
+};
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{layout:?}: {:?}", build.diagnostics());
+        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = emitted.expect("stage the two call results before evaluating the final producer").to_text();
+            assert!(llvm.contains("ret { i8, i8 }"));
+            assert!(llvm.contains("insertvalue { i8, i8, i8 }"));
+        }
+    }
+}
