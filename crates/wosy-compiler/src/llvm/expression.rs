@@ -68,7 +68,7 @@ fn emit_initializer_member<'ctx>(
                 }
             })?;
             let address = global.as_pointer_value();
-            if matches!(member.ty, ScalarType::Struct(_) | ScalarType::Array { .. }) {
+            if memory::uses_address_value(&member.ty, state.layouts) {
                 return Ok(EmitValue::Basic(address.into()));
             }
             Ok(EmitValue::Basic(
@@ -110,7 +110,7 @@ pub(super) fn emit_expression<'ctx, 'module>(
                 ));
             }
             if let Some((slot, ty)) = state.storage.get(name).cloned() {
-                if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. }) {
+                if memory::uses_address_value(&ty, state.layouts) {
                     return Ok(EmitValue::Basic(slot.into()));
                 }
                 return Ok(EmitValue::Basic(
@@ -125,7 +125,7 @@ pub(super) fn emit_expression<'ctx, 'module>(
                 ));
             }
             if let Some((global, ty)) = state.globals.get(name) {
-                if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. }) {
+                if memory::uses_address_value(&ty, state.layouts) {
                     return Ok(EmitValue::Basic(global.as_pointer_value().into()));
                 }
                 return Ok(EmitValue::Basic(
@@ -447,7 +447,7 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
                 return Ok(EmitValue::Unit);
             }
             let global = global.ok_or_else(|| format!("unknown LLVM member storage {name}"))?;
-            if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. }) {
+            if memory::uses_address_value(&ty, state.layouts) {
                 return Ok(EmitValue::Basic(global.as_pointer_value().into()));
             }
             Ok(EmitValue::Basic(

@@ -643,16 +643,22 @@ pub(super) fn emit_place_value_in_project<'ctx, 'module>(
     load_place_value(context, state, pointer, &ty)
 }
 
+pub(super) fn uses_address_value(
+    ty: &ScalarType,
+    layouts: &crate::scalar::layout::ScalarLayoutIndex<'_>,
+) -> bool {
+    matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. })
+        || matches!(ty, ScalarType::Enum(id) if layouts.enumeration(id)
+            .is_some_and(|entry| entry.layout.size != 4 || entry.layout.alignment != 4))
+}
+
 pub(super) fn load_place_value<'ctx>(
     context: &'ctx Context,
     state: &EmitState<'ctx, '_>,
     pointer: PointerValue<'ctx>,
     ty: &ScalarType,
 ) -> Result<EmitValue<'ctx>, String> {
-    if matches!(
-        ty,
-        ScalarType::Struct(_) | ScalarType::Array { .. }
-    ) {
+    if uses_address_value(ty, state.layouts) {
         return Ok(EmitValue::Basic(pointer.into()));
     }
     Ok(EmitValue::Basic(
@@ -1026,10 +1032,7 @@ pub(super) fn store_value<'ctx, 'module>(
     ty: &ScalarType,
     value: EmitValue<'ctx>,
 ) -> Result<(), String> {
-    if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. })
-        || matches!(ty, ScalarType::Enum(id) if state.layouts.enumeration(id)
-            .is_some_and(|entry| entry.layout.size != 4 || entry.layout.alignment != 4))
-    {
+    if uses_address_value(ty, state.layouts) {
         let source = take_basic(value)?.into_pointer_value();
         copy_fixed_aggregate(context, state, destination, source, ty)?;
         if destination != source {

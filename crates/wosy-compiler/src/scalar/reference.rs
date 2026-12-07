@@ -1188,6 +1188,91 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let parent = OccurrenceParent::Expression(ordinal);
         let calls = self.call_sites;
         match expression {
+            ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } => {
+                let scrutinee_occurrence = self.expression_ordinal(parent, OccurrenceEdge::MatchScrutinee);
+                let value = self.expression(scrutinee, scope, scrutinee_occurrence)?;
+                let (enumeration, borrowed) = match scrutinee_type.as_ref() {
+                    Some(ScalarType::Enum(id)) => {
+                        self.move_value(scrutinee, scope, scrutinee_occurrence)?;
+                        (id, None)
+                    }
+                    Some(ScalarType::CheckedReference { inner, mutability }) => match (inner.as_ref(), value) {
+                        (ScalarType::Enum(id), ReferenceValue::Checked(origins)) => (id, Some((*mutability, origins))),
+                        _ => return Err(self.missing_context(span, ReferenceAnalysisErrorReason::MissingCheckedReferenceOrigin)),
+                    },
+                    _ => return Err(self.missing_context(span, ReferenceAnalysisErrorReason::MissingResolvedBinding)),
+                };
+                let branch = self.point(CfgPointKind::Branch { condition: (**scrutinee).clone() },
+                    span, scope, BTreeSet::new());
+                let incoming_origins = self.origins.clone();
+                let incoming_checked = self.checked.clone();
+                let mut ends = Vec::with_capacity(arms.len());
+                let mut arm_values = Vec::with_capacity(arms.len());
+                let mut per_arm_origins = Vec::with_capacity(arms.len());
+                let mut checks = incoming_checked.clone();
+                let mut has_reference = false;
+                for (index, arm) in arms.iter().enumerate() {
+                    self.origins = incoming_origins.clone();
+                    self.checked = incoming_checked.clone();
+                    self.cursor = Some(branch);
+                    let tag = arm.tag.ok_or_else(|| self.missing_context(arm.variant_span,
+                        ReferenceAnalysisErrorReason::MissingResolvedBinding))?;
+                    let mut pattern = Vec::new();
+                    for (position, ((name, name_span), ty)) in arm.bindings.iter().zip(&arm.payload_types).enumerate() {
+                        let mut field_origins = BTreeSet::new();
+                        if let Some((mode, origins)) = &borrowed {
+                            for id in origins {
+                                let origin = self.cfg.facts[id.0].clone();
+                                let parent = match &origin {
+                                    ReferenceOrigin::Fresh { loan, .. } | ReferenceOrigin::ModuleStorage { loan }
+                                        | ReferenceOrigin::BorrowedFrom { loan, .. } => loan,
+                                    _ => return Err(self.missing_context(*name_span, ReferenceAnalysisErrorReason::MissingCheckedReferenceOrigin)),
+                                };
+                                let mut projected = parent.origin_place.clone();
+                                projected.projections.push(ReferencePlaceProjection::EnumPayload {
+                                    enumeration: enumeration.clone(), variant: tag, position,
+                                });
+                                let loan = ReferenceLoanId { mode: *mode, origin_place: projected.clone(),
+                                    creation_span: *name_span, parent: Some(Box::new(parent.clone())) };
+                                let fact = match origin {
+                                    ReferenceOrigin::Fresh { allocation, .. } => ReferenceOrigin::Fresh { allocation, loan: loan.clone() },
+                                    ReferenceOrigin::ModuleStorage { .. } => ReferenceOrigin::ModuleStorage { loan: loan.clone() },
+                                    ReferenceOrigin::BorrowedFrom { parameter, .. } => ReferenceOrigin::BorrowedFrom { parameter, loan: loan.clone() },
+                                    _ => unreachable!("validated enum loan"),
+                                };
+                                let id = self.intern(fact);
+                                self.point(CfgPointKind::Borrow { place: projected, loan }, *name_span, scope, BTreeSet::from([id]));
+                                field_origins.insert(id);
+                            }
+                        } else if matches!(ty, ScalarType::CheckedReference { .. }) {
+                            return Err(self.missing_context(*name_span, ReferenceAnalysisErrorReason::MissingCheckedReferenceOrigin));
+                        }
+                        pattern.push((name.clone(), *name_span, ty.clone(), field_origins));
+                    }
+                    let ordinal = self.block_ordinal(parent, OccurrenceEdge::MatchArm(index));
+                    let result = self.block_result_with_pattern(&arm.body, ordinal, true, pattern)?;
+                    if let Some(value) = result.output_points.first() { arm_values.push(*value); }
+                    has_reference |= result.scalar.is_some();
+                    ends.push(self.cursor.expect("match arm terminal"));
+                    per_arm_origins.push(self.origins.clone());
+                    checks.extend(self.checked.iter().cloned());
+                }
+                self.origins = incoming_origins.into_iter().filter_map(|(binding, _)| {
+                    let merged = per_arm_origins.iter().map(|arm| arm.get(&binding))
+                        .collect::<Option<Vec<_>>>()?.into_iter().flatten().copied().collect();
+                    Some((binding, merged))
+                }).collect();
+                self.checked = checks;
+                self.cursor = None;
+                let join = if has_reference {
+                    self.point_with_origins(CfgPointKind::MatchOutput(arm_values), span, scope, None)
+                } else {
+                    self.point(CfgPointKind::Join, span, scope, BTreeSet::new())
+                };
+                for end in ends { self.cfg.points[end.0].successors.push(join); }
+                Ok(if has_reference { ReferenceValue::Uncomputed } else { ReferenceValue::Other })
+            }
+
             ScalarExpression::EnumConstructor { arguments, .. } => {
                 for (index, argument) in arguments.iter().enumerate() {
                     let child = self.expression_ordinal(parent, OccurrenceEdge::AggregateElement(index));
@@ -3183,6 +3268,16 @@ impl<'a> ReferenceFlowBuilder<'a> {
         ordinal: BlockOrdinal,
         projected_origins: bool,
     ) -> Result<ReferenceBlockResult, ReferenceAnalysisError> {
+        self.block_result_with_pattern(block, ordinal, projected_origins, Vec::new())
+    }
+
+    fn block_result_with_pattern(
+        &mut self,
+        block: &ScalarBlock,
+        ordinal: BlockOrdinal,
+        projected_origins: bool,
+        pattern: Vec<(String, ByteSpan, ScalarType, BTreeSet<ReferenceOriginId>)>,
+    ) -> Result<ReferenceBlockResult, ReferenceAnalysisError> {
         let scope = ReferenceScopeId(self.next_scope);
         self.next_scope += 1;
         let calls = self.call_sites;
@@ -3200,6 +3295,20 @@ impl<'a> ReferenceFlowBuilder<'a> {
             BTreeSet::new(),
         );
         let mut declared = Vec::new();
+        for (name, span, ty, origins) in pattern {
+            let id = ReferenceBindingId {
+                source: self.source.clone(), function_span: self.function_span,
+                declaration_span: span, block_span: block.span, kind: ReferenceBindingKind::Declared,
+            };
+            let previous = self.names.insert(name.clone(), id.clone());
+            if matches!(ty, ScalarType::CheckedReference { .. }) {
+                self.checked.insert(id.clone());
+                self.origins.insert(id.clone(), origins.clone());
+            }
+            self.binding_types.insert(id.clone(), ty);
+            self.point(CfgPointKind::Bind { binding: id.clone() }, span, scope, origins);
+            declared.push((name, id, previous));
+        }
         let mut result = ReferenceBlockResult::default();
         let mut next_item = 0;
         while next_item < region.items.len() {
@@ -3951,6 +4060,9 @@ fn reference_places_same(left: &ReferencePlaceId, right: &ReferencePlaceId) -> b
             .iter()
             .zip(&right.projections)
             .all(|(left, right)| match (left, right) {
+                (ReferencePlaceProjection::EnumPayload { enumeration: l_enum, variant: l_variant, position: l_pos },
+                 ReferencePlaceProjection::EnumPayload { enumeration: r_enum, variant: r_variant, position: r_pos })
+                    => (l_enum, l_variant, l_pos) == (r_enum, r_variant, r_pos),
                 (
                     ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(left)),
                     ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(right)),
@@ -4547,6 +4659,7 @@ fn transfer_reference_facts(
             CfgPointKind::MoveThrough { pointer_point, .. }
             | CfgPointKind::DeferredMoveThrough { pointer_point, .. } => std::slice::from_ref(pointer_point),
             CfgPointKind::Assign { rhs_point, .. } => std::slice::from_ref(rhs_point),
+            CfgPointKind::MatchOutput(points) => points,
             CfgPointKind::ReturnOutput { value_point, .. } => std::slice::from_ref(value_point),
             CfgPointKind::ConditionalOutput {
                 then_point,
@@ -5462,6 +5575,8 @@ fn transfer_reference_facts(
                     }
                 }
                 CfgPointKind::Join if point.possible_origins.is_none() => state.value.clone(),
+                CfgPointKind::MatchOutput(outputs) => outputs.iter()
+                    .find_map(|point| state.point_values.get(*point)).cloned(),
                 CfgPointKind::ConditionalOutput {
                     then_point,
                     else_point,
@@ -5818,6 +5933,11 @@ pub(super) fn reference_places_overlap(left: &ReferencePlaceId, right: &Referenc
     }
     for (left, right) in left.projections.iter().zip(&right.projections) {
         match (left, right) {
+            // Two fields in the same active variant occupy distinct storage.
+            // Payloads of different variants can occupy the same bytes.
+            (ReferencePlaceProjection::EnumPayload { enumeration: l_enum, variant: l_variant, position: l_pos },
+             ReferencePlaceProjection::EnumPayload { enumeration: r_enum, variant: r_variant, position: r_pos })
+                if l_enum == r_enum && l_variant == r_variant && l_pos != r_pos => return false,
             (
                 ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(left)),
                 ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(right)),
@@ -7290,7 +7410,15 @@ impl StructuralWalker<'_, '_> {
             ScalarExpression::Match { scrutinee, arms, .. } => {
                 self.expression_at(scrutinee, names, types, parent, OccurrenceEdge::MatchScrutinee)?;
                 for (index, arm) in arms.iter().enumerate() {
-                    self.block(&arm.body, names, types, parent, OccurrenceEdge::MatchArm(index), false)?;
+                    let mut arm_names = names.clone();
+                    let mut arm_types = types.clone();
+                    for ((name, span), ty) in arm.bindings.iter().zip(&arm.payload_types) {
+                        arm_names.insert(name.clone(), WalkBinding {
+                            declaration_span: *span, block_span: arm.body.span, introduced_by_assignment: false,
+                        });
+                        arm_types.insert(name.clone(), ty.clone());
+                    }
+                    self.block(&arm.body, &arm_names, &arm_types, parent, OccurrenceEdge::MatchArm(index), false)?;
                 }
             }
 

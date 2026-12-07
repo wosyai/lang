@@ -336,6 +336,7 @@ impl PartialOrd for ReferenceBindingId {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ReferencePlaceProjection {
     Field(ScalarFieldReference),
+    EnumPayload { enumeration: ScalarEnumId, variant: u32, position: usize },
     Index(ScalarExpression),
     Dereference(Box<ReferenceLoanId>),
 }
@@ -517,6 +518,7 @@ pub enum CfgPointKind {
     CaptureAssignmentPrevious {
         writes: Vec<CfgPointId>,
     },
+    MatchOutput(Vec<CfgPointId>),
     ScopeEnter,
     ScopeExit,
     Evaluate(ScalarExpression),
