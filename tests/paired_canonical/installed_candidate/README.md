@@ -136,3 +136,28 @@ writer. The test asserts the actual retained-hit flag, not merely equal
 bytes. Run alongside the original graph test by filtering the already
 compiled `wosy` test harness with `installed_main_flow::retained_graph_test`
 outside the build lane.
+
+
+#### Named Build and signed catalogue qualification
+
+The selected named-artifact test also exercises atomic publication: one
+failed or missing variant does not replace the prior Run generation.
+Its optional real-tool lane builds and executes both declared variants
+on Native64 and WASI. Run the resulting harness with the installed
+clang/LLD/Wasmtime on PATH and use the shared slot for compilation only.
+This proves the in-process owner and named Build/Run publication path;
+it does not prove the installed filesystem socket route.
+
+With the trusted OpenSSL 3 verifier feature, the `wosy_cli` library test
+filter `artifact_reuse` covers exact artifact keys, signer authority from
+the verified locked Git manifest, cold CAS admission, and warm
+reauthentication after reopening SurrealKV. An edited signer declaration
+or absent/mismatched binary cannot supply the selected artifact. The
+daemon's catalogue stores metadata; it does not run builders or use
+binary contents to decide which IR to reuse.
+
+These signed-component tests do not establish signed selection by the
+public CLI. The candidate does not yet skip arbitrary external builders,
+wire the signed dependency variants through the public artifact roster,
+or qualify the installed socket. A retained compiler IR hit is not a
+retained binary hit.
