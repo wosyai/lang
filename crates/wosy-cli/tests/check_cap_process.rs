@@ -7567,6 +7567,22 @@ fn independent_derived_import_arguments_keep_the_sources_of_both_derived_values(
             let result=project.run(flags);
             assert_eq!(result.status.code(),Some(1),"{result:?}");
             assert!(String::from_utf8_lossy(&result.stderr).contains("consumer_claim"));
+            let direct_branch = source.lines().filter(|line| !line.contains("i16 selected"))
+                .collect::<Vec<_>>().join("\n")
+                .replace("wrap = fn(x,y,z)", "wrap = fn(x,y)")
+                .replace("i16(i16,i16,i16) wrap", "i16(i16,i16) wrap")
+                .replace("for wrap(x,y,z)", "for wrap(x,y)")
+                .replace(" && z <= 4", "").replace("x >= 0", "x >= 1")
+                .replace("            selected", "            if (first > second) { first } else { second }")
+                .replace("out == core.old(z)", "out > 1");
+            fs::write(project.0.join("dep/src/main.w"),provider).unwrap();
+            fs::write(project.0.join("src/main.w"),&direct_branch).unwrap();
+            assert_terminal(&project.run(flags),0,b"",b"");
+            fs::write(project.0.join("src/main.w"),
+                direct_branch.replace("{ first } else { second }","{ second } else { first }")).unwrap();
+            let result=project.run(flags);
+            assert_eq!(result.status.code(),Some(1),"{result:?}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("consumer_claim"));
             let repeated_app = correlated.replace("            selected",
                 "            i16 same = depmod.coincident(selected,selected,selected);\n            same")
                 .replace("out == core.old(x) + 1", "out >= 4");

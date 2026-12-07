@@ -731,10 +731,11 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                 MainFlowProofBound::Literal(bound) => Some(PartitionedProofGoal::Literal(case.relation()?,bound)),
                 _ => None,
             };
-            if let Some(goal) = composable_goal.filter(|_| (!conditional && !outputs.is_empty()) || has_inline_affine || shared_source) {
+            let root=body.structure.blocks.get(body.structure.root.0).ok_or(ProjectCheck::Unsupported)?;
+            let Some(BlockItem{kind:BlockItemKind::FinalOutput(last),..})=root.items.last() else{return Err(ProjectCheck::Unsupported);};
+            let compose_tail = ProductComposition::supports_output(body,*last);
+            if let Some(goal) = composable_goal.filter(|_| compose_tail && (!outputs.is_empty() || has_inline_affine || shared_source || conditional && returns.len() > 1)) {
                 let (plan, slots, entry) = compose(&returns,&mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
-                let root=body.structure.blocks.get(body.structure.root.0).ok_or(ProjectCheck::Unsupported)?;
-                let Some(BlockItem{kind:BlockItemKind::FinalOutput(last),..})=root.items.last() else{return Err(ProjectCheck::Unsupported);};
                 let receipt=if conditional {plan.finish_output(body,*last,&slots,&mut self.qualified.work)}
                     else {plan.finish(last.span,&mut self.qualified.work)}.ok_or(ProjectCheck::Unsupported)?;
                 let guards=entry.into_iter().map(|v|v.as_ref().clone()).collect::<Vec<_>>();

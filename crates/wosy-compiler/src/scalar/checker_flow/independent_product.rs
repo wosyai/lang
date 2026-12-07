@@ -413,6 +413,37 @@ impl ProductComposition {
         Some(None)
     }
 
+    pub(in super::super) fn supports_output(caller: &FunctionCallSites, root: FinalOutputSlot) -> bool {
+        use super::super::{control::BlockItem, reference::CheckerOrdinaryBoolean as Bool};
+        let mut branches = vec![root.expression];
+        while let Some(expression) = branches.pop() {
+            if matches!(caller.prepared_plain_name(expression), Some(PlainNameIdentity::Lexical(_))) { continue; }
+            let Some(ConditionalRegion::Value { condition,then_block,else_block,.. })=caller.conditionals.get(&expression)
+                else{return false;};
+            if let Some(root) = caller.structure.checker_ordinary_booleans.get(condition) {
+                let mut stack = vec![root];
+                while let Some(expr)=stack.pop() {
+                    match expr {
+                        Bool::Constant(_) | Bool::Integer(_) => (),
+                        Bool::Lexical(p) if !p.contextual => (),
+                        Bool::And(pair) | Bool::Or(pair) => stack.extend(pair.iter()),
+                        Bool::Not(next) => stack.push(next),
+                        _ => return false,
+                    }
+                }
+            } else if !caller.structure.checker_ordinary_integer_comparisons.get(condition).is_some_and(|c|!c.contextual)
+                && !matches!(caller.structure.checker_branches.get(condition),Some(CheckerPredicate::Integer(_))) {
+                return false;
+            }
+            for block in [else_block,then_block] {
+                let Some([BlockItem{kind:BlockItemKind::FinalOutput(slot),..}])=
+                    caller.structure.blocks.get(block.0).map(|b|b.items.as_slice()) else {return false;};
+                branches.push(slot.expression);
+            }
+        }
+        true
+    }
+
     pub(in super::super) fn finish_output(
         self, caller: &FunctionCallSites, root: FinalOutputSlot,
         slots: &HashMap<&ReferenceBindingId, usize>, work: &mut usize,
