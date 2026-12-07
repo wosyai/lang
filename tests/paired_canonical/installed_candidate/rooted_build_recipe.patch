@@ -4581,10 +4581,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..d69e8b8
+index 0000000..7369db6
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1397 @@
+@@ -0,0 +1,1428 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -5031,7 +5031,7 @@ index 0000000..d69e8b8
 +        let _entry = runtime.enter();
 +        let path = temp.path().join("graph");
 +        fs::create_dir(&path).unwrap();
-+        let open = || runtime.block_on(SourceStore::open(&path, 8 << 20)).unwrap();
++        let open = || SourceStore::open(&path, 8 << 20).unwrap();
 +        let store = open();
 +        let mut state = SqliteSourceState::open(&project, wosy_cli::source_recovery::ClientSourceLimits {
 +            nodes: 100_000, encoded_bytes: 16 << 20,
@@ -5890,7 +5890,7 @@ index 0000000..d69e8b8
 +                    "[runners.never]\ncommand = [\"never\"]\nargs = [\"after-build\"]",
 +                );
 +                assert_ne!(runner_only, fixture_manifest);
-+                fs::write(&manifest_path, runner_only).unwrap();
++                fs::write(&manifest_path, &runner_only).unwrap();
 +                let changed_runner = publish_build_source(&root, &edited, &mut state, &reopened);
 +                let (selected, renewed_directory) = qualify(&mut state, changed_runner.root);
 +                selected.unwrap();
@@ -5917,6 +5917,37 @@ index 0000000..d69e8b8
 +                        assert!(status.success(), "rebound binary did not execute after refreshing the runner");
 +                    }
 +                }
++
++                // Independently changing one declared variant's actual
++                // code-generation environment must not move its sibling's
++                // compiler-qualified binary, even under a new source cut.
++                let changed_builder = runner_only.replace("[runners.never]", concat!(
++                    "[builders.secondary]\ncommand = [\"./fixture-builder\"]\n",
++                    "args = []\ntoolchain_identity = \"fixture-secondary-toolchain\"\n[runners.never]",
++                ));
++                let local = changed_builder.rfind("builder = \"never\"").unwrap();
++                let changed_builder = format!("{}{}{}", &changed_builder[..local], "builder = \"secondary\"",
++                    &changed_builder[local + "builder = \"never\"".len()..]);
++                let (_, old_main) = wosy_project::StagedArtifactRoster::open_variant(
++                    &store, "app", "dev", "main", &names).unwrap().unwrap();
++                let (_, old_secondary) = wosy_project::StagedArtifactRoster::open_variant(
++                    &store, "app", "dev", "secondary", &names).unwrap().unwrap();
++                fs::write(&manifest_path, changed_builder).unwrap();
++                let new_variant = publish_build_source(&root, &edited, &mut state, &reopened);
++                let (result, staged) = qualify(&mut state, new_variant.root);
++                result.unwrap();
++                assert_eq!(fs::read(&invocation_log).unwrap(), b"main\nsecondary\nmain\nsecondary\n",
++                    "only the changed builder variant invokes a tool");
++                let (_, main) = wosy_project::StagedArtifactRoster::open_variant(
++                    &store, "app", "dev", "main", &names).unwrap().unwrap();
++                let (_, secondary) = wosy_project::StagedArtifactRoster::open_variant(
++                    &store, "app", "dev", "secondary", &names).unwrap().unwrap();
++                assert_eq!(main.manifest().executable, old_main.manifest().executable);
++                assert_eq!(secondary.manifest().identity.builder_toolchain_identity, "fixture-secondary-toolchain");
++                assert_ne!(secondary.manifest().executable, old_secondary.manifest().executable);
++                assert!(secondary.manifest().executable.starts_with(staged.join("secondary")));
++                main.verify_committed_builder_output().unwrap();
++                secondary.verify_committed_builder_output().unwrap();
 +            }
 +            let before = fs::read(store.join("current-artifact-roster.json")).unwrap();
 +            // Restarting a reader must not silently accept a partial roster.
