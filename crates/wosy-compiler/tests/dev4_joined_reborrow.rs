@@ -2388,6 +2388,30 @@ u8(u64) prepare_value = fn(count) {
 };
 if (prepare_value(2) != 7) { core.system_panic(); };
 %%end"#;
+    let copied = valid.replace(
+        "unit(*!u8) dispose = fn(view) { core.free(view); };
+unit(*!u8) forward = fn(view) { dispose(view); };",
+        "unit(*!u8) dispose = fn(view) { *!u8 received = view; core.free(received); };
+unit(*!u8) forward = fn(view) { *!u8 passed = view; dispose(passed); };",
+    );
+    assert_ne!(copied, valid);
+    let rebound = valid.replace(
+        "u8(u64) prepare_value = fn(count) {",
+        "unit(u64, *!u8) replace_view = fn(count, view) {
+    *!u8 selected = view;
+    u8[count] other;
+    other[0] = 11;
+    selected = &!other[0];
+    core.free(selected);
+};
+u8(u64) prepare_value = fn(count) {",
+    ).replace(
+        "    forward(view);
+    value",
+        "    replace_view(count, view);
+    value + bytes[0] - 7",
+    );
+    assert_ne!(rebound, valid);
     let non_owner = valid.replace(
         "    u8[count] bytes;
     bytes[0] = 7;
@@ -2410,6 +2434,16 @@ if (prepare_value(2) != 7) { core.system_panic(); };
             prepare_scalar_project(vec![(declarations, vec![])], vec![source.clone()],
                 ScalarPreparationInputs { target_layout: layout }).unwrap()
         };
+        let prepared_copy = prepare(&copied);
+        let checked_copy = analyze_scalar_build(&prepared_copy);
+        assert!(checked_copy.diagnostics().is_empty(), "{target}: {:?}", checked_copy.diagnostics());
+        emit_scalar_build_single_module_llvm(&checked_copy).expect("copied formal standalone");
+        emit_scalar_build_project_llvm(&checked_copy).expect("copied formal project");
+        let prepared_rebound = prepare(&rebound);
+        let checked_rebound = analyze_scalar_build(&prepared_rebound);
+        assert!(checked_rebound.diagnostics().is_empty(), "{target}: {:?}", checked_rebound.diagnostics());
+        emit_scalar_build_single_module_llvm(&checked_rebound).expect("reassigned local standalone");
+        emit_scalar_build_project_llvm(&checked_rebound).expect("reassigned local project");
         let prepared = prepare(valid);
         let result = analyze_scalar_build(&prepared);
         assert!(result.diagnostics().is_empty(), "{target}: {:?}", result.diagnostics());

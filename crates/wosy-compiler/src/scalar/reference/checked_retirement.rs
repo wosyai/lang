@@ -150,27 +150,77 @@ pub(super) fn retire_call_summary_on_return(
     retire_allocation_loans(state, facts, |binding| owners.contains(binding));
 }
 
-fn direct_formal(
+#[derive(Default)]
+struct RetirementLexicalRoutes {
+    aliases: HashMap<(ByteSpan, ByteSpan), OccurrenceOrdinal>,
+    changed: HashSet<(ByteSpan, ByteSpan)>,
+}
+
+fn retirement_aliases(calls: &FunctionCallSites) -> RetirementLexicalRoutes {
+    let mut routes = RetirementLexicalRoutes::default();
+    for group in calls.assignments.values() {
+        for destination in group.destinations() {
+            if let Some(DirectDestinationIdentity::Existing(binding)) =
+                calls.prepared_direct_destination(destination.destination)
+            {
+                routes.changed.insert((binding.block_span, binding.declaration_span));
+            }
+        }
+    }
+    for block in &calls.structure.blocks {
+        for item in &block.items {
+            let super::super::control::BlockItemKind::Binding(binding) = &item.kind else { continue; };
+            let [receiver] = binding.receivers() else { continue; };
+            let super::super::control::BindingInitialization::Outputs(outputs) = &binding.initialization
+                else { continue; };
+            if !outputs.secondary.is_empty() || !matches!(receiver.ty, ScalarType::CheckedReference { .. })
+                || calls.structure.checked_types.expressions.get(&outputs.primary) != Some(&receiver.ty)
+                || !matches!(calls.prepared_plain_name(outputs.primary), Some(PlainNameIdentity::Lexical(_)))
+            {
+                continue;
+            }
+            routes.aliases.insert((block.span, receiver.span), outputs.primary);
+        }
+    }
+    routes
+}
+
+// Enrollment follows declaration identity only. It is not evidence that a
+// mutable alias still contains its initializer through the actual call/release;
+// typed edge transfer authorizes each reaching origin before the ABI is emitted.
+fn lexical_formal(
     source: &SourceIdentity,
     function: &ScalarFunction,
     calls: &FunctionCallSites,
+    routes: &RetirementLexicalRoutes,
     call: OccurrenceOrdinal,
     argument: usize,
 ) -> Option<usize> {
-    let OccurrenceNode::Expression(argument) = *calls.structure.edges.get(&(
+    let OccurrenceNode::Expression(mut value) = *calls.structure.edges.get(&(
         OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(argument),
     ))? else { return None };
-    let PlainNameIdentity::Lexical(binding) = calls.prepared_plain_name(argument)? else { return None };
-    let ty = calls.structure.checked_types.expressions.get(&argument)?;
-    if !matches!(ty, ScalarType::CheckedReference { .. })
-        || binding.source != *source || binding.function_span != function.span
-        || binding.block_span != function.body.span || binding.kind != ReferenceBindingKind::Declared
-    {
-        return None;
+    let ty = calls.structure.checked_types.expressions.get(&value)?;
+    if !matches!(ty, ScalarType::CheckedReference { .. }) { return None; }
+    let mut visited = HashSet::new();
+    while visited.insert(value) {
+        let PlainNameIdentity::Lexical(binding) = calls.prepared_plain_name(value)? else { return None; };
+        if binding.source != *source || binding.function_span != function.span
+            || binding.kind != ReferenceBindingKind::Declared
+            || calls.structure.checked_types.expressions.get(&value) != Some(ty)
+            || routes.changed.contains(&(binding.block_span, binding.declaration_span))
+        {
+            return None;
+        }
+        if binding.block_span == function.body.span {
+            if let Some(slot) = calls.boundary.parameters.iter().find(|slot|
+                slot.span == binding.declaration_span && &slot.ty == ty)
+            {
+                return Some(slot.ordinal);
+            }
+        }
+        value = *routes.aliases.get(&(binding.block_span, binding.declaration_span))?;
     }
-    calls.boundary.parameters.iter().find(|slot|
-        slot.span == binding.declaration_span && &slot.ty == ty
-    ).map(|slot| slot.ordinal)
+    None
 }
 
 // Exact preparation evidence: a declaration with a checked release of an
@@ -181,6 +231,7 @@ fn nominal_release_sites(
     source: &SourceIdentity,
     function: &ScalarFunction,
     calls: &FunctionCallSites,
+    routes: &RetirementLexicalRoutes,
 ) -> HashMap<OccurrenceOrdinal, usize> {
     calls.call_occurrences.iter().filter_map(|call| {
         if calls.sites.get(call.site)?.target != ResolvedCallTarget::Core(CoreOperationId::Free)
@@ -192,7 +243,7 @@ fn nominal_release_sites(
         let [ScalarType::CheckedReference { .. }] = signature.parameters.as_slice() else {
             return None;
         };
-        direct_formal(source, function, calls, call.ordinal, 0).map(|formal| (call.ordinal, formal))
+        lexical_formal(source, function, calls, routes, call.ordinal, 0).map(|formal| (call.ordinal, formal))
     }).collect()
 }
 
@@ -229,24 +280,25 @@ pub(super) fn prepare_project_retirement(
                 continue;
             }
             let body = bodies.len();
-            let formal_release_sites = nominal_release_sites(&source.source, function, calls);
+            let aliases = retirement_aliases(calls);
+            let formal_release_sites = nominal_release_sites(&source.source, function, calls, &aliases);
             roots.extend(formal_release_sites.values().map(|&formal| FormalRelease { caller: body, formal }));
             declarations.insert((&source.source, function.name_span), body);
-            bodies.push((module, item, source, function, calls));
+            bodies.push((module, item, source, function, calls, aliases));
             rows.push(PreparedRetirement { formal_release_sites, ..Default::default() });
         }
     }
     if roots.is_empty() { return BTreeMap::new(); }
     let mut calls = Vec::new();
     let mut occurrences = Vec::new();
-    for (caller, (_, _, source, function, body)) in bodies.iter().enumerate() {
+    for (caller, (_, _, source, function, body, aliases)) in bodies.iter().enumerate() {
         for occurrence in &body.call_occurrences {
             let ResolvedCallTarget::ModuleCallable { source: callee_source, declaration_span,
                 concrete: ConcreteCallSelection::Declaration } = &body.sites[occurrence.site].target else { continue };
             let Some(&callee) = declarations.get(&(callee_source, *declaration_span)) else { continue };
             let Some(signature) = body.checked_call_signatures.get(&occurrence.ordinal) else { continue };
             let arguments = (0..signature.parameters.len()).map(|formal| {
-                direct_formal(&source.source, function, body, occurrence.ordinal, formal)
+                lexical_formal(&source.source, function, body, aliases, occurrence.ordinal, formal)
                     .into_iter().collect()
             }).collect();
             calls.push(ReleasingCall { callee, caller, arguments });
@@ -259,7 +311,7 @@ pub(super) fn prepare_project_retirement(
     // the exact prepared WOSY function boundary.
     let changes_boundary = |site: &SourceSpan| declarations.get(&(&site.source, site.range))
         .is_some_and(|&body| !demand[body].is_empty());
-    let enrolled: HashSet<_> = bodies.iter().map(|&(m, i, _, _, _)| (m, i)).collect();
+    let enrolled: HashSet<_> = bodies.iter().map(|&(m, i, _, _, _, _)| (m, i)).collect();
     for (module, result) in preparation.modules.iter().enumerate() {
         let Ok(result) = result else { continue };
         let ModuleInitializationDetail::Occurrences(initialization) = &result.initialization.detail else {
@@ -295,7 +347,7 @@ pub(super) fn prepare_project_retirement(
     for (row, required) in rows.iter_mut().zip(demand) {
         row.required_inputs = required;
     }
-    bodies.into_iter().zip(rows).filter_map(|((module, item, _, _, _), row)|
+    bodies.into_iter().zip(rows).filter_map(|((module, item, _, _, _, _), row)|
         (!row.required_inputs.is_empty() || !row.direct_calls.is_empty()).then_some(((module, item), row))
     ).collect()
 }
