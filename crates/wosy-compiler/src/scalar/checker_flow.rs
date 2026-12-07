@@ -15030,10 +15030,56 @@ fn checked_conditional_scalar_leaf(structure: &OccurrenceStructure, block: Block
 }
 
 #[cfg(feature = "internal-checker")]
+pub(super) fn exact_lexical_scalar_assignment_members(
+    calls: &FunctionCallSites, position: BlockPosition,
+) -> Option<Vec<(&ReferenceBindingId, &ScalarType, OccurrenceOrdinal, OccurrenceOrdinal)>> {
+    let group = calls.assignments.get(&(position.block, position.item))?;
+    let count = group.destinations().len();
+    if count == 0 || group.rhs_evaluations().len() != count || group.projected_outputs().len() != 0 {
+        return None;
+    }
+    group.destinations().zip(group.rhs_evaluations()).enumerate().map(|(index, (destination, rhs))| {
+        let place = destination.destination;
+        if destination.position != index || rhs.position != index
+            || calls.structure.checker_contextual_occurrences.contains(&place)
+            || calls.structure.checker_contextual_occurrences.contains(&rhs.expression)
+        {
+            return None;
+        }
+        let DirectDestinationIdentity::Existing(binding) = calls.prepared_direct_destination(place)? else { return None; };
+        let AssignmentReplacement::Resolved(ty) = &destination.replacement else { return None; };
+        ((is_integer_type(ty) || *ty == ScalarType::Bool)
+            && calls.structure.checked_types.expressions.get(&rhs.expression) == Some(ty))
+            .then_some((binding, ty, rhs.expression, place))
+    }).collect()
+}
+
+#[cfg(feature = "internal-checker")]
 fn exact_returning_local_write(
     calls: &FunctionCallSites, roots: &mut IntegerRoots<'_>, position: BlockPosition, mut path: IntegerInputs,
 ) -> Option<IntegerInputs> {
-    let (binding, replacement, rhs, destination) = checked_scalar_assignment(calls, position)?;
+    let members = exact_lexical_scalar_assignment_members(calls, position)?;
+    if members.len() > 1 {
+        // Compute every RHS against the same reached row before changing its
+        // cells. Unlike independent symbolic roots this corridor already
+        // authenticated one exact calling tuple.
+        let [row] = path.0.as_slice() else { return None; };
+        if row.affine.is_some() || row.entry.is_some() { return None; }
+        let width = roots.axes.len();
+        let mut pending = (0..width).map(|_| None).collect::<Vec<_>>();
+        charge_call_work(roots.ordinary_local_work.get_or_insert(0),
+            width.saturating_add(members.len().saturating_mul(8)))?;
+        for (binding, expected, rhs, _) in members {
+            let (axis, ty) = roots.lookup(binding)?;
+            if axis < roots.parameters || ty != expected || pending.get(axis)?.is_some() { return None; }
+            row.get(axis)?.singleton_value()?;
+            let value = exact_returning_local_write_value(calls, roots, row, rhs, ty)?;
+            pending[axis] = Some(ParallelScalarSource::Literal(value));
+        }
+        return path.parallel_overwrite(&pending, roots.ordinary_local_work.get_or_insert(0));
+    }
+    let [(binding, replacement, rhs, destination)] = members.as_slice() else { return None; };
+    let (binding, replacement, rhs, destination) = (*binding, *replacement, *rhs, *destination);
     let (axis, ty) = roots.lookup(binding)?;
     let structure = &calls.structure;
     if axis < roots.parameters || ty != replacement || !is_integer_type(ty) && *ty != ScalarType::Bool

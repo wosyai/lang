@@ -16827,12 +16827,8 @@ fn closed_startup_integer_local_write_frame(body: &FunctionCallSites) -> bool {
         && !structure.checker_has_bool_contextual_declaration && !structure.checker_has_nonsimple_directive
         && witness_history_directives_mode(body, true, false, true)
         && body.assignments.keys().all(|&(block, item)| {
-            super::checker_flow::checked_scalar_assignment(body, super::control::BlockPosition { block, item })
-                .is_some_and(|(binding, ty, rhs, destination)|
-                    !formals.contains(binding) && (is_integer_type(ty) || *ty == ScalarType::Bool)
-                        && structure.checked_types.expressions.get(&rhs) == Some(ty)
-                        && !structure.checker_contextual_occurrences.contains(&destination)
-                        && !structure.checker_contextual_occurrences.contains(&rhs))
+            super::checker_flow::exact_lexical_scalar_assignment_members(body, super::control::BlockPosition { block, item })
+                .is_some_and(|members| members.iter().all(|(binding, _, _, _)| !formals.contains(binding)))
         })
 }
 

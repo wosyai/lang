@@ -9598,7 +9598,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         }
         #[cfg(feature = "internal-checker")]
         if checker_enabled && matches!(self.mode, WalkMode::Callable(_))
-            && matches!(edge, OccurrenceEdge::FinalOutput { .. } | OccurrenceEdge::AssignmentRhs { output: 0, .. })
+            && matches!(edge, OccurrenceEdge::FinalOutput { .. } | OccurrenceEdge::AssignmentRhs { .. })
             && self.structure.checked_types.expressions.get(&ordinal) == Some(&ScalarType::Bool)
         {
             // A typed comparison against a literal may be a returned or
@@ -9612,7 +9612,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         self.expression_children(expression, names, types, ordinal, initializer_statement)?;
         #[cfg(feature = "internal-checker")]
         if checker_enabled && matches!(self.mode, WalkMode::Callable(_))
-            && matches!(edge, OccurrenceEdge::AssignmentRhs { output: 0, .. } | OccurrenceEdge::FinalOutput { .. })
+            && matches!(edge, OccurrenceEdge::AssignmentRhs { .. } | OccurrenceEdge::FinalOutput { .. })
         {
             if let Some(recipe) = self.exact_integer_value_recipe(ordinal, expression) {
                 self.structure.checker_exact_integer_values.insert(ordinal, recipe);

@@ -111,7 +111,12 @@ nested_operation_files = dict(nested_files, **{
     "current.json": b'{"type":{"kind":"i8"},"value":18}\n',
 })
 nested_operation_return = nested.replace("current\n    }", "(current + 1) * 2\n    }").replace("saved != 7", "saved != 16")
+parallel_exact_write = nested.replace(
+    "current = entry;", "i8 produced = entry;\n        current, produced = produced, current + entry;",
+).replace("current\n    }", "produced\n    }").replace("saved != 7", "saved != 9")
 cases = (
+    ("parallel-exact-prestate", parallel_exact_write,
+        (188, b"REVISED", nested_files), (188, b"REVISEDAFTER-WRITE", nested_files)),
     ("unreached-effect", conditional,
         (196, b"PRIOR", {}), (196, b"PRIORUNCHANGED-OLDRETURNED-SELECTED",
             {"state.json":b'{"type":{"kind":"i8"},"value":2}\n'})),
