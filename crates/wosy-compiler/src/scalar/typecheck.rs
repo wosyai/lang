@@ -445,8 +445,10 @@ pub(super) fn validate_output_receivers_in_module(
     inference: &ScalarInferenceBuilder,
     overloads: &ScalarTypingView<'_>,
 ) {
-    let Some(outputs) =
-        inference.assignment_result(expression).cloned().or_else(|| call_output_sequence_in_module(expression, scope, module, modules, overloads))
+    let Some(outputs) = inference.assignment_result(expression)
+        .or_else(|| inference.checked_non_core_call_outputs(expression))
+        .cloned()
+        .or_else(|| call_output_sequence_in_module(expression, scope, module, modules, overloads))
     else {
         return;
     };
@@ -477,7 +479,11 @@ fn validate_output_receivers(
     inference: &ScalarInferenceBuilder,
     overloads: &ScalarTypingView<'_>,
 ) {
-    let Some(outputs) = inference.assignment_result(expression).cloned().or_else(|| call_output_sequence(expression, scope, program, overloads)) else {
+    let Some(outputs) = inference.assignment_result(expression)
+        .or_else(|| inference.checked_non_core_call_outputs(expression))
+        .cloned()
+        .or_else(|| call_output_sequence(expression, scope, program, overloads))
+    else {
         return;
     };
     if receivers.len() > outputs.outputs.len() {
@@ -910,6 +916,16 @@ impl TailConditionalTyping<'_> {
                 visible_names, folded_names, self, diagnostics, unsafe_context, overloads,
                 inference).remove(0);
         }
+        if binding.output_origin == ScalarBindingOutputOrigin::SingleExpression
+            && binding.receivers.len() > 1
+            && matches!(binding.value, ScalarExpression::Call { .. })
+        {
+            return inference.with_call_receivers(
+                &binding.value, binding.receivers.iter().map(|r| r.ty.clone()).collect(), false,
+                |inference| self.expression_type(&binding.value, Some(&binding.declared_type), scope,
+                    visible_names, folded_names, diagnostics, unsafe_context, overloads, inference),
+            );
+        }
         self.expression_type(&binding.value, Some(&binding.declared_type), scope, visible_names,
             folded_names, diagnostics, unsafe_context, overloads, inference)
     }
@@ -937,43 +953,20 @@ impl TailConditionalTyping<'_> {
             None => Some(&outputs.outputs[0].ty),
         };
         let diagnostics_before_call = diagnostics.len();
-        let actual = match self {
-            Self::Program(_) => self.expression_type(
-                expression,
-                expected,
-                scope,
-                visible_names,
-                folded_names,
-                diagnostics,
-                false,
-                overloads,
-                inference,
+        let actual = inference.with_call_receivers(
+            expression, outputs.outputs.iter().map(|output| output.ty.clone()).collect(), true,
+            |inference| self.expression_type(
+                expression, expected, scope, visible_names, folded_names, diagnostics,
+                false, overloads, inference,
             ),
-            Self::Module { module, modules } => expression_type_in_module_expected(
-                expression,
-                expected,
-                scope,
-                visible_names,
-                folded_names,
-                module,
-                modules,
-                diagnostics,
-                false,
-                overloads,
-                inference,
-            ),
-        };
-        let actual_outputs = match &preliminary_outputs {
-            Some(actual) => actual,
-            None => {
-                if is_error_type(&actual) || diagnostics.len() != diagnostics_before_call {
-                    return vec![ScalarType::Error; outputs.outputs.len()];
-                }
-                let Some(checked) = inference.checked_non_core_call_outputs(expression) else {
-                    return vec![ScalarType::Error; outputs.outputs.len()];
-                };
-                checked
-            }
+        );
+        if is_error_type(&actual) || diagnostics.len() != diagnostics_before_call {
+            return vec![ScalarType::Error; outputs.outputs.len()];
+        }
+        let Some(actual_outputs) = inference.checked_non_core_call_outputs(expression)
+            .or(preliminary_outputs.as_ref())
+        else {
+            return vec![ScalarType::Error; outputs.outputs.len()];
         };
         if actual_outputs.outputs.len() != outputs.outputs.len() {
             diagnostics.push(self.diagnostic(
@@ -5232,7 +5225,7 @@ fn check_expression_type_in_module_expected(
                 .map(|(argument, actual)| overload_argument_from_actual(argument, actual))
                 .collect::<Vec<_>>();
             let (callable, selection) =
-                match resolve_overload_candidate(overload, &overload_arguments, expected) {
+                match inference.resolve_contextual_overload(expression, overload, &overload_arguments, expected) {
                     Ok(resolved) => resolved,
                     Err(message) => {
                         diagnostics.push(module_diagnostic(module, "B0004", message, *name_span));
@@ -9794,7 +9787,7 @@ fn check_expression_type(
                     .map(|(argument, actual)| overload_argument_from_actual(argument, actual))
                     .collect::<Vec<_>>();
                 let (callable, selection) =
-                    match resolve_overload_candidate(overload, &overload_arguments, None) {
+                    match inference.resolve_contextual_overload(expression, overload, &overload_arguments, None) {
                         Ok(resolved) => resolved,
                         Err(message) => {
                             diagnostics.push(diagnostic(program, "B0004", message, *name_span));
@@ -10367,7 +10360,7 @@ fn check_expression_type_expected(
                 .map(|(argument, actual)| overload_argument_from_actual(argument, actual))
                 .collect::<Vec<_>>();
             let (callable, selection) =
-                match resolve_overload_candidate(overload, &overload_arguments, Some(expected)) {
+                match inference.resolve_contextual_overload(expression, overload, &overload_arguments, Some(expected)) {
                     Ok(resolved) => resolved,
                     Err(message) => {
                         diagnostics.push(diagnostic(program, "B0004", message, *name_span));

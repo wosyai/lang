@@ -1665,6 +1665,17 @@ fn resolve_overload_candidate(
     arguments: &[ScalarOverloadArgument],
     expected: Option<&ScalarType>,
 ) -> Result<(ScalarType, ScalarOverloadSelection), &'static str> {
+    resolve_overload_candidate_for_receivers(
+        overload, arguments, expected.as_slice(), false,
+    )
+}
+
+fn resolve_overload_candidate_for_receivers(
+    overload: &ScalarOverloadHeader,
+    arguments: &[ScalarOverloadArgument],
+    receivers: &[&ScalarType],
+    exact_arity: bool,
+) -> Result<(ScalarType, ScalarOverloadSelection), &'static str> {
     #[cfg(test)]
     overload::observations::record_candidate();
     let mut matches = Vec::new();
@@ -1697,19 +1708,19 @@ fn resolve_overload_candidate(
             }
             continue;
         }
-        if let Some(expected) = expected {
-            let Some(output) = outputs.outputs.first() else {
-                continue;
-            };
-            if !infer_overload_substitutions(
-                &output.ty,
-                expected,
-                &arm.generic_parameters,
-                &mut substitutions,
-            ) {
-                output_mismatch = true;
-                continue;
-            }
+        if receivers.len() > outputs.outputs.len()
+            || (exact_arity && receivers.len() != outputs.outputs.len())
+            || !outputs.outputs.iter().zip(receivers).all(|(output, expected)| {
+                infer_overload_substitutions(
+                    &output.ty,
+                    expected,
+                    &arm.generic_parameters,
+                    &mut substitutions,
+                )
+            })
+        {
+            output_mismatch = true;
+            continue;
         }
         if arm
             .generic_parameters
@@ -1722,20 +1733,15 @@ fn resolve_overload_candidate(
             continue;
         }
         let callable = substitute_type(&arm.signature, &substitutions);
-        if let ScalarType::Callable { outputs, .. } = &callable {
-            if expected.is_some_and(|expected| {
-                outputs
-                    .outputs
-                    .first()
-                    .is_some_and(|output| !scalar_type_equal(&output.ty, expected))
-            }) {
-                output_mismatch = true;
-                continue;
-            }
-        }
-        let ScalarType::Callable { parameters, .. } = &callable else {
+        let ScalarType::Callable { outputs, parameters } = &callable else {
             unreachable!("overload arms are callable")
         };
+        if !outputs.outputs.iter().zip(receivers).all(|(output, expected)| {
+            scalar_type_equal(&output.ty, expected)
+        }) {
+            output_mismatch = true;
+            continue;
+        }
         if !parameters
             .iter()
             .zip(arguments)

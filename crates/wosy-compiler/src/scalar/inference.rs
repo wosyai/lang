@@ -203,6 +203,7 @@ pub(super) struct ScalarInferenceBuilder<'a> {
     in_module_initialization: bool,
     lexical_callable: Option<ByteSpan>,
     suppress_checked_occurrences: bool,
+    call_receivers: Option<(*const ScalarExpression, Vec<ScalarType>, bool)>,
 }
 
 impl<'a> ScalarInferenceBuilder<'a> {
@@ -215,6 +216,7 @@ impl<'a> ScalarInferenceBuilder<'a> {
             in_module_initialization: false,
             lexical_callable: None,
             suppress_checked_occurrences: true,
+            call_receivers: None,
         }
     }
 
@@ -434,6 +436,35 @@ impl<'a> ScalarInferenceBuilder<'a> {
                 overload_origin,
             },
         );
+    }
+
+    pub(super) fn with_call_receivers<R>(
+        &mut self,
+        expression: &ScalarExpression,
+        receivers: Vec<ScalarType>,
+        exact_arity: bool,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let previous = self.call_receivers.replace((std::ptr::from_ref(expression), receivers, exact_arity));
+        let result = f(self);
+        self.call_receivers = previous;
+        result
+    }
+
+    pub(super) fn resolve_contextual_overload(
+        &self,
+        expression: &ScalarExpression,
+        overload: &ScalarOverloadHeader,
+        arguments: &[ScalarOverloadArgument],
+        expected: Option<&ScalarType>,
+    ) -> Result<(ScalarType, ScalarOverloadSelection), &'static str> {
+        if let Some((site, receivers, exact_arity)) = &self.call_receivers {
+            if *site == std::ptr::from_ref(expression) {
+                let receivers = receivers.iter().collect::<Vec<_>>();
+                return resolve_overload_candidate_for_receivers(overload, arguments, &receivers, *exact_arity);
+            }
+        }
+        resolve_overload_candidate(overload, arguments, expected)
     }
 
     pub(super) fn checked_non_core_call_outputs(
