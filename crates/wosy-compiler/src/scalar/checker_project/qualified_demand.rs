@@ -759,8 +759,13 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
         if formals.is_empty() || formals.iter().zip(&body.boundary.parameters).any(|(_, input)| !is_integer_type(&input.ty) && input.ty != ScalarType::Bool) {
             return Ok(None);
         }
+        // A qualified edge can cross a source boundary without leaving the
+        // package. Boolean literal claims use the same typed result product in
+        // either case; do not dispatch same-module local calls down this route.
+        let boolean_result = body.boundary.results[0].ty == ScalarType::Bool;
         if !origins.iter().any(|(callee, ..)| runtime.project.modules.get(callee.0)
-            .is_some_and(|owner| owner.source.project != source.project || owner.source.package != source.package))
+            .is_some_and(|owner| owner.source.project != source.project || owner.source.package != source.package
+                || (boolean_result && callee.0 != target.0)))
         { return Ok(None); }
         let mut leaves = Vec::with_capacity(origins.len());
         for &(provider, position, origin, occurrence) in &origins {
