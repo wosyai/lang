@@ -608,7 +608,7 @@ fn configure_pointer_layout(module: &Module<'_>, target: ScalarTargetLayout) -> 
 fn emit_single_module_llvm<'a>(
     source: &'a wosy_syntax::SourceIdentity,
     items: &'a [ScalarItem],
-    inferred_storage: &crate::scalar::InferredModuleStorage,
+    inferred_storage: &'a crate::scalar::InferredModuleStorage,
     initialization_region: &'a ModuleInitializationRegion,
     structs: &[ScalarStruct],
     layouts: &ScalarTargetLayouts,
@@ -862,7 +862,10 @@ fn emit_single_module_llvm<'a>(
                 .map(|(name, global)| (name.as_str(), global))
                 .collect(),
         ),
-        unit_values: unit_values(items),
+        unit_values: unit_values(items).into_iter()
+            .chain(inferred_storage.iter().filter_map(|(name, (_, ty))|
+                (*ty == ScalarType::Unit).then_some(name.as_str())))
+            .collect(),
         members: BTreeMap::new(),
         namespaces: BTreeMap::new(),
         externs: BTreeMap::new(),

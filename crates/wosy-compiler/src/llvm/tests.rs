@@ -11289,6 +11289,10 @@ fn inferred_initializer_receivers_are_persistent_module_storage_for_callables() 
 struct Cell { u8 value; }
 Cell seed = { .value = 41; };
 current = seed;
+unit() produce = fn { };
+empty = produce();
+unit() consume_unit = fn { empty; };
+consume_unit();
 u8() inspect = fn { current.value };
 unit() increment = fn { current.value = current.value + 1; };
 if (inspect() != 41) { core.system_panic(); };
