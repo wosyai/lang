@@ -9440,9 +9440,15 @@ impl IntegerInputs {
 }
 
 #[cfg(feature = "internal-checker")]
-#[derive(Clone, Copy)]
+struct ExactLexicalAssignment {
+    members: Vec<(usize, OccurrenceOrdinal)>,
+    evaluated: Vec<(usize, Rc<IntegerSet>)>,
+    width: usize,
+}
+
+#[cfg(feature = "internal-checker")]
 struct ExactValueAssignment {
-    group: BlockPosition,
+    pending: ExactLexicalAssignment,
     arm: BlockOrdinal,
     scope_depth: usize,
 }
@@ -10972,7 +10978,9 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
             }
             BlockItemKind::FinalOutput(slot) => {
                 #[cfg(feature = "internal-checker")]
-                if let Some(write) = branches.last().and_then(|frame| frame.value_assignment) {
+                if branches.last().is_some_and(|frame| frame.value_assignment.is_some()) {
+                    let mut frame = branches.pop()?;
+                    let mut write = frame.value_assignment.take()?;
                     if !SUSPEND_CALL || block != write.arm || slot.output != 0 || region.final_outputs().nth(1).is_some()
                         || structure.edges.get(&(OccurrenceParent::Block(block), OccurrenceEdge::FinalOutput {
                             item: slot.item, output: 0,
@@ -10980,11 +10988,9 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     {
                         return None;
                     }
-                    let (binding, ty, _, _) = checked_scalar_assignment(calls, write.group)?;
-                    let (axis, actual_ty) = roots.lookup(binding)?;
-                    if axis < roots.parameters || axis >= write.scope_depth || ty != actual_ty
-                        || structure.checked_types.expressions.get(&slot.expression) != Some(ty)
-                    {
+                    let (axis, _) = write.pending.next()?;
+                    let &(_, ty) = roots.axes.get(axis)?;
+                    if structure.checked_types.expressions.get(&slot.expression) != Some(ty) {
                         return None;
                     }
                     let [row] = path.0.as_slice() else { return None; };
@@ -10992,22 +10998,28 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     if matches!(calls.conditionals.get(&slot.expression), Some(ConditionalRegion::Value { .. })) {
                         let (arm, condition, chosen) = exact_conditional_value_arm(calls, roots, row, slot.expression)?;
                         trace_exact_value_arm(calls, roots, condition, chosen)?;
-                        branches.last_mut()?.value_assignment.as_mut()?.arm = arm;
+                        write.arm = arm;
+                        frame.value_assignment = Some(write);
+                        branches.push(frame);
                         block = arm;
                         next = 0;
                         depth = roots.axes.len();
                         continue;
                     }
                     let value = exact_returning_local_write_value(calls, roots, row, slot.expression, ty)?;
-                    let frame = branches.pop()?;
-                    if roots.axes.len() < write.scope_depth { return None; }
+                    write.pending.evaluated.push((axis, value));
                     path.drop_locals(write.scope_depth);
                     roots.truncate(write.scope_depth);
-                    let [row] = path.0.as_mut_slice() else { return None; };
-                    row.get(axis)?.singleton_value()?;
-                    charge_call_work(roots.ordinary_local_work.get_or_insert(0),
-                        4usize.saturating_add(row.equal_axes().len().saturating_mul(3)))?;
-                    row.overwrite(axis, value, false);
+                    if let Some(arm) = write.pending.advance(calls, roots, &path, SUSPEND_CALL)? {
+                        write.arm = arm;
+                        frame.value_assignment = Some(write);
+                        branches.push(frame);
+                        block = arm;
+                        next = 0;
+                        depth = roots.axes.len();
+                        continue;
+                    }
+                    path = write.pending.store(roots, path)?;
                     block = frame.block;
                     next = frame.next;
                     depth = frame.depth;
@@ -11570,35 +11582,22 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 }
                 #[cfg(feature = "internal-checker")]
                 if roots.exact_returning_local_writes {
-                    // Re-enter the original typed branch cursor when the RHS
-                    // is a value region. Its authored effects precede storing
-                    // the resulting value in the caller's lexical cell.
-                    if let Some((binding, ty, rhs, place)) = checked_scalar_assignment(calls, group) {
-                        if SUSPEND_CALL && matches!(calls.conditionals.get(&rhs), Some(ConditionalRegion::Value { .. })) {
-                            let (axis, actual) = roots.lookup(binding)?;
-                            if axis < roots.parameters || ty != actual
-                                || structure.checked_types.expressions.get(&rhs) != Some(ty)
-                                || structure.checker_contextual_occurrences.contains(&place)
-                                || structure.checker_contextual_occurrences.contains(&rhs)
-                            {
-                                return None;
-                            }
-                            let [row] = path.0.as_slice() else { return None; };
-                            if row.affine.is_some() || row.entry.is_some() { return None; }
-                            let (arm, condition, chosen) = exact_conditional_value_arm(calls, roots, row, rhs)?;
-                            trace_exact_value_arm(calls, roots, condition, chosen)?;
-                            let scope_depth = roots.axes.len();
-                            branches.push(IntegerBranchFrame {
-                                block, next, depth, axis: None, keep_arm_rows: false, alternate: None, first: None,
-                                value_assignment: Some(ExactValueAssignment { group, arm, scope_depth }),
-                            });
-                            block = arm;
-                            next = 0;
-                            depth = scope_depth;
-                            continue;
-                        }
+                    // Stage every output without changing its destinations. A
+                    // value arm runs in the original ordered block cursor and
+                    // joins this same pending assignment when it emits a value.
+                    let mut pending = ExactLexicalAssignment::new(calls, roots, group, &path)?;
+                    if let Some(arm) = pending.advance(calls, roots, &path, SUSPEND_CALL)? {
+                        let scope_depth = roots.axes.len();
+                        branches.push(IntegerBranchFrame {
+                            block, next, depth, axis: None, keep_arm_rows: false, alternate: None, first: None,
+                            value_assignment: Some(ExactValueAssignment { pending, arm, scope_depth }),
+                        });
+                        block = arm;
+                        next = 0;
+                        depth = scope_depth;
+                    } else {
+                        path = pending.store(roots, path)?;
                     }
-                    path = exact_returning_local_write(calls, roots, group, path)?;
                     continue;
                 }
                 #[cfg(feature = "internal-checker")]
@@ -15151,50 +15150,67 @@ pub(super) fn exact_lexical_scalar_assignment_members(
 }
 
 #[cfg(feature = "internal-checker")]
-fn exact_returning_local_write(
-    calls: &FunctionCallSites, roots: &mut IntegerRoots<'_>, position: BlockPosition, mut path: IntegerInputs,
-) -> Option<IntegerInputs> {
-    let members = exact_lexical_scalar_assignment_members(calls, position)?;
-    if members.len() > 1 {
-        // Compute every RHS against the same reached row before changing its
-        // cells. Unlike independent symbolic roots this corridor already
-        // authenticated one exact calling tuple.
+impl ExactLexicalAssignment {
+    fn new(calls: &FunctionCallSites, roots: &mut IntegerRoots<'_>, position: BlockPosition, path: &IntegerInputs) -> Option<Self> {
+        let authored = exact_lexical_scalar_assignment_members(calls, position)?;
         let [row] = path.0.as_slice() else { return None; };
         if row.affine.is_some() || row.entry.is_some() { return None; }
+
         let width = roots.axes.len();
-        let mut pending = (0..width).map(|_| None).collect::<Vec<_>>();
+        let mut distinct = vec![false; width];
         charge_call_work(roots.ordinary_local_work.get_or_insert(0),
-            width.saturating_add(members.len().saturating_mul(8)))?;
-        for (binding, expected, rhs, _) in members {
+            width.saturating_add(authored.len().saturating_mul(8)))?;
+        let mut members = Vec::with_capacity(authored.len());
+        for (binding, expected, rhs, _) in authored {
             let (axis, ty) = roots.lookup(binding)?;
-            if axis < roots.parameters || ty != expected || pending.get(axis)?.is_some() { return None; }
+            if axis < roots.parameters || ty != expected || std::mem::replace(distinct.get_mut(axis)?, true) { return None; }
             row.get(axis)?.singleton_value()?;
-            let value = exact_returning_local_write_value(calls, roots, row, rhs, ty)?;
-            pending[axis] = Some(ParallelScalarSource::Literal(value));
+            members.push((axis, rhs));
         }
-        return path.parallel_overwrite(&pending, roots.ordinary_local_work.get_or_insert(0));
+        let evaluated = Vec::with_capacity(members.len());
+        Some(Self { members, evaluated, width })
     }
-    let [(binding, replacement, rhs, destination)] = members.as_slice() else { return None; };
-    let (binding, replacement, rhs, destination) = (*binding, *replacement, *rhs, *destination);
-    let (axis, ty) = roots.lookup(binding)?;
-    let structure = &calls.structure;
-    if axis < roots.parameters || ty != replacement || !is_integer_type(ty) && *ty != ScalarType::Bool
-        || structure.checked_types.expressions.get(&rhs)? != ty
-        || structure.checker_contextual_occurrences.contains(&destination)
-        || structure.checker_contextual_occurrences.contains(&rhs)
-    {
-        return None;
+
+    fn next(&self) -> Option<(usize, OccurrenceOrdinal)> {
+        self.members.get(self.evaluated.len()).copied()
     }
-    // This exact startup lane owns a single concrete row. Never fall
-    // through to the general overwrite path's multi-row compaction.
-    let [row] = path.0.as_mut_slice() else { return None; };
-    if row.affine.is_some() || row.entry.is_some() { return None; }
-    row.get(axis)?.singleton_value()?;
-    let work = roots.ordinary_local_work.get_or_insert(0);
-    charge_call_work(work, 4usize.saturating_add(row.equal_axes().len().saturating_mul(3)))?;
-    let value = exact_returning_local_write_value(calls, roots, row, rhs, ty)?;
-    row.overwrite(axis, value, false);
-    Some(path)
+
+    fn advance(
+        &mut self, calls: &FunctionCallSites, roots: &mut IntegerRoots<'_>, path: &IntegerInputs, suspend: bool,
+    ) -> Option<Option<BlockOrdinal>> {
+        let [row] = path.0.as_slice() else { return None; };
+        if roots.axes.len() != self.width || row.affine.is_some() || row.entry.is_some() { return None; }
+        while let Some((axis, rhs)) = self.next() {
+            if suspend && matches!(calls.conditionals.get(&rhs), Some(ConditionalRegion::Value { .. })) {
+                let (arm, condition, chosen) = exact_conditional_value_arm(calls, roots, row, rhs)?;
+                trace_exact_value_arm(calls, roots, condition, chosen)?;
+                return Some(Some(arm));
+            }
+            let &(_, ty) = roots.axes.get(axis)?;
+            let value = exact_returning_local_write_value(calls, roots, row, rhs, ty)?;
+            self.evaluated.push((axis, value));
+        }
+        Some(None)
+    }
+
+    fn store(self, roots: &mut IntegerRoots<'_>, mut path: IntegerInputs) -> Option<IntegerInputs> {
+        if self.members.len() != self.evaluated.len() || self.width != roots.axes.len() { return None; }
+        let work = roots.ordinary_local_work.get_or_insert(0);
+        if self.evaluated.len() == 1 {
+            let (axis, value) = self.evaluated.into_iter().next()?;
+            let [row] = path.0.as_mut_slice() else { return None; };
+            if row.affine.is_some() || row.entry.is_some() { return None; }
+            row.get(axis)?.singleton_value()?;
+            charge_call_work(work, 4usize.saturating_add(row.equal_axes().len().saturating_mul(3)))?;
+            row.overwrite(axis, value, false);
+            return Some(path);
+        }
+        let mut changes = (0..self.width).map(|_| None).collect::<Vec<_>>();
+        for (axis, value) in self.evaluated {
+            changes[axis] = Some(ParallelScalarSource::Literal(value));
+        }
+        path.parallel_overwrite(&changes, work)
+    }
 }
 
 #[cfg(feature = "internal-checker")]

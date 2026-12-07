@@ -157,7 +157,35 @@ nested_branch_effect = f"""%%start
 %%end"""
 branch_file = {"branch.json": b'{"type":{"kind":"i8"},"value":7}\n'}
 after_branch_files = dict(branch_file, **{"result.json": b'{"type":{"kind":"i8"},"value":8}\n'})
+parallel_arm_effects = f"""%%start
+    i8(i8) revise = fn(entry) {{
+        i8 current = 2;
+        i8 previous = 3;
+        i8 final_value = 4;
+        current, previous, final_value = if (entry > 0) {{
+            core.require(false, {report(181,"ARM-FIRST")});
+            entry
+        }} else {{
+            previous
+        }}, current, if (previous == 3) {{
+            core.require(false, {report(182,"ARM-SECOND")});
+            current + previous
+        }} else {{
+            final_value
+        }};
+        core.require(current != 7, {report(183,"FIRST-DEST")});
+        core.require(previous != 2, {report(184,"SECOND-DEST")});
+        core.require(final_value != 5, {report(185,"THIRD-DEST")});
+        final_value
+    }};
+    i8 saved = revise(7);
+    core.require(saved != 5, {report(190,"AFTER-PARALLEL")});
+%%end"""
+parallel_arm_narrow = parallel_arm_effects.replace("core.require(false,", "core.narrow(false,", 1)
 cases = (
+    ("ordered-parallel-arms", parallel_arm_effects, (181,b"ARM-FIRST",{}),
+        (181,b"ARM-FIRSTARM-SECONDFIRST-DESTSECOND-DESTTHIRD-DESTAFTER-PARALLEL",{})),
+    ("narrow-stops-parallel-arms", parallel_arm_narrow, (181,b"ARM-FIRST",{}), (181,b"ARM-FIRST",{})),
     ("narrow-in-reached-arm", branch_narrow, (197,b"ARM-EFFECT",{}), (197,b"ARM-EFFECT",{})),
     ("nested-reached-arm-effect", nested_branch_effect, (186,b"INNER",branch_file),
         (186,b"INNERAFTER-BRANCHRETURNED-BRANCH",after_branch_files)),
