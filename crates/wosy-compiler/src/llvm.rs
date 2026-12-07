@@ -4173,7 +4173,7 @@ fn capture_previous_assignment_outputs<'ctx>(
             {
                 let owns = match &target.place {
                     crate::ScalarPlace::Name { name, .. } => state.runtime_array_owners.get(name).copied()
-                        .or_else(|| state.globals.contains_key(name).then_some(true))
+                        .or_else(|| state.globals.get(name).map(|_| true))
                         .ok_or_else(|| format!("missing previous array owner for {name}"))?,
                     crate::ScalarPlace::Field { .. } => true,
                     _ => return Err("previous array owner needs a resolved owning storage route".into()),
