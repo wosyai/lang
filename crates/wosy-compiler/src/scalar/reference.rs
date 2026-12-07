@@ -16613,7 +16613,7 @@ impl SharedScalarReadEffect {
                     // No loan-bearing input, unknown call, or write can be used
                     // to compute an independent result under this certificate.
                     exact_joined_scalar_reader(
-                        expression, output, structure, &[], &ordinary_formals, None, formal_name,
+                        expression, output, structure, &[], &ordinary_formals, None, &formal_name,
                     )?;
                 }
             }
