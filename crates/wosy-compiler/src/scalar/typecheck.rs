@@ -1122,6 +1122,10 @@ fn conditional_arm_types(
             ),
         };
     }
+    if let Some(expression) = block.tail_match() {
+        return tail_match_types(expression, expected, &scope.types, &scope.names, &scope.folded_names,
+            typing, diagnostics, unsafe_context, overloads, inference);
+    }
     if let Some(tail) = block.tail_conditional() {
         return tail_conditional_types(
             tail,
@@ -3407,7 +3411,7 @@ pub(super) fn expression_type_in_module(
     ty
 }
 
-fn check_match_arms<'a>(
+fn check_match_arm_sequences<'a>(
     scrutinee: ScalarType,
     enums: impl Iterator<Item = &'a ScalarEnum>,
     arms: &[ScalarMatchArm],
@@ -3416,23 +3420,23 @@ fn check_match_arms<'a>(
     names: &BTreeSet<String>,
     diagnostics: &mut Vec<Diagnostic>,
     diagnostic: impl Fn(&str, ByteSpan) -> Diagnostic,
-    mut evaluate: impl FnMut(&ScalarBlock, &BTreeMap<String, ScalarType>, &BTreeSet<String>, &mut Vec<Diagnostic>) -> ScalarType,
-) -> ScalarType {
+    mut evaluate: impl FnMut(&ScalarBlock, &BTreeMap<String, ScalarType>, &BTreeSet<String>, &mut Vec<Diagnostic>) -> Vec<ScalarType>,
+) -> Vec<ScalarType> {
     let (id, access) = match &scrutinee {
-        ScalarType::Error => return ScalarType::Error,
+        ScalarType::Error => return vec![ScalarType::Error],
         ScalarType::Enum(id) => (id, None),
         ScalarType::CheckedReference { inner, mutability } => match inner.as_ref() {
             ScalarType::Enum(id) => (id, Some(*mutability)),
-            _ => { diagnostics.push(diagnostic("match expects an enum or checked reference to an enum", span)); return ScalarType::Error; }
+            _ => { diagnostics.push(diagnostic("match expects an enum or checked reference to an enum", span)); return vec![ScalarType::Error]; }
         },
-        _ => { diagnostics.push(diagnostic("match expects an enum or checked reference to an enum", span)); return ScalarType::Error; }
+        _ => { diagnostics.push(diagnostic("match expects an enum or checked reference to an enum", span)); return vec![ScalarType::Error]; }
     };
     let Some(declaration) = enums.into_iter().find(|item| item.id == *id) else {
         diagnostics.push(diagnostic("match enum declaration not found", span));
-        return ScalarType::Error;
+        return vec![ScalarType::Error];
     };
     let mut seen = BTreeSet::new();
-    let mut result = None;
+    let mut result: Option<Vec<ScalarType>> = None;
     for arm in arms {
         let Some(variant) = declaration.variants.iter().find(|variant| variant.name == arm.variant) else {
             diagnostics.push(diagnostic("unknown enum variant in match", arm.variant_span));
@@ -3459,19 +3463,77 @@ fn check_match_arms<'a>(
             types.insert(name.clone(), ty);
             names.insert(name.clone());
         }
-        let arm_type = evaluate(&arm.body, &types, &names, diagnostics);
+        let actual = evaluate(&arm.body, &types, &names, diagnostics);
         match &result {
-            Some(expected) if expected != &arm_type && !is_error_type(expected) && !is_error_type(&arm_type) => {
-                diagnostics.push(diagnostic("match arms must return the same type", arm.body.span))
+            Some(expected) if !match_output_sequences_equal(expected, &actual) => {
+                diagnostics.push(diagnostic("match arms must return the same sequence of types", arm.body.span))
             }
-            None => result = Some(arm_type),
+            None => result = Some(actual),
             _ => {}
         }
     }
     if seen.len() != declaration.variants.len() {
         diagnostics.push(diagnostic("match must cover every enum variant", span));
     }
-    result.unwrap_or(ScalarType::Error)
+    result.unwrap_or_else(|| vec![ScalarType::Error])
+}
+
+fn match_output_sequences_equal(left: &[ScalarType], right: &[ScalarType]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).all(|(left, right)|
+        is_error_type(left) || is_error_type(right) || scalar_type_equal(left, right))
+}
+
+fn check_match_arms<'a>(
+    scrutinee: ScalarType,
+    enums: impl Iterator<Item = &'a ScalarEnum>,
+    arms: &[ScalarMatchArm],
+    span: ByteSpan,
+    scope: &BTreeMap<String, ScalarType>,
+    names: &BTreeSet<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+    diagnostic: impl Fn(&str, ByteSpan) -> Diagnostic,
+    mut evaluate: impl FnMut(&ScalarBlock, &BTreeMap<String, ScalarType>, &BTreeSet<String>, &mut Vec<Diagnostic>) -> ScalarType,
+) -> ScalarType {
+    check_match_arm_sequences(scrutinee, enums, arms, span, scope, names, diagnostics, diagnostic,
+        |block, types, names, diagnostics| vec![evaluate(block, types, names, diagnostics)])
+        .into_iter().next().unwrap_or(ScalarType::Error)
+}
+
+pub(super) fn tail_match_types(
+    expression: &ScalarExpression,
+    expected: &[ScalarOutput],
+    scope: &BTreeMap<String, ScalarType>,
+    visible_names: &BTreeSet<String>,
+    folded_names: &BTreeMap<String, (String, ByteSpan)>,
+    typing: TailConditionalTyping<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+    unsafe_context: bool,
+    overloads: &ScalarTypingView<'_>,
+    inference: &mut ScalarInferenceBuilder<'_>,
+) -> Vec<ScalarType> {
+    let ScalarExpression::Match { scrutinee, arms, span, .. } = expression else {
+        unreachable!("expected a multi-output match expression");
+    };
+    let diagnostics_before = diagnostics.len();
+    let ty = typing.expression_type(scrutinee, None, scope, visible_names, folded_names,
+        diagnostics, unsafe_context, overloads, inference);
+    let enums: Box<dyn Iterator<Item = &ScalarEnum> + '_> = match typing {
+        TailConditionalTyping::Program(program) => Box::new(program.enums.iter()),
+        TailConditionalTyping::Module { module, modules } =>
+            Box::new(module.enums.iter().chain(modules.iter().flat_map(|entry| entry.enums))),
+    };
+    let mut actual = check_match_arm_sequences(ty, enums, arms, *span, scope, visible_names, diagnostics,
+        |message, span| typing.diagnostic("B0003", message, span),
+        |block, scope, names, diagnostics| conditional_arm_types(block, expected,
+            scope, names, folded_names, typing, diagnostics, unsafe_context, overloads, inference));
+    actual.resize(expected.len(), ScalarType::Error);
+    if let Some(first) = actual.first() {
+        inference.record_expression_type(expression, first, true);
+    }
+    if diagnostics.len() == diagnostics_before && actual.iter().all(|ty| !is_error_type(ty)) {
+        inference.record_tail_conditional_outputs(expression, &actual);
+    }
+    actual
 }
 
 fn check_expression_type_in_module(
@@ -7354,6 +7416,13 @@ pub(super) fn validate(
                                 overloads,
                                 inference,
                             );
+                        } else if let Some(expression) = function.body.tail_match() {
+                            let actual = tail_match_types(expression, &outputs.outputs, &scope.types,
+                                &scope.names, &scope.folded_names, typing, &mut diagnostics,
+                                unsafe_context, overloads, inference);
+                            for (expected, actual) in outputs.outputs.iter().zip(&actual) {
+                                expect_type(program, &expected.ty, actual, expression_span(expression), &mut diagnostics);
+                            }
                         } else if function.body.final_output_values.len() == 1
                             && matches!(
                                 function

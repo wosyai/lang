@@ -2942,6 +2942,23 @@ pub(super) fn emit_unary_value<'ctx, 'module>(
     result.map(EmitValue::Basic).map_err(builder_error)
 }
 
+pub(super) fn emit_ordered_match<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    expression: &ScalarExpression,
+    outputs: &crate::ScalarOutputSequence,
+    path: ExpressionPath<'_>,
+) -> Result<EmitValue<'ctx>, String> {
+    let ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } = expression else {
+        unreachable!("expected an ordered match expression");
+    };
+    let value = path.emit(context, state, scrutinee)?;
+    let ty = scrutinee_type.as_deref().ok_or("match scrutinee type was not resolved")?;
+    emit_match_value(context, state, value, ty, arms, |state, block| {
+        path.emit_block(context, state, block, BlockEmission::TailArm(outputs))
+    })
+}
+
 pub(super) fn emit_contextual_match<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,

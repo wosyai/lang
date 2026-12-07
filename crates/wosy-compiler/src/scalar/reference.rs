@@ -1014,6 +1014,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
         primary: &FinalOutputSlot,
         row: &ConditionalOutputProjection,
     ) -> Result<ReferenceBlockResult, ReferenceAnalysisError> {
+        if let ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } = expression {
+            return self.match_result(scrutinee, arms, scrutinee_type.as_deref(), primary.span, scope,
+                OccurrenceParent::Expression(primary.expression), Some(&row.types));
+        }
         let ScalarExpression::If {
             condition,
             then_branch,
@@ -1177,7 +1181,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         Ok(value)
     }
 
-    fn match_value(
+    fn match_result(
         &mut self,
         scrutinee: &ScalarExpression,
         arms: &[ScalarMatchArm],
@@ -1185,7 +1189,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
         span: ByteSpan,
         scope: ReferenceScopeId,
         parent: OccurrenceParent,
-    ) -> Result<ReferenceValue, ReferenceAnalysisError> {
+        projected_types: Option<&[ScalarType]>,
+    ) -> Result<ReferenceBlockResult, ReferenceAnalysisError> {
         let scrutinee_occurrence = self.expression_ordinal(parent, OccurrenceEdge::MatchScrutinee);
         self.expression(scrutinee, scope, scrutinee_occurrence)?;
         let scrutinee_point = self.cursor.expect("evaluated match scrutinee");
@@ -1228,7 +1233,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             }
             let ordinal = self.block_ordinal(parent, OccurrenceEdge::MatchArm(index));
             let result = self.block_result_with_pattern(&arm.body, ordinal, true, pattern)?;
-            if let Some(value) = result.output_points.first() { arm_values.push(*value); }
+            arm_values.push(result.output_points);
             has_reference |= result.scalar.is_some();
             ends.push(self.cursor.expect("match arm terminal"));
             per_arm_origins.push(self.origins.clone());
@@ -1241,13 +1246,29 @@ impl<'a> ReferenceFlowBuilder<'a> {
         }).collect();
         self.checked = checks;
         self.cursor = None;
-        let join = if has_reference {
-            self.point_with_origins(CfgPointKind::MatchOutput(arm_values), span, scope, None)
-        } else {
-            self.point(CfgPointKind::Join, span, scope, BTreeSet::new())
-        };
-        for end in ends { self.cfg.points[end.0].successors.push(join); }
-        Ok(if has_reference { ReferenceValue::Uncomputed } else { ReferenceValue::Other })
+        let arity = projected_types.map_or(1, |types| types.len());
+        let mut points = Vec::with_capacity(arity);
+        for position in 0..arity {
+            let checked = projected_types.map_or(has_reference,
+                |types| matches!(types[position], ScalarType::CheckedReference { .. }));
+            let point = if checked {
+                let producers = arm_values.iter().map(|outputs| outputs.get(position).copied())
+                    .collect::<Option<Vec<_>>>().ok_or_else(|| self.missing_context(
+                        span, ReferenceAnalysisErrorReason::MissingCheckedReferenceOrigin))?;
+                self.point_with_origins(CfgPointKind::MatchOutput(producers), span, scope, None)
+            } else {
+                self.point(CfgPointKind::Join, span, scope, BTreeSet::new())
+            };
+            points.push(point);
+        }
+        let first = points[0];
+        for end in ends { self.cfg.points[end.0].successors.push(first); }
+        let first_checked = projected_types.map_or(has_reference, |types|
+            matches!(types.first(), Some(ScalarType::CheckedReference { .. })));
+        Ok(ReferenceBlockResult {
+            scalar: first_checked.then_some(ReferenceValue::Uncomputed),
+            output_points: points,
+        })
     }
 
     fn evaluate_expression(
@@ -1262,7 +1283,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let calls = self.call_sites;
         match expression {
             ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } =>
-                self.match_value(scrutinee, arms, scrutinee_type.as_deref(), span, scope, parent),
+                self.match_result(scrutinee, arms, scrutinee_type.as_deref(), span, scope, parent, None)
+                    .map(|result| result.scalar.unwrap_or(ReferenceValue::Other)),
             ScalarExpression::EnumConstructor { arguments, .. } => {
                 for (index, argument) in arguments.iter().enumerate() {
                     let child = self.expression_ordinal(parent, OccurrenceEdge::AggregateElement(index));
