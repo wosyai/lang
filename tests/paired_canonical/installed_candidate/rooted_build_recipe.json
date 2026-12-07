@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "1cdb997c5ebfa74049b260376d039bcf9c38bc61",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "2302dde1a48e5a2fa7d4cde9c4556721e982ed323584bc8cd09cf7cf92351645",
+  "patch_sha256": "9f7a9d3a3d890b2ee7f9a0819aba39fb965a3408b1674c8d225dd83a7fb004d0",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -266,7 +266,7 @@
       "path": "crates/wosy-cli/src/comptime_fragment/wasip1_pair.rs",
       "base": "dev6",
       "base_sha256": "c84b443958ebb5128746e5c859c6ddb8c3cad5ec8b144525178a0584526b1276",
-      "sha256": "c84b443958ebb5128746e5c859c6ddb8c3cad5ec8b144525178a0584526b1276"
+      "sha256": "ec542617c4e7a28b7c76aaaa7c20ab4909503384dedcca6ae4caa443f6c63ff9"
     },
     {
       "path": "crates/wosy-cli/src/comptime_fragment.rs",
@@ -1688,7 +1688,7 @@
       "path": "crates/wosy-daemon/src/source_proposal.rs",
       "base": "dev6",
       "base_sha256": "e650ae8b402bfae94718e89c28f9400fec728895eb87e710549b28358a822442",
-      "sha256": "e650ae8b402bfae94718e89c28f9400fec728895eb87e710549b28358a822442"
+      "sha256": "27d0ddec78a0c27ea072a566f504ddedf4f44021ed085280893666d2a2b8f47b"
     },
     {
       "path": "crates/wosy-daemon/src/source_reconciliation.rs",
@@ -1874,7 +1874,7 @@
       "path": "crates/wosy-protocol/src/comptime_result.rs",
       "base": "dev6",
       "base_sha256": "3028a3ade4ebb82ebed7ff9fa66067b1e6fb03b0b84cad6d2d476335a5025f02",
-      "sha256": "3028a3ade4ebb82ebed7ff9fa66067b1e6fb03b0b84cad6d2d476335a5025f02"
+      "sha256": "ed0948eac689905c8d32d3beaed4aac8cac47d680dbef1b4ee2407ccd6d77a81"
     },
     {
       "path": "crates/wosy-protocol/src/cst_walk.rs",
@@ -1886,7 +1886,7 @@
       "path": "crates/wosy-protocol/src/lib.rs",
       "base": "dev6",
       "base_sha256": "526a41797e46223d8c7a0eb31f85573492b667873b386a41a3b4d8fd0e0388ae",
-      "sha256": "47d71e02c3ee7d20ec55a68b780f7cc121db49f9d3eddeb5044dc4fce50e647c"
+      "sha256": "1528a0426f0019137c36340ad89cc18a43bacbc802481b213f7380131b6c23eb"
     },
     {
       "path": "crates/wosy-protocol/src/main_flow_check.rs",

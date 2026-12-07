@@ -1919,6 +1919,21 @@ index 648189b..fc02d4b 100644
 +    result
 +}
 +
+diff --git a/crates/wosy-cli/src/comptime_fragment/wasip1_pair.rs b/crates/wosy-cli/src/comptime_fragment/wasip1_pair.rs
+index f3583a2..73509ff 100644
+--- a/crates/wosy-cli/src/comptime_fragment/wasip1_pair.rs
++++ b/crates/wosy-cli/src/comptime_fragment/wasip1_pair.rs
+@@ -185,7 +185,9 @@ fn typed_terminal_identity(
+     }).collect::<Vec<_>>();
+     let key = ComptimeInputs {
+         fragment_ir: NodeId(*fragment_ir.as_bytes()),
+-        function: hash("Wosy authored comptime function v1", &(preparation.authored_cst(), &watched.id))?,
++        function: wosy_protocol::authored_comptime_function(
++            &preparation.continuation().evaluator().output().site().source, &watched.id,
++        )?,
+         specialization: hash("Wosy concrete comptime specialization v1", &captures)?,
+         concrete_values: captures, target: watched.target.clone(), profile: watched.profile.clone(), compiler_image,
+         builder: hash("Wosy declared comptime builder v1", &tools.builder())?,
 diff --git a/crates/wosy-cli/src/configured_check.rs b/crates/wosy-cli/src/configured_check.rs
 index dcd5e49..3037366 100644
 --- a/crates/wosy-cli/src/configured_check.rs
@@ -12628,6 +12643,70 @@ index 0da7fd3..1b39692 100644
      pub fn named_authored(
          image: NodeId, selected: super::rooted_llvm::NamedArtifactSourceInput, order: &RootedOrder,
      ) -> Self {
+diff --git a/crates/wosy-daemon/src/source_proposal.rs b/crates/wosy-daemon/src/source_proposal.rs
+index 56bd171..dfcf6b5 100644
+--- a/crates/wosy-daemon/src/source_proposal.rs
++++ b/crates/wosy-daemon/src/source_proposal.rs
+@@ -327,7 +327,7 @@ pub(super) fn ordered_closed_input_key(
+     }
+     Ok(ComptimeInputs {
+         fragment_ir,
+-        function: comptime_digest("Wosy authored comptime function v1", &(plan.authored_cst(), evaluator.id()))?,
++        function: wosy_protocol::authored_comptime_function(&evaluator.source_span().source, evaluator.id())?,
+         specialization: comptime_digest("Wosy concrete comptime specialization v1", &Vec::<wosy_protocol::ComptimeScalarValue>::new())?,
+         concrete_values: Vec::new(),
+         target: plan.target().to_owned(), profile: plan.profile().to_owned(), compiler_image: plan.compiler_image(),
+@@ -458,6 +458,7 @@ pub(super) fn decode_owned_pair_results(
+     let expected = pair_evaluator_shapes(plan).ok_or("incomplete selected evaluator plan")?;
+     decode_owned_concrete_results(OwnedConcreteComptimeScope {
+         project, root: plan.source_root(), authored_cst: plan.authored_cst(),
++        site_source: &plan.evidence().site().source,
+         compiler_image: plan.compiler_image(), id: plan.id(), target: plan.target(), profile: plan.profile(),
+         configuration_inputs, generation: expected_generation, seal, max_stdout: output.max_stdout(),
+     }, output.evaluators(), &expected, executed)
+@@ -472,6 +473,7 @@ pub(super) fn decode_owned_exported_results(
+     let expected = export_shapes(plan);
+     decode_owned_concrete_results(OwnedConcreteComptimeScope {
+         project: std::path::Path::new(plan.project()), root: plan.source_root(), authored_cst: plan.authored_cst(),
++        site_source: &plan.evaluator.site().source,
+         compiler_image: plan.compiler_image(), id: plan.id(), target: plan.target(), profile: plan.profile(),
+         configuration_inputs, generation, seal, max_stdout: wosy_compiler::OrderedClosedWasip1::MAX_STDOUT,
+     }, plan.evaluators(), &expected, executed)
+@@ -490,7 +492,7 @@ fn export_shapes(plan: &super::RootedExportedComptime) -> Vec<PreparedPairEvalua
+
+ #[cfg(target_os = "linux")]
+ pub(super) fn concrete_comptime_input_roster(
+-    authored_cst: NodeId, id: &str, compiler_image: NodeId, target: &str, profile: &str,
++    site_source: &wosy_syntax::SourceIdentity, id: &str, compiler_image: NodeId, target: &str, profile: &str,
+     observed: &wosy_project::packages::OwnedLocalComptimeInputs, expected: &[PreparedPairEvaluatorShape],
+ ) -> Result<Vec<wosy_protocol::ComptimeInputs>> {
+     use wosy_project::packages::WatchRoot;
+@@ -508,7 +510,7 @@ pub(super) fn concrete_comptime_input_roster(
+     let builder_id = comptime_digest("Wosy declared comptime builder v1", &tools.builder())?;
+     let runner_id = comptime_digest("Wosy declared comptime runner v1", &tools.runner())?;
+     let toolchain = comptime_digest("Wosy declared comptime toolchain v1", &builder.toolchain_identity)?;
+-    let function = comptime_digest("Wosy authored comptime function v1", &(authored_cst, id))?;
++    let function = wosy_protocol::authored_comptime_function(site_source, id)?;
+     let no_parameters = comptime_digest("Wosy empty comptime parameters v1", &())?;
+     let no_permissions = comptime_digest("Wosy empty comptime permissions v1", &())?;
+     expected.iter().map(|expected| Ok(ComptimeInputs {
+@@ -526,6 +528,7 @@ struct OwnedConcreteComptimeScope<'a> {
+     project: &'a std::path::Path,
+     root: NodeId,
+     authored_cst: NodeId,
++    site_source: &'a wosy_syntax::SourceIdentity,
+     compiler_image: NodeId,
+     id: &'a str,
+     target: &'a str,
+@@ -563,7 +566,7 @@ fn decode_owned_concrete_results(
+
+     let (_, builder) = tools.builder();
+     let (_, runner) = tools.runner();
+-    let inputs = concrete_comptime_input_roster(selected.authored_cst, selected.id, selected.compiler_image,
++    let inputs = concrete_comptime_input_roster(selected.site_source, selected.id, selected.compiler_image,
+         selected.target, selected.profile, observed, expected)?;
+     let mut results = Vec::with_capacity(executions.len());
+     let mut values = Vec::with_capacity(executions.len());
 diff --git a/crates/wosy-project/src/lib.rs b/crates/wosy-project/src/lib.rs
 index 40c15b3..8356507 100644
 --- a/crates/wosy-project/src/lib.rs
@@ -13152,10 +13231,95 @@ index 942cdb6..e662584 100644
 +        assert_eq!(canonical_check_modules(incorrect, texts).unwrap_err(), "startup imports a dormant-only source");
 +    }
 +}
+diff --git a/crates/wosy-protocol/src/comptime_result.rs b/crates/wosy-protocol/src/comptime_result.rs
+index a7c2a89..3a77ca2 100644
+--- a/crates/wosy-protocol/src/comptime_result.rs
++++ b/crates/wosy-protocol/src/comptime_result.rs
+@@ -57,6 +57,16 @@ fn identify(domain: &str, value: &impl Serialize) -> Result<NodeId, serde_json::
+     Ok(NodeId(*hash.finalize().as_bytes()))
+ }
+
++/// The compiler's named site is owned by this logical authored file, not
++/// by the entire current CST revision or its byte offset. The fragment IR,
++/// specialization, tool identities and watched content still distinguish
++/// all observed execution inputs. Snapshot-root custody stays separate.
++pub fn authored_comptime_function(
++    source: &wosy_syntax::SourceIdentity, id: &str,
++) -> Result<NodeId, serde_json::Error> {
++    identify("Wosy owned comptime function v2", &(&source.project, &source.package, &source.path, id))
++}
++
+ impl ComptimeInputs {
+     pub fn key(mut self) -> Result<ComptimeKey, ComptimeIdentityError> {
+         self.watches.sort_unstable_by_key(|watch| watch.input);
+@@ -220,6 +230,30 @@ mod tests {
+         }
+     }
+
++    #[test]
++    fn one_watch_edit_changes_only_its_member_but_rebinds_the_selected_root() {
++        let uid = |file: &str, rev: &str| wosy_syntax::SourceIdentity::new(
++            "project".into(), "package".into(), file.into(), rev.into());
++        let member = |file: &str, rev: &str, watch| {
++            let mut plan = inputs();
++            plan.function = authored_comptime_function(&uid(file, rev), "measure").unwrap();
++            plan.watches = vec![ComptimeWatchIdentity { input: id(81), content: watch }];
++            plan.key().unwrap().identify_result(id(92), &ComptimeValue::Scalar(ComptimeScalarValue::Bool(true))).unwrap()
++        };
++        let a = member("src/a.w", "r1", id(82));
++        let b = member("src/b.w", "r1", id(83));
++        let a2 = member("src/a.w", "r2", id(82));
++        let b2 = member("src/b.w", "r2", id(84));
++        assert_eq!(a, a2);
++        assert_ne!(b, b2);
++        let first = ComptimeResultRoot::identify_with_members(id(95), "app", "release", [a, b]).unwrap();
++        let second = ComptimeResultRoot::identify_with_members(id(96), "app", "release", [a2, b]).unwrap();
++        let watched_edit = ComptimeResultRoot::identify_with_members(id(96), "app", "release", [a2, b2]).unwrap();
++        assert_ne!(first.0, second.0);
++        assert_eq!(first.1, second.1);
++        assert_ne!(second, watched_edit);
++    }
++
+     #[test]
+     fn exact_watch_and_tool_inputs_are_in_the_key() {
+         let first = inputs().key().unwrap();
+@@ -291,3 +325,23 @@ mod tests {
+             Err(ComptimeIdentityError::ForeignTargetOrProfile)));
+     }
+ }
++
++#[cfg(test)]
++mod authored_function_tests {
++    use super::*;
++    use wosy_syntax::SourceIdentity;
++
++    #[test]
++    fn function_identity_survives_revisions_not_another_owning_site() {
++        let source = |p: &str, f: &str, r: &str| SourceIdentity::new(
++            "/project".into(), p.into(), f.into(), r.into());
++        let first = source("core", "src/a.w", "old revision");
++        let copy = source("core", "src/a.w", "new revision");
++        let identity = authored_comptime_function(&first, "length").unwrap();
++        assert_eq!(identity, authored_comptime_function(&copy, "length").unwrap());
++        for (other, id) in [(source("core", "src/b.w", "rev"), "length"),
++            (source("not_core", "src/a.w", "rev"), "length"), (copy, "height")] {
++            assert_ne!(identity, authored_comptime_function(&other, id).unwrap());
++        }
++    }
++}
 diff --git a/crates/wosy-protocol/src/lib.rs b/crates/wosy-protocol/src/lib.rs
-index acc34ef..d7009b1 100644
+index acc34ef..21811e4 100644
 --- a/crates/wosy-protocol/src/lib.rs
 +++ b/crates/wosy-protocol/src/lib.rs
+@@ -7,7 +7,7 @@ use wosy_project::{ArtifactProfile, ByteSpan, PackageRelativePath, SourceIdentit
+ mod semantic_snapshot;
+ pub use semantic_snapshot::{SemanticSnapshotChildren, SemanticSnapshotRoot, SemanticSnapshotScope};
+ mod comptime_result;
+-pub use comptime_result::{verify_observed_artifact_scalar, ComptimeIdentityError, ComptimeInputs, ComptimeKey, ComptimeResult, ComptimeResultRoot, ComptimeScalarValue, ComptimeValue, ComptimeWatchIdentity};
++pub use comptime_result::{authored_comptime_function, verify_observed_artifact_scalar, ComptimeIdentityError, ComptimeInputs, ComptimeKey, ComptimeResult, ComptimeResultRoot, ComptimeScalarValue, ComptimeValue, ComptimeWatchIdentity};
+
+ mod source_delta;
+ pub use source_delta::{
 @@ -23,7 +23,7 @@ pub use build_diagnostics::{
      BuildDiagnosticResponse, BuildSourceSelection, BuildSessionCommand, BuildSessionCommandId,
      BuildSessionRefusal, BuildSessionReply, BuildSessionRequest, BuildSessionResponse, OrdinaryLlvmBuilderWitness, OrdinaryLlvmProjection,
