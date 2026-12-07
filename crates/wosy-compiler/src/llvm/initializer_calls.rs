@@ -1,5 +1,5 @@
 use super::*;
-use crate::scalar::ConcreteCallSelection;
+use crate::scalar::{ConcreteCallSelection, ScalarOutputSequence};
 use wosy_syntax::{ByteSpan, SourceIdentity, SourceSpan};
 
 #[derive(Default)]
