@@ -3037,8 +3037,25 @@ unit(u64, bool) prepare_value = fn(count, choose) {
     *u8 view = &values[0];
     retire_once(view, view, choose);
 };
+unit(*u8, *u8, bool, bool) retire_tree = fn(left, right, first, second) {
+    if (first) {
+        if (second) { core.free(left); } else { core.free(right); };
+    } else {
+        if (second) { core.free(right); } else { core.free(left); };
+    };
+};
+unit(u64, bool, bool) prepare_tree = fn(count, first, second) {
+    u8[count] values;
+    values[0] = 7;
+    *u8 view = &values[0];
+    retire_tree(view, view, first, second);
+};
 prepare_value(2, true);
 prepare_value(2, false);
+prepare_tree(2, true, true);
+prepare_tree(2, true, false);
+prepare_tree(2, false, true);
+prepare_tree(2, false, false);
 %%end"#;
     for (target, target_layout) in [
         ("native64", ScalarTargetLayout::NATIVE64),

@@ -575,11 +575,10 @@ fn proven_peer_pairs(
     }).collect()
 }
 
-// The narrow direct-choice case needs no interprocedural order inference:
-// each arm consists only of one exact checked release. For one shared
-// owner supplied in both slots, exactly one retirement occurs and there
-// is no other use of either formal. Keep this separate from the read-peer
-// fixed point; it must not act as evidence for arbitrary forwarded calls.
+// A tree of exact conditionals with one checked release per leaf needs
+// no interprocedural ordering assumption. When one shared owner occupies
+// both slots, every returning branch retires it once. Keep this proof
+// separate from the fixed point for forwarded read peers.
 fn direct_exclusive_release_pair(
     function: &ScalarFunction,
     body: &FunctionCallSites,
@@ -592,33 +591,48 @@ fn direct_exclusive_release_pair(
             _ => None,
         }
     }
-    if body.call_occurrences.len() != 2 || release_sites.len() != 2 {
+    if release_sites.len() < 2 || body.call_occurrences.len() != release_sites.len() {
         return None;
     }
+
     let structure = &body.structure;
-    let choice = only_evaluation(structure.blocks.get(structure.root.0)?)?;
-    let release_in_arm = |edge| {
-        let OccurrenceNode::Block(block) = *structure.edges.get(&(
-            OccurrenceParent::Expression(choice), edge,
-        ))? else { return None; };
-        let release = only_evaluation(structure.blocks.get(block.0)?)?;
-        let &slot = release_sites.get(&release)?;
+    let mut pending = vec![only_evaluation(structure.blocks.get(structure.root.0)?)?];
+    let mut seen = HashSet::new();
+    let mut actuals: BTreeMap<usize, BTreeSet<OccurrenceOrdinal>> = BTreeMap::new();
+    let mut proved_releases = 0;
+    while let Some(site) = pending.pop() {
+        if !seen.insert(site) { return None; }
+        if let Some(&slot) = release_sites.get(&site) {
+            let OccurrenceNode::Expression(argument) = *structure.edges.get(&(
+                OccurrenceParent::Expression(site), OccurrenceEdge::CallArgument(0),
+            ))? else { return None; };
+            if !actuals.entry(slot).or_default().insert(argument) { return None; }
+            proved_releases += 1;
+            continue;
+        }
+        for edge in [OccurrenceEdge::ThenBranch, OccurrenceEdge::ElseBranch] {
+            let OccurrenceNode::Block(branch) = *structure.edges.get(&(
+                OccurrenceParent::Expression(site), edge,
+            ))? else { return None; };
+            pending.push(only_evaluation(structure.blocks.get(branch.0)?)?);
+        }
+    }
+    if proved_releases != release_sites.len() || actuals.len() != 2 { return None; }
+
+    let PlainNameFacts::Prepared(names) = &body.plain_names else { return None; };
+    for (&slot, arguments) in &actuals {
         let formal = body.boundary.parameters.get(slot)?;
         if !is_shared_scalar(&formal.ty) || formal_has_named_place(body, function, formal) {
             return None;
         }
-        let OccurrenceNode::Expression(argument) = *structure.edges.get(&(
-            OccurrenceParent::Expression(release), OccurrenceEdge::CallArgument(0),
-        ))? else { return None; };
-        let PlainNameFacts::Prepared(names) = &body.plain_names else { return None; };
-        let mut uses = names.iter().filter_map(|(&occurrence, identity)|
-            matches!(identity, PlainNameIdentity::Lexical(binding)
-                if is_root_formal(binding, function, formal.span)).then_some(occurrence));
-        (uses.next() == Some(argument) && uses.next().is_none()).then_some(slot)
-    };
-    let left = release_in_arm(OccurrenceEdge::ThenBranch)?;
-    let right = release_in_arm(OccurrenceEdge::ElseBranch)?;
-    (left != right).then_some((left, right))
+        let uses = names.iter().filter_map(|(&occurrence, identity)| matches!(
+            identity, PlainNameIdentity::Lexical(binding)
+                if is_root_formal(binding, function, formal.span),
+        ).then_some(occurrence)).collect::<BTreeSet<_>>();
+        if uses != *arguments { return None; }
+    }
+    let mut slots = actuals.into_keys();
+    Some((slots.next()?, slots.next()?))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
