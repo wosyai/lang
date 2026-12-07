@@ -3802,7 +3802,7 @@ fn check_integer_mode_operands(
     expected: Option<&ScalarType>,
     mut check: impl FnMut(&ScalarExpression, Option<&ScalarType>) -> ScalarType,
 ) -> (ScalarType, ScalarType) {
-    if let Some(expected) = expected.filter(|ty| is_integer_type(ty)) {
+    if let Some(expected) = expected.filter(|ty| is_integer_type(ty) || is_float_type(ty)) {
         (check(left, Some(expected)), check(right, Some(expected)))
     } else {
         infer_integer_operands(left, right, check)

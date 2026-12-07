@@ -49,7 +49,7 @@ impl ModeHelper {
         format!("{PREFIX}{mode}_{}_{}", self.tag, self.scalar)
     }
 
-    fn std_call(&self) -> String {
+    fn std_call(&self) -> (&'static str, String) {
         use IntegerArithmeticKind::*;
         use IntegerArithmeticMode::*;
         let (name, bound_count) = match (self.kind, self.mode, self.signed) {
@@ -81,8 +81,32 @@ impl ModeHelper {
                 write!(args, ", {max}").expect("string formatting");
             }
         }
-        format!("{name}<{}>({args})", self.scalar)
+        (name, args)
     }
+}
+
+// Specialize the authored scalar signatures and primitive type arguments,
+// not the WOSY policy. Token boundaries keep names and numeric literals intact.
+fn stringify_specialization(output: &mut String, source: &str, from: &str, to: &str, ty: &str) {
+    let mut token = String::new();
+    let flush = |out: &mut String, token: &mut String| {
+        out.push_str(match token.as_str() {
+            "i8" | "u8" => ty,
+            name if name == from => to,
+            _ => token,
+        });
+        token.clear();
+    };
+    for character in source.chars() {
+        if character.is_ascii_alphanumeric() || character == '_' {
+            token.push(character);
+        } else {
+            flush(output, &mut token);
+            output.push(character);
+        }
+    }
+    flush(output, &mut token);
+    output.push('\n');
 }
 
 // Surface arithmetic modes dispatch to std policy compiled from WOSY source.
@@ -95,8 +119,13 @@ pub(super) fn link<'ctx>(
     if !module.get_functions().any(|function| function.count_basic_blocks() == 0 && function.get_name().to_bytes().starts_with(PREFIX.as_bytes())) {
         return Ok(());
     }
-    let mut source = SOURCE.rsplit_once("%%end")
-        .ok_or("bundled integer-mode stdlib has no closing delimiter")?.0.to_owned();
+    let mut source = "%%start
+".to_owned();
+    let bundled = SOURCE.strip_prefix("%%start
+")
+        .and_then(|items| items.strip_suffix("%%end
+"))
+        .ok_or("bundled integer-mode stdlib is missing source delimiters")?;
     let mut used = Vec::new();
     use IntegerArithmeticKind::*;
     use IntegerArithmeticMode::*;
@@ -111,7 +140,14 @@ pub(super) fn link<'ctx>(
                         return Err(format!("reserved arithmetic mode helper collision: {symbol}"));
                     }
                     let scalar = spec.scalar;
-                    writeln!(source, "{scalar}({scalar}, {scalar}) {symbol} = fn(left, right) {{ {} }};", spec.std_call())
+                    let (name, arguments) = spec.std_call();
+                    let template = bundled.split_inclusive("\n};")
+                        .find(|declaration| declaration.lines().find(|line| !line.trim().is_empty())
+                            .is_some_and(|line| line.contains(&format!(" {name} = fn("))))
+                        .ok_or_else(|| format!("integer-mode stdlib has no such policy: {name}"))?;
+                    let implementation = format!("{symbol}_policy");
+                    stringify_specialization(&mut source, template, name, &implementation, scalar);
+                    writeln!(source, "{scalar}({scalar}, {scalar}) {symbol} = fn(left, right) {{ {implementation}({arguments}) }};")
                         .expect("string formatting");
                     used.push(symbol);
                 }
@@ -138,7 +174,7 @@ pub(super) fn link<'ctx>(
     // The bundled source is a library; only the named overloads are used.
     unsafe { main.delete() };
     for function in compiled.get_functions() {
-        if !function.get_name().to_bytes().starts_with(PREFIX.as_bytes()) && function.count_basic_blocks() != 0 {
+        if function.get_name().to_bytes().ends_with(b"_policy") && function.count_basic_blocks() != 0 {
             function.set_linkage(Linkage::Internal);
         }
     }
