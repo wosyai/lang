@@ -13574,7 +13574,10 @@ impl<'a> ExactCallCursor<'a> {
                 ActualCallResult::PartitionedInteger(pieces) => {
                     let axis = caller_axis?;
                     let width = self.roots.axes.len();
-                    let mut retained = self.roots.affine_work;
+                    // The temporary stays live across the partition product.
+                    // Count its copies even when all returned values are
+                    // aliases or singletons and no affine stage ran before.
+                    let mut retained = Some(self.roots.affine_work.unwrap_or_default());
                     let mut output = ScalarOutputRows::Bound(IntegerInputs::default());
                     transfer_unary_return_partitions(&self.block.path.0, axis,
                         self.roots.axes.get(axis)?.1, ty, width.checked_add(1)?,
