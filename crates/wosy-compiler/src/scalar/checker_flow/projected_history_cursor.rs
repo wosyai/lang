@@ -455,10 +455,10 @@ pub(super) fn resume_plain_result_group<'a>(
     group: &'a super::super::reference::CheckerIntegerCallGroup,
     signature: &CheckedCallSignature, roots: &mut IntegerRoots<'a>,
     cursor: &mut IntegerBlockCursor, histories: Option<(&RefCell<CallableHistories<'a>>, Option<usize>)>,
-) -> Option<Option<(super::super::ByteSpan, bool)>> {
+) -> Option<Vec<(super::super::ByteSpan, bool)>> {
     enum Atom { Literal(BigInt), Axis(usize) }
     let result = super::super::checker_project::plain_integer_result_group(callee)?;
-    if callee.boundary.results.len() != group.bindings.len() || group.arguments.as_slice().len() != signature.parameters.len()
+    if callee.boundary.results.len() < group.bindings.len() || group.arguments.as_slice().len() != signature.parameters.len()
     { return None; }
     let destinations = if group.assignment {
         let mut used = std::collections::HashSet::new();
@@ -493,49 +493,62 @@ pub(super) fn resume_plain_result_group<'a>(
             }
             Some(Atom::Literal(value))
         }).collect::<Option<Vec<_>>>()?;
-    let outputs_for = |slots: Vec<_>| slots.into_iter().zip(&group.bindings).map(|((source, actual), (_, ty))| {
-        if actual != ty { return None; }
+    let outputs_for = |slots: &[(super::super::checker_project::PlainResultAtom, &ScalarType)]| slots.iter().zip(&group.bindings).map(|((source, actual), (_, ty))| {
+        if *actual != ty { return None; }
         use super::super::checker_project::PlainResultAtom;
         match source {
-            PlainResultAtom::Formal(index) => match arguments.get(index)? {
+            PlainResultAtom::Formal(index) => match arguments.get(*index)? {
                 Atom::Axis(axis) => Some(Atom::Axis(*axis)),
                 Atom::Literal(value) => Some(Atom::Literal(value.clone())),
             },
-            PlainResultAtom::Literal(value) => Some(Atom::Literal(value)),
+            PlainResultAtom::Literal(value) => Some(Atom::Literal(value.clone())),
         }
     }).collect::<Option<Vec<_>>>();
     let span = caller.occurrences.get(group.call.0)?.span;
     use super::super::checker_project::IntegerResultGroup;
     let mut lanes = Vec::new();
-    match result {
-        IntegerResultGroup::Direct(outputs) => {
-            lanes.push((None, std::mem::take(&mut cursor.path), outputs_for(outputs)?));
-        }
-        IntegerResultGroup::Branch { formal, operator, bound, condition, then_outputs, else_outputs } => {
-            let path = std::mem::take(&mut cursor.path);
-            let (passing, failing) = match arguments.get(formal)? {
-                Atom::Axis(axis) => path.split_axis(*axis, operator, bound)?,
-                Atom::Literal(value) => {
-                    let (yes, _) = IntegerSet::singleton(value).split(operator, bound)?;
-                    if yes.is_empty() { (IntegerInputs::default(), path) }
-                    else { (path, IntegerInputs::default()) }
+    let mut pending = vec![(callee.structure.root, std::mem::take(&mut cursor.path), Vec::new())];
+    while let Some((node, path, prefix)) = pending.pop() {
+        if path.0.is_empty() { continue; }
+        charge_call_work(roots.ordinary_local_work.get_or_insert(0),
+            1usize.saturating_add(path.0.len()).saturating_add(prefix.len()))?;
+        match result.get(&node)? {
+            IntegerResultGroup::Direct(outputs) => {
+                lanes.push((prefix, path, outputs_for(outputs)?));
+            }
+            IntegerResultGroup::Branch { formal, operator, bound, condition, then_block, else_block } => {
+                let (passing, failing) = match arguments.get(*formal)? {
+                    Atom::Axis(axis) => path.split_axis(*axis, operator, bound)?,
+                    Atom::Literal(value) => {
+                        let (yes, _) = IntegerSet::singleton(value).split(operator, bound)?;
+                        if yes.is_empty() { (IntegerInputs::default(), path) }
+                        else { (path, IntegerInputs::default()) }
+                    }
+                };
+                if !failing.0.is_empty() {
+                    let mut steps = prefix.clone();
+                    steps.push((*condition,false));
+                    pending.push((*else_block, failing, steps));
                 }
-            };
-            if !passing.0.is_empty() { lanes.push((Some((condition,true)), passing, outputs_for(then_outputs)?)); }
-            if !failing.0.is_empty() { lanes.push((Some((condition,false)), failing, outputs_for(else_outputs)?)); }
+                if !passing.0.is_empty() {
+                    let mut steps = prefix;
+                    steps.push((*condition,true));
+                    pending.push((*then_block, passing, steps));
+                }
+            }
         }
     }
     let mut trace = histories.map(|(trace, _)| trace.borrow_mut());
     let boundaries = trace.as_ref().map(|trace| (trace.boundary(span, false), trace.boundary(span, true)));
     if histories.is_none() && lanes.len() > 1 { return None; }
-    let selected = lanes.first().and_then(|(branch, _, _)| *branch);
-    for (branch, mut rows, outputs) in lanes {
+    let selected = if histories.is_none() { lanes.first().map(|(steps, _, _)| steps.clone()).unwrap_or_default() } else { Vec::new() };
+    for (steps, mut rows, outputs) in lanes {
         for row in &mut rows.0 {
-            let cost = row.len().saturating_add(outputs.len()).saturating_add(2 + usize::from(branch.is_some()));
+            let cost = row.len().saturating_add(outputs.len()).saturating_add(2usize.saturating_add(steps.len()));
             if let Some((trace, (entered, _))) = trace.as_mut().zip(boundaries.as_ref()) {
                 trace.charge(cost)?;
                 trace.append(row, entered.clone());
-                if let Some((condition, taken)) = branch {
+                for &(condition, taken) in &steps {
                     let step = histories.and_then(|(_, owner)| owner)
                         .map_or(CallableHistoryStep::Branch(condition,taken),
                             |owner| CallableHistoryStep::ProviderBranch(owner,condition,taken));

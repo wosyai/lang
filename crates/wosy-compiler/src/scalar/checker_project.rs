@@ -7560,10 +7560,10 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                                 trace.borrow_mut().append(failure_search::PathStep::Call(site.source_span.clone()))
                                     .ok_or(ProjectCheck::Unsupported)?;
                             }
-                            let branch = frame.cursor.apply_plain_lexical_result_group(body, callee, group, signature)
+                            let branches = frame.cursor.apply_plain_lexical_result_group(body, callee, group, signature)
                                 .ok_or(ProjectCheck::Unsupported)?;
                             if let Some(trace) = &trace {
-                                if let Some((condition, accepted)) = branch {
+                                for (condition, accepted) in branches {
                                     trace.borrow_mut().append(failure_search::PathStep::Branch {
                                         condition: wosy_syntax::SourceSpan::new(owner.source.clone(),condition),
                                         accepted,
@@ -18051,13 +18051,15 @@ pub(super) enum IntegerResultGroup<'a> {
         operator: &'a super::BinaryOperator,
         bound: &'a BigInt,
         condition: ByteSpan,
-        then_outputs: Vec<(PlainResultAtom, &'a ScalarType)>,
-        else_outputs: Vec<(PlainResultAtom, &'a ScalarType)>,
+        then_block: super::reference::BlockOrdinal,
+        else_block: super::reference::BlockOrdinal,
     },
 }
 
 #[cfg(feature = "internal-checker")]
-pub(super) fn plain_integer_result_group(body: &FunctionCallSites) -> Option<IntegerResultGroup<'_>> {
+pub(super) fn plain_integer_result_group(body: &FunctionCallSites) -> Option<
+    HashMap<super::reference::BlockOrdinal, IntegerResultGroup<'_>>
+> {
     if !body.checker_pure_calling_frame() || !body.call_occurrences.is_empty() || !body.callable_escapes.is_empty()
         || body.contextual_formal().is_some() || !body.structure.module_storage_uses.is_empty()
         || body.boundary.results.len() < 2
@@ -18089,25 +18091,35 @@ pub(super) fn plain_integer_result_group(body: &FunctionCallSites) -> Option<Int
             integer_literal_fits_type(value, ty).then(|| (PlainResultAtom::Literal(value.clone()), ty))
         }).collect::<Option<Vec<_>>>()
     };
-    let root = body.structure.blocks.get(body.structure.root.0)?;
-    if body.structure.blocks.len() == 1 {
-        return Some(IntegerResultGroup::Direct(vector(body.structure.root)?));
+    let mut nodes = HashMap::new();
+    let mut pending = vec![body.structure.root];
+    while let Some(at) = pending.pop() {
+        if nodes.contains_key(&at) { return None; }
+        if let Some(outputs) = vector(at) {
+            nodes.insert(at, IntegerResultGroup::Direct(outputs));
+            continue;
+        }
+        let block = body.structure.blocks.get(at.0)?;
+        let [item] = block.items.as_slice() else { return None; };
+        let BlockItemKind::FinalOutput(output) = item.kind else { return None; };
+        if output.output != 0 || block.unsafe_context { return None; }
+        let projected = body.structure.conditional_output_projections.get(&output.expression)?;
+        if !projected.types.iter().eq(body.boundary.results.iter().map(|declared| &declared.ty)) { return None; }
+        let ConditionalRegion::Value { condition, then_block, else_block, resume, .. } =
+            body.conditionals.get(&output.expression)? else { return None; };
+        if resume != &output.expression { return None; }
+        let CheckerPredicate::Integer(predicate) = body.structure.checker_branches.get(condition)? else { return None; };
+        let formal = formals.iter().position(|binding| binding == &predicate.binding)?;
+        if body.boundary.parameters.get(formal)?.ty != predicate.ty { return None; }
+        nodes.insert(at, IntegerResultGroup::Branch {
+            formal, operator: &predicate.operator, bound: &predicate.bound,
+            condition: body.occurrences.get(condition.0)?.span,
+            then_block: *then_block, else_block: *else_block,
+        });
+        pending.push(*else_block);
+        pending.push(*then_block);
     }
-    let [item] = root.items.as_slice() else { return None; };
-    let BlockItemKind::FinalOutput(output) = item.kind else { return None; };
-    if output.output != 0 || root.unsafe_context { return None; }
-    let projected = body.structure.conditional_output_projections.get(&output.expression)?;
-    if !projected.types.iter().eq(body.boundary.results.iter().map(|declared| &declared.ty)) { return None; }
-    let ConditionalRegion::Value { condition, then_block, else_block, .. } =
-        body.conditionals.get(&output.expression)? else { return None; };
-    let CheckerPredicate::Integer(predicate) = body.structure.checker_branches.get(condition)? else { return None; };
-    let formal = formals.iter().position(|binding| binding == &predicate.binding)?;
-    if body.boundary.parameters.get(formal)?.ty != predicate.ty { return None; }
-    Some(IntegerResultGroup::Branch {
-        formal, operator: &predicate.operator, bound: &predicate.bound,
-        condition: body.occurrences.get(condition.0)?.span,
-        then_outputs: vector(*then_block)?, else_outputs: vector(*else_block)?,
-    })
+    Some(nodes)
 }
 
 #[cfg(feature = "internal-checker")]

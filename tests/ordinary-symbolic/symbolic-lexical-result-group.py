@@ -42,6 +42,12 @@ cases = (
     ("(i8, i8)(i8) pair = fn(value) { if (value > 0) { value, 1 } else { 0, value } };",
      "pair(input)", "second <= first",
      "first <= 0", "first"),
+    ("""(i8, i8)(i8) pair = fn(value) {
+    if (value > 0) {
+        if (value > 1) { value, 1 } else { value, 0 }
+    } else { 0, value }
+};""", "pair(input)", "second <= first",
+     "first <= 0", "first"),
 )
 count = 0
 with tempfile.TemporaryDirectory(prefix="dev3-lexical-result-group-") as directory:
@@ -70,7 +76,22 @@ unit(i8) audit = fn(input) {{
     first, second = {call.replace('input', 'first')};
 """)
                 sources.append(via_assignment)
-            for flow, reached in product(sources, (None, 3, 0)):
+            if witness != "third" and "preset" not in provider:
+                # Ordered projection must keep slot zero even though the
+                # second slot exists and may differ in the chosen arm.
+                prefix = source.replace(receivers, "i8 first")
+                prefix = prefix.replace(invariant, "first == first").replace(
+                    report(195, "GROUP", witness), report(195, "GROUP", "first"))
+                sources.append(prefix)
+                sources.append(prefix.replace(f"i8 first = {call};",
+                    f"i8 first = input; first = {call.replace('input', 'first')};"))
+            for flow, reached, qualified in product(sources, (None, 3, 0), (False, True)):
+                if qualified:
+                    (root / "src/groups.w").write_text(f"%%start\n{provider}\n%%end", encoding="utf-8")
+                    flow = flow.replace(provider, 'provider = namespace app "groups.w";').replace(
+                        " = pair(", " = provider.pair(")
+                else:
+                    (root / "src/groups.w").unlink(missing_ok=True)
                 checked_source = flow if reached is None else flow.replace("%%end", f"audit({reached});\n%%end")
                 (root / "src/main.w").write_text(checked_source, encoding="utf-8")
                 for scope in ((), ("--declared-package",), ("--main-flow-only",)):
@@ -86,7 +107,7 @@ unit(i8) audit = fn(input) {{
                         else:
                             expected = (195, b"", b"GROUP", {"sample.json": positive if reached is None else exact})
                         assert (proc.returncode, proc.stdout, proc.stderr, files) == expected, (
-                            target, call, reached, scope, quota, proc, files
+                            target, call, reached, qualified, scope, quota, proc, files
                         )
                         for p in output.glob("*.json"):
                             p.unlink()

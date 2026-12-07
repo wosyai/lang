@@ -13684,7 +13684,7 @@ impl<'a> ExactCallCursor<'a> {
     pub(super) fn apply_plain_lexical_result_group(
         &mut self, caller: &'a FunctionCallSites, callee: &FunctionCallSites,
         group: &'a super::reference::CheckerIntegerCallGroup, signature: &CheckedCallSignature,
-    ) -> Option<Option<(super::ByteSpan,bool)>> {
+    ) -> Option<Vec<(super::ByteSpan,bool)>> {
         projected_history_cursor::resume_plain_result_group(
             caller, callee, group, signature, &mut self.roots, &mut self.block, None,
         )

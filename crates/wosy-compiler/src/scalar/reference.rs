@@ -11122,7 +11122,7 @@ impl StructuralWalker<'_, '_> {
         if let (BindingInitialization::Outputs(outputs), WalkMode::Callable(callable),
                 ScalarExpression::Call { arguments, .. }) = (&initialization, &self.mode, &binding.value)
         {
-            if self.occurrence_typing.checker_directives_enabled() && binding.receivers.len() >= 2
+            if self.occurrence_typing.checker_directives_enabled() && !binding.receivers.is_empty()
                 && outputs.secondary.len() + 1 == binding.receivers.len()
                 && outputs.secondary.iter().enumerate().all(|(slot, origin)|
                     matches!(origin, BindingOutput::ProjectPrimary { output } if *output == slot + 1))
@@ -11131,7 +11131,9 @@ impl StructuralWalker<'_, '_> {
             {
                 if let Some(signature) = self.checked_call_signatures.get(&outputs.primary)
                     .filter(|signature| self.structure.checker_direct_targets.contains_key(&outputs.primary)
-                        && signature.outputs.outputs.iter().map(|slot| &slot.ty)
+                        && signature.outputs.outputs.len() > 1
+                        && signature.outputs.outputs.len() >= binding.receivers.len()
+                        && signature.outputs.outputs.iter().take(binding.receivers.len()).map(|slot| &slot.ty)
                             .eq(binding.receivers.iter().map(|r| &r.ty)))
                 {
                     if let Some(arguments) = self.checker_integer_call_argument_sites(arguments, outputs.primary, signature) {
@@ -11814,7 +11816,8 @@ impl StructuralWalker<'_, '_> {
                         let call = evaluation.expression;
                         let signature = self.checked_call_signatures.get(&call)?;
                         if !self.structure.checker_direct_targets.contains_key(&call)
-                            || slots.len() <= 1 || signature.outputs.outputs.len() != slots.len()
+                            || slots.is_empty() || signature.outputs.outputs.len() <= 1
+                            || signature.outputs.outputs.len() < slots.len() || projections.len() + 1 != slots.len()
                             || !projections.iter().enumerate().all(|(i, slot): (_, &AssignmentProjection)|
                                 slot.output == i + 1 && slot.producer == *evaluation)
                         { return None; }
