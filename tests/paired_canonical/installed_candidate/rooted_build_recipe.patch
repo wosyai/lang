@@ -3436,10 +3436,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..00c9a6e
+index 0000000..fd2e009
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1042 @@
+@@ -0,0 +1,1055 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -4462,6 +4462,19 @@ index 0000000..00c9a6e
 +                member.verify_committed_builder_output().unwrap();
 +            }
 +            let before = fs::read(store.join("current-artifact-roster.json")).unwrap();
++            // Restarting a reader must not silently accept a partial roster.
++            // Hide the secondary manifest in this disposable fixture only,
++            // then restore it before exercising a separate Build refusal.
++            let (_, secondary) = wosy_project::StagedArtifactRoster::open_variant(
++                &store, "app", "dev", "secondary", &names).unwrap().unwrap();
++            let manifest = secondary.manifest_path();
++            let unavailable = manifest.with_extension("withheld-for-test");
++            fs::rename(manifest, &unavailable).unwrap();
++            assert!(wosy_project::StagedArtifactRoster::open_variant(
++                &store, "app", "dev", "main", &names).is_err());
++            fs::rename(unavailable, manifest).unwrap();
++            assert!(wosy_project::StagedArtifactRoster::open_variant(
++                &store, "app", "dev", "main", &names).unwrap().is_some());
 +            let invalid_builder = fixture_manifest
 +                .replace("[runners.never]", "[builders.reject]\ncommand = [\"/bin/false\"]\nargs = []\ntoolchain_identity = \"reject-only-fixture\"\n[runners.never]");
 +            let secondary = invalid_builder.rfind("builder = \"never\"").unwrap();
