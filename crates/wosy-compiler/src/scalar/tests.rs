@@ -11210,6 +11210,7 @@ u8(Data) read = fn(sample) {
         let err = crate::prepare_scalar_project(vec![(declarations, Vec::new())], vec![source.clone()],
             crate::ScalarPreparationInputs { target_layout }).err()
             .expect("equal arm types cannot be coerced to an incompatible receiver type");
-        assert!(err.diagnostics.iter().any(|item| item.code == "B0006"), "{:?}", err.diagnostics);
+        assert!(err.diagnostics.iter().any(|item| item.code == "B0003"
+            && item.message == "expression type does not match expected type"), "{:?}", err.diagnostics);
     }
 }
