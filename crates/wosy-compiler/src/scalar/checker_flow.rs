@@ -11246,7 +11246,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 {
                     static FALSE:std::sync::LazyLock<BigInt>=std::sync::LazyLock::new(||0.into());
                     static TRUE:std::sync::LazyLock<BigInt>=std::sync::LazyLock::new(||1.into());
-                    let (no,yes)=if let Some(predicate)=structure.checker_simple_bool_outputs.get(&slot.expression) {
+                    let (no,yes)=if let Some(predicate)=structure.checker_simple_bool_values.get(&slot.expression) {
                         let (yes,no,_)=std::mem::take(&mut path).split(roots,predicate)?;
                         (no,yes)
                     }else{
@@ -11269,7 +11269,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     && ty == &ScalarType::Bool && path.0.len() == 1
                     && (structure.checker_ordinary_booleans.contains_key(&slot.expression)
                         || structure.checker_ordinary_integer_comparisons.contains_key(&slot.expression)
-                        || structure.checker_simple_bool_outputs.contains_key(&slot.expression))
+                        || structure.checker_simple_bool_values.contains_key(&slot.expression))
                     && plain_typed_return(calls, &slot, ty, roots).is_none()
                 {
                     // Evaluate the original typed terminal expression on the
@@ -11277,7 +11277,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     // cannot be represented as a concrete return.
                     static FALSE: std::sync::LazyLock<BigInt> = std::sync::LazyLock::new(|| BigInt::from(0u8));
                     static TRUE: std::sync::LazyLock<BigInt> = std::sync::LazyLock::new(|| BigInt::from(1u8));
-                    let (no, yes) = if let Some(predicate) = structure.checker_simple_bool_outputs.get(&slot.expression) {
+                    let (no, yes) = if let Some(predicate) = structure.checker_simple_bool_values.get(&slot.expression) {
                         let (yes, no, _) = std::mem::take(&mut path).split(roots, predicate)?;
                         (no, yes)
                     } else {
@@ -15098,6 +15098,17 @@ fn exact_returning_local_write_value(
     }
     if let Some(value) = scalar_call_literal(structure, selected, ty, true) {
         return Some(Rc::new(IntegerSet::singleton(value)));
+    }
+    if *ty == ScalarType::Bool {
+        if let Some(CheckerPredicate::Integer(predicate)) = structure.checker_simple_bool_values.get(&selected) {
+            plain_conditional_integer_operands(structure, selected)?;
+            let (axis, input_ty) = roots.lookup(&predicate.binding)?;
+            if input_ty != &predicate.ty { return None; }
+            charge_call_work(roots.ordinary_local_work.get_or_insert(0), 1)?;
+            let left = row.get(axis)?.singleton_value()?;
+            let accepted = IntegerRelation::from_operator(&predicate.operator)?.accepts(left.cmp(&predicate.bound));
+            return Some(Rc::new(IntegerSet::singleton(&BigInt::from(u8::from(accepted)))));
+        }
     }
     let operation = if selected == rhs {
         structure.checker_integer_write_operations.get(&selected)

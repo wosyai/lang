@@ -102,6 +102,10 @@ conditional_computed_write = computed_write.replace(
     "current + entry", "if (entry > 0) { current + entry } else { current - entry }",
 )
 conditional_negative_write = conditional_computed_write.replace("forward(7)", "forward(-7)")
+computed_boolean_write = boolean.replace("bool choosing = false;\n        ", "").replace(
+    "flag = if (choosing) { true } else { false };", "flag = entry < 0;",
+).replace("RETURNED-ELSE", "AFTER-COMPARISON")
+computed_boolean_negative_write = computed_boolean_write.replace("revise(7)", "revise(-7)").replace("saved != 7", "saved != 9")
 cases = (
     ("unreached-effect", conditional,
         (196, b"PRIOR", {}), (196, b"PRIORUNCHANGED-OLDRETURNED-SELECTED",
@@ -123,6 +127,8 @@ cases = (
         (188, b"REVISED", computed_write_files), (188, b"REVISEDAFTER-WRITE", computed_write_files)),
     ("nested-local-write", nested,
         (188, b"REVISED", nested_files), (188, b"REVISEDAFTER-WRITE", nested_files)),
+    ("computed-boolean-positive", computed_boolean_write, (199,b"AFTER-COMPARISON",{}), (199,b"AFTER-COMPARISON",{})),
+    ("computed-boolean-negative", computed_boolean_negative_write, (199,b"AFTER-COMPARISON",{}), (199,b"AFTER-COMPARISON",{})),
     ("boolean-chooses-return", boolean, (199,b"RETURNED-ELSE",{}), (199,b"RETURNED-ELSE",{})),
     ("proves-lexical-alias-and-return", no_failed_require, (0,b"",{}), (0,b"",{})),
 )
