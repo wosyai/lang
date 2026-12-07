@@ -9785,6 +9785,20 @@ pub(super) fn exact_startup_ordinary_atom(structure: &OccurrenceStructure, site:
         || (condition.is_none() && structure.checker_ordinary_integer_comparisons.contains_key(&site))
 }
 
+/// A scoped contextual read is valid only after the cursor has reached
+/// its declaring activation; unlike lexical atoms it requires that capability.
+#[cfg(feature = "internal-checker")]
+pub(super) fn exact_startup_contextual_boolean_atom(
+    structure: &OccurrenceStructure, site: OccurrenceOrdinal,
+) -> bool {
+    use super::reference::CheckerOrdinaryBoolean as Boolean;
+    let mut condition = structure.checker_ordinary_booleans.get(&site);
+    while let Some(Boolean::Not(operand)) = condition {
+        condition = Some(operand.as_ref());
+    }
+    matches!(condition, Some(Boolean::ContextualBinding(_)))
+}
+
 #[cfg(feature = "internal-checker")]
 pub(super) fn call_free_history_boolean(condition: &super::reference::CheckerOrdinaryBoolean) -> bool {
     call_free_history_boolean_with_difference(condition, false)
@@ -10424,7 +10438,9 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         let ordinary = roots.ordinary_comparison_work.is_some()
                             && trace.borrow().admits_typed_ordinary_startup()
                             && (exact_row || (directive.operation == CheckerOperation::Require && roots.linked_access_body))
-                            && exact_startup_ordinary_atom(structure, expression);
+                            && (exact_startup_ordinary_atom(structure, expression)
+                                || (roots.allow_exact_contextual_bool && exact_row
+                                    && exact_startup_contextual_boolean_atom(structure, expression)));
                         let exact_bare_call = trace.borrow().admits_typed_ordinary_startup()
                             && structure.checker_ordinary_directive_calls.contains_key(&expression)
                             && evaluated_guard.1.as_ref().is_some_and(|before|
