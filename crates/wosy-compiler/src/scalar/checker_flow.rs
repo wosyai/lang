@@ -5847,15 +5847,8 @@ enum AxisProofValue<'a> {
     Affine(&'a IntegerAffineTransform),
 }
 
-/// Solve equality on the same typed entry axis. The returned pair contains
+/// Solve a comparison on one typed entry axis. The returned pair contains
 /// actual violating entries and the observed result at their first point.
-#[cfg(feature = "internal-checker")]
-fn rejected_entry_relationship(
-    input: &Rc<IntegerSet>, actual: AxisProofValue<'_>, expected: &IntegerAffineTransform, work: &mut usize,
-) -> Option<Option<(Rc<IntegerSet>, BigInt)>> {
-    rejected_entry_relation(input, actual, IntegerRelation::from_operator(&BinaryOperator::Equal)?, expected, work)
-}
-
 #[cfg(feature = "internal-checker")]
 fn rejected_entry_relation(
     input: &Rc<IntegerSet>, actual: AxisProofValue<'_>, asserted: IntegerRelation,
