@@ -158,7 +158,7 @@ index 0000000..035cfc9
 +    }
 +}
 diff --git a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
-index 8d3e53e..b09be2e 100644
+index 8d3e53e..37c6bdc 100644
 --- a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
 +++ b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
 @@ -12,15 +12,24 @@ pub struct ExecutedOrdinaryGeneration {
@@ -188,7 +188,7 @@ index 8d3e53e..b09be2e 100644
              return Err("ordinary builder observation must come from this execution".into());
          }
          if Path::new(&source.selection().project) != project {
-@@ -67,8 +76,35 @@ impl ExecutedOrdinaryGeneration {
+@@ -67,8 +76,40 @@ impl ExecutedOrdinaryGeneration {
                  return Err("verified compiler partition did not match the staged bytes".into());
              }
          }
@@ -208,6 +208,7 @@ index 8d3e53e..b09be2e 100644
 +        project: &Path, stage: StagedArtifactGeneration, inputs: PendingBuilderInputs,
 +        profile: &str, source: AcknowledgedSourceGeneration, name: &str,
 +        roster: &crate::declared_artifact_delivery::VerifiedDeclaredArtifacts,
++        direct_builder_entry: Option<super::ObservedDirectBuilder>,
 +    ) -> Result<Self, String> {
 +        let input = roster.variants().get(name).ok_or("declared compiler variant is absent")?;
 +        let identity = &inputs.manifest.identity;
@@ -216,7 +217,11 @@ index 8d3e53e..b09be2e 100644
 +            return Err("literal builder input is not the verified artifact variant".into());
 +        }
 +        let verified = VerifiedCompilerPartition::from_declared_roster(roster, &source, profile, name)?;
-+        let direct_builder_entry = super::ObservedDirectBuilder::observe(project, &inputs.builder);
++        if direct_builder_entry.is_some()
++            && super::ObservedDirectBuilder::observe(project, &inputs.builder) != direct_builder_entry
++        {
++            return Err(format!("builder entry changed before executing declared variant {name:?}"));
++        }
 +        Self::execute_observing_entry(project, stage, inputs, Some(&input.llvm), profile, source, &verified, direct_builder_entry)
 +    }
 +
@@ -225,7 +230,7 @@ index 8d3e53e..b09be2e 100644
      }
 
      pub fn builder_elapsed(&self) -> Duration { self.builder_elapsed }
-@@ -151,6 +187,22 @@ impl VerifiedCompilerPartition {
+@@ -151,6 +192,22 @@ impl VerifiedCompilerPartition {
          Self { source, profile: profile.to_owned(), digest, key, retained: None }
      }
 
@@ -4233,10 +4238,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..db1b314
+index 0000000..33beb83
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1194 @@
+@@ -0,0 +1,1197 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -5406,6 +5411,9 @@ index 0000000..db1b314
 +                let (result, stale_generation) = qualify(&mut state, live_before.root);
 +                let error = result.unwrap_err();
 +                assert!(error.contains("builder entry changed"), "{error}");
++                assert_eq!(fs::read_to_string(&builder).unwrap().lines()
++                    .filter(|line| line.trim() == "# entry changed").count(), 1,
++                    "a later sibling must not invoke the entry edited by its predecessor");
 +                assert!(!stale_generation.exists());
 +                assert_eq!(fs::read(store.join("current-artifact-roster.json")).unwrap(), before);
 +
@@ -7042,7 +7050,7 @@ index 17d97ab..2426405 100644
      }
  }
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..a4f203e 100644
+index df9c9fd..ddeb663 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
 @@ -1,4 +1,4 @@
@@ -7255,7 +7263,7 @@ index df9c9fd..a4f203e 100644
              eprintln!("incremental Build reused acknowledged authored CST for {restored} files in {target}");
          }
          Ok(partition)
-@@ -157,6 +222,156 @@ pub(super) fn build(
+@@ -157,6 +222,170 @@ pub(super) fn build(
      Ok(())
  }
 
@@ -7390,6 +7398,20 @@ index df9c9fd..a4f203e 100644
 +        return Err("declared output cannot be reached through an alias".into());
 +    }
 +    require_private_directory(generation_dir)?;
++    // Observe the complete named cut before running any builder. A sibling
++    // cannot rewrite a selected direct entry and have the new bytes become
++    // that variant's initial observation merely because it runs later.
++    let config = ProjectConfiguration::load(root).map_err(|e| e.to_string())?;
++    let mut entries = BTreeMap::new();
++    for (name, issued) in &plan.builders {
++        let selected = plan.compiler.observed_no_comptime_named_inputs(name, &plan.source, &config, issued)
++            .map_err(|error| format!("named builder {name:?} differs from its compiler selection: {error}"))?;
++        let entry = match selected {
++            Some(input) => input.direct_builder,
++            None => wosy_cli::artifact_inputs::ObservedDirectBuilder::observe(root, &issued.builder),
++        };
++        entries.insert(name.as_str(), entry);
++    }
 +    let mut outputs = BTreeMap::new();
 +    for (name, issued) in &plan.builders {
 +        let mut builder = PendingBuilderInputs { manifest: issued.manifest.clone(), builder: issued.builder.clone() };
@@ -7402,7 +7424,7 @@ index df9c9fd..a4f203e 100644
 +        let stage = StagedArtifactGeneration::create(&destination).map_err(|e| e.to_string())?;
 +        builder.manifest.executable = stage.output_dir().join("main");
 +        let executed = ExecutedOrdinaryGeneration::execute_declared_variant(
-+            root, stage, builder, profile, plan.source.clone(), name, &plan.compiler,
++            root, stage, builder, profile, plan.source.clone(), name, &plan.compiler, entries[name.as_str()],
 +        )?;
 +        outputs.insert(name.clone(), executed);
 +    }
@@ -7412,7 +7434,7 @@ index df9c9fd..a4f203e 100644
  struct SelectedOrdinarySource {
      state: SqliteSourceState,
      acknowledged: AcknowledgedSourceGeneration,
-@@ -382,7 +597,7 @@ fn publish_generation(
+@@ -382,7 +611,7 @@ fn publish_generation(
          return if warm && !selected_comptime { Ok(false) }
              else { Err("workspace changed before incremental build".into()) };
      }
@@ -7421,7 +7443,7 @@ index df9c9fd..a4f203e 100644
          eprintln!("incremental build reused compiler LLVM for {}", selected.acknowledged.selection().root.hex());
      }
      let verified = if selected_comptime {
-@@ -399,7 +614,7 @@ fn publish_generation(
+@@ -399,7 +628,7 @@ fn publish_generation(
      {
          return Err("workspace changed during incremental build".into());
      }
@@ -7430,7 +7452,7 @@ index df9c9fd..a4f203e 100644
          eprintln!("incremental build {} compiler LLVM after {} current comptime (LLVM {} us; evaluator tools {} us; final builder {} us)",
              if partition.reused() { "reused" } else { "compiled" },
              if partition.evaluator_reused() { "reusing" } else { "executing" }, partition.llvm_elapsed().as_micros(),
-@@ -456,9 +671,11 @@ fn selected_source(
+@@ -456,9 +685,11 @@ fn selected_source(
              store.close().await?;
              cut = observed?;
          }
