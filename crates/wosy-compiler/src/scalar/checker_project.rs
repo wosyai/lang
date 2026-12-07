@@ -16151,6 +16151,8 @@ fn plan_closed_authored_roots(
                 && (pure_exact_unit_graph(project,calls,(module,item)).is_some()
                     || closed_actual_unit_with_scalar_history_frame(body)
                     || closed_startup_bool_chain_frame(body, &source.source)
+                    || (!owner.may_enter_independently((module, item))
+                        && closed_startup_scalar_history(body))
                     || observed_float_unit_graph(project, calls, (module,item)).is_some());
             if retain_for_actual_order {
                 // Retain exact Unit history roots in declared order even when
