@@ -321,6 +321,28 @@ fn capture_imported_rectangle<'a>(
     runtime: SymbolicProofRuntime<'a>, work: &mut usize,
 ) -> Result<ActualCallResult, ProjectCheck> {
     use super::super::checker_flow::{covers_all_named_pair_inputs, covers_all_partitioned_call_inputs};
+    use super::super::checker_flow::ProductComposition;
+    // A closed selection between typed input values can be partitioned
+    // exactly without projecting a comparison of distinct arguments onto
+    // independent intervals. Reuse the same output evaluator as callers.
+    if supplied.len() >= 2 && is_integer_type(result) && body.call_occurrences.is_empty()
+        && body.checker_pure_calling_frame() && body.structure.checker_directives.is_empty()
+        && body.structure.module_storage_uses.is_empty() && body.callable_escapes.is_empty()
+        && body.contextual_formal().is_none()
+    {
+        let block = body.structure.blocks.get(body.structure.root.0).ok_or(ProjectCheck::Unsupported)?;
+        if let [BlockItem { kind: BlockItemKind::FinalOutput(tail), .. }] = block.items.as_slice() {
+            if body.conditionals.contains_key(&tail.expression) && ProductComposition::supports_output(body, *tail) {
+                let formals = body.boundary.checker_parameter_bindings.as_deref().ok_or(ProjectCheck::Unsupported)?;
+                if formals.len() != supplied.len() { return Err(ProjectCheck::Unsupported); }
+                let slots = formals.iter().zip(0..supplied.len()).collect();
+                let receipt = ProductComposition::new(supplied.to_vec()).finish_output(body, *tail, &slots, work)
+                    .ok_or(ProjectCheck::Unsupported)?;
+                if receipt.covers(supplied, work) != Some(true) { return Err(ProjectCheck::Unsupported); }
+                return Ok(ActualCallResult::Product(receipt));
+            }
+        }
+    }
     let (cursor,pair) = match supplied {
         [_,..] if *result==ScalarType::Bool || body.boundary.parameters.iter().any(|p|p.ty==ScalarType::Bool) =>
             (ExactCallCursor::independent_product(body,supplied,result).ok_or(ProjectCheck::Unsupported)?,None),
@@ -909,7 +931,8 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                             IntegerIntersection::Empty => *restricted = IntegerSet::default(),
                         }
                     }
-                    if repeated {
+                    let projected_repeat = repeated && matches!(actual, ActualCallResult::PartitionedInteger(_));
+                    if projected_repeat {
                         let mut common = domain.first().ok_or(ProjectCheck::Unsupported)?.clone();
                         for relation in &domain[1..] {
                             match common.intersection(relation) {
@@ -947,7 +970,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                                 .ok_or(ProjectCheck::Unsupported)?;
                             let args = arguments.iter().map(|arg|map_import_argument(body,&slots,arg))
                                 .collect::<Option<Vec<_>>>().ok_or(ProjectCheck::Unsupported)?;
-                            let guards = if repeated { Cow::Owned(vec![domain[0].clone(); args.len()]) }
+                            let guards = if projected_repeat { Cow::Owned(vec![domain[0].clone(); args.len()]) }
                                 else { Cow::Borrowed(domain.as_slice()) };
                             let Some(reached_failure) = plan.verify_reached(&actual, &args, provider_body, &guards, goal, &mut self.qualified.work)
                                 .ok_or(ProjectCheck::Unsupported)? else { continue; };

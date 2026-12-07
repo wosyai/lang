@@ -7793,3 +7793,47 @@ fn imported_boolean_proofs_retain_the_exact_joint_input_region() {
         }
     }
 }
+
+#[test]
+fn composed_maximum_keeps_the_constraints_of_each_imported_return() {
+    let provider = r#"%%start
+        i16(i16,bool,i16) bigger = fn(a,enabled,b) {
+            if (enabled && a > b) { a } else { b }
+        };
+        proof provider_max for bigger(a,enabled,b) -> (out)
+            where (enabled) ensures (out >= core.old(a)) {}
+    %%end"#;
+    let caller = r#"%%start
+        depmod = namespace dep "main.w";
+        i16(i16,bool,i16,i16) result = fn(x,gate,y,z) {
+            i16 first = depmod.bigger(x,gate,y);
+            i16 second = depmod.bigger(first,gate,z);
+            second
+        };
+        proof caller_max for result(x,gate,y,z) -> (out)
+            where (gate) ensures (out >= core.old(x)) {}
+    %%end"#;
+    for layout in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("dep",layout,"dev","",provider);
+        project.package("",layout,"dev","[dependencies.dep]\npath=\"dep\"",caller);
+        for flags in [&["--declared-package"][..], &["--declared-package", "--all-errors"]] {
+            for (source, lib, blame) in [
+                (caller.to_owned(), provider.to_owned(), None),
+                (caller.replace("out >=", "out >"), provider.to_owned(), Some("caller_max")),
+                (caller.to_owned(), provider.replace("out >=", "out >"), Some("provider_max")),
+            ] {
+                fs::write(project.0.join("src/main.w"), source).unwrap();
+                fs::write(project.0.join("dep/src/main.w"), lib).unwrap();
+                let result = project.run(flags);
+                if let Some(blame) = blame {
+                    let message = String::from_utf8_lossy(&result.stderr);
+                    assert_eq!(result.status.code(), Some(1), "{result:?}");
+                    assert!(message.contains(blame) && message.contains("proof obligation failed"), "{message}");
+                } else {
+                    assert_terminal(&result,0,b"",b"");
+                }
+            }
+        }
+    }
+}

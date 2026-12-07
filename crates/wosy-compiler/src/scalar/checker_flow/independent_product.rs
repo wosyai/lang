@@ -75,7 +75,9 @@ impl ProductReceipt {
         Some(Self { pieces, entry })
     }
     pub(in super::super) fn covers(&self, inputs: &[Rc<IntegerSet>], work: &mut usize) -> Option<bool> {
-        if self.pieces.iter().any(|p| !p.cuts.is_empty()) { return None; }
+        if self.pieces.iter().any(|p| !p.cuts.is_empty()) {
+            return covers_cut_product(inputs, &self.pieces, work);
+        }
         charge_call_work(work, inputs.len().saturating_mul(self.pieces.len()))?;
         covers_independent_integer_product(inputs, self.pieces.iter().map(|p| p.inputs.as_slice()), work)
     }
@@ -219,6 +221,100 @@ impl ProductReceipt {
         if used {*affine=Some(*work);}
         Some(IntegerInputs(out))
     }
+}
+
+/// Subtract every exact return piece from the entry domain. Subtracting
+/// a conjunction produces disjoint residuals, one per first failed atom:
+/// first the Cartesian intervals, then the ordered difference constraints.
+fn covers_cut_product(
+    entry: &[Rc<IntegerSet>], pieces: &[ProductPiece], work: &mut usize,
+) -> Option<bool> {
+    let mut missing = vec![(entry.to_vec(), Vec::new())];
+    for piece in pieces {
+        if entry.len() != piece.inputs.len() { return None; }
+        let mut next = Vec::new();
+        for (mut cells, mut cuts) in missing {
+            let mut visit = true;
+            for (axis, desired) in piece.inputs.iter().enumerate() {
+                charge_call_work(work, cells[axis].interval_count().saturating_add(desired.interval_count()))?;
+                let common = match cells[axis].intersection(desired) {
+                    IntegerIntersection::Empty => { next.push((cells.clone(), cuts.clone())); visit = false; break; }
+                    IntegerIntersection::Unchanged => continue,
+                    IntegerIntersection::Changed(common) => common,
+                };
+                let (lo, hi) = cells[axis].extremes()?;
+                let mut gaps = Vec::new();
+                let mut start = lo.clone();
+                for (left, right) in common.intervals() {
+                    if &start < left { gaps.push(IntegerSet::closed_interval(start, left - 1u8)?); }
+                    start = right + 1u8;
+                }
+                if &start <= hi { gaps.push(IntegerSet::closed_interval(start, hi.clone())?); }
+                let remainder = IntegerSet::union(gaps.iter());
+                if let IntegerIntersection::Changed(remaining) = cells[axis].intersection(&remainder) {
+                    let mut outside = cells.clone();
+                    outside[axis] = Rc::new(remaining);
+                    if difference::feasible_point(&outside, &cuts, work)?.is_some() {
+                        next.push((outside, cuts.clone()));
+                    }
+                }
+                cells[axis] = Rc::new(common);
+            }
+            if !visit { continue; }
+            for cut in &piece.cuts {
+                let mut residual = cuts.clone();
+                residual.push(difference::DifferenceCut {
+                    from: cut.to, to: cut.from, limit: -&cut.limit - 1u8,
+                    from_positive: cut.to_positive, to_positive: cut.from_positive,
+                });
+                if difference::feasible_point(&cells, &residual, work)?.is_some() {
+                    next.push((cells.clone(), residual));
+                }
+                cuts.push(cut.clone());
+                if difference::feasible_point(&cells, &cuts, work)?.is_none() { break; }
+            }
+        }
+        missing = next;
+        if missing.is_empty() { return Some(true); }
+    }
+    Some(missing.is_empty())
+}
+
+/// Substitute each callee coordinate with its exact caller expression.
+/// Aliased operands pull back to one coordinate; literal arguments are
+/// intersected directly. Other coordinates retain their signed cut.
+fn add_callee_constraints(
+    domains: &mut Vec<Rc<IntegerSet>>, cuts: &mut Vec<difference::DifferenceCut>,
+    values: &[IntegerPairPartitionOutput], callee: &[difference::DifferenceCut], work: &mut usize,
+) -> Option<bool> {
+    let le = IntegerRelation::from_operator(&BinaryOperator::LessEqual)?;
+    for cut in callee {
+        let left = transform_expression(values.get(cut.to)?, &IntegerAffineTransform::unit(!cut.to_positive, BigInt::default()))?;
+        let right = transform_expression(values.get(cut.from)?, &IntegerAffineTransform::unit(!cut.from_positive, cut.limit.clone()))?;
+        if matches!((expression_axis(&left), expression_axis(&right)), (Some(a), Some(b)) if a != b) {
+            cuts.extend(difference_alternatives(&left, le, &right)?.into_iter().next()?);
+            continue;
+        }
+        let refined = match (expression_axis(&left),expression_axis(&right)) {
+            (None,None) => {
+                if evaluate_at(&left,&[])? > evaluate_at(&right,&[])? { return Some(false); }
+                continue;
+            }
+            (Some(_),None) => select_literal(domains.clone(),&left, le, &evaluate_at(&right,&[])?,work)?,
+            (None,Some(_)) => select_literal(domains.clone(),&right, le.reversed(), &evaluate_at(&left,&[])?,work)?,
+            (Some(a),Some(_)) => {
+                let identity = IntegerAffineTransform::unit(false,BigInt::default());
+                let expected = match &right {IntegerPairPartitionOutput::InputAffine(_, t)=>t.as_ref(), _=>&identity};
+                let actual = match &left {IntegerPairPartitionOutput::InputAffine(_, t)=>AxisProofValue::Affine(t), _=>AxisProofValue::Identity};
+                let Some((kept,_))=rejected_entry_relation(domains.get(a)?,actual,le.complement(),expected,work)? else {return Some(false);};
+                domains[a]=kept;
+                continue;
+            }
+        };
+        let Some(refined) = refined.into_iter().next() else {return Some(false);};
+        *domains=refined;
+    }
+    Some(cuts.is_empty() || difference::feasible_point(domains,cuts,work)?.is_some())
 }
 
 /// All intermediate result expressions refer to the unchanged caller entry
@@ -376,7 +472,7 @@ impl ProductComposition {
     }
     pub(in super::super) fn invoke(&mut self, call: &ActualCallResult, args: &[ArgumentSource<'_>], work: &mut usize) -> Option<()> {
         let mut next=Vec::new();
-        let mut visit=|inputs:&[Rc<IntegerSet>], output:&IntegerPairPartitionOutput| -> Option<()> {
+        let mut visit=|inputs:&[Rc<IntegerSet>], output:&IntegerPairPartitionOutput, callee_cuts:&[difference::DifferenceCut]| -> Option<()> {
             if inputs.len()!=args.len() {return None;}
             'lanes: for (before, bindings,cuts) in &self.lanes {
                 let mut domains=before.clone();
@@ -392,26 +488,29 @@ impl ProductComposition {
                     IntegerPairPartitionOutput::InputAffine(i,t) =>
                         transform_expression(&source(args.get(*i)?)?, t)?,
                 };
-                if !cuts.is_empty() && difference::feasible_point(&domains,cuts,work)?.is_none(){continue;}
+                let mut cuts=cuts.clone();
+                if !callee_cuts.is_empty() {
+                    let values=args.iter().map(source).collect::<Option<Vec<_>>>()?;
+                    if !add_callee_constraints(&mut domains,&mut cuts,&values,callee_cuts,work)? {continue;}
+                } else if !cuts.is_empty() && difference::feasible_point(&domains,&cuts,work)?.is_none(){continue;}
                 let mut outputs=bindings.clone();outputs.push(out);
-                next.push((domains,outputs,cuts.clone()));
+                next.push((domains,outputs,cuts));
             }
             Some(())
         };
         match call {
             ActualCallResult::Product(product) => for p in &product.pieces {
-                if !p.cuts.is_empty(){return None;}
-                visit(&p.inputs,&p.output)?;
+                visit(&p.inputs,&p.output,&p.cuts)?;
             },
             ActualCallResult::PartitionedIntegerPair(pair) if pair.caller_axes == [0,1] =>
-                for p in &pair.pieces {if p.anchor!=0{return None;} visit(&p.inputs,&p.output)?;},
+                for p in &pair.pieces {if p.anchor!=0{return None;} visit(&p.inputs,&p.output,&[])?;},
             ActualCallResult::PartitionedInteger(pieces) => for p in pieces {
                 let output=match &p.output {
                     IntegerPartitionOutput::Singleton(v)=>IntegerPairPartitionOutput::Singleton(Rc::clone(v)),
                     IntegerPartitionOutput::InputAlias=>IntegerPairPartitionOutput::InputAlias(0),
                     IntegerPartitionOutput::InputAffine(t)=>IntegerPairPartitionOutput::InputAffine(0,Rc::clone(t)),
                 };
-                visit(std::slice::from_ref(&p.input),&output)?;
+                visit(std::slice::from_ref(&p.input),&output,&[])?;
             }
             _=>return None,
         }
@@ -445,7 +544,7 @@ impl ProductComposition {
         &self, call: &ActualCallResult, args: &[ArgumentSource<'_>], provider: &'a FunctionCallSites,
         guard: &[IntegerSet], goal: PartitionedProofGoal<'_>, work: &mut usize,
     ) -> Option<Option<SymbolicLiteralFailure<'a>>> {
-        let mut visit = |span, inputs: &[Rc<IntegerSet>], result: &IntegerPairPartitionOutput| {
+        let mut visit = |span, inputs: &[Rc<IntegerSet>], result: &IntegerPairPartitionOutput, callee_cuts:&[difference::DifferenceCut]| {
             if inputs.len() != args.len() || guard.len() != args.len() { return None; }
             'lanes: for (entry, bindings,cuts) in &self.lanes {
                 let mut domains = entry.clone();
@@ -456,7 +555,8 @@ impl ProductComposition {
                         continue 'lanes;
                     }
                 }
-                if !cuts.is_empty() && difference::feasible_point(&domains,cuts,work)?.is_none(){continue;}
+                let mut cuts=cuts.clone();
+                if !add_callee_constraints(&mut domains,&mut cuts,&values,callee_cuts,work)? {continue;}
                 let output = match result {
                     IntegerPairPartitionOutput::Singleton(_) => result.clone(),
                     IntegerPairPartitionOutput::InputAlias(axis) => values.get(*axis)?.clone(),
@@ -468,13 +568,13 @@ impl ProductComposition {
                     PartitionedProofGoal::EntryAffineComparison {slot, transform, relation} => {
                         let wanted=transform_expression(values.get(slot)?,transform)?;
                         let [declared]=provider.boundary.results.as_slice() else{return None;};
-                        ensure_expression_type(&wanted,&domains,cuts,&declared.ty,work)?;
+                        ensure_expression_type(&wanted,&domains,&cuts,&declared.ty,work)?;
                         (relation,wanted)
                     }
                     PartitionedProofGoal::Literal(relation,bound)=>
                         (relation,IntegerPairPartitionOutput::Singleton(Rc::new(IntegerSet::singleton(bound)))),
                 };
-                let point=constrained_point(domains,cuts,&output,relation.complement(),&wanted,work)?;
+                let point=constrained_point(domains,&cuts,&output,relation.complement(),&wanted,work)?;
                 let Some(point) = point else { continue; };
                 let cells = values.iter().map(|v| Some(Rc::new(IntegerSet::singleton(&evaluate_at(v, &point)?))))
                     .collect::<Option<Vec<_>>>()?;
@@ -489,12 +589,11 @@ impl ProductComposition {
         };
         match call {
             ActualCallResult::Product(product) => for p in &product.pieces {
-                if !p.cuts.is_empty(){return None;}
-                if let Some(failure) = visit(p.span, &p.inputs, &p.output)? { return Some(Some(failure)); }
+                if let Some(failure) = visit(p.span, &p.inputs, &p.output, &p.cuts)? { return Some(Some(failure)); }
             },
             ActualCallResult::PartitionedIntegerPair(pair) if pair.caller_axes == [0,1] => for p in &pair.pieces {
                 if p.anchor != 0 { return None; }
-                if let Some(failure) = visit(p.span, &p.inputs, &p.output)? { return Some(Some(failure)); }
+                if let Some(failure) = visit(p.span, &p.inputs, &p.output, &[])? { return Some(Some(failure)); }
             },
             ActualCallResult::PartitionedInteger(pieces) => for p in pieces {
                 let output = match &p.output {
@@ -511,7 +610,7 @@ impl ProductComposition {
                 } else {
                     Cow::Borrowed(std::slice::from_ref(&p.input))
                 };
-                if let Some(failure) = visit(p.span, &inputs, &output)? {
+                if let Some(failure) = visit(p.span, &inputs, &output, &[])? {
                     return Some(Some(failure));
                 }
             },
