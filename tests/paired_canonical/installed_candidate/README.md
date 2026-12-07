@@ -26,3 +26,17 @@ uninstrumented release must not contain the fixture observer.
 At checkpoint creation the two executable targets type-check; full physical
 qualification of this particular candidate is separate. The already qualified
 installed bounded Check tests are maintained in their existing package driver.
+
+The separate `independent_source_recipe.json` is a V7 follow-on, not a
+replacement for the V6 witness. Both executable targets type-check. In
+V7 the ordinary Check custody process accepts one authored tree from a real
+parser miss, by exact file identity, byte revision and parser policy. A fresh
+Check owns only that file, not a new Build-selected project graph. Another
+fresh Check can reuse it; ordinary Parse and both local Build preparation
+stages can consume the same retained per-file data. No proof result or
+executable is inferred from a successful parser receipt.
+
+Apply that recipe with the same `compose_source.py`, then run
+`independent_cst_witness.py` against an exact linked installation. It also
+checks the distinction between a dormant Check input and the Build artifact.
+The physical outcome is separate from source and metadata verification.

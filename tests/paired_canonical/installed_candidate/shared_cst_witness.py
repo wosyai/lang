@@ -55,44 +55,45 @@ core.require(signal == 13, { .stdout = "changed"; .stderr = ""; .code = 51; .fil
 ''')
     (root / "src/child.w").write_text("%%start\ni32 number = 5 + 7;\n%%end\n")
 
-with tempfile.TemporaryDirectory(prefix="wosy-build-check-cst-") as work:
-    base = Path(work)
-    for layout, output in (("native", "native"), ("wasm", "wasm-wasip1")):
-        project, cold = [base / f"{layout}-{key}" for key in ("built", "cold")]
-        configure(project, layout, output)
-        configure(cold, layout, output)
-        missing = subprocess.run([cli, "run", "app", "--profile", "dev"], cwd=project,
-            capture_output=True, timeout=30, env={k: v for k, v in os.environ.items() if k != "WOSY_INCREMENTAL"})
-        assert missing.returncode == 1 and b"no selected build artifact" in missing.stderr, missing
-        assert not (project / "run-ledger").exists()
-        invoke_generation(project, "build")
-        invoke_generation(project, "run")
-        manifest = project / ".wosy/artifacts/app/dev/main/incremental/artifact-manifest.json"
-        saved_manifest = manifest.read_bytes()
-        artifact = Path(json.loads(saved_manifest)["executable"])
-        saved_artifact = artifact.read_bytes()
-        parse = subprocess.run([cli,"parse","app"], cwd=project, capture_output=True, timeout=40,
-                               env={k: v for k, v in os.environ.items() if k != "WOSY_INCREMENTAL"})
-        assert parse.returncode == 0, parse
-        record = base / "authored.jsonl"
-        assert same_as_cold(project, cold, "dev", record) == ((0,b"",b""), {"src/main.w": True, "src/child.w": True})
-        for tree in (project, cold):
-            (tree / "src/child.w").write_text("%%start\ni32 number = 6 + 7;\n%%end\n")
-        result, trace = same_as_cold(project, cold, "dev", record)
-        assert result == (51,b"changed",b"") and trace == {"src/main.w": True, "src/child.w": False}, (result, trace)
-        # Configuration is a parser input even if this fixture contains
-        # no comments. Old authored trees cannot cross the policy choice.
-        manifests = {tree/"wosy.toml": (tree/"wosy.toml").read_text() for tree in (project,cold)}
-        for path,text in manifests.items():
-            marker = "categories = []"
-            assert text.count(marker) == 1
-            path.write_text(text.replace(marker, 'categories = ["WHY"]'))
-        result, trace = same_as_cold(project, cold, "dev", record)
-        assert result == (51,b"changed",b"") and trace == {"src/main.w": False, "src/child.w": False}, (result,trace)
-        for path,text in manifests.items():
-            path.write_text(text)
-        for tree in (project,cold):
-            (tree/"src/child.w").write_text("%%start\ni32 number = 5 + 7;\n%%end\n")
-        assert same_as_cold(project,cold,"dev",record) == ((0,b"",b""), {"src/main.w": True,"src/child.w": True})
-        assert saved_manifest == manifest.read_bytes() and saved_artifact == artifact.read_bytes()
-        print(layout, "Build CSTs used in public bounded Check; imported edit and parser policy invalidated exact inputs; selected output unchanged")
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="wosy-build-check-cst-") as work:
+        base = Path(work)
+        for layout, output in (("native", "native"), ("wasm", "wasm-wasip1")):
+            project, cold = [base / f"{layout}-{key}" for key in ("built", "cold")]
+            configure(project, layout, output)
+            configure(cold, layout, output)
+            missing = subprocess.run([cli, "run", "app", "--profile", "dev"], cwd=project,
+                capture_output=True, timeout=30, env={k: v for k, v in os.environ.items() if k != "WOSY_INCREMENTAL"})
+            assert missing.returncode == 1 and b"no selected build artifact" in missing.stderr, missing
+            assert not (project / "run-ledger").exists()
+            invoke_generation(project, "build")
+            invoke_generation(project, "run")
+            manifest = project / ".wosy/artifacts/app/dev/main/incremental/artifact-manifest.json"
+            saved_manifest = manifest.read_bytes()
+            artifact = Path(json.loads(saved_manifest)["executable"])
+            saved_artifact = artifact.read_bytes()
+            parse = subprocess.run([cli,"parse","app"], cwd=project, capture_output=True, timeout=40,
+                                   env={k: v for k, v in os.environ.items() if k != "WOSY_INCREMENTAL"})
+            assert parse.returncode == 0, parse
+            record = base / "authored.jsonl"
+            assert same_as_cold(project, cold, "dev", record) == ((0,b"",b""), {"src/main.w": True, "src/child.w": True})
+            for tree in (project, cold):
+                (tree / "src/child.w").write_text("%%start\ni32 number = 6 + 7;\n%%end\n")
+            result, trace = same_as_cold(project, cold, "dev", record)
+            assert result == (51,b"changed",b"") and trace == {"src/main.w": True, "src/child.w": False}, (result, trace)
+            # Configuration is a parser input even if this fixture contains
+            # no comments. Old authored trees cannot cross the policy choice.
+            manifests = {tree/"wosy.toml": (tree/"wosy.toml").read_text() for tree in (project,cold)}
+            for path,text in manifests.items():
+                marker = "categories = []"
+                assert text.count(marker) == 1
+                path.write_text(text.replace(marker, 'categories = ["WHY"]'))
+            result, trace = same_as_cold(project, cold, "dev", record)
+            assert result == (51,b"changed",b"") and trace == {"src/main.w": False, "src/child.w": False}, (result,trace)
+            for path,text in manifests.items():
+                path.write_text(text)
+            for tree in (project,cold):
+                (tree/"src/child.w").write_text("%%start\ni32 number = 5 + 7;\n%%end\n")
+            assert same_as_cold(project,cold,"dev",record) == ((0,b"",b""), {"src/main.w": True,"src/child.w": True})
+            assert saved_manifest == manifest.read_bytes() and saved_artifact == artifact.read_bytes()
+            print(layout, "Build CSTs used in public bounded Check; imported edit and parser policy invalidated exact inputs; selected output unchanged")
