@@ -21,7 +21,7 @@ pub(super) fn ordinary_entry_type<'ctx>(
         Record(crate::ScalarStructId),
         Variant(crate::ScalarEnumId),
     }
-    fn fixed_passive(
+    fn fixed_transferable(
         state: &EmitState<'_, '_>,
         ty: &ScalarType,
         path: &mut Vec<InlineNominal>,
@@ -29,7 +29,11 @@ pub(super) fn ordinary_entry_type<'ctx>(
         match ty {
             ScalarType::Unit | ScalarType::Bool | ScalarType::Char
             | ScalarType::F32 | ScalarType::F64 => true,
-            ScalarType::Array { element, .. } => fixed_passive(state, element, path),
+            // The value stored in an aggregate is a descriptor, not a nested
+            // invocation. The checked aggregate transfer owns its captures.
+            // Invocation of a selected descriptor still checks its own ABI.
+            ScalarType::Callable { .. } => true,
+            ScalarType::Array { element, .. } => fixed_transferable(state, element, path),
             ScalarType::Enum(id) => {
                 let marker = InlineNominal::Variant(id.clone());
                 if path.contains(&marker) {
@@ -40,7 +44,7 @@ pub(super) fn ordinary_entry_type<'ctx>(
                 };
                 path.push(marker);
                 let passive = layout.variant_types.iter().flatten()
-                    .all(|field| fixed_passive(state, field, path));
+                    .all(|field| fixed_transferable(state, field, path));
                 path.pop();
                 passive
             }
@@ -53,7 +57,7 @@ pub(super) fn ordinary_entry_type<'ctx>(
                     return false;
                 };
                 path.push(marker);
-                let passive = decl.fields.iter().all(|field| fixed_passive(state, &field.ty, path));
+                let passive = decl.fields.iter().all(|field| fixed_transferable(state, &field.ty, path));
                 path.pop();
                 passive
             }
@@ -65,12 +69,12 @@ pub(super) fn ordinary_entry_type<'ctx>(
         match ty {
             // A dynamic array is by value here: its descriptor and ownership
             // are transferred by the same route as a direct authored call.
-            ScalarType::RuntimeArray { element, .. } => fixed_passive(state, element, &mut Vec::new()),
+            ScalarType::RuntimeArray { element, .. } => fixed_transferable(state, element, &mut Vec::new()),
             ScalarType::CheckedReference { .. } => true,
             ScalarType::Callable { parameters, outputs } =>
                 parameters.iter().all(|ty| ordinary_value(state, ty))
                     && outputs.outputs.iter().all(|output| ordinary_value(state, &output.ty)),
-            _ => fixed_passive(state, ty, &mut Vec::new()),
+            _ => fixed_transferable(state, ty, &mut Vec::new()),
         }
     }
     let ScalarType::Callable { parameters, outputs } = signature else {
