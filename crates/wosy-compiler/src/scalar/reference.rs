@@ -2494,7 +2494,12 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     // original nominal backing. The borrow still needs an
                     // available-before-this-occurrence flow fact.
                     let guarded_nominal_borrow = (|| {
+                        // A scalar return alone does not characterize effects:
+                        // a call with a checked retirement contract can consume
+                        // backing. Leave such calls to their ownership route.
                         if self.independent_checked_query || !self.generic_parameters.is_empty()
+                            || self.retirement_plan.is_some_and(|plan|
+                                plan.direct_calls.contains_key(&parent_call_ordinal))
                             || calls.declared_unsafe_calls.contains(&parent_call_ordinal.0)
                             || !matches!(&target, ResolvedCallTarget::ModuleCallable {
                                 concrete: ConcreteCallSelection::Declaration, ..
