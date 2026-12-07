@@ -9963,13 +9963,23 @@ unit() use_discard = fn { u8[] values = [1, 2]; discard(values, 7); };
             (emit_scalar_build_project_llvm(&build), project_function_name(source, "discard"), project_function_name(source, "use_discard")),
         ] {
             let llvm = llvm.expect("positional ignored ABI arguments").to_text();
-            for (symbol, expected) in [(discard, 1), (caller, 0)] {
+            for (symbol, is_caller) in [(discard.clone(), false), (caller, true)] {
                 let signature = format!("@{symbol}(");
                 let definition = llvm.lines().find(|line| line.starts_with("define ") && line.contains(&signature))
                     .expect("authored callable body");
                 let body = llvm.split_once(definition).unwrap().1.split_once("
 }").unwrap().0;
-                assert_eq!(body.matches("call void @__wosy_core_free").count(), expected, "{symbol}: {body}");
+                assert_eq!(body.matches("call void @__wosy_core_free").count(), 1, "{symbol}: {body}");
+                if is_caller {
+                    let clear = body.find("store { ptr, i64 } zeroinitializer")
+                        .expect("moving the argument clears its source descriptor");
+                    let call = body.find(&format!("call void @{discard}("))
+                        .expect("caller passes the owned argument");
+                    let guard = body[call..].find("icmp ne ptr ").map(|offset| call + offset)
+                        .expect("the remaining lexical cleanup checks for an owner");
+                    let free = body.find("call void @__wosy_core_free").unwrap();
+                    assert!(clear < call && call < guard && guard < free, "{symbol}: {body}");
+                }
             }
         }
     }

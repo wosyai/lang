@@ -8003,6 +8003,9 @@ u64 _ = 3;
         "%%start
 struct Invalid { u64 _; }
 %%end",
+        "%%start
+struct _ { u64 field; }
+%%end",
     ] {
         let result = validate_text(text);
         assert!(!result.diagnostics.is_empty(), "unexpectedly accepted: {text}");
@@ -8121,7 +8124,7 @@ fn counts_resolved_uses_across_initializers_assignments_conditions_calls_and_bra
 #[test]
 fn accepts_documented_declared_identifier_styles_in_single_file() {
     let result = validate_text(
-            "%%start\nsnake_namespace = namespace app \"src/library.w\";\nextern_binding = extern wasm \"env\" { i32(i32) extern_function; };\ni32 snake_case = 1;\ni32 PascalCase = 2;\ni32 SCREAMING_SNAKE_CASE = 3;\ni32 _ = 4;\ni32(i32) function_name = fn(_name) { i32 _local = _name; _local };\n%%end",
+            "%%start\nsnake_namespace = namespace app \"src/library.w\";\nextern_binding = extern wasm \"env\" { i32(i32) extern_function; };\ni32 snake_case = 1;\ni32 PascalCase = 2;\ni32 SCREAMING_SNAKE_CASE = 3;\ni32 _ordinary = 4;\ni32(i32) function_name = fn(_name) { i32 _local = _name; _local };\n%%end",
         );
     assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
 }
@@ -8166,7 +8169,7 @@ fn validates_declared_identifier_styles_in_project() {
     let source = module_source("src/main.w");
     let accepted = module_from_text(
             source.clone(),
-            "%%start\nsnake_namespace = namespace app \"src/library.w\";\nextern_binding = extern wasm \"env\" { i32(i32) extern_function; };\ni32 snake_case = 1;\ni32 PascalCase = 2;\ni32 SCREAMING_SNAKE_CASE = 3;\ni32 _ = 4;\ni32(i32) function_name = fn(_name) { i32 _local = _name; _local };\n%%end",
+            "%%start\nsnake_namespace = namespace app \"src/library.w\";\nextern_binding = extern wasm \"env\" { i32(i32) extern_function; };\ni32 snake_case = 1;\ni32 PascalCase = 2;\ni32 SCREAMING_SNAKE_CASE = 3;\ni32 _ordinary = 4;\ni32(i32) function_name = fn(_name) { i32 _local = _name; _local };\n%%end",
         );
     let accepted = validate_scalar_project(ScalarProject::new(
         vec![ScalarModule::new(

@@ -7738,6 +7738,9 @@ pub(super) fn validate(
     let mut folded_declarations = BTreeMap::new();
     let mut struct_names = BTreeSet::new();
     for structure in program.structs {
+        if structure.name == "_" {
+            validate_program_identifier_style(program, &structure.name, structure.span, &mut diagnostics);
+        }
         if !declare_program_name(
             program,
             &structure.name,
@@ -7750,6 +7753,9 @@ pub(super) fn validate(
         }
         let mut field_names = BTreeSet::new();
         for field in &structure.fields {
+            if field.name == "_" {
+                validate_program_identifier_style(program, &field.name, field.name_span, &mut diagnostics);
+            }
             if field_names.insert(field.name.clone()) {
                 validate_type(program, &field.ty, field.name_span, &mut diagnostics);
             } else {

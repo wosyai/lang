@@ -2874,7 +2874,13 @@ fn typecheck_scalar_project_with_occurrences(
         let mut inference = ScalarInferenceBuilder::for_validation(&owners[ordinal]);
         validate_unit_if_positions_in_module(items, module.source, &mut diagnostics);
         for structure in module.structs {
+            if structure.name == "_" {
+                validate_identifier_style(&module.source, &structure.name, structure.span, &mut diagnostics);
+            }
             for field in &structure.fields {
+                if field.name == "_" {
+                    validate_identifier_style(&module.source, &field.name, field.name_span, &mut diagnostics);
+                }
                 validate_module_type(&module.source, &field.ty, field.name_span, &mut diagnostics);
             }
         }
