@@ -16493,16 +16493,17 @@ fn plan_closed_authored_roots(
                     || closed_scoped_contextual_boolean_frame(body)
                     || closed_scoped_contextual_integer_counter(body)
                     || closed_conditional_scalar_unit(body)
+                    || (symbolic_initialized && closed_startup_integer_local_write_frame(body))
                     || (!owner.may_enter_independently((module, item))
                         && (closed_startup_scalar_history(body)
                             || closed_startup_integer_chain_frame(body, &source.source)))
                     || observed_float_unit_graph(project, calls, (module,item)).is_some());
             if retain_for_actual_order {
-                // Retain exact Unit history roots in declared order even when
-                // their bound scalar calls preclude a finite symbolic history
-                // before execution. The actual cursor must prove reached work;
-                // unvisited or independent declarations still need symbolic
-                // analysis if the reporting budget remains.
+                // Retain exact history roots in declared order even when a
+                // bound scalar call or lexical write requires a live row.
+                // The actual cursor must prove reached work; unvisited or
+                // independent declarations still need symbolic analysis if
+                // the reporting budget remains.
                 callable_roots.push((module,item));
                 continue;
             }
