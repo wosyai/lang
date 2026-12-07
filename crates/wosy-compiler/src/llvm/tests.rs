@@ -10887,3 +10887,47 @@ u8() inspect = fn { if (rating > 2.0) { count + 1 } else { count } };
         }
     }
 }
+
+#[test]
+fn qualified_enum_constructor_and_match_share_the_defining_modules_layout() {
+    let source = |path: &str| SourceIdentity::new("project".into(), "package".into(), path.into(), "r1".into());
+    let root = source("src/main.w");
+    let library = source("src/library.w");
+    let declarations = |source: &SourceIdentity, text: &str| {
+        let parsed = parse_source(source.clone(), text.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        declarations.clear_enum_development_gate_for_internal_test();
+        declarations
+    };
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let main = declarations(&root, "%%start
+library = namespace package \"src/library.w\";
+u64() inspect = fn {
+    library.Result outcome = library.Result::payload(3, 17);
+    match (&outcome) {
+        missing { 0 }
+        payload(kind, amount) { *amount + core.int_extend<u64>(*kind) }
+    }
+};
+%%end");
+        let namespaces = main.namespaces().map(|namespace| ScalarNamespaceBinding {
+            binding: namespace.binding.clone(),
+            target: library.clone(),
+            span: namespace.span,
+        }).collect();
+        let dependency = declarations(&library, "%%start
+enum Result { missing; payload(u8, u64); }
+%%end");
+        let prepared = prepare_scalar_project(vec![(main, namespaces), (dependency, Vec::new())],
+            vec![root.clone(), library.clone()], ScalarPreparationInputs { target_layout })
+            .unwrap_or_else(|error| panic!("{target_layout:?}: {:?}", error.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+        let text = emit_scalar_build_project_llvm(&build)
+            .expect("resolve the constructor and all arms using the imported nominal definition").to_text();
+        assert!(text.contains("switch i32"), "{text}");
+        assert!(text.contains("phi i64"), "{text}");
+        assert!(text.contains("store i64 17"), "{text}");
+    }
+}
