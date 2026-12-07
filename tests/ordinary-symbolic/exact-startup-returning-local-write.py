@@ -114,7 +114,31 @@ nested_operation_return = nested.replace("current\n    }", "(current + 1) * 2\n 
 parallel_exact_write = nested.replace(
     "current = entry;", "i8 produced = entry;\n        current, produced = produced, current + entry;",
 ).replace("current\n    }", "produced\n    }").replace("saved != 7", "saved != 9")
+
+# An implementation may not pick a fixed small number of supported slots.
+slots = [f"slot{index}" for index in range(32)]
+wide_binding = " ".join(f"i8 {slot} = {index if index else 'entry'};" for index, slot in enumerate(slots))
+wide_left = ", ".join(slots)
+wide_right = ", ".join(slots[1:] + [slots[0] + " + 1"])
+wide_values = [*range(1, len(slots)), 8]
+wide_reports = " ".join(
+    f"core.require({slot} != {value}, {report(188, f'SLOT{index};')});"
+    for index, (slot, value) in enumerate(zip(slots, wide_values))
+)
+wide_output = "".join(f"SLOT{index};" for index in range(len(slots))).encode() + b"AFTER-WIDE"
+wide_parallel_write = f"""%%start
+    i8(i8) rotate = fn(entry) {{
+        {wide_binding}
+        {wide_left} = {wide_right};
+        {wide_reports}
+        {slots[-1]}
+    }};
+    i8 saved = rotate(7);
+    core.require(saved != 8, {report(189,"AFTER-WIDE")});
+%%end"""
 cases = (
+    ("wide-parallel-exact-prestate", wide_parallel_write,
+        (188, b"SLOT0;", {}), (188, wide_output, {})),
     ("parallel-exact-prestate", parallel_exact_write,
         (188, b"REVISED", nested_files), (188, b"REVISEDAFTER-WRITE", nested_files)),
     ("unreached-effect", conditional,
