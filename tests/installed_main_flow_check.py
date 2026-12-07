@@ -152,7 +152,7 @@ proof unchanged for same(entry) -> (out) ensures (out == core.old(entry)) {}
 
 
 
-def proof_reuse(binary, incumbent):
+def proof_reuse(binary, incumbent, *, boolean=False):
     """Witness actual Dev3 evaluation/restoration in independent processes."""
     main = """%%start
 a = namespace app "a.w";
@@ -168,6 +168,14 @@ core.require(d == 21 && b.value == 6 && c.value == 13, {
     new_a = old_a.replace("5 + 7", "155 + 7")
     source_b = "%%start\ni32 value = 2 + 4;\n%%end\n"
     source_c = "%%start\ni32 value = 6 + 7;\n%%end\n"
+    if boolean:
+        # Same dependency graph, but A, B and D now produce typed Boolean
+        # results. Both true and false must survive the canonical codec.
+        main = main.replace("i32 d = a.value + 9;", "bool d = !a.value;")
+        main = main.replace("d == 21 && b.value == 6", "d && b.value")
+        old_a = "%%start\nbool value = 5 > 7;\n%%end\n"
+        new_a = old_a.replace("5 > 7", "155 > 7")
+        source_b = "%%start\nbool value = 2 < 4;\n%%end\n"
     for profile in ("dev", "wasm"):
         with tempfile.TemporaryDirectory(prefix="wosy-installed-query-") as tmp:
             tmp = Path(tmp)
@@ -225,7 +233,7 @@ core.require(d == 21 && b.value == 6 && c.value == 13, {
             reopened_pid, recovered_warm, same_outcome = run(warm)
             assert reopened_pid != lost_pid and same_outcome == outcome
             assert recovered_warm == [("restored", key, deps) for _, key, deps in changed], recovered_warm
-            print(f"{profile}: A/D re-evaluated, B/C restored; cold parity and cache-loss reopen verified")
+            print(f"{profile}/{'mixed Boolean/integer' if boolean else 'integer'}: A/D re-evaluated, B/C restored; cold parity and cache-loss reopen verified")
 
 
 def malformed_parity(binary,incumbent):
@@ -345,9 +353,11 @@ if __name__ == "__main__":
     if "--observe-reuse-bin" in sys.argv[3:]:
         observed = sys.argv[sys.argv.index("--observe-reuse-bin") + 1]
         proof_reuse(observed, sys.argv[2])
+        proof_reuse(observed, sys.argv[2], boolean=True)
         standard_command_lifecycle(sys.argv[1], sys.argv[2])
     elif "--observe-reuse" in sys.argv[3:]:
         proof_reuse(sys.argv[1], sys.argv[2])
+        proof_reuse(sys.argv[1], sys.argv[2], boolean=True)
     malformed_parity(sys.argv[1], sys.argv[2])
     standard_command_parity(sys.argv[1], sys.argv[2])
     print("installed Check custody, diagnostic parity and requested public lifecycle tests passed")
