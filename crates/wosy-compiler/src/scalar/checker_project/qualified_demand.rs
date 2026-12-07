@@ -1150,14 +1150,16 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
         // Match only the prepared lexical identities already used as axes by
         // the integer walker. Function-boundary formals are immutable in this
         // closed consumer; the suffix admits no writes or other bindings.
-        let formal_bindings = calls.boundary.checker_parameter_bindings.as_deref();
-        let caller_formals = match (formal_bindings, calls.boundary.parameters.as_slice()) {
-            (Some([binding]), [formal]) if is_integer_type(&formal.ty) => Some((binding, &formal.ty)),
-            _ => None,
+        let Some(formal_bindings) = calls.boundary.checker_parameter_bindings.as_deref() else {
+            return Ok(None);
         };
+        let caller_formals: HashMap<_, _> = formal_bindings.iter()
+            .zip(&calls.boundary.parameters)
+            .filter_map(|(binding, formal)| is_integer_type(&formal.ty).then_some((binding, &formal.ty)))
+            .collect();
         let imported: HashMap<_,_> = origins.iter().map(|((_,_,origin,_),ty)| (&origin.binding,*ty)).collect();
         let Some(prepared_comparisons) = qualified_requirement_suffix(calls, requirements, |binding, predicate_type| {
-            caller_formals.is_some_and(|(formal, ty)| binding == formal && predicate_type == ty)
+            caller_formals.get(binding) == Some(&predicate_type)
                 || enum_match.is_some_and(|(_, output, ty)| binding == output && predicate_type == ty)
                 || imported.get(binding) == Some(&predicate_type)
         }) else {
@@ -1495,6 +1497,35 @@ mod tests {
             }
             let without_symbolic_root = run(&false_entry, pass_through, increment, exact_alias, ScalarCheckerScope::MainFlowOnly).unwrap();
             assert!(!without_symbolic_root.active && without_symbolic_root.directives.is_empty());
+            // A second symbolic axis must survive qualification and must not
+            // be mistaken for one of the imported result aliases.
+            let pair = r#"%%start
+                joined = namespace package "src/hub.w";
+                next = namespace package "src/right.w";
+                unit(u8,u8) check = fn(lower,upper) {
+                    u8 first_value = joined.compose(lower);
+                    u8 second_value = next.shift(upper);
+                    if (first_value <= 127 && upper >= 128) {
+                        core.require(lower <= 127,
+                            { .stdout = ""; .stderr = "lower"; .code = 82; .files = []; });
+                        core.require(second_value >= 128,
+                            { .stdout = ""; .stderr = "upper"; .code = 83; .files = []; });
+                    };
+                };
+            %%end"#;
+            let result = run(pair, pass_through, increment, exact_alias, package).unwrap();
+            assert!(result.active && result.directives.is_empty() && result.symbolic_diagnostic.is_none());
+            let bad_pair = pair.replace("second_value >= 128", "second_value >= 129");
+            let result = run(&bad_pair, pass_through, increment, exact_alias, package).unwrap();
+            let [failure] = result.directives.as_slice() else { panic!("one false pair obligation"); };
+            assert_eq!(failure.code(), &BigInt::from(83));
+            assert_eq!(failure.source, app);
+            let at_boundary = BigInt::from(128);
+            for axis in [1, 3] {
+                assert!(failure.witness.intervals_at(0, axis).unwrap().eq([(&at_boundary, &at_boundary)]));
+            }
+            assert!(failure.witness.intervals_at(0, 0).unwrap()
+                .all(|(_, upper)| upper < &at_boundary));
             // Both reflected calls are checked across the full u8 domain.
             // The first summary has slope -1; composing a second reflection
             // must restore the exact entry axis, not just the same range.
