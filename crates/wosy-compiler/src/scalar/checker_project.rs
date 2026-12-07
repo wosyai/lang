@@ -11190,6 +11190,10 @@ fn closed_symbolic_arithmetic_forwarder<'a>(
     body: &'a FunctionCallSites, expected: &ScalarType,
 ) -> Option<(PreparedCallable, &'a FunctionCallSites, ByteSpan)> {
     use super::reference::{CheckerIntegerCallArgument, PlainNameIdentity};
+    // A later pure call cannot justify skipping an earlier call's obligations.
+    if body.call_occurrences.len() != 1 || !body.structure.checker_directives.is_empty() {
+        return None;
+    }
     let (callee, _, origin, occurrence) = ranked_scalar_return_origin(body)?;
     let caller = project.modules.get(target.0)?;
     let owner = project.modules.get(callee.0)?;
