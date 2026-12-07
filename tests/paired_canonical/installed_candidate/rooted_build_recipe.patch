@@ -15520,7 +15520,7 @@ index 1f659ed..0fb5a46 100644
 
  struct BoundedDeclarationBytes<'a> {
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
-index df53c57..a5487de 100644
+index df53c57..50ce1aa 100644
 --- a/crates/wosy-daemon/src/build_session.rs
 +++ b/crates/wosy-daemon/src/build_session.rs
 @@ -751,10 +751,64 @@ impl BuildDiagnosticSession<'_> {
@@ -15589,7 +15589,7 @@ index df53c57..a5487de 100644
          }).await?
      }
 
-@@ -798,6 +852,31 @@ impl BuildDiagnosticSession<'_> {
+@@ -798,6 +852,29 @@ impl BuildDiagnosticSession<'_> {
          }).await?
      }
 
@@ -15608,9 +15608,7 @@ index df53c57..a5487de 100644
 +            if let (Some(cut), RootedLlvmProjection::Emitted(partition)) = (retained, &projection) {
 +                QueryCancellation::check(Some(&cancellation))?;
 +                let phases = super::storage_worker::QueryPhases::new(&worker.store, Some(&worker), None);
-+                cut.publish_with_grammar_proof(
-+            phases, Arc::from(partition.bytes.as_slice()), partition.digest, partition.comptime_absent,
-+        ).await?;
++                cut.publish(phases, Arc::from(partition.bytes.as_slice()), partition.digest).await?;
 +            }
 +            lease.finish_current(|| QueryCancellation::check(Some(&cancellation)))
 +                .ok_or(BuildRequestRejection::Expired)??;
@@ -15621,7 +15619,7 @@ index df53c57..a5487de 100644
      pub(super) async fn dispatch_framed(&self, request: BuildDiagnosticRequest) -> Result<BuildDiagnosticResponse<Diagnostic>> {
          self.dispatch(request).await
      }
-@@ -1074,6 +1153,19 @@ mod tests {
+@@ -1074,6 +1151,21 @@ mod tests {
      }
  }
 
@@ -15633,7 +15631,9 @@ index df53c57..a5487de 100644
 +        QueryCancellation::check(Some(cancellation))?;
 +        let phases = super::storage_worker::QueryPhases::new(&worker.store, Some(worker), None);
 +        let partition = &artifact.partition;
-+        cut.publish(phases, Arc::from(partition.bytes.as_slice()), partition.digest).await?;
++        cut.publish_with_grammar_proof(
++            phases, Arc::from(partition.bytes.as_slice()), partition.digest, partition.comptime_absent,
++        ).await?;
 +    }
 +    Ok(())
 +}
