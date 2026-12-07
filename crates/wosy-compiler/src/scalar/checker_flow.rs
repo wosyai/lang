@@ -10273,19 +10273,23 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         if path.is_unreachable() { continue; }
                     }
                     #[cfg(feature = "internal-checker")]
-                    if COLLECT && roots.allow_snapshot_history && directive.operation == CheckerOperation::Narrow
-                        && matches!(directive.predicate, Some(CheckerPredicate::DirectiveDisjunction { .. }))
-                    {
+                    if COLLECT && matches!(directive.predicate, Some(CheckerPredicate::DirectiveDisjunction { .. })) {
                         let predicate = directive.predicate.as_ref()?;
-                        if roots.callable_history.is_some() {
+                        let snapshot_narrow = roots.allow_snapshot_history && directive.operation == CheckerOperation::Narrow;
+                        if snapshot_narrow && roots.callable_history.is_some() {
                             project_callable_compound_directive(calls, roots, &mut path, expression, None, directive.operation, failures)?;
                             continue;
                         }
-                        if let Some((source, trace)) = roots.startup_trace.as_ref() {
+                        if let Some((source, trace)) = roots.startup_trace.as_ref().filter(|(_, trace)|
+                            snapshot_narrow || trace.borrow().admits_typed_ordinary_startup()) {
+                            // Startup begins with concrete arguments. Replay
+                            // the typed short-circuit decision on that exact
+                            // row, not on an interval projection of its axes.
                             let [row] = path.0.as_slice() else { return None; };
-                            if row.iter().any(|domain| domain.singleton_value().is_none()) { return None; }
-                            let work = roots.ordinary_comparison_work.get_or_insert(0);
-                            let mut budget = *work;
+                            if row.iter().any(|domain| domain.singleton_value().is_none()) || evaluated_guard.1.is_some() {
+                                return None;
+                            }
+                            let mut budget = roots.ordinary_comparison_work.unwrap_or(0);
                             let mut events = Vec::with_capacity(2);
                             let [rejecting, passing] = partition_snapshot_disjunction(roots, &path, predicate, &mut budget,
                                 |lane, span, taken, shared| {
@@ -10298,16 +10302,20 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             roots.ordinary_comparison_work = Some(budget);
                             roots.reached_obligation = true;
                             if passing.is_unreachable() == rejecting.is_unreachable() { return None; }
+                            for (span, taken) in events {
+                                trace.borrow_mut().branch(wosy_syntax::SourceSpan::new((*source).clone(), span), taken)?;
+                            }
                             if passing.is_unreachable() {
-                                let witness = std::mem::take(&mut path);
+                                let witness = if directive.operation == CheckerOperation::Narrow {
+                                    std::mem::take(&mut path)
+                                } else {
+                                    rejecting
+                                };
                                 (failures.as_deref_mut()?.sink)(IntegerCheckFailure {
                                     directive: expression, equal_axes: witness.common_equal_axes(), state: witness, axes: roots.axes.clone(),
                                 });
                                 roots.after_startup_candidate()?;
-                            } else {
-                                for (span, taken) in events {
-                                    trace.borrow_mut().branch(wosy_syntax::SourceSpan::new((*source).clone(), span), taken)?;
-                                }
+                            } else if directive.operation == CheckerOperation::Narrow {
                                 path = passing;
                             }
                             continue;
