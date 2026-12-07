@@ -113,7 +113,7 @@ pruned_both = f"""%%start
             core.narrow(input > 0, {report(199,"ELSE-PRUNED")});
             6
         }}, current;
-        core.require(false, {report(200,"UNREACHABLE-ASSIGNMENT-CONTINUATION")});
+        core.require(sibling == 0, {report(200,"UNREACHABLE-ASSIGNMENT-CONTINUATION")});
     }};
 %%end"""
 cases = (
