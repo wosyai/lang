@@ -1188,6 +1188,15 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let parent = OccurrenceParent::Expression(ordinal);
         let calls = self.call_sites;
         match expression {
+            ScalarExpression::EnumConstructor { arguments, .. } => {
+                for (index, argument) in arguments.iter().enumerate() {
+                    let child = self.expression_ordinal(parent, OccurrenceEdge::AggregateElement(index));
+                    self.expression(argument, scope, child)?;
+                    self.move_value(argument, scope, child)?;
+                }
+                self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
+                Ok(ReferenceValue::Other)
+            }
             ScalarExpression::Assignment(assignment) => {
                 let unsupported = || self.missing_context(span,
                     ReferenceAnalysisErrorReason::AssignmentValueOwnershipNotImplemented);
@@ -7276,6 +7285,11 @@ impl StructuralWalker<'_, '_> {
     ) -> Result<(), ReferenceAnalysisError> {
         let parent = OccurrenceParent::Expression(ordinal);
         match expression {
+            ScalarExpression::EnumConstructor { arguments, .. } => {
+                for (index, argument) in arguments.iter().enumerate() {
+                    self.expression_at(argument, names, types, parent, OccurrenceEdge::AggregateElement(index))?;
+                }
+            }
             ScalarExpression::Assignment(assignment) => {
                 for (output, value) in assignment.rhs().evaluations() {
                     self.expression_at(value, names, types,

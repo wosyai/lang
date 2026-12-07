@@ -90,6 +90,10 @@ pub(super) fn emit_expression<'ctx, 'module>(
     expression: &ScalarExpression,
 ) -> Result<EmitValue<'ctx>, String> {
     match expression {
+        ScalarExpression::EnumConstructor { resolved, arguments, .. } =>
+            memory::emit_enum_constructor(context, state,
+                resolved.as_ref().ok_or("missing checked enum constructor selection")?, arguments,
+                |state, argument, ty| emit_typed_expression(context, state, argument, ty)),
         ScalarExpression::Assignment(assignment) => super::emit_assignment(context, state, assignment, true),
         ScalarExpression::Name { name, .. } => {
             if name == "null" {
@@ -401,6 +405,10 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
     match expression {
+        ScalarExpression::EnumConstructor { resolved, arguments, .. } =>
+            memory::emit_enum_constructor(context, state,
+                resolved.as_ref().ok_or("missing checked enum constructor selection")?, arguments,
+                |state, argument, ty| emit_project_typed_expression(context, state, argument, ty, module, modules)),
         ScalarExpression::Assignment(assignment) => super::emit_project_assignment(context, state, assignment, module, modules, true),
         ScalarExpression::Member {
             receiver,

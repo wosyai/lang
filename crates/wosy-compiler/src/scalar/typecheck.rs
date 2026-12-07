@@ -392,6 +392,7 @@ fn scalar_call_result_in_module(outputs: &ScalarOutputSequence) -> ScalarType {
 
 pub(super) fn expression_span(expression: &ScalarExpression) -> ByteSpan {
     match expression {
+        ScalarExpression::EnumConstructor { span, .. } => *span,
         ScalarExpression::Assignment(assignment) => assignment.span,
         ScalarExpression::Name { span, .. }
         | ScalarExpression::Integer { span, .. }
@@ -3418,6 +3419,27 @@ fn check_expression_type_in_module(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
     match expression {
+        ScalarExpression::EnumConstructor { enumeration, variant, arguments, span, .. } => {
+            let Some((declaration, arm)) = super::resolution::enum_variant_in_module(module, modules, enumeration, variant) else {
+                diagnostics.push(module_diagnostic(module, "B0003", "unknown enum variant constructor", *span));
+                return ScalarType::Error;
+            };
+            if arguments.len() != arm.payload.len() {
+                diagnostics.push(module_diagnostic(module, "B0003", "enum constructor argument count does not match the variant payload", *span));
+                return ScalarType::Error;
+            }
+            for (argument, expected) in arguments.iter().zip(&arm.payload) {
+                let actual = expression_type_in_module_expected(argument, Some(expected), scope, visible_names, folded_names,
+                    module, modules, diagnostics, unsafe_context, overloads, inference);
+                if !is_error_type(&actual) && actual != *expected {
+                    diagnostics.push(module_diagnostic(module, "B0003", "enum constructor argument type does not match the variant payload", expression_span(argument)));
+                }
+            }
+            inference.record_member(expression, CheckedMember::Enum {
+                enumeration: declaration.id.clone(), tag: arm.tag,
+            });
+            ScalarType::Enum(declaration.id.clone())
+        }
         ScalarExpression::Assignment(assignment) => {
             let previous = assignment.targets.first().and_then(|target| match &target.place {
                 ScalarPlace::Name { name, .. } => scope.get(name).cloned(),
@@ -6832,6 +6854,9 @@ fn validate_unit_if_position(
     diagnostics: &mut Vec<super::Diagnostic>,
 ) {
     match expression {
+        ScalarExpression::EnumConstructor { arguments, .. } => {
+            for argument in arguments { validate_unit_if_position(argument, false, source, diagnostics); }
+        }
         ScalarExpression::Assignment(assignment) => {
             for (_, value) in assignment.rhs().evaluations() {
                 validate_unit_if_position(value, false, source, diagnostics);
@@ -7453,6 +7478,9 @@ impl<'tree> StaticUseAnalyzer<'tree> {
 
     fn expression(&mut self, expression: &'tree ScalarExpression) {
         match expression {
+            ScalarExpression::EnumConstructor { arguments, .. } => {
+                for argument in arguments { self.expression(argument); }
+            }
             ScalarExpression::Assignment(assignment) => {
                 for (_, value) in assignment.rhs().evaluations() {
                     self.expression(value);
@@ -8112,6 +8140,27 @@ fn check_expression_type(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
     match expression {
+        ScalarExpression::EnumConstructor { enumeration, variant, arguments, span, .. } => {
+            let Some((declaration, arm)) = program.enums.iter().find(|item| item.name == *enumeration).and_then(|item| item.variants.iter().find(|arm| arm.name == *variant).map(|arm| (item, arm))) else {
+                diagnostics.push(diagnostic(program, "B0003", "unknown enum variant constructor", *span));
+                return ScalarType::Error;
+            };
+            if arguments.len() != arm.payload.len() {
+                diagnostics.push(diagnostic(program, "B0003", "enum constructor argument count does not match the variant payload", *span));
+                return ScalarType::Error;
+            }
+            for (argument, expected) in arguments.iter().zip(&arm.payload) {
+                let actual = expression_type_expected(argument, expected, scope, visible_names, folded_names,
+                    program, diagnostics, unsafe_context, overloads, inference);
+                if !is_error_type(&actual) && actual != *expected {
+                    diagnostics.push(diagnostic(program, "B0003", "enum constructor argument type does not match the variant payload", expression_span(argument)));
+                }
+            }
+            inference.record_member(expression, CheckedMember::Enum {
+                enumeration: declaration.id.clone(), tag: arm.tag,
+            });
+            ScalarType::Enum(declaration.id.clone())
+        }
         ScalarExpression::Assignment(assignment) => {
             let previous = assignment.targets.first().and_then(|target| match &target.place {
                 ScalarPlace::Name { name, .. } => scope.get(name).cloned(),

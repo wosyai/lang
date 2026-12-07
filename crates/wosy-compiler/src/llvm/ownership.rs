@@ -925,6 +925,9 @@ fn extend_return_bindings_from_expression(
     expression: &ScalarExpression,
 ) {
     match expression {
+        ScalarExpression::EnumConstructor { arguments, .. } => {
+            for argument in arguments { extend_return_bindings_from_expression(bindings, argument); }
+        }
         ScalarExpression::Assignment(assignment) => {
             for value in &assignment.values {
                 extend_return_bindings_from_expression(bindings, value);
@@ -970,6 +973,8 @@ fn escaped_runtime_array_owners(
     visited: &mut BTreeSet<String>,
 ) -> BTreeSet<String> {
     match expression {
+        ScalarExpression::EnumConstructor { arguments, .. } => arguments.iter()
+            .flat_map(|argument| escaped_runtime_array_owners(argument, bindings, visited)).collect(),
         ScalarExpression::Assignment(assignment) => assignment.targets.iter()
             .flat_map(|target| escaped_runtime_array_owners_in_place(&target.place, bindings, visited))
             .collect(),

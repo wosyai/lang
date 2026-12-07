@@ -695,6 +695,43 @@ pub(super) fn struct_member_place<'ctx, 'module>(
     }))
 }
 
+pub(super) fn emit_enum_constructor<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    resolved: &crate::scalar::ScalarEnumConstructor,
+    arguments: &[ScalarExpression],
+    mut emit: impl FnMut(&mut EmitState<'ctx, 'module>, &ScalarExpression, &ScalarType)
+        -> Result<EmitValue<'ctx>, String>,
+) -> Result<EmitValue<'ctx>, String> {
+    let shape = state.layouts.enumeration(&resolved.enumeration)
+        .ok_or("enum constructor lacks a target layout")?;
+    let offsets = shape.variant_fields.get(resolved.tag as usize)
+        .ok_or("enum constructor variant is outside its layout")?;
+    if offsets.len() != arguments.len() || offsets.len() != resolved.payload.len() {
+        return Err("enum constructor payload does not match its target layout".into());
+    }
+    let tag = context.i32_type().const_int(u64::from(resolved.tag), false);
+    if shape.layout.size == 4 && shape.layout.alignment == 4 {
+        if !arguments.is_empty() {
+            return Err("enum payload requires a nonempty representation".into());
+        }
+        return Ok(EmitValue::Basic(tag.into()));
+    }
+    let offsets = offsets.clone();
+    let ty = ScalarType::Enum(resolved.enumeration.clone());
+    let (storage, alignment) = storage_type_and_alignment(context, &ty, state.layouts, state.target_layout)?;
+    let destination = entry_alloca(state, storage, "enum_variant")?;
+    align_storage_alloca(destination, alignment)?;
+    state.builder.build_store(destination, storage.const_zero()).map_err(builder_error)?;
+    state.builder.build_store(destination, tag).map_err(builder_error)?;
+    for ((argument, payload), offset) in arguments.iter().zip(&resolved.payload).zip(offsets) {
+        let value = emit(state, argument, payload)?;
+        let pointer = byte_layout_field_pointer(context, state, destination, offset, "enum_field")?;
+        store_value(context, state, pointer, payload, value)?;
+    }
+    Ok(EmitValue::Basic(destination.into()))
+}
+
 pub(super) fn emit_struct_literal<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -989,7 +1026,10 @@ pub(super) fn store_value<'ctx, 'module>(
     ty: &ScalarType,
     value: EmitValue<'ctx>,
 ) -> Result<(), String> {
-    if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. }) {
+    if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. })
+        || matches!(ty, ScalarType::Enum(id) if state.layouts.enumeration(id)
+            .is_some_and(|entry| entry.layout.size != 4 || entry.layout.alignment != 4))
+    {
         let source = take_basic(value)?.into_pointer_value();
         copy_fixed_aggregate(context, state, destination, source, ty)?;
         if destination != source {

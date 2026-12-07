@@ -11143,3 +11143,16 @@ fn validates_scoped_fixed_array_callable_transport_and_preserves_module_collisio
         project.diagnostics
     );
 }
+
+#[test]
+fn enum_constructor_retains_qualified_nominal_name_and_ordered_expressions() {
+    let parsed = parse_source(source(), "%%start\n other.Result value = other.Result::error(3, 7);\n%%end".into(), &[]);
+    let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+    let ScalarItem::Binding(binding) = &declarations.items[0] else { panic!("expected binding"); };
+    let ScalarExpression::EnumConstructor { enumeration, variant, arguments, .. } = &binding.value
+        else { panic!("expected enum constructor, got {:?}", binding.value); };
+    assert_eq!((enumeration.as_str(), variant.as_str()), ("other.Result", "error"));
+    assert!(matches!(&arguments[..],
+        [ScalarExpression::Integer { value: left, .. }, ScalarExpression::Integer { value: right, .. }]
+            if left == &BigInt::from(3) && right == &BigInt::from(7)));
+}

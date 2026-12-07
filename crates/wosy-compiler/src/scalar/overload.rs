@@ -438,6 +438,9 @@ fn record_expression_overload_selection(
     overloads: &BTreeMap<String, &ScalarOverloadHeader>,
 ) {
     match expression {
+        ScalarExpression::EnumConstructor { arguments, .. } => {
+            for argument in arguments { record_expression_overload_selection(argument, None, scope, overloads); }
+        }
         ScalarExpression::Assignment(assignment) => {
             record_expression_overload_selection(&mut assignment.value, expected, scope, overloads);
             for (position, value) in assignment.values.iter_mut().enumerate() {

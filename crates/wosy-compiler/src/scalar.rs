@@ -952,6 +952,7 @@ enum ScalarFieldIdentity {
 #[derive(Clone, Debug, PartialEq)]
 enum ScalarExpressionIdentity {
     Assignment(Vec<ScalarPlaceIdentity>, Vec<ScalarExpressionIdentity>),
+    EnumConstructor(String, String, Vec<ScalarExpressionIdentity>),
     Name(String),
     Member(String, String),
     ValueField(Box<ScalarExpressionIdentity>, String),
@@ -1071,6 +1072,9 @@ fn scalar_place_target_span(place: &ScalarPlace) -> ByteSpan {
 
 fn scalar_expression_identity(expression: &ScalarExpression) -> ScalarExpressionIdentity {
     match expression {
+        ScalarExpression::EnumConstructor { enumeration, variant, arguments, .. } =>
+            ScalarExpressionIdentity::EnumConstructor(enumeration.clone(), variant.clone(),
+                arguments.iter().map(scalar_expression_identity).collect()),
         ScalarExpression::Assignment(assignment) => ScalarExpressionIdentity::Assignment(
             assignment.targets.iter().map(|target| scalar_place_identity(&target.place)).collect(),
             assignment.values.iter().map(scalar_expression_identity).collect(),
@@ -1792,9 +1796,23 @@ pub enum UnaryOperator {
     Negate,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScalarEnumConstructor {
+    pub enumeration: ScalarEnumId,
+    pub tag: u32,
+    pub payload: Vec<ScalarType>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ScalarExpression {
     Assignment(Box<ScalarAssignment>),
+    EnumConstructor {
+        enumeration: String,
+        variant: String,
+        arguments: Vec<ScalarExpression>,
+        resolved: Option<ScalarEnumConstructor>,
+        span: ByteSpan,
+    },
     Name {
         name: String,
         span: ByteSpan,
@@ -2605,7 +2623,7 @@ fn collect_scalar_diagnostics(
                 } else {
                     "value match is not implemented"
                 };
-                let diagnostics = if node.kind() == SyntaxKind::EnumPayload {
+                let diagnostics = if node.kind() != SyntaxKind::MatchExpr {
                     &mut strings
                 } else {
                     &mut projections
@@ -4389,6 +4407,20 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
         node
     };
     match actual.kind() {
+        SyntaxKind::EnumConstructor => {
+            let mut names = actual.children_with_tokens().filter_map(NodeOrToken::into_token)
+                .filter(|token| token.kind() == SyntaxKind::Identifier)
+                .map(|token| token.text().to_owned()).collect::<Vec<_>>();
+            let variant = names.pop().expect("variant identifier");
+            ScalarExpression::EnumConstructor {
+                enumeration: names.join("."),
+                variant,
+                arguments: actual.children().filter(|node| node.kind() == SyntaxKind::Expression)
+                    .map(|node| derive_expression(&node)).collect(),
+                resolved: None,
+                span: wosy_syntax::byte_span(actual),
+            }
+        }
         SyntaxKind::IfExpr => {
             let mut children = actual.children();
             ScalarExpression::If {
@@ -4959,6 +4991,7 @@ fn token_span(token: &CstToken) -> ByteSpan {
 fn span_of(expression: &ScalarExpression) -> ByteSpan {
     match expression {
         ScalarExpression::Assignment(assignment) => assignment.span,
+        ScalarExpression::EnumConstructor { span, .. } => *span,
         ScalarExpression::Name { span, .. }
         | ScalarExpression::Member { span, .. }
         | ScalarExpression::ValueField { span, .. }

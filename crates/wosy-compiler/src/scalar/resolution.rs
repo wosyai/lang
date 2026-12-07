@@ -161,6 +161,9 @@ fn resolve_expression_types(
     generics: &[ScalarGenericParameter],
 ) {
     match expression {
+        ScalarExpression::EnumConstructor { arguments, .. } => {
+            for argument in arguments { resolve_expression_types(argument, names, generics); }
+        }
         ScalarExpression::Call {
             receiver,
             type_arguments,
@@ -523,6 +526,13 @@ fn resolve_expression_places(
     owners: &ScalarAssignmentOwners,
 ) {
     match expression {
+        ScalarExpression::EnumConstructor { enumeration, variant, arguments, resolved, .. } => {
+            *resolved = program.enums.iter().find(|item| item.name == *enumeration).and_then(|item| item.variants.iter().find(|entry| entry.name == *variant).map(|entry| (item, entry)))
+                .map(|(declaration, entry)| ScalarEnumConstructor {
+                    enumeration: declaration.id.clone(), tag: entry.tag, payload: entry.payload.clone(),
+                });
+            for argument in arguments { resolve_expression_places(argument, scope, program, names, unsafe_context, overloads, owners); }
+        }
         ScalarExpression::Assignment(assignment) => {
             for target in &mut assignment.targets {
                 resolve_place(
@@ -1027,6 +1037,9 @@ fn resolve_expression_types_project(
     generics: &[ScalarGenericParameter],
 ) {
     match expression {
+        ScalarExpression::EnumConstructor { arguments, .. } => {
+            for argument in arguments { resolve_expression_types_project(argument, declarations, current_module, generics); }
+        }
         ScalarExpression::Call {
             receiver,
             type_arguments,
@@ -1453,6 +1466,13 @@ fn resolve_expression_module_places(
     owners: &ScalarAssignmentOwners,
 ) {
     match expression {
+        ScalarExpression::EnumConstructor { enumeration, variant, arguments, resolved, .. } => {
+            *resolved = enum_variant_in_module(module, modules, enumeration, variant)
+                .map(|(declaration, entry)| ScalarEnumConstructor {
+                    enumeration: declaration.id.clone(), tag: entry.tag, payload: entry.payload.clone(),
+                });
+            for argument in arguments { resolve_expression_module_places(argument, scope, module, modules, names, unsafe_context, declarations, current_module, overloads, owners); }
+        }
         ScalarExpression::Assignment(assignment) => {
             for target in &mut assignment.targets {
                 resolve_module_place(
@@ -1737,6 +1757,16 @@ pub(super) fn enum_member_in_module(
     receiver: &str,
     name: &str,
 ) -> Option<(ScalarEnumId, u32)> {
+    enum_variant_in_module(module, modules, receiver, name)
+        .map(|(enumeration, variant)| (enumeration.id.clone(), variant.tag))
+}
+
+pub(super) fn enum_variant_in_module<'a>(
+    module: &ScalarModuleTyping<'a>,
+    modules: &[ScalarModuleTyping<'a>],
+    receiver: &str,
+    name: &str,
+) -> Option<(&'a ScalarEnum, &'a ScalarEnumVariant)> {
     let enumeration = module
         .enums
         .iter()
@@ -1764,7 +1794,7 @@ pub(super) fn enum_member_in_module(
         .variants
         .iter()
         .find(|variant| variant.name == name)
-        .map(|variant| (enumeration.id.clone(), variant.tag))
+        .map(|variant| (enumeration, variant))
 }
 
 fn resolve_module_place(
