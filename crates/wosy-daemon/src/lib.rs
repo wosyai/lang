@@ -7,7 +7,7 @@ use wosy_project::{namespace_module_path, PackageRelativePath};
 use wosy_protocol::{
     imports_from_cst, source_preparation_parts, syntax_kind, token_text, walk_cst, CstEvent,
     CstKindEncoding, Delta, FileEntry,
-    FileKey, Import, InstalledGitSelection, Kind, Node, NodeId, SourceConfig, SourcePreparationEnvelope, SourceUpdate,
+    FileKey, Import, InstalledGitSelection, Kind, Node, NodeId, ParserPolicy, SourceConfig, SourcePreparationEnvelope, SourceUpdate,
 };
 use wosy_syntax::{
     typed_comment_from_token, AuthoredSpanMap, CanonicalCstRoot, CstNode, SourceIdentity, SyntaxKind,
@@ -1021,6 +1021,25 @@ impl SourceView {
         Ok(self.source_config()?.namespaces.into_iter().filter_map(|(name, namespace)| {
             namespace.git.map(|selection| (name, selection))
         }).collect())
+    }
+
+    /// Select only the acknowledged target's entry under the current Parse inputs.
+    /// Other project files and build profiles are not dependencies of root-only Parse.
+    pub fn authored_parse_entry(
+        &self, target: &str, source: &SourceIdentity, policy: &ParserPolicy,
+    ) -> Result<Option<AuthoredFile>> {
+        let config = self.source_config()?;
+        if config.target != target || config.parser.id() != policy.id() {
+            return Ok(None);
+        }
+        let file = self.files.get(&config.entry).ok_or("selected source has no entry")?;
+        if &file_source(file)? != source {
+            return Ok(None);
+        }
+        if file.metadata.policy != policy.id() {
+            return Err("selected entry has an inconsistent parser policy".into());
+        }
+        self.authored(&config.entry).map(Some)
     }
 
     /// Reconstitute the real Rowan tree from the selected root without reparsing.

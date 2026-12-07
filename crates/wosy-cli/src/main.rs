@@ -186,7 +186,7 @@ fn dep_command(action: impl FnOnce(&std::path::Path) -> Result<(), String>) -> R
 fn parse_command(target: Option<&str>) -> Result<bool, String> {
     let current = env::current_dir().map_err(|error| error.to_string())?;
     let root = discover_root(&current)?;
-    let project = ProjectContext::load_parse_target(&root, target)?;
+    let (_target_name, project) = ProjectContext::load_named_parse_target(&root, target)?;
     let source_path = project.source_path();
     let text = fs::read_to_string(&source_path)
         .map_err(|error| format!("failed to read {}: {error}", source_path.display()))?;
@@ -202,6 +202,17 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
         relative,
         revision,
     );
+    #[cfg(target_os = "linux")]
+    if let Some(retained) = ordinary_incremental::select_for_parse(
+        &root, &_target_name, &source, &project.comment_categories,
+    )? {
+        persist_cst(&root, &source.revision, &retained.cst.snapshot_json_serializable())?;
+        publish_parse(&root, &wosy_compiler::publication_from_cst(
+            &source, &retained.cst.root, &retained.comments, &[],
+        ))?;
+        eprintln!("incremental Parse reused acknowledged authored CST for {_target_name}");
+        return Ok(true);
+    }
     let (fresh, diagnostics) = parse_source_with_snapshot(source, text, &project.comment_categories);
     persist_cst(
         &root,
@@ -212,19 +223,23 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
         result: fresh.into_result(),
         diagnostics,
     };
-    let view = publication(&output);
-    let json = serialize_publication(&view).map_err(|error| error.to_string())?;
-    let output_path = root.join(".wosy/cst/current.json");
-    if let Some(parent) = output_path.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    fs::write(&output_path, format!("{json}\n")).map_err(|error| error.to_string())?;
+    publish_parse(&root, &publication(&output))?;
     render_diagnostics(
         &output.result.text,
         &output.diagnostics,
         &output.result.source,
     );
     Ok(output.diagnostics.is_empty())
+}
+
+fn publish_parse(root: &std::path::Path, view: &wosy_compiler::CstPublication) -> Result<(), String> {
+    let json = serialize_publication(view).map_err(|error| error.to_string())?;
+    let output_path = root.join(".wosy/cst/current.json");
+    if let Some(parent) = output_path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    fs::write(&output_path, format!("{json}\n")).map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {

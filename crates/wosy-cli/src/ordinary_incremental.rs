@@ -35,6 +35,41 @@ fn sibling_store(artifact: &Path) -> std::path::PathBuf {
     artifact.join("incremental")
 }
 
+pub(super) fn select_for_parse(
+    root: &Path, target: &str, source: &SourceIdentity, categories: &[String],
+) -> Result<Option<wosy_daemon::AuthoredFile>, String> {
+    if !enabled() { return Ok(None); }
+    let read = || -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+        for path in [".wosy/client.sqlite", ".wosy/cst/nodes.sqlite", ".wosy/incremental-daemon"] {
+            match fs::symlink_metadata(root.join(path)) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let custody = SourceStoreCustody::try_acquire(root)?.ok_or("incremental source store is busy")?;
+        let state = SqliteSourceState::open(root, ClientSourceLimits {
+            nodes: usize::MAX, encoded_bytes: usize::MAX,
+        })?;
+        let Some(selection) = state.capture_acknowledged_source(target)? else { return Ok(None); };
+        let policy = wosy_protocol::ParserPolicy {
+            schema: wosy_protocol::NodeId(*wosy_syntax::base_cst_schema()),
+            categories: categories.to_vec(),
+        };
+        tokio::runtime::Builder::new_current_thread().enable_time().build()?.block_on(async {
+            let store = custody.open_store()?;
+            let outcome = (|| {
+                let rooted = store.snapshot(selection.selection().root)?
+                    .ok_or("acknowledged Parse source root is missing")?;
+                rooted.authored_parse_entry(target, source, &policy)
+            })();
+            store.close().await?;
+            outcome
+        })
+    };
+    read().map_err(|error| format!("cannot read acknowledged Parse source: {error}"))
+}
+
 pub(super) fn select_for_run(manifest: &Path) -> Result<Option<SelectedArtifactGeneration>, String> {
     if !enabled() { return Ok(None); }
     let store = sibling_store(manifest.parent().ok_or("artifact manifest has no directory")?);

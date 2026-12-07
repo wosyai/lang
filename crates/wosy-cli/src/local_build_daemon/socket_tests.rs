@@ -279,3 +279,48 @@ async fn retained_source_generation_publishes_only_edited_branch_after_reopen() 
     eprintln!("consecutive generations {} -> {}: parsed {}, retained {} files, issued {} of {} graph records for one exact file",
         first.generation(), attempt.generation(), changed.parsed, changed.reused, added, complete.source.delta.nodes.len());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn ordinary_edit_reparses_only_changed_leaf_and_keeps_independent_subgraphs() {
+    let scratch = Scratch::new();
+    let project = scratch.0.canonicalize().unwrap();
+    fs::write(project.join("wosy.toml"), MANIFEST).unwrap();
+    let source = |name: &str, body: &str| {
+        fs::write(project.join(name), format!("%%start\n{body}\n%%end\n")).unwrap()
+    };
+    source("main.w", concat!(
+        "a = namespace app \"a.w\";\n",
+        "b = namespace app \"b.w\";\n",
+        "c = namespace app \"c.w\";\n",
+        "i32 answer = a.value() + b.value() + c.value();",
+    ));
+    source("a.w", "leaf = namespace app \"leaf.w\";\ni32() value = fn { leaf.value() };");
+    source("leaf.w", "i32() value = fn { 1 };");
+    source("b.w", "i32() value = fn { 2 };");
+    source("c.w", "i32() value = fn { 3 };");
+    let mut client = SqliteSourceState::open(&project, ClientSourceLimits {
+        nodes: LIMITS.records, encoded_bytes: LIMITS.record_bytes,
+    }).unwrap();
+    let store = Arc::new(SourceStore::open(&project.join("store"), 8 << 20).unwrap());
+    assert!(establish_local_build_source(&mut client, &store, "app").await.unwrap());
+    let old = client.capture_acknowledged_source("app").unwrap().unwrap();
+    source("leaf.w", "i32() value = fn { 10 };");
+    let mut edit = client.stage_local_proposal("app").unwrap();
+    assert_eq!((edit.parsed, edit.reused), (1, 4));
+    let attempt = edit.pending.expect("edit created a new immutable root");
+    assert!(matches!(publish_staged_source(&mut client, &store, "app", &mut edit, attempt).await.unwrap(),
+        Some(wosy_daemon::SourcePublicationMode::Incremental)));
+    let cold = crate::source_preparation::prepare(&project, Some("app"), None).unwrap();
+    assert_eq!((cold.parsed, cold.reused), (5, 0));
+    assert_eq!(edit.root, cold.root);
+    let previous = store.snapshot(old.selection().root).unwrap().unwrap();
+    let updated = store.snapshot(edit.root).unwrap().unwrap();
+    for (key, before) in &previous.files {
+        let path = key.path.as_path().to_str().unwrap();
+        let after = &updated.files[key];
+        assert_eq!(before.authored == after.authored, path != "leaf.w", "{path}");
+        assert_eq!(previous.modules[key] == updated.modules[key], matches!(path, "b.w" | "c.w"), "{path}");
+    }
+    drop((previous, updated));
+    Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
+}

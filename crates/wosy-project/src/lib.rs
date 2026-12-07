@@ -1298,6 +1298,10 @@ impl ProjectContext {
 
     /// Root-only parsing does not load package bindings or build profiles.
     pub fn load_parse_target(root: &Path, target: Option<&str>) -> Result<Self, String> {
+        Self::load_named_parse_target(root, target).map(|(_, project)| project)
+    }
+
+    pub fn load_named_parse_target(root: &Path, target: Option<&str>) -> Result<(String, Self), String> {
         let path = root.join("wosy.toml");
         let content = fs::read_to_string(&path)
             .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
@@ -1310,7 +1314,8 @@ impl ProjectContext {
                 scalar_string(package, "default_target")?
             }
         };
-        Self::from_manifest(root, &selected, document.as_table())
+        let project = Self::from_manifest(root, &selected, document.as_table())?;
+        Ok((selected, project))
     }
 
     pub fn from_manifest(

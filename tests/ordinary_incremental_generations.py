@@ -126,6 +126,52 @@ def expect_warm(root, profile="dev"):
     no_evaluator_pack(current(root, profile))
     return elapsed
 
+def check_parse_reuse(root):
+    def parse(opted, status=0):
+        result = subprocess.run([COMPILER, "parse", "app"], cwd=root,
+            env=OPT_IN_ENV if opted else DEFAULT_ENV, capture_output=True, text=True, timeout=30)
+        assert result.returncode == status, result.stderr
+        return result.stderr
+
+    cst = root / ".wosy/cst"
+    assert "reused acknowledged authored CST" not in parse(False)
+    ordinary = (cst / "current.json").read_bytes()
+    revision = json.loads(ordinary)["source_revision"]
+    snapshot = (cst / f"{revision}.json").read_bytes()
+    assert "reused acknowledged authored CST" in parse(True)
+    assert (cst / "current.json").read_bytes() == ordinary
+    assert (cst / f"{revision}.json").read_bytes() == snapshot
+
+    dep = root / "dependency/src/child.w"
+    original_dep = dep.read_text()
+    try:
+        dep.write_text("not WOSY")
+        assert "reused acknowledged authored CST" in parse(True)
+        assert (cst / "current.json").read_bytes() == ordinary
+    finally:
+        dep.write_text(original_dep)
+
+    manifest = root / "wosy.toml"
+    original_manifest = manifest.read_text()
+    try:
+        assert "categories = []" in original_manifest
+        manifest.write_text(original_manifest.replace("categories = []", 'categories = ["NOTE"]'))
+        assert "reused acknowledged authored CST" not in parse(True)
+    finally:
+        manifest.write_text(original_manifest)
+
+    source = root / "src/main.w"
+    text = source.read_text()
+    try:
+        source.write_text("%%start\ni32 broken = ;\n%%end\n")
+        assert "reused acknowledged authored CST" not in parse(True, 1)
+        assert (cst / "current.json").read_bytes() != ordinary
+    finally:
+        source.write_text(text)
+    assert "reused acknowledged authored CST" in parse(True)
+    assert (cst / "current.json").read_bytes() == ordinary
+
+
 def verify_lifecycle(path):
     setup(path)
     command(path, "build", opted=False)
@@ -136,6 +182,7 @@ def verify_lifecycle(path):
     assert "committed_builder_output" not in default
     assert not pointer(path).exists()
     expect_cold(path)
+    check_parse_reuse(path)
     a = generation(path)
     old = current(path)
     old_path = Path(old["executable"])
