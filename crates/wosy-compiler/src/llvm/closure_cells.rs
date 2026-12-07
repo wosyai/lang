@@ -192,16 +192,16 @@ fn bind_lexical_frame_storage<'ctx>(
     Ok(frame)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct LexicalFrameInput<'ctx, 'body> {
     pub(super) entry: FunctionValue<'ctx>,
-    pub(super) cells: &'body [PreparedCaptureCell],
+    pub(super) cells: std::borrow::Cow<'body, [PreparedCaptureCell]>,
     view_confined: bool,
 }
 
 impl<'ctx> LexicalFrameInput<'ctx, '_> {
     pub(super) fn forward_promoted_cells(
-        self,
+        &self,
         context: &'ctx Context,
         builder: &Builder<'ctx>,
         captures: &mut closure_runtime::ActiveCaptureCells<'ctx>,
@@ -213,9 +213,9 @@ impl<'ctx> LexicalFrameInput<'ctx, '_> {
         }
         let frame = self.entry.get_last_param().ok_or("missing lexical frame parameter")?
             .into_pointer_value();
-        let spec = managed_frame_storage_type(context, self.cells);
+        let spec = managed_frame_storage_type(context, &self.cells);
         let pointer = context.ptr_type(AddressSpace::default());
-        let parent_addresses = bind_lexical_frame_storage(storage, self.cells)?;
+        let parent_addresses = bind_lexical_frame_storage(storage, &self.cells)?;
         for (index, cell) in self.cells.iter().enumerate() {
             if !promotions.requires_managed_cell(&cell.identity) {
                 continue;
@@ -236,7 +236,7 @@ impl<'ctx> LexicalFrameInput<'ctx, '_> {
     // Entry receivers share the published outer binding cells. There is no
     // synthetic value parameter, name guess, or copy of the cell's contents.
     pub(super) fn install(
-        self,
+        &self,
         context: &'ctx Context,
         builder: &Builder<'ctx>,
         storage: &mut StorageBindings<'ctx>,
@@ -254,8 +254,8 @@ impl<'ctx> LexicalFrameInput<'ctx, '_> {
         };
         let mut captures = CapturedStorage::default();
         captures.enter_scope();
-        load_frame_view(context, builder, frame, self.cells, &mut captures)?;
-        bind_inherited_storage(&captures, self.cells, storage)
+        load_frame_view(context, builder, frame, &self.cells, &mut captures)?;
+        bind_inherited_storage(&captures, &self.cells, storage)
     }
 }
 
@@ -266,7 +266,7 @@ pub(super) fn construct_lexical_descriptor<'ctx>(
     context: &'ctx Context,
     builder: &Builder<'ctx>,
     destination: Option<(PointerValue<'ctx>, PointerValue<'ctx>)>,
-    lexical: LexicalFrameInput<'ctx, '_>,
+    lexical: &LexicalFrameInput<'ctx, '_>,
     storage: &StorageBindings<'ctx>,
 ) -> Result<EmitValue<'ctx>, String> {
     if lexical.cells.is_empty() {
@@ -278,8 +278,8 @@ pub(super) fn construct_lexical_descriptor<'ctx>(
     let Some((destination, owner)) = destination else {
         return Err("captured lexical callable has no planned frame view".into());
     };
-    let bound = bind_lexical_frame_storage(storage, lexical.cells)?;
-    install_frame_view(context, builder, destination, lexical.cells, &bound, owner)?;
+    let bound = bind_lexical_frame_storage(storage, &lexical.cells)?;
+    install_frame_view(context, builder, destination, &lexical.cells, &bound, owner)?;
     super::callable_value::captured_descriptor(context, builder, lexical.entry, destination)
 }
 
@@ -293,14 +293,14 @@ fn emit_owned_frame<'ctx>(
     module: &Module<'ctx>,
     builder: &Builder<'ctx>,
     target: ScalarTargetLayout,
-    frame: LexicalFrameInput<'ctx, '_>,
+    frame: &LexicalFrameInput<'ctx, '_>,
     storage: &StorageBindings<'ctx>,
     managed_cells: &BTreeMap<ReferenceBindingId, closure_runtime::CaptureNode<'ctx>>,
 ) -> Result<(EmitValue<'ctx>, closure_runtime::CaptureNode<'ctx>), String> {
     if frame.cells.is_empty() || frame.view_confined {
         return Err("owned lexical frame must be backed by a non-local captured view".into());
     }
-    let exact = bind_lexical_frame_storage(storage, frame.cells)?;
+    let exact = bind_lexical_frame_storage(storage, &frame.cells)?;
     let captures = frame.cells.iter().map(|cell| {
         let known = managed_cells.get(&cell.identity)
             .ok_or("owned frame refers to a capture without a managed declaring cell")?;
@@ -316,8 +316,8 @@ fn emit_owned_frame<'ctx>(
         .ok_or("capture frame byte count overflow")?;
     let runtime = closure_runtime::CaptureRuntime::link(context, module)?;
     let view = runtime.reserve_storage(context, builder, (bytes, target.pointer_alignment))?;
-    let ordinary_view = frame_view_type(context, frame.cells);
-    let tail = managed_frame_storage_type(context, frame.cells);
+    let ordinary_view = frame_view_type(context, &frame.cells);
+    let tail = managed_frame_storage_type(context, &frame.cells);
     let pointer_type = context.ptr_type(AddressSpace::default());
     let first_edge = u32::try_from(count + 1).map_err(|_| "capture graph offsets exceed LLVM field index width")?;
     for (ordinal, cell) in captures.iter().enumerate() {
@@ -349,7 +349,7 @@ fn frame_owner_index(cells: usize, ordinal: usize) -> Result<u32, String> {
 fn emit_confined_view_with_managed_cells<'ctx>(
     context: &'ctx Context,
     builder: &Builder<'ctx>,
-    frame: LexicalFrameInput<'ctx, '_>,
+    frame: &LexicalFrameInput<'ctx, '_>,
     storage: &StorageBindings<'ctx>,
     captures: &closure_runtime::ActiveCaptureCells<'ctx>,
     promotions: &CapturePromotionIndex,
@@ -357,10 +357,10 @@ fn emit_confined_view_with_managed_cells<'ctx>(
     if !frame.view_confined || frame.cells.is_empty() {
         return Err("forwarding a managed owner through a local frame requires an exact confinement proof".into());
     }
-    let view_type = managed_frame_storage_type(context, frame.cells);
+    let view_type = managed_frame_storage_type(context, &frame.cells);
     let view = builder.build_alloca(view_type, "borrowed_capture_view").map_err(builder_error)?;
     let no_owner = context.ptr_type(AddressSpace::default()).const_null();
-    let live = bind_lexical_frame_storage(storage, frame.cells)?;
+    let live = bind_lexical_frame_storage(storage, &frame.cells)?;
     for (index, cell) in frame.cells.iter().enumerate() {
         let owner = if promotions.requires_managed_cell(&cell.identity) {
             let cell_node = captures.nodes().get(&cell.identity)
@@ -420,7 +420,6 @@ pub(super) struct LexicalEntries<'ctx, 'body> {
     entries: BTreeMap<(u32, u32), LexicalEntry<'ctx, 'body>>,
 }
 
-#[derive(Clone, Copy)]
 struct LexicalEntry<'ctx, 'body> {
     occurrence: crate::scalar::control::AuthoredLexicalOccurrence<'body>,
     frame: LexicalFrameInput<'ctx, 'body>,
@@ -446,7 +445,8 @@ impl<'ctx, 'body> LexicalEntries<'ctx, 'body> {
         source: &wosy_syntax::SourceIdentity,
         occurrence: crate::scalar::control::AuthoredLexicalOccurrence<'body>,
         cfg: &ScalarReferenceCfg,
-        cells: &'body [PreparedCaptureCell],
+        cells: std::borrow::Cow<'body, [PreparedCaptureCell]>,
+        signature: &ScalarType,
         view_confined: bool,
         structs: &[&ScalarStruct],
         layouts: &crate::scalar::layout::ScalarLayoutIndex<'_>,
@@ -459,7 +459,6 @@ impl<'ctx, 'body> LexicalEntries<'ctx, 'body> {
         }
         let declaration = wosy_syntax::SourceSpan::new(source.clone(), span);
         let authorities = ownership::callable_return_owners(span, cfg);
-        let signature = occurrence.signature();
         let ScalarType::Callable { outputs, .. } = signature else {
             return Err("lexical callable has no checked signature".into());
         };
@@ -481,7 +480,7 @@ impl<'ctx, 'body> LexicalEntries<'ctx, 'body> {
             )?
         };
         let frame = LexicalFrameInput { entry, cells, view_confined };
-        self.entries.insert(key, LexicalEntry { occurrence, frame, descriptor_code });
+        self.entries.insert(key, LexicalEntry { occurrence, frame: frame.clone(), descriptor_code });
         Ok(frame)
     }
 
@@ -516,7 +515,7 @@ impl<'ctx, 'body> LexicalEntries<'ctx, 'body> {
         if !matches {
             return Err("lexical entry did not originate from this authored construction".into());
         }
-        Ok(LexicalFrameInput { entry: record.descriptor_code, ..record.frame })
+        Ok(LexicalFrameInput { entry: record.descriptor_code, ..record.frame.clone() })
     }
 }
 
@@ -600,6 +599,7 @@ pub(super) struct LexicalReservation<'ctx, 'body, 'outer> {
     pub(super) structs: &'outer [&'outer ScalarStruct],
     pub(super) layouts: &'outer crate::scalar::layout::ScalarLayoutIndex<'outer>,
     pub(super) target: ScalarTargetLayout,
+    pub(super) substitutions: Option<&'outer BTreeMap<String, ScalarType>>,
 }
 
 #[derive(Clone, Copy)]
@@ -639,13 +639,27 @@ impl<'ctx, 'body> LexicalReservation<'ctx, 'body, '_> {
                     self.module, path, occurrence.body(),
                 ),
             }?;
+            // Reserve each LLVM entry from the checked, concrete shape of this
+            // enclosing instantiation. The authored occurrence and capture IDs
+            // still identify the same body and exact declaration slots.
+            let (signature, cells) = match self.substitutions {
+                Some(substitutions) => (
+                    Cow::Owned(crate::scalar::substitute_type(occurrence.signature(), substitutions)),
+                    Cow::Owned(bound.cells.iter().map(|cell| {
+                        let mut cell = cell.clone();
+                        cell.ty = crate::scalar::substitute_type(&cell.ty, substitutions);
+                        cell
+                    }).collect::<Vec<_>>()),
+                ),
+                None => (Cow::Borrowed(occurrence.signature()), Cow::Borrowed(bound.cells)),
+            };
             if !view_confined {
-                for cell in bound.cells {
+                for cell in cells.iter() {
                     promotions.record(cell)?;
                 }
             }
             let input = entries.declare(
-                self.context, self.llvm, self.source, occurrence, cfg, bound.cells, view_confined,
+                self.context, self.llvm, self.source, occurrence, cfg, cells, &signature, view_confined,
                 self.structs, self.layouts, self.target,
             )?;
             let child_name = input.entry.get_name().to_str().map_err(|error| error.to_string())?;
@@ -674,14 +688,14 @@ enum AcknowledgedFramePlacement {
 fn emit_bound_construction<'ctx>(
     context: &'ctx Context,
     builder: &Builder<'ctx>,
-    frame: LexicalFrameInput<'ctx, '_>,
+    frame: &LexicalFrameInput<'ctx, '_>,
     placement: AcknowledgedFramePlacement,
     bindings: &StorageBindings<'ctx>,
 ) -> Result<EmitValue<'ctx>, String> {
     let view = match placement {
         AcknowledgedFramePlacement::Empty => None,
         AcknowledgedFramePlacement::Local => Some((
-            builder.build_alloca(frame_view_type(context, frame.cells), "lexical_frame")
+            builder.build_alloca(frame_view_type(context, &frame.cells), "lexical_frame")
                 .map_err(builder_error)?,
             context.ptr_type(AddressSpace::default()).const_null(),
         )),
@@ -692,7 +706,7 @@ fn emit_bound_construction<'ctx>(
 fn capture_constructed_value<'ctx>(
     context: &'ctx Context,
     state: &EmitState<'ctx, '_>,
-    frame: LexicalFrameInput<'ctx, '_>,
+    frame: &LexicalFrameInput<'ctx, '_>,
     span: wosy_syntax::ByteSpan,
 ) -> Result<(EmitValue<'ctx>, Option<closure_runtime::CaptureNode<'ctx>>), String> {
     if frame.cells.is_empty() {
@@ -735,7 +749,7 @@ pub(super) fn emit_literal<'ctx>(
     let frame = state.lexical_entries.ok_or("missing lexical callable inventory")?.literal(literal)?;
     // An owned literal expression starts with one temporary root. It is
     // transferred or released by the same consumer as a callable result.
-    capture_constructed_value(context, state, frame, literal.span).map(|(value, _)| value)
+    capture_constructed_value(context, state, &frame, literal.span).map(|(value, _)| value)
 }
 
 pub(super) fn emit_declaration<'ctx>(
@@ -745,20 +759,24 @@ pub(super) fn emit_declaration<'ctx>(
 ) -> Result<EmitValue<'ctx>, String> {
     use crate::scalar::control::AuthoredLexicalOccurrence as Kind;
     let frame = state.lexical_entries.ok_or("missing lexical callable inventory")?.at(Kind::Declaration(declaration))?;
-    let managed_binding = reserve_declared_capture(context, state, Some(declaration.name_span), &declaration.signature)?;
+    let signature = match state.generic_substitutions {
+        Some(substitutions) => Cow::Owned(crate::scalar::substitute_type(&declaration.signature, substitutions)),
+        None => Cow::Borrowed(&declaration.signature),
+    };
+    let managed_binding = reserve_declared_capture(context, state, Some(declaration.name_span), &signature)?;
     let destination = match managed_binding {
         Some(node) => node.payload,
-        None => entry_storage_alloca(context, state, &declaration.signature, &declaration.name)?,
+        None => entry_storage_alloca(context, state, &signature, &declaration.name)?,
     };
     // Recursive references can already identify the exact backing cell.
     state.storage.insert_with_token(
-        declaration.name.clone(), (destination, declaration.signature.clone()), Some(declaration.name_span),
+        declaration.name.clone(), (destination, signature.as_ref().clone()), Some(declaration.name_span),
     );
-    let (value, temporary) = capture_constructed_value(context, state, frame, declaration.span)?;
-    store_value(context, state, destination, &declaration.signature, value)?;
-    publish_declared_capture(context, state, managed_binding, &declaration.signature)?;
+    let (value, temporary) = capture_constructed_value(context, state, &frame, declaration.span)?;
+    store_value(context, state, destination, &signature, value)?;
+    publish_declared_capture(context, state, managed_binding, &signature)?;
     if managed_binding.is_none() {
-        register_capture_slot(context, state, destination, &declaration.signature)?;
+        register_capture_slot(context, state, destination, &signature)?;
     }
     if let Some(node) = temporary {
         let lifetime = state.capture_lifetimes.as_ref().ok_or("named closure lost its declaration scope")?;
@@ -855,7 +873,7 @@ mod tests {
         let cells = [PreparedCaptureCell::frame_fixture(identity.clone(), "shared".into(), ScalarType::I32)];
         let signature = context.i32_type().fn_type(&[], false);
         let child = declare_lexical_entry(&context, &module, "caller", &child_span, signature).unwrap();
-        let frame = LexicalFrameInput { entry: child, cells: &cells, view_confined: true };
+        let frame = LexicalFrameInput { entry: child, cells: Cow::Borrowed(&cells), view_confined: true };
 
         let parent = module.add_function("caller", signature, None);
         builder.position_at_end(context.append_basic_block(parent, "entry"));
@@ -865,7 +883,7 @@ mod tests {
         parent_bindings.track_capture_declarations([identity.declaration_span]);
         parent_bindings.insert_with_token("shared".into(), (shared, ScalarType::I32), Some(identity.declaration_span));
         builder.build_store(shared, context.i32_type().const_int(5, false)).unwrap();
-        let descriptor = take_basic(construct_lexical_descriptor(&context, &builder, Some((storage, context.ptr_type(AddressSpace::default()).const_null())), frame, &parent_bindings).unwrap())
+        let descriptor = take_basic(construct_lexical_descriptor(&context, &builder, Some((storage, context.ptr_type(AddressSpace::default()).const_null())), &frame, &parent_bindings).unwrap())
             .unwrap().into_struct_value();
         let descriptor_type = crate::llvm::memory::callable_descriptor_type(&context);
         let descriptor_slot = builder.build_alloca(descriptor_type, "descriptor").unwrap();

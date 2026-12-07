@@ -11138,6 +11138,35 @@ if (wide != 41 || narrow != 17) { core.system_panic(); };
 }
 
 #[test]
+fn lexical_entries_use_the_checked_types_of_each_enclosing_instantiation() {
+    let text = "%%start
+generic T;
+T(T)(T) factory = fn(amount) {
+    T(T) select = fn(ignored) {
+        ignored;
+        amount
+    };
+    select
+};
+u32(u32) wide = factory<u32>(1027);
+u8(u8) narrow = factory<u8>(29);
+if (wide(2) != 1027 || narrow(2) != 29) { core.system_panic(); };
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{layout:?}: {:?}", build.diagnostics());
+        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = emitted.expect("reserve concrete lexical entries and captured cells").to_text();
+            for width in ["i8", "i32"] {
+                assert!(llvm.lines().any(|line| line.contains(&format!("define internal {width}")) &&
+                    line.contains("wosy_lexical_entry") && line.contains(&format!("({width}"))), "{llvm}");
+            }
+        }
+    }
+}
+
+#[test]
 fn old_aggregate_field_and_scalar_sibling_are_saved_in_order() {
     let text = "%%start
 struct Cell { u8 value; }

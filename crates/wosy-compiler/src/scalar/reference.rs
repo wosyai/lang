@@ -7504,6 +7504,7 @@ struct CallableTargetResolver<'a> {
 
 struct CallableWalk<'a> {
     target_resolver: CallableTargetResolver<'a>,
+    generic_parameters: &'a [ScalarGenericParameter],
     prepared: bool,
     assignment_outputs: &'a HashMap<ResolvedAssignmentOutputId, ScalarType>,
     sites: Vec<ResolvedCallSite>,
@@ -7666,17 +7667,17 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
     ) -> Result<(), ReferenceAnalysisError> {
         // Detached body facts use an independent occurrence namespace. The
         // enclosing body owns only the descriptor construction occurrence.
-        let (source, declarations, assignments, prepared) = match &self.mode {
+        let (source, declarations, assignments, prepared, generic_parameters) = match &self.mode {
             WalkMode::Callable(caller) => (
                 caller.target_resolver.source, caller.target_resolver.declarations,
-                caller.assignment_outputs, caller.prepared,
+                caller.assignment_outputs, caller.prepared, caller.generic_parameters,
             ),
             WalkMode::ModuleInitialization { source, declarations, assignment_outputs } =>
-                (*source, *declarations, *assignment_outputs, true),
+                (*source, *declarations, *assignment_outputs, true, &[][..]),
             WalkMode::CallableAllocationLength(_) | WalkMode::StructuralOnly => return Ok(()),
         };
         let mut nested = walk_callable_source(
-            source, span, signature, parameter_names, parameter_spans, body, &[],
+            source, span, signature, parameter_names, parameter_spans, body, generic_parameters,
             declarations, assignments, prepared, self.occurrence_typing, names, types, Vec::new(),
         )?;
         nested.lexical_body_identity = Some(scalar_block_identity(body));
@@ -9500,6 +9501,7 @@ fn walk_callable_source(
             function_span: span,
             declarations,
         },
+        generic_parameters,
         prepared,
         assignment_outputs,
         sites: Vec::new(),
@@ -10442,66 +10444,82 @@ fn derive_function_specialized_copy_policies(
             errors.push(error());
             continue;
         }
-        let mut deferred = BTreeMap::new();
-        for template_point in &template_result.cfg.points {
-            let ty = match &template_point.kind {
-                CfgPointKind::DeferredMove { ty, .. }
-                | CfgPointKind::DeferredMoveThrough { ty, .. }
-                | CfgPointKind::DeferredArrayElement { ty, .. } => ty,
-                _ => continue,
-            };
-            let concrete_ty = substitute_type(ty, &substitutions);
-            match copy_policy(&concrete_ty, structs, enums, &generic_parameters) {
-                Ok(CopyPolicy::Move)
-                    if matches!(
-                        template_point.kind,
-                        CfgPointKind::DeferredArrayElement { .. }
-                    ) =>
-                {
-                    errors.push(ReferenceAnalysisError::MissingContext {
-                        source_span: point.source_span.clone(),
-                        reason: ReferenceAnalysisErrorReason::MoveFromArrayElement,
-                    })
+        let mut bodies = vec![(template.span, &template_result.cfg)];
+        append_lexical_specialization_bodies(&template_result.lexical, &mut bodies);
+        for (body_span, template_cfg) in bodies {
+            let mut deferred = BTreeMap::new();
+            for template_point in &template_cfg.points {
+                let ty = match &template_point.kind {
+                    CfgPointKind::DeferredMove { ty, .. }
+                    | CfgPointKind::DeferredMoveThrough { ty, .. }
+                    | CfgPointKind::DeferredArrayElement { ty, .. } => ty,
+                    _ => continue,
+                };
+                let concrete_ty = substitute_type(ty, &substitutions);
+                match copy_policy(&concrete_ty, structs, enums, &generic_parameters) {
+                    Ok(CopyPolicy::Move)
+                        if matches!(
+                            template_point.kind,
+                            CfgPointKind::DeferredArrayElement { .. }
+                        ) =>
+                    {
+                        errors.push(ReferenceAnalysisError::MissingContext {
+                            source_span: point.source_span.clone(),
+                            reason: ReferenceAnalysisErrorReason::MoveFromArrayElement,
+                        })
+                    }
+                    Ok(policy) => {
+                        deferred.insert(template_point.id.0, policy);
+                        policies.push(SpecializedCopyPolicy {
+                            call_point: point.id,
+                            template_source: source.clone(),
+                            template_function_span: body_span,
+                            template_point: template_point.id,
+                            ty: concrete_ty,
+                            policy,
+                        })
+                    }
+                    Err(_) => errors.push(error()),
                 }
-                Ok(policy) => {
-                    deferred.insert(template_point.id.0, policy);
-                    policies.push(SpecializedCopyPolicy {
-                        call_point: point.id,
-                        template_source: source.clone(),
-                        template_function_span: template.span,
-                        template_point: template_point.id,
-                        ty: concrete_ty,
-                        policy,
-                    })
-                }
-                Err(_) => errors.push(error()),
             }
-        }
-        if !deferred.is_empty() {
-            let template_cfg = &template_result.cfg;
-            let mut points = template_cfg.initial_points.clone();
-            let mut facts = template_cfg.facts.clone();
-            let transferred = transfer_reference_facts(
-                ReferenceTransferCfg {
-                    initial_points: &template_cfg.initial_points,
-                    points: &mut points,
-                    facts: &mut facts,
-                    allocations: &template_cfg.allocations,
-                },
-                &deferred,
-                &HashMap::new(),
-                None,
-                None,
-            );
-            errors.extend(transferred.into_iter().map(|error| {
-                ReferenceAnalysisError::MissingContext {
-                    source_span: point.source_span.clone(),
-                    reason: error.reason(),
-                }
-            }));
+            if !deferred.is_empty() {
+                let mut points = template_cfg.initial_points.clone();
+                let mut facts = template_cfg.facts.clone();
+                let transferred = transfer_reference_facts(
+                    ReferenceTransferCfg {
+                        initial_points: &template_cfg.initial_points,
+                        points: &mut points,
+                        facts: &mut facts,
+                        allocations: &template_cfg.allocations,
+                    },
+                    &deferred,
+                    &HashMap::new(),
+                    None,
+                    None,
+                );
+                errors.extend(transferred.into_iter().map(|error| {
+                    ReferenceAnalysisError::MissingContext {
+                        source_span: point.source_span.clone(),
+                        reason: error.reason(),
+                    }
+                }));
+            }
         }
     }
     (FunctionPolicyResult { policies, arms }, errors)
+}
+
+// Detached lexical bodies have independent point ordinals. Keep their own
+// source span on every instantiated policy rather than replaying them in the
+// enclosing function's CFG namespace.
+fn append_lexical_specialization_bodies<'a>(
+    lexical: &'a [PreparedLexicalFlow],
+    bodies: &mut Vec<(ByteSpan, &'a ScalarReferenceCfg)>,
+) {
+    for body in lexical {
+        bodies.push((body.span, &body.cfg));
+        append_lexical_specialization_bodies(&body.children, bodies);
+    }
 }
 
 struct CheckedContractReturn {

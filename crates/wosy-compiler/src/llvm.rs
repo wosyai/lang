@@ -928,6 +928,7 @@ fn emit_single_module_llvm<'a>(
             .map(|nodes| closure_cells::LexicalReservation {
                 context: &context, llvm: &module, source, generic_input: &generic_input,
                 module: 0, owner: closure_cells::LexicalReservationOwner::Body { item, arm }, structs: &structs, layouts: &layouts, target: target_layout,
+                substitutions: substitutions_by_symbol.get(name),
             }.reserve(name, nodes.lexical_constructions()))
             .transpose()?;
         emit_function(
@@ -976,7 +977,7 @@ fn emit_single_module_llvm<'a>(
                     substitutions_by_symbol.get(name),
                     child.cfg,
                     Some(&child.nodes),
-                    Some(child.input),
+                    Some(&child.input),
                     Some(&child.entries),
                     uses_owned_capture_runtime.then_some((&prepared.promotions, source)),
                     &initializer_symbols,
@@ -995,6 +996,7 @@ fn emit_single_module_llvm<'a>(
             context: &context, llvm: &module, source, generic_input: &generic_input,
             module: 0, owner: closure_cells::LexicalReservationOwner::Initializer,
             structs: &structs, layouts: &layouts, target: target_layout,
+            substitutions: None,
         }.reserve("main", nodes.lexical_constructions()))
         .transpose()?;
     if let Some(prepared) = &startup {
@@ -1003,7 +1005,7 @@ fn emit_single_module_llvm<'a>(
             emit_function(
                 prepared_render, None, &context, &builder, &functions, &call_targets,
                 &signatures, &runtime_array_results, &dynamic_owner_outputs, &globals,
-                child.occurrence.into(), None, child.cfg, Some(&child.nodes), Some(child.input),
+                child.occurrence.into(), None, child.cfg, Some(&child.nodes), Some(&child.input),
                 Some(&child.entries),
                 uses_owned_capture_runtime.then_some((&prepared.promotions, source)),
                 &initializer_symbols, entry, &names, &module, &structs, &layouts, target_layout,
@@ -1551,6 +1553,7 @@ fn emit_project_llvm<'a>(
             .map(|nodes| closure_cells::LexicalReservation {
                 context: &context, llvm: &module, source: &source_module.source, generic_input: &generic_input,
                 module: ordinal, owner: closure_cells::LexicalReservationOwner::Body { item, arm }, structs: &all_structs, layouts: &layouts, target: target_layout,
+                substitutions: substitutions_by_symbol.get(name),
             }.reserve(name, nodes.lexical_constructions()))
             .transpose()?;
         emit_project_function(
@@ -1601,7 +1604,7 @@ fn emit_project_llvm<'a>(
                     substitutions_by_symbol.get(name),
                     child.cfg,
                     Some(&child.nodes),
-                    Some(child.input),
+                    Some(&child.input),
                     Some(&child.entries),
                     uses_owned_capture_runtime.then_some((&prepared.promotions, &source_module.source)),
                     &initializer_symbols,
@@ -1630,6 +1633,7 @@ fn emit_project_llvm<'a>(
                 context: &context, llvm: &module, source: &source_module.source, generic_input: &generic_input,
                 module: ordinal, owner: closure_cells::LexicalReservationOwner::Initializer,
                 structs: &all_structs, layouts: &layouts, target: target_layout,
+                substitutions: None,
             }.reserve(&project_function_name(&source_module.source, "main"), nodes.lexical_constructions())?;
             startup_promotions.merge(&prepared.promotions)?;
             startup[position] = Some(prepared);
@@ -1643,7 +1647,7 @@ fn emit_project_llvm<'a>(
             emit_project_function(
                 prepared_render, None, &context, &builder, &functions, &call_targets,
                 &signatures, &runtime_array_results, &dynamic_owner_outputs,
-                child.occurrence.into(), None, child.cfg, Some(&child.nodes), Some(child.input),
+                child.occurrence.into(), None, child.cfg, Some(&child.nodes), Some(&child.input),
                 Some(&child.entries),
                 uses_owned_capture_runtime.then_some((&startup_promotions, &source_module.source)),
                 &initializer_symbols, source_module, &modules, &globals, &names,
@@ -2980,7 +2984,7 @@ fn emit_function<'ctx, 'module>(
     generic_substitutions: Option<&'module BTreeMap<String, ScalarType>>,
     reference_cfg: &ScalarReferenceCfg,
     body_call_nodes: Option<&'module CallableBodyCallNodes<'module>>,
-    lexical_frame: Option<closure_cells::LexicalFrameInput<'ctx, 'module>>,
+    lexical_frame: Option<&closure_cells::LexicalFrameInput<'ctx, 'module>>,
     lexical_entries: Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>,
     capture_plan: Option<(&'module closure_cells::CapturePromotionIndex, &wosy_syntax::SourceIdentity)>,
     initializer_symbols: &'module InitializerSymbols,
@@ -2991,6 +2995,12 @@ fn emit_function<'ctx, 'module>(
     layouts: &'module crate::scalar::layout::ScalarLayoutIndex<'module>,
     target_layout: ScalarTargetLayout,
 ) -> Result<(), String> {
+    let emitted_signature = if let (Some(_), Some(substitutions)) = (lexical_frame, generic_substitutions) {
+        Cow::Owned(crate::scalar::substitute_type(function.signature, substitutions))
+    } else {
+        Cow::Borrowed(function.signature)
+    };
+    let function = EmissionBody { signature: &emitted_signature, ..function };
     let value = match lexical_frame {
         Some(frame) => frame.entry,
         None => *functions.get(name).ok_or_else(|| format!("unknown LLVM function {name}"))?,
@@ -3366,7 +3376,7 @@ fn emit_project_function<'ctx, 'module>(
     generic_substitutions: Option<&'module BTreeMap<String, ScalarType>>,
     reference_cfg: &ScalarReferenceCfg,
     body_call_nodes: Option<&'module CallableBodyCallNodes<'module>>,
-    lexical_frame: Option<closure_cells::LexicalFrameInput<'ctx, 'module>>,
+    lexical_frame: Option<&closure_cells::LexicalFrameInput<'ctx, 'module>>,
     lexical_entries: Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>,
     capture_plan: Option<(&'module closure_cells::CapturePromotionIndex, &wosy_syntax::SourceIdentity)>,
     initializer_symbols: &'module InitializerSymbols,
@@ -3381,6 +3391,12 @@ fn emit_project_function<'ctx, 'module>(
     layouts: &'module crate::scalar::layout::ScalarLayoutIndex<'module>,
     target_layout: ScalarTargetLayout,
 ) -> Result<(), String> {
+    let emitted_signature = if let (Some(_), Some(substitutions)) = (lexical_frame, generic_substitutions) {
+        Cow::Owned(crate::scalar::substitute_type(function.signature, substitutions))
+    } else {
+        Cow::Borrowed(function.signature)
+    };
+    let function = EmissionBody { signature: &emitted_signature, ..function };
     let value = match lexical_frame {
         Some(frame) => frame.entry,
         None => *functions.get(name).ok_or_else(|| format!("unknown LLVM function {name}"))?,
