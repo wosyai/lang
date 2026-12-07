@@ -7630,7 +7630,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                         }
                         // A prepared bare predicate is evaluated on the exact row,
                         // but is not a real startup call and cannot mark its leaf reached.
-                        if parent_exact_predicate(&trace.borrow(), frame, &child, call) {
+                        if parent_exact_predicate(&trace.borrow(), frame, child.source, child.body, call) {
                             trace.borrow_mut().charge_plain_history_frame(child.body).ok_or(ProjectCheck::Unsupported)?;
                             frames.push(child);
                             continue;
@@ -7789,7 +7789,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     #[cfg(feature = "internal-checker")]
                     if let Some(trace) = collection.and_then(|ordered| ordered.failures.borrow().startup_search.clone()) {
                         if hypothetical {
-                            if !parent_exact_predicate(&trace.borrow(), parent, &completed, effect)
+                            if !parent_exact_predicate(&trace.borrow(), parent, completed.source, completed.body, effect)
                                 || !matches!(&result, ActualCallResult::Integer(value)
                                     if super::checker_flow::bool_result_lane(value).is_some())
                             { return Err(ProjectCheck::Unsupported); }
@@ -17079,12 +17079,12 @@ fn has_bound_startup_bool_return(body: &FunctionCallSites, call: OccurrenceOrdin
 #[cfg(feature = "internal-checker")]
 fn parent_exact_predicate(
     trace: &failure_search::StartUpSearch, parent: &ExactCallActivation<'_>,
-    child: &ExactCallActivation<'_>, effect: ExactCallEffect<'_>,
+    child_source: &SourceIdentity, child_body: &FunctionCallSites, effect: ExactCallEffect<'_>,
 ) -> bool {
-    trace.proof_free_scalar_initializers && parent.plain_unit_frame && parent.source == child.source
+    trace.proof_free_scalar_initializers && parent.plain_unit_frame && parent.source == child_source
         && matches!(effect, ExactCallEffect::Scalar { binding: None, ty, .. } if *ty == ScalarType::Bool)
         && parent.body.structure.checker_ordinary_directive_calls.contains_key(&effect.occurrence())
-        && closed_independent_boolean_root(child.body) && child.body.structure.checker_directives.is_empty()
+        && closed_independent_boolean_root(child_body) && child_body.structure.checker_directives.is_empty()
 }
 
 #[cfg(feature = "internal-checker")]
