@@ -149,17 +149,49 @@ pub(super) fn collect_body_overload_reservations(
     Ok(())
 }
 
+pub(super) enum IndirectCall<'a> {
+    Body {
+        target: &'a ResolvedCallTarget,
+        signature: Option<(&'a [ScalarType], &'a ScalarOutputSequence)>,
+    },
+    Initializer {
+        target: &'a ModuleInitializationCallTarget,
+        signature: Option<(&'a [ScalarType], &'a ScalarOutputSequence)>,
+    },
+}
+
+impl<'a> IndirectCall<'a> {
+    fn signature(&self) -> Option<(&'a [ScalarType], &'a ScalarOutputSequence)> {
+        // Match only actual storage-bearing targets. A function declaration has
+        // its own concrete signature and may not take this dispatch path.
+        match self {
+            Self::Body {
+                target: ResolvedCallTarget::LocalCallable(_)
+                    | ResolvedCallTarget::ModuleCallable { .. }
+                    | ResolvedCallTarget::CallableField { .. },
+                signature,
+            }
+            | Self::Initializer {
+                target: ModuleInitializationCallTarget::CallableBinding(_)
+                    | ModuleInitializationCallTarget::CallableField { .. },
+                signature,
+            } => *signature,
+            _ => None,
+        }
+    }
+}
+
 pub(super) enum PreparedCall<'symbols> {
     Core(CoreOperationId),
     Symbol(Cow<'symbols, str>),
-    Indirect,
+    Indirect(IndirectCall<'symbols>),
 }
 
 impl PreparedCall<'_> {
     pub(super) fn symbol(&self) -> Option<&str> {
         match self {
             Self::Symbol(symbol) => Some(symbol),
-            Self::Core(_) | Self::Indirect => None,
+            Self::Core(_) | Self::Indirect(_) => None,
         }
     }
 }
@@ -177,7 +209,8 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
             return Ok(None);
         }
         let selected = if let Some(nodes) = self.body_call_nodes {
-            match nodes.target(expression)? {
+            let target = nodes.target(expression)?;
+            match target {
                 ResolvedCallTarget::Core(operation) => PreparedCall::Core(*operation),
                 ResolvedCallTarget::ModuleCallable {
                     source,
@@ -186,7 +219,10 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
                 } => {
                     let declaration = SourceSpan::new(source.clone(), *declaration_span);
                     if self.symbols().callable_bindings.contains(&declaration) {
-                        PreparedCall::Indirect
+                        PreparedCall::Indirect(IndirectCall::Body {
+                            target,
+                            signature: nodes.indirect_signature(expression),
+                        })
                     } else {
                         let ScalarExpression::Call { type_arguments, .. } = expression else {
                             unreachable!("callable body call node");
@@ -212,7 +248,10 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
                     self.external_symbol(&SourceSpan::new(source.clone(), *declaration_span))?,
                 ),
                 ResolvedCallTarget::LocalCallable(_) | ResolvedCallTarget::CallableField { .. } => {
-                    PreparedCall::Indirect
+                    PreparedCall::Indirect(IndirectCall::Body {
+                            target,
+                            signature: nodes.indirect_signature(expression),
+                        })
                 }
             }
         } else if let Some(nodes) = self.initializer_nodes {
@@ -220,7 +259,10 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
                 ModuleInitializationCallTarget::Core(operation) => PreparedCall::Core(*operation),
                 target => match self.initializer_symbol(target)? {
                     Some(symbol) => PreparedCall::Symbol(symbol),
-                    None => PreparedCall::Indirect,
+                    None => PreparedCall::Indirect(IndirectCall::Initializer {
+                        target,
+                        signature: nodes.indirect_signature(expression),
+                    }),
                 },
             }
         } else {
@@ -410,7 +452,10 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
                     _ => None,
                 })
             }
-            PreparedCall::Indirect => Ok(None),
+            PreparedCall::Indirect(call) => Ok(call
+                .signature()
+                .and_then(|(_, outputs)| outputs.outputs.first())
+                .map(|output| output.ty.clone())),
             PreparedCall::Symbol(symbol) => {
                 let Some(ScalarType::Callable { outputs, .. }) = self.signatures.get(symbol.as_ref())
                 else {

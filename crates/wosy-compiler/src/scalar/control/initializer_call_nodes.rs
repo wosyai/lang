@@ -18,6 +18,7 @@ pub(crate) struct InitializerCallNodes<'a> {
     source: &'a SourceIdentity,
     targets: HashMap<*const ScalarExpression, (usize, &'a ModuleInitializationCallTarget)>,
     members: HashMap<*const ScalarExpression, BoundInitializerMember<'a>>,
+    call_signatures: HashMap<*const ScalarExpression, &'a CheckedCallSignature>,
     float_types: HashMap<*const ScalarExpression, &'a ScalarType>,
     match_outputs: HashMap<*const ScalarExpression, &'a [ScalarType]>,
     integer_conversion_sources: HashMap<*const ScalarExpression, &'a ScalarType>,
@@ -33,6 +34,13 @@ pub(crate) struct BoundInitializerMember<'a> {
 }
 
 impl<'a> InitializerCallNodes<'a> {
+    pub(crate) fn indirect_signature(
+        &self, expression: &ScalarExpression,
+    ) -> Option<(&'a [ScalarType], &'a ScalarOutputSequence)> {
+        let signature = self.call_signatures.get(&std::ptr::from_ref(expression))?;
+        Some((&signature.parameters, &signature.outputs))
+    }
+
     pub(crate) fn checked_match_outputs(&self, expression: &ScalarExpression) -> Option<&'a [ScalarType]> {
         self.match_outputs.get(&std::ptr::from_ref(expression)).copied()
     }
@@ -55,6 +63,7 @@ impl<'a> InitializerCallNodes<'a> {
             source: &region.source,
             targets: HashMap::with_capacity(topology.calls.len()),
             members: HashMap::with_capacity(topology.identities.members.len()),
+            call_signatures: HashMap::new(),
             float_types: HashMap::new(),
             match_outputs: HashMap::new(),
             integer_conversion_sources: HashMap::new(),
@@ -109,7 +118,14 @@ impl<'a> InitializerCallNodes<'a> {
                     }
                 }
             }
-            nodes.targets.insert(std::ptr::from_ref(expression), (ordinal.0, target));
+            let address = std::ptr::from_ref(expression);
+            if matches!(target, ModuleInitializationCallTarget::CallableBinding(_)
+                    | ModuleInitializationCallTarget::CallableField { .. }) {
+                if let Some(signature) = topology.checked_call_signatures.get(&ordinal) {
+                    nodes.call_signatures.insert(address, signature);
+                }
+            }
+            nodes.targets.insert(address, (ordinal.0, target));
             Ok(())
         };
         let mut bind_type = |ordinal, expression: &'a ScalarExpression| {
@@ -721,6 +737,14 @@ impl<'a> InitializerFacts<'a> {
 }
 
 impl<'a> CallableBodyCallNodes<'a> {
+    pub(crate) fn indirect_signature(
+        &self, expression: &ScalarExpression,
+    ) -> Option<(&'a [ScalarType], &'a ScalarOutputSequence)> {
+        let ordinal = self.proof_nodes.expressions.get(&std::ptr::from_ref(expression))?;
+        let signature = self.proof_nodes.calls?.checked_call_signatures.get(ordinal)?;
+        Some((&signature.parameters, &signature.outputs))
+    }
+
     pub(crate) fn block_ordinal(&self, block: &ScalarBlock) -> Option<usize> {
         self.proof_nodes.blocks.get(&std::ptr::from_ref(block)).map(|ordinal| ordinal.0)
     }
