@@ -571,8 +571,17 @@ startup();
             actual = invoke(binary, warm, profile, flags)
             assert actual == invoke(binary, cold, profile, flags) == invoke(incumbent, reference, profile, flags) == expected, (
                 profile, flags, actual, expected)
-            assert invoke(binary, warm, profile, flags) == expected
-    print("scoped Boolean state and first/all diagnostics matched warm and cold on both layouts")
+            # Authored files have create-new semantics. An occupied output
+            # is a publication failure in both fresh and retained Check,
+            # even when the requested bytes happen to match.
+            refused = invoke(binary, warm, profile, flags)
+            assert refused == invoke(incumbent, reference, profile, flags), (profile, flags, refused)
+            assert refused[0] == 2 and b"already exists" in refused[2] and refused[3] == expected[3], refused
+            for name in expected[3]:
+                (warm / ".wosy/outputs/check" / name).unlink()
+            reopened = invoke(binary, warm, profile, flags)
+            assert reopened == expected, (profile, flags, reopened)
+    print("scoped Boolean first/all diagnostics and create-new output matched warm and cold on both layouts")
 
 
 def bounded_query_reuse(binary, incumbent):
@@ -625,6 +634,41 @@ core.require(after == 10, { .stdout = "LATER"; .stderr = ""; .code = 12; .files 
             print(profile, scope or "default", "proved bounded reuse and precise newly reached work", flush=True)
 
 
+def bounded_admission_parity(binary, incumbent):
+    """The packaged default does not fall back when its bound owner is absent."""
+    binary, incumbent = (Path(path).absolute() for path in (binary, incumbent))
+    with tempfile.TemporaryDirectory(prefix="wosy-bounded-admission-", dir=binary.parents[2]) as tmp:
+        base = Path(tmp)
+        (base / "bin").mkdir()
+        without_owner = base / "bin/wosy"
+        os.link(binary, without_owner)
+        project = base / "project"
+        source = fixture(project, "true", nested=True, single=True)
+        source.write_text("""%%start
+i32 before = 5 + 7;
+core.require(before == 12, { .stdout = ""; .stderr = ""; .code = 9; .files = []; });
+%%end
+""")
+        def run(cli, args):
+            result = subprocess.run([cli, *args], cwd=project, capture_output=True, timeout=30)
+            return result.returncode, result.stdout, result.stderr
+        for profile in ("dev", "wasm"):
+            args = ["check", "app", "--profile", profile]
+            assert run(binary, args) == run(incumbent, args) == (0, b"", b"")
+            denied = run(without_owner, args)
+            assert denied[0] == 2 and denied[1] == b"" and b"cannot open the packaged companion" in denied[2]
+            # The same canonical load error formatter uses the requested cap.
+            before = source.read_text()
+            source.write_text("%%start\nthis = ;\nother = ;\n%%end\n")
+            try:
+                for flags in ([], ["--max-errors", "2"]):
+                    oracle = run(incumbent, args+flags)
+                    assert oracle[0] == 2 and b"S0001" in oracle[2], oracle
+                    assert run(binary, args+flags) == oracle
+            finally:
+                source.write_text(before)
+
+
 def observe_queries(binary, incumbent):
     bounded_query_reuse(binary, incumbent)
     proof_reuse(binary, incumbent)
@@ -651,5 +695,6 @@ if __name__ == "__main__":
         if observed or "--include-lifecycle" in options:
             standard_command_lifecycle(binary, incumbent)
         malformed_parity(binary, incumbent)
+        bounded_admission_parity(binary, incumbent)
         standard_command_parity(binary, incumbent)
         print("installed Check custody, diagnostic parity and requested public lifecycle tests passed")
