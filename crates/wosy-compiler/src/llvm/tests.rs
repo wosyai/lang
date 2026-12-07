@@ -11358,6 +11358,8 @@ data = namespace package "src/store.w";
 unit() update = fn {
     data.record.value, data.record.bytes[0] = 9, 8;
     data.values[1] = 7;
+    u64 lane = 0;
+    data.values[lane] = data.record.bytes[lane];
 };
 update();
 %%end"#.into(), &[]);

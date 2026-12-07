@@ -4395,6 +4395,15 @@ fn derive_executable_item(node: &CstNode) -> ScalarBlockItem {
     }
 }
 
+// Only a direct named member can use the legacy receiver/name pair.
+fn assignment_member_receiver(place: &ScalarPlace) -> Option<(String, ByteSpan)> {
+    let ScalarPlace::Field { base, .. } = place else { return None; };
+    match base.as_ref() {
+        ScalarPlace::Name { name, span } => Some((name.clone(), *span)),
+        _ => None,
+    }
+}
+
 fn derive_assignment(node: &CstNode) -> ScalarAssignment {
     let targets_node = direct_nodes(node)
         .into_iter()
@@ -4415,10 +4424,11 @@ fn derive_assignment(node: &CstNode) -> ScalarAssignment {
                 .collect();
             let target = identifiers.last().expect("assignment target name");
             let place = derive_place(&target_node);
+            let receiver = assignment_member_receiver(&place);
             ScalarAssignmentTarget {
-                receiver: (identifiers.len() == 2).then(|| identifiers[0].text().to_owned()),
+                receiver: receiver.as_ref().map(|(name, _)| name.clone()),
                 target: target.text().to_owned(),
-                receiver_span: (identifiers.len() == 2).then(|| token_span(&identifiers[0])),
+                receiver_span: receiver.map(|(_, span)| span),
                 target_span: token_span(target),
                 span: ByteSpan::new(
                     wosy_syntax::byte_span(&target_node).start,
@@ -4428,22 +4438,11 @@ fn derive_assignment(node: &CstNode) -> ScalarAssignment {
             }
         })
         .collect::<Vec<_>>();
-    let target_node = direct_nodes(node)
-        .into_iter()
-        .find(|child| child.kind() == SyntaxKind::AssignmentTarget)
-        .or_else(|| {
-            node.descendants()
-                .find(|child| child.kind() == SyntaxKind::AssignmentTarget)
-        })
-        .expect("assignment target node");
-    let identifiers: Vec<CstToken> = target_node
-        .descendants_with_tokens()
-        .filter_map(|element| match element {
-            NodeOrToken::Token(token) if token.kind() == SyntaxKind::Identifier => Some(token),
-            _ => None,
-        })
-        .collect();
-    let target = identifiers.last().expect("assignment target name");
+    let primary = targets.first().expect("assignment target");
+    let receiver = primary.receiver.clone();
+    let target = primary.target.clone();
+    let receiver_span = primary.receiver_span;
+    let target_span = primary.target_span;
     let output_list = direct_nodes(node)
         .into_iter()
         .find(|child| child.kind() == SyntaxKind::OutputList)
@@ -4455,10 +4454,10 @@ fn derive_assignment(node: &CstNode) -> ScalarAssignment {
         .collect::<Vec<_>>();
     let value = values[0].clone();
     ScalarAssignment {
-        receiver: (identifiers.len() == 2).then(|| identifiers[0].text().to_owned()),
-        target: target.text().to_owned(),
-        receiver_span: (identifiers.len() == 2).then(|| token_span(&identifiers[0])),
-        target_span: token_span(&target),
+        receiver,
+        target,
+        receiver_span,
+        target_span,
         targets,
         value,
         values,
