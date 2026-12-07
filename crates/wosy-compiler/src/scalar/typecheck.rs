@@ -5400,6 +5400,13 @@ fn is_addressable_checked_reference_type(ty: &ScalarType) -> bool {
     )
 }
 
+fn checked_inline_copy_record<'a>(
+    ty: &ScalarType, lookup: &dyn Fn(&ScalarStructId) -> Option<&'a ScalarStruct>,
+) -> bool {
+    matches!(ty, ScalarType::Struct(id) if lookup(id).is_some_and(|row| row.copy_policy == CopyPolicy::Copy))
+        && super::reference::aggregate::ordinary_inline_row(ty, lookup)
+}
+
 fn checked_address_type(
     mutability: ScalarReferenceMutability,
     place: &ScalarPlace,
@@ -5419,7 +5426,11 @@ fn checked_address_type(
     }
     if permits_named_checked_field_borrow(place, mutability, scope) {
         let inner = checked_dereference_type(place, span, scope, program, diagnostics, false, overloads, inference);
-        if super::reference::aggregate::ordinary_value(&inner) {
+        // Type the inline place without granting permission to borrow it.
+        // Ownership still has to prove the live exclusive route.
+        let inline_record = mutability == ScalarReferenceMutability::Mutable
+            && checked_inline_copy_record(&inner, &|id| program.structs.iter().find(|row| row.id == *id));
+        if super::reference::aggregate::ordinary_value(&inner) || inline_record {
             return ScalarType::CheckedReference { mutability, inner: Box::new(inner) };
         }
         if inner != ScalarType::Error {
@@ -5562,7 +5573,11 @@ fn checked_address_type_in_module(
     }
     if permits_named_checked_field_borrow(place, mutability, scope) {
         let inner = checked_dereference_type_in_module(place, span, scope, module, modules, diagnostics, false, overloads, inference);
-        if super::reference::aggregate::ordinary_value(&inner) {
+        let inline_record = mutability == ScalarReferenceMutability::Mutable
+            && checked_inline_copy_record(&inner, &|id|
+                modules.get(overloads.module_ordinal_for_source(&id.source)?)?
+                    .structs.get(id.index).filter(|structure| &structure.id == id));
+        if super::reference::aggregate::ordinary_value(&inner) || inline_record {
             return ScalarType::CheckedReference { mutability, inner: Box::new(inner) };
         }
         if inner != ScalarType::Error {

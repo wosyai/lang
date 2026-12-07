@@ -3754,12 +3754,20 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 if matches!(place, ScalarPlace::Dereference { .. }) {
                                     return aggregate::ordinary_value(inner);
                                 }
-                                if self.has_joined_root_reborrow {
-                                    return false;
-                                }
                                 let checked_types = &self.call_sites.structure.checked_types;
-                                let Some(field_type) = checked_types.places.get(&place_ordinal)
-                                    .filter(|ty| aggregate::ordinary_value(ty)) else { return false; };
+                                let row = |ty: &ScalarType| matches!(ty, ScalarType::Struct(_))
+                                    && aggregate::ordinary_inline_row(ty, &|id| self.structs.iter().find(|row| row.id == *id));
+                                let Some(field_type) = checked_types.places.get(&place_ordinal) else { return false; };
+                                if self.has_joined_root_reborrow {
+                                    // Accept one direct scalar projection of the proved
+                                    // selected inline record, never an indexed descendant.
+                                    if self.joined_mutable_child.as_ref() != Some(&binding) || !row(inner)
+                                        || !aggregate::ordinary_value(field_type) || direct_checked_field_base(place).is_none()
+                                    { return false; }
+                                } else if !(aggregate::ordinary_value(field_type)
+                                    || (*mutability == ScalarReferenceMutability::Mutable && row(field_type)
+                                        && direct_checked_field_base(place).is_some()))
+                                { return false; }
                                 let (field_place, index) = joined_projection_field(proof_place.as_ref());
                                 if !matches!(direct_checked_field_base(field_place),
                                     Some((written, ScalarFieldReference::Resolved(field)))
@@ -6392,7 +6400,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 && self.joined_mutable_child.is_none()
                                 && matches!(ty, ScalarType::CheckedReference {
                                     mutability: ScalarReferenceMutability::Mutable, inner,
-                                } if aggregate::ordinary_value(inner))
+                                } if aggregate::ordinary_value(inner)
+                                    || (matches!(inner.as_ref(), ScalarType::Struct(_))
+                                        && aggregate::ordinary_inline_row(inner, &|id| self.structs.iter().find(|row| row.id == *id))))
                                 && matches!(self.cfg.points[value.0].kind,
                                     CfgPointKind::ReborrowThrough { mode: ScalarReferenceMutability::Mutable, .. })
                                 && self.cfg.points[value.0].successors.as_slice() == [bind]
@@ -12040,9 +12050,16 @@ fn joined_root_reborrow_binding<'a>(
                     mode: ScalarReferenceMutability::Mutable, ..
                 });
                 if let CfgPointKind::ReborrowThrough {
-                    mode, place: ScalarPlace::Dereference { pointer, .. }, pointer_point,
+                    mode, place, pointer_point,
                 } = &deref.kind
                 {
+                    let pointer = match place {
+                        ScalarPlace::Dereference { pointer, .. } => pointer.as_ref(),
+                        place => match direct_checked_field_base(place) {
+                            Some((pointer, ScalarFieldReference::Resolved(_))) if writable && birth == point.id => pointer,
+                            _ => return None,
+                        },
+                    };
                     if *mode == ScalarReferenceMutability::Mutable {
                         if !mutable || birth != point.id || exclusive_descendant {
                             return None;
@@ -12052,7 +12069,7 @@ fn joined_root_reborrow_binding<'a>(
                         return None;
                     }
                     if descendant_sites.binary_search(&deref.id).is_err()
-                        || *pointer_point != rest.id || !matches!(pointer.as_ref(), ScalarExpression::Name { span, .. }
+                        || *pointer_point != rest.id || !matches!(pointer, ScalarExpression::Name { span, .. }
                             if *span == rest.source_span.range)
                     { return None; }
                     let [bind] = deref.successors.as_slice() else { return None };
