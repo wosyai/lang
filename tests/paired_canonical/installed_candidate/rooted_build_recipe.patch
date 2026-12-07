@@ -6863,6 +6863,37 @@ index 3e2d216..f9c43b3 100644
 +    assert_eq!(restored.locked(), base.locked());
 +    assert_eq!(restored_bytes, original);
 +}
+diff --git a/crates/wosy-cli/tests/main_flow_input.rs b/crates/wosy-cli/tests/main_flow_input.rs
+index 31ce44b..9d3cef4 100644
+--- a/crates/wosy-cli/tests/main_flow_input.rs
++++ b/crates/wosy-cli/tests/main_flow_input.rs
+@@ -1483,7 +1483,7 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
+ #[test]
+ fn authored_root_artifacts_select_distinct_exact_partitions_in_one_profile() {
+     use wosy_daemon::{BaseCstAdmissionLimits, RootedLlvmOrigin, RootedLlvmProjection, RootedLlvmUnsupported,
+-        RootedNamedArtifact, RootedNamedArtifactProjection};
++        RootedDeclaredArtifacts, RootedNamedArtifact, RootedNamedArtifactProjection};
+     let scratch = project();
+     let root = &scratch.0;
+     fs::write(root.join("main.w"), "%%start\nu32() draw = fn { 7 };\n%%end\n").unwrap();
+@@ -1513,9 +1513,15 @@ panel_draw = "draw"
+             let worker = Arc::clone(&worker);
+             async move {
+                 let session = worker.open_build_diagnostics(selected, Duration::from_secs(10)).await.unwrap().unwrap();
++                let RootedDeclaredArtifacts::Selected { root, profile, mut variants } =
++                    session.project_declared_root_artifacts("dev".into(), limits, usize::MAX).await.unwrap()
++                    else { panic!("retained declared roster"); };
++                assert_eq!(profile, "dev");
++                assert_eq!(variants.keys().map(String::as_str).collect::<Vec<_>>(), ["main", "panel"]);
++                let Some(RootedNamedArtifactProjection::Emitted(main)) = variants.remove("main") else { panic!("native root variant") };
++                let Some(RootedNamedArtifactProjection::Emitted(panel)) = variants.remove("panel") else { panic!("WASI root variant") };
++                assert_eq!(root, main.partition.source_root);
+                 let pick = |id: &'static str| session.project_named_root_artifact("dev".into(), id.into(), limits, usize::MAX);
+-                let RootedNamedArtifactProjection::Emitted(main) = pick("main").await.unwrap() else { panic!("native root variant") };
+-                let RootedNamedArtifactProjection::Emitted(panel) = pick("panel").await.unwrap() else { panic!("WASI root variant") };
+                 assert_eq!((&*main.manifest_key, &*main.artifact_identity, &*main.output), ("main", "Main", "native"));
+                 assert_eq!((&*panel.manifest_key, &*panel.artifact_identity, &*panel.output), ("panel", "Panel", "wasm-wasip1"));
+                 assert_eq!(main.partition.source_root, panel.partition.source_root);
 diff --git a/crates/wosy-compiler/Cargo.toml b/crates/wosy-compiler/Cargo.toml
 index 88ad9c6..b4661d6 100644
 --- a/crates/wosy-compiler/Cargo.toml
@@ -12048,10 +12079,27 @@ index 1f659ed..0fb5a46 100644
 
  struct BoundedDeclarationBytes<'a> {
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
-index df53c57..3c82fc4 100644
+index df53c57..b651028 100644
 --- a/crates/wosy-daemon/src/build_session.rs
 +++ b/crates/wosy-daemon/src/build_session.rs
-@@ -798,6 +798,29 @@ impl BuildDiagnosticSession<'_> {
+@@ -758,6 +758,16 @@ impl BuildDiagnosticSession<'_> {
+         }).await?
+     }
+
++    pub async fn project_declared_root_artifacts(
++        &self, profile: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
++    ) -> Result<super::RootedDeclaredArtifacts> {
++        let slot = self.worker.try_slot()?;
++        let lease = Arc::clone(&self.lease);
++        self.worker.spawn_reserved(slot, move |store| {
++            store.project_declared_ll_for_lease(&lease, profile, limits, output_bytes)
++        }).await?
++    }
++
+     /// Explicit local projection through a separate fresh ordinary Build
+     /// analysis. The diagnostic-only framed command cannot request this.
+     pub async fn project_ordinary_llvm(
+@@ -798,6 +808,29 @@ impl BuildDiagnosticSession<'_> {
          }).await?
      }
 
@@ -12322,7 +12370,7 @@ index dc22c3a..f3664c5 100644
                          }},
                      Ok(Completed::OrdinaryLlvm(..)) => Reply::Refused { reason: Refusal::OrdinaryLlvmUnavailable },
 diff --git a/crates/wosy-daemon/src/lib.rs b/crates/wosy-daemon/src/lib.rs
-index 3398902..305a478 100644
+index 3398902..7ca5b16 100644
 --- a/crates/wosy-daemon/src/lib.rs
 +++ b/crates/wosy-daemon/src/lib.rs
 @@ -60,6 +60,7 @@ mod native_diagnostics;
@@ -12341,6 +12389,15 @@ index 3398902..305a478 100644
  mod saved_diagnostics;
  pub use saved_diagnostics::{SavedBuildDiagnostic, SavedBuildDiagnosticView, SavedBuildPhase};
  mod source_impact;
+@@ -111,7 +113,7 @@ pub use rooted_comptime::{
+     RootedForwardedPairStartupComptimePlan, RootedForwardedPairStartupComptimeProjection,
+     RootedPairCallGraphComptimePlan, RootedPairCallGraphComptimeProjection, RootedStartupComptimeEvaluator,
+ };
+-pub use rooted_llvm::{NamedArtifactSourceInput, RootedLlvmIdentity, RootedLlvmOrigin, RootedLlvmPartition, RootedLlvmProjection, RootedLlvmRejection, RootedLlvmUnsupported, RootedNamedArtifact, RootedNamedArtifactProjection};
++pub use rooted_llvm::{NamedArtifactSourceInput, RootedDeclaredArtifacts, RootedLlvmIdentity, RootedLlvmOrigin, RootedLlvmPartition, RootedLlvmProjection, RootedLlvmRejection, RootedLlvmUnsupported, RootedNamedArtifact, RootedNamedArtifactProjection};
+ pub use retention_plan::{SourceCasInventory, SourceRetentionInventory, SourceRetentionPlan};
+ pub use source_impact::{SourceFileChange, SourceImpact, SourceImpactLimits};
+ pub use source_proposal::{
 @@ -235,7 +237,7 @@ impl SourceStore {
                      }
                  }
@@ -12639,7 +12696,7 @@ index 5c3b482..e42312a 100644
              image, PROTECTED, limit, &mut marks)?;
          walk(&mut reader, candidates.iter().map(|&root| (root, WalkOrigin::Published)),
 diff --git a/crates/wosy-daemon/src/rooted_llvm.rs b/crates/wosy-daemon/src/rooted_llvm.rs
-index 2f4e297..35bde9a 100644
+index 2f4e297..44434c8 100644
 --- a/crates/wosy-daemon/src/rooted_llvm.rs
 +++ b/crates/wosy-daemon/src/rooted_llvm.rs
 @@ -29,7 +29,7 @@ pub enum RootedLlvmIdentity {
@@ -12659,7 +12716,26 @@ index 2f4e297..35bde9a 100644
  }
 
  #[derive(Debug)]
-@@ -205,6 +206,8 @@ pub(super) struct ScalarPlan {
+@@ -80,6 +81,18 @@ pub enum RootedNamedArtifactProjection {
+     Emitted(RootedNamedArtifact),
+ }
+
++#[derive(Debug)]
++pub enum RootedDeclaredArtifacts {
++    ProfileNotSelected,
++    Selected {
++        root: NodeId,
++        profile: String,
++        /// Includes precisely the explicit named variants supported by the
++        /// selected source header; the ordinary primary route is distinct.
++        variants: BTreeMap<String, RootedNamedArtifactProjection>,
++    },
++}
++
+ /// One explicit declared root artifact variant. These are LLVM bytes,
+ /// not evidence of a completed external builder or sufficient cache key.
+ #[derive(Debug)]
+@@ -205,6 +218,8 @@ pub(super) struct ScalarPlan {
      order: RootedOrder,
      receipt_key: Option<ExecutableLlvmKey>,
      stable_symbols: bool,
@@ -12668,7 +12744,7 @@ index 2f4e297..35bde9a 100644
  }
 
  pub(super) struct ScalarObservation<T> {
-@@ -360,6 +363,64 @@ impl SourceStore {
+@@ -360,6 +375,64 @@ impl SourceStore {
          Ok((answer, builder))
      }
 
@@ -12733,7 +12809,44 @@ index 2f4e297..35bde9a 100644
      fn finish_ll(
          &self, lease: &SourceLease, result: &RootedLlvmProjection, evidence: ProjectionEvidence,
      ) -> Result<Option<Arc<ExecutableLlvmReceipt>>> {
-@@ -508,7 +569,7 @@ impl SourceStore {
+@@ -395,6 +468,36 @@ impl SourceStore {
+         Ok(admitted.and_then(|(receipt, retired)| { drop(retired); receipt }))
+     }
+
++    /// The daemon, rather than the request or an uploaded manifest, owns
++    /// the exact declared roster. A caller cannot manufacture a new
++    /// variant or silently select only the one for which it has a blob.
++    pub(super) fn project_declared_ll_for_lease(
++        &self, lease: &SourceLease, profile: String,
++        limits: BaseCstAdmissionLimits, output_bytes: usize,
++    ) -> Result<RootedDeclaredArtifacts> {
++        let root = lease.grant().root;
++        let (tx, _permit) = self.begin_leased_source(lease.grant(), Mode::ReadOnly)?
++            .ok_or(BuildRequestRejection::Expired)?;
++        let (_, config) = checked_source_header_using(root, &mut bounded_source_records(&tx, limits))?;
++        let Some(_) = config.profiles.get(&profile) else {
++            lease.finish_current(|| ()).ok_or(BuildRequestRejection::Expired)?;
++            return Ok(RootedDeclaredArtifacts::ProfileNotSelected);
++        };
++        let variants = config.artifact_variants.get(&profile);
++        let roster: Vec<_> = variants.into_iter().flat_map(|variants| variants.keys().cloned()).collect();
++        // Never hold a database transaction across work that will admit
++        // new compiler receipts. All projections reopen this same lease.
++        drop(tx);
++        drop(_permit);
++        let mut emitted = BTreeMap::new();
++        for key in roster {
++            let projection = self.project_named_ll_for_lease(lease, profile.clone(), key.clone(), limits, output_bytes)?;
++            emitted.insert(key, projection);
++        }
++        lease.finish_current(|| RootedDeclaredArtifacts::Selected { root, profile, variants: emitted })
++            .ok_or_else(|| BuildRequestRejection::Expired.into())
++    }
++
+     pub(super) fn project_named_ll_for_lease(
+         &self, lease: &SourceLease, profile: String, requested: String,
+         limits: BaseCstAdmissionLimits, output_bytes: usize,
+@@ -508,7 +611,7 @@ impl SourceStore {
          let layout = ScalarTargetLayout { pointer_size: layout.pointer_size, pointer_alignment: layout.pointer_alignment };
          Ok(ScalarPlanning::Ready(ScalarPlan {
              named_artifact, root, profile, exports: artifact.exports, backend: artifact.backend, output: artifact.output, layout,
@@ -12742,7 +12855,7 @@ index 2f4e297..35bde9a 100644
          }))
      }
 
-@@ -519,7 +580,9 @@ impl SourceStore {
+@@ -519,7 +622,9 @@ impl SourceStore {
          use RootedLlvmProjection as Projection;
          let exports = plan.exports.take();
          let identity = plan.identity;
@@ -12753,7 +12866,7 @@ index 2f4e297..35bde9a 100644
              else { RootedLlvmOrigin::LiveExecutableReceipt };
          let receipt_key = plan.receipt_key;
          let ordinary = self.observe_planned_scalar(tx, plan, limits,
-@@ -532,7 +595,10 @@ impl SourceStore {
+@@ -532,7 +637,10 @@ impl SourceStore {
                          Ok(partition) => partition,
                          Err(error) => return Ok(Err(error)),
                      };
@@ -12765,7 +12878,7 @@ index 2f4e297..35bde9a 100644
                  })?;
          let project = |bytes, digest, origin| Projection::Emitted(RootedLlvmPartition {
              source_root: ordinary.root, profile: ordinary.profile, compiler_image: ordinary.image, identity, origin, bytes, digest,
-@@ -566,7 +632,7 @@ impl SourceStore {
+@@ -566,7 +674,7 @@ impl SourceStore {
          use RootedLlvmRejection as Rejection;
          use RootedLlvmUnsupported as Unsupported;
 
@@ -12774,7 +12887,7 @@ index 2f4e297..35bde9a 100644
          let policy = parser.id();
          let module_count = order.modules.len();
          let mut grammar_verification = Duration::ZERO;
-@@ -600,7 +666,11 @@ impl SourceStore {
+@@ -600,7 +708,11 @@ impl SourceStore {
          let mut authored_sources = HashMap::new();
          let mut original_owners = original_owners.into_iter();
          for (ordinal, module) in order.modules.into_iter().enumerate() {
@@ -12787,7 +12900,7 @@ index 2f4e297..35bde9a 100644
              let trees = match (cache_hit, grammar_known) {
                  (true, true) => FileTree::None,
                  (true, false) => FileTree::Authored,
-@@ -619,6 +689,9 @@ impl SourceStore {
+@@ -619,6 +731,9 @@ impl SourceStore {
                  };
                  grammar_verification += verification.elapsed();
                  grammar_reparsed_files += 1;
