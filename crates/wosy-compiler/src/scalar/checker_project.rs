@@ -7666,7 +7666,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                         let local_scalar = trace.borrow().proof_free_scalar_initializers
                             && frame.source == child.source && !std::ptr::eq(frame.body, child.body)
                             && closed_local_startup_scalar_edge(frame.body, frame.source,
-                                frame.plain_unit_frame, child.body, call);
+                                frame.plain_unit_frame, child.body, call, Observer::EXACT_INTEGER_LOCAL_WRITES);
                         if local_scalar && frame.plain_unit_frame {
                             trace.borrow_mut().charge_plain_history_frame(child.body).ok_or(ProjectCheck::Unsupported)?;
                         }
@@ -7859,7 +7859,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                         let local_scalar = trace_state.proof_free_scalar_initializers
                             && parent.source == completed.source && !std::ptr::eq(parent.body, completed.body)
                             && closed_local_startup_scalar_edge(parent.body, parent.source,
-                                parent.plain_unit_frame, completed.body, effect);
+                                parent.plain_unit_frame, completed.body, effect, Observer::EXACT_INTEGER_LOCAL_WRITES);
                         let exact_scalar_pruned = match effect {
                             ExactCallEffect::Scalar { binding: Some(_), ty: ScalarType::Bool, .. } =>
                                 Self::exact_boolean_narrow_body_has_supported_shape(completed.body)
@@ -17705,10 +17705,14 @@ fn is_authored_unit_guard_call(body: &FunctionCallSites, site: OccurrenceOrdinal
 #[cfg(feature = "internal-checker")]
 fn closed_local_startup_scalar_edge(
     parent: &FunctionCallSites, source: &SourceIdentity, plain_unit: bool,
-    child: &FunctionCallSites, effect: ExactCallEffect<'_>,
+    child: &FunctionCallSites, effect: ExactCallEffect<'_>, exact_local_writes: bool,
 ) -> bool {
     let pure_integer_parent = || closed_pure_integer_chain_frame(parent, source);
     let pure_leaf = || child.structure.checker_directives.is_empty() && closed_startup_scalar_history(child);
+    // Both callers have authenticated the exact same-source activation.
+    // Continue only when the cursor independently confines the writes to
+    // typed frame-local bindings, not to formals or shared places.
+    let local_write_leaf = || exact_local_writes && closed_startup_integer_local_write_frame(child);
     if let ExactCallEffect::TailInteger { ty, .. } = effect {
         // The exact cursor has already read the typed argument tuple and
         // selected this original same-source return edge. An ordinary pure
@@ -17723,6 +17727,7 @@ fn closed_local_startup_scalar_edge(
         binding.is_some()
             && ((reached_unit && closed_startup_scalar_history(child))
                 || (pure_integer_parent() && pure_leaf())
+                || (closed_startup_integer_chain_frame(parent, source) && local_write_leaf())
                 || ((reached_unit || pure_integer_parent()) && closed_pure_integer_chain_frame(child, source)))
     } else {
         *ty == ScalarType::Bool && (reached_unit || closed_startup_bool_chain_frame(parent, source))

@@ -54,11 +54,33 @@ boolean = f"""%%start
 %%end"""
 invalid = conditional.replace('revise(7)','revise(0)').replace('previous != 2','previous == 2')
 no_failed_require = conditional.replace('previous != 2','previous == 2').replace('saved != 7','saved == 7')
+nested = f"""%%start
+    i8(i8) revise = fn(entry) {{
+        i8 current = 2;
+        i8 previous = current;
+        current = entry;
+        core.require(previous != 2, {report(188,"REVISED", '[{.path = "previous.json"; .state = previous;}, {.path = "current.json"; .state = current;}]')});
+        current
+    }};
+    i8(i8) forward = fn(entry) {{
+        i8 received = revise(entry);
+        received
+    }};
+    i8 saved = forward(7);
+    core.require(saved != 7, {report(189,"AFTER-WRITE")});
+%%end"""
+nested_files = {
+    "previous.json": b'{"type":{"kind":"i8"},"value":2}\n',
+    "current.json": b'{"type":{"kind":"i8"},"value":7}\n',
+}
+
 cases = (
     ("unreached-effect", conditional,
         (196, b"PRIOR", {}), (196, b"PRIORUNCHANGED-OLDRETURNED-SELECTED",
             {"state.json":b'{"type":{"kind":"i8"},"value":2}\n'})),
     ("reached-unsupported-effect", invalid, (2,None,{}), (2,None,{})),
+    ("nested-local-write", nested,
+        (188, b"REVISED", nested_files), (188, b"REVISEDAFTER-WRITE", nested_files)),
     ("boolean-chooses-return", boolean, (199,b"RETURNED-ELSE",{}), (199,b"RETURNED-ELSE",{})),
     ("proves-lexical-alias-and-return", no_failed_require, (0,b"",{}), (0,b"",{})),
 )
