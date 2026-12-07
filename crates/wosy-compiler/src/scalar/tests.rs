@@ -8013,6 +8013,32 @@ struct _ { u64 field; }
 }
 
 #[test]
+fn erased_array_suffix_preserves_callable_and_element_boundaries() {
+    let parsed = parse_source(source(), "%%start
+struct ArrayShapes {
+    u64()[] operations;
+    u64[]() creator;
+    u64[][2] rings;
+    u64[2][] pages;
+}
+%%end".into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let derived = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+    let [operations, creator, rings, pages] = derived.structs[0].fields.as_slice() else {
+        panic!("four declared array shapes");
+    };
+    assert!(matches!(&operations.ty, ScalarType::RuntimeArray { element, .. }
+        if matches!(element.as_ref(), ScalarType::Callable { .. })));
+    assert!(matches!(&creator.ty, ScalarType::Callable { outputs, .. }
+        if matches!(outputs.outputs.as_slice(), [output]
+            if matches!(output.ty, ScalarType::RuntimeArray { .. }))));
+    assert!(matches!(&rings.ty, ScalarType::Array { length: 2, element, .. }
+        if matches!(element.as_ref(), ScalarType::RuntimeArray { .. })));
+    assert!(matches!(&pages.ty, ScalarType::RuntimeArray { element, .. }
+        if matches!(element.as_ref(), ScalarType::Array { length: 2, .. })));
+}
+
+#[test]
 fn generated_arrays_use_one_typed_extent_and_indexed_callable_selection() {
     for text in [
         "%%start
