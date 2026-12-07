@@ -4107,8 +4107,9 @@ pub(super) fn tail_assignment_types(
     types
 }
 
-fn check_value_field_indices(
+fn check_value_field_output_type(
     mut receiver: ScalarType,
+    field_span: ByteSpan,
     indices: &[ScalarExpression],
     scope: &BTreeMap<String, ScalarType>,
     names: &BTreeSet<String>,
@@ -4134,7 +4135,15 @@ fn check_value_field_indices(
             }
         }
     }
-    receiver
+    // Only a scalar copy may escape the proven temporary. Verify the
+    // selected element, rather than treating its containing array as output.
+    if super::reference::aggregate::ordinary_value(&receiver) {
+        receiver
+    } else {
+        diagnostics.push(typing.diagnostic("B0003",
+            "field value must be an ordinary copy scalar", field_span));
+        ScalarType::Error
+    }
 }
 
 pub(super) fn tail_match_types(
@@ -4223,7 +4232,7 @@ fn check_expression_type_in_module(
             match checked_value_field(&ty, name, modules.iter().flat_map(|module| module.structs.iter())) {
                 Ok(field) => {
                     inference.record_value_field(expression, &field.id);
-                    check_value_field_indices(field.ty.clone(), indices, scope, visible_names, folded_names,
+                    check_value_field_output_type(field.ty.clone(), *name_span, indices, scope, visible_names, folded_names,
                         TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference)
                 }
                 Err(message) => {
@@ -5985,13 +5994,7 @@ fn checked_value_field<'a>(
         .filter(|structure| structure.copy_policy == CopyPolicy::Copy)
         .find(|structure| &structure.id == id)
         .ok_or("field value receiver must be a copy struct")?;
-    let field = structure.fields.iter().find(|field| field.name == name)
-        .ok_or("unknown struct field")?;
-    if super::reference::aggregate::ordinary_value(&field.ty) {
-        Ok(field)
-    } else {
-        Err("field value must be an ordinary copy scalar")
-    }
+    structure.fields.iter().find(|field| field.name == name).ok_or("unknown struct field")
 }
 
 fn member_field_in_module<'a>(
@@ -9263,7 +9266,7 @@ fn check_expression_type(
             match checked_value_field(&ty, name, program.structs.iter()) {
                 Ok(field) => {
                     inference.record_value_field(expression, &field.id);
-                    check_value_field_indices(field.ty.clone(), indices, scope, visible_names, folded_names,
+                    check_value_field_output_type(field.ty.clone(), *name_span, indices, scope, visible_names, folded_names,
                         TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference)
                 }
                 Err(message) => {
