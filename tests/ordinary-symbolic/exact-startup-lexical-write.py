@@ -35,7 +35,8 @@ unit(i8) run = fn(entry) {
         i8 flipped = 4 - entry;
         entry = 7;
         core.require(entry == 7, { .stdout = ""; .stderr = "WRITE"; .code = 61; .files = []; });
-        core.require(saved == 3 && flipped == 1, { .stdout = ""; .stderr = "OBSERVE"; .code = 62; .files = []; });
+        core.require(saved == 3, { .stdout = ""; .stderr = "SAVED"; .code = 62; .files = []; });
+        core.require(flipped == 1, { .stdout = ""; .stderr = "FLIPPED"; .code = 63; .files = []; });
     };
 };
 run(START);
@@ -43,7 +44,8 @@ run(START);
 CASES = (
     ('untaken-write', 5, PROGRAM, 0, ''),
     ('reached-write-and-earlier-values', 3, PROGRAM, 0, ''),
-    ('bad-earlier-value-is-not-overwritten', 2, PROGRAM, 62, 'OBSERVE'),
+    ('bad-earlier-value-is-not-overwritten', 2, PROGRAM, 62, 'SAVED'),
+    ('bad-derived-value-is-not-overwritten', 3, PROGRAM.replace('4 - entry', '5 - entry'), 63, 'FLIPPED'),
     ('reached-write-changes-the-formal', 3, PROGRAM.replace('entry = 7;', 'entry = 6;'), 61, 'WRITE'),
 )
 

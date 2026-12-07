@@ -11288,6 +11288,18 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 #[cfg(not(feature = "internal-checker"))]
                 let _ = (rhs, destination);
                 let preserve_entry = roots.projected_entry_axis == Some(axis);
+                #[cfg(feature = "internal-checker")]
+                if SUSPEND_CALL && !USE_IMPORTED_BOUND && !preserve_entry
+                    && matches!(calls.boundary.results.as_slice(), [result] if result.ty == ScalarType::Unit)
+                    && axis < roots.parameters
+                    && checked_exact_unit_formal_literal_write(calls, roots, &path, axis, rhs, destination)
+                {
+                    // These equal axes describe copies of the pre-write scalar,
+                    // not borrowed storage. Keep both the copies and affine
+                    // views anchored to that old value after the formal changes.
+                    path.overwrite_affine(axis, &value, false, roots.ordinary_local_work.get_or_insert(0))?;
+                    continue;
+                }
                 if let Some(work) = &mut roots.affine_work {
                     if path.0.iter().any(|row| row.affine_touches(axis)) {
                         #[cfg(feature = "internal-checker")]
@@ -14879,6 +14891,30 @@ fn exact_contextual_boolean_value(
             Some(Rc::clone(value))
         }
     }
+}
+
+/// Allow detaching exact, by-value Unit formals only. Symbolic entries
+/// still use the normal alias and projected-entry rules.
+#[cfg(feature = "internal-checker")]
+fn checked_exact_unit_formal_literal_write(
+    calls: &FunctionCallSites, roots: &IntegerRoots<'_>, path: &IntegerInputs,
+    axis: usize, rhs: OccurrenceOrdinal, destination: OccurrenceOrdinal,
+) -> bool {
+    let [row] = path.0.as_slice() else { return false; };
+    let structure = &calls.structure;
+    let Some((_, ty)) = roots.axes.get(axis) else { return false; };
+    row.entry.is_none()
+        && !row.has_projected_storage()
+        && row.iter().all(|domain| domain.singleton_value().is_some())
+        && is_integer_type(ty)
+        && structure.checker_integer_literals.contains_key(&rhs)
+        && structure.checked_types.expressions.get(&rhs) == Some(*ty)
+        && !structure.checker_contextual_occurrences.contains(&destination)
+        && !structure.has_ordinary_contextual_places()
+        && structure.module_storage_uses.is_empty()
+        && structure.checker_selected_snapshots.is_empty()
+        && calls.callable_escapes.is_empty()
+        && structure.blocks.iter().all(|block| !block.unsafe_context)
 }
 
 fn integer_assignment(
