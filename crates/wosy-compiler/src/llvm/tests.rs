@@ -11480,3 +11480,68 @@ if (start != 11 || apply(first) != 11) { core.system_panic(); };
         }
     }
 }
+
+#[test]
+fn higher_order_descriptors_match_the_entry_in_both_emitters() {
+    let text = r#"%%start
+u8() one = fn { 11 };
+u8() two = fn { 22 };
+u8((u8())) evaluate = fn(operation) { operation() };
+(u8())(bool) choose = fn(flag) { if (flag) { one } else { two } };
+u8((u8())) evaluate_alias = evaluate;
+(u8())(bool) choose_alias = choose;
+u8() selected = choose_alias(false);
+if (evaluate_alias(one) != 11 || evaluate_alias(selected) != 22) {
+    core.system_panic();
+};
+%%end"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for emitted in [
+            emit_scalar_build_single_module_llvm(&build),
+            emit_scalar_build_project_llvm(&build),
+        ] {
+            let ir = emitted.expect("higher-order callable entries emit").to_text();
+            let indirect = |line: &str| line.contains("%callable_code") && line.contains("call ");
+            assert!(ir.lines().any(|line| indirect(line)
+                && line.split_once("%callable_code").is_some_and(|(_, operands)|
+                    operands.contains("{ ptr, ptr }"))), "{ir}");
+            assert!(ir.lines().any(|line| indirect(line)
+                && line.contains("call { ptr, ptr } %callable_code")), "{ir}");
+        }
+    }
+}
+
+#[test]
+fn indirect_runtime_array_transfers_and_widening_emit_in_both_emitters() {
+    let text = r#"%%start
+u8[](u8[]) identity = fn(items) { items };
+u8(u8[]) second = fn(items) { items[1] };
+u8[](u8[]) move_values = identity;
+u8(u8[]) read_values = second;
+u8[] input = [11, 12];
+u8[] output = move_values(input);
+u8[2] fixed = [21, 22];
+if (output[0] != 11 || read_values(fixed) != 22) {
+    core.system_panic();
+};
+%%end"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for emitted in [
+            emit_scalar_build_single_module_llvm(&build),
+            emit_scalar_build_project_llvm(&build),
+        ] {
+            let ir = emitted.expect("indirect runtime-array transfers emit").to_text();
+            // Array lengths are u64 in the package ABI, even on WASM32.
+            let descriptor = "{ ptr, i64 }";
+            assert!(ir.contains(&format!("call {descriptor} %callable_code")), "{ir}");
+            assert!(ir.lines().any(|line| line.contains("call i8 %callable_code")
+                && line.contains(descriptor)), "{ir}");
+        }
+    }
+}
