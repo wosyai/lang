@@ -4340,8 +4340,11 @@ fn emit_assignment<'ctx, 'module>(
     }
     let runtime_arrays =
         stage_runtime_array_assignments(context, state, assignment, &values, &destinations, previous_count)?;
+    let discarded_checked = stage_discarded_checked_assignment_owners(
+        context, state, assignment, &mut values, &destinations, previous_count,
+    )?;
     let discarded = values.split_off(assignment.targets.len().min(values.len()));
-    for (position, (((((target, staged), destination), previous), joined_owner), runtime_array)) in
+    for (position, ((((((target, staged), destination), previous), joined_owner), runtime_array), released)) in
         assignment
             .targets
             .iter()
@@ -4350,6 +4353,7 @@ fn emit_assignment<'ctx, 'module>(
             .zip(previous)
             .zip(owners)
             .zip(runtime_arrays)
+            .zip(discarded_checked)
             .enumerate()
     {
         let AssignmentValue {
@@ -4369,6 +4373,9 @@ fn emit_assignment<'ctx, 'module>(
         else {
             continue;
         };
+        if let Some(released) = released {
+            ownership::consume_runtime_array_release(context, state, released)?;
+        }
         if position >= previous_count && replaces_existing && memory::uses_address_value(&ty, state.layouts) {
             runtime_array::drop_inline_owners(context, state, destination, &ty)?;
         }
@@ -4387,7 +4394,7 @@ fn emit_assignment<'ctx, 'module>(
         )?;
         transition_runtime_array_assignment(context, state, target, runtime_array)?;
         if previous_count > 0 {
-            install_checked_replacement_for_previous_assignment(state, target, expression, &ty, checked_replacement_owner);
+            install_checked_replacement_for_previous_assignment(state, target, &ty, checked_replacement_owner);
         }
         store_value(context, state, destination, &ty, value)?;
         aggregate_transfer::enroll_scalar_descriptor(state, target, expression, position, &ty, call_flag)?;
@@ -4486,8 +4493,11 @@ fn emit_project_assignment<'ctx, 'module>(
     }
     let runtime_arrays =
         stage_runtime_array_assignments(context, state, assignment, &values, &destinations, previous_count)?;
+    let discarded_checked = stage_discarded_checked_assignment_owners(
+        context, state, assignment, &mut values, &destinations, previous_count,
+    )?;
     let discarded = values.split_off(assignment.targets.len().min(values.len()));
-    for (position, (((((target, staged), destination), previous), joined_owner), runtime_array)) in
+    for (position, ((((((target, staged), destination), previous), joined_owner), runtime_array), released)) in
         assignment
             .targets
             .iter()
@@ -4496,6 +4506,7 @@ fn emit_project_assignment<'ctx, 'module>(
             .zip(previous)
             .zip(owners)
             .zip(runtime_arrays)
+            .zip(discarded_checked)
             .enumerate()
     {
         let AssignmentValue {
@@ -4515,6 +4526,9 @@ fn emit_project_assignment<'ctx, 'module>(
         else {
             continue;
         };
+        if let Some(released) = released {
+            ownership::consume_runtime_array_release(context, state, released)?;
+        }
         if position >= previous_count && replaces_existing && memory::uses_address_value(&ty, state.layouts) {
             runtime_array::drop_inline_owners(context, state, destination, &ty)?;
         }
@@ -4533,7 +4547,7 @@ fn emit_project_assignment<'ctx, 'module>(
         )?;
         transition_runtime_array_assignment(context, state, target, runtime_array)?;
         if previous_count > 0 {
-            install_checked_replacement_for_previous_assignment(state, target, expression, &ty, checked_replacement_owner);
+            install_checked_replacement_for_previous_assignment(state, target, &ty, checked_replacement_owner);
         }
         store_value(context, state, destination, &ty, value)?;
         aggregate_transfer::enroll_scalar_descriptor(state, target, expression, position, &ty, call_flag)?;
@@ -4551,10 +4565,74 @@ fn emit_project_assignment<'ctx, 'module>(
     memory::build_aggregate(context, state, &crate::ScalarOutputSequence { outputs, span: assignment.span }, values)
 }
 
+fn stage_discarded_checked_assignment_owners<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    assignment: &ScalarAssignment,
+    values: &mut [AssignmentValue<'ctx>],
+    destinations: &[AssignmentDestination<'ctx>],
+    previous_count: usize,
+) -> Result<Vec<Option<ownership::RuntimeArrayRelease<'ctx>>>, String> {
+    if previous_count == 0 {
+        return Ok((0..destinations.len()).map(|_| None).collect());
+    }
+    let retained = assignment.targets.iter().take(previous_count).filter_map(|target| {
+        match &target.place {
+            crate::ScalarPlace::Name { name, .. } => Some(name.as_str()),
+            _ => None,
+        }
+    }).collect::<BTreeSet<_>>();
+    let mut transfers = BTreeSet::new();
+    for value in values.iter_mut().take(destinations.len()) {
+        if let ScalarExpression::Name { name, .. } = &assignment.values[value.source_expression] {
+            if value.checked_replacement_owner.is_some()
+                && (retained.contains(name.as_str()) || !transfers.insert(name.as_str()))
+            {
+                // The physical obligation goes to exactly one result. A
+                // checked shared pointer may still be used as a borrowed value.
+                value.checked_replacement_owner = None;
+            }
+        }
+    }
+    let mut releases = Vec::with_capacity(destinations.len());
+    for (position, ((target, value), destination)) in assignment.targets.iter()
+        .zip(values.iter()).zip(destinations).enumerate()
+    {
+        let release = match (&target.place, destination, &value.ty) {
+            (crate::ScalarPlace::Name { name, .. }, AssignmentDestination::Existing(slot),
+                ScalarType::CheckedReference { .. })
+                if position >= previous_count && !state.joined_return_bindings.contains_key(name)
+                && state.automatic_return_result_owners.remove(name).is_some() =>
+            {
+                let owner = state.checked_owner_flags.remove(name)
+                    .unwrap_or_else(|| context.bool_type().const_int(1, false));
+                if transfers.contains(name.as_str()) {
+                    None
+                } else {
+                    declare_core_runtime(context, state.module);
+                    let pointer = state.builder.build_load(context.ptr_type(AddressSpace::default()),
+                        *slot, "discarded_previous_checked_address").map_err(builder_error)?.into_pointer_value();
+                    let valid = state.builder.build_is_not_null(pointer, "discarded_previous_checked_valid")
+                        .map_err(builder_error)?;
+                    let live = state.builder.build_and(valid, owner, "discarded_previous_checked_live")
+                        .map_err(builder_error)?;
+                    Some(ownership::RuntimeArrayRelease { pointer: pointer.into(), live: Some(live) })
+                }
+            }
+            _ => None,
+        };
+        releases.push(release);
+    }
+    for source in transfers {
+        state.automatic_return_result_owners.remove(source);
+        state.checked_owner_flags.remove(source);
+    }
+    Ok(releases)
+}
+
 fn install_checked_replacement_for_previous_assignment<'ctx>(
     state: &mut EmitState<'ctx, '_>,
     target: &crate::scalar::ScalarAssignmentTarget,
-    expression: &ScalarExpression,
     ty: &ScalarType,
     owner: Option<inkwell::values::IntValue<'ctx>>,
 ) {
@@ -4562,10 +4640,6 @@ fn install_checked_replacement_for_previous_assignment<'ctx>(
     let crate::ScalarPlace::Name { name, .. } = &target.place else { return; };
     if state.joined_return_bindings.contains_key(name) { return; }
     if let Some(owner) = owner {
-        if let ScalarExpression::Name { name: source, .. } = expression {
-            state.automatic_return_result_owners.remove(source);
-            state.checked_owner_flags.remove(source);
-        }
         state.automatic_return_result_owners.insert(name.clone(), ScalarAutomaticReturnResult {
             aggregate_type: inner.as_ref().clone(),
             allocation_identity: ScalarAllocationIdentity { binding: name.clone() },
