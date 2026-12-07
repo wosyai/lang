@@ -7093,7 +7093,7 @@ index 3e2d216..f9c43b3 100644
 +    assert_eq!(restored_bytes, original);
 +}
 diff --git a/crates/wosy-cli/tests/main_flow_input.rs b/crates/wosy-cli/tests/main_flow_input.rs
-index 31ce44b..4b5b242 100644
+index 31ce44b..11ff2df 100644
 --- a/crates/wosy-cli/tests/main_flow_input.rs
 +++ b/crates/wosy-cli/tests/main_flow_input.rs
 @@ -1483,7 +1483,7 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
@@ -7135,6 +7135,38 @@ index 31ce44b..4b5b242 100644
                  assert_eq!((main.partition.origin, panel.partition.origin), origin);
                  let bytes = std::str::from_utf8(&panel.partition.bytes).unwrap();
                  assert!(bytes.contains(&format!("@{alias}(")), "{bytes}");
+@@ -1527,14 +1542,16 @@ panel_draw = "draw"
+                 if check_ordinary {
+                     let RootedLlvmProjection::Emitted(default) = session.project_ordinary_llvm(
+                         "dev".into(), limits, usize::MAX).await.unwrap() else { panic!("ordinary native projection"); };
+-                    assert_eq!(default.digest, main.partition.digest);
++                    assert_eq!(default.source_root, main.partition.source_root);
++                    assert_ne!(default.identity, main.partition.identity,
++                        "legacy authored Build is not the named executable projection");
+                 }
+                 let main: RootedNamedArtifact = main;
+                 (main.partition.digest, panel.partition.digest, main.source_input(), panel.source_input())
+             }
+         };
+         let derived = RootedLlvmOrigin::Derived;
+-        let warm = RootedLlvmOrigin::LiveNamedAuthoredReceipt;
++        let warm = RootedLlvmOrigin::LiveNamedExecutableReceipt;
+         let old = observe(first.clone(), "panel_draw", true, (derived, derived)).await;
+         assert_ne!(old.0, old.1);
+
+@@ -1558,6 +1575,12 @@ panel_draw = "draw"
+         let runtime_only = client.acknowledged_build_source("app").unwrap().unwrap();
+         assert_eq!(new, observe(runtime_only, "panel_render", false, (warm, warm)).await,
+             "runner configuration is not source or code generation identity");
++        fs::write(root.join("main.w"), "%%start\n# WHY: revised tool metadata\nu32() draw = fn { 7 };\n%%end\n").unwrap();
++        select(&mut client, &store).await;
++        let annotation_only = client.acknowledged_build_source("app").unwrap().unwrap();
++        assert_ne!(first.root, annotation_only.root);
++        assert_eq!(new, observe(annotation_only, "panel_render", false, (warm, warm)).await,
++            "typed comments never change executable variant identities or digests");
+         assert!(!root.join(".wosy/artifacts").exists(), "opaque builders never launched by this projection");
+         drop(worker);
+         Arc::into_inner(store).unwrap().close().await.unwrap();
 diff --git a/crates/wosy-compiler/Cargo.toml b/crates/wosy-compiler/Cargo.toml
 index 88ad9c6..b4661d6 100644
 --- a/crates/wosy-compiler/Cargo.toml
@@ -12937,7 +12969,7 @@ index 5c3b482..e42312a 100644
              image, PROTECTED, limit, &mut marks)?;
          walk(&mut reader, candidates.iter().map(|&root| (root, WalkOrigin::Published)),
 diff --git a/crates/wosy-daemon/src/rooted_llvm.rs b/crates/wosy-daemon/src/rooted_llvm.rs
-index 2f4e297..87cd228 100644
+index 2f4e297..5354403 100644
 --- a/crates/wosy-daemon/src/rooted_llvm.rs
 +++ b/crates/wosy-daemon/src/rooted_llvm.rs
 @@ -29,7 +29,7 @@ pub enum RootedLlvmIdentity {
@@ -12945,7 +12977,7 @@ index 2f4e297..87cd228 100644
 
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -pub enum RootedLlvmOrigin { Derived, LiveExecutableReceipt, LiveNamedAuthoredReceipt }
-+pub enum RootedLlvmOrigin { Derived, LiveExecutableReceipt, LiveNamedAuthoredReceipt, PersistentExecutableReceipt }
++pub enum RootedLlvmOrigin { Derived, LiveExecutableReceipt, LiveNamedExecutableReceipt, PersistentExecutableReceipt }
 
  impl RootedLlvmIdentity {
      fn tree(self) -> FileTree {
@@ -12976,6 +13008,23 @@ index 2f4e297..87cd228 100644
  /// One explicit declared root artifact variant. These are LLVM bytes,
  /// not evidence of a completed external builder or sufficient cache key.
  #[derive(Debug)]
+@@ -150,14 +163,14 @@ fn named_artifact_source_input(
+     artifact: &wosy_project::ArtifactProfile, order: &RootedOrder,
+ ) -> Result<NamedArtifactSourceInput> {
+     let node = |hash: blake3::Hasher| NodeId(*hash.finalize().as_bytes());
+-    let mut files = blake3::Hasher::new_derive_key("Wosy reachable artifact source v1");
++    let mut files = blake3::Hasher::new_derive_key("Wosy reachable executable artifact source v2");
+     let mut routes = blake3::Hasher::new_derive_key("Wosy reachable artifact imports v1");
+     for module in &order.modules {
+         let metadata = &module.file.metadata;
+         // No physical checkout path is included in a portable graph
+         // identity. The actual IR digest is still required independently.
+         serde_json::to_writer(&mut files, &(
+-            &metadata.source.package, &metadata.source.path, metadata.revision, metadata.policy,
++            &metadata.source.package, &metadata.source.path, module.file.executable, metadata.policy,
+         ))?;
+         serde_json::to_writer(&mut routes, &(
+             &metadata.source.package, &metadata.source.path, metadata.imports.len(), module.imports.len(),
 @@ -205,6 +218,8 @@ pub(super) struct ScalarPlan {
      order: RootedOrder,
      receipt_key: Option<ExecutableLlvmKey>,
@@ -13092,7 +13141,37 @@ index 2f4e297..87cd228 100644
      pub(super) fn project_named_ll_for_lease(
          &self, lease: &SourceLease, profile: String, requested: String,
          limits: BaseCstAdmissionLimits, output_bytes: usize,
-@@ -508,7 +616,7 @@ impl SourceStore {
+@@ -402,8 +510,8 @@ impl SourceStore {
+         use RootedNamedArtifactProjection as Projection;
+         let (tx, _read) = self.begin_leased_source(lease.grant(), Mode::ReadOnly)?
+             .ok_or(BuildRequestRejection::Expired)?;
+-        let version = RootedLlvmIdentity::Authored;
+-        let plan = match self.plan_scalar_variant(
++        let version = RootedLlvmIdentity::Executable;
++        let mut plan = match self.plan_scalar_variant(
+             &tx, lease.grant().root, profile, Some(&requested), limits, version,
+             ExecutableReceiptPolicy::Derivation,
+         )? {
+@@ -413,6 +521,9 @@ impl SourceStore {
+                 return Ok(Projection::Unsupported(reason));
+             }
+         };
++        // Named artifacts use the executable identity. Diagnostics still
++        // restore their spans through the current authored tree.
++        plan.stable_symbols = true;
+         let (manifest_key, artifact_identity, source_input) = plan.named_artifact.clone().expect("named artifact plan");
+         let output = plan.output.clone();
+         let mut evidence = ProjectionEvidence::default();
+@@ -499,7 +610,7 @@ impl SourceStore {
+         let receipt_key = if receipts != ExecutableReceiptPolicy::Derivation {
+             None
+         } else if let Some((_, _, source)) = &named_artifact {
+-            Some(ExecutableLlvmKey::named_authored(image, *source, &order))
++            Some(ExecutableLlvmKey::named_executable(image, *source, &order))
+         } else if identity == RootedLlvmIdentity::Executable {
+             Some(ExecutableLlvmKey::new(image, config_id, executable, dependencies, &profile, &order))
+         } else {
+@@ -508,7 +619,7 @@ impl SourceStore {
          let layout = ScalarTargetLayout { pointer_size: layout.pointer_size, pointer_alignment: layout.pointer_alignment };
          Ok(ScalarPlanning::Ready(ScalarPlan {
              named_artifact, root, profile, exports: artifact.exports, backend: artifact.backend, output: artifact.output, layout,
@@ -13101,18 +13180,18 @@ index 2f4e297..87cd228 100644
          }))
      }
 
-@@ -519,7 +627,9 @@ impl SourceStore {
+@@ -519,7 +630,9 @@ impl SourceStore {
          use RootedLlvmProjection as Projection;
          let exports = plan.exports.take();
          let identity = plan.identity;
 -        let cached_origin = if plan.named_artifact.is_some() { RootedLlvmOrigin::LiveNamedAuthoredReceipt }
 +        let structured = plan.structured;
 +        let cached_origin = if structured { RootedLlvmOrigin::PersistentExecutableReceipt }
-+            else if plan.named_artifact.is_some() { RootedLlvmOrigin::LiveNamedAuthoredReceipt }
++            else if plan.named_artifact.is_some() { RootedLlvmOrigin::LiveNamedExecutableReceipt }
              else { RootedLlvmOrigin::LiveExecutableReceipt };
          let receipt_key = plan.receipt_key;
          let ordinary = self.observe_planned_scalar(tx, plan, limits,
-@@ -532,7 +642,10 @@ impl SourceStore {
+@@ -532,7 +645,10 @@ impl SourceStore {
                          Ok(partition) => partition,
                          Err(error) => return Ok(Err(error)),
                      };
@@ -13124,7 +13203,7 @@ index 2f4e297..87cd228 100644
                  })?;
          let project = |bytes, digest, origin| Projection::Emitted(RootedLlvmPartition {
              source_root: ordinary.root, profile: ordinary.profile, compiler_image: ordinary.image, identity, origin, bytes, digest,
-@@ -566,7 +679,7 @@ impl SourceStore {
+@@ -566,7 +682,7 @@ impl SourceStore {
          use RootedLlvmRejection as Rejection;
          use RootedLlvmUnsupported as Unsupported;
 
@@ -13133,7 +13212,7 @@ index 2f4e297..87cd228 100644
          let policy = parser.id();
          let module_count = order.modules.len();
          let mut grammar_verification = Duration::ZERO;
-@@ -600,7 +713,11 @@ impl SourceStore {
+@@ -600,7 +716,11 @@ impl SourceStore {
          let mut authored_sources = HashMap::new();
          let mut original_owners = original_owners.into_iter();
          for (ordinal, module) in order.modules.into_iter().enumerate() {
@@ -13146,7 +13225,7 @@ index 2f4e297..87cd228 100644
              let trees = match (cache_hit, grammar_known) {
                  (true, true) => FileTree::None,
                  (true, false) => FileTree::Authored,
-@@ -619,6 +736,9 @@ impl SourceStore {
+@@ -619,6 +739,9 @@ impl SourceStore {
                  };
                  grammar_verification += verification.elapsed();
                  grammar_reparsed_files += 1;
@@ -13157,18 +13236,43 @@ index 2f4e297..87cd228 100644
              }
              if cache_hit { continue; }
 diff --git a/crates/wosy-daemon/src/rooted_llvm_receipts.rs b/crates/wosy-daemon/src/rooted_llvm_receipts.rs
-index 0da7fd3..1b39692 100644
+index 0da7fd3..1a06e99 100644
 --- a/crates/wosy-daemon/src/rooted_llvm_receipts.rs
 +++ b/crates/wosy-daemon/src/rooted_llvm_receipts.rs
-@@ -34,6 +34,8 @@ impl ExecutableLlvmKey {
+@@ -34,19 +34,27 @@ impl ExecutableLlvmKey {
          Self(NodeId(*hash.finalize().as_bytes()))
      }
 
+-    pub fn named_authored(
 +    pub(super) fn identity(self) -> NodeId { self.0 }
 +
-     pub fn named_authored(
++    pub fn named_executable(
          image: NodeId, selected: super::rooted_llvm::NamedArtifactSourceInput, order: &RootedOrder,
      ) -> Self {
+-        let mut hash = blake3::Hasher::new_derive_key("wosy named authored LLVM receipt v1");
++        let mut hash = blake3::Hasher::new_derive_key("wosy named executable LLVM receipt v2");
+         for id in [image, selected.package_sources, selected.dependency_routes,
+             selected.locked_inputs_and_patches, selected.selected_codegen]
+         {
+             hash.update(&id.0);
+         }
+-        // A portable input identity is not enough for live IR: authored
+-        // LLVM names also include the exact file-owner scope. Bind the
+-        // verified file identities, but not unused sibling or runner TOML.
+-        for module in &order.modules { hash.update(&module.file.file.0); }
++        // A portable input identity is not enough for live IR: stable
++        // LLVM owner symbols also include the project namespace. Bind each
++        // actual executable CST to that namespace, but omit annotations.
++        for module in &order.modules {
++            let source = &module.file.metadata.source;
++            field(&mut hash, source.project.as_bytes());
++            field(&mut hash, source.package.as_bytes());
++            field(&mut hash, source.path.as_path().as_os_str().as_encoded_bytes());
++            hash.update(&module.file.executable.0);
++        }
+         Self(NodeId(*hash.finalize().as_bytes()))
+     }
+ }
 diff --git a/crates/wosy-daemon/src/source_proposal.rs b/crates/wosy-daemon/src/source_proposal.rs
 index 56bd171..daf28d9 100644
 --- a/crates/wosy-daemon/src/source_proposal.rs
