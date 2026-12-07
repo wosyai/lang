@@ -113,6 +113,9 @@ pub(super) fn emit_expression<'ctx, 'module>(
                 }),
         ScalarExpression::Assignment(assignment) => super::emit_assignment(context, state, assignment, 1),
         ScalarExpression::Name { name, .. } => {
+            if let Some(symbol) = state.prepared_named_callable_source(expression) {
+                return callable_value::named(context, state, symbol);
+            }
             if name == "null" {
                 return Ok(EmitValue::Basic(
                     context.ptr_type(AddressSpace::default()).const_null()
@@ -810,6 +813,17 @@ fn emit_prepared_call<'ctx, 'module>(
     arguments: &[ScalarExpression],
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<EmitValue<'ctx>, String> {
+    if let PreparedCall::Indirect(call) = selected {
+        if let (Some((address, actual @ ScalarType::Callable { .. })), Some((parameters, outputs))) =
+            (state.indirect_storage(call, name), call.signature())
+        {
+            let expected = ScalarType::Callable { parameters: parameters.to_vec(), outputs: outputs.clone() };
+            if !crate::scalar::scalar_type_equal(&actual, &expected) {
+                return Err("indirect callable storage differs from the exact checked signature".into());
+            }
+            return callable_value::invoke(context, state, address, &expected, arguments, project);
+        }
+    }
     let Some(target) = selected.symbol() else {
         return Err(match (project, receiver) {
             (Some(project), Some(receiver)) => {

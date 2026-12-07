@@ -2010,6 +2010,7 @@ fn authored_function_type<'ctx>(
 
 mod exclusive_alias;
 mod aggregate_transfer;
+mod callable_value;
 mod memory;
 mod runtime_array;
 use memory::{

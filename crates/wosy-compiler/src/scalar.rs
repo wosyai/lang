@@ -1372,7 +1372,7 @@ fn is_error_type(ty: &ScalarType) -> bool {
     matches!(ty, ScalarType::Error)
 }
 
-fn scalar_type_equal(left: &ScalarType, right: &ScalarType) -> bool {
+pub(crate) fn scalar_type_equal(left: &ScalarType, right: &ScalarType) -> bool {
     scalar_type_equal_with_array_widening(left, right, true)
 }
 

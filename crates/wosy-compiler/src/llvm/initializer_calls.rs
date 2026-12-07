@@ -165,7 +165,7 @@ pub(super) enum IndirectCall<'a> {
 }
 
 impl<'a> IndirectCall<'a> {
-    fn signature(&self) -> Option<(&'a [ScalarType], &'a ScalarOutputSequence)> {
+    pub(super) fn signature(&self) -> Option<(&'a [ScalarType], &'a ScalarOutputSequence)> {
         // Match only actual storage-bearing targets. A function declaration has
         // its own concrete signature and may not take this dispatch path.
         match self {
@@ -226,6 +226,36 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
             return None;
         }
         symbols.function_entry(identity.as_ref()).ok().map(|(_, symbol)| symbol.as_str())
+    }
+
+    pub(super) fn indirect_storage(
+        &self,
+        call: &IndirectCall<'_>,
+        name: &str,
+    ) -> Option<StorageBinding<'ctx>> {
+        let module_slot = |declaration: &SourceSpan| {
+            let binding = self.initializer_symbols?.callable_binding_name(declaration)?;
+            let (global, ty) = if self.project_names.is_some() {
+                self.all_globals.get(&project_global_name(&declaration.source, binding))?
+            } else {
+                self.globals.get(binding)?
+            };
+            Some((global.as_pointer_value(), ty.clone()))
+        };
+        match call {
+            IndirectCall::Body { target: ResolvedCallTarget::LocalCallable(binding), .. } => {
+                // The target comes from the exact occurrence already bound
+                // to this body. The storage lookup still checks which authored
+                // token owns the slot currently occupying the textual name.
+                self.storage.checked_get(name, binding.declaration_span).cloned()
+            }
+            IndirectCall::Body { target: ResolvedCallTarget::ModuleCallable {
+                source, declaration_span, ..
+            }, .. } => module_slot(&SourceSpan::new(source.clone(), *declaration_span)),
+            IndirectCall::Initializer { target: ModuleInitializationCallTarget::CallableBinding(declaration), .. } =>
+                module_slot(declaration).or_else(|| self.storage.checked_get(name, declaration.range).cloned()),
+            _ => None,
+        }
     }
 
     pub(super) fn has_prepared_calls(&self) -> bool {
