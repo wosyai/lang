@@ -519,6 +519,13 @@ pub enum CfgPointKind {
         writes: Vec<CfgPointId>,
     },
     MatchOutput(Vec<CfgPointId>),
+    BorrowEnumPayload {
+        scrutinee: CfgPointId,
+        enumeration: ScalarEnumId,
+        variant: u32,
+        position: usize,
+        mode: ScalarReferenceMutability,
+    },
     ScopeEnter,
     ScopeExit,
     Evaluate(ScalarExpression),
@@ -1804,14 +1811,14 @@ pub enum ScalarExpression {
     Match {
         scrutinee: Box<ScalarExpression>,
         arms: Vec<ScalarMatchArm>,
-        scrutinee_type: Option<ScalarType>,
+        scrutinee_type: Option<Box<ScalarType>>,
         span: ByteSpan,
     },
     EnumConstructor {
         enumeration: String,
         variant: String,
         arguments: Vec<ScalarExpression>,
-        resolved: Option<ScalarEnumConstructor>,
+        resolved: Option<Box<ScalarEnumConstructor>>,
         span: ByteSpan,
     },
     Name {

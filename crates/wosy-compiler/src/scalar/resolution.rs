@@ -540,13 +540,13 @@ fn resolve_expression_places(
                 resolve_pattern_scope(arm, &ty, program.enums.iter(), &mut arm_scope);
                 resolve_block_places(&mut arm.body, &mut arm_scope, program, names, unsafe_context, overloads, owners);
             }
-            *scrutinee_type = Some(ty);
+            *scrutinee_type = Some(Box::new(ty));
         }
         ScalarExpression::EnumConstructor { enumeration, variant, arguments, resolved, .. } => {
             *resolved = program.enums.iter().find(|item| item.name == *enumeration).and_then(|item| item.variants.iter().find(|entry| entry.name == *variant).map(|entry| (item, entry)))
-                .map(|(declaration, entry)| ScalarEnumConstructor {
+                .map(|(declaration, entry)| Box::new(ScalarEnumConstructor {
                     enumeration: declaration.id.clone(), tag: entry.tag, payload: entry.payload.clone(),
-                });
+                }));
             for argument in arguments { resolve_expression_places(argument, scope, program, names, unsafe_context, overloads, owners); }
         }
         ScalarExpression::Assignment(assignment) => {
@@ -764,8 +764,8 @@ fn resolve_expression_places(
                 if shape.variants.iter().any(|arm| !arm.payload.is_empty()) {
                     *expression = ScalarExpression::EnumConstructor {
                         enumeration: receiver.clone(), variant: name.clone(), arguments: Vec::new(),
-                        resolved: Some(ScalarEnumConstructor { enumeration: shape.id.clone(),
-                            tag: variant.tag, payload: variant.payload.clone() }), span: *span,
+                        resolved: Some(Box::new(ScalarEnumConstructor { enumeration: shape.id.clone(),
+                            tag: variant.tag, payload: variant.payload.clone() })), span: *span,
                     };
                 } else {
                     *enum_tag = Some(variant.tag);
@@ -1496,13 +1496,13 @@ fn resolve_expression_module_places(
                 resolve_pattern_scope(arm, &ty, module.enums.iter().chain(modules.iter().flat_map(|entry| entry.enums)), &mut arm_scope);
                 resolve_block_module_places(&mut arm.body, &mut arm_scope, module, modules, names, unsafe_context, declarations, current_module, overloads, owners);
             }
-            *scrutinee_type = Some(ty);
+            *scrutinee_type = Some(Box::new(ty));
         }
         ScalarExpression::EnumConstructor { enumeration, variant, arguments, resolved, .. } => {
             *resolved = enum_variant_in_module(module, modules, enumeration, variant)
-                .map(|(declaration, entry)| ScalarEnumConstructor {
+                .map(|(declaration, entry)| Box::new(ScalarEnumConstructor {
                     enumeration: declaration.id.clone(), tag: entry.tag, payload: entry.payload.clone(),
-                });
+                }));
             for argument in arguments { resolve_expression_module_places(argument, scope, module, modules, names, unsafe_context, declarations, current_module, overloads, owners); }
         }
         ScalarExpression::Assignment(assignment) => {
@@ -1770,8 +1770,8 @@ fn resolve_expression_module_places(
                 if shape.variants.iter().any(|arm| !arm.payload.is_empty()) {
                     *expression = ScalarExpression::EnumConstructor {
                         enumeration: receiver.clone(), variant: name.clone(), arguments: Vec::new(),
-                        resolved: Some(ScalarEnumConstructor { enumeration: shape.id.clone(),
-                            tag: variant.tag, payload: variant.payload.clone() }), span: *span,
+                        resolved: Some(Box::new(ScalarEnumConstructor { enumeration: shape.id.clone(),
+                            tag: variant.tag, payload: variant.payload.clone() })), span: *span,
                     };
                 } else {
                     *enum_tag = Some(variant.tag);
