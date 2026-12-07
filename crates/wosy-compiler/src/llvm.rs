@@ -1821,6 +1821,16 @@ impl<'a> InlineResultShapes<'a> {
         }
     }
 
+    fn contains_runtime_array(&self, ty: &ScalarType) -> bool {
+        match ty {
+            ScalarType::RuntimeArray { .. } => true,
+            ScalarType::Array { element, length, .. } => *length > 0 && self.contains_runtime_array(element),
+            ScalarType::Struct(id) => self.definitions.get(id)
+                .is_some_and(|decl| decl.fields.iter().any(|field| self.contains_runtime_array(&field.ty))),
+            _ => false,
+        }
+    }
+
     fn result_type<'ctx>(
         &self,
         context: &'ctx Context,
@@ -1832,6 +1842,12 @@ impl<'a> InlineResultShapes<'a> {
         let [output] = outputs.outputs.as_slice() else { return Ok(None); };
         let ScalarType::Struct(id) = &output.ty else { return Ok(None); };
         let decl = self.definitions.get(id).ok_or_else(|| format!("unknown LLVM struct {}", id.index))?;
+        // The descriptor's backing allocation can outlive this frame, but the
+        // nominal record holding that descriptor is local. Pass the record
+        // bytes as the return value rather than a pointer into the frame.
+        if self.contains_runtime_array(&output.ty) {
+            return Ok(Some(storage_type(context, &output.ty, layouts, target_layout)?));
+        }
         if decl.copy_policy != crate::scalar::CopyPolicy::Copy { return Ok(None); }
         if !self.fixed_inline(&output.ty, &mut self.fixed.borrow_mut()) {
             return Err("copy struct result lacks a supported fixed inline data layout".into());

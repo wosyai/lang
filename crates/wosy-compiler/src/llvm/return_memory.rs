@@ -283,9 +283,9 @@ pub(super) fn inline_return_storage<'ctx>(
     }
 }
 
-fn capture_inline_return<'ctx>(
+fn capture_inline_return<'ctx, 'module>(
     context: &'ctx Context,
-    state: &EmitState<'ctx, '_>,
+    state: &mut EmitState<'ctx, 'module>,
     value: EmitValue<'ctx>,
     outputs: &crate::ScalarOutputSequence,
 ) -> Result<EmitValue<'ctx>, String> {
@@ -305,9 +305,10 @@ fn capture_inline_return<'ctx>(
         BasicValueEnum::PointerValue(address) => {
             let value = state.builder.build_load(bytes, address, "inline_return_value")
                 .map_err(builder_error)?;
+            runtime_array::clear_inline_owners(context, state, address, &output.ty)?;
             Ok(EmitValue::Basic(value))
         }
-        _ => Err("fixed copy return has no value storage".into()),
+        _ => Err("inline aggregate return has no value storage".into()),
     }
 }
 
