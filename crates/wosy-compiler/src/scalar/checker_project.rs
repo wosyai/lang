@@ -7634,7 +7634,9 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                         }
                         trace.borrow_mut().append(failure_search::PathStep::Call(
                             wosy_syntax::SourceSpan::new(frame.source.clone(), span))).ok_or(ProjectCheck::Unsupported)?;
-                        child.cursor.track_startup_path(child.source, Rc::clone(&trace), false).ok_or(ProjectCheck::Unsupported)?;
+                        let exact_local_bool = local_scalar && child.cursor.returns_startup_bool();
+                        child.cursor.track_startup_path(child.source, Rc::clone(&trace), exact_local_bool)
+                            .ok_or(ProjectCheck::Unsupported)?;
                         #[cfg(test)]
                         if rank_self || wide_forward { trace.borrow_mut().ranked_entries.push(child.entry.clone().ok_or(ProjectCheck::Unsupported)?); }
                     }
