@@ -295,6 +295,7 @@ pub(super) struct ReferenceFlowBuilder<'a> {
     pub(super) generic_parameters: BTreeSet<String>,
     pub(super) dereference_points: HashMap<OccurrenceOrdinal, CfgPointId>,
     assignment_previous_outputs: HashMap<OccurrenceOrdinal, Vec<CfgPointId>>,
+    checked_literal_fields: HashMap<OccurrenceOrdinal, Vec<(ScalarStructFieldId, CfgPointId)>>,
     origin_index: ReferenceOriginIndex,
     pub(super) cfg: ScalarReferenceCfg,
     pub(super) next_scope: usize,
@@ -394,6 +395,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 .collect(),
             dereference_points: HashMap::new(),
             assignment_previous_outputs: HashMap::new(),
+            checked_literal_fields: HashMap::new(),
             origin_index: ReferenceOriginIndex::default(),
             cfg: ScalarReferenceCfg {
                 primary_call_points: HashMap::new(),
@@ -1969,6 +1971,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             ScalarExpression::StructLiteral { fields, .. } => {
                 let mut inputs = Vec::new();
                 let mut checked_inputs = Vec::new();
+                let mut checked_fields = Vec::new();
                 let structure_id = match calls.structure.checked_types.expressions.get(&ordinal) {
                     Some(ScalarType::Struct(id)) => Some(id),
                     _ => None,
@@ -2033,6 +2036,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     if matches!(member_type, Some(ScalarType::CheckedReference { .. })) {
                         if let Some(point) = self.cursor.filter(|point| Some(*point) != before) {
                             checked_inputs.push(point);
+                            if let Some(member) = member {
+                                checked_fields.push((member.clone(), point));
+                            }
                         }
                     }
                     if matches!(member_type, Some(ScalarType::RawPointer(_) | ScalarType::Struct(_))) {
@@ -2053,6 +2059,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 );
                 if !checked_inputs.is_empty() {
                     self.aggregate_facts.receipt_loan_sinks.insert(literal, checked_inputs);
+                }
+                if !checked_fields.is_empty() {
+                    self.checked_literal_fields.insert(ordinal, checked_fields);
                 }
                 if let Some(read) = nullable_read.filter(|_| nullable && carrier && raw_fields == 1) {
                     self.aggregate_facts.checked_nullable_literals.insert(literal, read);
@@ -3671,6 +3680,16 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         );
                     }
                     self.record_binding_definition(position, 0, binding.is_allocation, initializer);
+                    if let Some(fields) = self.checked_literal_fields.remove(&primary_ordinal) {
+                        for (field, rhs_point) in fields {
+                            let place = synthetic_member_place(&receiver.name, receiver.span,
+                                &field, self.cfg.points[rhs_point.0].source_span.range);
+                            let target = self.reference_place(&place, id.clone(), None);
+                            self.uncomputed_point(CfgPointKind::Assign {
+                                target, rhs_point, previous_origins: BTreeSet::new(), previous_loans: Vec::new(),
+                            }, receiver.span, scope);
+                        }
+                    }
                     declared.push((receiver.name.clone(), id, old));
                     self.additional_receivers(
                         binding,
