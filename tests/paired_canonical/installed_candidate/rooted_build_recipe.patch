@@ -3655,10 +3655,10 @@ index 0000000..5b66da3
 +}
 diff --git a/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
 new file mode 100644
-index 0000000..6018836
+index 0000000..b331ae0
 --- /dev/null
 +++ b/crates/wosy-cli/src/declared_artifact_delivery.rs
-@@ -0,0 +1,278 @@
+@@ -0,0 +1,344 @@
 +//! The daemon's entire selected roster. An artifact index is not a binary
 +//! cache receipt: execution needs an independently verified variant result.
 +use std::{collections::BTreeMap, io};
@@ -3737,6 +3737,72 @@ index 0000000..6018836
 +            partitioned_ir: variant.retained_partition?.hex(),
 +            comptime_results: None,
 +        })
++    }
++}
++
++/// The independently selected, no-comptime portion of a named artifact
++/// key. This type does not authorize a catalogue lookup: the actual builder
++/// input closure still has to be observed by a separate owner.
++#[derive(Debug, Eq, PartialEq)]
++pub struct ObservedNamedArtifactInputs {
++    pub roots: crate::artifact_reuse::ArtifactRoots,
++    pub compiler_image: NodeId,
++    pub compiler: String,
++    pub llvm: String,
++    pub runtime_ir: blake3::Hash,
++    pub target: String,
++    pub artifact: String,
++    pub profile: String,
++    pub backend: String,
++    pub output: String,
++    pub builder_name: String,
++    pub builder: wosy_project::BuilderConfig,
++}
++
++impl VerifiedDeclaredArtifacts {
++    pub fn observed_no_comptime_named_inputs(
++        &self, name: &str, source: &crate::source_state::AcknowledgedSourceGeneration,
++        configuration: &wosy_project::ProjectConfiguration, pending: &crate::artifact_inputs::PendingBuilderInputs,
++    ) -> Result<Option<ObservedNamedArtifactInputs>> {
++        let Some(roots) = self.observed_no_comptime_artifact_roots(name) else { return Ok(None); };
++        if self.root != source.selection().root {
++            return Err("named compiler result differs from the acknowledged source".into());
++        }
++        let target = &source.selection().target;
++        let Some(artifact) = configuration.targets.get(target).and_then(|selected| selected.artifacts.get(name))
++            else { return Err("missing declared artifact for selected compiler result".into()); };
++        let selected = artifact.profiles.get(&self.profile).ok_or("missing selected artifact profile")?;
++        let builder = configuration.builders.get(&selected.builder).ok_or("missing selected builder")?;
++        let variant = &self.variants[name].variant;
++        let identity = &pending.manifest.identity;
++        if pending.manifest.comptime.is_some() || pending.manifest.committed_builder_output.is_some()
++            || &pending.builder != builder
++            || identity.builder_identity != serde_json::to_string(builder)?
++            || identity.builder_toolchain_identity != builder.toolchain_identity
++            || identity.artifact_identity != format!("{target}:{}:{}", self.profile, artifact.artifact)
++            || identity.backend != selected.backend || identity.output != selected.output
++            || identity.compiler_identity != crate::artifact_inputs::compiler_identity()
++            || identity.llvm_identity != crate::artifact_inputs::llvm_identity()
++            || identity.llvm_input_identity != variant.llvm_digest.hex()
++            || variant.artifact != artifact.artifact || variant.output != selected.output
++        {
++            return Err("named builder inputs differ from the observed compiler variant".into());
++        }
++        let runtime = wosy_compiler::core_runtime(&selected.backend, &variant.output)?;
++        Ok(Some(ObservedNamedArtifactInputs {
++            roots,
++            compiler_image: variant.compiler_image,
++            compiler: identity.compiler_identity.clone(),
++            llvm: identity.llvm_identity.clone(),
++            runtime_ir: blake3::hash(runtime.as_bytes()),
++            target: target.to_owned(),
++            artifact: artifact.artifact.clone(),
++            profile: self.profile.clone(),
++            backend: selected.backend.clone(),
++            output: variant.output.clone(),
++            builder_name: selected.builder.clone(),
++            builder: builder.clone(),
++        }))
 +    }
 +}
 +
@@ -3984,10 +4050,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..6b73d81
+index 0000000..0e9d777
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1111 @@
+@@ -0,0 +1,1132 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -4936,6 +5002,27 @@ index 0000000..6b73d81
 +            assert_eq!(builders["secondary"].manifest.executable, outputs.join("secondary/main"));
 +            assert_eq!(builders["secondary"].manifest.identity.llvm_input_identity,
 +                blake3::hash(&changed_builder.variants()["secondary"].llvm).to_hex().to_string());
++            let config = wosy_project::ProjectConfiguration::load(&root).unwrap();
++            let main_key_inputs = changed_builder.observed_no_comptime_named_inputs(
++                "main", &current, &config, &builders["main"]).unwrap().unwrap();
++            let sibling_key_inputs = changed_builder.observed_no_comptime_named_inputs(
++                "secondary", &current, &config, &builders["secondary"]).unwrap().unwrap();
++            assert_eq!(main_key_inputs.roots, cold_compiler_inputs);
++            assert_eq!(sibling_key_inputs.builder_name, "other");
++            assert_eq!(sibling_key_inputs.runtime_ir, blake3::hash(
++                wosy_compiler::core_runtime(&sibling_key_inputs.backend, &sibling_key_inputs.output)
++                    .unwrap().as_bytes()));
++            assert_eq!(sibling_key_inputs.compiler_image, changed_builder.variants()["secondary"].variant.compiler_image);
++            assert!(changed_builder.observed_no_comptime_named_inputs(
++                "main", &current, &config, &builders["secondary"]).is_err());
++            assert!(restored.observed_no_comptime_named_inputs(
++                "main", &current, &config, &builders["main"]).is_err());
++            let mut execution_only = config.clone();
++            for runner in execution_only.runners.values_mut() {
++                runner.args.push("different-runner-only-argument".into());
++            }
++            assert_eq!(changed_builder.observed_no_comptime_named_inputs(
++                "main", &current, &execution_only, &builders["main"]).unwrap().unwrap(), main_key_inputs);
 +            assert!(!outputs.exists(), "planning a roster cannot reserve or publish artifacts");
 +            assert!(state.revalidate_retained_named_inputs(&current, "dev", &digests, &builders, &outputs, timeout)
 +                .unwrap());
