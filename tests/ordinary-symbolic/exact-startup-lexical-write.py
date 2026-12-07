@@ -41,7 +41,15 @@ unit(i8) run = fn(entry) {
 };
 run(START);
 %%end'''
+COMPOUND = PROGRAM.replace(
+    'core.require(saved == 3, { .stdout = ""; .stderr = "SAVED"; .code = 62; .files = []; });'
+    '\n        core.require(flipped == 1, { .stdout = ""; .stderr = "FLIPPED"; .code = 63; .files = []; });',
+    'core.require(saved == 3 && flipped == 1, { .stdout = ""; .stderr = "COMPOUND"; .code = 64; .files = []; });',
+)
 CASES = (
+    ('compound-reached-pass', 3, COMPOUND, 0, ''),
+    ('compound-fails-early', 2, COMPOUND, 64, 'COMPOUND'),
+    ('compound-fails-late', 3, COMPOUND.replace('flipped == 1','flipped == 2'), 64, 'COMPOUND'),
     ('untaken-write', 5, PROGRAM, 0, ''),
     ('reached-write-and-earlier-values', 3, PROGRAM, 0, ''),
     ('bad-earlier-value-is-not-overwritten', 2, PROGRAM.replace('flipped == 1', 'flipped == 2'), 62, 'SAVED'),

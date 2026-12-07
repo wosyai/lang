@@ -9105,8 +9105,29 @@ impl IntegerInputs {
         selected: [bool; 2], work: &mut usize,
         history: Option<(&'s FunctionCallSites, OccurrenceOrdinal, &'s std::cell::RefCell<CallableHistories<'h>>)>,
     ) -> Option<[Self; 2]> {
+        let topology = history.map(|(calls, condition, _)| (calls, condition));
+        self.ordinary_boolean_recorded(condition, roots, selected, work, topology,
+            |span, lanes, work| {
+                let (_, _, tracker) = history?;
+                let mut tracker = tracker.borrow_mut();
+                for (lane, rows) in lanes.iter_mut().enumerate() {
+                    charge_call_work(work, rows.0.len())?;
+                    let decision = lane != 0;
+                    let step = tracker.step_owner.map_or(CallableHistoryStep::Branch(span, decision),
+                        |owner| CallableHistoryStep::ProviderBranch(owner, span, decision));
+                    for row in &mut rows.0 { tracker.append(row, step); }
+                }
+                Some(())
+            })
+    }
+
+    fn ordinary_boolean_recorded<'s>(
+        &'s self, condition: &'s super::reference::CheckerOrdinaryBoolean, roots: &IntegerRoots<'_>,
+        selected: [bool; 2], work: &mut usize, topology: Option<(&'s FunctionCallSites, OccurrenceOrdinal)>,
+        mut record: impl FnMut(super::ByteSpan, &mut [Self; 2], &mut usize) -> Option<()>,
+    ) -> Option<[Self; 2]> {
         use super::reference::CheckerOrdinaryBoolean as Boolean;
-        type History<'s, 'h> = (&'s FunctionCallSites, OccurrenceOrdinal, &'s std::cell::RefCell<CallableHistories<'h>>);
+        type Topology<'s> = (&'s FunctionCallSites, OccurrenceOrdinal);
         enum Input<'s> { Borrowed(&'s IntegerInputs), Owned(IntegerInputs) }
         impl std::ops::Deref for Input<'_> {
             type Target = IntegerInputs;
@@ -9114,20 +9135,20 @@ impl IntegerInputs {
                 match self { Self::Borrowed(input) => input, Self::Owned(input) => input }
             }
         }
-        enum Frame<'s, 'h> {
-            Visit(Input<'s>, &'s Boolean, [bool; 2], Option<History<'s, 'h>>),
+        enum Frame<'s> {
+            Visit(Input<'s>, &'s Boolean, [bool; 2], Option<Topology<'s>>),
             Not,
-            Left(&'s Boolean, usize, [bool; 2], Option<History<'s, 'h>>),
+            Left(&'s Boolean, usize, [bool; 2], Option<Topology<'s>>),
             Right(IntegerInputs, usize),
         }
-        fn child<'s, 'h>(history: Option<History<'s, 'h>>, edge: OccurrenceEdge)
-            -> Option<Option<History<'s, 'h>>> {
-            let Some((calls, ordinal, history)) = history else { return Some(None); };
+        fn child<'s>(history: Option<Topology<'s>>, edge: OccurrenceEdge)
+            -> Option<Option<Topology<'s>>> {
+            let Some((calls, ordinal)) = history else { return Some(None); };
             let OccurrenceNode::Expression(child) = calls.structure.edges.get(&(OccurrenceParent::Expression(ordinal), edge))?
                 else { return None; };
-            Some(Some((calls, *child, history)))
+            Some(Some((calls, *child)))
         }
-        let mut pending = vec![Frame::Visit(Input::Borrowed(self), condition, selected, history)];
+        let mut pending = vec![Frame::Visit(Input::Borrowed(self), condition, selected, topology)];
         let mut result = None;
         while let Some(frame) = pending.pop() {
             match frame {
@@ -9154,7 +9175,7 @@ impl IntegerInputs {
                     result = Some(branch);
                 }
                 Frame::Visit(input, condition, selected, history) => {
-                    if history.is_some_and(|(calls, site, _)|
+                    if history.is_some_and(|(calls, site)|
                         calls.structure.checked_types.expressions.get(&site) != Some(&ScalarType::Bool))
                     { return None; }
                     if input.is_unreachable() {
@@ -9221,16 +9242,8 @@ impl IntegerInputs {
                     };
                     // Only evaluated atoms belong to the path; unvisited
                     // right operands never contribute branch events.
-                    if let Some((calls, ordinal, tracker)) = history {
-                        let span = calls.occurrences.get(ordinal.0)?.span;
-                        let mut tracker = tracker.borrow_mut();
-                        for (lane, rows) in lanes.iter_mut().enumerate() {
-                            charge_call_work(work, rows.0.len())?;
-                            let decision = lane != 0;
-                            let step = tracker.step_owner.map_or(CallableHistoryStep::Branch(span, decision),
-                                |owner| CallableHistoryStep::ProviderBranch(owner, span, decision));
-                            for row in &mut rows.0 { tracker.append(row, step); }
-                        }
+                    if let Some((calls, ordinal)) = history {
+                        record(calls.occurrences.get(ordinal.0)?.span, &mut lanes, work)?;
                     }
                     result = Some(lanes);
                 }
@@ -10325,6 +10338,60 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             } else if directive.operation == CheckerOperation::Narrow {
                                 path = passing;
                             }
+                            continue;
+                        }
+                    }
+                    #[cfg(feature = "internal-checker")]
+                    if COLLECT && evaluated_guard.1.is_none() {
+                        if let (Some((source, trace)), Some(tree)) = (
+                            roots.startup_trace.as_ref().filter(|(_, trace)|
+                                trace.borrow().admits_typed_ordinary_startup()),
+                            structure.checker_ordinary_booleans.get(&expression).filter(|tree|
+                                call_free_history_boolean(tree)),
+                        ) {
+                            // Consume the prepared original predicate and
+                            // retain only atoms visited in its exact row.
+                            let [row] = path.0.as_slice() else { return None; };
+                            let mut work = roots.ordinary_comparison_work?;
+                            charge_call_work(&mut work, row.len())?;
+                            if row.iter().any(|domain| domain.singleton_value().is_none()) { return None; }
+                            let OccurrenceNode::Expression(argument) = *structure.edges.get(&(
+                                OccurrenceParent::Expression(expression), OccurrenceEdge::CallArgument(0),
+                            ))? else { return None; };
+                            if calls.occurrences.get(argument.0)?.span != directive.condition { return None; }
+                            let mut events = Vec::new();
+                            let [rejected, accepted] = path.ordinary_boolean_recorded(
+                                tree, roots, [true, true], &mut work, Some((calls, argument)),
+                                |span, rows, work| {
+                                    let result = match (rows[0].0.as_slice(), rows[1].0.as_slice()) {
+                                        ([_], []) => false, ([], [_]) => true, _ => return None,
+                                    };
+                                    charge_call_work(work, 1)?;
+                                    events.push((span, result));
+                                    Some(())
+                                })?;
+                            if rejected.is_unreachable() == accepted.is_unreachable() { return None; }
+                            roots.reached_obligation = true;
+                            let require = directive.operation == CheckerOperation::Require;
+                            let branches = events.len();
+                            if !require || !rejected.is_unreachable() {
+                                for (span, taken) in events {
+                                    trace.borrow_mut().branch(wosy_syntax::SourceSpan::new((*source).clone(), span), taken)?;
+                                }
+                            }
+                            if !rejected.is_unreachable() {
+                                let witness = if require { rejected } else { std::mem::take(&mut path) };
+                                let equal_axes = witness.common_equal_axes_bounded(&mut work)?;
+                                charge_call_work(&mut work, roots.axes.len())?;
+                                (failures.as_deref_mut()?.sink)(IntegerCheckFailure {
+                                    directive: expression, equal_axes, state: witness, axes: roots.axes.clone(),
+                                });
+                                trace.borrow_mut().discard_predicate_branches(branches)?;
+                                roots.after_startup_candidate()?;
+                            } else if !require {
+                                path = accepted;
+                            }
+                            roots.ordinary_comparison_work = Some(work);
                             continue;
                         }
                     }
