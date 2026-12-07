@@ -104,10 +104,18 @@ struct Recipe<'a> {
 
 impl Recipe<'_> {
     fn range(&self, inputs: &[(BigInt, BigInt)], classes: &[usize]) -> Option<(BigInt, BigInt)> {
-        let mut environment = inputs.to_vec();
+        let mut identities = HashMap::new();
+        let mut environment = inputs.iter().zip(classes).map(|((low, high), &axis)| {
+            let id = intern(&mut identities, ValueIdentity::Axis(axis));
+            (low.clone(), high.clone(), id)
+        }).collect::<Vec<_>>();
+        if environment.len() != inputs.len() { return None; }
         let (returned, initializers) = self.terms.split_last()?;
-        for term in initializers { environment.push(envelope(term, &environment, classes)?); }
-        envelope(returned, &environment, classes)
+        for term in initializers {
+            environment.push(envelope(term, &environment, &mut identities)?);
+        }
+        let (low, high, _) = envelope(returned, &environment, &mut identities)?;
+        Some((low, high))
     }
 
     fn exact(&self, entry: &IntegerRow) -> Option<BigInt> {
@@ -170,25 +178,39 @@ fn ordered_recipe<'a>(body: &'a FunctionCallSites, expected: &'a ScalarType) -> 
     Some(Recipe { terms, output: slot.span })
 }
 
-fn envelope(
-    tape: &ExactIntegerTree<'_>, inputs: &[(BigInt, BigInt)], classes: &[usize],
-) -> Option<(BigInt, BigInt)> {
+#[derive(Eq, Hash, PartialEq)]
+enum ValueIdentity<'a> {
+    Axis(usize),
+    Integer(&'a BigInt),
+    Operation { operation: u8, left: usize, right: usize, min: &'a BigInt, max: &'a BigInt },
+}
+
+fn intern<'a>(identities: &mut HashMap<ValueIdentity<'a>, usize>, identity: ValueIdentity<'a>) -> usize {
+    let next = identities.len();
+    *identities.entry(identity).or_insert(next)
+}
+
+type IntervalValue = (BigInt, BigInt, usize);
+
+fn envelope<'a>(
+    tape: &'a ExactIntegerTree<'a>, inputs: &[IntervalValue], identities: &mut HashMap<ValueIdentity<'a>, usize>,
+) -> Option<IntervalValue> {
     use BinaryOperator::*;
     use ExactIntegerTreeStep::*;
     let mut stack = Vec::new();
     for step in &tape.steps {
         match *step {
-            Literal(value) => stack.push((value.clone(), value.clone(), None)),
-            Axis(slot) => {
-                let (low, high) = inputs.get(slot)?.clone();
-                stack.push((low, high, Some(classes.get(slot).copied().unwrap_or(slot))));
+            Literal(value) => {
+                let key = intern(identities, ValueIdentity::Integer(value));
+                stack.push((value.clone(), value.clone(), key));
             }
+            Axis(slot) => stack.push(inputs.get(slot)?.clone()),
             Operation(operation, layout) => {
-                let (rl, rh, right_axis) = stack.pop()?;
-                let (ll, lh, left_axis) = stack.pop()?;
-                // Equal domains do not imply equal values. This case uses
-                // the same checked lexical slot in both original operands.
-                let same_value = left_axis.is_some() && left_axis == right_axis;
+                let (rl, rh, right_key) = stack.pop()?;
+                let (ll, lh, left_key) = stack.pop()?;
+                // This identifies a value from the same validated input
+                // expression; equal ranges alone do not create identity.
+                let same_value = left_key == right_key;
                 let (low, high) = match operation {
                     Add => (ll + rl, lh + rh),
                     Subtract if same_value => (BigInt::default(), BigInt::default()),
@@ -208,11 +230,23 @@ fn envelope(
                 };
                 let (_, min, max, _) = tape.layouts.get(layout)?;
                 if &low < min || &high > max { return None; }
-                stack.push((low, high, None));
+                // Each source operation must first fit its own type. There
+                // is no equivalence for distinct overflow or conversion
+                // behavior, even if two terminal envelopes happen to match.
+                let (tag, left, right) = match operation {
+                    Subtract => (0, left_key, right_key),
+                    Add => (1, left_key.min(right_key), left_key.max(right_key)),
+                    Multiply => (2, left_key.min(right_key), left_key.max(right_key)),
+                    _ => return None,
+                };
+                let key = intern(identities, ValueIdentity::Operation {
+                    operation: tag, left, right, min, max,
+                });
+                stack.push((low, high, key));
             }
             Convert(_) => return None,
         }
     }
     if stack.len() != 1 { return None; }
-    stack.pop().map(|(low, high, _)| (low, high))
+    stack.pop()
 }
