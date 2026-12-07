@@ -6106,7 +6106,7 @@ index 17d97ab..2426405 100644
      }
  }
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..1e61c0f 100644
+index df9c9fd..a4f203e 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
 @@ -1,4 +1,4 @@
@@ -6371,7 +6371,7 @@ index df9c9fd..1e61c0f 100644
 +    let roster = wosy_project::StagedArtifactRoster::create(&store).map_err(|e| e.to_string())?;
 +    let output = roster.output_dir();
 +    let plan = session.block_on(crate::installed_main_flow::retained_builder_client::plan_declared(
-+        &mut state, root, target, profile, &output, 256 << 20,
++        &mut state, root, target, profile, &output, usize::MAX,
 +    )).map_err(|e| e.to_string())?;
 +    complete_declared_plan(root, &mut state, profile, roster, plan)
 +}
@@ -14728,15 +14728,30 @@ index 1f77394..d83194a 100644
          openat2(libc::AT_FDCWD, path, FILE_FLAGS | libc::O_DIRECTORY, NO_LINKS)
      }
 diff --git a/crates/wosy-project/src/packages/artifact_generation.rs b/crates/wosy-project/src/packages/artifact_generation.rs
-index 7f7dada..0793b4e 100644
+index 7f7dada..05c99b8 100644
 --- a/crates/wosy-project/src/packages/artifact_generation.rs
 +++ b/crates/wosy-project/src/packages/artifact_generation.rs
-@@ -44,6 +44,164 @@ pub struct StagedArtifactGeneration {
+@@ -44,6 +44,180 @@ pub struct StagedArtifactGeneration {
      builder_inputs: Option<HeldBuilderInputs>,
  }
 
 +const ROSTER_POINTER: &str = "current-artifact-roster.json";
-+const MAX_ROSTER_POINTER_BYTES: u64 = 1 << 20;
++
++fn roster_pointer_limit(target: &str, profile: &str, expected: &std::collections::BTreeSet<String>) -> io::Result<u64> {
++    let encoded = |value: &str| -> io::Result<u64> {
++        u64::try_from(serde_json::to_string(value).map_err(io::Error::other)?.len()).map_err(io::Error::other)
++    };
++    let overflow = || io::Error::other("artifact roster size overflow");
++    // Fixed fields include two 36-byte UUIDs and the 32-byte source identity;
++    // a declared name appears both as a map key and as a path component.
++    let mut bytes = 256_u64.checked_add(encoded(target)?).and_then(|limit|
++        limit.checked_add(encoded(profile).ok()?)).ok_or_else(overflow)?;
++    for name in expected {
++        let member = encoded(name)?.checked_mul(2).and_then(|length| length.checked_add(128)).ok_or_else(overflow)?;
++        bytes = bytes.checked_add(member).ok_or_else(overflow)?;
++    }
++    Ok(bytes)
++}
 +
 +#[derive(serde::Deserialize, serde::Serialize)]
 +#[serde(deny_unknown_fields)]
@@ -14815,7 +14830,7 @@ index 7f7dada..0793b4e 100644
 +        let pointer = ArtifactRosterPointer { generation: self.name.clone(),
 +            target: target.to_owned(), profile: profile.to_owned(), source, members };
 +        let bytes = serde_json::to_vec(&pointer).map_err(io::Error::other)?;
-+        if bytes.len() as u64 > MAX_ROSTER_POINTER_BYTES {
++        if bytes.len() as u64 > roster_pointer_limit(target, profile, expected)? {
 +            return Err(io::Error::other("artifact roster pointer exceeds its byte limit"));
 +        }
 +        let pending = self.name.with_extension("pending");
@@ -14842,8 +14857,9 @@ index 7f7dada..0793b4e 100644
 +        let parent = GitDirectory::new(open_parent(parent_path)?).map_err(io::Error::other)?;
 +        let Some(file) = parent.source(Path::new(ROSTER_POINTER)).map_err(io::Error::other)? else { return Ok(None); };
 +        let mut bytes = Vec::new();
-+        file.take(MAX_ROSTER_POINTER_BYTES + 1).read_to_end(&mut bytes)?;
-+        if bytes.len() as u64 > MAX_ROSTER_POINTER_BYTES {
++        let limit = roster_pointer_limit(target, profile, expected_members)?;
++        file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
++        if bytes.len() as u64 > limit {
 +            return Err(io::Error::other("artifact roster pointer exceeds its byte limit"));
 +        }
 +        let pointer: ArtifactRosterPointer = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
