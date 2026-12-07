@@ -679,14 +679,7 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             )?;
             emit_call_values(context, state, &target, values)
         }
-        ScalarExpression::Name { name, .. } => emit_expression(
-            context,
-            state,
-            &ScalarExpression::Name {
-                name: name.clone(),
-                span: wosy_syntax::ByteSpan::new(0, 0),
-            },
-        ),
+        ScalarExpression::Name { .. } => emit_expression(context, state, expression),
         ScalarExpression::Integer { value, .. } => Ok(EmitValue::Basic(
             context
                 .i32_type()
