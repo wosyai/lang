@@ -26,8 +26,8 @@ def invoke_generation(project, phase):
     assert result.returncode == 0, (phase, result)
 
 
-def same_as_cold(project, cold, profile, record):
-    args = [cli, "check", "app", "--profile", profile]
+def same_as_cold(project, cold, profile, record, *extra):
+    args = [cli, "check", "app", "--profile", profile, *extra]
     warm = subprocess.run(args, cwd=project, capture_output=True, timeout=40,
                           env={**os.environ, "WOSY_TEST_AUTHORED_CST_RECEIPTS": str(record)})
     # The reference has no Build and no retained Check from a previous case.

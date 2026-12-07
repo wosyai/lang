@@ -40,3 +40,12 @@ Apply that recipe with the same `compose_source.py`, then run
 `independent_cst_witness.py` against an exact linked installation. It also
 checks the distinction between a dormant Check input and the Build artifact.
 The physical outcome is separate from source and metadata verification.
+
+The latest independent recipe also validates a distinct dormant/proof-only
+role in the wire graph. The initialized prefix must consist exactly of
+sources reached by the executable entry. Unbounded ordinary package Check
+uses the same existing evaluator profile with eligible memo queries. Set
+`WOSY_TEST_ALL_ERRORS=1` when running the independent qualification witness
+to require real CST reuse under that public flag too. The independent file
+index also participates in the retention census; that alone does not claim
+logical sweep or physical compaction.

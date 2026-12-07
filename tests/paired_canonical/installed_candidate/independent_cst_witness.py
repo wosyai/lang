@@ -27,6 +27,9 @@ with tempfile.TemporaryDirectory(prefix="wosy-independent-cst-") as tmp:
         result, hits = same_as_cold(warm, cold, "dev", trace)
         assert result == (0,b"",b"") and hits == dict.fromkeys(names, True), (result, hits)
         assert not (warm/".wosy/client.sqlite").exists(), "Check must not select a Build graph"
+        if os.environ.get("WOSY_TEST_ALL_ERRORS"):
+            complete, reused = same_as_cold(warm, cold, "dev", trace, "--all-errors")
+            assert complete == (0,b"",b"") and reused == dict.fromkeys(names, True), (complete, reused)
         for project in (warm, cold):
             (project/"src/child.w").write_text("%%start\ni32 number = 6 + 7;\n%%end\n")
         expected = {name: name != "src/child.w" for name in names}

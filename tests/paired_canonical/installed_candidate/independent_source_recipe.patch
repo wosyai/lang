@@ -197,7 +197,7 @@ index 0000000..eb0b069
 +    }
 +}
 diff --git a/crates/wosy-cli/src/canonical_check_owner.rs b/crates/wosy-cli/src/canonical_check_owner.rs
-index d0a470f..34f2ae7 100644
+index d0a470f..795886b 100644
 --- a/crates/wosy-cli/src/canonical_check_owner.rs
 +++ b/crates/wosy-cli/src/canonical_check_owner.rs
 @@ -1,10 +1,14 @@
@@ -266,7 +266,7 @@ index d0a470f..34f2ae7 100644
  pub(super) async fn run(root:&Path,target:Option<&str>,profile:&str,demand:CheckDemand,image:[u8;32],
                          r:&mut impl BufRead,w:&mut impl Write)->Result<()> {
      let custody=SourceStoreCustody::try_acquire(root)?.ok_or("Check store is already reserved")?;
-@@ -41,12 +87,65 @@ pub(super) async fn run(root:&Path,target:Option<&str>,profile:&str,demand:Check
+@@ -41,15 +87,71 @@ pub(super) async fn run(root:&Path,target:Option<&str>,profile:&str,demand:Check
          // The canonical frontend may reject the source before it has any
          // admissible selection. This is a terminal compiler diagnostic, not
          // a broken transport or another reason to evaluate the source.
@@ -336,6 +336,12 @@ index d0a470f..34f2ae7 100644
          if selected.profile!=profile || target.is_some_and(|t|t!=selected.target) || selected.demand!=demand {
              return Err("canonical Check selection differs from requested target/profile/scope/limit".into());
          }
++        if demand.main_flow_only && selected.graph.initialization_order.len() != selected.graph.nodes.len() {
++            return Err("main-flow Check received a dormant package projection".into());
++        }
+         let modules=canonical_check_modules(selected.graph,selected.texts)?;
+         if modules.first().is_none_or(|m|Path::new(&m.source.project)!=root){
+             return Err("canonical Check graph belongs to a different project".into());
 diff --git a/crates/wosy-cli/src/canonical_loader.rs b/crates/wosy-cli/src/canonical_loader.rs
 index 648189b..76af45f 100644
 --- a/crates/wosy-cli/src/canonical_loader.rs
@@ -704,7 +710,7 @@ index ae9c58c..e5f0ee8 100644
  The two-pin integration patch and reproduction instructions live in
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
-index 48eb93e..69061e8 100644
+index 48eb93e..1dae2f7 100644
 --- a/crates/wosy-cli/src/installed_main_flow.rs
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
 @@ -6,18 +6,29 @@ const PACKAGED_OWNER_BLAKE3: Option<&str> = option_env!("WOSY_INSTALLED_MAIN_FLO
@@ -755,7 +761,7 @@ index 48eb93e..69061e8 100644
      let provider_blake3 = blake3::Hasher::new().update_reader(&mut running)
          .map_err(|_| error("cannot hash the running Check image"))?.finalize().to_hex().to_string();
 -    let mut payload = serde_json::to_vec(&SelectedCheck { version: 1, root: &root, target, profile, provider_blake3 })
-+    let mut payload = serde_json::to_vec(&SelectedCheck { version: 6, root: &root, target, profile, demand, provider_blake3 })
++    let mut payload = serde_json::to_vec(&SelectedCheck { version: 7, root: &root, target, profile, demand, provider_blake3 })
          .map_err(|e| error(&e.to_string()))?;
      payload.push(b'\n');
      let (mut channel, peer) = UnixStream::pair().map_err(|e| error(&e.to_string()))?;
@@ -980,7 +986,7 @@ index 48eb93e..69061e8 100644
 +    let receipts = if let Some(limit) = demand.limit {
 +        cfg::run_private_prepared_owners(vec![prepared], limit, Some(queries.clone()))
 +    } else {
-+        let outcome = prepared.check.and_then(|check| check.run_main_flow_with_queries(queries.clone()).0);
++        let outcome = prepared.check.and_then(|check| check.run_ordered_with_queries(queries.clone()).0);
 +        vec![cfg::ConfiguredCheckReceipt { root: prepared.root, outcome, texts: prepared.texts }]
 +    };
 +    if !matches!(queries.exchange(Request::Done)?, Reply::Committed) {
@@ -1037,7 +1043,7 @@ index efddf6a..7cfe6a0 100644
          if publish_staged_source(source, store, target, &mut staged, attempt).await?.is_none() {
              return Ok(None);
 diff --git a/crates/wosy-cli/src/main.rs b/crates/wosy-cli/src/main.rs
-index 9974f86..e611bd3 100644
+index 9974f86..fbf9f39 100644
 --- a/crates/wosy-cli/src/main.rs
 +++ b/crates/wosy-cli/src/main.rs
 @@ -24,9 +24,11 @@ use wosy_compiler::{
@@ -1130,7 +1136,7 @@ index 9974f86..e611bd3 100644
 -                installed_main_flow::dispatch(target.as_deref(), &profile)
 +            let limit = (!all_errors)
 +                .then(|| max_errors.unwrap_or(std::num::NonZeroUsize::MIN));
-+            let installed = if !dependencies && (limit.is_some() || main_flow_only) {
++            let installed = if !dependencies {
 +                installed_main_flow::dispatch(target.as_deref(), &profile, main_flow_only, limit)
              } else { None };
              let result = if let Some(dispatched) = installed {
@@ -1699,7 +1705,7 @@ index 9974f86..e611bd3 100644
          root: &std::path::Path,
          project: &ProjectContext,
 diff --git a/crates/wosy-cli/src/main_flow_owner.rs b/crates/wosy-cli/src/main_flow_owner.rs
-index 17d97ab..51af507 100644
+index 17d97ab..cc99c8f 100644
 --- a/crates/wosy-cli/src/main_flow_owner.rs
 +++ b/crates/wosy-cli/src/main_flow_owner.rs
 @@ -4,6 +4,9 @@ use std::process::ExitCode;
@@ -1717,7 +1723,7 @@ index 17d97ab..51af507 100644
          if bytes.len() > 32768 { return Err("oversized Check owner request".into()); }
          let request: Request = serde_json::from_slice(&bytes)?;
 -        if request.version != 4 || (!request.demand.main_flow_only && request.demand.limit.is_none())
-+        if request.version != 6 || (!request.demand.main_flow_only && request.demand.limit.is_none())
++        if request.version != 7
              || !request.root.is_absolute()
              || request.root.canonicalize()? != request.root {
              return Err("invalid installed Check owner request".into());
@@ -4168,7 +4174,7 @@ index 9a3e858..abcb92f 100644
      fn qualified_entry_dependent_summary_preserves_the_admitted_input_axis() {
          let app = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "main".into());
 diff --git a/crates/wosy-compiler/src/scalar/checker_project.rs b/crates/wosy-compiler/src/scalar/checker_project.rs
-index 981695e..ce17236 100644
+index 981695e..686db35 100644
 --- a/crates/wosy-compiler/src/scalar/checker_project.rs
 +++ b/crates/wosy-compiler/src/scalar/checker_project.rs
 @@ -1,7 +1,7 @@
@@ -4263,7 +4269,78 @@ index 981695e..ce17236 100644
                          std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                          std::collections::hash_map::Entry::Vacant(entry) => {
                              let mut json = String::new();
-@@ -15360,6 +15397,23 @@ impl PreparedScalarOrderedCheck {
+@@ -14947,13 +14984,34 @@ fn prepare_configured_ordered_check<const LOCAL_CATALOGS: bool>(
+ #[cfg(feature = "internal-checker")]
+ fn run_configured_ordered_check<const LOCAL_CATALOGS: bool>(
+     owner: PreparedConfiguredCheck, scope: ScalarCheckerScope,
++) -> Result<MainFlowProofReceipt, ProjectCheck> {
++    run_configured_ordered_check_with_exchange::<LOCAL_CATALOGS>(owner, scope, None)
++}
++
++/// Run each existing configured profile through its authoritative order.
++/// Only eligible typed evaluator calls use the supplied memo session.
++#[cfg(feature = "internal-checker")]
++fn run_configured_ordered_check_with_exchange<const LOCAL_CATALOGS: bool>(
++    owner: PreparedConfiguredCheck, scope: ScalarCheckerScope,
++    exchange: Option<&mut MainFlowStartupExchange<'_>>,
+ ) -> Result<MainFlowProofReceipt, ProjectCheck> {
+     let (prepared, startup_count) = match owner {
+-        PreparedConfiguredCheck::Plain { owner, startup_count } =>
+-            return run_closed_without_named_proofs(&owner, scope, startup_count),
++        PreparedConfiguredCheck::Plain { owner, startup_count } => {
++            return if let Some(exchange) = exchange {
++                run_prepared_ordered_check_profiles::<_, false, false>(
++                    &owner, scope, startup_count, OrderedReachPolicy::Closed, ProofFreeOrderedEvidence,
++                    OrderedFailures::default(), Some(exchange),
++                ).and_then(plain_ordered_receipt)
++            } else {
++                run_closed_without_named_proofs(&owner, scope, startup_count)
++            }
++        }
+         PreparedConfiguredCheck::Mixed { owner, ordinary_source, headers, startup_count, configured_root } =>
+             return run_mixed_scalar_contextual(&owner, &ordinary_source, headers, startup_count, scope, configured_root),
+-        PreparedConfiguredCheck::Contextual { owner, effects, startup_count } => {
++        PreparedConfiguredCheck::Contextual { owner, mut effects, startup_count } => {
++            if let Some(exchange) = exchange {
++                effects.incremental_queries = exchange.queries.clone();
++            }
+             let mut report = run_contextual_check(&owner, effects, startup_count, scope, false)?;
+             let mut rest = ordered_contextual_diagnostics(report.contextual_proofs)?.into_iter();
+             let contextual_diagnostic = rest.next();
+@@ -14970,7 +15028,7 @@ fn run_configured_ordered_check<const LOCAL_CATALOGS: bool>(
+         }
+         PreparedConfiguredCheck::Named { owner, startup_count } => (owner, startup_count),
+     };
+-    run_named_configured_check::<LOCAL_CATALOGS>(&prepared, scope, startup_count)
++    run_named_configured_check_with_checkpoint::<LOCAL_CATALOGS>(&prepared, scope, startup_count, exchange)
+ }
+
+ #[cfg(feature = "internal-checker")]
+@@ -15222,6 +15280,23 @@ impl PreparedScalarOrderedCheck {
+         (run, session.work())
+     }
+
++    /// Unbounded ordinary Check uses the package's exact existing profile,
++    /// ordering, and result publisher. No report is taken from the store.
++    pub fn run_ordered_with_queries(self, store: Rc<dyn ScalarCheckQueryStore>)
++        -> (Result<MainFlowProofReceipt, ScalarOrderedCheckerOutcome>, ScalarCheckQueryWork)
++    {
++        if self.scope == ScalarCheckerScope::MainFlowOnly {
++            return self.run_main_flow_with_queries(store);
++        }
++        let session = Rc::new(incremental_query::Session::new(store));
++        let mut exchange = MainFlowStartupExchange {
++            key: [0; 32], cached: None, captured: None, reused: false, queries: Some(Rc::clone(&session)),
++        };
++        let run = run_configured_ordered_check_with_exchange::<true>(self.owner, self.scope, Some(&mut exchange))
++            .map_err(configured_ordered_error);
++        (run, session.work())
++    }
++
+     fn run_main_flow_with_exchange(self, exchange: &mut MainFlowStartupExchange<'_>)
+         -> Result<MainFlowProofReceipt, ScalarOrderedCheckerOutcome>
+     {
+@@ -15360,6 +15435,23 @@ impl PreparedScalarOrderedCheck {
      #[doc(hidden)]
      pub fn run_private_authored_root(
          self, cap: std::num::NonZeroUsize,
@@ -4287,7 +4364,7 @@ index 981695e..ce17236 100644
      ) -> Result<(MainFlowProofReceipt, Option<StartupAuthoredCompletion>), ScalarOrderedCheckerOutcome> {
          let proof_free = match &self.owner {
              PreparedConfiguredCheck::Plain { .. } => true,
-@@ -15367,14 +15421,16 @@ impl PreparedScalarOrderedCheck {
+@@ -15367,14 +15459,16 @@ impl PreparedScalarOrderedCheck {
                  owner.context.is_none() && owner.proofs.values().all(|catalog| catalog.definitions.is_empty()),
              _ => false,
          };
@@ -4307,7 +4384,7 @@ index 981695e..ce17236 100644
              PreparedConfiguredCheck::Mixed { owner, ordinary_source, headers, configured_root, .. } =>
                  run_private_mixed_root_context(&owner, &ordinary_source, headers, self.scope, Some(cap), configured_root)
                      .map(|(report, completion)| (report, Some(completion))).map_err(configured_ordered_error),
-@@ -16549,8 +16605,7 @@ fn witness_history_directives_mode(body: &FunctionCallSites, compound: bool, boo
+@@ -16549,8 +16643,7 @@ fn witness_history_directives_mode(body: &FunctionCallSites, compound: bool, boo
      body.structure.checker_directives.iter().all(|(site, directive)| matches!(directive.operation,
          CheckerOperation::Require | CheckerOperation::Narrow)
          && (matches!(directive.predicate, Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))
@@ -4317,7 +4394,7 @@ index 981695e..ce17236 100644
                      super::checker_flow::call_free_history_boolean(tree)
                      || (directive.operation == CheckerOperation::Require
                          && (super::checker_flow::single_lexical_requirement(tree).is_some()
-@@ -17588,7 +17643,14 @@ impl PreparedStartupAuthoredCheck {
+@@ -17588,7 +17681,14 @@ impl PreparedStartupAuthoredCheck {
      pub fn run_report(
          self, cap: std::num::NonZeroUsize,
      ) -> Result<(MainFlowProofReceipt, Option<StartupAuthoredCompletion>), ScalarOrderedCheckerOutcome> {
@@ -4333,7 +4410,7 @@ index 981695e..ce17236 100644
              MainFlowProofReceipt {
                  active, mixed_context_after_scalar: None, directives, diagnostics: Vec::new(),
                  contextual_diagnostic: None, additional_contextual_diagnostics: Vec::new(), pointer_effect_diagnostic: None,
-@@ -17658,11 +17720,17 @@ impl PreparedStartupAuthoredCheck {
+@@ -17658,11 +17758,17 @@ impl PreparedStartupAuthoredCheck {
      }
 
      fn capture_path(&self, cap: std::num::NonZeroUsize) -> Result<StartupAuthoredContinuation<'_>, ProjectCheck> {
@@ -4352,7 +4429,7 @@ index 981695e..ce17236 100644
              )?),
          };
          Ok(StartupAuthoredContinuation { state, proven_join: !self.proven_joins.is_empty() })
-@@ -17876,7 +17944,7 @@ fn run_startup_authored_path_with_binary(
+@@ -17876,7 +17982,7 @@ fn run_startup_authored_path_with_binary(
  ) -> Result<(Vec<ScalarOrderedCheckerFailure>, StartupAuthoredCompletion, failure_search::StartUpSearch, bool), ProjectCheck> {
      capture_startup_authored_path(owner, cap, named, qualified, callable_roots, proof_free_scalars, ranked,
          retain_single_bare, wide_rank, binary_bare, allow_dormant, stop_after_qualified_authored_limit,
@@ -4361,7 +4438,7 @@ index 981695e..ce17236 100644
  }
 
  // Captured *after* the real module walk. Neither preparation nor that walk is
-@@ -17899,6 +17967,7 @@ struct CapturedAuthoredStartup<'owner> {
+@@ -17899,6 +18005,7 @@ struct CapturedAuthoredStartup<'owner> {
  fn capture_startup_authored_path<'owner>(
      owner: &'owner PreparedCheckerProject, cap: Option<std::num::NonZeroUsize>, named: &[(PreparedCallable, &[OccurrenceOrdinal])], qualified: bool, callable_roots: &'owner [PreparedCallable], proof_free_scalars: Option<&'owner [PreparedCallable]>, ranked: Option<(PreparedCallable, &[OccurrenceOrdinal])>, retain_single_bare: bool, wide_rank: Option<Rc<ranked::CappedTailRecipe>>, binary_bare: &[PreparedCallable], allow_dormant: bool, stop_after_qualified_authored_limit: bool,
      source_named: &[(PreparedCallable, &[(&SourceIdentity, OccurrenceOrdinal)])],
@@ -4369,7 +4446,7 @@ index 981695e..ce17236 100644
  ) -> Result<CapturedAuthoredStartup<'owner>, ProjectCheck> {
      let (project, _) = owner.parts();
      let count = if proof_free_scalars.is_some() || qualified { project.initialization_order.len() }
-@@ -17945,7 +18014,11 @@ fn capture_startup_authored_path<'owner>(
+@@ -17945,7 +18052,11 @@ fn capture_startup_authored_path<'owner>(
          let start = search.wide_rank_recipe.as_ref().and_then(|recipe| recipe.forwarder).map_or(target, |(wrapper, _)| wrapper);
          search.enroll_proof_sites(start, Ranked, sites).ok_or(ProjectCheck::Unsupported)?;
      }
@@ -4382,7 +4459,7 @@ index 981695e..ce17236 100644
      #[cfg(test)]
      STARTUP_AUTHORED_WALKS.with(|walks| walks.set(walks.get() + 1));
      let outcome = check_package_initialization_observing_with_policy::<_, true, true>(
-@@ -18904,28 +18977,22 @@ fn run_private_named_after_startup(
+@@ -18904,28 +19015,22 @@ fn run_private_named_after_startup(
              named_definitions.push((proof_source, is_provider, definition, catalog.first_query + index, name));
          }
      }
@@ -4425,7 +4502,7 @@ index 981695e..ce17236 100644
          && !package_obligation_roots(&owner.prepared, scope, startup_count, root)?.0
          && (0..startup_count).all(|ordinal| {
              calls.initialization_region(ordinal).is_some_and(|region|
-@@ -28382,6 +28449,68 @@ i32(i32) transform=fn(x) { x };
+@@ -28382,6 +28487,68 @@ i32(i32) transform=fn(x) { x };
          }
      }
 
@@ -6967,7 +7044,7 @@ index 4b59835..369ae84 100644
      let parsed = parse_source(source.clone(), text.into(), &[]);
 diff --git a/crates/wosy-daemon/src/authored_file_cache.rs b/crates/wosy-daemon/src/authored_file_cache.rs
 new file mode 100644
-index 0000000..0ef7a46
+index 0000000..3d1bc59
 --- /dev/null
 +++ b/crates/wosy-daemon/src/authored_file_cache.rs
 @@ -0,0 +1,59 @@
@@ -6975,7 +7052,7 @@ index 0000000..0ef7a46
 +//! selected project root: Check and Build retain distinct reachable graphs.
 +use super::*;
 +
-+const AUTHORED_LATEST_FILE: u8 = 29;
++pub(super) const AUTHORED_LATEST_FILE: u8 = 29;
 +
 +fn index_key(source: &wosy_project::SourceIdentity, policy: &ParserPolicy) -> Result<[u8; 33]> {
 +    let mut hash = blake3::Hasher::new_derive_key("WOSY canonical authored file frontier v1");
@@ -7076,6 +7153,31 @@ index 3398902..500d94f 100644
      let mut visited = HashMap::new();
      let mut inserted = 0;
      while let Some((id, expected)) = work.pop() {
+diff --git a/crates/wosy-daemon/src/retention_plan.rs b/crates/wosy-daemon/src/retention_plan.rs
+index 5c3b482..8453240 100644
+--- a/crates/wosy-daemon/src/retention_plan.rs
++++ b/crates/wosy-daemon/src/retention_plan.rs
+@@ -1041,6 +1041,20 @@ impl SourceStore {
+             }
+         }
+
++        // An independently seeded Check file has no Build-selected project
++        // root. It is retained by this exact per-file parser index, not by
++        // pretending that Check replaced the selected Build input.
++        rows(&tx, super::authored_file_cache::AUTHORED_LATEST_FILE, |catalog, value| {
++            if catalog.len() != 33 { return Err("invalid independent authored-file index".into()); }
++            let id = decode_id(value)?;
++            let file = reader.verified(id)?;
++            Expected::Exact(Kind::File).check(file.kind)?;
++            validate_shape(&file)?;
++            walk(&mut reader, [(id, WalkOrigin::Graph(CstKindEncoding::Current))], image, PROTECTED, limit, &mut marks)?;
++            framed_hash(&mut epoch, catalog);
++            framed_hash(&mut epoch, value);
++            Ok(())
++        })?;
+         walk(&mut reader, published.difference(&candidates).map(|&root| (root, WalkOrigin::Published)),
+             image, PROTECTED, limit, &mut marks)?;
+         walk(&mut reader, candidates.iter().map(|&root| (root, WalkOrigin::Published)),
 diff --git a/crates/wosy-project/src/lib.rs b/crates/wosy-project/src/lib.rs
 index 40c15b3..a48c07b 100644
 --- a/crates/wosy-project/src/lib.rs
@@ -7433,6 +7535,95 @@ index 4dddf29..2846c94 100644
 
  const LOCKFILE: &str = "wosy.lock";
  const DEPS: &str = "deps";
+diff --git a/crates/wosy-protocol/src/canonical_check_snapshot.rs b/crates/wosy-protocol/src/canonical_check_snapshot.rs
+index 942cdb6..544a393 100644
+--- a/crates/wosy-protocol/src/canonical_check_snapshot.rs
++++ b/crates/wosy-protocol/src/canonical_check_snapshot.rs
+@@ -10,14 +10,24 @@ pub fn canonical_check_modules(
+     graph: SourceGraph, texts: Vec<String>,
+ ) -> Result<Vec<MainFlowProviderModule>, &'static str> {
+     let count = graph.nodes.len();
+-    if count == 0 || count != texts.len() || graph.initialization_order.len() != count {
++    let startup = graph.initialization_order.len();
++    if count == 0 || count != texts.len() || startup == 0 || startup > count {
+         return Err("canonical graph and text coverage differ");
+     }
+-    // The current private protocol carries the canonical entry-first order implicitly.
+-    // Do not substitute that order if the loader actually returned a different one.
+-    if !graph.initialization_order.iter().map(|id| id.0).eq(0..count) {
++    // The source graph deliberately puts proof-only dormant modules after
++    // the executable startup prefix. Never treat them as initialized.
++    if !graph.initialization_order.iter().map(|id| id.0).eq(0..startup) {
+         return Err("provider wire cannot represent the selected initialization order");
+     }
++    let mut reachable = std::collections::BTreeSet::new();
++    let mut work = vec![0];
++    while let Some(id) = work.pop() {
++        if id >= startup { return Err("startup imports a dormant-only source"); }
++        if reachable.insert(id) {
++            work.extend(graph.nodes[id].namespace_edges.iter().map(|edge| edge.target.0));
++        }
++    }
++    if reachable.len() != startup { return Err("initialized graph has an unreachable source"); }
+     let selected_package = graph.nodes[0].source.clone();
+     let mut seen = HashSet::new();
+     graph.nodes.into_iter().zip(texts).enumerate().map(|(i,(node,text))| {
+@@ -39,7 +49,13 @@ pub fn canonical_check_modules(
+                 binding:edge.binding,span:ByteSpan::new(span.start,span.end),target:edge.target.0});
+         }
+         let root_package=node.source.project==selected_package.project && node.source.package==selected_package.package;
+-        let role=if i==0 { "check-entry" } else if root_package { "check-local" } else { "check-dependency" };
++        let role = match (i, i < startup, root_package) {
++            (0, _, _) => "check-entry",
++            (_, true, true) => "check-local",
++            (_, true, false) => "check-dependency",
++            (_, false, true) => "check-dormant-local",
++            (_, false, false) => "check-dormant-dependency",
++        };
+         let source=SourceIdentity::new(node.source.project,node.source.package,
+             node.source.path.as_path().to_str().ok_or("non-UTF8 source")?.to_owned(),node.content_revision.0);
+         Ok(MainFlowProviderModule{source,text,roles:NodeId(blake3::derive_key("WOSY canonical Check module role v1",role.as_bytes())),edges})
+@@ -57,3 +73,40 @@ pub fn verified_module_identity(modules:&[MainFlowProviderModule])->Result<[u8;3
+     }
+     Ok(*hash.finalize().as_bytes())
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use wosy_project::{ContentRevision, NamespaceEdge, PackageRelativePath, ReachableSourceNode,
++        SourceIdentity as ProjectSource, SourceNodeId, SourceSpan};
++
++    #[test]
++    fn exact_dormant_sources_are_never_added_to_the_executable_startup() {
++        let file = |id: usize, name: &str| ReachableSourceNode {
++            id: SourceNodeId(id),
++            source: ProjectSource::new("/test".into(), "pkg".into(), PackageRelativePath::new(name.into()).unwrap()),
++            content_revision: ContentRevision(blake3::hash(b"x").to_hex().to_string()),
++            namespace_edges: vec![],
++            dfs_state: DfsState::Complete,
++        };
++        let mut root = file(0, "main.w");
++        let module = file(1, "child.w");
++        let dormant = file(2, "proofs.w");
++        root.namespace_edges.push(NamespaceEdge {
++            origin: "pkg".into(), path: module.source.path.clone(), binding: "child".into(),
++            span: SourceSpan { source: root.source.clone(), range: wosy_project::ByteSpan::new(0, 1) },
++            target: SourceNodeId(1),
++        });
++        let graph = SourceGraph { nodes: vec![root, module, dormant], initialization_order: vec![SourceNodeId(0), SourceNodeId(1)] };
++        let texts = vec!["x".to_owned(); 3];
++        let modules = canonical_check_modules(graph.clone(), texts.clone()).unwrap();
++        assert_eq!(modules.len(), 3);
++        assert_eq!(modules[2].roles, NodeId(blake3::derive_key("WOSY canonical Check module role v1", b"check-dormant-local")));
++        let mut detached = graph.clone();
++        detached.initialization_order.push(SourceNodeId(2));
++        assert_eq!(canonical_check_modules(detached, texts.clone()).unwrap_err(), "initialized graph has an unreachable source");
++        let mut incorrect = graph;
++        incorrect.nodes[0].namespace_edges[0].target = SourceNodeId(2);
++        assert_eq!(canonical_check_modules(incorrect, texts).unwrap_err(), "startup imports a dormant-only source");
++    }
++}
 diff --git a/crates/wosy-syntax/Cargo.toml b/crates/wosy-syntax/Cargo.toml
 index 18a7c04..4b58610 100644
 --- a/crates/wosy-syntax/Cargo.toml
