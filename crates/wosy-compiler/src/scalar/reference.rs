@@ -20995,6 +20995,7 @@ fn resolve_function_call_sites(
         );
     }
     let root = resolver.structure.root;
+    if function.body.unsafe_context { resolver.structure.unsafe_blocks.push(function.body.span); }
     resolver.block_items(&function.body, &parameter_names, &parameter_types, root, false)?;
     for (occurrence, binding, value) in resolver.index_uses {
         if resolver.known_u64_locals.get(&binding) == Some(&value) {
