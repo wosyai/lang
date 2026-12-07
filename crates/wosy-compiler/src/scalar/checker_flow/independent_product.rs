@@ -627,12 +627,7 @@ impl ProductComposition {
     pub(in super::super) fn typed_output_literal(caller: &FunctionCallSites, expression: OccurrenceOrdinal) -> Option<BigInt> {
         let ty=caller.structure.checked_types.expressions.get(&expression)?;
         if *ty == ScalarType::Bool {
-            if let super::super::reference::CheckerOrdinaryBoolean::Constant(value) =
-                caller.structure.checker_ordinary_booleans.get(&expression)?
-            {
-                return Some(BigInt::from(u8::from(*value)));
-            }
-            return None;
+            return caller.structure.checker_ordinary_literal_atoms.get(&expression).cloned();
         }
         let literal=caller.structure.checker_integer_literals.get(&expression)?;
         super::super::typecheck::integer_literal_fits_type(literal,ty).then(||literal.clone())

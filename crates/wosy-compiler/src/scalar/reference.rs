@@ -10857,11 +10857,15 @@ impl StructuralWalker<'_, '_> {
                 let site = walk.sites.get(walk.call_occurrences[association].site)?;
                 let ResolvedCallTarget::ModuleCallable { source: owner, declaration_span, concrete: ConcreteCallSelection::Declaration } =
                     &site.target else { return None; };
+                let proof_targets=&walk.target_resolver.declarations.checker_proof_targets;
                 if !self.structure.checker_direct_targets.contains_key(&call)
-                    || !walk.target_resolver.declarations.checker_proof_targets.contains(&(owner, *declaration_span))
+                    || !(proof_targets.contains(&(owner, *declaration_span))
+                        || proof_targets.contains(&(source, walk.target_resolver.function_span)))
                 {
                     return None;
                 }
+                // A selected caller proof can analyze an ordinary declaration.
+                // Record typed actuals; enrollment does not confer proof authority.
                 let sites = expressions.iter().zip(parameters).enumerate().map(|(i, (argument, ty))| {
                     let site = describe(i, argument, ty)?;
                     match &site.1 {
