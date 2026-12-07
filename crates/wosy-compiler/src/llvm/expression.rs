@@ -1,3 +1,4 @@
+use inkwell::values::BasicValue;
 use super::memory::{load_place_value, resolved_field_pointer};
 use super::*;
 use crate::scalar::control::{BoundInitializerMember, InitializationMember, InitializationStorage};
@@ -90,7 +91,12 @@ pub(super) fn emit_expression<'ctx, 'module>(
     expression: &ScalarExpression,
 ) -> Result<EmitValue<'ctx>, String> {
     match expression {
-        ScalarExpression::Match { .. } => Err("match has no qualified lowering".into()),
+        ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } => {
+            let value = emit_expression(context, state, scrutinee)?;
+            emit_match_value(context, state, value,
+                scrutinee_type.as_ref().ok_or("match scrutinee type was not resolved")?, arms,
+                |state, block| emit_block(context, state, block))
+        }
         ScalarExpression::EnumConstructor { resolved, arguments, .. } =>
             memory::emit_enum_constructor(context, state,
                 resolved.as_ref().ok_or("missing checked enum constructor selection")?, arguments,
@@ -406,7 +412,12 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
     match expression {
-        ScalarExpression::Match { .. } => Err("match has no qualified lowering".into()),
+        ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } => {
+            let value = emit_project_expression(context, state, scrutinee, module, modules)?;
+            emit_match_value(context, state, value,
+                scrutinee_type.as_ref().ok_or("match scrutinee type was not resolved")?, arms,
+                |state, block| emit_project_block(context, state, block, module, modules))
+        }
         ScalarExpression::EnumConstructor { resolved, arguments, .. } =>
             memory::emit_enum_constructor(context, state,
                 resolved.as_ref().ok_or("missing checked enum constructor selection")?, arguments,
@@ -2915,6 +2926,113 @@ pub(super) fn emit_unary_value<'ctx, 'module>(
         _ => return Err("invalid unary LLVM operand".to_owned()),
     };
     result.map(EmitValue::Basic).map_err(builder_error)
+}
+
+fn emit_match_value<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    value: EmitValue<'ctx>,
+    ty: &ScalarType,
+    arms: &[crate::scalar::ScalarMatchArm],
+    emit: impl Fn(&mut EmitState<'ctx, 'module>, &ScalarBlock) -> Result<EmitValue<'ctx>, String>,
+) -> Result<EmitValue<'ctx>, String> {
+    let (enumeration, borrowed) = match ty {
+        ScalarType::Enum(id) => (id, false),
+        ScalarType::CheckedReference { inner, .. } => match inner.as_ref() {
+            ScalarType::Enum(id) => (id, true),
+            _ => return Err("match scrutinee does not refer to an enum".into()),
+        },
+        _ => return Err("match scrutinee is not an enum".into()),
+    };
+    let layout = state.layouts.enumeration(enumeration).ok_or("match enum layout is absent")?;
+    let raw = take_basic(value)?;
+    let place = (borrowed || layout.layout.size != 4 || layout.layout.alignment != 4)
+        .then(|| raw.into_pointer_value());
+    let tag = match place {
+        Some(place) => state.builder.build_load(context.i32_type(), place, "match.tag")
+            .map_err(builder_error)?.into_int_value(),
+        None => raw.into_int_value(),
+    };
+    let function = state.builder.get_insert_block().and_then(|entry| entry.get_parent())
+        .ok_or("match has no containing function")?;
+    let invalid = context.append_basic_block(function, "match.invalid");
+    let merge = context.append_basic_block(function, "match.merge");
+    let cases = arms.iter().map(|arm| {
+        let tag = arm.tag.ok_or("match arm has no checked variant")?;
+        let label = context.i32_type().const_int(u64::from(tag), false);
+        Ok((label, context.append_basic_block(function, "match.arm")))
+    }).collect::<Result<Vec<_>, String>>()?;
+    state.builder.build_switch(tag, invalid, &cases).map_err(builder_error)?;
+    state.builder.position_at_end(invalid);
+    state.builder.build_unreachable().map_err(builder_error)?;
+
+    let owners = state.return_owner_flags.clone();
+    let mut values = Vec::with_capacity(arms.len());
+    for (arm, (_, basic_block)) in arms.iter().zip(cases) {
+        state.return_owner_flags = owners.clone();
+        state.builder.position_at_end(basic_block);
+        let storage = state.storage.enter_scope();
+        let offsets = layout.variant_fields.get(arm.tag.ok_or("match arm tag is absent")? as usize)
+            .ok_or("match arm is outside its enum layout")?;
+        if arm.bindings.len() != offsets.len() || arm.payload_types.len() != offsets.len() {
+            return Err("match arm payload does not match its enum layout".into());
+        }
+        for (((name, _), ty), offset) in arm.bindings.iter().zip(&arm.payload_types).zip(offsets) {
+            let field = memory::byte_layout_field_pointer(context, state,
+                place.ok_or("match payload needs an addressable enum")?, *offset, "match.field")?;
+            let slot = if borrowed {
+                let slot = entry_storage_alloca(context, state, ty, name)?;
+                state.builder.build_store(slot, field).map_err(builder_error)?;
+                slot
+            } else {
+                field
+            };
+            state.storage.insert(name.clone(), (slot, ty.clone()));
+        }
+        let value = emit(state, &arm.body)?;
+        state.storage.leave_scope(storage);
+        let end = state.builder.get_insert_block().ok_or("match arm has no exit")?;
+        state.builder.build_unconditional_branch(merge).map_err(builder_error)?;
+        values.push((value, end, state.return_owner_flags.clone()));
+    }
+    state.builder.position_at_end(merge);
+    state.return_owner_flags = owners;
+    for output in state.return_owner_slots.keys().copied().collect::<Vec<_>>() {
+        let inputs = values.iter().filter_map(|(_, end, owners)| owners.get(&output).map(|flag| (flag, *end)))
+            .collect::<Vec<_>>();
+        if inputs.len() == values.len() && !inputs.is_empty() {
+            let phi = state.builder.build_phi(context.bool_type(), &format!("match.owner.{output}"))
+                .map_err(builder_error)?;
+            let inputs = inputs.iter().map(|(flag, end)| (*flag as &dyn BasicValue<'ctx>, *end)).collect::<Vec<_>>();
+            phi.add_incoming(&inputs);
+            state.return_owner_flags.insert(output, phi.as_basic_value().into_int_value());
+        }
+    }
+    let Some((first, _, _)) = values.first() else { return Err("match has no arms".into()); };
+    match first {
+        EmitValue::Unit if values.iter().all(|(value, _, _)| matches!(value, EmitValue::Unit)) => Ok(EmitValue::Unit),
+        EmitValue::Basic(first) => {
+            let phi = state.builder.build_phi(first.get_type(), "match.result").map_err(builder_error)?;
+            let inputs = values.iter().map(|(value, end, _)| match value {
+                EmitValue::Basic(value) if value.get_type() == first.get_type() =>
+                    Ok((value as &dyn BasicValue<'ctx>, *end)),
+                _ => Err("match arms do not produce the same LLVM value type"),
+            }).collect::<Result<Vec<_>, _>>()?;
+            phi.add_incoming(&inputs);
+            Ok(EmitValue::Basic(phi.as_basic_value()))
+        }
+        EmitValue::Aggregate { value: first, outputs } => {
+            let phi = state.builder.build_phi(first.get_type(), "match.results").map_err(builder_error)?;
+            let inputs = values.iter().map(|(value, end, _)| match value {
+                EmitValue::Aggregate { value, outputs: actual } if actual == outputs =>
+                    Ok((value as &dyn BasicValue<'ctx>, *end)),
+                _ => Err("match arms do not produce the same LLVM output sequence"),
+            }).collect::<Result<Vec<_>, _>>()?;
+            phi.add_incoming(&inputs);
+            Ok(EmitValue::Aggregate { value: phi.as_basic_value().into_struct_value(), outputs: outputs.clone() })
+        }
+        _ => Err("match arms do not agree on unit output".into()),
+    }
 }
 
 fn emit_if<'ctx, 'module>(

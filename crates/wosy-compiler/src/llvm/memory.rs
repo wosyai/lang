@@ -557,7 +557,7 @@ pub(super) fn checked_fixed_element_pointer<'ctx>(
 }
 
 
-fn byte_layout_field_pointer<'ctx>(
+pub(super) fn byte_layout_field_pointer<'ctx>(
     context: &'ctx Context,
     state: &EmitState<'ctx, '_>,
     base: PointerValue<'ctx>,
