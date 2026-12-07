@@ -96,3 +96,16 @@ MainFlow-only annotation witness changes an authored payload without changing ex
 statements, observes the changed file's CST being regenerated, and checks
 whether equal query identities are actually restored rather than just
 returning equal diagnostics.
+
+The separate global daemon candidate is an isolated transport qualification,
+not the production Build/Run path. It uses the same package-bound owner and
+same persisted authored and Check records in a single account cache directory
+over a Unix socket. The test starts one explicitly scoped private daemon for
+two disposable projects, checks both target layouts, verifies that neither
+project opened its own SurrealKV store, and stops the daemon before removing
+the staging tree. Only the qualification feature selects this draft on the
+client. Nothing in the standard installation starts a new daemon yet.
+
+    WOSY_BUILD_SLOT=/path/to/with-linux-build-slot bash run_global_candidate.sh \
+      global_daemon_recipe.json /path/to/dev3-git /path/to/dev6-git \
+      /path/to/shared-target /path/to/staging-parent debug
