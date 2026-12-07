@@ -24244,7 +24244,8 @@ if (inspect(true) != 7 || inspect(false) != 9) { core.system_panic(); };
             "first.position.x = 11;
     i32 seen = read_position(child);");
         assert_ne!(invalid, text);
-        let rejected = analyze_scalar_build(&prepare_initializer_test(&invalid, layout));
+        let invalid_program = prepare_initializer_test(&invalid, layout);
+        let rejected = analyze_scalar_build(&invalid_program);
         let issued = invalid.find("&(*group).x").unwrap() as u32;
         assert!(rejected.diagnostics().iter().any(|d| d.code == "B0003"
             && d.labels.iter().skip(1).any(|label| label.span.range.start == issued)),
