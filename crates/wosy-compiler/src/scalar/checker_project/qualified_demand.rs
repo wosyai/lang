@@ -1773,7 +1773,6 @@ mod tests {
     #[test]
     fn qualified_symbolic_boolean_result_retains_argument_tags_and_full_integer_domains() {
         let app = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "main".into());
-        let owner = SourceIdentity::new("project".into(), "package".into(), "src/gate.w".into(), "gate".into());
         let main = r#"%%start
             provider = namespace package "src/gate.w";
             bool(bool,u128) selected = fn(flag, value) {
@@ -1792,7 +1791,12 @@ mod tests {
                 if (flag && value >= 128) { true } else { false }
             };
         %%end"#;
-        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (target_layout, package_name) in [
+            (ScalarTargetLayout::NATIVE64, "package"), (ScalarTargetLayout::WASM32, "package"),
+            (ScalarTargetLayout::NATIVE64, "library"), (ScalarTargetLayout::WASM32, "library"),
+        ] {
+            let owner = SourceIdentity::new("project".into(), package_name.into(), "src/gate.w".into(), "gate".into());
+            let main = main.replace("namespace package", &format!("namespace {package_name}"));
             let run = |main: &str, scope| {
                 let parse = |source: &SourceIdentity, text: &str| {
                     crate::parse_proof_source(source.clone(), text.to_owned(), &[]).ok().unwrap().1
@@ -1805,7 +1809,7 @@ mod tests {
                 ], vec![app.clone(), owner.clone()], ScalarPreparationInputs { target_layout }, scope, Vec::new())
             };
             let package = ScalarCheckerScope::CurrentPackage;
-            let verified = run(main, package).unwrap();
+            let verified = run(&main, package).unwrap();
             assert!(verified.active && verified.directives.is_empty() && verified.symbolic_diagnostic.is_none());
             let wrong = main.replace("value >= 128) ensures (out)", "value >= 127) ensures (out)");
             let rejected = run(&wrong, package).unwrap();
