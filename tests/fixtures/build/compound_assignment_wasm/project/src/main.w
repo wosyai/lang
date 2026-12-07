@@ -1,5 +1,5 @@
 %%start
-data = namespace package "src/data.w";
+data = namespace compound_assignment_wasm "src/data.w";
 
 bool rhs_ready = false;
 bool selector_saw_rhs = false;
