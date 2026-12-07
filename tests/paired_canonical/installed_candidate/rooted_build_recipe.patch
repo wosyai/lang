@@ -158,7 +158,7 @@ index 0000000..035cfc9
 +    }
 +}
 diff --git a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
-index 8d3e53e..37c6bdc 100644
+index 8d3e53e..04cf432 100644
 --- a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
 +++ b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
 @@ -12,15 +12,24 @@ pub struct ExecutedOrdinaryGeneration {
@@ -188,6 +188,15 @@ index 8d3e53e..37c6bdc 100644
              return Err("ordinary builder observation must come from this execution".into());
          }
          if Path::new(&source.selection().project) != project {
+@@ -50,7 +59,7 @@ impl ExecutedOrdinaryGeneration {
+             return Err("ordinary builder output does not match its reservation".into());
+         }
+         let runtime = wosy_compiler::core_runtime(&identity.backend, &identity.output)?;
+-        let pending = serde_json::to_vec_pretty(&inputs.manifest).map_err(|error| error.to_string())?;
++        let pending = super::builder_manifest_bytes(&inputs.manifest)?;
+         stage.materialize_owned_builder_inputs(partition, runtime.as_bytes(), &pending).map_err(|error| error.to_string())?;
+         let started = Instant::now();
+         invoke_configured_builder(project, &paths, &inputs)?;
 @@ -67,8 +76,40 @@ impl ExecutedOrdinaryGeneration {
                  return Err("verified compiler partition did not match the staged bytes".into());
              }
@@ -254,7 +263,7 @@ index 8d3e53e..37c6bdc 100644
          comparison: crate::local_build_daemon::ComparedOrdinaryLlvm, cut: Option<&OrdinaryCompilerCut>,
      ) -> Self {
 diff --git a/crates/wosy-cli/src/artifact_inputs.rs b/crates/wosy-cli/src/artifact_inputs.rs
-index dfe6ec2..89bc7f0 100644
+index dfe6ec2..dc353ae 100644
 --- a/crates/wosy-cli/src/artifact_inputs.rs
 +++ b/crates/wosy-cli/src/artifact_inputs.rs
 @@ -3,6 +3,11 @@ use std::{borrow::Cow, path::{Path, PathBuf}};
@@ -269,7 +278,59 @@ index dfe6ec2..89bc7f0 100644
  #[cfg(target_os = "linux")]
  mod ordinary_generation;
  #[cfg(target_os = "linux")]
-@@ -87,7 +92,7 @@ pub fn pending_builder_inputs(
+@@ -14,11 +19,50 @@ pub fn invoke_unpublished_builder(
+     paths: &BuilderInputPaths,
+     inputs: &PendingBuilderInputs,
+ ) -> Result<(), String> {
+-    let pending_bytes = serde_json::to_vec_pretty(&inputs.manifest).map_err(|error| error.to_string())?;
++    let pending_bytes = builder_manifest_bytes(&inputs.manifest)?;
+     std::fs::write(&paths.pending_manifest, pending_bytes).map_err(|error| error.to_string())?;
+     invoke_configured_builder(root, paths, inputs)
+ }
+
++/// Serialize only code-generation inputs for the ordinary Builder ABI.
++/// The final Run manifest is a separate record: changing its runner or
++/// the workspace's acknowledged selection must not change what a builder
++/// reads from the pending manifest.
++fn builder_manifest_bytes(manifest: &ArtifactManifest) -> Result<Vec<u8>, String> {
++    #[derive(serde::Serialize)]
++    struct BuilderManifest<'a> {
++        executable: &'a Path,
++        identity: BuilderIdentity<'a>,
++    }
++
++    #[derive(serde::Serialize)]
++    struct BuilderIdentity<'a> {
++        artifact_identity: &'a str,
++        backend: &'a str,
++        output: &'a str,
++        builder_identity: &'a str,
++        llvm_input_identity: &'a str,
++        compiler_identity: &'a str,
++        llvm_identity: &'a str,
++        builder_toolchain_identity: &'a str,
++    }
++
++    let identity = &manifest.identity;
++    serde_json::to_vec_pretty(&BuilderManifest {
++        executable: &manifest.executable,
++        identity: BuilderIdentity {
++            artifact_identity: &identity.artifact_identity,
++            backend: &identity.backend,
++            output: &identity.output,
++            builder_identity: &identity.builder_identity,
++            llvm_input_identity: &identity.llvm_input_identity,
++            compiler_identity: &identity.compiler_identity,
++            llvm_identity: &identity.llvm_identity,
++            builder_toolchain_identity: &identity.builder_toolchain_identity,
++        },
++    }).map_err(|error| error.to_string())
++}
++
+ fn invoke_configured_builder(root: &Path, paths: &BuilderInputPaths, inputs: &PendingBuilderInputs) -> Result<(), String> {
+     let arguments = paths.arguments();
+     invoke_direct(root, &inputs.builder.command, &inputs.builder.args, &arguments.each_ref().map(|arg| arg.as_ref()))
+@@ -87,7 +131,7 @@ pub fn pending_builder_inputs(
      let (identity, builder) = artifact_identity(configuration_identity, configuration, target, profile,
          artifact, artifact_profile, source_identity, llvm_input_identity)?;
      Ok(PendingBuilderInputs {
@@ -278,7 +339,7 @@ index dfe6ec2..89bc7f0 100644
          builder: builder.clone(),
      })
  }
-@@ -157,6 +162,18 @@ pub fn project_configuration_identity(
+@@ -157,6 +201,18 @@ pub fn project_configuration_identity(
      Ok(identity.to_hex().to_string())
  }
 
@@ -297,6 +358,52 @@ index dfe6ec2..89bc7f0 100644
  fn artifact_identity<'a>(
      configuration_identity: String,
      configuration: &'a ProjectConfiguration,
+@@ -265,3 +321,45 @@ pub fn compiler_identity() -> String {
+ pub fn llvm_identity() -> String {
+     wosy_compiler::LLVM_ADAPTER_IDENTITY.to_owned()
+ }
++
++#[cfg(test)]
++mod builder_manifest_tests {
++    use super::*;
++
++    #[test]
++    fn ordinary_builder_record_contains_codegen_but_not_run_selection() {
++        let mut manifest = ArtifactManifest {
++            identity: ArtifactIdentity {
++                source_identity: "session-a".into(),
++                configuration_identity: "project-a".into(),
++                artifact_identity: "main:dev:primary".into(),
++                backend: "llvm".into(),
++                output: "native".into(),
++                builder_identity: "selected-builder".into(),
++                runner_identity: "runner-a".into(),
++                llvm_input_identity: "partition-a".into(),
++                compiler_identity: "compiler".into(),
++                llvm_identity: "llvm".into(),
++                builder_toolchain_identity: "installed tools".into(),
++            },
++            executable: "/project/staging/main".into(),
++            source_observations: Vec::new(),
++            comptime: None,
++            committed_builder_output: None,
++            direct_builder_entry: None,
++        };
++        let cold = builder_manifest_bytes(&manifest).unwrap();
++        let decoded: serde_json::Value = serde_json::from_slice(&cold).unwrap();
++        assert_eq!(decoded["executable"], "/project/staging/main");
++        assert_eq!(decoded["identity"]["llvm_input_identity"], "partition-a");
++        assert!(decoded["identity"].get("runner_identity").is_none());
++        assert!(decoded["identity"].get("source_identity").is_none());
++        assert!(decoded["identity"].get("configuration_identity").is_none());
++        manifest.identity.source_identity = "session-b".into();
++        manifest.identity.configuration_identity = "project-b".into();
++        manifest.identity.runner_identity = "runner-b".into();
++        assert_eq!(builder_manifest_bytes(&manifest).unwrap(), cold);
++        manifest.identity.builder_toolchain_identity = "different tools".into();
++        assert_ne!(builder_manifest_bytes(&manifest).unwrap(), cold);
++    }
++}
 diff --git a/crates/wosy-cli/src/artifact_reuse/objects.rs b/crates/wosy-cli/src/artifact_reuse/objects.rs
 new file mode 100644
 index 0000000..67f123d
