@@ -8046,6 +8046,7 @@ u64(u64) twice = fn(index) { index * 2 };
 u64[3] fixed = [twice; 1 + 2];
 u64[4] fixed_left_shift = [twice; 1 << 2];
 u64[3] fixed_right_shift = [twice; 24 >> 3];
+u64[2] fixed_conditional = [twice; if (!false && true) { 2 } else { 3 }];
 u64[] widened = [twice; 3];
 %%end",
         "%%start
@@ -8074,6 +8075,11 @@ u64[2] values = [identity; count()];
         ("generated extent does not match the fixed array receiver", "%%start
 u64(u64) identity = fn(index) { index };
 u64[1] values = [identity; 1 << 64];
+%%end"),
+        ("generated extent does not match the fixed array receiver", "%%start
+u64() side_effect = fn { 1 };
+u64(u64) identity = fn(index) { index };
+u64[2] values = [identity; if (true) { side_effect(); 2 } else { 2 }];
 %%end"),
         ("indexed value is not callable", "%%start
 u64[1] numbers = [1];

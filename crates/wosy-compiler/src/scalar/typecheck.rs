@@ -10131,12 +10131,43 @@ fn validate_indexed_callable_arguments(
     scalar_call_result(outputs)
 }
 
+fn constant_unsigned_extent_block(block: &ScalarBlock) -> Option<u64> {
+    // The single final output is also stored in items. Reject preceding
+    // statements rather than treating them as irrelevant to constant evaluation.
+    let ([output], [ScalarBlockItem::Expression(_)], [false]) =
+        (&block.final_output_values[..], &block.items[..], &block.terminated_items[..])
+    else {
+        return None;
+    };
+    constant_unsigned_extent(&output.value)
+}
+
+fn constant_extent_condition(expression: &ScalarExpression) -> Option<bool> {
+    match expression {
+        ScalarExpression::Boolean { value, .. } => Some(*value),
+        ScalarExpression::Unary { operator: UnaryOperator::LogicalNot, operand, .. } => {
+            constant_extent_condition(operand).map(|value| !value)
+        }
+        ScalarExpression::Binary { operator: BinaryOperator::And, left, right, .. } => {
+            if constant_extent_condition(left)? { constant_extent_condition(right) } else { Some(false) }
+        }
+        ScalarExpression::Binary { operator: BinaryOperator::Or, left, right, .. } => {
+            if constant_extent_condition(left)? { Some(true) } else { constant_extent_condition(right) }
+        }
+        _ => None,
+    }
+}
+
 /// Derive fixed extent from total u64 arithmetic over authored constants.
 /// Exceeding a regular operation's valid domain is never fixed evidence;
 /// do not execute a callable or infer that a source identifier is constant.
 fn constant_unsigned_extent(expression: &ScalarExpression) -> Option<u64> {
     match expression {
         ScalarExpression::Integer { value, .. } => u64::try_from(value.clone()).ok(),
+        ScalarExpression::If { condition, then_branch, else_branch, .. } => {
+            let branch = if constant_extent_condition(condition)? { then_branch } else { else_branch };
+            constant_unsigned_extent_block(branch)
+        }
         ScalarExpression::Binary { operator, left, right, .. } => {
             let left = constant_unsigned_extent(left)?;
             let right = constant_unsigned_extent(right)?;
