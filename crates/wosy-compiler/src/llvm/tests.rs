@@ -10062,7 +10062,6 @@ if (observed() != 258) { core.system_panic(); };
 
 #[test]
 fn guarded_nested_scalar_write_does_not_invalidate_a_disjoint_field_loan() {
-    let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
     let prefix = r#"%%start
 struct copy Point { i32 x; i32 y; }
 struct Record { Point point; i32 other; }
@@ -10075,23 +10074,16 @@ if (observed() != 64) { core.system_panic(); };
 %%end"#;
     let accepted = "if (&held == null) { 7 } else { *i32 sibling = &held.other; held.point.x = 17; *sibling + held.point.x + held.point.y }";
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-        let derive = |body: &str| {
-            let parsed = parse_source(source.clone(), format!("{prefix}{body}{suffix}"), &[]);
-            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-            crate::derive_scalar_program_with_layout(&parsed.result, layout)
-        };
-        let unit = derive(accepted);
-        assert!(unit.diagnostics.is_empty(), "{:?}", unit.diagnostics);
-        let project = validate_scalar_project(ScalarProject::new(
-            vec![ScalarModule::from_program(unit.program.clone(), Vec::new())],
-            vec![source.clone()],
-        ));
-        assert!(project.diagnostics.is_empty(), "{:?}", project.diagnostics);
+        let prepare = |body: &str| prepare_initializer_test(&format!("{prefix}{body}{suffix}"), layout);
+        let program = prepare(accepted);
+        let checked = analyze_scalar_build(&program);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        let source = &program.project().modules[0].source;
         for (project_route, ir) in [
-            (false, emit_scalar_llvm(&unit).unwrap().to_text()),
-            (true, emit_scalar_project_llvm(&project).unwrap().to_text()),
+            (false, emit_scalar_build_single_module_llvm(&checked).unwrap().to_text()),
+            (true, emit_scalar_build_project_llvm(&checked).unwrap().to_text()),
         ] {
-            let symbol = self_tail_test_symbol(&source, project_route, "observed");
+            let symbol = self_tail_test_symbol(source, project_route, "observed");
             let body = self_tail_test_body(&ir, "i32", &symbol);
             assert_eq!(body.matches("call ptr @__wosy_core_alloc(").count(), 1, "{body}");
             assert_eq!(body.matches("call void @__wosy_core_free(").count(), 1, "{body}");
@@ -10109,8 +10101,9 @@ if (observed() != 64) { core.system_panic(); };
             ("if (&held == null) { 7 } else { Record moved = held; held.point.x = 17; moved.point.x }",
                 "fallible allocation is not known to be available"),
         ] {
-            let invalid = derive(rejected);
-            assert!(invalid.diagnostics.iter().any(|d| d.message == expected), "{rejected}: {:?}", invalid.diagnostics);
+            let invalid = prepare(rejected);
+            let result = analyze_scalar_build(&invalid);
+            assert!(result.diagnostics().iter().any(|d| d.message == expected), "{rejected}: {:?}", result.diagnostics());
         }
     }
 }
