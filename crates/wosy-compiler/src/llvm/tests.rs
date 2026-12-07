@@ -10551,7 +10551,8 @@ u8() inspect = fn {
         ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 });
     let diagnostics = match prepared {
         Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
-        Err(error) => error.diagnostics,
+        Err(error) => error.diagnostics.clone(),
     };
-    assert!(!diagnostics.is_empty(), "a move-only previous value cannot be recovered after the RHS takes it");
+    assert!(diagnostics.iter().any(|entry| entry.message == "read or move of unavailable place"),
+        "a move-only previous value cannot be recovered after the RHS takes it: {diagnostics:?}");
 }

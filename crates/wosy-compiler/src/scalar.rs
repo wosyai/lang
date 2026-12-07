@@ -682,6 +682,7 @@ pub enum ReferenceAnalysisErrorReason {
     MoveFromArrayElement,
     MovedPlace,
     AssignmentValueOwnershipNotImplemented,
+    AssignmentDestinationsOverlap,
 }
 
 impl ReferenceAnalysisErrorReason {
@@ -696,6 +697,7 @@ impl ReferenceAnalysisErrorReason {
             Self::MissingRequiredDereferenceOrigin => "missing required dereference origin",
             Self::MoveFromArrayElement => "array elements cannot be moved individually",
             Self::MovedPlace => "read or move of unavailable place",
+            Self::AssignmentDestinationsOverlap => "assignment targets require a distinctness proof",
             Self::AssignmentValueOwnershipNotImplemented => "this assignment result still requires ownership-aware capture",
         }
     }

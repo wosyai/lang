@@ -5407,9 +5407,9 @@ fn transfer_reference_facts(
                     if seen.iter().any(|other| places.is_empty() || other.is_empty()
                         || other.iter().any(|prior| places.iter().any(|place| reference_places_overlap(prior, place))))
                     {
-                        errors.push(ReferenceAnalysisError::ConflictingPlace {
+                        errors.push(ReferenceAnalysisError::MissingContext {
                             source_span: original_points[write.0].source_span.clone(),
-                            origins: Vec::new(),
+                            reason: ReferenceAnalysisErrorReason::AssignmentDestinationsOverlap,
                         });
                     }
                     seen.push(places);
