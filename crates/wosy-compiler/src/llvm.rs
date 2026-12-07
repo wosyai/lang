@@ -113,6 +113,46 @@ impl<'ctx, 'module> GlobalNames<'ctx, 'module> {
     }
 }
 
+fn guarded_nominal_return_symbol(original: &str) -> String {
+    format!("{original}.__wosy_guarded_input")
+}
+
+fn reserve_guarded_nominal_return<'ctx>(
+    module: &Module<'ctx>,
+    functions: &mut BTreeMap<String, FunctionValue<'ctx>>,
+    signatures: &mut BTreeMap<String, ScalarType>,
+    original: &str,
+    signature: &ScalarType,
+) -> Result<(), String> {
+    let original_fn = functions.get(original).ok_or("missing nominal return base function")?;
+    let ty = original_fn.get_type();
+    if original_fn.count_params() != 1
+        || !matches!(ty.get_return_type(), Some(inkwell::types::BasicTypeEnum::PointerType(_)))
+    {
+        return Err("guarded nominal return requires its exact unary pointer ABI".into());
+    }
+    let specialized = guarded_nominal_return_symbol(original);
+    if functions.contains_key(&specialized) || signatures.contains_key(&specialized)
+        || module.get_function(&specialized).is_some()
+    {
+        return Err("duplicate specialized nominal return".into());
+    }
+    let value = module.add_function(&specialized, ty, Some(Linkage::Internal));
+    functions.insert(specialized.clone(), value);
+    signatures.insert(specialized, signature.clone());
+    Ok(())
+}
+
+fn validate_guarded_nominal_return_plan(plan: &crate::scalar::ClosedBody) -> Result<(), String> {
+    if plan.returning.is_some() || plan.ordinary_result || plan.identity_relay.is_some() || !plan.inputs.is_empty()
+        || plan.projected_array_return.is_some() || plan.projected_checked_return.is_some()
+        || plan.projected_tree.is_some()
+    {
+        return Err("guarded nominal return overlaps an incompatible specialized ABI".into());
+    }
+    Ok(())
+}
+
 fn module_return_extents(
     prepared: &HashMap<wosy_syntax::SourceSpan, crate::scalar::ModuleArrayExtentSource>,
 ) -> HashMap<&wosy_syntax::SourceSpan, crate::scalar::ModuleArrayReturnSite> {
@@ -1332,6 +1372,11 @@ fn emit_single_module_llvm<'a>(
     // The closed extent graph ends exclusively in fresh allocations.
     runtime_array_results.extend(returned_extents.keys().map(|symbol|
         (symbol.clone(), RuntimeArrayResultProvenance::FreshCall)));
+    for &(function, _, name, item, arm) in &definitions {
+        if aggregates.body(0, item, arm).is_some_and(|plan| plan.guarded_nominal_result_body) {
+            reserve_guarded_nominal_return(&module, &mut functions, &mut signatures, name, &function.signature)?;
+        }
+    }
     let ordinary_scalar_return_owners = definitions.iter()
         .filter(|(function, cfg, _, item, arm)|
             ordinary_scalar_return_is_owned(function, cfg, aggregates.body(0, *item, *arm)))
@@ -1355,6 +1400,7 @@ fn emit_single_module_llvm<'a>(
     for (function, cfg, name, item, arm) in definitions {
         let nodes = generic_input.bind_body(0, item, arm, &function.body)?;
         emit_function(
+            false,
             prepared_render,
             generic_input.requires_release_checked_access(),
             aggregates.body(0, item, arm),
@@ -1377,6 +1423,17 @@ fn emit_single_module_llvm<'a>(
             &layouts,
             target_layout,
         )?;
+        if let Some(plan) = aggregates.body(0, item, arm).filter(|plan| plan.guarded_nominal_result_body) {
+            validate_guarded_nominal_return_plan(plan)?;
+            let symbol = guarded_nominal_return_symbol(name);
+            emit_function(
+                true,
+                prepared_render, generic_input.requires_release_checked_access(), Some(plan),
+                &context, &builder, &functions, &call_targets, &signatures,
+                &runtime_array_results, &dynamic_owner_outputs, &globals, function, cfg,
+                nodes.as_ref(), &initializer_symbols, &symbol, &names, &module, &structs, &layouts, target_layout,
+            )?;
+        }
     }
     emit_main(
         prepared_render,
@@ -2094,6 +2151,11 @@ fn emit_project_llvm<'a>(
             dynamic_owner_outputs.get_mut(name).expect("registered specialized checked result").remove(&0);
         }
     }
+    for (ordinal, _, function, _, name, item, arm) in &definitions {
+        if aggregates.body(*ordinal, *item, *arm).is_some_and(|plan| plan.guarded_nominal_result_body) {
+            reserve_guarded_nominal_return(&module, &mut functions, &mut signatures, name, &function.signature)?;
+        }
+    }
     let scopes = modules
         .iter()
         .map(|module| project_module_names(module, &globals, &module_runtime_extents, &module_call_extents, &returned_extents, &module_aliases))
@@ -2143,6 +2205,7 @@ fn emit_project_llvm<'a>(
                 Some(plan)
             } else { None };
             emit_project_function(
+                false,
                 true, owner_plan.as_ref(), Some(projected), &context, &builder, &functions, &call_targets, &signatures,
                 &runtime_array_results, &dynamic_owner_outputs, arm.function(), arm.cfg(),
                 Some(&nodes), &initializer_symbols, source, &modules, &globals, &names,
@@ -2152,6 +2215,7 @@ fn emit_project_llvm<'a>(
             continue;
         }
         emit_function(
+            false,
             true, false, None, &context, &builder, &functions, &call_targets, &signatures,
             &runtime_array_results, &dynamic_owner_outputs, &globals, arm.function(), arm.cfg(),
             Some(&nodes), &initializer_symbols, name, &names.scopes[ordered_positions[*ordinal]],
@@ -2233,6 +2297,7 @@ fn emit_project_llvm<'a>(
         if let Some(writer) = concrete_runtime_writers.get(name) {
             let nodes = writer.nodes()?;
             emit_project_function(
+                false,
                 true, Some(writer.plan()), None, &context, &builder, &functions,
                 &call_targets, &signatures, &runtime_array_results, &dynamic_owner_outputs,
                 writer.function(), writer.cfg(), Some(&nodes), &initializer_symbols,
@@ -2245,6 +2310,7 @@ fn emit_project_llvm<'a>(
             let nodes = producer.nodes()?;
             let ownership = producer.plan().projected_checked_return.clone().ok_or("exact concrete checked result receipt missing")?;
             emit_project_function(
+                false,
                 true, Some(producer.plan()), Some(ownership), &context, &builder, &functions,
                 &call_targets, &signatures, &runtime_array_results, &dynamic_owner_outputs,
                 producer.function(), producer.cfg(), Some(&nodes), &initializer_symbols,
@@ -2257,6 +2323,7 @@ fn emit_project_llvm<'a>(
             let nodes = receiver.nodes()?;
             let ownership = receiver.plan().projected_tree.clone().ok_or("concrete indexed tree receipt missing")?;
             emit_project_function(
+                false,
                 true, Some(receiver.plan()), Some(ownership), &context, &builder, &functions,
                 &call_targets, &signatures, &runtime_array_results, &dynamic_owner_outputs,
                 receiver.function(), receiver.cfg(), Some(&nodes), &initializer_symbols,
@@ -2269,6 +2336,7 @@ fn emit_project_llvm<'a>(
             if let Some(concrete) = checked_specializations.get(name.as_str()) {
                 let nodes = concrete.typed_nodes()?;
                 emit_project_function(
+                    false,
                     true, None, concrete.projected(), &context, &builder, &functions,
                     &call_targets, &signatures, &runtime_array_results, &dynamic_owner_outputs,
                     concrete.function(), concrete.cfg(), Some(&nodes), &initializer_symbols,
@@ -2303,6 +2371,7 @@ fn emit_project_llvm<'a>(
             return Err("prepared projected ownership cannot share an incompatible lowering route".into());
         }
         emit_project_function(
+            false,
             prepared_render,
             aggregate,
             projected,
@@ -2329,6 +2398,18 @@ fn emit_project_llvm<'a>(
             target_layout,
             planned_runtime_access.remove(&(ordinal, item, arm)),
         )?;
+        if let Some(plan) = aggregate.filter(|plan| plan.guarded_nominal_result_body) {
+            validate_guarded_nominal_return_plan(plan)?;
+            let symbol = guarded_nominal_return_symbol(name);
+            emit_project_function(
+                true,
+                prepared_render, Some(plan), None, &context, &builder, &functions,
+                &call_targets, &signatures, &runtime_array_results, &dynamic_owner_outputs,
+                function, cfg, nodes.as_ref(), &initializer_symbols, source_module, &modules, &globals,
+                &names, &names.scopes[ordered_positions[ordinal]], &symbol, &module, &all_structs,
+                &layouts, target_layout, Default::default(),
+            )?;
+        }
     }
     emit_project_main(
         prepared_render,
@@ -3705,6 +3786,7 @@ fn emit_project_binding_value<'ctx, 'module>(
 }
 
 fn emit_function<'ctx, 'module>(
+    in_place_nominal_formal: bool,
     prepared_render: bool,
     require_release_checked_access: bool,
     aggregate_plan: Option<&'module crate::scalar::ClosedBody>,
@@ -3845,7 +3927,9 @@ fn emit_function<'ctx, 'module>(
             let argument = value
                 .get_nth_param(index as u32)
                 .ok_or_else(|| "missing function parameter".to_owned())?;
-            if aggregate_plan.is_some_and(|plan| plan.guarded_nominal_owner_formals.contains(&index)) {
+            if (in_place_nominal_formal && index == 0)
+                || aggregate_plan.is_some_and(|plan| plan.guarded_nominal_owner_formals.contains(&index))
+            {
                 if !matches!(parameter, ScalarType::Struct(_)) {
                     return Err("guarded nominal formal lost its prepared type".into());
                 }
@@ -4127,6 +4211,7 @@ fn emit_main<'ctx, 'module>(
 }
 
 fn emit_project_function<'ctx, 'module>(
+    in_place_nominal_formal: bool,
     prepared_render: bool,
     aggregate_plan: Option<&'module crate::scalar::ClosedBody>,
     projected: Option<crate::scalar::control::ClosedProjectedOwner>,
@@ -4276,7 +4361,9 @@ fn emit_project_function<'ctx, 'module>(
                 projected_tree_transfer::bind_formal(context, &mut state, index, &function.parameters[index], parameter, argument, sidecar)?;
                 continue;
             }
-            if aggregate_plan.is_some_and(|plan| plan.guarded_nominal_owner_formals.contains(&index)) {
+            if (in_place_nominal_formal && index == 0)
+                || aggregate_plan.is_some_and(|plan| plan.guarded_nominal_owner_formals.contains(&index))
+            {
                 if !matches!(parameter, ScalarType::Struct(_)) {
                     return Err("guarded nominal formal lost its prepared type".into());
                 }

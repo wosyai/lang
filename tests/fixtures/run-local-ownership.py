@@ -923,6 +923,32 @@ if __name__ == "__main__":
             dispose_owned_cell(plain)
         """, None, dispose_owned_cell, "nominal formal release"),
     ])
+    update_owned_cell = """
+        Cell(Cell) update_owned_cell = fn(item) {
+            item.value = item.value + 6;
+            item
+        };
+    """
+    cases.extend([
+        ("effectful same-owner call executes for both guarded and plain values", """
+            Cell plain = { .value = 7; };
+            Cell plain_result = update_owned_cell(plain);
+            Cell guarded =? { .value = 7; };
+            if (&guarded == null) { 0 } else {
+                Cell guarded_result = update_owned_cell(guarded);
+                u8 result = guarded_result.value + plain_result.value;
+                core.free(&guarded_result);
+                result
+            }
+        """, (26, 26), update_owned_cell),
+        ("the effectful same-owner call still consumes the old guarded binding", """
+            Cell guarded =? { .value = 7; };
+            if (&guarded == null) { 0 } else {
+                Cell result = update_owned_cell(guarded);
+                result.value + guarded.value
+            }
+        """, None, update_owned_cell),
+    ])
     identity_cell = "Cell(Cell) relay_cell = fn(value) { value };"
     cases.extend([
         ("known guarded nominal owner moves through a same-owner relay", """

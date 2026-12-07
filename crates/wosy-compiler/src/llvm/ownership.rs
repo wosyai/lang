@@ -1297,9 +1297,11 @@ pub(super) fn move_guarded_runtime_owner<'ctx>(
     let span = receiver.name_span;
     let Some(&(source, target, rhs, relay)) = sites.runtime_moves.get(&(span.start, span.end)) else { return Ok(false); };
     let nodes = state.body_call_nodes.ok_or("guarded move lacks exact prepared binding")?;
+    let executing = relay && state.aggregate.as_ref()
+        .is_some_and(|frame| frame.plan().guarded_nominal_executing_relays.contains(&rhs));
     let operand = if relay {
-        if !state.aggregate.as_ref().is_some_and(|frame| frame.plan().guarded_nominal_relays.contains(&rhs)) {
-            return Err("guarded move lacks a sealed identity relay".into());
+        if !executing && !state.aggregate.as_ref().is_some_and(|frame| frame.plan().guarded_nominal_relays.contains(&rhs)) {
+            return Err("guarded move lacks a sealed same-owner relay".into());
         }
         let ScalarExpression::Call { arguments, .. } = &binding.value else {
             return Err("guarded identity relay changed its call".into());
@@ -1321,6 +1323,17 @@ pub(super) fn move_guarded_runtime_owner<'ctx>(
         || receiver.ty != sites.sites[target].ty
         || !matches!(state.storage.get(name), Some((backing, ty)) if *backing == owner.backing && *ty == sites.sites[source].ty)
     { return Err("guarded move differs from its checked operands".into()); }
+    if executing {
+        let name = super::guarded_nominal_return_symbol(state.direct_aggregate_symbol(&binding.value, None)?);
+        let definition = *state.functions.get(&name).ok_or("missing guarded executing nominal definition")?;
+        if definition.count_params() != 1
+            || !matches!(definition.get_type().get_return_type(), Some(inkwell::types::BasicTypeEnum::PointerType(_)))
+        {
+            return Err("guarded executing nominal definition changed its exact pointer ABI".into());
+        }
+        state.builder.build_call(definition, &[owner.backing.into()], "guarded_nominal_in_place")
+            .map_err(builder_error)?;
+    }
     transfer_guarded_runtime_owner(context, state, source, target, &receiver.name, false)?;
     Ok(true)
 }

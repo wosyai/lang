@@ -3575,6 +3575,8 @@ pub(crate) struct ClosedBody {
     pub(crate) recommits: BTreeMap<usize, usize>,
     pub(crate) identity_relay: Option<usize>,
     pub(crate) guarded_nominal_relays: BTreeSet<usize>,
+    pub(crate) guarded_nominal_executing_relays: BTreeSet<usize>,
+    pub(crate) guarded_nominal_result_body: bool,
     pub(crate) scope_exits: BTreeMap<usize, CfgPointId>,
     pub(crate) releases: BTreeMap<CfgPointId, Vec<ClosedOwnerRelease>>,
     pub(crate) conditional_inputs: BTreeMap<usize, ClosedConditionalInputs>,
@@ -5657,6 +5659,54 @@ impl Body<'_> {
         binding.kind == ReferenceBindingKind::Declared && binding.source == formal.source
             && binding.function_span == formal.function_span && binding.block_span == formal.block_span
             && parameters.contains(&binding.declaration_span)
+    }
+
+    fn exact_executing_nominal_return(&self) -> Option<usize> {
+        let facts = self.facts?;
+        let [parameter] = self.sites.boundary.parameters.as_slice() else { return None };
+        let [output] = self.sites.boundary.root_outputs.as_slice() else { return None };
+        let formal = facts.formals.get(&0)?;
+        if !self.is_monomorphic || output.output != 0 || output.ty != parameter.ty
+            || !matches!(output.ty, ScalarType::Struct(_))
+            || facts.formals.len() != 1 || facts.raw_invalid.is_some()
+            || !self.cfg.allocations.is_empty()
+            || !facts.raw_uses.is_empty() || !facts.nominal_formal_releases.is_empty()
+        { return None; }
+        let direct_return_reads = self.cfg.points.iter().filter_map(|point|
+            match point.kind {
+                CfgPointKind::ReturnOutput { output: 0, value_point, checked: false } => Some(value_point),
+                _ => None,
+            }).collect::<BTreeSet<_>>();
+        if direct_return_reads.is_empty()
+            || direct_return_reads.iter().any(|read| !matches!(self.cfg.points.get(read.0).map(|point| &point.kind),
+                Some(CfgPointKind::Read { binding }) if binding == formal))
+            || self.return_owners().any(|owner| owner != Some(OwnerSource::Formal(0)))
+            || self.return_owners().next().is_none()
+        { return None; }
+        let allowed_moves = direct_return_reads.iter().filter_map(|read|
+            linear_successor(&self.cfg.points, *read)).collect::<BTreeSet<_>>();
+        for point in &self.cfg.points {
+            match &point.kind {
+                CfgPointKind::Assign { target, .. }
+                    if target.binding == *formal && target.projections.is_empty() => return None,
+                CfgPointKind::Move { place, owner, .. }
+                    if place.binding == *formal && place.projections.is_empty()
+                        && (owner != formal || !allowed_moves.contains(&point.id)) => return None,
+                CfgPointKind::MoveThrough { candidates, .. }
+                | CfgPointKind::DeferredMoveThrough { candidates, .. }
+                | CfgPointKind::AssignThrough { candidates, .. }
+                    if candidates.iter().any(|candidate|
+                        candidate.place.binding == *formal && candidate.place.projections.is_empty()) => return None,
+                CfgPointKind::Release { .. } | CfgPointKind::Invalidate { .. }
+                | CfgPointKind::Evaluate(ScalarExpression::RawAddress { .. }) => return None,
+                _ => {}
+            }
+        }
+        if facts.unsupported.iter().any(|id| !matches!(self.cfg.points.get(id.0).map(|point| &point.kind),
+            Some(CfgPointKind::Assign { target, .. }) if target.binding == *formal
+                && !target.projections.is_empty() && is_lexical_field_path(&target.projections)))
+        { return None; }
+        Some(0)
     }
 
     pub(super) fn exact_identity_relay_slot(&self) -> Option<usize> {
@@ -10358,12 +10408,21 @@ fn closed_aggregates<'a>(
     for (&key, body) in &bodies {
         for receipt in body.cfg.guarded_scalar_allocations().iter().flat_map(|site| site.runtime_moves()) {
             let Some(call) = receipt.relay else { continue; };
-            let exact_relay = target_body(&declarations, body.cfg, call)
-                .is_some_and(|callee| identity_relays.get(&callee) == Some(&0));
-            if !exact_relay || !body.is_monomorphic || key.2.is_some() {
+            let Some(target) = target_body(&declarations, body.cfg, call)
+                .filter(|_| body.is_monomorphic && key.2.is_none() && !body.sites.declared_unsafe_calls.contains(&receipt.rhs))
+            else { return Err("guarded nominal transfer has no exact checked call".into()); };
+            let executing = if identity_relays.get(&target) == Some(&0) {
+                false
+            } else if bodies.get(&target).is_some_and(|body| body.exact_executing_nominal_return() == Some(0)) {
+                result.bodies.entry(target).or_default().guarded_nominal_result_body = true;
+                true
+            } else {
                 return Err(format!("guarded nominal transfer requires a proved same-owner relay in {:?} at call {}", body.source, receipt.rhs));
-            }
-            if !result.bodies.entry(key).or_default().guarded_nominal_relays.insert(receipt.rhs) {
+            };
+            let caller = result.bodies.entry(key).or_default();
+            let inserted = if executing { caller.guarded_nominal_executing_relays.insert(receipt.rhs) }
+                else { caller.guarded_nominal_relays.insert(receipt.rhs) };
+            if !inserted {
                 return Err("ambiguous guarded nominal same-owner relay".into());
             }
         }
@@ -12342,6 +12401,7 @@ fn closed_aggregates<'a>(
         if returning || !plan.calls.is_empty() || !plan.recommits.is_empty() || !plan.inputs.is_empty() || !plan.input_calls.is_empty()
             || !plan.multi_receives.is_empty() || plan.identity_relay.is_some() || !plan.same_array_rebinds.is_empty() || !plan.fresh_array_recommits.is_empty() || plan.scalar_descriptor_assignment.is_some()
             || plan.checked_backing_wrapper.is_some() || !plan.guarded_nominal_relays.is_empty()
+            || plan.guarded_nominal_result_body || !plan.guarded_nominal_executing_relays.is_empty()
         {
             result.bodies.insert(key, plan);
         }
