@@ -1,6 +1,9 @@
 """Exercise the retained package with no instrumented runtime selection."""
 import json
 import os
+import socket
+import struct
+import time
 from pathlib import Path
 import subprocess
 import tempfile
@@ -59,6 +62,20 @@ with tempfile.TemporaryDirectory(prefix="wosy-public-retained-", dir="/tmp") as 
     manager = subprocess.Popen([owner, "local-compiler-daemon"], env=env,
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
+        endpoint = isolated / "cache/wosy/daemon-v1/wosy.sock"
+        until = time.monotonic() + 8
+        while True:
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                    connection.settimeout(2)
+                    connection.connect(str(endpoint))
+                    peer = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+                    assert peer == manager.pid, "the test did not start its isolated packaged owner"
+                    break
+            except (FileNotFoundError, ConnectionRefusedError):
+                if manager.poll() is not None or time.monotonic() >= until:
+                    raise RuntimeError("isolated packaged owner did not become ready")
+                time.sleep(.02)
         for layout, output in (("native", "native"), ("wasm", "wasm-wasip1")):
             project = isolated / layout
             configure(project, layout, output)
