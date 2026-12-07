@@ -10303,7 +10303,7 @@ index 08efbcc..e2e5843 100644
          current.delta.nodes.retain(|id, _| closure.nodes.contains(id));
          Ok(Self { current, files, usage: closure.usage(), limits })
 diff --git a/crates/wosy-cli/src/source_state/diagnostic_report.rs b/crates/wosy-cli/src/source_state/diagnostic_report.rs
-index 07db628..2b39645 100644
+index 07db628..4a5c5bd 100644
 --- a/crates/wosy-cli/src/source_state/diagnostic_report.rs
 +++ b/crates/wosy-cli/src/source_state/diagnostic_report.rs
 @@ -20,7 +20,7 @@ use wosy_protocol::{
@@ -10395,7 +10395,60 @@ index 07db628..2b39645 100644
          #[cfg(target_os = "linux")]
          profile: projection.profile,
          #[cfg(all(target_os = "linux", feature = "native-diagnostics"))]
-@@ -1240,6 +1269,125 @@ impl SqliteSourceState {
+@@ -946,8 +975,9 @@ impl SqliteSourceState {
+         let started = Instant::now();
+         let mut inputs = pending_builder_inputs(&observed.configuration, observed.configuration_identity,
+             target, profile, artifact, config, observed.source, String::new(), output)?;
+-        let result_root = wosy_protocol::ComptimeResultRoot::identify(source.selection().root, target, profile,
+-            completed.iter().map(|terminal| terminal.result))?;
++        let (result_root, typed_members) = wosy_protocol::ComptimeResultRoot::identify_with_members(
++            source.selection().root, target, profile, completed.iter().map(|terminal| terminal.result),
++        )?;
+         let mut observations = completed.iter().map(|terminal| terminal.observation.clone());
+         let mut observation = observations.next().expect("one or more distinct typed sites");
+         if observations.any(|other| {
+@@ -966,18 +996,20 @@ impl SqliteSourceState {
+             return Ok(None);
+         }
+         observation.result_root = result_root.identity().0;
+-        // Fresh tools still run and their exact typed result is authenticated
+-        // above. Only the compiler's projection is reusable; its key must
+-        // not depend on wall time or a transient source-delivery sequence.
+-        // The result root already commits the running compiler image
+-        // through each evaluator key; don't hash that executable again.
++        // Fresh tools have already run. The compiler resumes from the
++        // exact observed result members, declared source, backend/layout
++        // and exports. A new Run plan or final builder declaration does
++        // not change those inputs. Its current manifest still records and
++        // revalidates the complete new authored and evaluator observation.
+         let compiler_runtime = wosy_daemon::current_compiler_runtime_fingerprint();
++        let layout = config.target_layout()?;
+         let key = compiler_runtime.and_then(|fingerprint| -> Option<blake3::Hash> {
+-            let mut hash = blake3::Hasher::new_derive_key("Wosy independent typed ordinary LLVM partition v1");
++            let mut hash = blake3::Hasher::new_derive_key("Wosy observed typed ordinary LLVM partition v2");
+             serde_json::to_writer(&mut hash, &(
+                 source.selection().project.as_str(), target, profile, fingerprint.0,
+-                &inputs.manifest.identity, &inputs.manifest.source_observations,
+-                observation.semantic_observation(), config.exports.as_ref(),
++                (layout.pointer_size, layout.pointer_alignment),
++                (&config.backend, &config.output, &config.exports),
++                &inputs.manifest.source_observations, typed_members,
+                 blake3::hash(runtime.as_bytes()).as_bytes(),
+             )).ok()?;
+             Some(hash.finalize())
+@@ -991,7 +1023,10 @@ impl SqliteSourceState {
+                     return Ok(None);
+                 }
+                 let Some(prior) = previous.comptime.as_ref() else { return Ok(None); };
+-                if prior.semantic_observation() != observation.semantic_observation() {
++                if wosy_protocol::ComptimeResultRoot::comparable_observed_artifact_members(prior, target, profile)?
++                    != Some(typed_members)
++                    || previous.source_observations != inputs.manifest.source_observations
++                {
+                     return Ok(None);
+                 }
+                 let Some(bytes) = selected.retained_compiler_partition(&key)? else { return Ok(None); };
+@@ -1240,6 +1275,125 @@ impl SqliteSourceState {
              &selected.target, profile, artifact, config, observed.source, partition.to_owned(), output)?))
      }
 
@@ -10521,7 +10574,7 @@ index 07db628..2b39645 100644
      /// Reobserve exact ordinary inputs while the caller holds its artifact
      /// writer reservation. This does not exclude non-participating editors.
      pub fn revalidate_ordinary_build_inputs(
-@@ -1602,7 +1750,7 @@ main_artifact = "main"
+@@ -1602,7 +1756,7 @@ main_artifact = "main"
          fs::write(&inputs.manifest.executable, b"storage-only fixture bytes").unwrap();
          (AcknowledgedOrdinaryBuilderInputs {
              source: captured.source, project: observed.project, paths, inputs,
@@ -10752,6 +10805,36 @@ index 31ce44b..26e89d3 100644
          assert!(!root.join(".wosy/artifacts").exists(), "opaque builders never launched by this projection");
          drop(worker);
          Arc::into_inner(store).unwrap().close().await.unwrap();
+diff --git a/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs b/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs
+index 7edddfa..9e442c2 100644
+--- a/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs
++++ b/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs
+@@ -395,6 +395,16 @@ fn ordinary_frontdoor_reuses_typed_compiler_partition_across_exact_rollbacks() {
+     };
+     check(7, false);
+     check(7, true);
++    // A final Run-plan declaration gives the same evaluator and lowering
++    // their original inputs, but it still needs a fresh published manifest.
++    let prior = wosy_project::SelectedArtifactGeneration::open(&store).unwrap().unwrap();
++    let alias = MANIFEST.replace("run_runner = \"ordinary\"", "run_runner = \"alternate\"")
++        + "\n[runners.alternate]\ncommand = [\"python3\", \"final.py\", \"run\"]\n";
++    fs::write(root.0.join("wosy.toml"), alias).unwrap();
++    check(7, true);
++    let renamed = wosy_project::SelectedArtifactGeneration::open(&store).unwrap().unwrap();
++    assert_ne!(prior.manifest_path(), renamed.manifest_path());
++    assert_ne!(prior.manifest().identity.configuration_identity, renamed.manifest().identity.configuration_identity);
+     fs::write(&source, fixture_source(72, 13)).unwrap();
+     assert!(!cli(&root.0, "run", true).status.success());
+     check(13, false);
+@@ -420,7 +430,7 @@ fn ordinary_frontdoor_reuses_typed_compiler_partition_across_exact_rollbacks() {
+     }
+     check(7, false);
+     for file in ["evaluator-builds", "final-builds"] {
+-        assert_eq!(fs::read_to_string(root.0.join(file)).unwrap(), "build\n".repeat(8));
++        assert_eq!(fs::read_to_string(root.0.join(file)).unwrap(), "build\n".repeat(9));
+     }
+     assert!(!cli(&root.0, "run", false).status.success());
+ }
 diff --git a/crates/wosy-compiler/Cargo.toml b/crates/wosy-compiler/Cargo.toml
 index 88ad9c6..b4661d6 100644
 --- a/crates/wosy-compiler/Cargo.toml
@@ -19643,7 +19726,7 @@ index 0000000..f455aa1
 +    }
 +}
 diff --git a/crates/wosy-protocol/src/comptime_result.rs b/crates/wosy-protocol/src/comptime_result.rs
-index a7c2a89..85a5681 100644
+index a7c2a89..7f1a977 100644
 --- a/crates/wosy-protocol/src/comptime_result.rs
 +++ b/crates/wosy-protocol/src/comptime_result.rs
 @@ -57,6 +57,16 @@ fn identify(domain: &str, value: &impl Serialize) -> Result<NodeId, serde_json::
@@ -19671,7 +19754,36 @@ index a7c2a89..85a5681 100644
  }
 
  impl ComptimeResultRoot {
-@@ -220,6 +231,30 @@ mod tests {
+@@ -143,15 +154,25 @@ impl ComptimeResultRoot {
+     pub fn matches_observed_artifact(
+         observation: &wosy_project::ArtifactComptimeObservation, target: &str, profile: &str,
+     ) -> Result<bool, ComptimeIdentityError> {
++        Ok(Self::comparable_observed_artifact_members(observation, target, profile)?.is_some())
++    }
++
++    /// The exact typed specialization/result members of an already
++    /// committed ordinary observation. The authored root remains part of
++    /// its historical verification but not of this comparable projection.
++    pub fn comparable_observed_artifact_members(
++        observation: &wosy_project::ArtifactComptimeObservation, target: &str, profile: &str,
++    ) -> Result<Option<NodeId>, ComptimeIdentityError> {
+         let mut members: Vec<_> = observation.observed_evaluators.iter()
+             .map(|item| (NodeId(item.key), NodeId(item.result))).collect();
+         members.sort_unstable();
+         if members.is_empty() || members.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+-            return Ok(false);
++            return Ok(None);
+         }
+         let root = identify("Wosy comptime result root v1",
+-            &(NodeId(observation.source_root), target, profile, members))?;
+-        Ok(root.0 == observation.result_root)
++            &(NodeId(observation.source_root), target, profile, &members))?;
++        if root.0 != observation.result_root { return Ok(None); }
++        Ok(Some(identify("Wosy comptime result members v1", &(target, profile, members))?))
+     }
+
+     pub fn identity(self) -> NodeId { self.0 }
+@@ -220,6 +241,30 @@ mod tests {
          }
      }
 
@@ -19702,7 +19814,7 @@ index a7c2a89..85a5681 100644
      #[test]
      fn exact_watch_and_tool_inputs_are_in_the_key() {
          let first = inputs().key().unwrap();
-@@ -291,3 +326,23 @@ mod tests {
+@@ -291,3 +336,23 @@ mod tests {
              Err(ComptimeIdentityError::ForeignTargetOrProfile)));
      }
  }
