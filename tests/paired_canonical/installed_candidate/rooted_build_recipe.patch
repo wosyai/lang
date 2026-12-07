@@ -482,10 +482,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..2c4ff67
+index 0000000..6ef8b91
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,472 @@
+@@ -0,0 +1,474 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -897,14 +897,16 @@ index 0000000..2c4ff67
 +        };
 +        git(&["init", "--quiet", "--template=", "--object-format=sha1"]);
 +        let key = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
-+        let dependency = format!("[package]\nname = \"leaf\"\n[artifact-signing.ed25519-pubkeys]\nfixture = \"{key}\"\n");
++        let dependency = format!("[package]\nname = \"leaf\"\nsource_root = \"src\"\n[artifact-signing.ed25519-pubkeys]\nfixture = \"{key}\"\n");
 +        std::fs::write(repository.join("wosy.toml"), &dependency).unwrap();
-+        git(&["add", "--", "wosy.toml"]);
++        std::fs::create_dir(repository.join("src")).unwrap();
++        std::fs::write(repository.join("src/leaf.w"), "%%start\nu32 value = 1;\n%%end\n").unwrap();
++        git(&["add", "--", "wosy.toml", "src/leaf.w"]);
 +        git(&["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "core.hooksPath=/dev/null",
 +            "commit", "--quiet", "--no-gpg-sign", "-m", "fixture"]);
 +        let revision = git(&["rev-parse", "HEAD"]).trim().to_owned();
 +        std::fs::write(consumer.join("wosy.toml"), "[package]\nname = \"consumer\"\n").unwrap();
-+        wosy_project::packages::add_dependency(&consumer, "../upstream", None).unwrap();
++        wosy_project::packages::add_dependency(&consumer, "../upstream", Some(".")).unwrap();
 +        wosy_project::packages::sync_dependencies(&consumer).unwrap();
 +        let authority = LockedArtifactAuthority::read(&consumer, "leaf").unwrap().unwrap();
 +        assert_eq!(authority.revision, revision);
