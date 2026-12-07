@@ -728,7 +728,7 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..a294a92
+index 0000000..1d592b7
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
 @@ -0,0 +1,668 @@
@@ -1115,7 +1115,7 @@ index 0000000..a294a92
 +        let roots = || ArtifactRoots { package_source: "tree".into(), patch_stacks: "patches".into(), dependencies: "resolved".into(),
 +            partitioned_ir: "partition".into(), comptime_results: None };
 +        let codegen = || ArtifactCodegen {
-+            target: "app".into(), artifact: "main".into(), profile: "debug".into(), backend: "llvm".into(),
++            target: "app".into(), artifact: "main".into(), named_codegen: None, profile: "debug".into(), backend: "llvm".into(),
 +            output: "native".into(), compiler: "compiler".into(), compiler_image: "image".into(), llvm: "LLVM".into(),
 +            builder_name: "fixture".into(), builder: BuilderConfig {
 +                command: vec!["build".into()], args: Vec::new(), toolchain_identity: "verified".into(),
@@ -1290,7 +1290,7 @@ index 0000000..a294a92
 +        // choose them; the test signs exactly those inputs with the RFC key.
 +        let inputs = || (ArtifactRoots { package_source: "locked-source".into(), patch_stacks: "none".into(),
 +            dependencies: "resolved".into(), partitioned_ir: "fixture-partition".into(), comptime_results: None },
-+            ArtifactCodegen { target: "app".into(), artifact: "dependency".into(), profile: "release".into(),
++            ArtifactCodegen { target: "app".into(), artifact: "dependency".into(), named_codegen: None, profile: "release".into(),
 +                backend: "llvm".into(), output: "native".into(), compiler: "compiler".into(),
 +                compiler_image: "image".into(), llvm: "llvm".into(), builder_name: "fixture".into(),
 +                builder: BuilderConfig { command: vec!["fixture".into()], args: Vec::new(), toolchain_identity: "fixture".into() },
@@ -1401,10 +1401,21 @@ index 0000000..a294a92
 +
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse.rs b/crates/wosy-cli/src/artifact_reuse.rs
-index a4d17d6..1036548 100644
+index a4d17d6..b00d0d9 100644
 --- a/crates/wosy-cli/src/artifact_reuse.rs
 +++ b/crates/wosy-cli/src/artifact_reuse.rs
-@@ -53,11 +53,17 @@ impl ArtifactKey {
+@@ -22,6 +22,10 @@ pub struct ArtifactRoots {
+ pub struct ArtifactCodegen {
+     pub target: String,
+     pub artifact: String,
++    /// The exact named declaration (key, exports and layout). Earlier
++    /// unsigned, unnamed keys retain their canonical representation.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub named_codegen: Option<String>,
+     pub profile: String,
+     pub backend: String,
+     pub output: String,
+@@ -53,11 +57,17 @@ impl ArtifactKey {
 
  /// Canonical claim signed by an artifact producer. This wire object does not
  /// prove that its inputs were observed, its signature was authorized, or the
@@ -1423,7 +1434,7 @@ index a4d17d6..1036548 100644
      roots: ArtifactRoots,
      codegen: ArtifactCodegen,
      binary_blake3: String,
-@@ -65,6 +71,7 @@ pub struct ArtifactProvenanceClaim {
+@@ -65,6 +75,7 @@ pub struct ArtifactProvenanceClaim {
 
  impl ArtifactProvenanceClaim {
      pub fn from_build(
@@ -1431,7 +1442,7 @@ index a4d17d6..1036548 100644
          roots: ArtifactRoots,
          codegen: ArtifactCodegen,
          binary: &blake3::Hash,
-@@ -72,6 +79,7 @@ impl ArtifactProvenanceClaim {
+@@ -72,6 +83,7 @@ impl ArtifactProvenanceClaim {
          let key = ArtifactKey::from_selected_inputs(&roots, &codegen)?;
          Ok(Self {
              key: key.digest().to_hex().to_string(),
@@ -1439,7 +1450,7 @@ index a4d17d6..1036548 100644
              roots,
              codegen,
              binary_blake3: binary.to_hex().to_string(),
-@@ -89,12 +97,14 @@ impl ArtifactProvenanceClaim {
+@@ -89,12 +101,14 @@ impl ArtifactProvenanceClaim {
      /// keys read from the exact locked dependency revision is a separate gate.
      pub fn matches_selected(
          bytes: &[u8],
@@ -1455,7 +1466,15 @@ index a4d17d6..1036548 100644
              return Ok(false);
          }
          let expected = ArtifactKey::from_selected_inputs(roots, codegen)?;
-@@ -145,12 +155,15 @@ mod tests {
+@@ -122,6 +136,7 @@ mod tests {
+         ArtifactCodegen {
+             target: "application".into(),
+             artifact: "display".into(),
++            named_codegen: None,
+             profile: "release".into(),
+             backend: "llvm".into(),
+             output: "wasm-wasip1".into(),
+@@ -145,12 +160,15 @@ mod tests {
          let roots = roots();
          let mut codegen = codegen();
          let exact_binary = blake3::hash(b"held and observed wasm");
@@ -1473,7 +1492,7 @@ index a4d17d6..1036548 100644
          assert!(!matches(&encoded, &codegen, &blake3::hash(b"modified executable")));
          assert!(!matches(&[encoded.as_slice(), b"\n"].concat(), &codegen, &exact_binary));
 
-@@ -164,7 +177,7 @@ mod tests {
+@@ -164,7 +182,7 @@ mod tests {
          assert!(!matches(&claim.canonical_bytes().unwrap(), &codegen, &exact_binary));
 
          let extra = [b"{\"unexpected\":1,".as_slice(), &encoded[1..]].concat();
@@ -1482,7 +1501,7 @@ index a4d17d6..1036548 100644
      }
 
      #[test]
-@@ -176,3 +189,12 @@ mod tests {
+@@ -176,3 +194,12 @@ mod tests {
          assert_eq!(ArtifactKey::from_selected_inputs(&roots, &codegen).unwrap().digest(), &old);
      }
  }
@@ -3984,10 +4003,10 @@ index 0000000..5b66da3
 +}
 diff --git a/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
 new file mode 100644
-index 0000000..cef6316
+index 0000000..a6b73e9
 --- /dev/null
 +++ b/crates/wosy-cli/src/declared_artifact_delivery.rs
-@@ -0,0 +1,393 @@
+@@ -0,0 +1,454 @@
 +//! The daemon's entire selected roster. An artifact index is not a binary
 +//! cache receipt: execution needs an independently verified variant result.
 +use std::{collections::BTreeMap, io};
@@ -4089,6 +4108,33 @@ index 0000000..cef6316
 +    pub builder_name: String,
 +    pub builder: wosy_project::BuilderConfig,
 +    pub direct_builder: Option<crate::artifact_inputs::ObservedDirectBuilder>,
++}
++
++impl ObservedNamedArtifactInputs {
++    /// Obtain the ordinary named variant's canonical executable inputs.
++    /// The caller still needs output custody and must revalidate the
++    /// selected source before using this as a candidate key. In particular,
++    /// the independently read entry is required; a user-provided toolchain
++    /// label cannot by itself stand in for the selected builder program.
++    pub fn codegen_with_observed_entry(&self) -> Option<crate::artifact_reuse::ArtifactCodegen> {
++        let entry = self.direct_builder?;
++        Some(crate::artifact_reuse::ArtifactCodegen {
++            target: self.target.clone(),
++            artifact: self.artifact.clone(),
++            named_codegen: Some(self.selected_codegen.hex()),
++            profile: self.profile.clone(),
++            backend: self.backend.clone(),
++            output: self.output.clone(),
++            compiler: self.compiler.clone(),
++            compiler_image: self.compiler_image.hex(),
++            llvm: self.llvm.clone(),
++            builder_name: self.builder_name.clone(),
++            builder: self.builder.clone(),
++            observed_builder_files: entry.bytes.to_hex().to_string(),
++            runtime_ir: self.runtime_ir.to_hex().to_string(),
++            comptime_parameters: "none".into(),
++        })
++    }
 +}
 +
 +impl VerifiedDeclaredArtifacts {
@@ -4269,6 +4315,40 @@ index 0000000..cef6316
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++
++    #[test]
++    fn named_builder_key_requires_observed_entry_and_declared_variant() {
++        use crate::artifact_reuse::{ArtifactKey, ArtifactRoots};
++        let mut selected = ObservedNamedArtifactInputs {
++            roots: ArtifactRoots {
++                package_source: "package".into(), patch_stacks: "patches".into(),
++                dependencies: "dependencies".into(), partitioned_ir: "ir".into(),
++                comptime_results: None,
++            },
++            compiler_image: NodeId([1; 32]), compiler: "compiler".into(), llvm: "llvm".into(),
++            runtime_ir: blake3::hash(b"runtime"), target: "app".into(), artifact: "Main".into(),
++            profile: "dev".into(), roster_name: "main".into(), selected_codegen: NodeId([2; 32]),
++            backend: "llvm".into(), output: "native".into(), builder_name: "builder".into(),
++            builder: wosy_project::BuilderConfig {
++                command: vec!["./builder".into()], args: Vec::new(), toolchain_identity: "declared".into(),
++            },
++            direct_builder: None,
++        };
++        assert!(selected.codegen_with_observed_entry().is_none());
++        selected.direct_builder = Some(crate::artifact_inputs::ObservedDirectBuilder { bytes: blake3::hash(b"builder") });
++        let key = |selected: &ObservedNamedArtifactInputs| ArtifactKey::from_selected_inputs(
++            &selected.roots, &selected.codegen_with_observed_entry().unwrap()).unwrap();
++        let main = key(&selected);
++        selected.selected_codegen = NodeId([3; 32]);
++        assert_ne!(main, key(&selected), "a second declaration cannot claim the first output");
++        selected.selected_codegen = NodeId([2; 32]);
++        assert_eq!(main, key(&selected));
++        selected.builder.toolchain_identity = "updated installed tools".into();
++        assert_ne!(main, key(&selected), "D-0018 changes are code-generation inputs");
++        selected.builder.toolchain_identity = "declared".into();
++        selected.direct_builder = Some(crate::artifact_inputs::ObservedDirectBuilder { bytes: blake3::hash(b"edited builder") });
++        assert_ne!(main, key(&selected));
++    }
 +
 +    #[test]
 +    fn required_variants_are_independent_of_payload_and_exclude_other_profiles() {
