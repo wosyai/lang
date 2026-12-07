@@ -5249,6 +5249,8 @@ pub(super) enum ActualCallResult {
     #[cfg(feature = "internal-checker")]
     ResultPair([BigInt; 2]),
     #[cfg(feature = "internal-checker")]
+    ResultVector(Vec<BigInt>),
+    #[cfg(feature = "internal-checker")]
     EmptyScalar,
     PartitionedInteger(Vec<IntegerReturnPartition>),
     PartitionedIntegerPair(ProjectedIntegerPair),

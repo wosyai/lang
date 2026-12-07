@@ -2475,19 +2475,30 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 return Err(ProjectCheck::Unsupported);
             }
             #[cfg(feature = "internal-checker")]
-            if let [first, second] = checked.receivers() {
+            if checked.receivers().len()==2 || topology.checked_call_signatures.get(&outputs.primary).is_some_and(|signature|
+                signature.outputs.outputs.len() > 1)
+            {
+                let receivers = checked.receivers();
+                let first = receivers.first().ok_or(ProjectCheck::Unsupported)?;
                 if !COLLECT || !matches!(binding.value, ScalarExpression::Call { .. })
-                    || !matches!(outputs.secondary.as_slice(), [super::control::BindingOutput::ProjectPrimary { output: 1 }])
-                    || first.contextual_storage.is_some() || second.contextual_storage.is_some()
+                    || outputs.secondary.len()+1 != receivers.len()
+                    || !outputs.secondary.iter().enumerate().all(|(slot,origin)|
+                        matches!(origin,super::control::BindingOutput::ProjectPrimary { output } if *output==slot+1))
+                    || receivers.iter().any(|receiver| receiver.contextual_storage.is_some())
                 { return Err(ProjectCheck::Unsupported); }
-                let ActualCallResult::ResultPair(pair) = run_scalar_initializer_call(
-                    topology, actual, source, outputs.primary, &first.ty, Some(checked.receivers()), storage, failures, visits, false, None,
-                    #[cfg(feature = "internal-checker")] Some(&prepared_binding_arguments),
-                )? else { return Err(ProjectCheck::Unsupported); };
-                for (receiver, value) in [first, second].into_iter().zip(pair) {
-                    let typed = initialized_proof_atom(&receiver.ty, value).ok_or(ProjectCheck::Unsupported)?;
-                    storage.insert(receiver.span, typed);
-                }
+                let values = match run_scalar_initializer_call(
+                    topology, actual, source, outputs.primary, &first.ty, Some(receivers), storage, failures, visits, false, None,
+                    Some(&prepared_binding_arguments),
+                )? {
+                    ActualCallResult::ResultPair(pair)=>Vec::from(pair),
+                    ActualCallResult::ResultVector(values)=>values,
+                    _=>return Err(ProjectCheck::Unsupported),
+                };
+                if values.len()!=receivers.len() { return Err(ProjectCheck::Unsupported); }
+                let typed = receivers.iter().zip(values).map(|(receiver,value)|
+                    Some((receiver.span,initialized_proof_atom(&receiver.ty,value)?)))
+                    .collect::<Option<Vec<_>>>().ok_or(ProjectCheck::Unsupported)?;
+                for (span,value) in typed { storage.insert(span,value); }
                 continue;
             }
             let [receiver] = checked.receivers() else { return Err(ProjectCheck::Unsupported); };
@@ -4653,9 +4664,17 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
                 search.borrow().allows_qualified_scalar_proof(caller, occurrence, *target))));
     #[cfg(not(feature = "internal-checker"))]
     let capped_qualified = || false;
+    #[cfg(feature = "internal-checker")]
+    let qualified_vector = || pair_receivers.is_some() && collection.is_some_and(|(caller,ordered)|
+        topology.structure.checker_direct_targets.get(&occurrence).is_some_and(|&(module,item)|
+            completed_namespace_owner(caller,&declaration.source,module,ordered.visits)
+                && actual.calls.function_body(module,item,None)
+                    .is_some_and(|body| plain_integer_result_group(body).is_some())));
+    #[cfg(not(feature = "internal-checker"))]
+    let qualified_vector = || false;
     let collection = collection.filter(|(source, _)|
         check_completed_scalar_namespace || !is_integer_type(expected) || *source == &declaration.source
-            || qualified_proof() || capped_qualified());
+            || qualified_proof() || capped_qualified() || qualified_vector());
     let named_literal = matches!(expected, ScalarType::Bool | ScalarType::Char)
         && actual.named_literal_initializer(topology, occurrence, expected, collection.is_some());
     let named_character = *expected == ScalarType::Char && named_literal;
@@ -8810,6 +8829,13 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             && body.callable_escapes.is_empty() && body.contextual_formal().is_none()
             && collection.is_some_and(|(caller, _)| caller == &owner.source);
         #[cfg(feature = "internal-checker")]
+        let ordinary_result_vector = ACTUAL_STARTUP && pair_receivers.is_some()
+            && !self.observer.named_exact_watch(target).is_some_and(|watch| watch.result_pair)
+            && self.permits_authored_startup_scalars()
+            && plain_integer_result_group(body).is_some()
+            && collection.is_some_and(|(caller,ordered)| caller==&owner.source
+                || completed_namespace_owner(caller,&owner.source,target.0,ordered.visits));
+        #[cfg(feature = "internal-checker")]
         let (startup_named, startup_plain_scalar, startup_ranked, startup_cited, startup_wide_rank, plain_unit_root) = if let Some((caller, ordered)) = collection.filter(|(_, ordered)| ordered.failures.borrow().startup_search.is_some()) {
             let effects = ordered.failures.borrow();
             let mut search = effects.startup_search.as_ref().ok_or(ProjectCheck::Unsupported)?.borrow_mut();
@@ -8831,7 +8857,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && closed_startup_qualified_scalar_wrapper(body, &owner.source);
             let matches_plain_scalar = search.proof_free_scalar_initializers
                 && ordered.startup_site.is_some()
-                && (ordinary_result_pair
+                && (ordinary_result_pair || ordinary_result_vector
                     || (is_integer_type(expected) || (module_bool_initializer && *expected == ScalarType::Bool))
                     && closed_startup_scalar_history(body)
                     || (is_integer_type(expected) && caller == &owner.source
@@ -9032,11 +9058,16 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         }
         if let Some(receivers) = pair_receivers {
             #[cfg(feature = "internal-checker")]
-            if ACTUAL_STARTUP && (ordinary_result_pair || named_literal.is_some_and(|watch| watch.result_pair))
+            if ACTUAL_STARTUP && ((ordinary_result_vector
+                && signature.outputs.outputs.len()==body.boundary.results.len()
+                && signature.outputs.outputs.len()>=receivers.len()
+                && signature.outputs.outputs.iter().zip(&body.boundary.results).all(|(output,declared)| output.ty==declared.ty)
+                && signature.outputs.outputs.iter().zip(receivers).all(|(output,receiver)| output.ty==receiver.ty))
+                || ((ordinary_result_pair || named_literal.is_some_and(|watch| watch.result_pair))
                 && matches!((receivers, signature.outputs.outputs.as_slice(), body.boundary.results.as_slice()),
                     ([first, second], [output0, output1], [result0, result1])
                         if first.ty == output0.ty && second.ty == output1.ty
-                        && output0.ty == result0.ty && output1.ty == result1.ty)
+                        && output0.ty == result0.ty && output1.ty == result1.ty)))
             {
                 // The checked receiver projections are installed together,
                 // below, only after the one actual call has returned.
@@ -9058,7 +9089,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         // Both enrolled scalar proof roles have already checked the
         // exact caller site and completed provider above. The ordinary
         // namespace predicate below deliberately excludes recursive bodies.
-        let capped_scalar_proof_initializer = startup_named || startup_ranked;
+        let capped_scalar_proof_initializer = startup_named || startup_ranked || ordinary_result_vector;
         #[cfg(not(feature = "internal-checker"))]
         let capped_scalar_proof_initializer = false;
         let collection = if let Some((caller_source, collection)) = collection {
@@ -9146,6 +9177,32 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             }
             _ => return Err(ProjectCheck::Unsupported),
         };
+        #[cfg(feature = "internal-checker")]
+        if ordinary_result_vector {
+            let (values, branches) = exact_plain_result_vector(body,exact).ok_or(ProjectCheck::Unsupported)?;
+            if let Some(ordered)=collection {
+                let effects=ordered.failures.borrow();
+                if let Some(trace)=&effects.startup_search {
+                    let mut trace=trace.borrow_mut();
+                    trace.charge_proof_frame(body).ok_or(ProjectCheck::Unsupported)?;
+                    let caller=ordered.startup_site_source.ok_or(ProjectCheck::Unsupported)?;
+                    let authored=ordered.startup_site.filter(|site| site.occurrence==call
+                        && std::ptr::eq(&site.topology.structure,structure)).ok_or(ProjectCheck::Unsupported)?;
+                    let span=authored.topology.occurrences.get(call.0).ok_or(ProjectCheck::Unsupported)?.span;
+                    let site=wosy_syntax::SourceSpan::new(caller.clone(),span);
+                    trace.append(failure_search::PathStep::Call(site.clone())).ok_or(ProjectCheck::Unsupported)?;
+                    for (condition, accepted) in branches {
+                        trace.append(failure_search::PathStep::Branch {
+                            condition:wosy_syntax::SourceSpan::new(owner.source.clone(),condition), accepted,
+                        }).ok_or(ProjectCheck::Unsupported)?;
+                    }
+                    trace.append(failure_search::PathStep::Return(site)).ok_or(ProjectCheck::Unsupported)?;
+                }
+            }
+            self.note_reached(target);
+            let selected=pair_receivers.ok_or(ProjectCheck::Unsupported)?.len();
+            return Ok(ActualCallResult::ResultVector(values.into_iter().take(selected).collect()));
+        }
         #[cfg(feature = "internal-checker")]
         if ordinary_result_pair {
             // The tuple belongs to one exact typed activation. Run the same
@@ -18188,6 +18245,38 @@ pub(super) fn plain_integer_result_group(body: &FunctionCallSites) -> Option<
         pending.push(*then_block);
     }
     Some(nodes)
+}
+
+#[cfg(feature = "internal-checker")]
+fn exact_plain_result_vector(body:&FunctionCallSites, args:&[&BigInt]) -> Option<(Vec<BigInt>,Vec<(ByteSpan,bool)>)> {
+    use super::checker_flow::IntegerAffineTransform;
+    use super::symbolic_integer::IntegerRelation;
+    if body.boundary.parameters.len()!=args.len() || !body.boundary.parameters.iter().zip(args)
+        .all(|(parameter,value)| exact_startup_lane_fits(&parameter.ty,value,true)) { return None; }
+    let plan=plain_integer_result_group(body)?;
+    let mut at=body.structure.root;
+    let mut selected=Vec::new();
+    loop {
+        match plan.get(&at)? {
+            IntegerResultGroup::Direct(outputs) => {
+                let values=outputs.iter().map(|(atom,ty)| {
+                    let result=match atom {
+                        PlainResultAtom::Literal(value)=>value.clone(),
+                        PlainResultAtom::Formal(index)=>(*args.get(*index)?).clone(),
+                        PlainResultAtom::Affine {formal,reflected,offset}=>
+                            IntegerAffineTransform::unit(*reflected,offset.clone()).apply_point(args.get(*formal)?),
+                    };
+                    exact_startup_lane_fits(ty,&result,true).then_some(result)
+                }).collect::<Option<Vec<_>>>()?;
+                return Some((values,selected));
+            },
+            IntegerResultGroup::Branch {formal,operator,bound,condition,then_block,else_block}=>{
+                let accepted=IntegerRelation::from_operator(operator)?.accepts((*args.get(*formal)?).cmp(bound));
+                selected.push((*condition,accepted));
+                at=if accepted {*then_block} else {*else_block};
+            }
+        }
+    }
 }
 
 #[cfg(feature = "internal-checker")]
