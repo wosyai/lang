@@ -4167,7 +4167,7 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..e657795
+index 0000000..9027282
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
 @@ -0,0 +1,1159 @@
@@ -5231,9 +5231,9 @@ index 0000000..e657795
 +            assert_eq!(initial.bytes, blake3::hash(builder_source.as_bytes()));
 +            let modified = format!("{builder_source}\n# independently observed entry edit");
 +            fs::write(&builder, modified.as_bytes()).unwrap();
-+            let edited = wosy_cli::artifact_inputs::ObservedDirectBuilder::observe(&root, &local_builder).unwrap();
-+            assert_eq!(edited.bytes, blake3::hash(modified.as_bytes()));
-+            assert_ne!(initial, edited);
++            let edited_entry = wosy_cli::artifact_inputs::ObservedDirectBuilder::observe(&root, &local_builder).unwrap();
++            assert_eq!(edited_entry.bytes, blake3::hash(modified.as_bytes()));
++            assert_ne!(initial, edited_entry);
 +            local_builder.command[0] = "fixture-builder".into();
 +            assert!(wosy_cli::artifact_inputs::ObservedDirectBuilder::observe(&root, &local_builder).is_none());
 +            fs::write(&builder, builder_source).unwrap();
