@@ -3949,6 +3949,7 @@ fn emit_function<'ctx, 'module>(
                 }
                 let BasicValueEnum::PointerValue(backing) = argument
                     else { return Err("guarded nominal formal lost its materialized storage".into()); };
+                let backing = aggregate_transfer::nominal_formal_backing(&state, index, backing)?;
                 state.storage.insert(function.parameters[index].clone(), (backing, parameter.clone()));
                 continue;
             }
@@ -4386,6 +4387,7 @@ fn emit_project_function<'ctx, 'module>(
                 }
                 let BasicValueEnum::PointerValue(backing) = argument
                     else { return Err("guarded nominal formal lost its materialized storage".into()); };
+                let backing = aggregate_transfer::nominal_formal_backing(&state, index, backing)?;
                 state.storage.insert(function.parameters[index].clone(), (backing, parameter.clone()));
                 continue;
             }

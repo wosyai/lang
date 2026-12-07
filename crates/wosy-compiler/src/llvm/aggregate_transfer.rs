@@ -3015,6 +3015,25 @@ pub(super) fn release_scope<'ctx>(
     Ok(())
 }
 
+pub(super) fn nominal_formal_backing<'ctx>(
+    state: &EmitState<'ctx, '_>,
+    slot: usize,
+    value: PointerValue<'ctx>,
+) -> Result<PointerValue<'ctx>, String> {
+    let Some(aggregate) = state.aggregate.as_ref().filter(|aggregate|
+        aggregate.plan.guarded_nominal_owner_formals.contains(&slot))
+    else { return Ok(value); };
+    match aggregate.plan.inputs.get(&slot) {
+        // Mixed callers provide a caller-local value pointer for the
+        // non-owning case and a null owner sidecar. All-owning calls use
+        // the sealed original sidecar itself as the binding's storage.
+        Some(true) => Ok(value),
+        Some(false) => aggregate.inputs.get(&slot).copied().ok_or_else(||
+            "missing sealed backing for all-owning nominal formal".to_owned()),
+        None => Err("nominal formal lost its prepared owning convention".into()),
+    }
+}
+
 pub(super) fn retire_nominal_formal<'ctx>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, '_>,
@@ -3032,9 +3051,11 @@ pub(super) fn retire_nominal_formal<'ctx>(
     if candidate.place.binding.declaration_span != formal
         || !candidate.place.projections.is_empty()
         || state.body_call_nodes.and_then(|nodes| nodes.lexical_place_declaration(place)) != Some(formal)
-        || !matches!(state.storage.get(name), Some((pointer, ScalarType::Struct(_))) if *pointer == base)
     {
-        return Err("nominal formal release differs from its prepared backing".into());
+        return Err("nominal formal release differs from its prepared lexical origin".into());
+    }
+    if !matches!(state.storage.get(name), Some((pointer, ScalarType::Struct(_))) if *pointer == base) {
+        return Err("nominal formal release storage differs from the sealed backing".into());
     }
     // Proven sibling release sites share the incoming LLVM parameter,
     // not runtime state. The ownership planner excludes this slot from
