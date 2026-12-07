@@ -168,7 +168,7 @@ def standard_command_parity(binary, incumbent):
         ("check", "no_such_target", "--profile", "dev", "--main-flow-only", "--all-errors"),
         ("build", "app", "--profile", "dev"),
     )
-    with tempfile.TemporaryDirectory(prefix="wosy-standard-cli-") as work:
+    with tempfile.TemporaryDirectory(prefix="wosy-standard-cli-", dir=binary.parents[2]) as work:
         prefix = Path(work)
         (prefix / "bin").mkdir()
         no_companion = prefix / "bin/wosy"
