@@ -22,6 +22,7 @@ enum Expected {
     LiveLexicalSiblingConflict,
     LiveMutableProjectionConflict,
     LiveIndexedProjectionConflict,
+    LiveSiblingIndexConflict,
     LiveSelectedIndexConflict,
     LiveDescendantConflict,
     LiveFamilyConflict,
@@ -73,6 +74,16 @@ fn check_case(text: &str, expected: Expected, witness_dir: Option<&str>) {
                             && diagnostic.message == message
                             && diagnostic.labels.first().is_some_and(|label| label.span.range.start == start)
                     }), "{target}/{route}: {diagnostics:?}");
+                }
+                Expected::LiveSiblingIndexConflict => {
+                    let projection = "&!(*group).values[0]";
+                    let mut issues = text.match_indices(projection);
+                    let earlier = issues.next().unwrap().0 as u32;
+                    let later = issues.next().unwrap().0 as u32;
+                    assert!(diagnostics.iter().any(|d| d.code == "B0003"
+                        && d.labels.first().is_some_and(|label| label.span.range.start == later)
+                        && d.labels.iter().skip(1).any(|label| label.span.range.start == earlier)),
+                        "{target}/{route}: {diagnostics:?}");
                 }
                 Expected::Declined => assert!(diagnostics.iter().any(|item| item.code == "B0003"), "{target}/{route}: {diagnostics:?}"),
                 Expected::ExactProjectionConflict { target: write, operand, loan } => {
@@ -1350,4 +1361,39 @@ fn joined_reader_wrapper_is_grounded_across_exact_module_declarations() {
             && d.message == "missing required dereference origin" && d.labels.first()
                 .is_some_and(|label| label.span.range.start == reborrow)), "{target}: {:?}", build.diagnostics());
     }
+}
+
+#[test]
+fn joined_nested_record_grants_disjoint_fixed_array_elements() {
+    let program = r#"%%start
+struct copy Coordinates { i32[2] values; }
+struct copy Panel { Coordinates position; i32 kind; }
+struct Record { Panel panel; i32 tag; }
+i32(bool) inspect = fn(choose) {
+    Coordinates first_point = { .values = [7, 1]; };
+    Panel first_panel = { .position = first_point; .kind = 10; };
+    Record first = { .panel = first_panel; .tag = 3; };
+    Coordinates second_point = { .values = [9, 2]; };
+    Panel second_panel = { .position = second_point; .kind = 11; };
+    Record second = { .panel = second_panel; .tag = 4; };
+    *!Record parent = null;
+    if (choose) { parent = &!first; } else { parent = &!second; };
+    *!Panel panel = &!(*parent).panel;
+    *!Coordinates group = &!(*panel).position;
+    *!i32 child_left = &!(*group).values[0];
+    *!i32 right = &!(*group).values[1];
+    *child_left = 15;
+    i32 seen = *child_left + *right;
+    *right = 8;
+    seen = seen + *right;
+    seen = seen + 1000 * first.panel.position.values[0] + 100 * first.panel.position.values[1] +
+        10 * second.panel.position.values[0] + second.panel.position.values[1];
+    seen
+};
+if (inspect(true) != 15916 || inspect(false) != 7283) { core.system_panic(); };
+%%end"#;
+    check_case(program, Expected::Valid, Some("WOSY_JOINED_NESTED_INDEX_IR_DIR"));
+    let overlap = program.replace("&!(*group).values[1]", "&!(*group).values[0]");
+    assert_ne!(overlap, program);
+    check(&overlap, Expected::LiveSiblingIndexConflict);
 }

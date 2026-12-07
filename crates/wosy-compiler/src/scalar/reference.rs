@@ -3759,13 +3759,13 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                     && aggregate::ordinary_inline_row(ty, &|id| self.structs.iter().find(|row| row.id == *id));
                                 let Some(field_type) = checked_types.places.get(&place_ordinal) else { return false; };
                                 if self.joined_root_reborrow.is_some() {
-                                    // Follow each resolved inline field from an authored
-                                    // holder in the joined family. Do not infer authority
-                                    // for indexed descendants, even for a literal index.
+                                    // Follow a resolved inline field from an authored
+                                    // holder, with the same typed in-range requirement
+                                    // below for a literal index into a fixed array.
                                     let child_is_typed = aggregate::ordinary_value(field_type)
                                         || (*mutability == ScalarReferenceMutability::Mutable && row(field_type));
                                     if !self.joined_mutable_children.contains(&binding) || !row(inner)
-                                        || !child_is_typed || direct_checked_field_base(place).is_none()
+                                        || !child_is_typed
                                     { return false; }
                                 } else if !(aggregate::ordinary_value(field_type)
                                     || (*mutability == ScalarReferenceMutability::Mutable && row(field_type)
@@ -3809,7 +3809,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 })
                             {
                                 let pointer_point = self.cursor.expect("named checked read");
-                                self.has_projected_child |= direct_checked_field_base(place).is_some();
+                                self.has_projected_child |= direct_checked_field_base(joined_projection_field(place).0).is_some();
                                 let point = self.point_with_origins(
                                     CfgPointKind::ReborrowThrough { mode: *mutability, place: proof_place.clone().into_owned(), pointer_point },
                                     span, scope, None,
@@ -12080,9 +12080,13 @@ fn joined_root_reborrow_binding<'a>(
                     mode, place, pointer_point,
                 } = &deref.kind
                 {
+                    let (field, index) = joined_projection_field(place);
+                    if index.is_some_and(|index| !matches!(index, ScalarExpression::Integer { .. })) {
+                        return None;
+                    }
                     let pointer = match place {
                         ScalarPlace::Dereference { pointer, .. } => pointer.as_ref(),
-                        place => match direct_checked_field_base(place) {
+                        _ => match direct_checked_field_base(field) {
                             Some((pointer, ScalarFieldReference::Resolved(_))) if writable => pointer,
                             _ => return None,
                         },
@@ -12095,7 +12099,7 @@ fn joined_root_reborrow_binding<'a>(
                             return None;
                         }
                     } else if writable && birth != point.id
-                        && direct_checked_field_base(place).is_none()
+                        && direct_checked_field_base(field).is_none()
                     {
                         return None;
                     }
