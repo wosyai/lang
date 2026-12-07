@@ -15,6 +15,7 @@ DEFAULT_ENV = {k: v for k, v in os.environ.items() if k != "WOSY_INCREMENTAL"}
 OPT_IN_ENV = {**DEFAULT_ENV, "WOSY_INCREMENTAL": "1"}
 
 BUILD_RECIPE = '''import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -24,6 +25,10 @@ import time
 layout, optimize, partition, output, pending, runtime = sys.argv[1:]
 manifest = json.loads(Path(pending).read_bytes())
 version = "recipe-v1"
+# This input is read by the real builder, not mentioned by its command,
+# arguments, or declared toolchain version. Its path is itself configurable.
+tool_inputs = Path(os.getenv("WOSY_TEST_BUILDER_INPUT", "tool-input.txt"))
+optimize = tool_inputs.read_text().strip() or optimize
 started = time.perf_counter_ns()
 if layout == "native":
     subprocess.run(["clang", optimize, "-x", "ir", partition, runtime, "-o", output + "/main"], check=True)
@@ -71,6 +76,7 @@ def setup(root, layout, output):
     root.mkdir()
     (root / "main.w").write_text("%%start\ni32 value = 34;\n%%end\n")
     (root / "builder.py").write_text(BUILD_RECIPE)
+    (root / "tool-input.txt").write_text("")
     (root / "runner.py").write_text(RUN_RECIPE)
     if layout == "wasm":
         shutil.copyfile(WASM_START, root / "start.ll")
@@ -195,6 +201,15 @@ def verify(root, layout, output):
     edit(root, "runner.py", '"runner-v1"', '"runner-v2"')
     require_runner(root, "runner-v2", "beta")
 
+    # Also keep the recipe itself byte-identical. A recursive tool input can
+    # alter generation with no difference in the LLVM or visible builder key.
+    (root / "tool-input.txt").write_text("-O2\n")
+    transitive, transitive_digest, transitive_ms, actual = build(root, True)
+    assert transitive_digest == same_digest and actual[1] == "-O2"
+    assert transitive["identity"] == same_label["identity"]
+    require_runner(root, "runner-v2", "beta")
+    (root / "tool-input.txt").write_text("")
+
     _, profile_digest, _, _ = build(root, False, "verify")
     assert profile_digest == digest
     build(root, True, "verify")
@@ -217,11 +232,11 @@ def verify(root, layout, output):
     _, grammar_digest, _, _ = build(root, False)
     assert grammar_digest == digest
     require_runner(root, "runner-v2", "beta")
-    assert len(read_ledger(root, "build-ledger")) == 12
-    print(json.dumps({"layout": layout, "status": "passed", "actual_builders": 12,
+    assert len(read_ledger(root, "build-ledger")) == 13
+    print(json.dumps({"layout": layout, "status": "passed", "actual_builders": 13,
         "default_source_state_untouched": True, "elapsed_ms": {"cold": cold_ms, "warm": warm_ms,
         "runner_config_edit": runner_ms, "toolchain_label_edit": toolchain_ms,
-        "builder_args_edit": builder_ms, "builder_same_path_edit": same_label_ms, "real_run": run_ms}}))
+        "builder_args_edit": builder_ms, "builder_same_path_edit": same_label_ms, "transitive_tool_input_edit": transitive_ms, "real_run": run_ms}}))
 
 def setup_exports(root):
     setup(root, "wasm-export", "wasm-wasip1")
