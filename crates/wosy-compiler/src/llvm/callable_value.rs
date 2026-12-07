@@ -9,31 +9,48 @@ fn ordinary_entry_type<'ctx>(
     state: &EmitState<'ctx, '_>,
     signature: &ScalarType,
 ) -> Result<(FunctionType<'ctx>, Option<BasicTypeEnum<'ctx>>), String> {
-    fn fixed_passive(ty: &ScalarType) -> bool {
+    fn fixed_passive(
+        state: &EmitState<'_, '_>,
+        ty: &ScalarType,
+        path: &mut Vec<crate::ScalarStructId>,
+    ) -> bool {
         match ty {
             ScalarType::Unit | ScalarType::Bool | ScalarType::Char
             | ScalarType::F32 | ScalarType::F64 => true,
-            ScalarType::Array { element, .. } => fixed_passive(element),
+            ScalarType::Array { element, .. } => fixed_passive(state, element, path),
+            // A tag-only enum has no physical address or result sidecar.
+            ScalarType::Enum(id) => state.layouts.enumeration(id)
+                .is_some_and(|entry| entry.layout.size == 4 && entry.layout.alignment == 4
+                    && entry.variant_types.iter().all(Vec::is_empty)),
+            ScalarType::Struct(id) if !path.contains(id) => {
+                let Ok(decl) = structure(state.structs, id.clone()) else {
+                    return false;
+                };
+                path.push(id.clone());
+                let passive = decl.fields.iter().all(|field| fixed_passive(state, &field.ty, path));
+                path.pop();
+                passive
+            }
             ty => integer_width(ty).is_some(),
         }
     }
 
-    fn ordinary_value(ty: &ScalarType) -> bool {
+    fn ordinary_value(state: &EmitState<'_, '_>, ty: &ScalarType) -> bool {
         match ty {
             // A dynamic array is by value here: its descriptor and ownership
             // are transferred by the same route as a direct authored call.
-            ScalarType::RuntimeArray { element, .. } => fixed_passive(element),
+            ScalarType::RuntimeArray { element, .. } => fixed_passive(state, element, &mut Vec::new()),
             ScalarType::Callable { parameters, outputs } =>
-                parameters.iter().all(ordinary_value)
-                    && outputs.outputs.iter().all(|output| ordinary_value(&output.ty)),
-            _ => fixed_passive(ty),
+                parameters.iter().all(|ty| ordinary_value(state, ty))
+                    && outputs.outputs.iter().all(|output| ordinary_value(state, &output.ty)),
+            _ => fixed_passive(state, ty, &mut Vec::new()),
         }
     }
     let ScalarType::Callable { parameters, outputs } = signature else {
         return Err("callable value has no authored signature".into());
     };
-    if !parameters.iter().all(ordinary_value)
-        || !outputs.outputs.iter().all(|output| ordinary_value(&output.ty))
+    if !parameters.iter().all(|ty| ordinary_value(state, ty))
+        || !outputs.outputs.iter().all(|output| ordinary_value(state, &output.ty))
     {
         return Err("callable value requires a different ownership convention".into());
     }

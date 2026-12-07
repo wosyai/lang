@@ -11571,3 +11571,61 @@ if (read_values(packet.bytes) != 12 || packet.bytes[0] != 11) {
         }
     }
 }
+
+#[test]
+fn passive_record_and_tag_values_use_the_typed_indirect_convention() {
+    let text = r#"%%start
+struct Pair { u8 first; u8 second; }
+enum Mode { idle; active; }
+Pair(u8) fill = fn(x) { { .first=3; .second=x; } };
+u8(Pair) read = fn(input) { input.second };
+Mode(Mode) echo = fn(input) { input };
+Pair(u8) fill_value = fill;
+u8(Pair) read_value = read;
+Mode(Mode) echo_value = echo;
+Pair result = fill_value(8);
+if (read_value(result) != 8 || echo_value(Mode.active) != Mode.active) {
+    core.system_panic();
+};
+%%end"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for emitted in [
+            emit_scalar_build_single_module_llvm(&build),
+            emit_scalar_build_project_llvm(&build),
+        ] {
+            let ir = emitted.expect("passive nominal values use the ordinary typed entry").to_text();
+            assert!(ir.contains("call [2 x i8] %callable_code"), "{ir}");
+            assert!(ir.contains("call i8 %callable_code"), "{ir}");
+            assert!(ir.contains("call i32 %callable_code"), "{ir}");
+        }
+    }
+}
+
+#[test]
+fn fixed_array_call_results_widen_for_indirect_runtime_formals() {
+    let text = r#"%%start
+u8[2]() make = fn { [11,12] };
+u8[2]() make_value = make;
+u8(u8[]) read = fn(items) { items[1] };
+u8(u8[]) select = read;
+if (select(make()) != 12 || select(make_value()) != 12) {
+    core.system_panic();
+};
+%%end"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for emitted in [
+            emit_scalar_build_single_module_llvm(&build),
+            emit_scalar_build_project_llvm(&build),
+        ] {
+            let ir = emitted.expect("fixed call values widen before indirect dispatch").to_text();
+            assert_eq!(ir.lines().filter(|line| line.contains("call i8 %callable_code")
+                && line.contains("{ ptr, i64 }")).count(), 2, "{ir}");
+        }
+    }
+}

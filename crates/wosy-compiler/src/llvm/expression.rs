@@ -403,6 +403,20 @@ pub(super) fn emit_contextual_runtime_array<'ctx, 'module>(
             memory::qualified_projected_place_type(state, place, project)?,
         ScalarExpression::ValueField { .. } => state.body_call_nodes
             .and_then(|nodes| nodes.checked_expression_type(expression)).cloned(),
+        ScalarExpression::Call { .. } if state.has_prepared_calls() => {
+            let single = |outputs: &crate::ScalarOutputSequence| match outputs.outputs.as_slice() {
+                [output] => Some(output.ty.clone()),
+                _ => None,
+            };
+            match state.prepared_call(expression)? {
+                Some(PreparedCall::Symbol(symbol)) => state.signatures.get(symbol.as_ref()).and_then(|ty| match ty {
+                    ScalarType::Callable { outputs, .. } => single(outputs),
+                    _ => None,
+                }),
+                Some(PreparedCall::Indirect(call)) => call.signature().and_then(|(_, outputs)| single(outputs)),
+                _ => None,
+            }
+        }
         _ => None,
     };
     let value = path.emit(context, state, expression)?;
