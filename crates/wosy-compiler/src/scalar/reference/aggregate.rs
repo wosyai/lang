@@ -6207,10 +6207,30 @@ fn ordinary_snapshot_copy<'a>(
 pub(in crate::scalar) fn ordinary_inline_row<'a>(
     ty: &ScalarType, lookup: &dyn Fn(&ScalarStructId) -> Option<&'a ScalarStruct>,
 ) -> bool {
+    ordinary_inline_row_with_fixed_scalar_leaves(ty, lookup, false)
+}
+
+// Checked recursive record projections preserve fixed scalar-array leaves.
+// The view does not itself authorize indexing or grant ownership to another holder.
+pub(in crate::scalar) fn ordinary_inline_projection_row<'a>(
+    ty: &ScalarType, lookup: &dyn Fn(&ScalarStructId) -> Option<&'a ScalarStruct>,
+) -> bool {
+    ordinary_inline_row_with_fixed_scalar_leaves(ty, lookup, true)
+}
+
+fn ordinary_inline_row_with_fixed_scalar_leaves<'a>(
+    ty: &ScalarType, lookup: &dyn Fn(&ScalarStructId) -> Option<&'a ScalarStruct>,
+    fixed_scalar_leaves: bool,
+) -> bool {
     let mut todo = vec![ty];
     let mut seen = BTreeSet::new();
     while let Some(ty) = todo.pop() {
-        if ordinary_value(ty) { continue; }
+        if ordinary_value(ty)
+            || (fixed_scalar_leaves && matches!(ty, ScalarType::Array { element, .. }
+                if ordinary_value(element)))
+        {
+            continue;
+        }
         let ScalarType::Struct(id) = ty else { return false; };
         if !seen.insert(id) { continue; }
         let Some(row) = lookup(id) else { return false; };

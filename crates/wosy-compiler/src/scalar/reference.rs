@@ -3756,7 +3756,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 }
                                 let checked_types = &self.call_sites.structure.checked_types;
                                 let row = |ty: &ScalarType| matches!(ty, ScalarType::Struct(_))
-                                    && aggregate::ordinary_inline_row(ty, &|id| self.structs.iter().find(|row| row.id == *id));
+                                    && aggregate::ordinary_inline_projection_row(ty, &|id| self.structs.iter().find(|row| row.id == *id));
                                 let Some(field_type) = checked_types.places.get(&place_ordinal) else { return false; };
                                 if self.joined_root_reborrow.is_some() {
                                     // Follow a resolved inline field from an authored
@@ -6406,7 +6406,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                     mutability: ScalarReferenceMutability::Mutable, inner,
                                 } if aggregate::ordinary_value(inner)
                                     || (matches!(inner.as_ref(), ScalarType::Struct(_))
-                                        && aggregate::ordinary_inline_row(inner, &|id| self.structs.iter().find(|row| row.id == *id))))
+                                        && aggregate::ordinary_inline_projection_row(inner, &|id| self.structs.iter().find(|row| row.id == *id))))
                                 && matches!(self.cfg.points[value.0].kind,
                                     CfgPointKind::ReborrowThrough { mode: ScalarReferenceMutability::Mutable, .. })
                                 && self.cfg.points[value.0].successors.as_slice() == [bind]

@@ -1378,8 +1378,8 @@ i32(bool) inspect = fn(choose) {
     Record second = { .panel = second_panel; .tag = 4; };
     *!Record parent = null;
     if (choose) { parent = &!first; } else { parent = &!second; };
-    *!Panel panel = &!(*parent).panel;
-    *!Coordinates group = &!(*panel).position;
+    *!Panel selected_panel = &!(*parent).panel;
+    *!Coordinates group = &!(*selected_panel).position;
     *!i32 child_left = &!(*group).values[0];
     *!i32 right = &!(*group).values[1];
     *child_left = 15;

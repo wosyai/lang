@@ -5404,7 +5404,7 @@ fn checked_inline_copy_record<'a>(
     ty: &ScalarType, lookup: &dyn Fn(&ScalarStructId) -> Option<&'a ScalarStruct>,
 ) -> bool {
     matches!(ty, ScalarType::Struct(id) if lookup(id).is_some_and(|row| row.copy_policy == CopyPolicy::Copy))
-        && super::reference::aggregate::ordinary_inline_row(ty, lookup)
+        && super::reference::aggregate::ordinary_inline_projection_row(ty, lookup)
 }
 
 fn checked_address_type(
