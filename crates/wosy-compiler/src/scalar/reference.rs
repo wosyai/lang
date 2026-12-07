@@ -429,6 +429,7 @@ enum ExpressionReadMode {
     ArrayLengthArgument,
     ExclusiveRuntimeCallArgument,
     GuardedWholeReleaseArgument,
+    GuardedNominalBorrowArgument(ByteSpan),
     GuardedNominalTransfer(ByteSpan),
     WidenedBorrowAddress(ByteSpan),
     WidenedOwningRoundtrip(ByteSpan),
@@ -2489,6 +2490,37 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     }
                     let array_length = target == ResolvedCallTarget::Core(CoreOperationId::ArrayLen);
                     let fixed_module_extent = array_length && self.module_extent_operand(argument, ordinal);
+                    // An ordinary checked scalar observer may borrow the whole
+                    // original nominal backing. The borrow still needs an
+                    // available-before-this-occurrence flow fact.
+                    let guarded_nominal_borrow = (|| {
+                        if self.independent_checked_query || !self.generic_parameters.is_empty()
+                            || calls.declared_unsafe_calls.contains(&parent_call_ordinal.0)
+                            || !matches!(&target, ResolvedCallTarget::ModuleCallable {
+                                concrete: ConcreteCallSelection::Declaration, ..
+                            })
+                        { return None; }
+                        let ScalarExpression::CheckedAddress {
+                            mutability: ScalarReferenceMutability::Shared,
+                            place: ScalarPlace::Name { span, .. },
+                            ..
+                        } = argument else { return None; };
+                        let signature = signature?;
+                        if !signature.outputs.outputs.iter().all(|output|
+                            aggregate::ordinary_value(&output.ty) || output.ty == ScalarType::Unit)
+                        { return None; }
+                        let ScalarType::CheckedReference {
+                            mutability: ScalarReferenceMutability::Shared, inner,
+                        } = signature.parameters.get(position)? else { return None; };
+                        let at = self.place_ordinal(OccurrenceParent::Expression(ordinal), OccurrenceEdge::ExpressionPlace);
+                        let PreparedPlaceRoot::Lexical(binding) = self.prepared_place_root(at, *span).ok().flatten()?
+                            else { return None; };
+                        let site = self.proof_points.fallible_allocation_bindings.as_ref()?.get(binding)?;
+                        (matches!(&site.ty, ScalarType::Struct(_)) && !site.whole_copy
+                            && inner.as_ref() == &site.ty
+                            && calls.structure.checked_types.places.get(&at) == Some(&site.ty))
+                            .then_some(binding.declaration_span)
+                    })();
                     if fixed_module_extent {
                         // This intrinsic observes metadata without making the
                         // checked address available to the program.
@@ -2499,6 +2531,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         self.expression_with_read_mode(argument, scope, ordinal, ExpressionReadMode::ArrayLengthArgument)?;
                     } else if guarded_release.is_some() {
                         self.expression_with_read_mode(argument, scope, ordinal, ExpressionReadMode::GuardedWholeReleaseArgument)?;
+                    } else if let Some(owner) = guarded_nominal_borrow {
+                        self.expression_with_read_mode(argument, scope, ordinal,
+                            ExpressionReadMode::GuardedNominalBorrowArgument(owner))?;
                     } else if let Some(owner) = widened_borrow {
                         self.expression_with_read_mode(
                             argument, scope, ordinal, ExpressionReadMode::WidenedBorrowAddress(owner),
@@ -3761,7 +3796,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 if self.proof_points.guarded_runtime_receivers.contains(binding)
                                     && matches!(self.binding_types.get(binding), Some(ScalarType::Struct(_)))));
                 if !guarded_length && !borrowed_installed_record && !matches!(read_mode, ExpressionReadMode::FallibleAliasInitializer
-                    | ExpressionReadMode::GuardedWholeReleaseArgument) {
+                    | ExpressionReadMode::GuardedWholeReleaseArgument
+                    | ExpressionReadMode::GuardedNominalBorrowArgument(_)) {
                     self.reject_fallible_address(place, place_ordinal, span)?;
                 }
                 let proof_place = self.proof_place(place, place_ordinal);
@@ -4146,6 +4182,14 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         creation_span: span,
                         parent: parent_loan.map(Box::new),
                     };
+                    if let ExpressionReadMode::GuardedNominalBorrowArgument(owner) = read_mode {
+                        if loan.origin_place.declaration_span != owner || parent_id.is_some()
+                            || !loan.origin_place.projections.is_empty()
+                            || *mutability != ScalarReferenceMutability::Shared
+                        {
+                            return Err(self.missing_context(span, ReferenceAnalysisErrorReason::MissingRequiredDereferenceOrigin));
+                        }
+                    }
                     let local_borrow_type = self.call_sites.structure.checked_types.places.get(&place_ordinal)
                         .filter(|ty| parent_id.is_none()
                             && matches!(root.place, ScalarPlace::Name { .. })
@@ -4207,6 +4251,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         scope,
                         BTreeSet::from([id]),
                     );
+                    if matches!(read_mode, ExpressionReadMode::GuardedNominalBorrowArgument(_)) {
+                        self.proof_points.fallible_present_borrows.insert(borrow);
+                    }
                     if let Some(includes_fields) = local_borrow_extent {
                         self.proof_points.local_value_borrows.push(super::control::LocalValueBorrow {
                             point: borrow,
@@ -23629,7 +23676,9 @@ fn build_function_reference_cfg(
                     || (matches!(&site.ty, ScalarType::Struct(_)) && !place.projections.is_empty()
                         && is_lexical_field_path(&place.projections)));
             let moves = &builder.proof_points.guarded_runtime_moves;
-            if !builder.proof_points.fallible_aliases.is_empty() || !moves.is_empty() {
+            if !builder.proof_points.fallible_aliases.is_empty() || !moves.is_empty()
+                || !builder.proof_points.fallible_present_borrows.is_empty()
+            {
                 let installed_records = moves.values().filter_map(|receipt|
                     (receipt.replacement.is_none() && matches!(receipt.target_ty, ScalarType::Struct(_)))
                         .then_some(&receipt.target))

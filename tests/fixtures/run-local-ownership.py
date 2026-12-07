@@ -810,6 +810,16 @@ if __name__ == "__main__":
             second.value + left.value
         """, None, pair_declaration),
     ])
+    cases.append(("present original nominal directly borrowed by a scalar observer", """
+        Cell available =? { .value = 7; };
+        if (&available == null) { 0 } else {
+            u8 observed = observe_cell(&available);
+            available.value = 12;
+            observed + available.value
+        }
+    """, (19, 19), """
+        u8(*Cell) observe_cell = fn(item) { (*item).value };
+    """))
     results = [check(cli, target, *case) for target in ("host", "wasi") for case in cases]
     retirement = (PROJECT.parents[1] / "conditional-owner-retirement.w").read_text()
     results.extend(check_source(cli, target, "shared owner retires exactly once in the selected arm", retirement)
@@ -830,6 +840,13 @@ inspect(true);
 """
     results.extend(check_source(cli, target, "whole named nominal loan needs a present edge",
                                 missing_presence, reject=True,
+                                diagnostic="fallible allocation is not known to be available")
+                   for target in ("host", "wasi"))
+    missing_argument_presence = missing_presence.replace(
+        "u8(bool) inspect", "u8(*Cell) observe_cell = fn(item) { (*item).value };\nu8(bool) inspect"
+    ).replace("    *Cell reader = &available;\n    (*reader).value", "    observe_cell(&available)")
+    results.extend(check_source(cli, target, "direct guarded nominal call loan needs a present edge",
+                                missing_argument_presence, reject=True,
                                 diagnostic="fallible allocation is not known to be available")
                    for target in ("host", "wasi"))
     print(f"{sum(results)}/{len(results)} passed")
