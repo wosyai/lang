@@ -3104,23 +3104,24 @@ fn emit_match_value<'ctx, 'module>(
             return Err("match arm payload does not match its enum layout".into());
         }
         for (((name, _), ty), offset) in arm.bindings.iter().zip(&arm.payload_types).zip(offsets) {
-            let field = memory::byte_layout_field_pointer(context, state,
-                place.ok_or("match payload needs an addressable enum")?, *offset, "match.field")?;
-            let slot = if borrowed {
-                let slot = entry_storage_alloca(context, state, ty, name).map_err(|err| format!("match payload {name}: {err}"))?;
-                state.builder.build_store(slot, field).map_err(builder_error)?;
-                slot
-            } else {
-                let slot = entry_storage_alloca(context, state, ty, name).map_err(|err| format!("match payload {name}: {err}"))?;
-                let value = memory::load_place_value(context, state, field, ty)?;
-                store_value(context, state, slot, ty, value)?;
-                if matches!(ty, ScalarType::RuntimeArray { .. }) {
-                    runtime_array::clear_inline_owners(context, state, field, ty)?;
-                    state.runtime_array_owners.insert(name.clone(), true);
-                    state.runtime_array_allocations.insert(name.clone(), false);
+            let slot = entry_storage_alloca(context, state, ty, name)
+                .map_err(|err| format!("match payload {name}: {err}"))?;
+            if let Some(place) = place {
+                let field = memory::byte_layout_field_pointer(context, state, place, *offset, "match.field")?;
+                if borrowed {
+                    state.builder.build_store(slot, field).map_err(builder_error)?;
+                } else {
+                    let value = memory::load_place_value(context, state, field, ty)?;
+                    store_value(context, state, slot, ty, value)?;
+                    if matches!(ty, ScalarType::RuntimeArray { .. }) {
+                        runtime_array::clear_inline_owners(context, state, field, ty)?;
+                        state.runtime_array_owners.insert(name.clone(), true);
+                        state.runtime_array_allocations.insert(name.clone(), false);
+                    }
                 }
-                slot
-            };
+            }
+            // A by-value tag-only enum has no payload bytes. Its zero-sized
+            // field still binds a correctly typed local place.
             state.storage.insert(name.clone(), (slot, ty.clone()));
         }
         let value = emit(state, &arm.body).map_err(|err| format!("match arm {}: {err}", arm.variant))?;

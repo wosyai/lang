@@ -735,8 +735,10 @@ pub(super) fn emit_enum_constructor<'ctx, 'module>(
     }
     let tag = context.i32_type().const_int(u64::from(resolved.tag), false);
     if shape.layout.size == 4 && shape.layout.alignment == 4 {
-        if !arguments.is_empty() {
-            return Err("enum payload requires a nonempty representation".into());
+        // A variant can contain zero-byte fields. They contribute no bits to
+        // the tag-only value, but their expressions still execute in order.
+        for (argument, payload) in arguments.iter().zip(&resolved.payload) {
+            emit(state, argument, payload)?;
         }
         return Ok(EmitValue::Basic(tag.into()));
     }

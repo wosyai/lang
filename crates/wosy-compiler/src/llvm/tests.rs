@@ -10385,6 +10385,33 @@ if (a != 3 || b != 9 || count != 9 || choose(Choice::two) != 9 || record(Choice:
 }
 
 #[test]
+fn tag_only_enum_evaluates_and_binds_zero_width_payloads() {
+    let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    let text = "%%start
+enum copy EmptyValue { none; value(u8[0]); }
+u8[0] nothing = [];
+EmptyValue tag = EmptyValue::value(nothing);
+u8 answer = match (tag) { none { 8 } value(empty) { 9 } };
+if (answer != 9) { core.system_panic(); };
+%%end";
+    let parsed = crate::parse_source(source.clone(), text.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let declarations = crate::derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        let project = crate::prepare_scalar_project(
+            vec![(declarations, vec![])], vec![source.clone()],
+            crate::ScalarPreparationInputs { target_layout },
+        ).unwrap_or_else(|error| panic!("validate the zero-width enum: {:?}", error.diagnostics));
+        let build = analyze_scalar_build(&project);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = emitted.expect("zero-width fields do not need an addressable enum").to_text();
+            assert!(llvm.contains("switch i32"));
+        }
+    }
+}
+
+#[test]
 fn moved_enum_retains_the_active_array_payload_across_calls() {
     let text = "%%start
 enum Data { empty; bytes(u8[]); }
