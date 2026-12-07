@@ -16837,6 +16837,16 @@ fn pruned_startup_independent_frame(
         || closed_independent_boolean_unit(body) || closed_conditional_scalar_unit(body)
         || closed_scoped_contextual_boolean_frame(body) || closed_scoped_contextual_integer_counter(body)
         || closed_independent_integer_graph(project, calls, root, body, &mut 0).is_some()
+        || {
+            // A finite Unit call graph can be entered without any namespace
+            // snapshot only if every transitive frame is local and storage-free.
+            let mut frames = HashSet::new();
+            body.checker_returns_unit()
+                && plan_finite_projected_history(project, calls, root, &mut frames, &mut 0, None).is_some()
+                && frames.into_iter().all(|(namespace, item)| namespace == root.0
+                    && calls.function_body(namespace, item, None)
+                        .is_some_and(|frame| frame.structure.module_storage_uses.is_empty()))
+        }
 }
 
 #[cfg(feature = "internal-checker")]

@@ -37,6 +37,19 @@ dormant = f"""
         input
     }};
 """
+unit_dormant = f"""
+    unit(i8) dormant = fn(input) {{
+        core.require(input >= 0, {report(195, "DORMANT", "leaf.json", "input")});
+    }};
+"""
+unit_relay = f"""
+    unit(i8) helper = fn(input) {{
+        core.require(input >= 0, {report(195, "HELPER")});
+    }};
+    unit(i8) dormant = fn(input) {{
+        helper(input);
+    }};
+"""
 root_prune = f"""%%start
     {dormant}
     core.narrow(false, {report(194, "FIRST-PRUNE")});
@@ -109,6 +122,8 @@ variants = (
     (root_prune, {}, [(b"DORMANT", {"leaf.json": leaf})]),
     (nested_prune, {"first.json": first}, [(b"DORMANT", {"leaf.json": leaf})]),
     (root_prune.replace(dormant, through_helper), {}, [(b"DORMANT", {"leaf.json": leaf})]),
+    (root_prune.replace(dormant, unit_dormant), {}, [(b"DORMANT", {"leaf.json": leaf})]),
+    (root_prune.replace(dormant, unit_relay), {}, [(b"HELPER", {})]),
     (pruned(symbolic_contextual_bool), {}, [
         (b"INNER-FALSE", {"inner.json": inner}), (b"OUTER-TRUE", {"outer.json": outer}),
     ]),
