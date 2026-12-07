@@ -1569,7 +1569,7 @@ mod tests {
             }
             // A symbolic categorical input gates the same proof. A refutation
             // must name the one reachable tag as well as the integer boundary.
-            let tagged = pair.replace("unit(u8,u8) check = fn(lower,upper)", "unit(Bool,u8,u8) check = fn(flag,lower,upper)")
+            let tagged = pair.replace("unit(u8,u8) check = fn(lower,upper)", "unit(bool,u8,u8) check = fn(flag,lower,upper)")
                 .replace("if (first_value <= 127", "if (flag && first_value <= 127");
             let result = run(&tagged, pass_through, increment, exact_alias, package).unwrap();
             assert!(result.active && result.directives.is_empty() && result.symbolic_diagnostic.is_none());
