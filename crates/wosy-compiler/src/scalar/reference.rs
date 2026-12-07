@@ -1312,7 +1312,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
             replacements.push(projection);
         }
         if assignment.targets.len() > replacements.len() {
-            return Err(unsupported());
+            return Err(self.missing_context(assignment.span,
+                ReferenceAnalysisErrorReason::AssignmentValueOwnershipNotImplemented));
         }
         let mut destinations = Vec::with_capacity(assignment.targets.len());
         for (position, target) in assignment.targets.iter().enumerate() {
