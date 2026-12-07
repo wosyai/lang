@@ -82,3 +82,9 @@ scope marker. A second demand on that same source/configuration and evaluator
 adds any newly confirmed queries; an identical or narrower demand does not
 rewrite the root. The retention census follows this root without treating it as
 a selected Build artifact or cached diagnostic report.
+
+The present recipe also admits a successful ordinary Parse into the same
+authored file frontier. The installed witness starts with Parse alone,
+then checks that the first default Check reuses its entry but not the unseen
+import. Subsequent Check restores both. Neither command selects a Build
+artifact or changes the existing public Parse view.

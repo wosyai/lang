@@ -1152,7 +1152,7 @@ index efddf6a..7cfe6a0 100644
          if publish_staged_source(source, store, target, &mut staged, attempt).await?.is_none() {
              return Ok(None);
 diff --git a/crates/wosy-cli/src/main.rs b/crates/wosy-cli/src/main.rs
-index 9974f86..fbf9f39 100644
+index 9974f86..c73d9c0 100644
 --- a/crates/wosy-cli/src/main.rs
 +++ b/crates/wosy-cli/src/main.rs
 @@ -24,9 +24,11 @@ use wosy_compiler::{
@@ -1267,7 +1267,7 @@ index 9974f86..fbf9f39 100644
      let source_path = project.source_path();
      let text = fs::read_to_string(&source_path)
          .map_err(|error| format!("failed to read {}: {error}", source_path.display()))?;
-@@ -236,6 +274,19 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
+@@ -236,7 +274,24 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
          relative,
          revision,
      );
@@ -1285,9 +1285,14 @@ index 9974f86..fbf9f39 100644
 +        return Ok(true);
 +    }
      let (fresh, diagnostics) = parse_source_with_snapshot(source, text, &project.comment_categories);
++    #[cfg(target_os = "linux")]
++    if diagnostics.is_empty() {
++        ordinary_incremental::retain_parse_result(&root, &fresh, &project.comment_categories)?;
++    }
      persist_cst(
          &root,
-@@ -246,13 +297,7 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
+         &fresh.result().source.revision,
+@@ -246,13 +301,7 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
          result: fresh.into_result(),
          diagnostics,
      };
@@ -1302,7 +1307,7 @@ index 9974f86..fbf9f39 100644
      render_diagnostics(
          &output.result.text,
          &output.diagnostics,
-@@ -261,6 +306,16 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
+@@ -261,6 +310,16 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
      Ok(output.diagnostics.is_empty())
  }
 
@@ -1319,7 +1324,7 @@ index 9974f86..fbf9f39 100644
  fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
      let current = env::current_dir().map_err(|error| error.to_string())?;
      let root = discover_root(&current)?;
-@@ -272,68 +327,68 @@ fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
+@@ -272,68 +331,68 @@ fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
      let target_layout = artifact_profile.target_layout().map(scalar_target_layout)?;
      let configuration_identity = project_configuration_identity(document.raw().as_bytes(), &configuration)?;
      drop(document);
@@ -1443,7 +1448,7 @@ index 9974f86..fbf9f39 100644
      Ok(())
  }
 
-@@ -365,62 +420,6 @@ fn write_llvm_partition(path: &std::path::Path, llvm: &LlvmPartition) -> Result<
+@@ -365,62 +424,6 @@ fn write_llvm_partition(path: &std::path::Path, llvm: &LlvmPartition) -> Result<
      Ok(writer.get_ref().identity.finalize().to_hex().to_string())
  }
 
@@ -1506,7 +1511,7 @@ index 9974f86..fbf9f39 100644
  fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Result<u8, String> {
      let current = env::current_dir().map_err(|error| error.to_string())?;
      let root = discover_root(&current)?;
-@@ -432,11 +431,73 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -432,11 +435,73 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
      drop(document);
      let manifest_path =
          artifact_manifest_path(&root, &target_name, profile, &target_profile.main_artifact);
@@ -1581,7 +1586,7 @@ index 9974f86..fbf9f39 100644
      let current_observations = manifest
          .source_observations
          .iter()
-@@ -482,7 +543,7 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -482,7 +547,7 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
              != serde_json::to_string(builder).map_err(|error| error.to_string())?
          || identity.runner_identity
              != serde_json::to_string(runner).map_err(|error| error.to_string())?
@@ -1590,7 +1595,7 @@ index 9974f86..fbf9f39 100644
          || identity.llvm_identity != llvm_identity()
          || identity.builder_toolchain_identity != builder.toolchain_identity
      {
-@@ -494,13 +555,7 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -494,13 +559,7 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
              manifest.executable.display()
          ));
      }
@@ -1605,7 +1610,7 @@ index 9974f86..fbf9f39 100644
  }
 
  fn source_observation_path(observation: &SourceObservation) -> std::path::PathBuf {
-@@ -528,6 +583,8 @@ mod configured_check;
+@@ -528,6 +587,8 @@ mod configured_check;
  mod main_flow_provider;
  #[cfg(feature = "internal-checker")]
  mod installed_main_flow;
@@ -1614,7 +1619,7 @@ index 9974f86..fbf9f39 100644
  #[cfg(feature = "internal-checker")]
  use configured_check::{InternalCheckEffect, InternalCheckStatus, OrderedCheckEffects};
 
-@@ -859,6 +916,29 @@ fn compile_project_with_persistence(
+@@ -859,6 +920,29 @@ fn compile_project_with_persistence(
      target_layout: ScalarTargetLayout,
      persist: Option<canonical_loader::PersistCst>,
      root_exports: Option<&BTreeMap<String, String>>,
@@ -1644,7 +1649,7 @@ index 9974f86..fbf9f39 100644
  ) -> Result<(LlvmPartition, Vec<SourceObservation>), String> {
      let CanonicalProjectInputs {
          declarations,
-@@ -866,7 +946,11 @@ fn compile_project_with_persistence(
+@@ -866,7 +950,11 @@ fn compile_project_with_persistence(
          graph,
          texts,
          ..
@@ -1657,7 +1662,7 @@ index 9974f86..fbf9f39 100644
          .map_err(|failure| failure.report("build"))?;
      #[cfg(test)]
      routing_observations::record(|counts| counts.preparations += 1);
-@@ -1186,11 +1270,21 @@ fn check_and_publish(
+@@ -1186,11 +1274,21 @@ fn check_and_publish(
      scope: ScalarCheckerScope, dependencies: bool, limit: Option<std::num::NonZeroUsize>,
      load: impl FnOnce(&std::path::Path) -> Result<Vec<configured_check::ConfiguredCheckReceipt>, configured_check::ConfiguredCheckLoadError>,
  ) -> Result<u8, String> {
@@ -1682,7 +1687,7 @@ index 9974f86..fbf9f39 100644
              LoadError::Canonical(failure) | LoadError::Dormant(failure) => failure.report_check(limit),
              LoadError::Root => "check: invalid project root".to_owned(),
              LoadError::Manifest(error) => format!("check: invalid manifest: {error}"),
-@@ -1200,11 +1294,7 @@ fn check_and_publish(
+@@ -1200,11 +1298,7 @@ fn check_and_publish(
              LoadError::Dependency(error) => format!("check: {error}"),
              LoadError::PackageSourceRoot(error) => format!("check: {error}"),
              LoadError::DormantPath => "check: invalid declared source path".to_owned(),
@@ -1695,7 +1700,7 @@ index 9974f86..fbf9f39 100644
  }
 
  #[cfg(all(test, feature = "internal-checker"))]
-@@ -1614,71 +1704,6 @@ fn entry_point_note(
+@@ -1614,71 +1708,6 @@ fn entry_point_note(
      Some(format!("{origin}: {}", entries.join(", ")))
  }
 
@@ -1767,7 +1772,7 @@ index 9974f86..fbf9f39 100644
 
  fn invoke_direct_with_arguments(
      root: &std::path::Path,
-@@ -1796,6 +1821,11 @@ mod routing_observations {
+@@ -1796,6 +1825,11 @@ mod routing_observations {
  mod tests {
      use super::*;
 
@@ -1779,7 +1784,7 @@ index 9974f86..fbf9f39 100644
      fn snapshot_test_path(name: &str) -> std::path::PathBuf {
          let current_thread = std::thread::current();
          let thread_name = current_thread.name().expect("named test thread");
-@@ -1889,6 +1919,33 @@ mod tests {
+@@ -1889,6 +1923,33 @@ mod tests {
          (project, configuration)
      }
 
@@ -1837,7 +1842,7 @@ index 17d97ab..c8a0cee 100644
              || request.root.canonicalize()? != request.root {
              return Err("invalid installed Check owner request".into());
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..15c36d8 100644
+index df9c9fd..936a281 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
 @@ -10,10 +10,20 @@ use wosy_cli::{
@@ -1963,7 +1968,42 @@ index df9c9fd..15c36d8 100644
  fn authored_policy(categories: &[String]) -> wosy_protocol::ParserPolicy {
      wosy_protocol::ParserPolicy {
          schema: wosy_protocol::NodeId(*wosy_syntax::base_cst_schema()),
-@@ -93,10 +119,10 @@ pub(super) fn select_for_parse(
+@@ -88,15 +114,45 @@ fn authored_policy(categories: &[String]) -> wosy_protocol::ParserPolicy {
+     }
+ }
+
++/// Share a successful ordinary Parse with the same authored file frontier as
++/// Check and Build. Parse never acknowledges a selected Build graph.
++pub(super) fn retain_parse_result(
++    root: &Path, fresh: &wosy_syntax::FreshParseResult, categories: &[String],
++) -> Result<(), String> {
++    if !enabled() { return Ok(()); }
++    let result = fresh.result();
++    let source = &result.source;
++    let policy = authored_policy(categories);
++    let path = wosy_project::PackageRelativePath::new(std::path::PathBuf::from(&source.path))
++        .map_err(|error| error.to_string())?;
++    let file = wosy_project::SourceIdentity::new(source.project.clone(), source.package.clone(), path);
++    // The syntax-only command may accept an import spelling which later has
++    // no canonical package path. This is not an admissible project file
++    // receipt; keep its normal Parse view, without granting it source reuse.
++    let Ok((node, delta)) = wosy_cli::source_preparation::pack_authenticated_authored_file(
++        &file, &policy, result.canonical_cst(), &result.comments,
++    ) else { return Ok(()); };
++    let custody = SourceStoreCustody::try_acquire(root).map_err(|error| error.to_string())?
++        .ok_or("incremental source store is busy")?;
++    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().map_err(|error| error.to_string())?;
++    runtime.block_on(async {
++        let store = custody.open_store().map_err(|error| error.to_string())?;
++        let retained = store.retain_fresh_authored_file_from_bound_compiler(node, &delta, &policy)
++            .await.map_err(|error| error.to_string());
++        store.close().await.map_err(|error| error.to_string())?;
++        retained
++    })
++}
++
+ pub(super) fn select_for_parse(
+     root: &Path, target: &str, source: &SourceIdentity, categories: &[String],
  ) -> Result<Option<wosy_daemon::AuthoredFile>, String> {
      if !enabled() { return Ok(None); }
      let policy = authored_policy(categories);
@@ -1978,7 +2018,7 @@ index df9c9fd..15c36d8 100644
  }
 
  pub(super) fn compile_with_selected_cst(
-@@ -104,16 +130,14 @@ pub(super) fn compile_with_selected_cst(
+@@ -104,16 +160,14 @@ pub(super) fn compile_with_selected_cst(
      layout: ScalarTargetLayout, exports: Option<&BTreeMap<String, String>>,
  ) -> Result<(LlvmPartition, Vec<SourceObservation>), String> {
      let policy = authored_policy(&project.comment_categories);
@@ -1998,7 +2038,7 @@ index df9c9fd..15c36d8 100644
              eprintln!("incremental Build reused acknowledged authored CST for {restored} files in {target}");
          }
          Ok(partition)
-@@ -382,7 +406,7 @@ fn publish_generation(
+@@ -382,7 +436,7 @@ fn publish_generation(
          return if warm && !selected_comptime { Ok(false) }
              else { Err("workspace changed before incremental build".into()) };
      }
@@ -2007,7 +2047,7 @@ index df9c9fd..15c36d8 100644
          eprintln!("incremental build reused compiler LLVM for {}", selected.acknowledged.selection().root.hex());
      }
      let verified = if selected_comptime {
-@@ -399,7 +423,7 @@ fn publish_generation(
+@@ -399,7 +453,7 @@ fn publish_generation(
      {
          return Err("workspace changed during incremental build".into());
      }
@@ -2016,7 +2056,7 @@ index df9c9fd..15c36d8 100644
          eprintln!("incremental build {} compiler LLVM after {} current comptime (LLVM {} us; evaluator tools {} us; final builder {} us)",
              if partition.reused() { "reused" } else { "compiled" },
              if partition.evaluator_reused() { "reusing" } else { "executing" }, partition.llvm_elapsed().as_micros(),
-@@ -456,9 +480,11 @@ fn selected_source(
+@@ -456,9 +510,11 @@ fn selected_source(
              store.close().await?;
              cut = observed?;
          }

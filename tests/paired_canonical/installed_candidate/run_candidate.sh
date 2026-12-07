@@ -75,3 +75,4 @@ python3 "$scripts/compose_source.py" "$recipe" "$dev3" "$dev6" "$source_dir"
 # Only the fixture commands which do perform Build acquire it.
 env -u WOSY_INCREMENTAL WOSY_TEST_ALL_ERRORS=1 \
   python3 -u "$scripts/independent_cst_witness.py" "$stage/bin/wosy"
+env -u WOSY_INCREMENTAL python3 -u "$scripts/parse_check_seed.py" "$stage/bin/wosy"
