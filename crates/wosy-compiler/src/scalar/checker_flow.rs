@@ -14886,7 +14886,7 @@ fn lexical_parallel_operand(
 impl IntegerInputs {
     fn parallel_overwrite(mut self, changes: &[Option<ParallelScalarSource>], work: &mut usize) -> Option<Self> {
         for row in &mut self.0 {
-            if row.affine.is_some() || row.entry.is_some() || row.len() != changes.len() { return None; }
+            if row.entry.is_some() || row.len() != changes.len() { return None; }
             let levels = (usize::BITS - row.equal_axes().len().leading_zeros()) as usize;
             let width = row.len();
             charge_call_work(work, 1usize.saturating_add(width.saturating_mul(5usize.saturating_add(levels))))?;
@@ -14914,7 +14914,33 @@ impl IntegerInputs {
                 }
                 cells.push(domain);
             }
+            // A copy denotes the old origin even when its original
+            // coordinate was overwritten. Rebase any surviving affine
+            // class on the first of its new representatives.
+            let affine = if let Some(class) = &row.affine {
+                let lookup = (usize::BITS - class.members.len().leading_zeros()) as usize;
+                charge_call_work(work, width.saturating_mul(lookup.saturating_add(1)))?;
+                let mut surviving = representatives.iter().enumerate().filter_map(|(old, new)| {
+                    new.filter(|_| class.contains(old)).map(|new| (new, old))
+                }).collect::<Vec<_>>();
+                let levels = (usize::BITS - surviving.len().leading_zeros()) as usize;
+                charge_call_work(work, surviving.len().saturating_mul(
+                    levels.saturating_add(lookup.saturating_mul(2)).saturating_add(8)))?;
+                surviving.sort_unstable_by_key(|&(new, _)| new);
+                match surviving.as_slice() {
+                    [(anchor, basis), members @ ..] if !members.is_empty() => {
+                        let members = members.iter().map(|&(member, old)| {
+                            Some((member, class.between(*basis, old)?))
+                        }).collect::<Option<_>>()?;
+                        Some(Rc::new(IntegerAffineAxes { anchor: *anchor, members }))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             row.cells = cells;
+            row.affine = affine;
             row.equal_axes = (!aliases.is_empty()).then(|| Rc::new(aliases));
             // The proof is attached to the pre-write local bindings only.
             row.closed_radix = None;
@@ -14922,6 +14948,35 @@ impl IntegerInputs {
         Some(self)
     }
 }
+#[cfg(all(test, feature = "internal-checker"))]
+#[test]
+fn simultaneous_overwrite_rebases_to_the_first_surviving_affine_coordinate() {
+    let range = |first: i32, last: i32| {
+        Rc::new(IntegerSet::closed_interval(first.into(), last.into()).expect("ordered bounds"))
+    };
+    let mut row = IntegerRow::new(vec![range(0, 4), range(1, 5), range(2, 6), range(90, 99)]);
+    row.affine = Some(Rc::new(IntegerAffineAxes {
+        anchor: 0,
+        members: vec![
+            (1, Rc::new(IntegerAffineTransform::unit(false, 1.into()))),
+            (2, Rc::new(IntegerAffineTransform::unit(false, 2.into()))),
+        ],
+    }));
+    let changes = [
+        Some(ParallelScalarSource::Literal(range(0, 0))),
+        Some(ParallelScalarSource::Copy(2)),
+        Some(ParallelScalarSource::Copy(1)),
+        Some(ParallelScalarSource::Copy(2)),
+    ];
+    let inputs = IntegerInputs(vec![row]).parallel_overwrite(&changes, &mut 0).expect("valid pre-state");
+    let [row] = inputs.0.as_slice() else { panic!("one exact row"); };
+    let class = row.affine.as_ref().expect("two old members survive");
+    assert_eq!(class.anchor, 1);
+    assert_eq!(class.members.as_slice(), &[(2, Rc::new(IntegerAffineTransform::unit(false, (-1).into())))]);
+    assert_eq!(row.equal_axes(), &[(3, 1)]);
+    assert_eq!(&row.cells[..], &[range(0, 0), range(2, 6), range(1, 5), range(2, 6)]);
+}
+
 
 #[cfg(feature = "internal-checker")]
 struct ProjectedScalarLocalWrite<'a> {

@@ -123,7 +123,18 @@ pruned_both = f"""%%start
         core.require(sibling == 0, {report(200,"UNREACHABLE-ASSIGNMENT-CONTINUATION")});
     }};
 %%end"""
+affine_transfer = f"""%%start
+    unit(i8) audit = fn(input) {{
+        core.narrow(input >= 0 && input <= 4, {report(190,"NO-VALID-ENTRY")});
+        i8 first = input;
+        i8 second = input + 1;
+        first, second = second, first;
+        if (first == 3) {{ core.require(second != 2, {report(196,"HIGH",("branch.json","second"))}); }};
+    }};
+%%end"""
 cases = (
+    ("affine-coordinate-swap", affine_transfer, 196, b"HIGH", b"",
+        {"branch.json": b'{"type":{"kind":"i8"},"value":2}\n'}, {}),
     ("plain-symbolic-writes", plain, 191, b"POSITIVE", b"NEGATIVE",
         {"state.json": interval(1,127)}, {"branch.json": interval(-128,0)}),
     ("correlated-symbolic-writes", positive_partial, 191, b"POSITIVE", b"NEGATIVE",
