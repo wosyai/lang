@@ -16996,6 +16996,32 @@ fn closed_startup_lexical_literal_writes(body: &FunctionCallSites) -> bool {
                         .is_some_and(|value| integer_literal_fits_type(value, ty))))
 }
 
+/// An exact reached frame can declare typed contextual scalars from
+/// existing lexical values. It cannot mutate a caller place or delegate it:
+/// the exact cursor copies the active row into the lexical declaration.
+#[cfg(feature = "internal-checker")]
+fn closed_startup_contextual_locals(body: &FunctionCallSites) -> bool {
+    use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent, PlainNameIdentity};
+    let structure = &body.structure;
+    !structure.checker_contextual_declarations.is_empty()
+        && body.assignments.is_empty() && body.arms.is_empty() && body.allocation_length_calls.is_empty()
+        && structure.checker_selected_snapshots.is_empty()
+        && !structure.checker_has_bool_contextual_declaration
+        && structure.blocks.iter().all(|block| !block.unsafe_context)
+        && body.call_occurrences.iter().all(|site| body.contextual_argument(site.ordinal).is_none())
+        && structure.checker_contextual_declarations.iter().all(|&(block, item)| {
+            let Some(OccurrenceNode::Expression(value)) = structure.edges.get(&(
+                OccurrenceParent::Block(block), OccurrenceEdge::BindingRoot { item, output: 0 },
+            )) else { return false; };
+            structure.checked_types.expressions.get(value).is_some_and(is_integer_type)
+                && (matches!(body.prepared_plain_name(*value), Some(PlainNameIdentity::Lexical(_)))
+                    || structure.checker_integer_literals.contains_key(value))
+        })
+        && structure.checker_contextual_occurrences.iter().all(|&value|
+            structure.checked_types.expressions.get(&value).is_some_and(is_integer_type)
+                && matches!(body.prepared_plain_name(value), Some(PlainNameIdentity::Lexical(_))))
+}
+
 #[cfg(feature = "internal-checker")]
 fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool {
     let scoped_context = body.structure.has_ordinary_contextual_places()
@@ -17014,7 +17040,8 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
         });
     body.checker_returns_unit() && forwarded_float_history_frame(body)
         && (body.checker_named_route_frame() || scoped_context || (actual
-            && (closed_startup_lexical_literal_writes(body) || (body.checker_closed_calling_frame()
+            && (closed_startup_lexical_literal_writes(body) || closed_startup_contextual_locals(body)
+                || (body.checker_closed_calling_frame()
                 && !body.structure.checker_ordinary_directive_calls.is_empty()))))
         && body.contextual_formal().is_none() && body.boundary.parameters.iter().all(|parameter|
             is_integer_type(&parameter.ty) || matches!(parameter.ty, ScalarType::F32 | ScalarType::F64)
@@ -17165,7 +17192,7 @@ fn retained_bare_requirement_operand(body: &FunctionCallSites, operand: Occurren
 #[cfg(feature = "internal-checker")]
 fn closed_actual_unit_history_shape(body: &FunctionCallSites, bound_scalar: bool) -> bool {
     if closed_array_extent_history(body) { return true; }
-    !body.structure.has_ordinary_contextual_places()
+    (!body.structure.has_ordinary_contextual_places() || closed_startup_contextual_locals(body))
         // The ordinary exact cursor decides branch reachability, not
         // this structural admission. It never executes a host operation.
         && closed_callable_history_shape(body, true)
