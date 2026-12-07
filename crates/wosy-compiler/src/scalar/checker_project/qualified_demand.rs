@@ -536,12 +536,12 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
         if formals.is_empty() || formals.iter().zip(&body.boundary.parameters).any(|(_, input)| !is_integer_type(&input.ty)) {
             return Ok(None);
         }
+        if !origins.iter().any(|(callee, ..)| runtime.project.modules.get(callee.0)
+            .is_some_and(|owner| owner.source.project != source.project || owner.source.package != source.package))
+        { return Ok(None); }
         let mut leaves = Vec::with_capacity(origins.len());
         for &(provider, position, origin, occurrence) in &origins {
             let owner = runtime.project.modules.get(provider.0).ok_or(ProjectCheck::MissingRoot)?;
-            if owner.source.project == source.project && owner.source.package == source.package {
-                return Ok(None);
-            }
             let Some(provider_group) = group(provider) else { return Ok(None); };
             let issuer = provider_group.qualified_issuer.as_ref().ok_or(ProjectCheck::Unsupported)?;
             let provider_body = issuer.body;

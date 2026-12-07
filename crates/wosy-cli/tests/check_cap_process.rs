@@ -7488,6 +7488,18 @@ fn independent_derived_import_arguments_keep_the_sources_of_both_derived_values(
             let result=project.run(flags);
             assert_eq!(result.status.code(),Some(1),"{:?}",result);
             assert!(String::from_utf8_lossy(&result.stderr).contains("consumer_claim"));
+            let with_local = source.replace("depmod.up(x)", "local_up(x)").replace(
+                "i16(i16,i16,i16) wrap", r#"
+                    i16(i16) local_up = fn(x) { x+1 };
+                    proof local_claim for local_up(x) -> (out)
+                        where (x <= 8) ensures (out == core.old(x) + 1) {}
+                    i16(i16,i16,i16) wrap"#);
+            fs::write(project.0.join("src/main.w"),&with_local).unwrap();
+            assert_terminal(&project.run(flags),0,b"",b"");
+            fs::write(project.0.join("src/main.w"),with_local.replace("y >= 2","y >= 1")).unwrap();
+            let result=project.run(flags);
+            assert_eq!(result.status.code(),Some(1),"{result:?}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("consumer_claim"));
             let inline = source.lines().filter(|line| !line.contains("i16 first") && !line.contains("i16 second"))
                 .collect::<Vec<_>>().join("\n")
                 .replace("depmod.choose(first,second,z)", "depmod.choose(x+1,y-1,z)");
