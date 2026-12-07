@@ -285,11 +285,11 @@ fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
         compile_project(&root, &project, &configuration, target_layout, artifact_profile.exports.as_ref())?
     };
     #[cfg(target_os = "linux")]
-    if ordinary_incremental::enabled() && ordinary_incremental::build(
-        &root, &target_name, profile, &paths, &configuration, &configuration_identity, artifact,
-        artifact_profile, &source_observations, &llvm,
-    )? {
-        return Ok(());
+    if ordinary_incremental::enabled() {
+        return ordinary_incremental::build(
+            &root, &target_name, profile, &paths, &configuration, &configuration_identity, artifact,
+            artifact_profile, &source_observations, &llvm,
+        );
     }
     fs::create_dir_all(&paths.output).map_err(|error| error.to_string())?;
     let llvm_input_identity = write_llvm_partition(&paths.partition, &llvm)?;

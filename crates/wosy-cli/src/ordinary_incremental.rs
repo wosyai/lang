@@ -143,7 +143,7 @@ pub(super) fn build(
     root: &Path, target: &str, profile: &str, ordinary_paths: &BuilderInputPaths,
     config: &ProjectConfiguration, config_identity: &str, artifact: &ArtifactConfig,
     artifact_profile: &ArtifactProfile, observations: &[SourceObservation], llvm: &LlvmPartition,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     let mut partition = Vec::new();
     llvm.write_text(&mut partition).map_err(|e| e.to_string())?;
     let pending = pending_builder_inputs(config, config_identity.into(), target, profile, artifact,
@@ -151,7 +151,10 @@ pub(super) fn build(
     let comparison = selected_source(root, target, profile, Some(&pending), false)
         .map_err(|error| format!("cannot compare the selected incremental compiler input: {error}"))?
         .ok_or("incremental Build has no acknowledged source selection")?;
-    publish_generation(root, profile, ordinary_paths, pending, Some(&partition), comparison, false, None)
+    if !publish_generation(root, profile, ordinary_paths, pending, Some(&partition), comparison, false, None)? {
+        return Err("incremental Build could not publish the newly compared compiler generation".into());
+    }
+    Ok(())
 }
 
 struct SelectedOrdinarySource {
