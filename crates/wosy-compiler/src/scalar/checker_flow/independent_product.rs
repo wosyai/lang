@@ -399,7 +399,10 @@ impl ProductComposition {
             Some(())
         };
         match call {
-            ActualCallResult::Product(product) => for p in &product.pieces {visit(&p.inputs,&p.output)?},
+            ActualCallResult::Product(product) => for p in &product.pieces {
+                if !p.cuts.is_empty(){return None;}
+                visit(&p.inputs,&p.output)?;
+            },
             ActualCallResult::PartitionedIntegerPair(pair) if pair.caller_axes == [0,1] =>
                 for p in &pair.pieces {if p.anchor!=0{return None;} visit(&p.inputs,&p.output)?;},
             ActualCallResult::PartitionedInteger(pieces) => for p in pieces {
@@ -486,6 +489,7 @@ impl ProductComposition {
         };
         match call {
             ActualCallResult::Product(product) => for p in &product.pieces {
+                if !p.cuts.is_empty(){return None;}
                 if let Some(failure) = visit(p.span, &p.inputs, &p.output)? { return Some(Some(failure)); }
             },
             ActualCallResult::PartitionedIntegerPair(pair) if pair.caller_axes == [0,1] => for p in &pair.pieces {
