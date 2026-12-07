@@ -299,6 +299,17 @@ fn map_import_argument<'arg>(
     })
 }
 
+fn imported_proof_guard(
+    guard:&CheckedIntegerGuardSlots<'_>,body:&FunctionCallSites,work:&mut usize,
+) -> Result<Option<Vec<IntegerSet>>,ProjectCheck> {
+    if guard.always_rejects {return Ok(None);}
+    if body.boundary.parameters.is_empty() && guard.arity==0 && guard.comparisons.is_empty()
+        && guard.domains.is_empty() && guard.boolean.iter().all(Option::is_none) {
+        return Ok(Some(Vec::new()));
+    }
+    guard.integer_rectangle(body,work).map(Some).ok_or(ProjectCheck::Unsupported)
+}
+
 /// Capture and qualify the exact return of one closed imported activation.
 /// Keeping this separate from contract scheduling lets multiple client paths
 /// rely on the same checked evaluator rather than duplicating its semantics.
@@ -329,12 +340,21 @@ fn capture_imported_rectangle<'a>(
         }
         [_,_,_,..] => (ExactCallCursor::independent_product(body,supplied,result)
             .ok_or(ProjectCheck::Unsupported)?,None),
-        [] => return Err(ProjectCheck::Unsupported),
+        [] => (ExactCallCursor::new(body,&[],result).ok_or(ProjectCheck::Unsupported)?,None),
     };
     let mut isolated=OrderedFailures::default();
     let (actual,active,dependencies)=run_named_partition_cursor::<true>(
         provider,body,source,cursor,&mut isolated,runtime,true,pair.is_some(),false,
     )?;
+    if supplied.is_empty() {
+        if active || !dependencies.is_empty() || !isolated.records.is_empty() {return Err(ProjectCheck::Unsupported);}
+        let ActualCallResult::Integer(value)=actual else{return Err(ProjectCheck::Unsupported);};
+        let root=body.structure.blocks.get(body.structure.root.0).ok_or(ProjectCheck::Unsupported)?;
+        let Some(BlockItem{kind:BlockItemKind::FinalOutput(last),..})=root.items.last() else {
+            return Err(ProjectCheck::Unsupported);
+        };
+        return Ok(ActualCallResult::Product(super::super::checker_flow::ProductReceipt::nullary(value,last.span)));
+    }
     let complete=if let ActualCallResult::Product(receipt)=&actual {
         receipt.covers(supplied,work)
     } else if let Some(pair)=pair {
@@ -572,7 +592,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                 if let Some(group)=target_group(completed.target) {
                     let MainFlowProofCases::Bare{first,rest}=&group.cases else{return Err(ProjectCheck::Unsupported);};
                     for claim in std::iter::once(first).chain(rest) {
-                        let guard=claim.guard.integer_rectangle(completed.body,&mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
+                        let Some(guard)=imported_proof_guard(&claim.guard,completed.body,&mut self.qualified.work)? else{continue;};
                         let goal=match claim.bound {
                             MainFlowProofBound::Literal(v)=>PartitionedProofGoal::Literal(claim.relation()?,v),
                             MainFlowProofBound::Entry(slot)=>PartitionedProofGoal::EntryAffineComparison {slot,transform:&identity,relation:claim.relation()?},
@@ -631,7 +651,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
             if let Some(group)=group {
                 let MainFlowProofCases::Bare{first,rest}=&group.cases else{return Err(ProjectCheck::Unsupported);};
                 for claim in std::iter::once(first).chain(rest) {
-                    let guard=claim.guard.integer_rectangle(callee_body,&mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
+                    let Some(guard)=imported_proof_guard(&claim.guard,callee_body,&mut self.qualified.work)? else{continue;};
                     let goal=match claim.bound {
                         MainFlowProofBound::Literal(v)=>PartitionedProofGoal::Literal(claim.relation()?,v),
                         MainFlowProofBound::Entry(slot)=>PartitionedProofGoal::EntryAffineComparison {slot,transform:&identity,relation:claim.relation()?},
@@ -836,7 +856,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                 )?;
 
                 for claim in provider_cases.into_iter().flat_map(|(first,rest)|std::iter::once(first).chain(rest)) {
-                    let mut domain = claim.guard.integer_rectangle(provider_body, &mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
+                    let Some(mut domain)=imported_proof_guard(&claim.guard,provider_body,&mut self.qualified.work)? else{continue;};
                     if domain.len() != supplied.len() { return Err(ProjectCheck::Unsupported); }
                     for (restricted, passed) in domain.iter_mut().zip(&supplied) {
                         match restricted.intersection(passed) {

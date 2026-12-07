@@ -33,6 +33,11 @@ impl ProductPiece {
     }
 }
 impl ProductReceipt {
+    pub(in super::super) fn nullary(value:BigInt,span:super::super::ByteSpan) -> Self {
+        Self {entry:Vec::new(),pieces:vec![ProductPiece{inputs:Vec::new(),cuts:Vec::new(),span,
+            output:IntegerPairPartitionOutput::Singleton(Rc::new(IntegerSet::singleton(&value)))}]}
+    }
+
     pub(super) fn capture(returned: &[IntegerReturningPath<'_>], computed: &mut Vec<(usize,ComputedIntegerReturn)>,
         entry: Vec<Rc<IntegerSet>>, work: &mut usize) -> Option<Self> {
         let width = entry.len();
