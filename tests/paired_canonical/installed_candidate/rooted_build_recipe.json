@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "1cdb997c5ebfa74049b260376d039bcf9c38bc61",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "db75d62f2a0dbfe88d2a766a3608ad7e492f65548a8a5dc855dfdd18264faea7",
+  "patch_sha256": "1d084066b75e052f2bd1c63343887a2ac4cdf26ed971d587449fdd1d8aaeabfe",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -206,7 +206,7 @@
       "path": "crates/wosy-cli/src/artifact_reuse/signer.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "5c0bf4b903d91d58e9274647cfd412ba21b404a87148e85f5e24f1cea3529a7f"
+      "sha256": "45588bfae8e81c3bb77066a227d986862425c6c23fcd27ccb33318c53eae56ea"
     },
     {
       "path": "crates/wosy-cli/src/artifact_reuse.rs",
@@ -482,7 +482,7 @@
       "path": "crates/wosy-cli/src/source_preparation.rs",
       "base": "dev6",
       "base_sha256": "87dc0f04b9d4f30efe4966dcb861997e39118cf59ea91985cae5b7066abd1026",
-      "sha256": "6b05e8850eeb90aed20b0f4cca3acb9e2807f5e748f26bd8dd78d5e4cecf6888"
+      "sha256": "f116272068cc8b88b4319f153ea35886402aac41ed0bf2308232d6667bcce531"
     },
     {
       "path": "crates/wosy-cli/src/source_recovery.rs",
@@ -1652,7 +1652,7 @@
       "path": "crates/wosy-daemon/src/project_declarations.rs",
       "base": "dev6",
       "base_sha256": "6efb072e4455f3dc477699870298e0cb08d11b5af1aee3a31b780fd65423d8ee",
-      "sha256": "ea16fc7395b4bbbf83ccd6127493f0cf25fb61a452bb094e3d23fe8fa371f8e5"
+      "sha256": "a21c3e9dc659246af1dd351c6eaeb599c29c9b23c2b54db8611ae81ecbf4b284"
     },
     {
       "path": "crates/wosy-daemon/src/retention_plan.rs",
@@ -1670,7 +1670,7 @@
       "path": "crates/wosy-daemon/src/rooted_llvm.rs",
       "base": "dev6",
       "base_sha256": "9f3d81d4fe7c15a2e9af4ac45e25fb42708e127088f3897243e06ae5353282b0",
-      "sha256": "7344ff36134721b8395ce0cd2bf7898f7f97f9efc6ddc6e698556936732de14e"
+      "sha256": "6a0fbad88e2b5ad92e642d95ef34376ec60e2403b7e13b380f3cebe7e5c5db81"
     },
     {
       "path": "crates/wosy-daemon/src/rooted_llvm_receipts.rs",
@@ -1910,7 +1910,7 @@
       "path": "crates/wosy-protocol/src/lib.rs",
       "base": "dev6",
       "base_sha256": "526a41797e46223d8c7a0eb31f85573492b667873b386a41a3b4d8fd0e0388ae",
-      "sha256": "659fa1bfe8bf17aec8041b1b2c77a63b188965baf804667d82641e52770be59a"
+      "sha256": "f19e458bf41ec31e28b0c522cb74e68c109c20f52457244b37795ff35b31e5ed"
     },
     {
       "path": "crates/wosy-protocol/src/main_flow_check.rs",
