@@ -4826,10 +4826,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..4eba2d9
+index 0000000..4be8ebe
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1541 @@
+@@ -0,0 +1,1557 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -5801,6 +5801,7 @@ index 0000000..4eba2d9
 +                    .await.unwrap().expect("completed named graph must expose persisted descriptors");
 +                assert_eq!(headers.root, selected.root);
 +                assert_eq!(headers.variants.len(), 2);
++                assert!(headers.missing.is_empty());
 +                let selected_variant = &headers.variants["secondary"];
 +                let prior = &cold_named.variants()["secondary"];
 +                assert_eq!((selected_variant.digest, selected_variant.bytes),
@@ -5982,6 +5983,21 @@ index 0000000..4eba2d9
 +                );
 +                fs::write(root.join("wosy.toml"), &export_change).unwrap();
 +                let selected = publish_build_source(&root, &annotation, &mut state, &reopened);
++                runtime.block_on(async {
++                    use wosy_daemon::{BaseCstAdmissionLimits, BuildSourceOpening};
++                    let limits = BaseCstAdmissionLimits {
++                        records: 100_000, record_bytes: 16 << 20, graph_edges: 100_000,
++                        expanded_record_bytes: 16 << 20, cst_occurrences: 100_000,
++                        cst_depth: 1024, authored_bytes: 1 << 20,
++                    };
++                    let active = worker.open_recoverable_build_diagnostics(selected.clone(), None, limits, timeout)
++                        .await.unwrap();
++                    let BuildSourceOpening::Opened { session, .. } = active else { panic!("fixture lost authored root"); };
++                    let headers = session.inspect_retained_declared_artifacts("dev".into(), limits, 16 << 20)
++                        .await.unwrap().expect("the unaffected main descriptor remains retained");
++                    assert_eq!(headers.variants.keys().map(String::as_str).collect::<Vec<_>>(), ["main"]);
++                    assert_eq!(headers.missing, ["secondary"]);
++                });
 +                let after = named_artifacts(&root, selected.root, 16 << 20, &worker).unwrap();
 +                assert_eq!(after.variants()["main"], restored.variants()["main"]);
 +                assert_ne!(after.variants()["secondary"].variant.selected_codegen,
@@ -8692,10 +8708,10 @@ index 0000000..0c55802
 +}
 diff --git a/crates/wosy-cli/src/retained_build_exchange.rs b/crates/wosy-cli/src/retained_build_exchange.rs
 new file mode 100644
-index 0000000..6070602
+index 0000000..730ea2a
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_build_exchange.rs
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,270 @@
 +//! Drive the existing rooted Build protocols on the one daemon graph.
 +//! This transport never calls an external builder or publishes a client file.
 +use std::{path::Path, time::{Duration, Instant}};
@@ -8804,7 +8820,7 @@ index 0000000..6070602
 +    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
 +) -> Result<()> {
 +    use super::declared_artifact_delivery::{self as delivery, Header, Variant};
-+    use wosy_daemon::{BuildSourceOpening, RootedDeclaredArtifacts, RootedNamedArtifactProjection};
++    use wosy_daemon::{BuildSourceOpening, RootedDeclaredArtifacts};
 +    if profile.is_empty() { return Err("artifact roster has no selected profile".into()); }
 +    let max_bytes = activating.artifact_byte_budget
 +        .ok_or("artifact roster is missing its declared output budget")?;
@@ -8823,26 +8839,46 @@ index 0000000..6070602
 +            profile.into(), limits, max_bytes,
 +        ).await? {
 +            let mut inspected = retained.variants;
++            let mut remaining = max_bytes;
++            let mut index = std::collections::BTreeMap::new();
++            let mut fresh = std::collections::BTreeMap::new();
++            for (key, artifact) in &inspected {
++                let source = artifact.source_input;
++                remaining = remaining.checked_sub(artifact.bytes).ok_or("retained roster exceeds the LLVM budget")?;
++                index.insert(key.clone(), Variant {
++                    artifact: artifact.artifact_identity.clone(), output: artifact.output.clone(),
++                    package_sources: source.package_sources, dependency_routes: source.dependency_routes,
++                    locked_inputs_and_patches: source.locked_inputs_and_patches,
++                    selected_codegen: source.selected_codegen, compiler_image: artifact.compiler_image,
++                    retained_partition: Some(artifact.retained_partition), comptime_absent: true,
++                    llvm_digest: artifact.digest, llvm_length: artifact.bytes,
++                });
++            }
++            for key in retained.missing {
++                let projection = session.project_named_root_artifact(
++                    retained.profile.clone(), key.clone(), limits, remaining,
++                ).await?;
++                let (descriptor, body) = describe_emission(
++                    projection, &key, retained.root, &retained.profile,
++                )?;
++                remaining = remaining.checked_sub(body.len()).ok_or("declared roster exceeds the LLVM budget")?;
++                index.insert(key.clone(), descriptor);
++                fresh.insert(key, body);
++            }
 +            let header = Header {
 +                root: retained.root, profile: retained.profile, sequence: activating.operation_sequence,
-+                replay_required: false,
-+                variants: inspected.iter().map(|(key, artifact)| {
-+                    let source = artifact.source_input;
-+                    (key.clone(), Variant {
-+                        artifact: artifact.artifact_identity.clone(), output: artifact.output.clone(),
-+                        package_sources: source.package_sources, dependency_routes: source.dependency_routes,
-+                        locked_inputs_and_patches: source.locked_inputs_and_patches,
-+                        selected_codegen: source.selected_codegen, compiler_image: artifact.compiler_image,
-+                        retained_partition: Some(artifact.retained_partition), comptime_absent: true,
-+                        llvm_digest: artifact.digest, llvm_length: artifact.bytes,
-+                    })
-+                }).collect(),
++                replay_required: false, variants: index.into_iter().collect(),
 +            };
 +            return delivery::send_with_body_loader(stream, &header, |keys| async move {
 +                let mut bodies = std::collections::BTreeMap::new();
 +                for key in keys {
-+                    let selected = inspected.remove(&key).ok_or("retained artifact was not inspected")?;
-+                    let body = session.load_inspected_declared_artifact(selected).await?;
++                    let body = match fresh.remove(&key) {
++                        Some(body) => body,
++                        None => {
++                            let selected = inspected.remove(&key).ok_or("retained artifact was not inspected")?;
++                            session.load_inspected_declared_artifact(selected).await?
++                        }
++                    };
 +                    bodies.insert(key, body);
 +                }
 +                Ok(bodies)
@@ -8854,27 +8890,9 @@ index 0000000..6070602
 +        let mut index = Vec::with_capacity(variants.len());
 +        let mut bodies = std::collections::BTreeMap::new();
 +        for (key, projected) in variants {
-+            let artifact = match projected {
-+                RootedNamedArtifactProjection::Emitted(artifact) => artifact,
-+                RootedNamedArtifactProjection::Unsupported(reason) =>
-+                    return Err(format!("artifact {key} could not be selected: {reason:?}").into()),
-+                RootedNamedArtifactProjection::Rejected(reason) =>
-+                    return Err(format!("artifact {key} was rejected: {reason:?}").into()),
-+            };
-+            let source = artifact.source_input();
-+            if artifact.manifest_key != key || artifact.partition.source_root != root
-+                || artifact.partition.profile != profile
-+            { return Err("selected artifact belongs to a different build activation".into()); }
-+            let retained_partition = artifact.retained_partition;
-+            let partition = artifact.partition;
-+            index.push((key.clone(), Variant {
-+                artifact: artifact.artifact_identity, output: artifact.output,
-+                package_sources: source.package_sources, dependency_routes: source.dependency_routes,
-+                locked_inputs_and_patches: source.locked_inputs_and_patches, selected_codegen: source.selected_codegen,
-+                compiler_image: partition.compiler_image, retained_partition, comptime_absent: partition.comptime_absent,
-+                llvm_digest: partition.digest, llvm_length: partition.bytes.len(),
-+            }));
-+            bodies.insert(key, partition.bytes);
++            let (variant, body) = describe_emission(projected, &key, root, &profile)?;
++            index.push((key.clone(), variant));
++            bodies.insert(key, body);
 +        }
 +        delivery::send_with_body_demand(stream, &Header { root, profile, sequence: activating.operation_sequence,
 +            replay_required: false, variants: index }, bodies).await
@@ -8884,6 +8902,29 @@ index 0000000..6070602
 +/// Service-side admission of one sparse source generation. The daemon
 +/// resolves and validates its immutable predecessor; SQLite selection and
 +/// publication remain the client's responsibility.
++fn describe_emission(
++    projected: wosy_daemon::RootedNamedArtifactProjection, key: &str, root: NodeId, profile: &str,
++) -> Result<(super::declared_artifact_delivery::Variant, Vec<u8>)> {
++    use wosy_daemon::RootedNamedArtifactProjection as Projection;
++    let artifact = match projected {
++        Projection::Emitted(artifact) => artifact,
++        Projection::Unsupported(reason) => return Err(format!("artifact {key} could not be selected: {reason:?}").into()),
++        Projection::Rejected(reason) => return Err(format!("artifact {key} was rejected: {reason:?}").into()),
++    };
++    let source = artifact.source_input();
++    if artifact.manifest_key != key || artifact.partition.source_root != root || artifact.partition.profile != profile {
++        return Err("selected artifact belongs to a different build activation".into());
++    }
++    let partition = artifact.partition;
++    Ok((super::declared_artifact_delivery::Variant {
++        artifact: artifact.artifact_identity, output: artifact.output, package_sources: source.package_sources,
++        dependency_routes: source.dependency_routes, locked_inputs_and_patches: source.locked_inputs_and_patches,
++        selected_codegen: source.selected_codegen, compiler_image: partition.compiler_image,
++        retained_partition: artifact.retained_partition, comptime_absent: partition.comptime_absent,
++        llvm_digest: partition.digest, llvm_length: partition.bytes.len(),
++    }, partition.bytes))
++}
++
 +pub(super) async fn prepare_base_delta(
 +    root: &Path, target: &str, activating: SelectedBuildOwner, limits: BaseCstAdmissionLimits,
 +    storage: &SourceStorageWorker, stream: impl AsyncRead + AsyncWrite + Unpin,
@@ -16275,7 +16316,7 @@ index 5c3b482..e9ff5cd 100644
              image, PROTECTED, limit, &mut marks)?;
          walk(&mut reader, candidates.iter().map(|&root| (root, WalkOrigin::Published)),
 diff --git a/crates/wosy-daemon/src/rooted_llvm.rs b/crates/wosy-daemon/src/rooted_llvm.rs
-index 2f4e297..b9de22a 100644
+index 2f4e297..90b0ece 100644
 --- a/crates/wosy-daemon/src/rooted_llvm.rs
 +++ b/crates/wosy-daemon/src/rooted_llvm.rs
 @@ -9,7 +9,7 @@ use super::{
@@ -16323,7 +16364,7 @@ index 2f4e297..b9de22a 100644
  /// One explicit declared root artifact variant. These are LLVM bytes,
  /// not evidence of a completed external builder or sufficient cache key.
  #[derive(Debug)]
-@@ -89,6 +102,30 @@ pub struct RootedNamedArtifact {
+@@ -89,6 +102,33 @@ pub struct RootedNamedArtifact {
      pub output: String,
      pub partition: RootedLlvmPartition,
      source_input: NamedArtifactSourceInput,
@@ -16351,10 +16392,13 @@ index 2f4e297..b9de22a 100644
 +    pub root: NodeId,
 +    pub profile: String,
 +    pub variants: BTreeMap<String, RetainedDeclaredArtifact>,
++    /// Known selected variant names whose trusted descriptors could not be
++    /// restored. The installed owner derives just these partitions.
++    pub missing: Vec<String>,
  }
 
  /// Authority observed inside the same source lease and compiler plan as
-@@ -100,6 +137,7 @@ pub struct NamedArtifactSourceInput {
+@@ -100,6 +140,7 @@ pub struct NamedArtifactSourceInput {
      pub dependency_routes: NodeId,
      pub locked_inputs_and_patches: NodeId,
      pub selected_codegen: NodeId,
@@ -16362,7 +16406,7 @@ index 2f4e297..b9de22a 100644
  }
 
  impl RootedNamedArtifact {
-@@ -130,6 +168,9 @@ pub struct RootedLlvmPartition {
+@@ -130,6 +171,9 @@ pub struct RootedLlvmPartition {
      pub grammar_verified_files: usize,
      pub grammar_reparsed_files: usize,
      pub grammar_verification: Duration,
@@ -16372,7 +16416,7 @@ index 2f4e297..b9de22a 100644
  }
 
  #[derive(Clone, Copy, PartialEq, Eq)]
-@@ -145,19 +186,49 @@ struct ProjectionEvidence {
+@@ -145,19 +189,49 @@ struct ProjectionEvidence {
  }
 
 
@@ -16424,7 +16468,7 @@ index 2f4e297..b9de22a 100644
          ))?;
          serde_json::to_writer(&mut routes, &(
              &metadata.source.package, &metadata.source.path, metadata.imports.len(), module.imports.len(),
-@@ -170,18 +241,19 @@ fn named_artifact_source_input(
+@@ -170,18 +244,19 @@ fn named_artifact_source_input(
              routes.update(&(ordinal.0 as u64).to_le_bytes());
          }
      }
@@ -16453,7 +16497,7 @@ index 2f4e297..b9de22a 100644
      })
  }
 
-@@ -205,6 +277,8 @@ pub(super) struct ScalarPlan {
+@@ -205,6 +280,8 @@ pub(super) struct ScalarPlan {
      order: RootedOrder,
      receipt_key: Option<ExecutableLlvmKey>,
      stable_symbols: bool,
@@ -16462,7 +16506,7 @@ index 2f4e297..b9de22a 100644
  }
 
  pub(super) struct ScalarObservation<T> {
-@@ -216,6 +290,7 @@ pub(super) struct ScalarObservation<T> {
+@@ -216,6 +293,7 @@ pub(super) struct ScalarObservation<T> {
      module_count: usize,
      grammar_reparsed_files: usize,
      grammar_verification: Duration,
@@ -16470,7 +16514,7 @@ index 2f4e297..b9de22a 100644
  }
 
  pub(super) enum ScalarOutcome<T> {
-@@ -360,6 +435,64 @@ impl SourceStore {
+@@ -360,6 +438,64 @@ impl SourceStore {
          Ok((answer, builder))
      }
 
@@ -16535,7 +16579,7 @@ index 2f4e297..b9de22a 100644
      fn finish_ll(
          &self, lease: &SourceLease, result: &RootedLlvmProjection, evidence: ProjectionEvidence,
      ) -> Result<Option<Arc<ExecutableLlvmReceipt>>> {
-@@ -395,6 +528,107 @@ impl SourceStore {
+@@ -395,6 +531,112 @@ impl SourceStore {
          Ok(admitted.and_then(|(receipt, retired)| { drop(retired); receipt }))
      }
 
@@ -16590,9 +16634,8 @@ index 2f4e297..b9de22a 100644
 +        }))
 +    }
 +
-+    /// The complete hot roster can be presented as immutable descriptors
-+    /// without loading bodies. A miss uses the ordinary authoritative
-+    /// projection, which derives only the genuinely missing partition.
++    /// Return restored immutable descriptors and the rest of the exact
++    /// selected roster without loading the retained bodies.
 +    pub(super) fn inspect_declared_ll_for_lease(
 +        &self, lease: &SourceLease, profile: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
 +    ) -> Result<Option<RetainedDeclaredRoster>> {
@@ -16604,14 +16647,20 @@ index 2f4e297..b9de22a 100644
 +        let Some(names) = config.artifact_variants.get(&profile) else { return Ok(None); };
 +        let mut remaining = output_bytes;
 +        let mut variants = BTreeMap::new();
++        let mut missing = Vec::new();
 +        for name in names.keys() {
-+            let ScalarPlanning::Ready(plan) = self.plan_scalar_variant(
-+                &tx, root, profile.clone(), Some(name), limits, RootedLlvmIdentity::Executable,
-+                ExecutableReceiptPolicy::Derivation,
-+            )? else { return Ok(None); };
-+            let Some(cut) = Self::named_dependency_cut(&tx, root, plan.receipt_key)? else { return Ok(None); };
-+            let Some(meta) = cut.inspect(&tx, remaining)? else { return Ok(None); };
-+            if !meta.comptime_absent { return Ok(None); }
++            let Some((plan, cut, meta)) = (|| -> Result<_> {
++                let ScalarPlanning::Ready(plan) = self.plan_scalar_variant(
++                    &tx, root, profile.clone(), Some(name), limits, RootedLlvmIdentity::Executable,
++                    ExecutableReceiptPolicy::Derivation,
++                )? else { return Ok(None); };
++                let Some(cut) = Self::named_dependency_cut(&tx, root, plan.receipt_key)? else { return Ok(None); };
++                let Some(meta) = cut.inspect(&tx, remaining)? else { return Ok(None); };
++                Ok(meta.comptime_absent.then_some((plan, cut, meta)))
++            })()? else {
++                missing.push(name.clone());
++                continue;
++            };
 +            remaining = remaining.checked_sub(meta.bytes).ok_or_else(partition_budget_error)?;
 +            let (key, artifact_identity, source_input) = plan.named_artifact.ok_or("named receipt has no compiler variant")?;
 +            if name != &key { return Err("named receipt differs from the selected compiler variant".into()); }
@@ -16620,7 +16669,7 @@ index 2f4e297..b9de22a 100644
 +                bytes: meta.bytes, cut, owner });
 +        }
 +        if variants.is_empty() { return Ok(None); }
-+        lease.finish_current(|| RetainedDeclaredRoster { root, profile, variants })
++        lease.finish_current(|| RetainedDeclaredRoster { root, profile, variants, missing })
 +            .map(Some).ok_or_else(|| BuildRequestRejection::Expired.into())
 +    }
 +
@@ -16643,7 +16692,7 @@ index 2f4e297..b9de22a 100644
      pub(super) fn project_named_ll_for_lease(
          &self, lease: &SourceLease, profile: String, requested: String,
          limits: BaseCstAdmissionLimits, output_bytes: usize,
-@@ -402,8 +636,8 @@ impl SourceStore {
+@@ -402,8 +644,8 @@ impl SourceStore {
          use RootedNamedArtifactProjection as Projection;
          let (tx, _read) = self.begin_leased_source(lease.grant(), Mode::ReadOnly)?
              .ok_or(BuildRequestRejection::Expired)?;
@@ -16654,7 +16703,7 @@ index 2f4e297..b9de22a 100644
              &tx, lease.grant().root, profile, Some(&requested), limits, version,
              ExecutableReceiptPolicy::Derivation,
          )? {
-@@ -413,15 +647,27 @@ impl SourceStore {
+@@ -413,15 +655,27 @@ impl SourceStore {
                  return Ok(Projection::Unsupported(reason));
              }
          };
@@ -16685,7 +16734,7 @@ index 2f4e297..b9de22a 100644
              RootedLlvmProjection::Unsupported(reason) => Projection::Unsupported(reason),
              RootedLlvmProjection::Rejected(reason) => Projection::Rejected(reason),
          })
-@@ -499,7 +745,7 @@ impl SourceStore {
+@@ -499,7 +753,7 @@ impl SourceStore {
          let receipt_key = if receipts != ExecutableReceiptPolicy::Derivation {
              None
          } else if let Some((_, _, source)) = &named_artifact {
@@ -16694,7 +16743,7 @@ index 2f4e297..b9de22a 100644
          } else if identity == RootedLlvmIdentity::Executable {
              Some(ExecutableLlvmKey::new(image, config_id, executable, dependencies, &profile, &order))
          } else {
-@@ -508,7 +754,7 @@ impl SourceStore {
+@@ -508,7 +762,7 @@ impl SourceStore {
          let layout = ScalarTargetLayout { pointer_size: layout.pointer_size, pointer_alignment: layout.pointer_alignment };
          Ok(ScalarPlanning::Ready(ScalarPlan {
              named_artifact, root, profile, exports: artifact.exports, backend: artifact.backend, output: artifact.output, layout,
@@ -16703,7 +16752,7 @@ index 2f4e297..b9de22a 100644
          }))
      }
 
-@@ -519,7 +765,9 @@ impl SourceStore {
+@@ -519,7 +773,9 @@ impl SourceStore {
          use RootedLlvmProjection as Projection;
          let exports = plan.exports.take();
          let identity = plan.identity;
@@ -16714,7 +16763,7 @@ index 2f4e297..b9de22a 100644
              else { RootedLlvmOrigin::LiveExecutableReceipt };
          let receipt_key = plan.receipt_key;
          let ordinary = self.observe_planned_scalar(tx, plan, limits,
-@@ -532,12 +780,16 @@ impl SourceStore {
+@@ -532,12 +788,16 @@ impl SourceStore {
                          Ok(partition) => partition,
                          Err(error) => return Ok(Err(error)),
                      };
@@ -16732,7 +16781,7 @@ index 2f4e297..b9de22a 100644
          });
          match ordinary.outcome {
              ScalarOutcome::Unsupported(reason) => Ok(Projection::Unsupported(reason)),
-@@ -566,13 +818,15 @@ impl SourceStore {
+@@ -566,13 +826,15 @@ impl SourceStore {
          use RootedLlvmRejection as Rejection;
          use RootedLlvmUnsupported as Unsupported;
 
@@ -16750,7 +16799,7 @@ index 2f4e297..b9de22a 100644
          });
          let cache_hit = llvm_memo.as_ref().is_some_and(|(receipt, _)| receipt.is_some());
          let compile_modules = if !cache_hit { module_count } else { 0 };
-@@ -586,7 +840,7 @@ impl SourceStore {
+@@ -586,7 +848,7 @@ impl SourceStore {
              if module.file.metadata.source.path.as_path().to_str().is_none_or(|path| path.contains('\\')) {
                  // Legacy ordinary Build rewrites the display path. This is
                  // not the same identity as the rooted native path.
@@ -16759,7 +16808,7 @@ index 2f4e297..b9de22a 100644
              }
              if !cache_hit {
                  let (owner, authored) = identity.owner(file_source(&module.file)?, module.file.executable, stable_symbols);
-@@ -600,7 +854,12 @@ impl SourceStore {
+@@ -600,7 +862,12 @@ impl SourceStore {
          let mut authored_sources = HashMap::new();
          let mut original_owners = original_owners.into_iter();
          for (ordinal, module) in order.modules.into_iter().enumerate() {
@@ -16773,7 +16822,7 @@ index 2f4e297..b9de22a 100644
              let trees = match (cache_hit, grammar_known) {
                  (true, true) => FileTree::None,
                  (true, false) => FileTree::Authored,
-@@ -615,10 +874,14 @@ impl SourceStore {
+@@ -615,10 +882,14 @@ impl SourceStore {
              if !grammar_known {
                  let verification = Instant::now();
                  let Some(present) = verified_authored_comptime(&module.file, &parser.categories, &checked)? else {
@@ -16789,7 +16838,7 @@ index 2f4e297..b9de22a 100644
                  if let Some((_, grammar)) = llvm_memo.as_mut() { grammar.verified(&module.file, present); }
              }
              if cache_hit { continue; }
-@@ -663,7 +926,7 @@ impl SourceStore {
+@@ -663,7 +934,7 @@ impl SourceStore {
              };
              input.push((declarations, bindings));
          }
@@ -16798,7 +16847,7 @@ index 2f4e297..b9de22a 100644
          if cache_hit {
              // This branch never prepares compiler state and is available
              // only to LLVM projection, not to historical diagnostics.
-@@ -722,6 +985,26 @@ mod tests {
+@@ -722,6 +993,26 @@ mod tests {
      use std::task::Poll;
      use wosy_protocol::BuildSourceSelection;
 
