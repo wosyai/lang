@@ -1375,6 +1375,7 @@ fn assignment_type_in_module(
                 diagnostics,
                 overloads,
                 inference,
+                capture_result,
             )
         })
         .collect::<Vec<_>>();
@@ -1495,6 +1496,7 @@ fn assignment_target_type_in_module(
     diagnostics: &mut Vec<super::Diagnostic>,
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
+    capture_result: bool,
 ) -> Option<ScalarType> {
     if let Some(receiver) = &target.receiver {
         if let Some(namespace) = module
@@ -1566,6 +1568,7 @@ fn assignment_target_type_in_module(
             diagnostics,
             overloads,
             inference,
+            capture_result,
         )),
     }
 }
@@ -5686,6 +5689,7 @@ fn writable_place_type(
     diagnostics: &mut Vec<super::Diagnostic>,
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
+    capture_result: bool,
 ) -> ScalarType {
     if writable_place_contains_raw_dereference(
         place,
@@ -5712,7 +5716,11 @@ fn writable_place_type(
         diagnostics.push(diagnostic(
             program,
             "B0003",
-            "assignment place requires a scalar leaf type",
+            if capture_result && is_writable_array_element(place) {
+                "array elements cannot be moved individually"
+            } else {
+                "assignment place requires a scalar leaf type"
+            },
             target_span,
         ));
         return ScalarType::Error;
@@ -5729,6 +5737,7 @@ fn writable_place_type_in_module(
     diagnostics: &mut Vec<super::Diagnostic>,
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
+    capture_result: bool,
 ) -> ScalarType {
     if writable_place_contains_raw_dereference_in_module(
         place,
@@ -5772,7 +5781,11 @@ fn writable_place_type_in_module(
         diagnostics.push(module_diagnostic(
             module,
             "B0003",
-            "assignment place requires a scalar leaf type",
+            if capture_result && is_writable_array_element(place) {
+                "array elements cannot be moved individually"
+            } else {
+                "assignment place requires a scalar leaf type"
+            },
             target_span,
         ));
         return ScalarType::Error;
@@ -8200,7 +8213,7 @@ fn assignment_type(
         .targets
         .iter()
         .map(|target| {
-            assignment_target_type(target, scope, program, diagnostics, overloads, inference)
+            assignment_target_type(target, scope, program, diagnostics, overloads, inference, capture_result)
         })
         .collect::<Vec<_>>();
     let previous = capture_result.then(|| {
@@ -8331,6 +8344,7 @@ fn assignment_target_type(
     diagnostics: &mut Vec<super::Diagnostic>,
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
+    capture_result: bool,
 ) -> Option<ScalarType> {
     match &target.place {
         ScalarPlace::Name { name, span } => {
@@ -8356,6 +8370,7 @@ fn assignment_target_type(
             diagnostics,
             overloads,
             inference,
+            capture_result,
         )),
     }
 }
