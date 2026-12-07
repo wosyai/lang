@@ -4,6 +4,7 @@ use super::*;
 type ProductLane = (Vec<Rc<IntegerSet>>, Vec<IntegerPairPartitionOutput>);
 pub(in super::super) struct ProductPiece {
     inputs: Vec<Rc<IntegerSet>>, span: super::super::ByteSpan, output: IntegerPairPartitionOutput,
+    cuts: Vec<difference::DifferenceCut>,
 }
 pub(in super::super) struct ProductReceipt { pieces: Vec<ProductPiece>, entry: Vec<Rc<IntegerSet>> }
 
@@ -24,7 +25,7 @@ fn independent_cells(row: &IntegerRow, width: usize, work: &mut usize) -> Option
 impl ProductPiece {
     pub(super) fn computed(row: &IntegerRow, width: usize, span: super::super::ByteSpan,
         result: ComputedProjectedValue, work: &mut usize) -> Option<Self> {
-        Some(Self { inputs: independent_cells(row, width, work)?, span, output: match result {
+        Some(Self { inputs: independent_cells(row, width, work)?, span, cuts: Vec::new(), output: match result {
             ComputedProjectedValue::Singleton(value) => IntegerPairPartitionOutput::Singleton(value),
             ComputedProjectedValue::Identity(axis) => IntegerPairPartitionOutput::InputAlias(axis),
             ComputedProjectedValue::Affine(axis, t) => IntegerPairPartitionOutput::InputAffine(axis,t),
@@ -58,7 +59,7 @@ impl ProductReceipt {
                         }
                     }
                 };
-                pieces.push(ProductPiece{inputs,span:path.span,output});
+                pieces.push(ProductPiece{inputs,span:path.span,output,cuts:Vec::new()});
             }
         }
         for (at,result) in computed {
@@ -69,13 +70,61 @@ impl ProductReceipt {
         Some(Self { pieces, entry })
     }
     pub(in super::super) fn covers(&self, inputs: &[Rc<IntegerSet>], work: &mut usize) -> Option<bool> {
+        if self.pieces.iter().any(|p| !p.cuts.is_empty()) { return None; }
         charge_call_work(work, inputs.len().saturating_mul(self.pieces.len()))?;
         covers_independent_integer_product(inputs, self.pieces.iter().map(|p| p.inputs.as_slice()), work)
     }
     pub(in super::super) fn verify<'a>(&self, producer: &'a FunctionCallSites, guards: &[IntegerSet],
         goal: PartitionedProofGoal<'_>, work: &mut usize) -> Option<PartitionedCallProof<'a>> {
+        if self.pieces.iter().any(|piece| !piece.cuts.is_empty()) {
+            return self.verify_constrained(producer,guards,goal,work);
+        }
         verify_integer_product_return(producer,guards,goal,work,self.pieces.iter().map(|p|(p.span,0,p.inputs.as_slice(),&p.output)))
     }
+    fn verify_constrained<'a>(&self, producer: &'a FunctionCallSites, guards: &[IntegerSet],
+        goal: PartitionedProofGoal<'_>, work: &mut usize) -> Option<PartitionedCallProof<'a>> {
+        let params = &producer.boundary.parameters;
+        let bindings = producer.boundary.checker_parameter_bindings.as_deref()?;
+        let [result] = producer.boundary.results.as_slice() else {return None;};
+        if guards.len() != params.len() || bindings.len() != params.len() {return None;}
+        let (relation, expected) = match goal {
+            PartitionedProofGoal::Literal(r,v) =>
+                (r,IntegerPairPartitionOutput::Singleton(Rc::new(IntegerSet::singleton(v)))),
+            PartitionedProofGoal::EntryEquality(axis) => {
+                if params.get(axis)?.ty != result.ty {return None;}
+                (IntegerRelation::from_operator(&BinaryOperator::Equal)?,IntegerPairPartitionOutput::InputAlias(axis))
+            }
+            PartitionedProofGoal::EntryAffineComparison {slot,transform,relation} => {
+                if params.get(slot)?.ty != result.ty {return None;}
+                let (min,max) = super::super::typecheck::integer_bounds(&result.ty)?;
+                transform.fits(guards.get(slot)?,&min,&max)?;
+                (relation,IntegerPairPartitionOutput::InputAffine(slot,Rc::clone(transform)))
+            }
+        };
+        let mut applicable=false;
+        'pieces: for piece in &self.pieces {
+            let mut cells=piece.inputs.clone();
+            for (cell,guard) in cells.iter_mut().zip(guards) {
+                match cell.intersection(guard) {
+                    IntegerIntersection::Changed(v)=>*cell=Rc::new(v),
+                    IntegerIntersection::Unchanged=>(),
+                    IntegerIntersection::Empty=>continue 'pieces,
+                }
+            }
+            if difference::feasible_point(&cells,&piece.cuts,work)?.is_none() {continue;}
+            applicable=true;
+            let Some(point)=constrained_point(cells,&piece.cuts,&piece.output,relation.complement(),&expected,work)?
+                else{continue;};
+            let failure = SymbolicLiteralFailure {
+                output: piece.span, returned: evaluate_at(&piece.output,&point)?, witness_outside_domain:false,
+                state:IntegerInputs::from_cells(vec![point.iter().map(|n|Rc::new(IntegerSet::singleton(n))).collect()]),
+                axes:bindings.iter().zip(params).map(|(binding,param)|(binding,&param.ty)).collect(),
+            };
+            return Some(PartitionedCallProof {applicable,covers_guard:false,failure:Some(failure)});
+        }
+        Some(PartitionedCallProof {applicable,covers_guard:false,failure:None})
+    }
+
     pub(in super::super) fn image(&self, work: &mut usize) -> Option<IntegerSet> {
         let mut sets=Vec::with_capacity(self.pieces.len());
         for p in &self.pieces {
@@ -369,18 +418,19 @@ impl ProductComposition {
         slots: &HashMap<&ReferenceBindingId, usize>, work: &mut usize,
     ) -> Option<ProductReceipt> {
         use super::super::{control::BlockItem, reference::{CheckerOrdinaryBoolean as Bool, PlainNameIdentity}};
+        type BranchDomain = (Vec<Rc<IntegerSet>>, Vec<difference::DifferenceCut>);
         fn split(
-            predicate: &Bool, inputs: Vec<Rc<IntegerSet>>, bindings: &[IntegerPairPartitionOutput],
+            predicate: &Bool, input: BranchDomain, bindings: &[IntegerPairPartitionOutput],
             slots: &HashMap<&ReferenceBindingId, usize>, work: &mut usize,
-        ) -> Option<(Vec<Vec<Rc<IntegerSet>>>, Vec<Vec<Rc<IntegerSet>>>)> {
+        ) -> Option<(Vec<BranchDomain>, Vec<BranchDomain>)> {
             match predicate {
-                Bool::Constant(v) => return Some(if *v {(vec![inputs],vec![])}else{(vec![],vec![inputs])}),
+                Bool::Constant(v) => return Some(if *v {(vec![input],vec![])}else{(vec![],vec![input])}),
                 Bool::Not(inner) => {
-                    let (yes,no)=split(inner,inputs,bindings,slots,work)?;
+                    let (yes,no)=split(inner,input,bindings,slots,work)?;
                     return Some((no,yes));
                 }
                 Bool::And(pair) | Bool::Or(pair) => {
-                    let (mut yes,mut no)=split(&pair[0],inputs,bindings,slots,work)?;
+                    let (mut yes,mut no)=split(&pair[0],input,bindings,slots,work)?;
                     let and=matches!(predicate,Bool::And(_));
                     let open=if and {std::mem::take(&mut yes)}else{std::mem::take(&mut no)};
                     for input in open {
@@ -399,6 +449,7 @@ impl ProductComposition {
                     bindings.get(*slots.get(&p.operands[1])?)?.clone(),p.relation),
                 _ => return None,
             };
+            let (inputs,cuts)=input;
             let select = |mut cells: Vec<Rc<IntegerSet>>, wanted: IntegerRelation, work: &mut usize| {
                 match (expression_axis(&left), expression_axis(&right)) {
                     (None,None) => {
@@ -424,7 +475,7 @@ impl ProductComposition {
                         if refuting_point(&cells,&left,wanted.complement(),&right,work)?.is_none() {
                             return Some(vec![]);
                         }
-                        return None;
+                        return Some(vec![cells]);
                     }
                     (Some(a), Some(_)) => {
                         let id = IntegerAffineTransform::unit(false,BigInt::default());
@@ -438,15 +489,37 @@ impl ProductComposition {
                     (None,Some(_)) => select_literal(cells,&right,wanted.reversed(),&evaluate_at(&left,&[])?,work),
                 }
             };
-            let yes=select(inputs.clone(),relation,work)?;
-            let no=select(inputs,relation.complement(),work)?;
+            let with_cuts = |cells: Vec<Rc<IntegerSet>>, relation: IntegerRelation, work: &mut usize| {
+                let mut next = Vec::new();
+                for selected in select(cells,relation,work)? {
+                    match (expression_axis(&left), expression_axis(&right)) {
+                        (Some(a),Some(b)) if a != b
+                            && selected[a].singleton_value().is_none() && selected[b].singleton_value().is_none()
+                            && refuting_point(&selected,&left,relation,&right,work)?.is_some() =>
+                        {
+                            for mut guards in difference_alternatives(&left,relation,&right)? {
+                                guards.extend(cuts.iter().cloned());
+                                if difference::feasible_point(&selected,&guards,work)?.is_some() {
+                                    next.push((selected.clone(),guards));
+                                }
+                            }
+                        }
+                        _ => next.push((selected,cuts.clone())),
+                    }
+                }
+                Some(next)
+            };
+            let yes=with_cuts(inputs.clone(),relation,work)?;
+            let no=with_cuts(inputs,relation.complement(),work)?;
             Some((yes,no))
         }
+        if !covers_independent_integer_product(&self.entry,
+            self.lanes.iter().map(|(inputs,_)|inputs.as_slice()),work)? { return None; }
         let mut pieces=Vec::new();
-        let mut stack=self.lanes.into_iter().map(|(cells, values)|(cells,Rc::new(values),root)).collect::<Vec<_>>();
-        while let Some((domains,binding,tail))=stack.pop() {
+        let mut stack=self.lanes.into_iter().map(|(cells, values)|((cells,Vec::new()),Rc::new(values),root)).collect::<Vec<_>>();
+        while let Some((domain,binding,tail))=stack.pop() {
             if let Some(PlainNameIdentity::Lexical(id))=caller.prepared_plain_name(tail.expression) {
-                pieces.push(ProductPiece { inputs:domains, span:tail.span, output:binding.get(*slots.get(id)?)?.clone() });
+                pieces.push(ProductPiece { inputs:domain.0, cuts:domain.1, span:tail.span, output:binding.get(*slots.get(id)?)?.clone() });
                 continue;
             }
             let ConditionalRegion::Value{condition,then_block,else_block,..}=caller.conditionals.get(&tail.expression)?
@@ -460,19 +533,20 @@ impl ProductComposition {
                         else {return None;};
                     &fallback
                 };
-            let (yes,no)=split(predicate,domains,&binding,slots,work)?;
+            let (yes,no)=split(predicate,domain,&binding,slots,work)?;
             for (boxen,block) in [(no,else_block),(yes,then_block)] {
                 let [BlockItem{kind:BlockItemKind::FinalOutput(slot),..}]=caller.structure.blocks.get(block.0)?.items.as_slice()
                     else {return None;};
                 stack.extend(boxen.into_iter().map(|cells|(cells,Rc::clone(&binding),*slot)));
             }
         }
-        let receipt=ProductReceipt {entry:self.entry,pieces};
-        receipt.covers(&receipt.entry,work)?.then_some(receipt)
+        // Every selected condition was divided into its exact yes/no domains.
+        // No proof is allowed unless the call-derived entry cover is complete.
+        Some(ProductReceipt {entry:self.entry,pieces})
     }
     pub(in super::super) fn finish(self, span: super::super::ByteSpan, work: &mut usize)->Option<ProductReceipt> {
         let product=ProductReceipt {entry:self.entry, pieces:self.lanes.into_iter().map(|(inputs,mut outputs)| {
-            Some(ProductPiece{span,inputs,output:outputs.pop()?})
+            Some(ProductPiece{span,inputs,output:outputs.pop()?,cuts:Vec::new()})
         }).collect::<Option<_>>()?};
         product.covers(&product.entry,work)?.then_some(product)
     }
@@ -487,6 +561,7 @@ fn reachable_arguments_respect_both_views_of_the_same_input() {
         entry: vec![Rc::clone(&full)],
         pieces: vec![ProductPiece {
             inputs: vec![full],
+            cuts: Vec::new(),
             span: super::super::ByteSpan { start: 0, end: 0 },
             output: IntegerPairPartitionOutput::InputAffine(
                 0, Rc::new(IntegerAffineTransform::unit(false, BigInt::from(1))),
@@ -643,5 +718,72 @@ fn select_literal(
     if kept.is_empty() {Some(vec![])} else {*domain=Rc::new(kept);Some(vec![cells])}
 }
 
-#[cfg(test)]
 mod difference;
+
+
+fn difference_alternatives(
+    left: &IntegerPairPartitionOutput, relation: IntegerRelation, right: &IntegerPairPartitionOutput,
+) -> Option<Vec<Vec<difference::DifferenceCut>>> {
+    use std::cmp::Ordering::{Less,Equal,Greater};
+    fn term(expr: &IntegerPairPartitionOutput) -> Option<(usize,bool,BigInt)> {
+        Some(match expr {
+            IntegerPairPartitionOutput::InputAlias(axis) => (*axis,false,BigInt::default()),
+            IntegerPairPartitionOutput::InputAffine(axis,t) => (*axis,t.reflected,t.offset.clone()),
+            _ => return None,
+        })
+    }
+    let (a,reflect,a0)=term(left)?;
+    let (b,r,b0)=term(right)?;
+    if reflect != r {return None;}
+    let (lhs,rhs)=if reflect {(b,a)}else{(a,b)};
+    use difference::DifferenceCut;
+    let le=|strict:bool| DifferenceCut {from:rhs,to:lhs,limit:&b0-&a0-u8::from(strict)};
+    let ge=|strict:bool| DifferenceCut {from:lhs,to:rhs,limit:&a0-&b0-u8::from(strict)};
+    Some(match (relation.accepts(Less),relation.accepts(Equal),relation.accepts(Greater)) {
+        (true,true,true)=>vec![vec![]],
+        (true,true,false)=>vec![vec![le(false)]],
+        (false,true,true)=>vec![vec![ge(false)]],
+        (true,false,false)=>vec![vec![le(true)]],
+        (false,false,true)=>vec![vec![ge(true)]],
+        (false,true,false)=>vec![vec![le(false),ge(false)]],
+        (true,false,true)=>vec![vec![le(true)],vec![ge(true)]],
+        (false,false,false)=>vec![],
+    })
+}
+
+fn constrained_point(
+    mut cells: Vec<Rc<IntegerSet>>, cuts: &[difference::DifferenceCut],
+    left:&IntegerPairPartitionOutput, wanted:IntegerRelation,right:&IntegerPairPartitionOutput,work:&mut usize,
+) -> Option<Option<Vec<BigInt>>> {
+    match (expression_axis(left),expression_axis(right)) {
+        (Some(a),Some(b)) if a != b => {
+            // Test universality first, then use the full exact inverse relation.
+            if refuting_point(&cells,left,wanted.complement(),right,work)?.is_none(){return Some(None);}
+            if refuting_point(&cells,left,wanted,right,work)?.is_none(){return difference::feasible_point(&cells,cuts,work);}
+            for mut more in difference_alternatives(left,wanted,right)? {
+                more.extend(cuts.iter().cloned());
+                if let Some(point)=difference::feasible_point(&cells,&more,work)? {return Some(Some(point));}
+            }
+        }
+        (Some(a),Some(_)) => {
+            let id=IntegerAffineTransform::unit(false,BigInt::default());
+            let transform=match right {IntegerPairPartitionOutput::InputAffine(_,t)=>t.as_ref(),_=>&id};
+            let actual=match left {IntegerPairPartitionOutput::InputAffine(_,t)=>AxisProofValue::Affine(t),_=>AxisProofValue::Identity};
+            if let Some((values,_))=rejected_entry_relation(cells.get(a)?,actual,wanted.complement(),transform,work)? {
+                cells[a]=values;
+                return difference::feasible_point(&cells,cuts,work);
+            }
+        }
+        (Some(_),None) => {
+            for domain in select_literal(cells,left,wanted,&evaluate_at(right,&[])?,work)? {
+                if let Some(point)=difference::feasible_point(&domain,cuts,work)? {return Some(Some(point));}
+            }
+        }
+        (None,Some(_)) => return constrained_point(cells,cuts,right,wanted.reversed(),left,work),
+        (None,None) =>
+            if wanted.accepts(evaluate_at(left,&[])?.cmp(&evaluate_at(right,&[])?)) {
+                return difference::feasible_point(&cells,cuts,work);
+            },
+    }
+    Some(None)
+}

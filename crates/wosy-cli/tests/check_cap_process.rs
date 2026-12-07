@@ -7547,6 +7547,16 @@ fn independent_derived_import_arguments_keep_the_sources_of_both_derived_values(
             let result=project.run(flags);
             assert_eq!(result.status.code(),Some(1),"{result:?}");
             assert!(String::from_utf8_lossy(&result.stderr).contains("consumer_claim"));
+            let across_axes = shared.replace("            selected",
+                "            if (selected < first) { selected } else { first }")
+                .replace("out == core.old(z)", "out <= 4");
+            fs::write(project.0.join("src/main.w"),&across_axes).unwrap();
+            assert_terminal(&project.run(flags),0,b"",b"");
+            fs::write(project.0.join("src/main.w"),
+                across_axes.replace("{ selected } else { first }","{ first } else { selected }")).unwrap();
+            let result=project.run(flags);
+            assert_eq!(result.status.code(),Some(1),"{result:?}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("consumer_claim"));
             let repeated_app = correlated.replace("            selected",
                 "            i16 same = depmod.coincident(selected,selected,selected);\n            same")
                 .replace("out == core.old(x) + 1", "out >= 4");
