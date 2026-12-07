@@ -12393,7 +12393,10 @@ impl SelectedSymbolicProof<'_, '_> {
                     use super::checker_flow::ordinary_scalar_arithmetic::RectangleBound;
                     let bound = match &proof.bound {
                         MainFlowProofBound::Entry(slot) if calls.boundary.parameters.get(*slot)?.ty == result.ty =>
-                            RectangleBound::Entry(*slot),
+                            RectangleBound::Entry(*slot, None),
+                        MainFlowProofBound::EntryAffine { slot, transform }
+                            if calls.boundary.parameters.get(*slot)?.ty == result.ty =>
+                            RectangleBound::Entry(*slot, Some(transform)),
                         other => RectangleBound::Literal(other.literal()?),
                     };
                     if domains.iter().any(IntegerSet::is_empty) {
@@ -19548,6 +19551,7 @@ fn run_private_named_after_startup(
             && plan.has_no_authored_steps()
             && (matches!(&plan.typed.goal, TypedProofGoal::Literal { .. })
                 || matches!(&plan.typed.goal, TypedProofGoal::EntryComparison { slot, .. }
+                    | TypedProofGoal::EntryAffine { slot, .. }
                     if body.boundary.parameters.get(*slot).is_some_and(|parameter| &parameter.ty == plan.typed.result_type)))
             && (pure_rectangle || dependent_rectangle);
         dependent_rectangle_roster |= rectangular_bound && dependent_rectangle;
@@ -19591,7 +19595,7 @@ fn run_private_named_after_startup(
             TypedProofGoal::Literal { operator: BinaryOperator::Equal, .. } => (true, false),
             TypedProofGoal::EntryComparison { slot: 0, .. } if plain_unary => (true, false),
             TypedProofGoal::EntryComparison { .. } => (binary_entry || rectangular_bound, false),
-            TypedProofGoal::Literal { .. } if rectangular_bound => (true, false),
+            TypedProofGoal::Literal { .. } | TypedProofGoal::EntryAffine { .. } if rectangular_bound => (true, false),
             TypedProofGoal::Literal { .. }
                 | TypedProofGoal::EntryAffine { slot: 0, .. }
                 | TypedProofGoal::Universal { .. }
@@ -24415,8 +24419,10 @@ fn typed_proof_postcondition<'a, const AUDIT_INDUCTION: bool, const DEFER_OUTPUT
             TypedProofGoal::Literal { operator, relation, bound }
         } else {
             #[cfg(feature = "internal-checker")]
-            let affine = if allow_named_entry_facts && measure.is_none()
-                && (supports_rectangular_calling_proof(body)
+            let affine = if measure.is_none()
+                && ((steps.items.is_empty()
+                        && super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(body, &result.ty))
+                    || allow_named_entry_facts && (supports_rectangular_calling_proof(body)
                     || steps.items.is_empty() && (supports_unary_entry_proof(body, &result.ty)
                         || qualified_owner.is_some_and(|owner| {
                             // Typing alone never issues a fact. The qualified
@@ -24430,7 +24436,7 @@ fn typed_proof_postcondition<'a, const AUDIT_INDUCTION: bool, const DEFER_OUTPUT
                                 && parameters.iter().all(|input|is_integer_type(&input.ty)||input.ty==ScalarType::Bool)
                                 && scalar_return_origins(body,true).is_some_and(|(origins,_)|
                                     origins.iter().any(|(target,_,_,_)|target.0!=owner)))
-                        })))
+                        }))))
             {
                 checked_affine_old_output(&ensures, output, &input_names, body, &result.ty)
             } else { None };

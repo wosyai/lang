@@ -25,7 +25,7 @@ pub(in crate::scalar) fn exact_return_at_entry(
 #[derive(Clone, Copy)]
 pub(in crate::scalar) enum RectangleBound<'a> {
     Literal(&'a BigInt),
-    Entry(usize),
+    Entry(usize, Option<&'a IntegerAffineTransform>),
 }
 
 pub(in crate::scalar) fn prove_rectangle<'a>(
@@ -66,10 +66,10 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
     let zero = BigInt::default();
     let (entry, comparison_bound) = match bound {
         RectangleBound::Literal(bound) => (None, bound),
-        RectangleBound::Entry(entry) => (Some(entry), &zero),
+        RectangleBound::Entry(slot, transform) => (Some((slot, transform)), &zero),
     };
     let entry_dimension = match entry {
-        Some(slot) => Some(*dimension_at.get(slot)?),
+        Some((slot, transform)) => Some((*dimension_at.get(slot)?, transform)),
         None => None,
     };
     let range = |recipe: &Recipe<'_>, hulls: &[(BigInt, BigInt)], closed: Option<&DifferenceBounds>| {
@@ -77,8 +77,12 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
         recipe.range(&original, classes, &dimension_at, closed, entry)
     };
     let violates = |returned: &BigInt, coordinates: &[&BigInt]| {
-        let bound = entry_dimension.map_or(comparison_bound, |dimension| coordinates[dimension]);
-        !relation.accepts(returned.cmp(bound))
+        let ordering = match entry_dimension {
+            Some((dimension, Some(transform))) => returned.cmp(&transform.apply_point(coordinates[dimension])),
+            Some((dimension, None)) => returned.cmp(coordinates[dimension]),
+            None => returned.cmp(comparison_bound),
+        };
+        !relation.accepts(ordering)
     };
     if orders.is_empty() && range(&recipe, &hulls, None)
         .is_some_and(|(low, high)| relation.accepts_closed(&low, &high, comparison_bound))
@@ -223,7 +227,7 @@ struct Recipe<'a> {
 impl Recipe<'_> {
     fn range(
         &self, inputs: &[(BigInt, BigInt)], classes: &[usize], dimensions: &[usize],
-        closed: Option<&DifferenceBounds>, entry: Option<usize>,
+        closed: Option<&DifferenceBounds>, entry: Option<(usize, Option<&IntegerAffineTransform>)>,
     ) -> Option<(BigInt, BigInt)> {
         let mut identities = HashMap::new();
         let mut axis_by_id = HashMap::new();
@@ -239,15 +243,25 @@ impl Recipe<'_> {
             environment.push(envelope(term, &environment, &mut identities, order)?);
         }
         let (low, high, result_key) = envelope(returned, &environment, &mut identities, order)?;
-        let Some(entry) = entry else { return Some((low, high)); };
+        let Some((entry, transform)) = entry else { return Some((low, high)); };
         let (entry_low, entry_high, entry_key) = environment.get(entry)?;
-        if result_key == *entry_key { return Some((BigInt::default(), BigInt::default())); }
-        if let Some(exact) = closed.and_then(|bounds| bounds.difference(*axis_by_id.get(&result_key)?, *dimensions.get(entry)?)) {
-            return Some(exact);
+        // This is a mathematical comparison with the authored proof's
+        // transformed entry, not an additional source integer operation.
+        if let Some(reflection) = transform.filter(|transform| transform.reflected) {
+            return Some((low + entry_low - &reflection.offset, high + entry_high - &reflection.offset));
         }
-        // This subtraction is only a mathematical comparison, not an
-        // authored integer operation; it cannot overflow the source type.
-        Some((low - entry_high, high - entry_low))
+        let (low, high) = if result_key == *entry_key {
+            (BigInt::default(), BigInt::default())
+        } else if let Some(exact) = closed.and_then(|bounds|
+            bounds.difference(*axis_by_id.get(&result_key)?, *dimensions.get(entry)?))
+        {
+            exact
+        } else {
+            (low - entry_high, high - entry_low)
+        };
+        Some(if let Some(affine) = transform {
+            (low - &affine.offset, high - &affine.offset)
+        } else { (low, high) })
     }
 
     fn exact(&self, entry: &IntegerRow) -> Option<BigInt> {
