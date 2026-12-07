@@ -1282,7 +1282,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
 
     fn assignment_previous_is_plain(&self, ty: &ScalarType) -> bool {
         match ty {
-            ScalarType::Unit | ScalarType::RawPointer(_) => true,
+            ScalarType::Unit | ScalarType::RawPointer(_) | ScalarType::RuntimeArray { .. } => true,
             ScalarType::Struct(id) => self.structs.iter().find(|item| &item.id == id)
                 .is_some_and(|shape| shape.fields.iter().all(|field|
                     self.assignment_previous_is_plain(&field.ty))),

@@ -10481,3 +10481,27 @@ u64() inspect = fn {
         }
     }
 }
+
+#[test]
+fn runtime_array_previous_values_retain_their_original_allocation() {
+    let text = "%%start
+u8() inspect = fn {
+    u8[] left = [3];
+    u8[] right = [8];
+    u8[] next_left = [4];
+    u8[] next_right = [7];
+    u8[] first, u8[] second = (left, right = next_left, next_right);
+    first[0] + 2 * second[0] + 4 * left[0] + right[0]
+};
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{layout:?}: {:?}", build.diagnostics());
+        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = emitted.expect("transfer the old array owners instead of releasing them").to_text();
+            assert!(llvm.contains("assignment_previous"));
+            assert!(llvm.contains("release.live"));
+        }
+    }
+}

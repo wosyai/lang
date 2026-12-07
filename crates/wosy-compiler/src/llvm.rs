@@ -206,6 +206,7 @@ struct EmitState<'ctx, 'module> {
     return_owner_flags: BTreeMap<usize, inkwell::values::IntValue<'ctx>>,
     return_owner_slots: BTreeMap<usize, PointerValue<'ctx>>,
     runtime_array_owners: BTreeMap<String, bool>,
+    assignment_array_receipts: HashMap<(u32, u32, usize), bool>,
     runtime_array_allocations: BTreeMap<String, bool>,
     runtime_array_live: BTreeMap<String, PointerValue<'ctx>>,
     mutable_runtime_allocations: BTreeSet<(u32, u32)>,
@@ -2033,7 +2034,7 @@ fn store_binding_outputs<'ctx, 'module>(
         let slot = entry_storage_alloca(context, state, ty, name)?;
         store_value(context, state, slot, ty, value)?;
         state.storage.insert(name.clone(), (slot, ty.clone()));
-        transition_runtime_array_binding_initialization(state, name, ty, &binding.value)?;
+        transition_runtime_array_binding_initialization(state, name, ty, &binding.value, position)?;
         transition_automatic_return_result_binding_initialization(
             state,
             name,
@@ -2185,11 +2186,12 @@ fn transition_runtime_array_binding_initialization(
     name: &str,
     ty: &ScalarType,
     value: &ScalarExpression,
+    output: usize,
 ) -> Result<(), String> {
     if !matches!(ty, ScalarType::RuntimeArray { .. }) {
         return Ok(());
     }
-    let provenance = runtime_array_assignment_provenance(state, value)?;
+    let provenance = runtime_array_assignment_provenance(state, value, output)?;
     let owns = provenance.result.owns();
     state.runtime_array_owners.insert(name.into(), owns);
     state.runtime_array_allocations.insert(name.into(), false);
@@ -2204,8 +2206,19 @@ fn transition_runtime_array_binding_initialization(
 fn runtime_array_assignment_provenance(
     state: &EmitState<'_, '_>,
     expression: &ScalarExpression,
+    output: usize,
 ) -> Result<RuntimeArrayAssignmentProvenance, String> {
     Ok(match expression {
+        ScalarExpression::Assignment(assignment) => {
+            let key = (assignment.span.start, assignment.span.end, output);
+            let owns = *state.assignment_array_receipts.get(&key)
+                .ok_or_else(|| format!("missing previous array owner at {:?}, output {output}", assignment.span))?;
+            RuntimeArrayAssignmentProvenance {
+                result: if owns { RuntimeArrayResultProvenance::LocalOwner }
+                    else { RuntimeArrayResultProvenance::ParameterAlias },
+                source_name: None,
+            }
+        }
         ScalarExpression::Name { name, .. } if memory::named_fixed_array_type(state, name).is_some() => {
             RuntimeArrayAssignmentProvenance {
                 result: RuntimeArrayResultProvenance::FreshCall,
@@ -2405,6 +2418,7 @@ fn emit_function<'ctx, 'module>(
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
         runtime_array_owners: BTreeMap::new(),
+        assignment_array_receipts: HashMap::new(),
         runtime_array_allocations: BTreeMap::new(),
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations: mutable_runtime_allocations(reference_cfg),
@@ -2579,6 +2593,7 @@ fn emit_main<'ctx, 'module>(
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
         runtime_array_owners: BTreeMap::new(),
+        assignment_array_receipts: HashMap::new(),
         runtime_array_allocations: BTreeMap::new(),
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations: BTreeSet::new(),
@@ -2628,6 +2643,7 @@ fn emit_main<'ctx, 'module>(
                         name,
                         ty,
                         &binding.value,
+                        position,
                     )?;
                 }
             }
@@ -2724,6 +2740,7 @@ fn emit_project_function<'ctx, 'module>(
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
         runtime_array_owners: BTreeMap::new(),
+        assignment_array_receipts: HashMap::new(),
         runtime_array_allocations: BTreeMap::new(),
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations: mutable_runtime_allocations(reference_cfg),
@@ -2924,6 +2941,7 @@ fn emit_project_main<'ctx, 'module>(
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
         runtime_array_owners: BTreeMap::new(),
+        assignment_array_receipts: HashMap::new(),
         runtime_array_allocations: BTreeMap::new(),
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations: BTreeSet::new(),
@@ -3092,6 +3110,7 @@ fn initialize_project_module<'ctx, 'module>(
                         name,
                         ty,
                         &binding.value,
+                        position,
                     )?;
                 }
             }
@@ -3796,6 +3815,7 @@ fn stage_runtime_array_assignments<'ctx>(
     assignment: &ScalarAssignment,
     values: &[AssignmentValue<'ctx>],
     destinations: &[AssignmentDestination<'ctx>],
+    capture_result: bool,
 ) -> Result<Vec<Option<RuntimeArrayAssignment<'ctx>>>, String> {
     let mut owns = values
         .iter()
@@ -3858,7 +3878,7 @@ fn stage_runtime_array_assignments<'ctx>(
             let AssignmentDestination::Existing(slot) = destination else {
                 return Err("runtime array field assignment requires existing storage".into());
             };
-            let previous = if transferred.contains(slot) || retains_storage[position] {
+            let previous = if capture_result || transferred.contains(slot) || retains_storage[position] {
                 None
             } else {
                 let mut previous = ownership::capture_runtime_array_slot_release(context, state, *slot)?;
@@ -3900,7 +3920,7 @@ fn stage_runtime_array_assignments<'ctx>(
         }
         let protected = retains_storage[position]
             || matches!(destination, AssignmentDestination::Existing(slot) if transferred.contains(slot));
-        let previous = if protected {
+        let previous = if capture_result || protected {
             None
         } else {
             if let Some((global, ScalarType::RuntimeArray { .. })) = state.globals.get(name) {
@@ -4108,7 +4128,19 @@ fn emit_assignment<'ctx, 'module>(
         .collect::<Result<Vec<_>, String>>()?;
     let mut saved = Vec::new();
     if capture_result {
-        for (staged, destination) in values.iter().zip(&destinations) {
+        for ((target, staged), destination) in assignment.targets.iter().zip(&values).zip(&destinations) {
+            if matches!(staged.ty, ScalarType::RuntimeArray { .. })
+                && matches!(destination, AssignmentDestination::Existing(_))
+            {
+                let owns = match &target.place {
+                    crate::ScalarPlace::Name { name, .. } => state.runtime_array_owners.get(name).copied()
+                        .or_else(|| state.globals.contains_key(name).then_some(true))
+                        .ok_or_else(|| format!("missing previous array owner for {name}"))?,
+                    crate::ScalarPlace::Field { .. } => true,
+                    _ => return Err("previous array owner needs a resolved owning storage route".into()),
+                };
+                state.assignment_array_receipts.insert((assignment.span.start, assignment.span.end, saved.len()), owns);
+            }
             let value = match destination {
                 AssignmentDestination::Unit => EmitValue::Unit,
                 AssignmentDestination::Existing(pointer) => {
@@ -4140,7 +4172,7 @@ fn emit_assignment<'ctx, 'module>(
     let owners =
         stage_joined_assignment_owners(context, state, assignment, &values, &mut previous)?;
     let runtime_arrays =
-        stage_runtime_array_assignments(context, state, assignment, &values, &destinations)?;
+        stage_runtime_array_assignments(context, state, assignment, &values, &destinations, capture_result)?;
     for (position, (((((target, staged), destination), previous), joined_owner), runtime_array)) in
         assignment
             .targets
@@ -4250,7 +4282,19 @@ fn emit_project_assignment<'ctx, 'module>(
         .collect::<Result<Vec<_>, String>>()?;
     let mut saved = Vec::new();
     if capture_result {
-        for (staged, destination) in values.iter().zip(&destinations) {
+        for ((target, staged), destination) in assignment.targets.iter().zip(&values).zip(&destinations) {
+            if matches!(staged.ty, ScalarType::RuntimeArray { .. })
+                && matches!(destination, AssignmentDestination::Existing(_))
+            {
+                let owns = match &target.place {
+                    crate::ScalarPlace::Name { name, .. } => state.runtime_array_owners.get(name).copied()
+                        .or_else(|| state.globals.contains_key(name).then_some(true))
+                        .ok_or_else(|| format!("missing previous array owner for {name}"))?,
+                    crate::ScalarPlace::Field { .. } => true,
+                    _ => return Err("previous array owner needs a resolved owning storage route".into()),
+                };
+                state.assignment_array_receipts.insert((assignment.span.start, assignment.span.end, saved.len()), owns);
+            }
             let value = match destination {
                 AssignmentDestination::Unit => EmitValue::Unit,
                 AssignmentDestination::Existing(pointer) => {
@@ -4282,7 +4326,7 @@ fn emit_project_assignment<'ctx, 'module>(
     let owners =
         stage_joined_assignment_owners(context, state, assignment, &values, &mut previous)?;
     let runtime_arrays =
-        stage_runtime_array_assignments(context, state, assignment, &values, &destinations)?;
+        stage_runtime_array_assignments(context, state, assignment, &values, &destinations, capture_result)?;
     for (position, (((((target, staged), destination), previous), joined_owner), runtime_array)) in
         assignment
             .targets
@@ -4854,18 +4898,6 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
             state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression))
                 .is_some_and(|ordinal| aggregate.same_array_rebind(ordinal))
         });
-        let provenance = runtime_array_assignment_provenance(state, expression)?;
-        let runtime_array_source = if provenance.result.owns() {
-            provenance.source_name.as_ref().map(|name| {
-                state
-                    .storage
-                    .get(name)
-                    .expect("owning runtime-array lexical storage")
-                    .0
-            })
-        } else {
-            None
-        };
         let expected_type = expected(position);
         let value = emit(state, expression, expected_type)?;
         let joined_source = if let ScalarExpression::Name { name, .. } = expression {
@@ -4899,6 +4931,13 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
                 .unwrap_or_else(|| basic_value_type(*value))],
         };
         for (output_position, ty) in output_types.into_iter().enumerate() {
+            let provenance = if matches!(ty, ScalarType::RuntimeArray { .. }) {
+                runtime_array_assignment_provenance(state, expression, output_position)?
+            } else {
+                RuntimeArrayAssignmentProvenance { result: RuntimeArrayResultProvenance::FixedWidening, source_name: None }
+            };
+            let runtime_array_source = provenance.source_name.as_ref().filter(|_| provenance.result.owns())
+                .and_then(|name| state.storage.get(name).map(|(storage, _)| *storage));
             let value = extract_output(state, &value, output_position)?;
             if ty == ScalarType::Unit {
                 values.push(AssignmentValue {
