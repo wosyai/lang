@@ -16159,6 +16159,7 @@ fn plan_closed_authored_roots(
                     || closed_startup_bool_chain_frame(body, &source.source)
                     || closed_scoped_contextual_boolean_frame(body)
                     || closed_scoped_contextual_integer_counter(body)
+                    || closed_conditional_scalar_unit(body)
                     || (!owner.may_enter_independently((module, item))
                         && (closed_startup_scalar_history(body)
                             || closed_startup_integer_chain_frame(body, &source.source)))
@@ -17137,6 +17138,27 @@ fn closed_scoped_contextual_integer_counter(body: &FunctionCallSites) -> bool {
                     && structure.checker_contextual_counter_updates.get(&(block, item)).is_some_and(|update|
                         update.rhs == rhs && matches!(update.amount, CheckerContextualCounterOperand::Literal(_))))
         })
+        && witness_history_directives(body, true)
+}
+
+/// Enroll the Unit entry for symbolic history; the conditional walker
+/// determines which source arms are reached and preserves each preimage.
+#[cfg(feature = "internal-checker")]
+fn closed_conditional_scalar_unit(body: &FunctionCallSites) -> bool {
+    use super::reference::CheckerOrdinaryScalarLocalKind as LocalKind;
+    let structure = &body.structure;
+    body.checker_returns_unit() && body.contextual_formal().is_none()
+        && body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty))
+        && body.call_occurrences.is_empty() && structure.checker_direct_targets.is_empty()
+        && body.callable_escapes.is_empty() && body.arms.is_empty() && body.allocation_length_calls.is_empty()
+        && body.assignments.is_empty()
+        && structure.module_storage_uses.is_empty() && structure.checker_selected_snapshots.is_empty()
+        && !structure.has_ordinary_contextual_places()
+        && !structure.checker_has_bool_contextual_declaration && structure.checker_ordinary_directive_calls.is_empty()
+        && structure.blocks.iter().all(|block| !block.unsafe_context)
+        && structure.checker_ordinary_scalar_locals.values().any(|local| matches!(local.kind, LocalKind::Conditional))
+        && structure.checker_ordinary_scalar_locals.values().all(|local|
+            matches!(local.kind, LocalKind::Conditional | LocalKind::Copy | LocalKind::BoolLiteral(_) | LocalKind::BoolComparison(_)))
         && witness_history_directives(body, true)
 }
 
@@ -18189,6 +18211,11 @@ fn collect_unreached_authored_paths(
             // use the same history sink for the user's selected quota.
             super::checker_flow::search_callable_history_frame(body, IntegerRequirementEntry::Arbitrary,
                 &work, None, false, super::checker_flow::HistoryFrameEffects::ScopedContextualScalar, None,
+                |failure, steps| record((ordinal,item), failure, &[], steps))
+                .map(|(completion, _)| completion)
+        } else if proof_free_ranks && closed_conditional_scalar_unit(body) {
+            super::checker_flow::search_callable_history_frame(body, IntegerRequirementEntry::Arbitrary,
+                &work, None, false, super::checker_flow::HistoryFrameEffects::ClosedConditionalScalar, None,
                 |failure, steps| record((ordinal,item), failure, &[], steps))
                 .map(|(completion, _)| completion)
         } else if proof_free_ranks && closed_independent_boolean_root(body) {
