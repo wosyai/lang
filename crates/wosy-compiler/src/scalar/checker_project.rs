@@ -16841,6 +16841,8 @@ fn pruned_startup_independent_frame(
         // whose entire body returns a formal or its negation. No namespace
         // snapshot is needed, including for a qualified helper.
         || finite_float_pairs::Plan::new(project, calls, body).is_some()
+        // Use the dormant return interpreter only without initialized reads.
+        || closed_dormant_float_plan(project, calls, root, body, false).is_some()
         || {
             // A finite Unit call graph can be entered without any namespace
             // snapshot only if every transitive frame is local and storage-free.
@@ -18027,7 +18029,10 @@ fn closed_independent_integer_graph(
     body: &FunctionCallSites, work: &mut usize,
 ) -> Option<()> {
     let owner = &project.modules.get(target.0)?.source;
-    if body.call_occurrences.is_empty() || !closed_startup_integer_chain_frame(body, owner)
+    if body.call_occurrences.is_empty() || !body.checker_closed_calling_frame()
+        || !body.structure.checker_ordinary_directive_calls.is_empty()
+        || !witness_history_directives_mode(body, true, false, false)
+        || !closed_integer_chain_arguments(body, owner, false)
         || body.structure.has_ordinary_contextual_places()
         || body.structure.checker_has_bool_contextual_declaration
     { return None; }
@@ -18040,7 +18045,6 @@ fn closed_independent_integer_graph(
         if !bound.contains(&site.ordinal) { return None; }
         let signature = body.checked_call_signatures.get(&site.ordinal)?;
         let child = symbolic_history_call_target(project, calls, target.0, target.1, body, site.ordinal, signature)?;
-        if child.0 != target.0 { return None; }
         plan_finite_projected_history(project, calls, child, &mut completed, work, None)?;
         if completed.contains(&target) { return None; }
     }
@@ -18142,6 +18146,12 @@ impl ClosedAuthoredHistories<'_> {
     }
 
     fn visit(&self, root: PreparedCallable, discard_root_scalar: bool) -> Option<super::checker_flow::CallableHistoryCompletion> {
+        self.visit_with_qualified_scalars(root, discard_root_scalar, false)
+    }
+
+    fn visit_with_qualified_scalars(
+        &self, root: PreparedCallable, discard_root_scalar: bool, planned_storage_free: bool,
+    ) -> Option<super::checker_flow::CallableHistoryCompletion> {
         super::checker_flow::drive_finite_history(root, self.work, self.observed, discard_root_scalar, None, &[], None, None, None, None, None, None, None, |target| self.calls.function_body(target.0, target.1, None),
             |parent, body, site, signature| {
                 use super::checker_flow::FiniteHistoryCall;
@@ -18149,7 +18159,15 @@ impl ClosedAuthoredHistories<'_> {
                     return Some(FiniteHistoryCall::Callback { target:route.callback, relays:Rc::clone(&route.forwarded) });
                 }
                 let child = symbolic_history_call_target(self.project, self.calls, parent.0, parent.1, body, site, signature)?;
-                if child.0 != parent.0 && !completed_history_namespace(self.project, parent.0, child.0, self.visits) { return None; }
+                if child.0 != parent.0 && !completed_history_namespace(self.project, parent.0, child.0, self.visits) {
+                    // An exact projected scalar plan can follow stateless declared
+                    // helpers without ever materializing the provider frame.
+                    let callee = self.calls.function_body(child.0, child.1, None)?;
+                    if !planned_storage_free || !callee.checker_pure_calling_frame()
+                        || callee.contextual_formal().is_some() || !callee.structure.module_storage_uses.is_empty()
+                        || !callee.callable_escapes.is_empty()
+                    { return None; }
+                }
                 Some(FiniteHistoryCall::Direct(child))
             }, |target, failure, steps| (self.record)(target, failure, &[], steps))
     }
@@ -18833,7 +18851,7 @@ fn collect_unreached_authored_paths(
             if planned { work.set(planning_work); }
             planned
         } {
-            graph.visit((ordinal, item), true)
+            graph.visit_with_qualified_scalars((ordinal, item), true, true)
         } else if proof_free_ranks && (closed_independent_boolean_root(body) || closed_independent_boolean_unit(body)) {
             // This declaration has no receiving call, but its return paths
             // and obligations must still be traced from unrestricted arguments.
