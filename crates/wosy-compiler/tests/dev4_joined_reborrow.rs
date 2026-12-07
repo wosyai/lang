@@ -1604,3 +1604,51 @@ if (inspect(true) != 137 || inspect(false) != 139) { core.system_panic(); };
         }
     }
 }
+
+#[test]
+fn shared_reader_checks_every_argument_in_a_mixed_three_input_call() {
+    let program = r#"%%start
+i32(*i32,*i32,*i32) combine = fn(lhs, rhs, factor) { *lhs + 10 * *rhs + 100 * *factor };
+i32(bool) inspect = fn(choose) {
+    i32 first_left = 7;
+    i32 first_right = 9;
+    i32 second_left = 11;
+    i32 second_right = 13;
+    i32 direct_owner = 3;
+    *!i32 first = null;
+    *!i32 second = null;
+    if (choose) { first = &!first_left; } else { first = &!first_right; };
+    if (choose) { second = &!second_right; } else { second = &!second_left; };
+    *i32 child = &(*first);
+    *i32 distinct = &(*second);
+    *i32 direct = &direct_owner;
+    i32 seen = combine(child, distinct, direct);
+    first_left = 17;
+    second_left = 19;
+    direct_owner = 19;
+    seen
+};
+if (inspect(true) != 437 || inspect(false) != 419) { core.system_panic(); };
+%%end"#;
+    let reordered = program.replace("combine(child, distinct, direct)", "combine(direct, child, distinct)")
+        .replace("!= 437", "!= 1373").replace("!= 419", "!= 1193");
+    check_case(program, Expected::Valid, Some("WOSY_JOINED_THREE_READER_IR_DIR"));
+    check_case(&reordered, Expected::Valid, Some("WOSY_JOINED_REORDERED_THREE_READER_IR_DIR"));
+    for (program, invocation) in [
+        (program, "combine(child, distinct, direct)"),
+        (reordered.as_str(), "combine(direct, child, distinct)"),
+    ] {
+        for (write, expected) in [
+            ("first_left = 17;", Expected::LiveAcrossIndependentJoinedFamilies),
+            ("second_left = 19;", Expected::LiveAcrossSecondJoinedFamily),
+            ("direct_owner = 19;", Expected::LiveAcrossDirectReaderArgument),
+        ] {
+            let overlap = program.replace(&format!("    {write}\n"), "").replace(
+                &format!("    i32 seen = {invocation};"),
+                &format!("    {write}\n    i32 seen = {invocation};"),
+            );
+            assert_ne!(program, overlap);
+            check(&overlap, expected);
+        }
+    }
+}

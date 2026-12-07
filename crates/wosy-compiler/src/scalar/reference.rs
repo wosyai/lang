@@ -2785,30 +2785,36 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 let paired_read_effect = (|| {
                     if calls.declared_unsafe_calls.contains(&ordinal.0) { return None; }
                     let CfgPointKind::Call { target, argument_points, output: 0, .. } = &call else { return None; };
-                    if !shared_scalar_read_effect(&self.source, calls, ordinal, target,
-                        self.shared_scalar_read_effects)?.two_shared_inputs
-                    { return None; }
-                    let [first, second] = argument_points.as_slice() else { return None; };
-                    let [first_ty, second_ty] = signature?.parameters.as_slice() else { return None; };
+                    let effect = shared_scalar_read_effect(&self.source, calls, ordinal, target,
+                        self.shared_scalar_read_effects)?;
+                    if !effect.complete_shared_inputs { return None; }
+                    let parameter_types = signature?.parameters.as_slice();
+                    let first_ty = parameter_types.first()?;
                     let ScalarType::CheckedReference {
                         mutability: ScalarReferenceMutability::Shared, inner,
                     } = first_ty else { return None; };
                     let [output] = signature?.outputs.outputs.as_slice() else { return None; };
-                    if first_ty != second_ty || &output.ty != inner.as_ref() || !aggregate::ordinary_value(inner) {
-                        return None;
-                    }
-                    let call = CfgPointId(self.cfg.points.len());
-                    for (index, point, successor) in [(0, *first, *second), (1, *second, call)] {
+                    if argument_points.len() < 2 || argument_points.len() != parameter_types.len()
+                        || effect.parameter + 1 != parameter_types.len()
+                        || !parameter_types.iter().all(|ty| ty == first_ty)
+                        || &output.ty != inner.as_ref() || !aggregate::ordinary_value(inner)
+                    { return None; }
+                    for (index, &point) in argument_points.iter().enumerate() {
                         let occurrence = self.expression_ordinal(parent, OccurrenceEdge::CallArgument(index));
                         let actual = self.cfg.points.get(point.0)?;
-                        if actual.scope != scope || if index == 0 { actual.successors.as_slice() != [successor] } else { !actual.successors.is_empty() }
+                        let ordered = match argument_points.get(index + 1) {
+                            Some(successor) => actual.successors.as_slice() == [*successor],
+                            // The call CFG point will be appended immediately after the final argument.
+                            None => actual.successors.is_empty(),
+                        };
+                        if actual.scope != scope || !ordered
                             || calls.structure.checked_types.expressions.get(&occurrence) != Some(first_ty)
                             || !matches!((&actual.kind, calls.prepared_plain_name(occurrence)),
                                 (CfgPointKind::Read { binding }, Some(PlainNameIdentity::Lexical(expected)))
                                 if binding == expected)
                         { return None; }
                     }
-                    Some([*first, *second])
+                    Some(argument_points.clone())
                 })();
                 let read_effect_argument = if !calls.declared_unsafe_calls.contains(&ordinal.0)
                 {
@@ -2826,7 +2832,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             let (identity, effect) = calls.imported_shared_readers.get(&ordinal)?;
                             (&identity.source == source && identity.range == *declaration_span).then_some(*effect)
                         })?;
-                        if effect.two_shared_inputs { return None; }
+                        if effect.complete_shared_inputs { return None; }
                         let parameters = &signature?.parameters;
                         let parameter = parameters.get(effect.parameter)?;
                         let ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner } = parameter else {
@@ -2980,7 +2986,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 }
                 if self.joined_local_reborrow {
                     if let Some(arguments) = paired_read_effect {
-                        self.proof_points.shared_scalar_read_calls.extend(arguments.map(|argument| (id, argument)));
+                        self.proof_points.shared_scalar_read_calls.extend(arguments.into_iter().map(|argument| (id, argument)));
                     }
                 }
                 if checked_call_output {
@@ -11739,7 +11745,7 @@ fn shared_scalar_read_effect(
 ) -> Option<SharedScalarReadEffect> {
     if matches!(target, ResolvedCallTarget::LocalCallable(_)) {
         return (calls.local_shared_call_families.get(&ordinal) == Some(&true))
-            .then_some(SharedScalarReadEffect { parameter: 0, descriptor: false, joined_only: false, bool_prefix: false, returns_formal: false, staged_local_forward: false, two_shared_inputs: false });
+            .then_some(SharedScalarReadEffect { parameter: 0, descriptor: false, joined_only: false, bool_prefix: false, returns_formal: false, staged_local_forward: false, complete_shared_inputs: false });
     }
     let ResolvedCallTarget::ModuleCallable {
         source: callee, declaration_span, concrete: ConcreteCallSelection::Declaration,
@@ -12043,7 +12049,7 @@ fn joined_root_reborrow_binding<'a>(
     pointee_reads: &[CfgPointId],
     aliases: &[(CfgPointId, CfgPointId)],
     descendant_sites: &[CfgPointId],
-    read_calls: &[(CfgPointId, CfgPointId)],
+    read_calls: &HashMap<CfgPointId, CfgPointId>,
     write_moves: &[(CfgPointId, CfgPointId, CfgPointId)],
     return_calls: &[(CfgPointId, CfgPointId)],
     checked_releases: &HashMap<&ReferenceBindingId, Vec<CfgPointId>>,
@@ -12224,20 +12230,20 @@ fn joined_root_reborrow_binding<'a>(
                 {
                     continue;
                 }
-                if !writable && matches!(&deref.kind, CfgPointKind::Read { .. })
-                    && matches!(deref.successors.as_slice(), [call]
-                        if read_calls.binary_search(&(*call, rest.id)).is_ok()
-                            && read_calls.binary_search(&(*call, deref.id)).is_ok()
-                            && matches!(&points.get(call.0)?.kind, CfgPointKind::Call { output: 0, argument_points, .. }
-                                if argument_points.as_slice() == [rest.id, deref.id]))
-                {
-                    continue;
-                }
-                if !writable && matches!(&deref.kind, CfgPointKind::Call { output: 0, argument_points, .. }
-                    if matches!(argument_points.as_slice(), [read] if *read == rest.id)
-                        || matches!(argument_points.as_slice(), [scalar, read] if *scalar < *read && *read == rest.id))
-                    && read_calls.binary_search(&(deref.id, rest.id)).is_ok()
-                {
+                if !writable && read_calls.get(&rest.id).is_some_and(|&call| {
+                    match &deref.kind {
+                        CfgPointKind::Call { output: 0, argument_points, .. } =>
+                            call == deref.id && argument_points.last() == Some(&rest.id),
+                        // Existing proof metadata covers the full argument chain.
+                        // Accept only its exact consecutive reads, never other reads
+                        // between the producer and the invocation.
+                        CfgPointKind::Read { .. } if read_calls.get(&deref.id) == Some(&call) =>
+                            points.get(call.0).is_some_and(|point| matches!(&point.kind,
+                                CfgPointKind::Call { output: 0, argument_points, .. }
+                                    if argument_points.windows(2).any(|pair| pair == [rest.id, deref.id]))),
+                        _ => false,
+                    }
+                }) {
                     continue;
                 }
                 if !matches!(&deref.kind, CfgPointKind::ReadPlace {
@@ -13512,6 +13518,8 @@ fn transfer_reference_facts(
     let mut forward_cursor = 0;
     let mut joined_families = Vec::<JoinedLoanFamily<'_>>::new();
     let joined_carrier_releases = joined_releases_by_carrier(original_points, cfg.joined_checked_releases);
+    let joined_call_reads = cfg.shared_scalar_read_calls.iter()
+        .map(|&(call, read)| (read, call)).collect::<HashMap<_, _>>();
     let mut forward_single_observation = None;
     let ordinary_forward = strictly_forward && pending.is_none() && descriptor.is_none();
     let mut errors = Vec::new();
@@ -13717,7 +13725,7 @@ fn transfer_reference_facts(
         {
             joined_carrier_releases.as_ref().and_then(|releases| joined_root_reborrow_binding(
                 original_points, initial_point, cfg.checked_binding_initializers, cfg.checked_pointee_reads,
-                cfg.joined_shared_aliases, cfg.joined_reborrow_descendants, cfg.shared_scalar_read_calls,
+                cfg.joined_shared_aliases, cfg.joined_reborrow_descendants, &joined_call_reads,
                 cfg.exclusive_scalar_write_moves, cfg.joined_shared_return_calls, releases, cfg.scope_exit_bindings,
                 cfg.checked_named_scalar_stores, &grouped_installs, cfg.raw_address_exposures,
             ))
@@ -16149,7 +16157,7 @@ struct SharedScalarReadEffect {
     bool_prefix: bool,
     returns_formal: bool,
     staged_local_forward: bool,
-    two_shared_inputs: bool,
+    complete_shared_inputs: bool,
 }
 
 // A total typed walk of a pure scalar reader. Ordinary unary readers
@@ -16297,20 +16305,11 @@ impl SharedScalarReadEffect {
         source: &SourceIdentity, function: &ScalarFunction, calls: &FunctionCallSites,
         ranked_entries: &mut HashMap<ByteSpan, ByteSpan>,
     ) -> Option<Self> {
-        let (scalar, parameter) = match calls.boundary.parameters.as_slice() {
-            [parameter] => (None, parameter),
-            [scalar, parameter] => (Some(scalar), parameter),
-            _ => return None,
-        };
-        let ScalarType::CheckedReference {
-            mutability: ScalarReferenceMutability::Shared, inner,
-        } = &parameter.ty else { return None };
         if !function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
         {
             return None;
         }
         let [result] = calls.boundary.results.as_slice() else { return None };
-        let descriptor = matches!(inner.as_ref(), ScalarType::Struct(_));
         let [ScalarBlockItem::Expression(expression)] = function.body.items.as_slice() else {
             return None;
         };
@@ -16325,24 +16324,41 @@ impl SharedScalarReadEffect {
                     && binding.block_span == function.body.span && binding.declaration_span == span
                     && binding.kind == ReferenceBindingKind::Declared)
         };
-        if let Some(first) = scalar.filter(|first| first.ty == parameter.ty) {
-            if descriptor || !aggregate::ordinary_value(inner) || &result.ty != inner.as_ref()
-                || !calls.call_occurrences.is_empty()
-                || structure.checked_types.expressions.get(&output) != Some(&result.ty)
-            {
-                return None;
+        let parameters = calls.boundary.parameters.as_slice();
+        if let [first, _, ..] = parameters {
+            if parameters.iter().all(|slot| slot.ty == first.ty) {
+                if let ScalarType::CheckedReference {
+                    mutability: ScalarReferenceMutability::Shared, inner,
+                } = &first.ty {
+                    if !aggregate::ordinary_value(inner) || &result.ty != inner.as_ref()
+                        || !calls.call_occurrences.is_empty()
+                        || structure.checked_types.expressions.get(&output) != Some(&result.ty)
+                    {
+                        return None;
+                    }
+                    let formals = parameters.iter().collect::<Vec<_>>();
+                    exact_joined_scalar_reader(expression, output, structure, &formals,
+                        None, inner, &formal_name)?;
+                    return Some(Self { parameter: parameters.last()?.ordinal, descriptor: false, joined_only: true,
+                        bool_prefix: false, returns_formal: false, staged_local_forward: false, complete_shared_inputs: true });
+                }
             }
-            exact_joined_scalar_reader(expression, output, structure, &[first, parameter],
-                None, inner, &formal_name)?;
-            return Some(Self { parameter: parameter.ordinal, descriptor: false, joined_only: true,
-                bool_prefix: false, returns_formal: false, staged_local_forward: false, two_shared_inputs: true });
         }
+        let (scalar, parameter) = match parameters {
+            [parameter] => (None, parameter),
+            [scalar, parameter] => (Some(scalar), parameter),
+            _ => return None,
+        };
+        let ScalarType::CheckedReference {
+            mutability: ScalarReferenceMutability::Shared, inner,
+        } = &parameter.ty else { return None };
+        let descriptor = matches!(inner.as_ref(), ScalarType::Struct(_));
         if scalar.is_none() && result.ty == parameter.ty && aggregate::ordinary_value(inner)
             && calls.call_occurrences.is_empty() && matches!(expression, ScalarExpression::Name { .. })
             && formal_name(output, parameter.span)
             && structure.checked_types.expressions.get(&output) == Some(&result.ty)
         {
-            return Some(Self { parameter: parameter.ordinal, descriptor: false, joined_only: false, bool_prefix: false, returns_formal: true, staged_local_forward: false, two_shared_inputs: false });
+            return Some(Self { parameter: parameter.ordinal, descriptor: false, joined_only: false, bool_prefix: false, returns_formal: true, staged_local_forward: false, complete_shared_inputs: false });
         }
         if if descriptor { !aggregate::ordinary_value(&result.ty) || !calls.call_occurrences.is_empty() }
             else { &result.ty != inner.as_ref() || !aggregate::ordinary_value(inner) } {
@@ -16372,7 +16388,7 @@ impl SharedScalarReadEffect {
             exact_joined_scalar_reader(expression, output, structure, &[parameter], scalar,
                 inner, &formal_name)?;
             return Some(Self { parameter: parameter.ordinal, descriptor: false,
-                joined_only: true, bool_prefix: scalar.is_some(), returns_formal: false, staged_local_forward: false, two_shared_inputs: false });
+                joined_only: true, bool_prefix: scalar.is_some(), returns_formal: false, staged_local_forward: false, complete_shared_inputs: false });
         }
         if scalar.is_some_and(|scalar| &scalar.ty != inner.as_ref() || !aggregate::ordinary_value(&scalar.ty)) {
             return None;
@@ -16445,7 +16461,7 @@ impl SharedScalarReadEffect {
         (formal_name(pointer, parameter.span)
             && structure.checked_types.expressions.get(&pointer) == Some(&parameter.ty)
             && structure.checked_types.expressions.get(&read) == Some(&result.ty))
-            .then_some(Self { parameter: parameter.ordinal, descriptor, joined_only: false, bool_prefix: false, returns_formal: false, staged_local_forward: false, two_shared_inputs: false })
+            .then_some(Self { parameter: parameter.ordinal, descriptor, joined_only: false, bool_prefix: false, returns_formal: false, staged_local_forward: false, complete_shared_inputs: false })
     }
 }
 
@@ -20082,7 +20098,7 @@ fn ground_shared_reader_forwarders<'a>(
             }
         }
         grounded.extend(calls.shared_scalar_read_effects.iter().filter_map(|(&declaration, effect)| {
-            (effect.parameter == 0 && !effect.descriptor && !effect.two_shared_inputs).then_some((index, declaration,
+            (effect.parameter == 0 && !effect.descriptor && !effect.complete_shared_inputs).then_some((index, declaration,
                 if effect.returns_formal { SharedForwardKind::ReturnedFormal } else { SharedForwardKind::ScalarRead },
                 !effect.joined_only && !effect.returns_formal))
         }));
@@ -20095,7 +20111,7 @@ fn ground_shared_reader_forwarders<'a>(
                 let staged_local_forward = target.3 && index == target.0;
                 rows[index].1.shared_scalar_read_effects.insert(declaration, SharedScalarReadEffect {
                     parameter: 0, descriptor: false, joined_only: true, bool_prefix: false,
-                    returns_formal: target.2 == SharedForwardKind::ReturnedFormal, staged_local_forward, two_shared_inputs: false,
+                    returns_formal: target.2 == SharedForwardKind::ReturnedFormal, staged_local_forward, complete_shared_inputs: false,
                 });
                 grounded.push((index, declaration, target.2, staged_local_forward));
             }
@@ -20200,7 +20216,7 @@ fn resolve_module_call_sites(
             if ranked_reader_entries.contains_key(target) {
                 shared_scalar_read_effects.insert(declaration, SharedScalarReadEffect {
                     parameter: 1, descriptor: false, joined_only: true,
-                    bool_prefix: true, returns_formal: false, staged_local_forward: true, two_shared_inputs: false,
+                    bool_prefix: true, returns_formal: false, staged_local_forward: true, complete_shared_inputs: false,
                 });
             }
         }
