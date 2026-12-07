@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "1cdb997c5ebfa74049b260376d039bcf9c38bc61",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "9f7a9d3a3d890b2ee7f9a0819aba39fb965a3408b1674c8d225dd83a7fb004d0",
+  "patch_sha256": "5e1d2a364a85df6d54323435027835e6f3d9ee8cc3d23c9d75824e8a03b537cd",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -344,7 +344,7 @@
       "path": "crates/wosy-cli/src/installed_main_flow.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "1067becb240ee5b44abd26daff7f031676c651fda6c08d200f5349495a14eb7e"
+      "sha256": "ef360c4a120a50ab76c96ccea753a536d741aadb1a993fe12662896aa3b8320d"
     },
     {
       "path": "crates/wosy-cli/src/lib.rs",

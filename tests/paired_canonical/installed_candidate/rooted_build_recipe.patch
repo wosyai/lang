@@ -3056,10 +3056,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..1eb0a0f
+index 0000000..2c7f448
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,723 @@
+@@ -0,0 +1,819 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -3679,6 +3679,102 @@ index 0000000..1eb0a0f
 +                crate::canonical_check_capture::evaluate_captured_command(vec![capture], stores, demand)
 +            })).unwrap();
 +            assert_eq!(delivered, warm_delivery);
++        }
++        drop(worker);
++        runtime.block_on(Arc::try_unwrap(store).ok().unwrap().close()).unwrap();
++    }
++
++    #[test]
++    fn configured_wire_runs_check_in_the_owner_with_only_admitted_cst() {
++        use crate::canonical_check_owner::{read, send, run_retained};
++        use crate::configured_check_delivery::{CheckEffect};
++        use crate::configured_check_delivery_wire::{self as delivery_wire, CheckDeliveryMessage};
++        use std::io::{BufReader, Cursor};
++        use wosy_project::{ProjectConfiguration, ProjectContext};
++        let project_directory = super::local_daemon_socket::TestScratch::new().unwrap();
++        let directory = project_directory.path().join("graph");
++        fs::create_dir(&directory).unwrap();
++        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
++        let store = Arc::new(runtime.block_on(async { SourceStore::open(&directory, 8 << 20).unwrap() }));
++        let two = NonZeroUsize::new(2).unwrap();
++        let worker = SourceStorageWorker::new(store.clone(), runtime.handle().clone(), two, two, two).unwrap();
++        let policy = ParserPolicy { schema: NodeId(*wosy_syntax::base_cst_schema()), categories: vec![] };
++        let demand = crate::canonical_check_owner::CheckDemand {
++            main_flow_only: true, limit: None, dependencies: false,
++        };
++        for (label, output) in [("native", "native"), ("wasm", "wasm-wasip1")] {
++            let root = project_directory.path().canonicalize().unwrap().join(label);
++            fs::create_dir_all(root.join("src")).unwrap();
++            fs::write(root.join("wosy.toml"), format!(r#"
++[package]
++name = "app"
++default_target = "app"
++source_root = "src"
++[comments]
++categories = []
++[builders]
++[runners]
++[targets.app]
++root = "src/main.w"
++default_profile = "dev"
++[targets.app.artifacts.main]
++artifact = "RuntimeStdio"
++[targets.app.artifacts.main.profiles.dev]
++backend = "llvm"
++output = "{output}"
++builder = "never"
++run_runner = "never"
++[targets.app.profiles.dev]
++main_artifact = "main"
++"#)).unwrap();
++            let text = r#"%%start
++i32 value = 3 + 6;
++core.require(value == 10, { .stdout = "owner-authored"; .stderr = ""; .code = 31; .files = []; });
++%%end
++"#;
++            fs::write(root.join("src/main.w"), text).unwrap();
++            let (configuration, manifest) = ProjectConfiguration::load_with_manifest(&root).unwrap();
++            let project = ProjectContext::from_manifest(&root, "app", manifest.as_table()).unwrap();
++            let layout = configuration.artifact_profile("app", "dev").unwrap().2.target_layout().unwrap();
++            let mut observed = None;
++            let graph = crate::canonical_loader::observe_check_graph(&root, &project, &configuration, None, None,
++                |_, _| Ok(None), |id, fresh| {
++                    let parse = fresh.result();
++                    let (node, delta) = wosy_cli::source_preparation::pack_authenticated_authored_file(
++                        id, &policy, parse.canonical_cst(), &parse.comments,
++                    ).map_err(|error| error.to_string())?;
++                    observed = Some((id.clone(), parse.source.clone(), node, delta));
++                    Ok(())
++                }).unwrap();
++            let (file, source, node, delta) = observed.unwrap();
++            runtime.block_on(store.retain_fresh_authored_file_from_bound_compiler(node, &delta, &policy)).unwrap();
++            fs::remove_file(root.join("src/main.w")).unwrap();
++
++            let mut requests = Vec::new();
++            send(&mut requests, &serde_json::json!({
++                "target": "app", "policy": policy, "file": file, "source": source,
++            })).unwrap();
++            send(&mut requests, &"select").unwrap();
++            send(&mut requests, &serde_json::json!({
++                "target": "app", "profile": "dev", "layout": layout, "categories": [],
++                "opaque_artifact": false, "exports": null,
++                "demand": {"main_flow_only": true, "limit": null, "dependencies": false},
++                "manifest_digest": *blake3::hash(manifest.raw().as_bytes()).as_bytes(),
++                "graph": graph,
++            })).unwrap();
++            send(&mut requests, &"published").unwrap();
++            let mut responses = Vec::new();
++            runtime.block_on(run_retained(&root, Some("app"), "dev", demand, [9; 32], &store, &worker,
++                &mut BufReader::new(Cursor::new(requests)), &mut responses)).unwrap();
++            let mut response = BufReader::new(Cursor::new(responses));
++            assert_eq!(read::<String>(&mut response).unwrap(), "ready");
++            assert!(read::<serde_json::Value>(&mut response).unwrap()["cst"].is_array());
++            assert_eq!(read::<String>(&mut response).unwrap(), "selected");
++            let CheckDeliveryMessage::Complete { delivery } = delivery_wire::read(&mut response).unwrap()
++                else { panic!("configured owner did not return a completed result"); };
++            assert_eq!(delivery.status, 31);
++            assert_eq!(delivery.effects, [CheckEffect::Stdout { bytes: b"owner-authored".to_vec() }]);
++            assert!(!root.join(".wosy/outputs/check").exists());
 +        }
 +        drop(worker);
 +        runtime.block_on(Arc::try_unwrap(store).ok().unwrap().close()).unwrap();
