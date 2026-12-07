@@ -923,7 +923,7 @@ index 0000000..69afdf3
 +        Ok(())
 +}
 diff --git a/crates/wosy-cli/src/canonical_check_queries.rs b/crates/wosy-cli/src/canonical_check_queries.rs
-index 4627236..87ca664 100644
+index 4627236..ac80b4d 100644
 --- a/crates/wosy-cli/src/canonical_check_queries.rs
 +++ b/crates/wosy-cli/src/canonical_check_queries.rs
 @@ -2,7 +2,7 @@
@@ -935,7 +935,7 @@ index 4627236..87ca664 100644
  use wosy_protocol::{NodeId, canonical_check_value::ScalarFact};
  use super::canonical_check_owner::{read, send, Result};
 
-@@ -62,47 +62,100 @@ enum Reply {
+@@ -62,51 +62,224 @@ enum Reply {
      Committed,
  }
 
@@ -1065,11 +1065,135 @@ index 4627236..87ca664 100644
 +            RoutedRequest::Complete => {
 +                for owner in owners { owner.commit(storage).await?; }
 +                return send(w, &Reply::Committed);
++            }
++        }
++    }
++}
++
++
++// The installed owner can call the compiler's synchronous memo seam while
++// the same graph owner performs async transactions. Requests remain inside
++// the daemon; the command socket protocol and its ownership do not change.
++mod direct {
++    use super::*;
++    use std::rc::Rc;
++    use tokio::sync::{mpsc, oneshot};
++    use wosy_compiler::{CheckMemoDependency, ProducedCheckScalar, ScalarCheckQueryStore};
++
++    struct Work {
++        owner: usize,
++        request: Request,
++        reply: oneshot::Sender<Result<Reply>>,
++    }
++
++    struct CompilerQueries {
++        owner: usize,
++        transfer: mpsc::Sender<Work>,
++    }
++
++    impl CompilerQueries {
++        fn request(&self, request: Request) -> Option<Reply> {
++            let (reply, receive) = oneshot::channel();
++            self.transfer.blocking_send(Work { owner: self.owner, request, reply }).ok()?;
++            receive.blocking_recv().ok()?.ok()
++        }
++
++        fn typed(id: [u8; 32], dependencies: &[CheckMemoDependency]) -> Query {
++            Query { id, dependencies: dependencies.iter().map(|d| {
++                if d.scalar.is_some() { Dependency::Value(ValueDependency { scalar_fact_of: d.producer }) }
++                else { Dependency::Proof(d.producer) }
++            }).collect() }
++        }
++
++        fn legacy(id: [u8; 32], dependencies: &[[u8; 32]]) -> Query {
++            Query { id, dependencies: dependencies.iter().copied().map(Dependency::Proof).collect() }
++        }
++
++        fn load_exact(&self, query: Query) -> Option<Vec<u8>> {
++            match self.request(Request::Load { query }) {
++                Some(Reply::Loaded { proof }) => proof,
++                _ => None,
              }
 -            Request::Done => return send(w, &Reply::Committed),
++        }
++
++        fn save_exact(&self, query: Query, proof: &[u8], scalar_fact: Option<ScalarFact>) {
++            let _ = self.request(Request::Save { query, proof: proof.to_vec(), scalar_fact });
          }
      }
++
++    impl ScalarCheckQueryStore for CompilerQueries {
++        fn load(&self, id: [u8; 32], dependencies: &[[u8; 32]]) -> Option<Vec<u8>> {
++            self.load_exact(Self::legacy(id, dependencies))
++        }
++
++        fn save(&self, id: [u8; 32], dependencies: &[[u8; 32]], proof: &[u8]) {
++            self.save_exact(Self::legacy(id, dependencies), proof, None);
++        }
++
++        fn restored(&self, id: [u8; 32], dependencies: &[[u8; 32]]) {
++            let _ = self.request(Request::Restore { query: Self::legacy(id, dependencies) });
++        }
++
++        fn accepts_typed_scalar_inputs(&self) -> bool { true }
++
++        fn load_typed(&self, id: [u8; 32], dependencies: &[CheckMemoDependency]) -> Option<Vec<u8>> {
++            self.load_exact(Self::typed(id, dependencies))
++        }
++
++        fn save_typed(&self, id: [u8; 32], dependencies: &[CheckMemoDependency], proof: &[u8], scalar: ProducedCheckScalar) {
++            let scalar = match scalar {
++                ProducedCheckScalar::Bool(value) => ScalarFact::Bool(value),
++                ProducedCheckScalar::Signed { width, bits } => ScalarFact::Signed { width, bits: u128::from_le_bytes(bits) },
++                ProducedCheckScalar::Unsigned { width, bits } => ScalarFact::Unsigned { width, bits: u128::from_le_bytes(bits) },
++            };
++            self.save_exact(Self::typed(id, dependencies), proof, Some(scalar));
++        }
++
++        fn restored_typed(&self, id: [u8; 32], dependencies: &[CheckMemoDependency]) {
++            let _ = self.request(Request::Restore { query: Self::typed(id, dependencies) });
++        }
++    }
++
++    pub(in super::super) async fn evaluate<T>(
++        storage: &SourceStorageWorker,
++        mut owners: Vec<OwnerQueries>,
++        check: impl FnOnce(Vec<Rc<dyn ScalarCheckQueryStore>>) -> Result<T> + Send + 'static,
++    ) -> Result<T>
++    where T: Send + 'static {
++        let (transfer, mut requests) = mpsc::channel::<Work>(1);
++        let count = owners.len();
++        let compiler = tokio::task::spawn_blocking(move || {
++            let stores = (0..count).map(|owner| Rc::new(CompilerQueries { owner, transfer: transfer.clone() })
++                as Rc<dyn ScalarCheckQueryStore>).collect();
++            drop(transfer);
++            check(stores)
++        });
++
++        let mut first_error = None;
++        while let Some(Work { owner, request, reply }) = requests.recv().await {
++            let result = match owners.get_mut(owner) {
++                Some(queries) if first_error.is_none() => queries.answer(storage, request).await,
++                Some(_) => Err("an earlier canonical Check storage phase failed".into()),
++                None => Err("Check query addressed an unselected package owner".into()),
++            };
++            if let Err(e) = &result {
++                first_error.get_or_insert_with(|| e.to_string());
++            }
++            let _ = reply.send(result);
++        }
++        let evaluated = compiler.await??;
++        if let Some(error) = first_error { return Err(error.into()); }
++        for owner in owners { owner.commit(storage).await?; }
++        Ok(evaluated)
++    }
  }
+
++pub(super) use direct::evaluate as evaluate_canonical_locally;
++
+ fn confirm(confirmed: &mut BTreeMap<[u8; 32], ConfirmedQuery>, key: [u8; 32], node: ConfirmedQuery) -> Result<()> {
+     if let Some(previous) = confirmed.get(&key) {
+         if *previous != node {
 diff --git a/crates/wosy-cli/src/canonical_loader.rs b/crates/wosy-cli/src/canonical_loader.rs
 index 648189b..8cbdecd 100644
 --- a/crates/wosy-cli/src/canonical_loader.rs
@@ -1857,10 +1981,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..af50a29
+index 0000000..ee2eab2
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,729 @@
+@@ -0,0 +1,832 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -2491,6 +2615,109 @@ index 0000000..af50a29
 +        drop(worker);
 +        runtime.block_on(Arc::try_unwrap(store).ok().unwrap().close()).unwrap();
 +    }
++
++    #[test]
++    fn captured_check_executes_inside_the_graph_owner_and_reuses_its_typed_results() {
++        use crate::{canonical_check_queries::{OwnerQueries, evaluate_canonical_locally}, configured_check as check};
++        use std::collections::BTreeMap;
++        use wosy_project::{ProjectContext, ProjectConfiguration};
++        let temp = super::local_daemon_socket::TestScratch::new().unwrap();
++        let directory = temp.path().join("graph");
++        fs::create_dir(&directory).unwrap();
++        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
++        let _guard = runtime.enter();
++        let store = Arc::new(runtime.block_on(async { SourceStore::open(&directory, 8 << 20).unwrap() }));
++        let two = NonZeroUsize::new(2).unwrap();
++        let worker = SourceStorageWorker::new(store.clone(), runtime.handle().clone(), two, two, two).unwrap();
++        let path = PackageRelativePath::new("src/main.w".into()).unwrap();
++        let policy = ParserPolicy { schema: NodeId(*wosy_syntax::base_cst_schema()), categories: vec![] };
++
++        for (label, output) in [("native","native"), ("wasm","wasm-wasip1")] {
++            let root = temp.path().canonicalize().unwrap().join(label);
++            fs::create_dir_all(root.join("src")).unwrap();
++            fs::write(root.join("wosy.toml"),format!(r#"
++[package]
++name = "app"
++default_target = "app"
++source_root = "src"
++[comments]
++categories = []
++[builders]
++[runners]
++[targets.app]
++root = "src/main.w"
++default_profile = "dev"
++[targets.app.artifacts.main]
++artifact = "RuntimeStdio"
++[targets.app.artifacts.main.profiles.dev]
++backend = "llvm"
++output = "{output}"
++builder = "never"
++run_runner = "never"
++[targets.app.profiles.dev]
++main_artifact = "main"
++"#)).unwrap();
++            let text = r#"%%start
++i32 value = 5 + 7;
++core.require(value == 11, { .stdout = "received"; .stderr = ""; .code = 1; .files = []; });
++%%end
++"#;
++            fs::write(root.join("src/main.w"),text).unwrap();
++            let (config, manifest) = ProjectConfiguration::load_with_manifest(&root).unwrap();
++            let project = ProjectContext::from_manifest(&root, "app", manifest.as_table()).unwrap();
++            let layout = config.artifact_profile("app", "dev").unwrap().2.target_layout().unwrap();
++            let scope = wosy_compiler::ScalarCheckerScope::MainFlowOnly;
++            let mut fresh_file = None;
++            let staged = check::prepare_target_from_manifest_with_cst(&root, &config, &manifest,
++                Some("app"), "dev", scope, Some(Vec::new()), |_, _| Ok(None), |id, parse| {
++                    let result = parse.result();
++                    let cst = result.canonical_cst();
++                    let (file, data) = wosy_cli::source_preparation::pack_authenticated_authored_file(
++                        id, &policy, cst, &result.comments).map_err(|error| error.to_string())?;
++                    assert!(fresh_file.replace((id.clone(), cst.clone(), file, data)).is_none());
++                    Ok(())
++                }).unwrap();
++            let graph = staged.graph;
++            let (identity, cst, file, data) = fresh_file.unwrap();
++            assert_eq!(identity.path, path);
++            runtime.block_on(store.retain_fresh_authored_file_from_bound_compiler(file, &data, &policy)).unwrap();
++            let selection = wosy_daemon::CanonicalCheckSelection {
++                project: identity.project.clone(), target: "app".into(), profile: "dev".into(),
++                main_flow_only: true,
++                graph: NodeId(*blake3::hash(&serde_json::to_vec(&graph).unwrap()).as_bytes()),
++                configuration: NodeId(*blake3::hash(manifest.raw().as_bytes()).as_bytes()),
++                epoch: NodeId(*blake3::hash(label.as_bytes()).as_bytes()),
++            };
++            // From this point the evaluation gets only the accepted graph and
++            // CST. No source file is available to reopen.
++            fs::remove_file(root.join("src/main.w")).unwrap();
++            let call = || {
++                let owners = vec![OwnerQueries::new(selection.clone(), vec![file])];
++                let (root, config, project, graph, identity, cst) =
++                    (root.clone(), config.clone(), project.clone(), graph.clone(), identity.clone(), cst.clone());
++                runtime.block_on(evaluate_canonical_locally(&worker, owners, move |mut stores| {
++                    let inputs = crate::canonical_loader::load_captured_configured_check(
++                        &project, &config, graph, BTreeMap::from([(identity,cst)]), false, &[])
++                        .map_err(|error| format!("cannot derive admitted Check: {error:?}"))?;
++                    let work = check::prepare_configured_check_captured(&root, inputs, Vec::new(), layout,
++                        scope, false, None).check.map_err(|error| format!("{error:?}"))?
++                        .run_ordered_with_queries(stores.remove(0));
++                    let report = work.0.map_err(|error| format!("{error:?}"))?;
++                    assert_eq!(report.directives.len(), 1);
++                    Ok(work.1)
++                })).unwrap()
++            };
++            let cold = call();
++            assert!(cold.evaluated > 0);
++            assert_eq!(cold.restored, 0);
++            let warm = call();
++            assert_eq!(warm.restored, cold.evaluated);
++            assert_eq!(warm.evaluated, 0);
++        }
++        drop(worker);
++        runtime.block_on(Arc::try_unwrap(store).ok().unwrap().close()).unwrap();
++    }
++
 +    #[test]
 +    fn same_retained_graph_builds_exact_llvm_for_edited_workspaces() {
 +        use wosy_cli::{source_recovery::ClientSourceLimits, source_state::{SqliteSourceState, AcknowledgedOrdinaryLlvm}};
