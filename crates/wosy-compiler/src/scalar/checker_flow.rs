@@ -11673,9 +11673,44 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 #[cfg(feature = "internal-checker")]
                 if calls.assignments.get(&(group.block, group.item))?.destinations().len() > 1 {
                     if !COLLECT || USE_IMPORTED_BOUND { return None; }
-                    if SUSPEND_CALL && suspend_integer {
+                    if roots.callable_history.is_some_and(|tracker| tracker.borrow().shared)
+                        || (SUSPEND_CALL && suspend_integer)
+                    {
                         if let Some((pending, destination, ty)) = parallel_assignment_call(calls, roots, group) {
                             let call = pending.occurrence;
+                            if let Some(histories) = roots.callable_history.filter(|tracker| tracker.borrow().shared) {
+                                if roots.park_history_call(call) {
+                                    *cursor = IntegerBlockCursor { block, next, depth, path, branches, terminal,
+                                        guard, assignment_call: None };
+                                    return Some(IntegerControl::PendingCall(ExactCallEffect::Scalar {
+                                        call, binding: Some(destination), ty,
+                                    }));
+                                }
+                                let handle = handle_call.as_mut()?;
+                                let signature = calls.checked_call_signatures.get(&call)?;
+                                let span = calls.occurrences.get(call.0)?.span;
+                                let width = roots.axes.len();
+                                let mut survivors = IntegerInputs::default();
+                                for mut row in std::mem::take(&mut path.0) {
+                                    {
+                                        let mut tracker = histories.borrow_mut();
+                                        tracker.charge(row.len().saturating_add(3))?;
+                                        let boundary = tracker.boundary(span, false);
+                                        tracker.append(&mut row, boundary);
+                                    }
+                                    let exact = IntegerInputs(vec![row]);
+                                    let argument = actual_nested_argument(calls, call, roots, &exact, true, false, None);
+                                    let operands = argument.callable_history_operands()?;
+                                    let result = handle(calls, call, signature, argument, ty)?;
+                                    append_unary_history_return(histories, &exact, operands, result, ty, span,
+                                        roots, &mut survivors)?;
+                                }
+                                let mut changes = pending.changes;
+                                changes[pending.destination] = Some(ParallelScalarSource::Copy(width));
+                                let work = roots.ordinary_local_work.get_or_insert(0);
+                                path = survivors.parallel_overwrite_with_temporary(&changes, 1, work)?;
+                                continue;
+                            }
                             *cursor = IntegerBlockCursor { block, next, depth, path, branches, terminal,
                                 guard, assignment_call: Some(PendingAssignmentCall::Parallel(pending)) };
                             return Some(IntegerControl::PendingCall(ExactCallEffect::Scalar {
@@ -12123,8 +12158,8 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             let operands = argument.callable_history_operands()?;
                             let result = handle(calls, origin.call, signature, argument, &receiver.ty)?;
                             let mut tracker = histories.borrow_mut();
-                            let steps = tracker.scalar_return_steps.take()?;
                             if let [Some(first), Some(second)] = operands {
+                                let steps = tracker.scalar_return_steps.take()?;
                                 let ActualCallResult::PartitionedIntegerPair(pair) = result else { return None; };
                                 let axes = [first, second].map(|operand| match operand {
                                     CallableHistoryOperand::Axis(_, axis) => Some(axis), CallableHistoryOperand::Exact(_) => None,
@@ -12153,39 +12188,9 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                 }
                                 continue;
                             }
-                            let (axis, value) = match operands {
-                                [Some(CallableHistoryOperand::Axis(_, axis)), None] => (Some(axis), None),
-                                [Some(CallableHistoryOperand::Exact((_, value))), None] => (None, Some(value)),
-                                _ => return None,
-                            };
-                            let ActualCallResult::PartitionedInteger(pieces) = result else { return None; };
-                            if pieces.len() != steps.len() || (axis.is_none() && pieces.len() > 1) { return None; }
-                            for (piece, steps) in pieces.into_iter().zip(steps) {
-                                tracker.charge(1)?;
-                                let mut work = tracker.work.get();
-                                let returned = if let Some(axis) = axis {
-                                    let mut joined = ScalarOutputRows::Bound(IntegerInputs::default());
-                                    transfer_unary_return_partitions(&exact.0, axis, roots.axes.get(axis)?.1,
-                                        &receiver.ty, roots.axes.len(), std::slice::from_ref(&piece), &mut joined,
-                                        &mut roots.affine_work, Some(&mut work))?;
-                                    let ScalarOutputRows::Bound(rows) = joined else { return None; };
-                                    rows
-                                } else {
-                                    let literal = singleton_return_from_partitions(std::slice::from_ref(&piece),
-                                        value?, &receiver.ty, &mut work)?;
-                                    charge_call_work(&mut work, exact.0.first()?.len())?;
-                                    let mut rows = IntegerInputs(exact.0.clone());
-                                    rows.append_local(IntegerSet::singleton(&literal));
-                                    rows
-                                };
-                                tracker.work.set(work);
-                                for mut row in returned.0 {
-                                    tracker.resume_history(&mut row, &steps)?;
-                                    let returned = tracker.boundary(span, true);
-                                    tracker.append(&mut row, returned);
-                                    survivors.0.push(row);
-                                }
-                            }
+                            drop(tracker);
+                            append_unary_history_return(histories, &exact, operands, result,
+                                &receiver.ty, span, roots, &mut survivors)?;
                         }
                         roots.add(&origin.binding, &receiver.ty);
                         path = survivors;
@@ -12982,6 +12987,53 @@ fn transfer_unary_return_partitions(
                 IntegerPartitionOutput::InputAlias => joined.push_alias(next, axis)?,
                 IntegerPartitionOutput::InputAffine(_) => joined.push_affine(next, plan?)?,
             }
+        }
+    }
+    Some(())
+}
+
+/// Normalize unary child receipts in their caller's pre-write coordinates.
+/// The caller decides whether the last coordinate is a local or a temporary.
+#[cfg(feature = "internal-checker")]
+fn append_unary_history_return(
+    histories: &std::cell::RefCell<CallableHistories<'_>>, exact: &IntegerInputs,
+    operands: [Option<CallableHistoryOperand<'_>>; 2], result: ActualCallResult,
+    ty: &ScalarType, span: wosy_syntax::ByteSpan, roots: &mut IntegerRoots<'_>,
+    survivors: &mut IntegerInputs,
+) -> Option<()> {
+    let mut tracker = histories.borrow_mut();
+    let steps = tracker.scalar_return_steps.take()?;
+    let (axis, value) = match operands {
+        [Some(CallableHistoryOperand::Axis(_, axis)), None] => (Some(axis), None),
+        [Some(CallableHistoryOperand::Exact((_, value))), None] => (None, Some(value)),
+        _ => return None,
+    };
+    let ActualCallResult::PartitionedInteger(pieces) = result else { return None; };
+    if pieces.len() != steps.len() || (axis.is_none() && pieces.len() > 1) { return None; }
+    for (piece, steps) in pieces.into_iter().zip(steps) {
+        tracker.charge(1)?;
+        let mut work = tracker.work.get();
+        let returned = if let Some(axis) = axis {
+            let mut joined = ScalarOutputRows::Bound(IntegerInputs::default());
+            transfer_unary_return_partitions(&exact.0, axis, roots.axes.get(axis)?.1,
+                ty, roots.axes.len(), std::slice::from_ref(&piece), &mut joined,
+                &mut roots.affine_work, Some(&mut work))?;
+            let ScalarOutputRows::Bound(rows) = joined else { return None; };
+            rows
+        } else {
+            let literal = singleton_return_from_partitions(std::slice::from_ref(&piece),
+                value?, ty, &mut work)?;
+            charge_call_work(&mut work, exact.0.first()?.len())?;
+            let mut rows = IntegerInputs(exact.0.clone());
+            rows.append_local(IntegerSet::singleton(&literal));
+            rows
+        };
+        tracker.work.set(work);
+        for mut row in returned.0 {
+            tracker.resume_history(&mut row, &steps)?;
+            let returned = tracker.boundary(span, true);
+            tracker.append(&mut row, returned);
+            survivors.0.push(row);
         }
     }
     Some(())
