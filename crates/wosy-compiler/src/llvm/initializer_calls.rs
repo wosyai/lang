@@ -7,6 +7,7 @@ pub(super) struct InitializerSymbols {
     functions: HashMap<SourceIdentity, HashMap<ByteSpan, (String, String)>>,
     externs: HashMap<SourceSpan, String>,
     callable_bindings: HashMap<SourceSpan, String>,
+    field_receivers: HashMap<SourceSpan, String>,
 }
 
 impl InitializerSymbols {
@@ -40,7 +41,13 @@ impl InitializerSymbols {
             self.callable_bindings
                 .insert(SourceSpan::new(source.clone(), binding.name_span), binding.name.clone());
         }
+        if matches!(binding.declared_type, ScalarType::Struct(_)) {
+            self.field_receivers.insert(SourceSpan::new(source.clone(), binding.name_span), binding.name.clone());
+        }
         for receiver in binding.receivers.iter().skip(1) {
+            if matches!(receiver.ty, ScalarType::Struct(_)) {
+                self.field_receivers.insert(SourceSpan::new(source.clone(), receiver.name_span), receiver.name.clone());
+            }
             if matches!(receiver.ty, ScalarType::Callable { .. }) {
                 self.callable_bindings
                     .insert(SourceSpan::new(source.clone(), receiver.name_span), receiver.name.clone());
@@ -212,12 +219,28 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
             return None;
         }
         let identity = if let Some(nodes) = self.body_call_nodes {
-            match nodes.plain_name(expression)? {
-                PlainNameIdentity::ModuleValue(declaration) => Cow::Borrowed(declaration),
-                PlainNameIdentity::Lexical(_) | PlainNameIdentity::Null => return None,
+            match expression {
+                ScalarExpression::Name { .. } => match nodes.plain_name(expression)? {
+                    PlainNameIdentity::ModuleValue(declaration) => Cow::Borrowed(declaration),
+                    PlainNameIdentity::Lexical(_) | PlainNameIdentity::Null => return None,
+                },
+                ScalarExpression::Member { .. } => Cow::Borrowed(nodes.qualified_callable_value(expression)?),
+                _ => return None,
             }
         } else if let Some(nodes) = self.initializer_nodes {
-            Cow::Owned(nodes.named_module_value(expression)?)
+            match expression {
+                ScalarExpression::Name { .. } => Cow::Owned(nodes.named_module_value(expression)?),
+                ScalarExpression::Member { .. } => {
+                    let member = nodes.member(expression).ok()?;
+                    let crate::scalar::control::InitializationMember::Module { declaration, .. } =
+                        member.identity else { return None };
+                    if !matches!(member.ty, ScalarType::Callable { .. }) {
+                        return None;
+                    }
+                    Cow::Borrowed(declaration)
+                }
+                _ => return None,
+            }
         } else {
             return None;
         };
@@ -230,23 +253,18 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
 
     pub(super) fn indirect_storage(
         &self,
+        context: &'ctx Context,
         call: &IndirectCall<'_>,
+        receiver: Option<&str>,
         name: &str,
-    ) -> Option<StorageBinding<'ctx>> {
+    ) -> Result<Option<StorageBinding<'ctx>>, String> {
         let module_slot = |declaration: &SourceSpan| {
             let binding = self.initializer_symbols?.callable_binding_name(declaration)?;
-            let (global, ty) = if self.project_names.is_some() {
-                self.all_globals.get(&project_global_name(&declaration.source, binding))?
-            } else {
-                self.globals.get(binding)?
-            };
-            Some((global.as_pointer_value(), ty.clone()))
+            self.named_module_slot(declaration, binding)
         };
-        match call {
+        let field_slot = |field, base| self.checked_callable_field(context, field, base);
+        Ok(match call {
             IndirectCall::Body { target: ResolvedCallTarget::LocalCallable(binding), .. } => {
-                // The target comes from the exact occurrence already bound
-                // to this body. The storage lookup still checks which authored
-                // token owns the slot currently occupying the textual name.
                 self.storage.checked_get(name, binding.declaration_span).cloned()
             }
             IndirectCall::Body { target: ResolvedCallTarget::ModuleCallable {
@@ -254,8 +272,59 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
             }, .. } => module_slot(&SourceSpan::new(source.clone(), *declaration_span)),
             IndirectCall::Initializer { target: ModuleInitializationCallTarget::CallableBinding(declaration), .. } =>
                 module_slot(declaration).or_else(|| self.storage.checked_get(name, declaration.range).cloned()),
+            IndirectCall::Body { target: ResolvedCallTarget::CallableField { receiver_place, field }, .. } => {
+                let crate::ScalarPlace::Name { name, .. } = &receiver_place.place else {
+                    return Ok(None);
+                };
+                let Some(base) = self.storage.checked_get(name, receiver_place.binding.declaration_span).cloned() else {
+                    return Ok(None);
+                };
+                field_slot(field, base)?
+            }
+            IndirectCall::Initializer { target: ModuleInitializationCallTarget::CallableField {
+                receiver: declaration, field,
+            }, .. } => {
+                let base = self.initializer_symbols
+                    .and_then(|symbols| symbols.field_receivers.get(declaration))
+                    .and_then(|name| self.named_module_slot(declaration, name))
+                    .or_else(|| self.storage.checked_get(receiver?, declaration.range).cloned());
+                let Some(base) = base else { return Ok(None) };
+                field_slot(field, base)?
+            }
             _ => None,
+        })
+    }
+
+    fn checked_callable_field(
+        &self,
+        context: &'ctx Context,
+        field: &crate::scalar::ScalarStructFieldId,
+        base: StorageBinding<'ctx>,
+    ) -> Result<Option<StorageBinding<'ctx>>, String> {
+        let (pointer, ty) = base;
+        if !matches!(ty, ScalarType::Struct(id) if id == field.structure) {
+            return Ok(None);
         }
+        let ty = structure(self.structs, field.structure.clone())?.fields
+            .get(field.index)
+            .filter(|candidate| candidate.id == *field)
+            .map(|candidate| candidate.ty.clone())
+            .ok_or("missing authenticated callable field")?;
+        let location = memory::resolved_field_pointer(context, self, pointer, field)?;
+        Ok(Some((location, ty)))
+    }
+
+    fn named_module_slot(
+        &self,
+        declaration: &SourceSpan,
+        binding: &str,
+    ) -> Option<StorageBinding<'ctx>> {
+        let (global, ty) = if self.project_names.is_some() {
+                self.all_globals.get(&project_global_name(&declaration.source, binding))?
+            } else {
+                self.globals.get(binding)?
+            };
+        Some((global.as_pointer_value(), ty.clone()))
     }
 
     pub(super) fn has_prepared_calls(&self) -> bool {

@@ -965,6 +965,11 @@ impl<'a> CallableBodyCallNodes<'a> {
         self.proof_nodes.calls?.prepared_plain_name(ordinal)
     }
 
+    pub(crate) fn qualified_callable_value(&self, value: &ScalarExpression) -> Option<&'a SourceSpan> {
+        let ordinal = *self.proof_nodes.expressions.get(&std::ptr::from_ref(value))?;
+        self.proof_nodes.calls?.prepared_qualified_callable(ordinal)
+    }
+
     pub(crate) fn lexical_member(
         &self,
         value: &ScalarExpression,

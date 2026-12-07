@@ -171,6 +171,9 @@ pub(super) fn emit_expression<'ctx, 'module>(
             enum_tag,
             ..
         } => {
+            if let Some(symbol) = state.prepared_named_callable_source(expression) {
+                return callable_value::named(context, state, symbol);
+            }
             if let Some(member) = prepared_initializer_member(state, expression)? {
                 return emit_initializer_member(context, state, member, expression, false);
             }
@@ -463,6 +466,9 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             enum_tag,
             ..
         } => {
+            if let Some(symbol) = state.prepared_named_callable_source(expression) {
+                return callable_value::named(context, state, symbol);
+            }
             if let Some(member) = prepared_initializer_member(state, expression)? {
                 return emit_initializer_member(context, state, member, expression, true);
             }
@@ -815,7 +821,7 @@ fn emit_prepared_call<'ctx, 'module>(
 ) -> Result<EmitValue<'ctx>, String> {
     if let PreparedCall::Indirect(call) = selected {
         if let (Some((address, actual @ ScalarType::Callable { .. })), Some((parameters, outputs))) =
-            (state.indirect_storage(call, name), call.signature())
+            (state.indirect_storage(context, call, receiver, name)?, call.signature())
         {
             let expected = ScalarType::Callable { parameters: parameters.to_vec(), outputs: outputs.clone() };
             if !crate::scalar::scalar_type_equal(&actual, &expected) {

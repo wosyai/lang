@@ -2170,7 +2170,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         let ty = self.checked_member_type(ordinal, span)?;
                         Some((field, CheckedReadSource::PreparedMember { binding, ty }))
                     }
-                    Some(PreparedMemberIdentity::Other) => None,
+                    Some(PreparedMemberIdentity::Other | PreparedMemberIdentity::QualifiedCallable(_)) => None,
                     None => match self
                         .names
                         .get(receiver)
@@ -3016,7 +3016,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         }
                         (binding, field, self.checked_member_type(ordinal, *span)?)
                     }
-                    Some(PreparedMemberIdentity::Other) => return Ok(()),
+                    Some(PreparedMemberIdentity::Other | PreparedMemberIdentity::QualifiedCallable(_)) => return Ok(()),
                     None => {
                         let Some(binding) = self.names.get(receiver) else {
                             return Ok(());
@@ -6820,6 +6820,7 @@ enum PreparedMemberIdentity {
         binding: ReferenceBindingId,
         field: ScalarStructFieldId,
     },
+    QualifiedCallable(SourceSpan),
     Other,
 }
 
@@ -6880,8 +6881,17 @@ impl FunctionCallSites {
         };
         match rows.get(&ordinal)? {
             PreparedMemberIdentity::Lexical { binding, field } => Some((binding, field)),
-            PreparedMemberIdentity::Other => None,
+            PreparedMemberIdentity::QualifiedCallable(_) | PreparedMemberIdentity::Other => None,
         }
+    }
+
+    pub(super) fn prepared_qualified_callable(
+        &self,
+        ordinal: OccurrenceOrdinal,
+    ) -> Option<&SourceSpan> {
+        let MemberFacts::Prepared(rows) = &self.members else { return None };
+        let PreparedMemberIdentity::QualifiedCallable(declaration) = rows.get(&ordinal)? else { return None };
+        Some(declaration)
     }
 
     pub(super) fn prepared_direct_destination(
@@ -7449,6 +7459,11 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                         binding: binding.reference_id(resolver.source, resolver.function_span),
                         field,
                     })
+                }
+                (Some(CheckedMember::Module(target)), _) if typed_callable => {
+                    let ScalarExpression::Member { name, .. } = expression else { unreachable!() };
+                    resolver.declarations.value_token(&target, name)
+                        .map(|span| PreparedMemberIdentity::QualifiedCallable(SourceSpan::new(target, span)))
                 }
                 (Some(_), _) => Some(PreparedMemberIdentity::Other),
                 (None, _) => None,
