@@ -1830,6 +1830,9 @@ impl<'a> InlineResultShapes<'a> {
     ) -> Result<Option<BasicTypeEnum<'ctx>>, String> {
         let ScalarType::Callable { outputs, .. } = signature else { return Ok(None); };
         let [output] = outputs.outputs.as_slice() else { return Ok(None); };
+        if matches!(output.ty, ScalarType::Enum(_)) && memory::uses_address_value(&output.ty, layouts) {
+            return Ok(Some(storage_type(context, &output.ty, layouts, target_layout)?));
+        }
         let ScalarType::Struct(id) = &output.ty else { return Ok(None); };
         let decl = self.definitions.get(id).ok_or_else(|| format!("unknown LLVM struct {}", id.index))?;
         if decl.copy_policy != crate::scalar::CopyPolicy::Copy { return Ok(None); }
@@ -1838,6 +1841,18 @@ impl<'a> InlineResultShapes<'a> {
         }
         Ok(Some(storage_type(context, &output.ty, layouts, target_layout)?))
     }
+}
+
+fn authored_parameter_type<'ctx>(
+    context: &'ctx Context,
+    ty: &ScalarType,
+    target: ScalarTargetLayout,
+    layouts: &crate::scalar::layout::ScalarLayoutIndex<'_>,
+) -> Result<BasicTypeEnum<'ctx>, String> {
+    if memory::uses_address_value(ty, layouts) {
+        return Ok(context.ptr_type(AddressSpace::default()).into());
+    }
+    basic_type(context, ty, target)
 }
 
 fn definition_function_type<'ctx>(
@@ -1853,11 +1868,15 @@ fn definition_function_type<'ctx>(
         if !dynamic_return_outputs(function.span, reference_cfg).is_empty() {
             return Err("fixed copy callable result cannot have an ownership sidecar".into());
         }
-        let original = function_type(context, &function.signature, target_layout)?;
-        let operands = original.get_param_types().into_iter().map(Into::into).collect::<Vec<_>>();
+        let ScalarType::Callable { parameters, .. } = &function.signature else {
+            return Err("invalid inline return signature".into());
+        };
+        let operands = parameters.iter().map(|ty|
+            authored_parameter_type(context, ty, target_layout, layouts).map(Into::into))
+            .collect::<Result<Vec<_>, _>>()?;
         return Ok(result.fn_type(&operands, false));
     }
-    legacy_definition_function_type(context, function, reference_cfg, target_layout)
+    legacy_definition_function_type(context, function, reference_cfg, target_layout, layouts)
 }
 
 fn legacy_definition_function_type<'ctx>(
@@ -1865,11 +1884,9 @@ fn legacy_definition_function_type<'ctx>(
     function: &ScalarFunction,
     reference_cfg: &ScalarReferenceCfg,
     target_layout: ScalarTargetLayout,
+    layouts: &crate::scalar::layout::ScalarLayoutIndex<'_>,
 ) -> Result<FunctionType<'ctx>, String> {
     let owner_outputs = dynamic_return_outputs(function.span, reference_cfg);
-    if owner_outputs.is_empty() {
-        return function_type(context, &function.signature, target_layout);
-    }
     let ScalarType::Callable {
         outputs,
         parameters,
@@ -1879,14 +1896,16 @@ fn legacy_definition_function_type<'ctx>(
     };
     let mut arguments = parameters
         .iter()
-        .map(|ty| basic_type(context, ty, target_layout).map(Into::into))
+        .map(|ty| authored_parameter_type(context, ty, target_layout, layouts).map(Into::into))
         .collect::<Result<Vec<BasicMetadataTypeEnum>, _>>()?;
     for _ in owner_outputs {
         arguments.push(context.ptr_type(AddressSpace::default()).into());
     }
     match outputs.outputs.as_slice() {
+        [] => Ok(context.void_type().fn_type(&arguments, false)),
+        [output] if output.ty == ScalarType::Unit => Ok(context.void_type().fn_type(&arguments, false)),
         [output] => Ok(basic_type(context, &output.ty, target_layout)?.fn_type(&arguments, false)),
-        _ => Ok(aggregate_type(context, outputs, target_layout)?.fn_type(&arguments, false)),
+        _ => Ok(memory::authored_aggregate_type(context, outputs, target_layout, layouts)?.fn_type(&arguments, false)),
     }
 }
 

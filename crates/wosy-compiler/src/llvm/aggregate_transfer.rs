@@ -214,7 +214,7 @@ pub(super) fn definition_type<'ctx>(
             || body.checked_backing_wrapper.is_some()) {
             return definition_function_type(context, function, cfg, layout, inline_results, layouts);
         }
-        let original = legacy_definition_function_type(context, function, cfg, layout)?;
+        let original = legacy_definition_function_type(context, function, cfg, layout, layouts)?;
         let mut parameters = original.get_param_types().into_iter().map(Into::into)
             .collect::<Vec<BasicMetadataTypeEnum<'ctx>>>();
         parameters.push(context.ptr_type(AddressSpace::default()).into());

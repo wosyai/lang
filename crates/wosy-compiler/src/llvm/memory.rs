@@ -317,6 +317,22 @@ pub(super) fn aggregate_type<'ctx>(
     Ok(context.struct_type(&fields, false))
 }
 
+pub(super) fn authored_aggregate_type<'ctx>(
+    context: &'ctx Context,
+    outputs: &crate::ScalarOutputSequence,
+    target_layout: ScalarTargetLayout,
+    layouts: &crate::scalar::layout::ScalarLayoutIndex<'_>,
+) -> Result<StructType<'ctx>, String> {
+    let fields = outputs.outputs.iter().map(|output| {
+        if matches!(output.ty, ScalarType::Enum(_)) && uses_address_value(&output.ty, layouts) {
+            storage_type(context, &output.ty, layouts, target_layout)
+        } else {
+            output_basic_type(context, &output.ty, target_layout)
+        }
+    }).collect::<Result<Vec<_>, _>>()?;
+    Ok(context.struct_type(&fields, false))
+}
+
 fn output_basic_type<'ctx>(
     context: &'ctx Context,
     ty: &ScalarType,
@@ -1064,11 +1080,15 @@ pub(super) fn build_aggregate<'ctx, 'module>(
     outputs: &crate::ScalarOutputSequence,
     values: Vec<EmitValue<'ctx>>,
 ) -> Result<EmitValue<'ctx>, String> {
-    let ty = aggregate_type(context, outputs, state.target_layout)?;
+    let ty = authored_aggregate_type(context, outputs, state.target_layout, state.layouts)?;
     let mut aggregate = ty.const_zero();
     for (index, (output, value)) in outputs.outputs.iter().zip(values).enumerate() {
         let value = if output.ty == ScalarType::Unit {
             context.i8_type().const_zero().into()
+        } else if matches!(output.ty, ScalarType::Enum(_)) && uses_address_value(&output.ty, state.layouts) {
+            let slot = take_basic(value)?.into_pointer_value();
+            let layout = storage_type(context, &output.ty, state.layouts, state.target_layout)?;
+            state.builder.build_load(layout, slot, "inline_enum_output").map_err(builder_error)?
         } else {
             take_basic(value)?
         };
@@ -1103,6 +1123,17 @@ pub(super) fn extract_output<'ctx, 'module>(
         .ok_or_else(|| "LLVM output position is out of range".to_owned())?;
     if *ty == ScalarType::Unit {
         return Ok(EmitValue::Unit);
+    }
+    if let ScalarType::Enum(id) = ty {
+        if uses_address_value(ty, state.layouts) {
+            let alignment = state.layouts.enumeration(id).ok_or("missing enum output layout")?.layout.alignment;
+            let extracted = state.builder.build_extract_value(value, position as u32, "output")
+                .map_err(builder_error)?;
+            let slot = entry_alloca(state, extracted.get_type(), "enum_output_storage")?;
+            align_storage_alloca(slot, Some(alignment))?;
+            state.builder.build_store(slot, extracted).map_err(builder_error)?;
+            return Ok(EmitValue::Basic(slot.into()));
+        }
     }
     Ok(EmitValue::Basic(
         state

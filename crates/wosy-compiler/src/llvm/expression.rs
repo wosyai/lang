@@ -2242,10 +2242,10 @@ fn emit_call_values<'ctx, 'module>(
                 return Err("fixed copy callable result has an invalid ABI".into());
             };
         let storage = storage_type(context, &output.ty, state.layouts, state.target_layout)?;
-        if !owner_outputs.is_empty() || !matches!(output.ty, ScalarType::Struct(_)) || bytes.get_type() != expected
+        if !owner_outputs.is_empty() || !matches!(output.ty, ScalarType::Struct(_) | ScalarType::Enum(_)) || bytes.get_type() != expected
             || storage != BasicTypeEnum::ArrayType(expected)
         {
-            return Err("inline callable result does not match its declared struct layout".into());
+            return Err("inline callable result does not match its declared aggregate layout".into());
         }
         let slot = entry_storage_alloca(context, state, &output.ty, "inline_result_storage")?;
         state.builder.build_store(slot, bytes).map_err(builder_error)?;
