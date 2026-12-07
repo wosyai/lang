@@ -2408,6 +2408,21 @@ impl AggregateFlowFacts {
                     result.multi_disqualifying_effect = true;
                     None
                 }
+                CfgPointKind::Borrow { place, loan } if place.projections.is_empty()
+                    && loan.parent.is_none() && loan.origin_place == *place
+                    && loan.mode == ScalarReferenceMutability::Shared
+                    && self.nominal_release_addresses.get(&id).is_some_and(|slot|
+                        self.formals.get(slot) == Some(&place.binding)
+                        && !state.moved.contains(&OwnerSource::Formal(*slot))
+                        && state.bindings.get(&place.binding).is_some_and(|(value, _, _)|
+                            matches!(value, Some(Value::Aggregate {
+                                backing: OwnerSource::Formal(actual), field: None
+                            }) if actual == slot))) =>
+                {
+                    // This ephemeral address is the exact checked operand
+                    // of the paired Free and Release; neither is a raw escape.
+                    Some(Value::View(OwnerSource::Formal(self.nominal_release_addresses[&id])))
+                }
                 CfgPointKind::Borrow { place, .. } => {
                     state.forget_plain(&place.binding);
                     let value = state.bindings.get(&place.binding).and_then(|(value, _, _)| value.as_ref());
