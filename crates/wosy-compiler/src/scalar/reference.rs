@@ -12026,7 +12026,6 @@ fn joined_root_reborrow_binding<'a>(
     let mut holders = HashMap::from([(child_binding, point.id)]);
     let mut descendants = BTreeMap::new();
     let mut returned_aliases = BTreeMap::new();
-    let mut exclusive_descendants = BTreeSet::new();
     let nested = point.scope != ReferenceScopeId(0);
     let mut nested_exit = None;
     let mut next_pointee = &pointee_reads[pointee_reads.partition_point(|id| *id <= child.id)..];
@@ -12065,9 +12064,10 @@ fn joined_root_reborrow_binding<'a>(
                         },
                     };
                     if *mode == ScalarReferenceMutability::Mutable {
-                        // A single exclusive successor per issuance preserves the
-                        // selected chain. Other shapes still need separate proof.
-                        if !mutable || !writable || !exclusive_descendants.insert(birth) {
+                        // Authenticate issuance and mode here. Each child's
+                        // exact field and edge liveness determine whether two
+                        // sibling loans overlap in the ordinary conflict pass.
+                        if !mutable || !writable {
                             return None;
                         }
                     } else if writable && birth != point.id
@@ -22753,7 +22753,7 @@ fn build_function_reference_cfg(
                 }
             )).cloned());
         }
-        if !builder.joined_root_reborrow.is_some() && !provisional.is_empty() {
+        if builder.joined_root_reborrow.is_none() && !provisional.is_empty() {
             // Guarded holders are subject to the ordinary loan rules. Retain
             // the exact conflicting projected loan rather than misdiagnosing
             // the authored null guard when its backing is already present.

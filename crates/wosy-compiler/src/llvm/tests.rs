@@ -24303,6 +24303,15 @@ i32(bool) inspect = fn(choose) {
 };
 if (inspect(true) != 7 || inspect(false) != 9) { core.system_panic(); };
 %%end"#;
+    let siblings = source.replace("    *i32 child = &(*group).x;
+    i32 seen = read_position(child);",
+        "    *!i32 left = &!(*group).x;
+    *!i32 right = &!(*group).y;
+    i32 seen = *left + *right;")
+        .replace("inspect(true) != 7 || inspect(false) != 9", "inspect(true) != 8 || inspect(false) != 11");
+    assert_ne!(siblings, source);
+    let overlaps = siblings.replace("&!(*group).y", "&!(*group).x");
+    assert_ne!(overlaps, siblings);
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let program = prepare_initializer_test(source, layout);
         let checked = analyze_scalar_build(&program);
@@ -24320,6 +24329,28 @@ if (inspect(true) != 7 || inspect(false) != 9) { core.system_panic(); };
                 std::fs::write(std::path::PathBuf::from(dir).join(format!("{target}-{route}-deep.ll")), ir).unwrap();
             }
         }
+        let disjoint_program = prepare_initializer_test(&siblings, layout);
+        let disjoint = analyze_scalar_build(&disjoint_program);
+        assert!(disjoint.diagnostics().is_empty(), "{layout:?}: {:?}", disjoint.diagnostics());
+        for (route, module) in [
+            ("standalone", emit_scalar_build_single_module_llvm(&disjoint).unwrap()),
+            ("project", emit_scalar_build_project_llvm(&disjoint).unwrap()),
+        ] {
+            let ir = module.to_text();
+            let context = Context::create();
+            context.create_module_from_ir(inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(
+                ir.as_bytes(), "joined disjoint sibling checked loans")).unwrap().verify().unwrap();
+            if let Some(dir) = std::env::var_os("WOSY_JOINED_NESTED_CHILD_IR_DIR") {
+                let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                std::fs::write(std::path::PathBuf::from(dir).join(format!("{target}-{route}-siblings.ll")), ir).unwrap();
+            }
+        }
+        let overlap_program = prepare_initializer_test(&overlaps, layout);
+        let rejected = analyze_scalar_build(&overlap_program);
+        let left_issue = overlaps.find("&!(*group).x").unwrap() as u32;
+        assert!(rejected.diagnostics().iter().any(|d| d.code == "B0003"
+            && d.labels.iter().skip(1).any(|label| label.span.range.start == left_issue)),
+            "{layout:?}: {:?}", rejected.diagnostics());
         let invalid = source.replace("i32 seen = read_position(child);
     first.panel.position.x = 11;",
             "first.panel.position.x = 11;
