@@ -9073,9 +9073,9 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 .ok_or(ProjectCheck::Unsupported)?;
             let pair = pair.ok_or(ProjectCheck::Unsupported)?;
             if let Some(ordered) = collection {
-                let mut effects = ordered.failures.borrow_mut();
-                if let Some(trace) = &mut effects.startup_search {
-                    let trace = trace.get_mut();
+                let effects = ordered.failures.borrow();
+                if let Some(trace) = &effects.startup_search {
+                    let mut trace = trace.borrow_mut();
                     trace.charge_proof_frame(body).ok_or(ProjectCheck::Unsupported)?;
                     let caller = ordered.startup_site_source.ok_or(ProjectCheck::Unsupported)?;
                     let authored = ordered.startup_site.filter(|site| site.occurrence == call
