@@ -581,10 +581,16 @@ enum PreparedPlaceRoot<'a> {
 }
 
 impl<'a> ReferenceFlowBuilder<'a> {
-    fn install_build_retirement(&mut self, plan: Option<&'a checked_retirement::PreparedRetirement>) {
+    fn install_build_retirement(
+        &mut self,
+        enabled: bool,
+        plan: Option<&'a checked_retirement::PreparedRetirement>,
+    ) {
         self.retirement_plan = plan;
-        self.cfg.checked_retirement = plan.map(|plan| Box::new(CheckedRetirementFlow {
-            required_inputs: plan.required_inputs.clone(),
+        // Local checked releases also produce Build receipts. They need no
+        // cross-call plan, but still retire and clear the exact local owner.
+        self.cfg.checked_retirement = enabled.then(|| Box::new(CheckedRetirementFlow {
+            required_inputs: plan.map(|plan| plan.required_inputs.clone()).unwrap_or_default(),
             ..Default::default()
         }));
     }
@@ -22675,7 +22681,7 @@ impl FunctionReferenceResult {
         builder.capture_generic_tree_candidates = capture.projected_owners
             && !function.generic_parameters.is_empty() && sites.has_indexed_tree_call_candidate();
         builder.capture_private_runtime_reads = capture.private_runtime_reads && function.overload_arms.is_empty();
-        builder.install_build_retirement(self.retirement.as_deref());
+        builder.install_build_retirement(capture.checked_retirement, self.retirement.as_deref());
         builder.mixed_owners = Some(owners);
         builder.aggregate_facts.multi_forwarder = owners.is_multi_forwarder(source, &function.name_span);
         builder.shared_scalar_read_effects = Some(effects);
@@ -22911,7 +22917,7 @@ fn derive_function_reference_result(
     let mut builder =
         ReferenceFlowBuilder::new(source, function, module_names, call_sites, structs, enums);
     builder.capture_call_points = capture.call_points;
-    builder.install_build_retirement(retirement.as_deref());
+    builder.install_build_retirement(capture.checked_retirement, retirement.as_deref());
     builder.capture_projected_owners = capture.projected_owners && function.generic_parameters.is_empty();
     builder.capture_generic_tree_candidates = capture.projected_owners
         && !function.generic_parameters.is_empty() && call_sites.has_indexed_tree_call_candidate();
