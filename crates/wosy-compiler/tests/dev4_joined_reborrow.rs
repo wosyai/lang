@@ -1767,3 +1767,82 @@ if (inspect(true) != 13 || inspect(false) != 0) { core.system_panic(); };
         check(&early, expected);
     }
 }
+
+
+#[test]
+fn imported_heterogeneous_reader_has_exact_callee_and_two_joined_origin_proofs() {
+    let app = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    let imported = SourceIdentity::new("project".into(), "package".into(), "src/shared-reader.w".into(), "r1".into());
+    let decoy = SourceIdentity::new("project".into(), "package".into(), "src/decoy.w".into(), "r1".into());
+    let certified = r#"%%start
+u8(*i32,*u8,*bool) pick = fn(code, item, permitted) {
+    if (*code > 0) { if (*permitted) { *item } else { 0 } } else { 0 }
+};
+%%end"#;
+    let opaque = certified.replace("if (*code > 0) { if", "if (*code > 0) { core.system_panic(); if");
+    let program = r#"%%start
+reader = namespace package "src/shared-reader.w";
+u8(bool) inspect = fn(choose) {
+    i32 first_left = 1;
+    i32 first_right = -1;
+    u8 second_left = 11;
+    u8 second_right = 13;
+    bool direct_owner = true;
+    *!i32 first = null;
+    *!u8 second = null;
+    if (choose) { first = &!first_left; } else { first = &!first_right; };
+    if (choose) { second = &!second_right; } else { second = &!second_left; };
+    *i32 child = &(*first);
+    *u8 distinct = &(*second);
+    *bool direct = &direct_owner;
+    u8 seen = reader.pick(child, distinct, direct);
+    first_left = 17;
+    second_left = 19;
+    direct_owner = false;
+    seen
+};
+if (inspect(true) != 13 || inspect(false) != 0) { core.system_panic(); };
+%%end"#;
+    assert_ne!(opaque, certified);
+    let live = program.replace(
+        "    u8 seen = reader.pick(child, distinct, direct);\n    first_left = 17;",
+        "    first_left = 17;\n    u8 seen = reader.pick(child, distinct, direct);");
+    assert_ne!(live, program);
+    let declarations = |source: &SourceIdentity, text: &str| {
+        let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
+    };
+    for (target, target_layout) in [("native64", ScalarTargetLayout::NATIVE64), ("wasm32", ScalarTargetLayout::WASM32)] {
+        let prepare = |main: &str, chosen: &str| {
+            let root = declarations(&app, main);
+            let namespace = root.namespaces().next().unwrap();
+            let bindings = vec![ScalarNamespaceBinding { binding: namespace.binding.clone(),
+                target: imported.clone(), span: namespace.span }];
+            prepare_scalar_project(vec![(root, bindings),
+                (declarations(&imported, chosen), vec![]), (declarations(&decoy, certified), vec![])],
+                vec![app.clone(), imported.clone(), decoy.clone()], ScalarPreparationInputs { target_layout }).unwrap()
+        };
+        let prepared = prepare(program, certified);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{target}: {:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).expect("imported heterogeneous read LLVM").to_text();
+        if let Some(out) = std::env::var_os("WOSY_JOINED_IMPORTED_HETEROGENEOUS_IR_DIR") {
+            std::fs::write(std::path::PathBuf::from(out).join(format!("{target}-project.ll")), ir).unwrap();
+        }
+
+        let prepared = prepare(program, &opaque);
+        let build = analyze_scalar_build(&prepared);
+        let search = program.find("&(*first)").unwrap() as u32;
+        assert!(build.diagnostics().iter().any(|d| d.code == "B0003" && d.labels.first()
+            .is_some_and(|label| label.span.range.start == search)), "{target}: {:?}", build.diagnostics());
+
+        let prepared = prepare(&live, certified);
+        let build = analyze_scalar_build(&prepared);
+        let write = live.find("first_left = 17").unwrap() as u32;
+        let loan = live.find("&(*first)").unwrap() as u32;
+        assert!(build.diagnostics().iter().any(|d| d.code == "B0003"
+            && d.labels.first().is_some_and(|label| label.span.range.start == write)
+            && d.labels.iter().skip(1).any(|label| label.span.range.start == loan)), "{target}: {:?}", build.diagnostics());
+    }
+}
