@@ -49,6 +49,11 @@ if [[ -n ${WOSY_BUILD_SLOT:-} ]]; then slot=("$WOSY_BUILD_SLOT"); shared_slot=ye
       find "$CARGO_TARGET_DIR/debug/deps" -maxdepth 1 -type f -name "wosy-*" \
         -samefile "$image" -delete
     done
+    # Fully linked package images no longer need this private compiler
+    # intermediate. The next free-slot pass recreates it from source.
+    if [[ -f "$stage/paired.json" ]]; then
+      python3 "$scripts/retire_archived_compiler.py" "$stage/paired.json" "$stage/sources" "$CARGO_TARGET_DIR"
+    fi
   }
   trap discard_archive_images EXIT
   build_image() {
@@ -63,7 +68,13 @@ if [[ -n ${WOSY_BUILD_SLOT:-} ]]; then slot=("$WOSY_BUILD_SLOT"); shared_slot=ye
         [[ ! -f $entry ]] || touch -- "$entry"
       done
     fi
-    cargo build --offline --locked -p wosy-cli --bin "$name" --message-format=json-render-diagnostics "$@" >"$log"
+    if [[ $name == wosy ]]; then
+      # Strip only final linked debug sections, not Rust libraries. The
+      # resulting Cargo-emitted image is the same one we qualify below.
+      cargo rustc --offline --locked -p wosy-cli --bin "$name" --message-format=json-render-diagnostics "$@" -- -C strip=debuginfo >"$log"
+    else
+      cargo build --offline --locked -p wosy-cli --bin "$name" --message-format=json-render-diagnostics "$@" >"$log"
+    fi
     local image
     image=$(python3 "$scripts/verify_cargo_image.py" "$log" "$source" "$name" "$compiler")
     ln -- "$image" "$destination"
