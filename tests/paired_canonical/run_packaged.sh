@@ -10,6 +10,13 @@ if ! command -v clang >/dev/null; then
 fi
 scripts=$(cd "$(dirname "$0")" && pwd)
 dev6=$(cd "$scripts/../.." && pwd)
+dev6_commit=$(git -C "$dev6" rev-parse --verify HEAD)
+verify_dev6_pin() {
+  [[ $(git -C "$dev6" rev-parse --verify HEAD) == "$dev6_commit" ]] &&
+    git -C "$dev6" diff --quiet "$dev6_commit" -- ||
+    { echo "Dev6 source changed during packaged acceptance (expected $dev6_commit)." >&2; return 75; }
+}
+verify_dev6_pin
 dev3=$(cd "$1" && pwd)
 export CARGO_TARGET_DIR=$(cd "$2" && pwd)
 parent=$(cd "$3" && pwd)
@@ -71,4 +78,5 @@ if [[ -n ${WOSY_BUILD_SLOT:-} ]]; then slot=("$WOSY_BUILD_SLOT"); shared_slot=ye
 
 ' bash "$stage" "$dev6" "$scripts" "$shared_slot"
 PYTHONDONTWRITEBYTECODE=1 python3 "$dev6/tests/installed_main_flow_check.py" "$stage/bin/wosy" "$stage/incumbent" --observe-reuse-bin "$stage/observed/bin/wosy"
-printf 'Packaged MainFlow Check parity passed; Dev3 %s / Dev6 %s\n' "$pin" "$(git -C "$dev6" rev-parse HEAD)"
+verify_dev6_pin
+printf 'Packaged MainFlow Check parity passed; Dev3 %s / Dev6 %s\n' "$pin" "$dev6_commit"
