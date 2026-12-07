@@ -270,6 +270,14 @@ affine_bound_call = f"""%%start
     }};
 %%end"""
 cases = (
+    ("direct-symbolic-call-in-simultaneous-rhs", ordinary_call_rhs.replace(
+        "i8 forwarded = forward(input);\n        first, second = forwarded, first;",
+        "first, second = forward(input), first;"),
+        196, b"CALL-RHS", b"", {"branch.json": interval(1,127)}, {}),
+    ("direct-affine-call-in-simultaneous-rhs", affine_bound_call.replace(
+        "i8 forwarded = advance(input);\n        first, second = forwarded, input;",
+        "first, second = advance(input), input;"),
+        196, b"AFFINE-CALL", b"", {"branch.json": b'{"type":{"kind":"i8"},"value":2}\n'}, {}),
     ("affine-bound-call-followed-by-simultaneous-transfer", affine_bound_call,
         196, b"AFFINE-CALL", b"", {"branch.json": b'{"type":{"kind":"i8"},"value":2}\n'}, {}),
     ("bound-symbolic-call-followed-by-simultaneous-transfer", ordinary_call_rhs,

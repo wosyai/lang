@@ -1832,6 +1832,7 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
             && (!body.structure.checker_direct_targets.is_empty() || !body.structure.checker_ordinary_directive_calls.is_empty())
             && (symbolic_integer_tail || ordinary_local_callers.contains(&(ordinal, item))
                 || !body.structure.checker_integer_call_locals.is_empty()
+                || body.call_occurrences.iter().any(|call| parallel_scalar_call_use(body, call.ordinal))
                 || body.structure.checker_direct_targets.keys().any(|occurrence| {
                     body.checked_call_signatures.get(occurrence).is_some_and(|signature|
                         matches!(signature.parameters.as_slice(), [left, right] if is_integer_type(left) && is_integer_type(right))
@@ -17577,6 +17578,14 @@ fn closed_scoped_contextual_integer_counter(body: &FunctionCallSites) -> bool {
 /// Enroll the Unit entry for symbolic history; the conditional walker
 /// determines which source arms are reached and preserves each preimage.
 #[cfg(feature = "internal-checker")]
+fn parallel_scalar_call_use(body: &FunctionCallSites, site: OccurrenceOrdinal) -> bool {
+    let Some(ty) = body.structure.checked_types.expressions.get(&site) else { return false; };
+    super::checker_flow::parallel_scalar_call_operand(body, site, ty)
+        && body.assignments.values().any(|group| group.destinations().len() > 1
+            && group.rhs_evaluations().iter().any(|rhs| rhs.expression == site))
+}
+
+#[cfg(feature = "internal-checker")]
 fn ordinary_parallel_scalar_write_shape(body: &FunctionCallSites) -> bool {
     let structure = &body.structure;
     let has_parallel_write = body.assignments.values().any(|assignment| assignment.destinations().len() > 1);
@@ -17584,7 +17593,10 @@ fn ordinary_parallel_scalar_write_shape(body: &FunctionCallSites) -> bool {
         let position = super::control::BlockPosition { block, item };
         super::checker_flow::scalar_value_arm_assignment(body, position).is_some()
         || super::checker_flow::exact_lexical_scalar_assignment_members(body, position)
-            .is_some_and(|members| members.len() > 1 && members.into_iter().all(|(_, ty, expr, _)| {
+            .is_some_and(|members| members.len() > 1
+                && members.iter().filter(|(_, ty, expr, _)|
+                    super::checker_flow::parallel_scalar_call_operand(body, *expr, ty)).count() <= 1
+                && members.into_iter().all(|(_, ty, expr, _)| {
             matches!(body.prepared_plain_name(expr), Some(super::reference::PlainNameIdentity::Lexical(_)))
                 || (is_integer_type(ty) && (structure.checker_integer_literals.contains_key(&expr)
                     || structure.checker_integer_assignment_operations.contains_key(&expr)))
@@ -17592,6 +17604,7 @@ fn ordinary_parallel_scalar_write_shape(body: &FunctionCallSites) -> bool {
                     || structure.checker_simple_bool_values.contains_key(&expr)
                     || structure.checker_ordinary_booleans.contains_key(&expr)
                     || structure.checker_ordinary_integer_comparisons.contains_key(&expr)))
+                || super::checker_flow::parallel_scalar_call_operand(body, expr, ty)
                 || matches!(body.conditionals.get(&expr), Some(ConditionalRegion::Value { .. }))
         }))
     })
@@ -17660,7 +17673,8 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
     // Return partitions from a bound integer call can still feed the
     // ordinary simultaneous-assignment walker once the call has returned.
     let symbolic_writes = actual && ordinary_parallel_scalar_write_shape(body)
-        && !body.structure.checker_integer_call_locals.is_empty()
+        && (!body.structure.checker_integer_call_locals.is_empty()
+            || body.call_occurrences.iter().any(|call| parallel_scalar_call_use(body, call.ordinal)))
         && !body.structure.has_ordinary_contextual_places()
         && !body.structure.checker_has_bool_contextual_declaration
         && body.structure.checker_selected_snapshots.is_empty()
@@ -17858,7 +17872,8 @@ fn closed_actual_unit_history_shape(body: &FunctionCallSites, bound_scalar: bool
                     Some(ResolvedCallTarget::ModuleCallable { concrete: ConcreteCallSelection::Declaration, .. }) =>
                         matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit
                             || (bound_scalar && ((is_integer_type(&output.ty)
-                                && body.structure.checker_integer_call_locals.values().any(|local|local.call==site.ordinal))
+                                && (body.structure.checker_integer_call_locals.values().any(|local|local.call==site.ordinal)
+                                    || parallel_scalar_call_use(body, site.ordinal)))
                                 || (output.ty == ScalarType::Bool && (has_bound_startup_bool_return(body, site.ordinal)
                                     || is_authored_unit_guard_call(body, site.ordinal)))))),
                     _ => matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit),
@@ -18020,12 +18035,15 @@ fn projected_history_children(
         .saturating_add(body.structure.checker_integer_call_locals.len())
         .saturating_add(body.structure.checker_direct_targets.len()))?;
     if !closed_callable_history_body(body) && !closed_affine_snapshot_history(body)
-        && !closed_projected_unit_guard_root(body) { return None; }
+        && !closed_projected_unit_guard_root(body)
+        && !(ordinary_parallel_scalar_write_shape(body) && closed_actual_unit_with_scalar_history_frame(body))
+    { return None; }
     let scalar_sites = body.structure.checker_integer_call_locals.values().map(|local| local.call).collect::<HashSet<_>>();
     body.structure.checker_direct_targets.keys().map(|&site| {
         let signature = body.checked_call_signatures.get(&site)?;
         let [out] = signature.outputs.outputs.as_slice() else { return None; };
         if out.ty != ScalarType::Unit && !scalar_sites.contains(&site)
+            && !parallel_scalar_call_use(body, site)
             && !(out.ty == ScalarType::Bool && is_authored_unit_guard_call(body, site)) { return None; }
         if let Some(route) = callbacks.and_then(|graph| graph.callback_route(target,site)) {
             return Some(route.callback);

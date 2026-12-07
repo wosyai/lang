@@ -9463,6 +9463,21 @@ struct ExactAssignmentCall {
 }
 
 #[cfg(feature = "internal-checker")]
+enum PendingAssignmentCall {
+    Exact(ExactAssignmentCall),
+    Parallel(ParallelAssignmentCall),
+}
+
+/// The destination is not bound by the nested call. Its returned value is
+/// retained with the other sampled RHS operands until this group commits.
+#[cfg(feature = "internal-checker")]
+struct ParallelAssignmentCall {
+    changes: Vec<Option<ParallelScalarSource>>,
+    occurrence: OccurrenceOrdinal,
+    destination: usize,
+}
+
+#[cfg(feature = "internal-checker")]
 struct ExactValueAssignment {
     pending: ExactLexicalAssignment,
     arm: BlockOrdinal,
@@ -10048,7 +10063,7 @@ struct IntegerBlockCursor {
     #[cfg(feature = "internal-checker")]
     guard: Option<OrdinaryGuard>,
     #[cfg(feature = "internal-checker")]
-    assignment_call: Option<ExactAssignmentCall>,
+    assignment_call: Option<PendingAssignmentCall>,
 }
 
 impl IntegerBlockCursor {
@@ -10129,7 +10144,8 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
     let structure = &calls.structure;
     loop {
         #[cfg(feature = "internal-checker")]
-        if let Some(completed) = assignment_call.take() {
+        if let Some(pending) = assignment_call.take() {
+            let PendingAssignmentCall::Exact(completed) = pending else { return None; };
             if !SUSPEND_CALL || !completed.ready || !roots.exact_returning_local_writes { return None; }
             if !path.is_unreachable() {
                 match resume_exact_assignment(calls, roots, completed.assignment, path, block, next, depth, branches, terminal, guard)? {
@@ -11657,6 +11673,16 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 #[cfg(feature = "internal-checker")]
                 if calls.assignments.get(&(group.block, group.item))?.destinations().len() > 1 {
                     if !COLLECT || USE_IMPORTED_BOUND { return None; }
+                    if SUSPEND_CALL && suspend_integer {
+                        if let Some((pending, destination, ty)) = parallel_assignment_call(calls, roots, group) {
+                            let call = pending.occurrence;
+                            *cursor = IntegerBlockCursor { block, next, depth, path, branches, terminal,
+                                guard, assignment_call: Some(PendingAssignmentCall::Parallel(pending)) };
+                            return Some(IntegerControl::PendingCall(ExactCallEffect::Scalar {
+                                call, binding: Some(destination), ty,
+                            }));
+                        }
+                    }
                     path = ordinary_parallel_assignment(calls, roots, group, path, failures)?;
                     continue;
                 }
@@ -13526,10 +13552,52 @@ impl<'a> ExactCallCursor<'a> {
     }
 
     pub(super) fn resume(&mut self, effect: ExactCallEffect<'a>, caller_axis: Option<usize>, result: ActualCallResult) -> Option<()> {
+        #[cfg(feature = "internal-checker")]
+        if matches!(self.block.assignment_call, Some(PendingAssignmentCall::Parallel(_))) {
+            let PendingAssignmentCall::Parallel(mut pending) = self.block.assignment_call.take()? else {
+                return None;
+            };
+            let ExactCallEffect::Scalar { call, binding: Some(destination), ty } = effect else { return None; };
+            if call != pending.occurrence || self.roots.lookup(destination)? != (pending.destination, ty)
+                || pending.changes.len() != self.roots.axes.len()
+            {
+                return None;
+            }
+            let (incoming, extra) = match result {
+                ActualCallResult::Integer(value) => {
+                    let (min, max) = super::typecheck::integer_bounds(ty)?;
+                    if value < min || value > max { return None; }
+                    pending.changes[pending.destination] =
+                        Some(ParallelScalarSource::Literal(Rc::new(IntegerSet::singleton(&value))));
+                    (std::mem::take(&mut self.block.path), 0)
+                }
+                ActualCallResult::PartitionedInteger(pieces) => {
+                    let axis = caller_axis?;
+                    let width = self.roots.axes.len();
+                    let mut retained = self.roots.affine_work;
+                    let mut output = ScalarOutputRows::Bound(IntegerInputs::default());
+                    transfer_unary_return_partitions(&self.block.path.0, axis,
+                        self.roots.axes.get(axis)?.1, ty, width.checked_add(1)?,
+                        &pieces, &mut output, &mut retained, None)?;
+                    self.roots.affine_work = retained;
+                    let ScalarOutputRows::Bound(rows) = output else { return None; };
+                    pending.changes[pending.destination] = Some(ParallelScalarSource::Copy(width));
+                    (rows, 1)
+                }
+                ActualCallResult::EmptyScalar => {
+                    self.block.path = IntegerInputs::default();
+                    return Some(());
+                }
+                _ => return None,
+            };
+            let work = self.roots.ordinary_local_work.get_or_insert(0);
+            self.block.path = incoming.parallel_overwrite_with_temporary(&pending.changes, extra, work)?;
+            return Some(());
+        }
         match (effect, result) {
             #[cfg(feature = "internal-checker")]
             (ExactCallEffect::AssignmentScalar { call, ty }, result) => {
-                let pending = self.block.assignment_call.as_mut()?;
+                let PendingAssignmentCall::Exact(pending) = self.block.assignment_call.as_mut()? else { return None; };
                 let (axis, expected_call) = pending.assignment.next()?;
                 if caller_axis.is_some() || pending.ready || pending.occurrence != call || expected_call != call
                     || self.roots.axes.get(axis)?.1 != ty || !is_integer_type(ty)
@@ -14655,6 +14723,47 @@ enum ParallelScalarSource {
 }
 
 #[cfg(feature = "internal-checker")]
+pub(super) fn parallel_scalar_call_operand(calls: &FunctionCallSites, rhs: OccurrenceOrdinal, ty: &ScalarType) -> bool {
+    is_integer_type(ty) && calls.structure.checker_direct_targets.contains_key(&rhs)
+        && calls.checked_call_signatures.get(&rhs).is_some_and(|signature|
+            matches!(signature.parameters.as_slice(), [argument] if is_integer_type(argument))
+                && matches!(signature.outputs.outputs.as_slice(), [output] if &output.ty == ty))
+}
+
+#[cfg(feature = "internal-checker")]
+fn parallel_assignment_call<'a>(
+    calls: &'a FunctionCallSites, roots: &mut IntegerRoots<'_>, position: BlockPosition,
+) -> Option<(ParallelAssignmentCall, &'a ReferenceBindingId, &'a ScalarType)> {
+    let group = calls.assignments.get(&(position.block, position.item))?;
+    if !group.rhs_evaluations().iter().any(|right| calls.structure.checker_direct_targets.contains_key(&right.expression)) {
+        return None;
+    }
+    let authored = exact_lexical_scalar_assignment_members(calls, position)?;
+    if authored.len() < 2 || roots.projected_entry_axis.is_some() { return None; }
+    let width = roots.axes.len();
+    charge_call_work(roots.ordinary_local_work.get_or_insert(0),
+        width.saturating_mul(2).saturating_add(authored.len().saturating_mul(8)))?;
+    let mut changes = vec![None; width];
+    let mut used = vec![false; width];
+    let mut retained = None;
+    for (binding, ty, rhs, _) in authored {
+        let (axis, actual) = roots.lookup(binding)?;
+        if axis < roots.parameters || ty != actual || std::mem::replace(used.get_mut(axis)?, true) {
+            return None;
+        }
+        if parallel_scalar_call_operand(calls, rhs, ty) {
+            if retained.replace((rhs, axis, binding, ty)).is_some() { return None; }
+        } else {
+            // Only authored lexical reads / literals are independent of
+            // the pending call. Other operand effects need their own step.
+            changes[axis] = Some(lexical_parallel_operand(calls, roots, ty, rhs)?);
+        }
+    }
+    let (occurrence, destination, binding, ty) = retained?;
+    Some((ParallelAssignmentCall { changes, occurrence, destination }, binding, ty))
+}
+
+#[cfg(feature = "internal-checker")]
 fn ordinary_parallel_assignment<'a>(
     calls: &'a FunctionCallSites, roots: &mut IntegerRoots<'a>, position: BlockPosition, state: IntegerInputs,
     failures: &mut Option<&mut IntegerFailureCollection<'a, '_>>,
@@ -15081,11 +15190,16 @@ fn lexical_parallel_operand(
 
 #[cfg(feature = "internal-checker")]
 impl IntegerInputs {
-    fn parallel_overwrite(mut self, changes: &[Option<ParallelScalarSource>], work: &mut usize) -> Option<Self> {
+    fn parallel_overwrite(self, changes: &[Option<ParallelScalarSource>], work: &mut usize) -> Option<Self> {
+        self.parallel_overwrite_with_temporary(changes, 0, work)
+    }
+
+    fn parallel_overwrite_with_temporary(mut self, changes: &[Option<ParallelScalarSource>], extra: usize, work: &mut usize) -> Option<Self> {
+        let authored = changes.len();
         let affine_count = changes.iter().filter(|change| matches!(change,
             Some(ParallelScalarSource::Affine(..)))).count();
         for row in &mut self.0 {
-            if row.entry.is_some() || row.len() != changes.len() { return None; }
+            if row.entry.is_some() || row.len() != authored.checked_add(extra)? { return None; }
             let levels = (usize::BITS - row.equal_axes().len().leading_zeros()) as usize;
             let width = row.len();
             charge_call_work(work, 1usize.saturating_add(width.saturating_mul(5usize.saturating_add(levels))))?;
@@ -15782,7 +15896,7 @@ fn resume_exact_assignment<'a>(
             charge_call_work(roots.ordinary_local_work.get_or_insert(0), 1)?;
             let cursor = IntegerBlockCursor {
                 block, next, depth, path, branches, terminal, guard,
-                assignment_call: Some(ExactAssignmentCall { assignment, occurrence, ready: false }),
+                assignment_call: Some(PendingAssignmentCall::Exact(ExactAssignmentCall { assignment, occurrence, ready: false })),
             };
             Some(ExactAssignmentResume::Suspended(cursor, ExactCallEffect::AssignmentScalar { call: occurrence, ty }))
         }
