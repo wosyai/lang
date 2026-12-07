@@ -360,6 +360,8 @@ pub(super) fn emit_project_typed_expression<'ctx, 'module>(
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
     match expression {
+        ScalarExpression::Match { .. } => emit_contextual_match(context, state, expression, expected,
+            ExpressionPath::Project { module, modules }),
         ScalarExpression::Name { name, .. }
             if matches!(expected, ScalarType::RuntimeArray { .. }) =>
         {
@@ -2938,6 +2940,28 @@ pub(super) fn emit_unary_value<'ctx, 'module>(
         _ => return Err("invalid unary LLVM operand".to_owned()),
     };
     result.map(EmitValue::Basic).map_err(builder_error)
+}
+
+pub(super) fn emit_contextual_match<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    expression: &ScalarExpression,
+    expected: &ScalarType,
+    path: ExpressionPath<'_>,
+) -> Result<EmitValue<'ctx>, String> {
+    let ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } = expression else {
+        unreachable!("expected a typed match expression");
+    };
+    let value = path.emit(context, state, scrutinee)?;
+    let ty = scrutinee_type.as_deref().ok_or("match scrutinee type was not resolved")?;
+    let emission = if integer_width(expected).is_some() || matches!(expected, ScalarType::F32 | ScalarType::F64) {
+        BlockEmission::ContextualNumeric(expected)
+    } else {
+        BlockEmission::ContextualAggregate(expected)
+    };
+    emit_match_value(context, state, value, ty, arms, |state, block| {
+        path.emit_block(context, state, block, emission)
+    })
 }
 
 fn emit_match_value<'ctx, 'module>(

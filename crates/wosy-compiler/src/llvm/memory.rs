@@ -898,6 +898,8 @@ pub(super) fn emit_typed_expression<'ctx, 'module>(
     expected: &ScalarType,
 ) -> Result<EmitValue<'ctx>, String> {
     match (expression, expected) {
+        (ScalarExpression::Match { .. }, _) => super::expression::emit_contextual_match(
+            context, state, expression, expected, ExpressionPath::Single),
         (ScalarExpression::Name { name, .. }, ScalarType::RuntimeArray { .. }) => {
             match named_fixed_array_type(state, name) {
                 Some(fixed_type) => emit_named_fixed_array_widening(context, state, expression, &fixed_type),
