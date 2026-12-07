@@ -4616,8 +4616,23 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
     #[cfg(not(feature = "internal-checker"))]
     let wide_rank = false;
     #[cfg(feature = "internal-checker")]
+    let checked_named_wide = is_integer_type(expected) && collection.is_some_and(|(caller, ordered)|
+        topology.structure.checker_direct_targets.get(&occurrence).is_some_and(|&target| {
+            if proof_site.is_some() && caller == &declaration.source
+                && actual.observer.named_exact_watch(target).is_some_and(|watch|
+                    !watch.citation && !watch.case_citation && !watch.result_pair && watch.literal_leaf.is_none())
+            {
+                return true;
+            }
+            ordered.failures.borrow().startup_search.as_ref().is_some_and(|trace| {
+                let trace = trace.borrow();
+                trace.multi_scalar_bare.contains(&target)
+                    && trace.required_site(caller, occurrence) == Some(&(target, failure_search::StartupProofRole::Bare))
+            })
+        }));
+    #[cfg(feature = "internal-checker")]
     let exact_startup_wide = signature.parameters.len()>2
-        && ((actual.real_integer_input_profile(expected,collection.is_some())
+        && (((actual.real_integer_input_profile(expected,collection.is_some()) || checked_named_wide)
                 && signature.parameters.iter().all(is_integer_type))
             || (module_bool_initializer && allow_bool
                 && signature.parameters.iter().all(|ty| *ty == ScalarType::Bool || is_integer_type(ty))));
@@ -8609,13 +8624,13 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && matches!(expected, ScalarType::Array { .. })
                 && self.observer.watches_fixed_array(target) && proof_site.is_some()
                 && body.checker_pure_calling_frame();
-            let qualified_rectangle = caller != &owner.source && search.binary_bare.contains(&target)
+            let qualified_rectangle = caller != &owner.source && search.multi_scalar_bare.contains(&target)
                 && search.allows_qualified_scalar_proof(caller, call, target)
                 && super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(body, expected);
             let matches_named = pending == Some(&(target, Bare)) && is_integer_type(expected)
                 && (signature.parameters.len() == 1
-                    || ((caller == &owner.source || qualified_rectangle) && search.binary_bare.contains(&target)
-                        && matches!(signature.parameters.as_slice(), [first, second] if is_integer_type(first) && is_integer_type(second))))
+                    || ((caller == &owner.source || qualified_rectangle) && search.multi_scalar_bare.contains(&target)
+                        && signature.parameters.len() >= 2 && signature.parameters.iter().all(is_integer_type)))
                 && ordered.scalar_initializer.is_some();
             let plain_scalar_wrapper = search.proof_free_scalar_initializers && caller == &owner.source
                 && closed_startup_qualified_scalar_wrapper(body, &owner.source);
@@ -8743,6 +8758,13 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             _ => None,
         });
         #[cfg(feature = "internal-checker")]
+        let ordinary_named_wide = ACTUAL_STARTUP && named_outer.is_some()
+            && signature.parameters.len() > 2 && signature.parameters.iter().all(is_integer_type)
+            && named_watch.is_some_and(|watch|
+                !watch.citation && !watch.case_citation && !watch.result_pair && watch.literal_leaf.is_none())
+            && collection.is_some_and(|(caller, _)| caller == &owner.source)
+            && super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(body, expected);
+        #[cfg(feature = "internal-checker")]
         let nested_route = ACTUAL_STARTUP && named_outer.is_some() && self.observer.named_nested_scalar_route(target);
         #[cfg(feature = "internal-checker")]
         let candidate = named_outer.filter(|_| (named_watch.is_some() || nested_route)
@@ -8788,7 +8810,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             Some(authorize_direct_proof_initializer(proof_site.as_ref(), structure, call, &owner.source, target.0, collection)?)
         } else { None };
         #[cfg(feature = "internal-checker")]
-        if let Some(watch) = named_literal.or(qualified_integer) {
+        if let Some(watch) = named_literal.or(qualified_integer).or(named_watch.filter(|_| ordinary_named_wide)) {
             if qualified_integer.is_some() && !qualified_integer_proof_leaf(body, expected) {
                 return Err(ProjectCheck::Unsupported);
             }
@@ -8912,7 +8934,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             }
             #[cfg(feature = "internal-checker")]
             (parameters, slots, ActualProjectedArguments::ExactWide(tuple))
-                if (startup_wide_rank || fixed_array || startup_plain_scalar || module_bool_initializer
+                if (startup_wide_rank || startup_named || ordinary_named_wide
+                    || fixed_array || startup_plain_scalar || module_bool_initializer
                     || self.real_integer_input_profile(expected,collection.is_some()))
                 && tuple.len() == parameters.len() && slots.len() == parameters.len()
                 && tuple.iter().zip(parameters.iter().zip(slots)).all(|((ty, value), (parameter, slot))|
@@ -8963,6 +8986,13 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         });
         #[cfg(not(feature = "internal-checker"))]
         let exact_literal = None;
+        #[cfg(feature = "internal-checker")]
+        let exact_named_wide_return = ordinary_named_wide.then(|| {
+            super::checker_flow::ordinary_scalar_arithmetic::exact_return_at_entry(body, expected, exact)
+                .map(|(value, _)| ActualCallResult::Integer(value)).ok_or(ProjectCheck::Unsupported)
+        });
+        #[cfg(not(feature = "internal-checker"))]
+        let exact_named_wide_return = None;
         #[cfg(feature = "internal-checker")]
         let startup_named_result = (startup_named || startup_plain_scalar || startup_ranked || startup_cited).then(|| {
             if startup_plain_scalar {
@@ -9026,16 +9056,15 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 if proof_only && !trace.proof_only_continuation() { return Err(ProjectCheck::StartupAuthoredLimitReached); }
                 return Ok(ActualCallResult::Integer(value));
             }
-            let (parameter, argument, second) = match (signature.parameters.as_slice(), exact) {
-                ([parameter], [argument]) => (parameter, *argument, None),
-                ([first, second], [left, right]) if role == Bare && trace.binary_bare.contains(&target) =>
-                    (first, *left, Some((second.clone(), (*right).clone()))),
-                _ => return Err(ProjectCheck::Unsupported),
-            };
+            let typed_arity = signature.parameters.len() == exact.len()
+                && (exact.len() == 1 || (exact.len() > 1 && role == Bare && trace.multi_scalar_bare.contains(&target)));
+            if !typed_arity { return Err(ProjectCheck::Unsupported); }
             let observation = failure_search::StartupProofObservation {
                 target, site: caller_site,
-                directive_position: effects.records.len(), parameter: parameter.clone(),
-                argument: argument.clone(), second, returned: value.clone(),
+                directive_position: effects.records.len(),
+                parameters: signature.parameters.clone(),
+                arguments: exact.iter().map(|argument| (*argument).clone()).collect(),
+                returned: value.clone(),
             };
             match role {
                 Bare => trace.named_observations.push(observation),
@@ -9069,6 +9098,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             result
         } else if named_root.is_some() {
             self.run_exact_calls::<true>(body, &owner.source, exact, expected, collection, named_root, &[])
+        } else if let Some(result) = exact_named_wide_return {
+            result
         } else if *expected == ScalarType::Unit {
             // Ordered witness-search and named observers must keep each
             // original call/return record. The legacy runner below needs
@@ -18203,11 +18234,11 @@ fn run_startup_authored_path(
 
 #[cfg(feature = "internal-checker")]
 fn run_startup_authored_path_with_binary(
-    owner: &PreparedCheckerProject, cap: Option<std::num::NonZeroUsize>, named: &[(PreparedCallable, &[OccurrenceOrdinal])], qualified: bool, callable_roots: &[PreparedCallable], proof_free_scalars: Option<&[PreparedCallable]>, ranked: Option<(PreparedCallable, &[OccurrenceOrdinal])>, retain_single_bare: bool, wide_rank: Option<Rc<ranked::CappedTailRecipe>>, binary_bare: &[PreparedCallable], allow_dormant: bool, stop_after_qualified_authored_limit: bool,
+    owner: &PreparedCheckerProject, cap: Option<std::num::NonZeroUsize>, named: &[(PreparedCallable, &[OccurrenceOrdinal])], qualified: bool, callable_roots: &[PreparedCallable], proof_free_scalars: Option<&[PreparedCallable]>, ranked: Option<(PreparedCallable, &[OccurrenceOrdinal])>, retain_single_bare: bool, wide_rank: Option<Rc<ranked::CappedTailRecipe>>, multi_scalar_bare: &[PreparedCallable], allow_dormant: bool, stop_after_qualified_authored_limit: bool,
     source_named: &[(PreparedCallable, &[(&SourceIdentity, OccurrenceOrdinal)])],
 ) -> Result<(Vec<ScalarOrderedCheckerFailure>, StartupAuthoredCompletion, failure_search::StartUpSearch, bool), ProjectCheck> {
     capture_startup_authored_path(owner, cap, named, qualified, callable_roots, proof_free_scalars, ranked,
-        retain_single_bare, wide_rank, binary_bare, allow_dormant, stop_after_qualified_authored_limit,
+        retain_single_bare, wide_rank, multi_scalar_bare, allow_dormant, stop_after_qualified_authored_limit,
         source_named)?.finish()
 }
 
@@ -18229,7 +18260,7 @@ struct CapturedAuthoredStartup<'owner> {
 
 #[cfg(feature = "internal-checker")]
 fn capture_startup_authored_path<'owner>(
-    owner: &'owner PreparedCheckerProject, cap: Option<std::num::NonZeroUsize>, named: &[(PreparedCallable, &[OccurrenceOrdinal])], qualified: bool, callable_roots: &'owner [PreparedCallable], proof_free_scalars: Option<&'owner [PreparedCallable]>, ranked: Option<(PreparedCallable, &[OccurrenceOrdinal])>, retain_single_bare: bool, wide_rank: Option<Rc<ranked::CappedTailRecipe>>, binary_bare: &[PreparedCallable], allow_dormant: bool, stop_after_qualified_authored_limit: bool,
+    owner: &'owner PreparedCheckerProject, cap: Option<std::num::NonZeroUsize>, named: &[(PreparedCallable, &[OccurrenceOrdinal])], qualified: bool, callable_roots: &'owner [PreparedCallable], proof_free_scalars: Option<&'owner [PreparedCallable]>, ranked: Option<(PreparedCallable, &[OccurrenceOrdinal])>, retain_single_bare: bool, wide_rank: Option<Rc<ranked::CappedTailRecipe>>, multi_scalar_bare: &[PreparedCallable], allow_dormant: bool, stop_after_qualified_authored_limit: bool,
     source_named: &[(PreparedCallable, &[(&SourceIdentity, OccurrenceOrdinal)])],
 ) -> Result<CapturedAuthoredStartup<'owner>, ProjectCheck> {
     let (project, _) = owner.parts();
@@ -18265,7 +18296,7 @@ fn capture_startup_authored_path<'owner>(
     search.retain_after_cutoff = !stop_after_qualified_authored_limit
         && (cap.is_none() || bare_activations > 1 || ranked.is_some() || retain_single_bare);
     use failure_search::StartupProofRole::{Bare, Ranked};
-    search.binary_bare.extend(binary_bare.iter().copied());
+    search.multi_scalar_bare.extend(multi_scalar_bare.iter().copied());
     for &(target, sites) in named {
         search.enroll_proof_sites(target, Bare, sites).ok_or(ProjectCheck::Unsupported)?;
     }
@@ -19364,7 +19395,7 @@ fn run_private_named_after_startup(
             && matches!(&plan.typed.goal, TypedProofGoal::Literal { .. })
             && qualified_integer_proof_leaf(plan.typed.body, plan.typed.result_type)
     };
-    let mut binary_bare = Vec::new();
+    let mut multi_scalar_bare = Vec::new();
     let mut dependent_rectangle_roster = false;
     let mut initialized_arithmetic_providers = Vec::new();
     let mut targets = HashMap::with_capacity(plans.len());
@@ -19393,8 +19424,8 @@ fn run_private_named_after_startup(
             .flatten();
         let dependent_rectangle = dependent_forwarder.is_some();
         let rectangular_bound = automatic_relations && ordinals.contains_key(plan.proof_source)
-            && matches!(body.boundary.parameters.as_slice(), [first, second]
-                if is_integer_type(&first.ty) && is_integer_type(&second.ty))
+            && body.boundary.parameters.len() >= 2
+            && body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty))
             && plan.has_no_authored_steps()
             && matches!(&plan.typed.goal, TypedProofGoal::Literal { .. })
             && (pure_rectangle || dependent_rectangle);
@@ -19407,7 +19438,7 @@ fn run_private_named_after_startup(
                 }
             }
         }
-        if binary_entry || (rectangular_bound && pure_rectangle) { binary_bare.push(plan.target); }
+        if binary_entry || (rectangular_bound && pure_rectangle) { multi_scalar_bare.push(plan.target); }
         let (goal_supported, typed_witness) = match &plan.typed.goal {
             // Independent pair theorems share the formal result observer
             // with an ordinary bounded authored scan. They spend no authored
@@ -19476,7 +19507,7 @@ fn run_private_named_after_startup(
     // census restriction, as do named ranks, arrays and dormant catalogs.
     let mut qualified_imports = plans.iter().filter(|plan|
         !has_dormant && scope == ScalarCheckerScope::CurrentPackage
-            && binary_bare.contains(&plan.target) && owner.reached_foreign_catalog(plan.proof_source))
+            && multi_scalar_bare.contains(&plan.target) && owner.reached_foreign_catalog(plan.proof_source))
         .map(|plan| plan.proof_source).collect::<Vec<_>>();
     // This pure typed call authorizes its exact initialized owner in the
     // startup census, not an independent theorem under main-flow-only.
@@ -19527,11 +19558,11 @@ fn run_private_named_after_startup(
         // dormant proof replace an actual pair-return call.
         if plan.typed.is_result_pair() { return Err(ProjectCheck::Unsupported); }
         if !matches!(plan.typed.body.boundary.parameters.as_slice(), [entry] if is_integer_type(&entry.ty))
-            && !binary_bare.contains(&plan.target) {
+            && !multi_scalar_bare.contains(&plan.target) {
             return Err(ProjectCheck::Unsupported);
         }
         reached_scalar_relation |= (ordinary_relations || (automatic_relations && plan.proof_source == root)
-            || qualified_unary_relation(plan) || binary_bare.contains(&plan.target))
+            || qualified_unary_relation(plan) || multi_scalar_bare.contains(&plan.target))
             && (shared_bare_targets.contains(&plan.target)
                 || !matches!(&plan.typed.goal, TypedProofGoal::Literal { operator: BinaryOperator::Equal, .. }));
         if enrolled.insert(plan.target) {
@@ -19599,7 +19630,7 @@ fn run_private_named_after_startup(
     let stop_after_qualified_authored_limit = expected.is_none() && cap.is_some()
         && mode == StartupNamedMode::Qualified;
     let (records, end, mut trace, mut active) = run_startup_authored_path_with_binary(&owner.prepared, cap, &[], qualified,
-        authored, None, verified_rank.as_ref().map(|rank| (rank.target, ranked_sites)), reached_scalar_relation, wide_rank, &binary_bare, has_dormant,
+        authored, None, verified_rank.as_ref().map(|rank| (rank.target, ranked_sites)), reached_scalar_relation, wide_rank, &multi_scalar_bare, has_dormant,
         stop_after_qualified_authored_limit, &invoked)?;
     let selected_qualified_prefix = stop_after_qualified_authored_limit
         && end == StartupAuthoredCompletion::LimitReached;
@@ -19798,8 +19829,10 @@ fn check_capped_ranked_receipts(
     for reached in &trace.ranked_observations {
         // Comparison evidence only. The canonical exact cursor computed
         // the actual return on the current owned self-tail frames.
+        let ([parameter], [argument]) = (reached.parameters.as_slice(), reached.arguments.as_slice())
+            else { return Err(ProjectCheck::Unsupported); };
         if &reached.site.source != root
-            || rank.consume(rank.target, &[&reached.argument], &reached.parameter).as_ref() != Some(&reached.returned)
+            || rank.consume(rank.target, &[argument], parameter).as_ref() != Some(&reached.returned)
         { return Err(ProjectCheck::Unsupported); }
     }
     Ok(())
@@ -19829,12 +19862,8 @@ fn publish_capped_bare_observation(observer: &mut MainFlowProofObserver<'_>, obs
             call: observed.site.range, directive_position: observed.directive_position,
         },
     });
-    if let Some((second, value)) = observed.second {
-        observer.observe_initializer(observed.target, at, &[observed.parameter, second],
-            &[&observed.argument, &value], &observed.returned);
-    } else {
-        observer.observe_initializer(observed.target, at, &[observed.parameter], &[&observed.argument], &observed.returned);
-    }
+    let arguments = observed.arguments.iter().collect::<Vec<_>>();
+    observer.observe_initializer(observed.target, at, &observed.parameters, &arguments, &observed.returned);
 }
 
 #[cfg(feature = "internal-checker")]

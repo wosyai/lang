@@ -8,7 +8,7 @@ pub(in crate::scalar) fn has_checked_recipe(body: &FunctionCallSites, expected: 
     ordered_recipe(body, expected).is_some()
 }
 
-pub(super) fn exact_return_at_entry(
+pub(in crate::scalar) fn exact_return_at_entry(
     body: &FunctionCallSites, expected: &ScalarType, arguments: &[&BigInt],
 ) -> Option<(BigInt, super::super::ByteSpan)> {
     let recipe = ordered_recipe(body, expected)?;
