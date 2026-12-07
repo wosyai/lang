@@ -25967,8 +25967,14 @@ i32(i32) transform=fn(x) { x };
                 let forward=item(&root,"forward");
                 let transform=item(&lib,"transform");
                 let inventory=PreparedAuthoredIncoming::build(project,calls,&root).unwrap();
-                assert_eq!(inventory.parents(transform),(!escaped).then_some([forward].as_slice()));
-                assert_eq!(inventory.parents(item(&root,"unrelated")),Some([].as_slice()));
+                // The explicit direct edge survives a separate first-class
+                // value use; that use requires its own independent entry.
+                assert_eq!(inventory.parents(transform), Some([forward].as_slice()));
+                assert_eq!(inventory.may_escape(transform), escaped);
+                assert_eq!(prepared.may_enter_independently(transform), escaped);
+                let unrelated = item(&root, "unrelated");
+                assert_eq!(inventory.parents(unrelated), Some([].as_slice()));
+                assert!(!inventory.may_escape(unrelated));
             }
         }
     }
