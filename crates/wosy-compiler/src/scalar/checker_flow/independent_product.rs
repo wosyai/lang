@@ -734,11 +734,9 @@ fn difference_alternatives(
     }
     let (a,reflect,a0)=term(left)?;
     let (b,r,b0)=term(right)?;
-    if reflect != r {return None;}
-    let (lhs,rhs)=if reflect {(b,a)}else{(a,b)};
     use difference::DifferenceCut;
-    let le=|strict:bool| DifferenceCut {from:rhs,to:lhs,limit:&b0-&a0-u8::from(strict)};
-    let ge=|strict:bool| DifferenceCut {from:lhs,to:rhs,limit:&a0-&b0-u8::from(strict)};
+    let le=|strict:bool| DifferenceCut {from:b,to:a,limit:&b0-&a0-u8::from(strict),from_positive:!r,to_positive:!reflect};
+    let ge=|strict:bool| DifferenceCut {from:a,to:b,limit:&a0-&b0-u8::from(strict),from_positive:!reflect,to_positive:!r};
     Some(match (relation.accepts(Less),relation.accepts(Equal),relation.accepts(Greater)) {
         (true,true,true)=>vec![vec![]],
         (true,true,false)=>vec![vec![le(false)]],
