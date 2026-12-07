@@ -34,13 +34,18 @@ variants = (
     ("a * 99 + b", 10000, 10099),
     ("a * b", 10000, 10100),
 )
+bodies = tuple(
+    (body, limit, outside)
+    for expression, limit, outside in variants
+    for body in (expression, f"i32 value = {expression}; value")
+)
 count = 0
 for layout in ("native", "wasm-wasip1"):
     with tempfile.TemporaryDirectory(prefix="dev3-reached-arithmetic-") as directory:
         root = Path(directory)
         (root / "src").mkdir()
         (root / "wosy.toml").write_text(manifest.format(layout=layout), encoding="utf-8")
-        for expression, limit, outside in variants:
+        for expression, limit, outside in bodies:
             for a, value, bound, should_fail in (
                 (100, limit, limit, False),
                 (100, limit, limit - 1, True),
