@@ -3095,10 +3095,10 @@ index 0000000..5b66da3
 +}
 diff --git a/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
 new file mode 100644
-index 0000000..bc25c67
+index 0000000..5d899a2
 --- /dev/null
 +++ b/crates/wosy-cli/src/declared_artifact_delivery.rs
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,207 @@
 +//! The daemon's entire selected roster. An artifact index is not a binary
 +//! cache receipt: execution needs an independently verified variant result.
 +use std::{collections::BTreeMap, io};
@@ -3192,6 +3192,7 @@ index 0000000..bc25c67
 +    root: NodeId,
 +    profile: &str,
 +    sequence: u64,
++    expected_image: NodeId,
 +    max_bytes: usize,
 +) -> Result<BTreeMap<String, ArtifactInput>> {
 +    let Some(header) = SessionFrameReader::default().read::<_, Header>(wire).await? else {
@@ -3207,6 +3208,9 @@ index 0000000..bc25c67
 +            return Err("artifact roster keys are not in unique canonical order".into());
 +        }
 +        prior = Some(key);
++        if variant.compiler_image != expected_image {
++            return Err("artifact roster contains a result from a different compiler image".into());
++        }
 +        remaining = remaining.checked_sub(variant.llvm_length)
 +            .ok_or("artifact roster exceeds the aggregate LLVM byte budget")?;
 +    }
@@ -3285,20 +3289,21 @@ index 0000000..bc25c67
 +            ("main".into(), payload.clone()), ("view".into(), payload.clone()),
 +        ])).await.unwrap();
 +        let total = payload.len() * 2;
-+        let result = read(&mut &bytes[..], root, "dev", 7, total).await.unwrap();
++        let result = read(&mut &bytes[..], root, "dev", 7, root, total).await.unwrap();
 +        assert_eq!(result["view"].llvm, payload);
-+        assert!(read(&mut &bytes[..], root, "dev", 7, total - 1).await.is_err());
-+        assert!(read(&mut &bytes[..], root, "dev", 6, total).await.is_err());
-+        assert!(read(&mut &bytes[..bytes.len() - 1], root, "dev", 7, total).await.is_err());
++        assert!(read(&mut &bytes[..], root, "dev", 7, root, total - 1).await.is_err());
++        assert!(read(&mut &bytes[..], root, "dev", 6, root, total).await.is_err());
++        assert!(read(&mut &bytes[..], root, "dev", 7, NodeId([18; 32]), total).await.is_err());
++        assert!(read(&mut &bytes[..bytes.len() - 1], root, "dev", 7, root, total).await.is_err());
 +        let mut changed = bytes.clone();
 +        *changed.last_mut().unwrap() ^= 1;
-+        assert!(read(&mut changed.as_slice(), root, "dev", 7, total).await.is_err());
++        assert!(read(&mut changed.as_slice(), root, "dev", 7, root, total).await.is_err());
 +        let mut trailing = bytes.clone();
 +        trailing.push(0);
-+        assert!(read(&mut trailing.as_slice(), root, "dev", 7, total).await.is_err());
++        assert!(read(&mut trailing.as_slice(), root, "dev", 7, root, total).await.is_err());
 +        let duplicate = Header { variants: vec![("main".into(), variant()), ("main".into(), variant())], ..header };
 +        let duplicate = encode_session_frame(&duplicate).unwrap();
-+        assert!(read(&mut &duplicate[..], root, "dev", 7, total).await.is_err());
++        assert!(read(&mut &duplicate[..], root, "dev", 7, root, total).await.is_err());
 +    }
 +}
 diff --git a/crates/wosy-cli/src/embedded_check/INSTALLATION_CONTRACT.md b/crates/wosy-cli/src/embedded_check/INSTALLATION_CONTRACT.md
@@ -3348,10 +3353,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..dceacc1
+index 0000000..0953fe7
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,930 @@
+@@ -0,0 +1,931 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -3815,7 +3820,8 @@ index 0000000..dceacc1
 +                    }, worker, &mut writer,
 +                ).await
 +            };
-+            let client = super::declared_artifact_delivery::read(&mut reader, selection, "dev", 7, budget);
++            let image = wosy_protocol::compiler_image_digest(std::fs::File::open("/proc/self/exe")?)?;
++            let client = super::declared_artifact_delivery::read(&mut reader, selection, "dev", 7, image, budget);
 +            let (owner, received) = tokio::join!(owner, client);
 +            owner?;
 +            let received = received?;
@@ -6516,10 +6522,10 @@ index 0000000..99d4d99
 +}
 diff --git a/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
-index 0000000..9171b2f
+index 0000000..3456f7d
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_builder_client.rs
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,257 @@
 +use std::{fs::File, future::Future, path::PathBuf, time::Duration};
 +use tokio::io::{AsyncRead, AsyncWrite};
 +use wosy_cli::source_state::{
@@ -6757,7 +6763,7 @@ index 0000000..9171b2f
 +/// Acquire all compiler-authorized variants before considering an artifact
 +/// cache entry. The operation carries no caller-supplied variant or IR.
 +pub(super) async fn select_declared_inputs(
-+    owner: File,
++    mut owner: File,
 +    selected: BuildSourceSelection,
 +    profile: &str,
 +    target_config: &wosy_project::TargetConfig,
@@ -6766,9 +6772,13 @@ index 0000000..9171b2f
 +    max_bytes: usize,
 +) -> Result<std::collections::BTreeMap<String, super::declared_artifact_delivery::ArtifactInput>> {
 +    tokio::time::timeout(lifetime, async {
++        use std::io::{Seek, SeekFrom};
++        owner.seek(SeekFrom::Start(0))?;
++        let image = wosy_protocol::compiler_image_digest(&mut owner)?;
++        owner.seek(SeekFrom::Start(0))?;
 +        let root = selected.root;
 +        let mut stream = activate(owner, selected, profile, lifetime, sequence, BuildCommand::DeclaredInputs { max_bytes }).await?;
-+        let inputs = super::declared_artifact_delivery::read(&mut stream, root, profile, sequence, max_bytes).await?;
++        let inputs = super::declared_artifact_delivery::read(&mut stream, root, profile, sequence, image, max_bytes).await?;
 +        super::declared_artifact_delivery::check_selected_variants(&inputs, target_config, profile)?;
 +        Ok(inputs)
 +    }).await?
