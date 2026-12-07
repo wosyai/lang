@@ -4664,7 +4664,7 @@ index 0000000..6ea7244
 +    }
 +}
 diff --git a/crates/wosy-cli/src/main.rs b/crates/wosy-cli/src/main.rs
-index 9974f86..be5669a 100644
+index 9974f86..d471efe 100644
 --- a/crates/wosy-cli/src/main.rs
 +++ b/crates/wosy-cli/src/main.rs
 @@ -14,8 +14,6 @@ use std::io::{BufWriter, Write};
@@ -5035,12 +5035,18 @@ index 9974f86..be5669a 100644
  fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Result<u8, String> {
      let current = env::current_dir().map_err(|error| error.to_string())?;
      let root = discover_root(&current)?;
-@@ -432,11 +435,73 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -432,11 +435,79 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
      drop(document);
      let manifest_path =
          artifact_manifest_path(&root, &target_name, profile, &target_profile.main_artifact);
 -    let manifest = load_artifact_manifest(&manifest_path)
-+    #[cfg(target_os = "linux")]
++    #[cfg(all(target_os = "linux", feature = "internal-checker", feature = "installed-cache-fixture"))]
++    let selected = if installed_main_flow::retained_authored_client::selected() {
++        ordinary_incremental::select_for_declared_run(&root, &target_name, profile, &configuration)?
++    } else {
++        ordinary_incremental::select_for_run(&manifest_path)?
++    };
++    #[cfg(all(target_os = "linux", not(all(feature = "internal-checker", feature = "installed-cache-fixture"))))]
 +    let selected = ordinary_incremental::select_for_run(&manifest_path)?;
 +    #[cfg(target_os = "linux")]
 +    if ordinary_incremental::packaged_default() && selected.is_none() {
@@ -5110,7 +5116,7 @@ index 9974f86..be5669a 100644
      let current_observations = manifest
          .source_observations
          .iter()
-@@ -482,7 +547,7 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -482,7 +553,7 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
              != serde_json::to_string(builder).map_err(|error| error.to_string())?
          || identity.runner_identity
              != serde_json::to_string(runner).map_err(|error| error.to_string())?
@@ -5119,7 +5125,7 @@ index 9974f86..be5669a 100644
          || identity.llvm_identity != llvm_identity()
          || identity.builder_toolchain_identity != builder.toolchain_identity
      {
-@@ -494,13 +559,7 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -494,13 +565,7 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
              manifest.executable.display()
          ));
      }
@@ -5134,7 +5140,7 @@ index 9974f86..be5669a 100644
  }
 
  fn source_observation_path(observation: &SourceObservation) -> std::path::PathBuf {
-@@ -521,13 +580,34 @@ fn observe_open_source(file: fs::File, path: &std::path::Path) -> Result<Content
+@@ -521,13 +586,34 @@ fn observe_open_source(file: fs::File, path: &std::path::Path) -> Result<Content
  }
 
  mod canonical_loader;
@@ -5169,7 +5175,7 @@ index 9974f86..be5669a 100644
  #[cfg(feature = "internal-checker")]
  use configured_check::{InternalCheckEffect, InternalCheckStatus, OrderedCheckEffects};
 
-@@ -859,6 +939,29 @@ fn compile_project_with_persistence(
+@@ -859,6 +945,29 @@ fn compile_project_with_persistence(
      target_layout: ScalarTargetLayout,
      persist: Option<canonical_loader::PersistCst>,
      root_exports: Option<&BTreeMap<String, String>>,
@@ -5199,7 +5205,7 @@ index 9974f86..be5669a 100644
  ) -> Result<(LlvmPartition, Vec<SourceObservation>), String> {
      let CanonicalProjectInputs {
          declarations,
-@@ -866,7 +969,11 @@ fn compile_project_with_persistence(
+@@ -866,7 +975,11 @@ fn compile_project_with_persistence(
          graph,
          texts,
          ..
@@ -5212,7 +5218,7 @@ index 9974f86..be5669a 100644
          .map_err(|failure| failure.report("build"))?;
      #[cfg(test)]
      routing_observations::record(|counts| counts.preparations += 1);
-@@ -941,75 +1048,7 @@ fn persist_fresh_cst(
+@@ -941,75 +1054,7 @@ fn persist_fresh_cst(
      root: &std::path::Path,
      fresh: &wosy_syntax::FreshParseResult,
  ) -> Result<(), String> {
@@ -5289,7 +5295,7 @@ index 9974f86..be5669a 100644
  }
 
  #[cfg(test)]
-@@ -1186,11 +1225,21 @@ fn check_and_publish(
+@@ -1186,11 +1231,21 @@ fn check_and_publish(
      scope: ScalarCheckerScope, dependencies: bool, limit: Option<std::num::NonZeroUsize>,
      load: impl FnOnce(&std::path::Path) -> Result<Vec<configured_check::ConfiguredCheckReceipt>, configured_check::ConfiguredCheckLoadError>,
  ) -> Result<u8, String> {
@@ -5314,7 +5320,7 @@ index 9974f86..be5669a 100644
              LoadError::Canonical(failure) | LoadError::Dormant(failure) => failure.report_check(limit),
              LoadError::Root => "check: invalid project root".to_owned(),
              LoadError::Manifest(error) => format!("check: invalid manifest: {error}"),
-@@ -1200,11 +1249,7 @@ fn check_and_publish(
+@@ -1200,11 +1255,7 @@ fn check_and_publish(
              LoadError::Dependency(error) => format!("check: {error}"),
              LoadError::PackageSourceRoot(error) => format!("check: {error}"),
              LoadError::DormantPath => "check: invalid declared source path".to_owned(),
@@ -5327,7 +5333,7 @@ index 9974f86..be5669a 100644
  }
 
  #[cfg(all(test, feature = "internal-checker"))]
-@@ -1217,31 +1262,7 @@ fn publish_configured_check_receipts(
+@@ -1217,31 +1268,7 @@ fn publish_configured_check_receipts(
  }
 
  #[cfg(feature = "internal-checker")]
@@ -5360,7 +5366,7 @@ index 9974f86..be5669a 100644
 
  #[cfg(feature = "internal-checker")]
  fn publish_configured_check_receipts_with_limit(
-@@ -1307,378 +1328,6 @@ fn publish_configured_check_receipts_with_limit(
+@@ -1307,378 +1334,6 @@ fn publish_configured_check_receipts_with_limit(
      Ok(if authored_status != 0 { authored_status } else { u8::from(has_failure) })
  }
 
@@ -5739,7 +5745,7 @@ index 9974f86..be5669a 100644
 
  fn invoke_direct_with_arguments(
      root: &std::path::Path,
-@@ -1796,6 +1445,11 @@ mod routing_observations {
+@@ -1796,6 +1451,11 @@ mod routing_observations {
  mod tests {
      use super::*;
 
@@ -5751,7 +5757,7 @@ index 9974f86..be5669a 100644
      fn snapshot_test_path(name: &str) -> std::path::PathBuf {
          let current_thread = std::thread::current();
          let thread_name = current_thread.name().expect("named test thread");
-@@ -1889,6 +1543,33 @@ mod tests {
+@@ -1889,6 +1549,33 @@ mod tests {
          (project, configuration)
      }
 
@@ -6004,7 +6010,7 @@ index 17d97ab..2426405 100644
      }
  }
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..07e3374 100644
+index df9c9fd..526689d 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
 @@ -1,4 +1,4 @@
@@ -6217,46 +6223,84 @@ index df9c9fd..07e3374 100644
              eprintln!("incremental Build reused acknowledged authored CST for {restored} files in {target}");
          }
          Ok(partition)
-@@ -157,6 +222,93 @@ pub(super) fn build(
+@@ -157,6 +222,134 @@ pub(super) fn build(
      Ok(())
  }
 
-+/// Exercise the ordinary installed command against the same owner as
-+/// Parse/Check, without a client LLVM comparison or private project graph.
++#[cfg(all(feature = "internal-checker", feature = "installed-cache-fixture"))]
++fn declared_store(root: &Path, target: &str, profile: &str) -> Result<std::path::PathBuf, String> {
++    for name in [target, profile] {
++        let mut components = Path::new(name).components();
++        if !matches!(components.next(), Some(std::path::Component::Normal(part)) if part == std::ffi::OsStr::new(name))
++            || components.next().is_some()
++        {
++            return Err("installed artifact scope is not a canonical path component".into());
++        }
++    }
++    Ok(root.join(".wosy/artifacts").join(target).join(profile).join("named-rosters"))
++}
++
++/// Build declared outputs through the selected owner, then switch Run's
++/// view exactly once after every builder completed and source was checked.
 +#[cfg(all(feature = "internal-checker", feature = "installed-cache-fixture"))]
 +pub(super) fn build_from_retained_owner(
-+    root: &Path, target: &str, profile: &str, ordinary_paths: &BuilderInputPaths,
++    root: &Path, target: &str, profile: &str, _ordinary_paths: &BuilderInputPaths,
 +) -> Result<(), String> {
-+    let custody = SourceStoreCustody::try_acquire(root).map_err(|e| e.to_string())?
++    let _custody = SourceStoreCustody::try_acquire(root).map_err(|e| e.to_string())?
 +        .ok_or("another command is publishing this project's authored generation")?;
 +    let mut state = SqliteSourceState::open(root, ClientSourceLimits { nodes: usize::MAX, encoded_bytes: usize::MAX })
 +        .map_err(|e| e.to_string())?;
 +    let session = tokio::runtime::Builder::new_current_thread().enable_time().enable_io().build()
 +        .map_err(|e| e.to_string())?;
-+    let plan = session.block_on(crate::installed_main_flow::retained_builder_client::plan(
-+        &mut state, root, target, profile, ordinary_paths.output.clone(),
++    let store = declared_store(root, target, profile)?;
++    let namespace = store.parent().ok_or("installed artifact store has no namespace")?;
++    fs::create_dir_all(namespace).map_err(|e| e.to_string())?;
++    if namespace.canonicalize().map_err(|e| e.to_string())? != namespace {
++        return Err("installed artifact namespace cannot be reached through an alias".into());
++    }
++    private_directory(&store)?;
++    let roster = wosy_project::StagedArtifactRoster::create(&store).map_err(|e| e.to_string())?;
++    let output = roster.output_dir();
++    let plan = session.block_on(crate::installed_main_flow::retained_builder_client::plan_declared(
++        &mut state, root, target, profile, &output, 256 << 20,
 +    )).map_err(|e| e.to_string())?;
-+    let verified = plan.verified_executable_partition().ok_or("retained owner supplied no executable LLVM receipt")?;
-+    let mut pending = PendingBuilderInputs { manifest: plan.inputs().manifest.clone(), builder: plan.inputs().builder.clone() };
-+    fs::create_dir_all(&ordinary_paths.output).map_err(|e| e.to_string())?;
-+    let destination = sibling_store(&ordinary_paths.output);
-+    private_directory(&destination)?;
-+    let stage = StagedArtifactGeneration::create(&destination).map_err(|e| e.to_string())?;
-+    pending.manifest.executable = stage.output_dir().join("main");
-+    let budget = Duration::from_secs(120);
-+    if !state.revalidate_ordinary_build_inputs(plan.source(), profile, &pending, budget).map_err(|e| e.to_string())? {
-+        return Err("workspace changed before retained Build".into());
-+    }
-+    let execution = ExecutedOrdinaryGeneration::execute(
-+        root, stage, pending, Some(plan.partition().as_bytes()), profile, plan.source().clone(), &verified,
-+    )?;
-+    if state.publish_ordinary_build_generation(profile, execution, budget, usize::MAX)
-+        .map_err(|e| e.to_string())?.is_none()
++    let completed = execute_declared_plan(root, &mut state, profile, &output, plan)?;
++    if !state.publish_retained_declared_generation(&completed.source, profile, &completed.digests,
++        &completed.builders, roster, completed.outputs, Duration::from_secs(120))
++        .map_err(|e| e.to_string())?
 +    {
-+        return Err("workspace changed during retained Build".into());
++        return Err("workspace changed during retained declared Build".into());
 +    }
-+    drop(custody);
 +    Ok(())
++}
++
++#[cfg(all(feature = "internal-checker", feature = "installed-cache-fixture"))]
++pub(super) fn select_for_declared_run(
++    root: &Path, target: &str, profile: &str, configuration: &ProjectConfiguration,
++) -> Result<Option<SelectedArtifactGeneration>, String> {
++    let store = declared_store(root, target, profile)?;
++    match fs::symlink_metadata(&store) {
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
++        Err(e) => return Err(e.to_string()),
++        Ok(_) => require_private_directory(&store)?,
++    }
++    let (target_config, _, _, target_profile) = configuration.artifact_profile(target, profile)?;
++    let expected = target_config.artifacts.iter()
++        .filter(|(_, item)| item.profiles.contains_key(profile)).map(|(name, _)| name.clone()).collect();
++    let Some((source, selected)) = wosy_project::StagedArtifactRoster::open_variant(
++        &store, target, profile, &target_profile.main_artifact, &expected,
++    ).map_err(|e| e.to_string())? else { return Ok(None); };
++    if !root.join(".wosy/client.sqlite").is_file() {
++        return Err("selected roster has no authored source catalogue".into());
++    }
++    let mut state = SqliteSourceState::open(root, ClientSourceLimits { nodes: usize::MAX, encoded_bytes: usize::MAX })
++        .map_err(|e| e.to_string())?;
++    let current = state.capture_acknowledged_source(target).map_err(|e| e.to_string())?
++        .ok_or("selected roster has no acknowledged source")?;
++    if current.selection().root.0 != source {
++        return Err("selected roster differs from the current authored generation".into());
++    }
++    Ok(Some(selected))
 +}
 +
 +/// Hold every completed named builder generation without changing any
@@ -6266,6 +6310,8 @@ index df9c9fd..07e3374 100644
 +#[allow(dead_code)]
 +struct ExecutedDeclaredRoster {
 +    source: AcknowledgedSourceGeneration,
++    digests: BTreeMap<String, wosy_protocol::NodeId>,
++    builders: BTreeMap<String, PendingBuilderInputs>,
 +    outputs: BTreeMap<String, ExecutedOrdinaryGeneration>,
 +}
 +
@@ -6291,8 +6337,9 @@ index df9c9fd..07e3374 100644
 +    }
 +    require_private_directory(generation_dir)?;
 +    let mut outputs = BTreeMap::new();
-+    for (name, mut builder) in plan.builders {
-+        let output = generation_dir.join(&name);
++    for (name, issued) in &plan.builders {
++        let mut builder = PendingBuilderInputs { manifest: issued.manifest.clone(), builder: issued.builder.clone() };
++        let output = generation_dir.join(name);
 +        // A generation directory is a fresh private reservation. Unexpected
 +        // existing variant entries cannot be repurposed as output custody.
 +        fs::DirBuilder::new().mode(0o700).create(&output).map_err(|e| e.to_string())?;
@@ -6301,17 +6348,17 @@ index df9c9fd..07e3374 100644
 +        let stage = StagedArtifactGeneration::create(&destination).map_err(|e| e.to_string())?;
 +        builder.manifest.executable = stage.output_dir().join("main");
 +        let executed = ExecutedOrdinaryGeneration::execute_declared_variant(
-+            root, stage, builder, profile, plan.source.clone(), &name, &plan.compiler,
++            root, stage, builder, profile, plan.source.clone(), name, &plan.compiler,
 +        )?;
-+        outputs.insert(name, executed);
++        outputs.insert(name.clone(), executed);
 +    }
-+    Ok(ExecutedDeclaredRoster { source: plan.source, outputs })
++    Ok(ExecutedDeclaredRoster { source: plan.source, digests, builders: plan.builders, outputs })
 +}
 +
  struct SelectedOrdinarySource {
      state: SqliteSourceState,
      acknowledged: AcknowledgedSourceGeneration,
-@@ -382,7 +534,7 @@ fn publish_generation(
+@@ -382,7 +575,7 @@ fn publish_generation(
          return if warm && !selected_comptime { Ok(false) }
              else { Err("workspace changed before incremental build".into()) };
      }
@@ -6320,7 +6367,7 @@ index df9c9fd..07e3374 100644
          eprintln!("incremental build reused compiler LLVM for {}", selected.acknowledged.selection().root.hex());
      }
      let verified = if selected_comptime {
-@@ -399,7 +551,7 @@ fn publish_generation(
+@@ -399,7 +592,7 @@ fn publish_generation(
      {
          return Err("workspace changed during incremental build".into());
      }
@@ -6329,7 +6376,7 @@ index df9c9fd..07e3374 100644
          eprintln!("incremental build {} compiler LLVM after {} current comptime (LLVM {} us; evaluator tools {} us; final builder {} us)",
              if partition.reused() { "reused" } else { "compiled" },
              if partition.evaluator_reused() { "reusing" } else { "executing" }, partition.llvm_elapsed().as_micros(),
-@@ -456,9 +608,11 @@ fn selected_source(
+@@ -456,9 +649,11 @@ fn selected_source(
              store.close().await?;
              cut = observed?;
          }
@@ -7301,7 +7348,7 @@ index 08efbcc..e2e5843 100644
          current.delta.nodes.retain(|id, _| closure.nodes.contains(id));
          Ok(Self { current, files, usage: closure.usage(), limits })
 diff --git a/crates/wosy-cli/src/source_state/diagnostic_report.rs b/crates/wosy-cli/src/source_state/diagnostic_report.rs
-index 07db628..5a6bcd1 100644
+index 07db628..2c38215 100644
 --- a/crates/wosy-cli/src/source_state/diagnostic_report.rs
 +++ b/crates/wosy-cli/src/source_state/diagnostic_report.rs
 @@ -20,7 +20,7 @@ use wosy_protocol::{
@@ -7393,7 +7440,7 @@ index 07db628..5a6bcd1 100644
          #[cfg(target_os = "linux")]
          profile: projection.profile,
          #[cfg(all(target_os = "linux", feature = "native-diagnostics"))]
-@@ -1240,6 +1269,64 @@ impl SqliteSourceState {
+@@ -1240,6 +1269,102 @@ impl SqliteSourceState {
              &selected.target, profile, artifact, config, observed.source, partition.to_owned(), output)?))
      }
 
@@ -7455,10 +7502,48 @@ index 07db628..5a6bcd1 100644
 +        }))
 +    }
 +
++    #[cfg(target_os = "linux")]
++    /// Commit the completed literal builder roster at one source-selected
++    /// visibility cut, after each result's pre-execution basis is rechecked.
++    pub fn publish_retained_declared_generation(
++        &mut self, source: &AcknowledgedSourceGeneration, profile: &str,
++        partitions: &BTreeMap<String, NodeId>, issued: &BTreeMap<String, PendingBuilderInputs>,
++        roster: wosy_project::StagedArtifactRoster,
++        completed: BTreeMap<String, crate::artifact_inputs::ExecutedOrdinaryGeneration>,
++        timeout: Duration,
++    ) -> Result<bool> {
++        let deadline = diagnostic_deadline(timeout)?;
++        if !issued.keys().eq(completed.keys()) ||
++            !self.revalidate_retained_named_inputs(source, profile, partitions, issued, &roster.output_dir(), timeout)?
++        {
++            return Ok(false);
++        }
++        let mut published = BTreeMap::new();
++        for (name, result) in completed {
++            let (selected, executed, prepared) = result.into_selected_parts();
++            let expected = &issued[&name];
++            let manifest = &executed.manifest;
++            let before = &expected.manifest;
++            if selected.selection() != source.selection() || selected.generation() != source.generation()
++                || manifest.identity != before.identity || manifest.source_observations != before.source_observations
++                || manifest.comptime != before.comptime || manifest.committed_builder_output.is_none()
++                || executed.builder != expected.builder
++            {
++                return Ok(false);
++            }
++            published.insert(name, prepared);
++        }
++        let Some(_held) = self.hold_publication_selection(source)? else { return Ok(false); };
++        require_diagnostic_time(deadline)?;
++        let names = issued.keys().cloned().collect();
++        roster.publish(&source.selection().target, profile, source.selection().root.0, &names, published)?;
++        Ok(true)
++    }
++
      /// Reobserve exact ordinary inputs while the caller holds its artifact
      /// writer reservation. This does not exclude non-participating editors.
      pub fn revalidate_ordinary_build_inputs(
-@@ -1602,7 +1689,7 @@ main_artifact = "main"
+@@ -1602,7 +1727,7 @@ main_artifact = "main"
          fs::write(&inputs.manifest.executable, b"storage-only fixture bytes").unwrap();
          (AcknowledgedOrdinaryBuilderInputs {
              source: captured.source, project: observed.project, paths, inputs,
@@ -14525,10 +14610,10 @@ index 1f77394..d83194a 100644
          openat2(libc::AT_FDCWD, path, FILE_FLAGS | libc::O_DIRECTORY, NO_LINKS)
      }
 diff --git a/crates/wosy-project/src/packages/artifact_generation.rs b/crates/wosy-project/src/packages/artifact_generation.rs
-index 7f7dada..8ba429c 100644
+index 7f7dada..bc7d7a5 100644
 --- a/crates/wosy-project/src/packages/artifact_generation.rs
 +++ b/crates/wosy-project/src/packages/artifact_generation.rs
-@@ -44,6 +44,141 @@ pub struct StagedArtifactGeneration {
+@@ -44,6 +44,145 @@ pub struct StagedArtifactGeneration {
      builder_inputs: Option<HeldBuilderInputs>,
  }
 
@@ -14630,8 +14715,8 @@ index 7f7dada..8ba429c 100644
 +
 +    /// Open the exact main or named variant indexed by the selected roster.
 +    /// This is a stored generation claim, not live source or runner authority.
-+    pub fn open_variant(parent_path: &Path, target: &str, profile: &str, variant: &str)
-+        -> io::Result<Option<([u8; 32], SelectedArtifactGeneration)>>
++    pub fn open_variant(parent_path: &Path, target: &str, profile: &str, variant: &str,
++        expected_members: &std::collections::BTreeSet<String>) -> io::Result<Option<([u8; 32], SelectedArtifactGeneration)>>
 +    {
 +        if !one_name(Path::new(variant)) {
 +            return Err(io::Error::other("invalid declared artifact name"));
@@ -14644,7 +14729,11 @@ index 7f7dada..8ba429c 100644
 +            return Err(io::Error::other("artifact roster pointer exceeds its byte limit"));
 +        }
 +        let pointer: ArtifactRosterPointer = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-+        if pointer.target != target || pointer.profile != profile || !one_name(&pointer.generation) {
++        let generation = pointer.generation.to_str().and_then(|value| value.strip_prefix("roster-"))
++            .and_then(|id| uuid::Uuid::parse_str(id).ok());
++        if pointer.target != target || pointer.profile != profile || !one_name(&pointer.generation)
++            || generation.is_none() || !expected_members.iter().eq(pointer.members.keys())
++        {
 +            return Err(io::Error::other("artifact roster pointer belongs to another selection"));
 +        }
 +        let expected = pointer.members.get(variant).ok_or_else(|| io::Error::other("artifact variant was not published"))?;
