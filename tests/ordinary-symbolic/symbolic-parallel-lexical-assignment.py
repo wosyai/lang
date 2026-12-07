@@ -280,7 +280,27 @@ two_direct_calls = affine_bound_call.replace(
     "i8 forwarded = advance(input);\n        first, second = forwarded, input;",
     "first, second = advance(input), advance(input);",
 ).replace("second != 2", "second != 3")
+multi_pruned = f"""%%start
+    i8(i8) reject = fn(input) {{
+        core.narrow(input >= 0, {report(194,"FIRST-PRUNE",("first.json","input"))});
+        input
+    }};
+    i8(i8) later = fn(input) {{
+        core.narrow(input < 0, {report(195,"LATER-CALL",("later.json","input"))});
+        input
+    }};
+    unit(i8) audit = fn(input) {{
+        i8 sample = 2;
+        i8 next = 3;
+        sample, next = reject(input), later(sample);
+        core.require(next > sample, {report(196,"OUTER")});
+    }};
+    audit(-3);
+%%end"""
 cases = (
+    ("reached-multi-call-first-empty-prevents-later", multi_pruned, 194, b"FIRST-PRUNE", b"",
+        {"first.json": b'{"type":{"kind":"i8"},"value":-3}\n'}, {}),
+
     ("reached-direct-call-in-simultaneous-rhs", ordinary_call_rhs.replace(
         "i8 forwarded = forward(input);\n        first, second = forwarded, first;",
         "first, second = forward(input), first;").replace("%%end", "audit(1);\n%%end"),
@@ -375,13 +395,16 @@ with tempfile.TemporaryDirectory(prefix="dev3-projected-narrow-") as path:
         (root/"wosy.toml").write_text(manifest.format(output=target))
         for name,text,code,stderr,later,files,other in cases:
             (root/"src/main.w").write_text(text)
-            for scope in ((),("--main-flow-only",),("--declared-package",)):
+            scopes = (("--main-flow-only",),) if name.startswith("reached-multi-call-") else (
+                (), ("--main-flow-only",), ("--declared-package",),
+            )
+            for scope in scopes:
                 for quota in ((),("--max-errors","2"),("--all-errors",)):
                     run=subprocess.run([cli,"check",*scope,*quota],cwd=root,capture_output=True,timeout=20)
                     output=root/".wosy/outputs/check"
                     observed={p.name:p.read_bytes() for p in output.glob("*.json")}
                     print(target,name,scope,quota,run.returncode,run.stderr,observed,flush=True)
-                    if scope == ("--main-flow-only",) and not name.startswith("reached-direct-call-"):
+                    if scope == ("--main-flow-only",) and not name.startswith(("reached-direct-call-", "reached-multi-call-")):
                         assert (run.returncode,run.stdout,run.stderr,observed) == (0,b"",b"",{}),run
                     else:
                         expected = stderr + (later if quota else b"")
