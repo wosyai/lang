@@ -11220,7 +11220,7 @@ fn match_payload_names_obey_the_same_lexical_namespace_as_local_bindings() {
         ("one(ARGUMENT) { ARGUMENT }", "B0008"),
         ("one(payload) { u8 PAYLOAD = 5; PAYLOAD }", "B0008"),
     ] {
-        let text = format!("%%start\nenum Data {{ one(u8); }}\nu8(Data, u8) inspect = fn(sample, argument) {{ argument + match (sample) {{ {case} }} }};\n%%end");
+        let text = format!("%%start\nenum Data {{ one(u8); }}\nu8(Data, u8) inspect = fn(sample, argument) {{ argument + (match (sample) {{ {case} }}) }};\n%%end");
         let source = source();
         let parsed = parse_source(source.clone(), text, &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -11231,5 +11231,32 @@ fn match_payload_names_obey_the_same_lexical_namespace_as_local_bindings() {
                 .expect("a match payload name must not shadow or collide in its case");
             assert!(err.diagnostics.iter().any(|item| item.code == diagnostic), "{:?}", err.diagnostics);
         }
+    }
+}
+
+
+#[test]
+fn generic_match_preserves_the_concrete_enum_parameter_and_specializes_result() {
+    let text = "%%start
+enum Pick { left; right; }
+generic T;
+T(Pick, T, T) choose = fn(selector, first, second) {
+    match (selector) { left { first } right { second } }
+};
+u8 small = choose<u8>(Pick::right, 7, 9);
+f64 wide = choose<f64>(Pick::left, 1.25, 2.5);
+if (small != 9 || wide != 1.25) { core.system_panic(); };
+%%end";
+    let source = source();
+    let parsed = parse_source(source.clone(), text.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        let prepared = crate::prepare_scalar_project(
+            vec![(declarations, Vec::new())],
+            vec![source.clone()],
+            crate::ScalarPreparationInputs { target_layout },
+        );
+        assert!(prepared.is_ok(), "{:?}", prepared.err());
     }
 }

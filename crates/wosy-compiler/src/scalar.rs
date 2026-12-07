@@ -3605,58 +3605,6 @@ fn layout_error_source(
     });
 }
 
-fn output_sequence(node: &CstNode) -> ScalarOutputSequence {
-    ScalarOutputSequence {
-        outputs: node
-            .children()
-            .filter(|child| child.kind() == SyntaxKind::CallableOutput)
-            .flat_map(|output| {
-                let children = direct_nodes(&output);
-                if children.is_empty() {
-                    output
-                        .children_with_tokens()
-                        .filter_map(|element| match element {
-                            NodeOrToken::Node(node)
-                                if matches!(
-                                    node.kind(),
-                                    SyntaxKind::RawPointerType | SyntaxKind::CheckedPointerType
-                                ) =>
-                            {
-                                Some(ScalarOutput {
-                                    ty: derive_type(&node),
-                                    span: wosy_syntax::byte_span(&node),
-                                })
-                            }
-                            NodeOrToken::Token(token) if token.kind() == SyntaxKind::TypeName => {
-                                Some(ScalarOutput {
-                                    ty: type_from_name(token.text(), token_span(&token)),
-                                    span: token_span(&token),
-                                })
-                            }
-                            NodeOrToken::Node(node) if node.kind() == SyntaxKind::QualifiedType => {
-                                Some(ScalarOutput {
-                                    ty: derive_type(&node),
-                                    span: wosy_syntax::byte_span(&node),
-                                })
-                            }
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                } else {
-                    children
-                        .into_iter()
-                        .map(|child| ScalarOutput {
-                            ty: derive_type(&child),
-                            span: wosy_syntax::byte_span(&child),
-                        })
-                        .collect()
-                }
-            })
-            .collect(),
-        span: wosy_syntax::byte_span(node),
-    }
-}
-
 fn derive_function(node: &CstNode) -> ScalarFunction {
     let children = direct_nodes(node);
     let signature = derive_type(
