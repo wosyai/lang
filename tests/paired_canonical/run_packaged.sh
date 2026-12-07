@@ -22,9 +22,28 @@ pin=$(<"$scripts/dev3.pin")
 git -C "$dev3" archive "$pin" | tar -x -C "$stage/sources"
 # Build commands and relinking execute within the caller's shared slot. The
 # standalone tests below never hold it. b3sum may be supplied via WOSY_B3SUM.
-slot=(); [[ -z ${WOSY_BUILD_SLOT:-} ]] || slot=("$WOSY_BUILD_SLOT")
+slot=(); shared_slot=no
+if [[ -n ${WOSY_BUILD_SLOT:-} ]]; then slot=("$WOSY_BUILD_SLOT"); shared_slot=yes; fi
 "${slot[@]}" bash -euc '
-  stage=$1; dev6=$2; scripts=$3
+  stage=$1; dev6=$2; scripts=$3; shared_slot=$4
+  discard_archive_images() {
+    [[ $shared_slot == yes ]] || return 0
+    # These three CLI images belong to a disposable source archive, not
+    # to any active front. While holding the normal build slot, remove only
+    # Cargo output links that are identical to an already pinned test image.
+    # Dependencies, other executable inodes and the ordinary companion
+    # build are untouched. The three test pins drain outside the build slot.
+    local image
+    for image in "$stage/incumbent" "$stage/bin/wosy" "$stage/observed/bin/wosy"; do
+      [[ -f $image ]] || continue
+      if [[ "$CARGO_TARGET_DIR/debug/wosy" -ef "$image" ]]; then
+        rm -- "$CARGO_TARGET_DIR/debug/wosy"
+      fi
+      find "$CARGO_TARGET_DIR/debug/deps" -maxdepth 1 -type f -name "wosy-*" \
+        -samefile "$image" -delete
+    done
+  }
+  trap discard_archive_images EXIT
   cd "$dev6"
   cargo build --offline --locked --release -p wosy-cli --bin wosy-main-flow-owner
   ln "$CARGO_TARGET_DIR/release/wosy-main-flow-owner" "$stage/libexec/wosy-main-flow-owner"
@@ -49,6 +68,7 @@ slot=(); [[ -z ${WOSY_BUILD_SLOT:-} ]] || slot=("$WOSY_BUILD_SLOT")
   cargo build --offline --locked -p wosy-cli --bin wosy
   ln "$CARGO_TARGET_DIR/debug/wosy" "$stage/observed/bin/wosy"
   ! cmp -s "$stage/bin/wosy" "$stage/observed/bin/wosy"
-' bash "$stage" "$dev6" "$scripts"
+
+' bash "$stage" "$dev6" "$scripts" "$shared_slot"
 PYTHONDONTWRITEBYTECODE=1 python3 "$dev6/tests/installed_main_flow_check.py" "$stage/bin/wosy" "$stage/incumbent" --observe-reuse-bin "$stage/observed/bin/wosy"
 printf 'Packaged MainFlow Check parity passed; Dev3 %s / Dev6 %s\n' "$pin" "$(git -C "$dev6" rev-parse HEAD)"
