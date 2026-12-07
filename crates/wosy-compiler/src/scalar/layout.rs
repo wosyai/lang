@@ -713,7 +713,6 @@ impl Clone for ScalarProgram {
             target_layout: self.target_layout,
             layouts: self.layouts.clone(),
             resolved_assignment_outputs: self.resolved_assignment_outputs.clone(),
-            inferred_storage: self.inferred_storage.clone(),
         }
     }
 }
