@@ -482,10 +482,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..f87d3e3
+index 0000000..2c4ff67
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,433 @@
+@@ -0,0 +1,472 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -911,11 +911,50 @@ index 0000000..f87d3e3
 +        assert_eq!(authority.keys["fixture"], *blake3::Hash::from_hex(key).unwrap().as_bytes());
 +        assert!(LockedArtifactAuthority::read(&consumer, "unselected").unwrap().is_none());
 +
++        // Independently selected expected build inputs. The offer cannot
++        // choose them; the test signs exactly those inputs with the RFC key.
++        let inputs = || (ArtifactRoots { package_source: "locked-source".into(), patch_stacks: "none".into(),
++            dependencies: "resolved".into(), partitioned_ir: "fixture-partition".into(), comptime_results: None },
++            ArtifactCodegen { target: "app".into(), artifact: "dependency".into(), profile: "release".into(),
++                backend: "llvm".into(), output: "native".into(), compiler: "compiler".into(),
++                compiler_image: "image".into(), llvm: "llvm".into(), builder_name: "fixture".into(),
++                builder: BuilderConfig { command: vec!["fixture".into()], args: Vec::new(), toolchain_identity: "fixture".into() },
++                observed_builder_files: "observed".into(), runtime_ir: "runtime".into(), comptime_parameters: "none".into() });
++        let (roots, codegen) = inputs();
++        let binary = b"fixture artifact bytes";
++        let digest = blake3::hash(binary);
++        let (claim_roots, claim_codegen) = inputs();
++        let manifest = ArtifactProvenanceClaim::from_build(claim_roots, claim_codegen, &digest)
++            .unwrap().canonical_bytes().unwrap();
++        let seed = blake3::Hash::from_hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb").unwrap();
++        let signature = OpenSsl3Ed25519::sign(seed.as_bytes(), &manifest).unwrap();
++        let offer = wosy_protocol::ArtifactCatalogueOffer {
++            artifact_key: wosy_protocol::NodeId(*super::super::ArtifactKey::from_selected_inputs(&roots, &codegen).unwrap().digest().as_bytes()),
++            locked_revision: revision, signing_key: "fixture".into(), canonical_manifest: manifest,
++            signature: signature.to_vec(), binary_digest: wosy_protocol::NodeId(*digest.as_bytes()), binary_length: binary.len() as u64,
++        };
++        let cas_path = root.join("cas");
++        let graph_path = root.join("graph");
++        for path in [&cas_path, &graph_path] {
++            std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
++        }
++        let cas = super::super::objects::ArtifactObjects::open(&cas_path).unwrap();
++        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
++        let graph = runtime.block_on(async { wosy_daemon::SourceStore::open(&graph_path, 1 << 20) }).unwrap();
++        assert!(runtime.block_on(record_catalogue_artifact(&consumer, "leaf", &roots, &codegen,
++            &offer, binary.as_slice(), &cas, &graph)).unwrap().is_some());
++        runtime.block_on(graph.close()).unwrap();
++        let graph = runtime.block_on(async { wosy_daemon::SourceStore::open(&graph_path, 1 << 20) }).unwrap();
++        assert_eq!(select_catalogue_artifact(&consumer, "leaf", &roots, &codegen, &cas, &graph)
++            .unwrap().unwrap().image.digest, digest);
 +        let fixture_manifest = consumer.join("deps/leaf/wosy.toml");
 +        let unselected = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 +        std::fs::write(&fixture_manifest, dependency.replace(key, unselected)).unwrap();
 +        assert!(!matches!(LockedArtifactAuthority::read(&consumer, "leaf"), Ok(Some(_))),
 +            "mutable checkout must not change signer authority");
++        assert!(!matches!(select_catalogue_artifact(&consumer, "leaf", &roots, &codegen, &cas, &graph),
++            Ok(Some(_))), "warm reuse does not adopt a locally edited signer declaration");
++        runtime.block_on(graph.close()).unwrap();
 +    }
 +
 +}
