@@ -2726,22 +2726,34 @@ u8(u64, bool) selected = fn(count, choose) {
 };
 if (selected(4,true) != 7 || selected(4,false) != 9) { core.system_panic(); };
 %%end"#;
+    let descendant = program.replace(
+        "    *!u8 view = if (choose) { &!first[1] } else { &!second[1] };",
+        "    *!u8 parent = null;
+    if (choose) { parent = &!first[1]; } else { parent = &!second[1]; };
+    *u8 view = &(*parent);",
+    );
+    assert_ne!(descendant, program);
     for (target, layout) in [("native64", ScalarTargetLayout::NATIVE64), ("wasm32", ScalarTargetLayout::WASM32)] {
         let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
-        let parsed = parse_source(source.clone(), program.to_owned(), &[]);
-        assert!(parsed.diagnostics.is_empty(), "{target}: {:?}", parsed.diagnostics);
-        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-        let prepared = prepare_scalar_project(vec![(declarations, vec![])], vec![source],
-            ScalarPreparationInputs { target_layout: layout }).unwrap();
-        let result = analyze_scalar_build(&prepared);
-        assert!(result.diagnostics().is_empty(), "{target}: {:?}", result.diagnostics());
-        let single = emit_scalar_build_single_module_llvm(&result).expect("direct selected standalone").to_text();
-        let project = emit_scalar_build_project_llvm(&result).expect("direct selected project").to_text();
-        for (route, ir) in [("standalone", single), ("project", project)] {
-            assert!(ir.contains("retire.selected_owner"), "{target} {route}: {ir}");
-            assert!(!ir.contains("core_effect_target"), "{target} {route} recomputed a checked projection");
-            if let Some(out) = std::env::var_os("WOSY_CHECKED_LOCAL_RELEASE_IR_DIR") {
-                std::fs::write(std::path::PathBuf::from(&out).join(format!("{target}-{route}.ll")), ir).unwrap();
+        for (text, transport, output) in [
+            (program, "retire.selected_owner", "WOSY_CHECKED_LOCAL_RELEASE_IR_DIR"),
+            (descendant.as_str(), "retire.lexical_owner", "WOSY_CHECKED_DESCENDANT_RELEASE_IR_DIR"),
+        ] {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{target}: {:?}", parsed.diagnostics);
+            let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+            let prepared = prepare_scalar_project(vec![(declarations, vec![])], vec![source.clone()],
+                ScalarPreparationInputs { target_layout: layout }).unwrap();
+            let result = analyze_scalar_build(&prepared);
+            assert!(result.diagnostics().is_empty(), "{target}: {:?}", result.diagnostics());
+            let single = emit_scalar_build_single_module_llvm(&result).expect("direct selected standalone").to_text();
+            let project = emit_scalar_build_project_llvm(&result).expect("direct selected project").to_text();
+            for (route, ir) in [("standalone", single), ("project", project)] {
+                assert!(ir.contains(transport), "{target} {route}: {ir}");
+                assert!(!ir.contains("core_effect_target"), "{target} {route} recomputed a checked projection");
+                if let Some(out) = std::env::var_os(output) {
+                    std::fs::write(std::path::PathBuf::from(&out).join(format!("{target}-{route}.ll")), ir).unwrap();
+                }
             }
         }
     }

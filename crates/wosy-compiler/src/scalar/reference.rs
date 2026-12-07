@@ -12217,6 +12217,7 @@ fn joined_root_reborrow_binding<'a>(
         }
     }
     let mut carrier_moves = HashSet::new();
+    let mut requires_owned = !carrier_releases.is_empty();
     for &release in carrier_releases {
         if release <= point.id { return None; }
         let release = points.get(release.0)?;
@@ -12417,6 +12418,17 @@ fn joined_root_reborrow_binding<'a>(
                 }) {
                     continue;
                 }
+                if !writable && checked_releases.get(holder).is_some_and(|sites| sites.contains(&deref.id))
+                    && matches!(&deref.kind, CfgPointKind::Release { target: ReleaseTarget::Checked {
+                        address_point, address_span, ..
+                    }} if *address_point == rest.id && address_span == &rest.source_span)
+                {
+                    // Shared holders provide the selected allocation they
+                    // already observe. Replay still checks per-edge owner
+                    // availability and rejects any surviving family loan.
+                    requires_owned = true;
+                    continue;
+                }
                 if !matches!(&deref.kind, CfgPointKind::ReadPlace {
                         place: ScalarPlace::Dereference { .. }, pointer_point: Some(ptr), reads_origin: false, ..
                     } if *ptr == rest.id)
@@ -12449,7 +12461,7 @@ fn joined_root_reborrow_binding<'a>(
     // this shape. Replay still requires a proved family for every issuance.
     (observed_root && (!nested || nested_exit.is_some()))
         .then_some(JoinedReborrowShape { parent: binding, holders, descendants, returned_aliases,
-            nested_exit, requires_owned: !carrier_releases.is_empty() })
+            nested_exit, requires_owned })
 }
 
 struct JoinedLoanFamily<'a> {

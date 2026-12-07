@@ -72,6 +72,8 @@ pub(super) struct RetirementEmitter<'ctx> {
     pub(super) formal_slots: BTreeMap<(u32, u32), usize>,
     pub(super) local_slots: BTreeMap<(u32, u32), (PointerValue<'ctx>, PointerValue<'ctx>)>,
     address_seeds: BTreeMap<(u32, u32), ByteSpan>,
+    child_sources: BTreeMap<(u32, u32), BTreeSet<(u32, u32)>>,
+    expression_receipts: HashMap<usize, SelectedReleaseOwner<'ctx>>,
     rebound: BTreeSet<(u32, u32)>,
     exposed: BTreeSet<(u32, u32)>,
     sidecar_slots: BTreeMap<(u32, u32), LexicalReleaseSlot<'ctx>>,
@@ -115,13 +117,23 @@ impl<'ctx> RetirementEmitter<'ctx> {
             let bindings: BTreeSet<_> = candidates.iter().map(|candidate| &candidate.place.binding).collect();
             if bindings.len() < 2 { continue; }
             for candidate in candidates {
-                let loan = &candidate.loan;
-                if loan.parent.is_none() && cfg.allocations.contains(&candidate.place.binding) {
-                    let value = candidate.place.binding.declaration_span;
-                    let site = key(loan.creation_span);
-                    seeds.entry(site).and_modify(|earlier: &mut Option<ByteSpan>| {
-                        if *earlier != Some(value) { *earlier = None; }
-                    }).or_insert(Some(value));
+                let owner = &candidate.place.binding;
+                if !cfg.allocations.contains(owner) { continue; }
+                let mut root = &candidate.loan;
+                let mut descendants = Vec::new();
+                while let Some(parent) = root.parent.as_deref() {
+                    if parent.origin_place.binding != *owner { break; }
+                    descendants.push(root.creation_span);
+                    root = parent;
+                }
+                if root.parent.is_some() || root.origin_place.binding != *owner { continue; }
+                let declaration = owner.declaration_span;
+                let site = key(root.creation_span);
+                seeds.entry(site).and_modify(|earlier: &mut Option<ByteSpan>| {
+                    if *earlier != Some(declaration) { *earlier = None; }
+                }).or_insert(Some(declaration));
+                for child in descendants {
+                    frame.child_sources.entry(key(child)).or_default().insert(key(declaration));
                 }
             }
         }
@@ -216,13 +228,29 @@ pub(super) fn track_selected_release_expression<'ctx>(
     let Some(frame) = state.checked_retirement.as_ref().filter(|frame| !frame.address_seeds.is_empty())
         else { return Ok(()); };
     let selected = match expression {
-        ScalarExpression::CheckedAddress { span, .. } => {
-            let Some(declaration) = frame.address_seeds.get(&(span.start, span.end)).copied()
-                else { return Ok(()); };
-            let owner = original_release_owner(context, state, declaration)?;
-            SelectedReleaseOwner {
-                owners: BTreeSet::from([(declaration.start, declaration.end)]),
-                abi: make_owner_sidecar(context, state.builder, owner)?,
+        ScalarExpression::CheckedAddress { span, place, .. } => {
+            let site = (span.start, span.end);
+            if let Some(declaration) = frame.address_seeds.get(&site).copied() {
+                let owner = original_release_owner(context, state, declaration)?;
+                SelectedReleaseOwner {
+                    owners: BTreeSet::from([(declaration.start, declaration.end)]),
+                    abi: make_owner_sidecar(context, state.builder, owner)?,
+                }
+            } else {
+                let Some(expected) = frame.child_sources.get(&site) else { return Ok(()); };
+                let mut place = place;
+                let parent = loop {
+                    match place {
+                        crate::ScalarPlace::Field { base, .. } | crate::ScalarPlace::Index { base, .. } => place = base,
+                        crate::ScalarPlace::Dereference { pointer, .. } => break pointer.as_ref(),
+                        crate::ScalarPlace::Name { .. } => return Ok(()),
+                    }
+                };
+                let Some(ordinal) = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(parent))
+                    else { return Ok(()); };
+                let Some(receipt) = frame.expression_receipts.get(&ordinal).filter(|receipt| &receipt.owners == expected).cloned()
+                    else { return Ok(()); };
+                receipt
             }
         }
         ScalarExpression::Name { .. } => {
@@ -241,7 +269,12 @@ pub(super) fn track_selected_release_expression<'ctx>(
         }
         _ => return Ok(()),
     };
-    state.checked_retirement.as_mut().unwrap().selected_values.insert(*value, selected);
+    let ordinal = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression));
+    let frame = state.checked_retirement.as_deref_mut().unwrap();
+    if let Some(ordinal) = ordinal {
+        frame.expression_receipts.insert(ordinal, selected.clone());
+    }
+    frame.selected_values.insert(*value, selected);
     Ok(())
 }
 
