@@ -24312,16 +24312,11 @@ if (inspect(true) != 7 || inspect(false) != 9) { core.system_panic(); };
     *right = 8;
     seen = seen + *right;")
         .replace("    first.panel.position.x = 11;",
-            "    if (choose) {
-        if (first.panel.position.x != 15 || first.panel.position.y != 8 ||
-            second.panel.position.x != 9 || second.panel.position.y != 2) { core.system_panic(); };
-    } else {
-        if (first.panel.position.x != 7 || first.panel.position.y != 1 ||
-            second.panel.position.x != 15 || second.panel.position.y != 8) { core.system_panic(); };
-    };")
-        .replace("inspect(true) != 7 || inspect(false) != 9", "inspect(true) != 24 || inspect(false) != 25");
+            "    seen = seen + 1000 * first.panel.position.x + 100 * first.panel.position.y +
+        10 * second.panel.position.x + second.panel.position.y;")
+        .replace("inspect(true) != 7 || inspect(false) != 9", "inspect(true) != 15916 || inspect(false) != 7283");
     assert_ne!(siblings, source);
-    assert!(siblings.contains("second.panel.position.y != 8"));
+    assert!(siblings.contains("10 * second.panel.position.x"));
     let overlaps = siblings.replace("&!(*group).y", "&!(*group).x");
     assert_ne!(overlaps, siblings);
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
