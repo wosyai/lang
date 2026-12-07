@@ -793,10 +793,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..e5fbc8b
+index 0000000..1854886
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,668 @@
+@@ -0,0 +1,694 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -1073,11 +1073,31 @@ index 0000000..e5fbc8b
 +    project: &Path, inputs: &[IncomingDependencyArtifact<'_>],
 +    cas: &super::objects::ArtifactObjects, store: &wosy_daemon::SourceStore,
 +) -> Result<Option<Vec<SelectedLockedArtifact>>> {
++    record_catalogue_roster_in(project, inputs, cas, store, None).await
++}
++
++/// Do not replace snapshot provenance with a newer worktree lock even
++/// when that lock selects the same revision name. The exact observed Git
++/// inputs must match the authored root used to obtain codegen identities.
++pub(super) async fn record_catalogue_roster_for_selected_source(
++    selected: &wosy_protocol::BuildSourceSelection,
++    inputs: &[IncomingDependencyArtifact<'_>], cas: &super::objects::ArtifactObjects,
++    store: &wosy_daemon::SourceStore,
++) -> Result<Option<Vec<SelectedLockedArtifact>>> {
++    record_catalogue_roster_in(Path::new(&selected.project), inputs, cas, store, Some(selected)).await
++}
++
++async fn record_catalogue_roster_in(
++    project: &Path, inputs: &[IncomingDependencyArtifact<'_>], cas: &super::objects::ArtifactObjects,
++    store: &wosy_daemon::SourceStore, source: Option<&wosy_protocol::BuildSourceSelection>,
++) -> Result<Option<Vec<SelectedLockedArtifact>>> {
++    let mut locks = BTreeMap::new();
 +    let mut authorities = BTreeMap::new();
 +    for (dependency, (base, manifest)) in observe_locked_git_roster(
 +        project, inputs.iter().map(|input| input.variant.dependency),
 +    )? {
 +        if let Some(authority) = LockedArtifactAuthority::from_observed_manifest(base.revision(), manifest)? {
++            locks.insert(dependency, base.locked().clone());
 +            authorities.insert(dependency, authority);
 +        }
 +    }
@@ -1109,7 +1129,13 @@ index 0000000..e5fbc8b
 +    }
 +    if !selected.is_empty() {
 +        cas.sync_directory()?;
-+        store.remember_artifact_roster(inputs.iter().map(|input| input.offer)).await?;
++        let candidates = inputs.iter().map(|input| input.offer);
++        if let Some(source) = source {
++            let locks: Vec<_> = locks.iter().map(|(&name, identity)| (name, identity)).collect();
++            store.remember_locked_artifact_roster_at_source(source, &locks, candidates).await?;
++        } else {
++            store.remember_artifact_roster(candidates).await?;
++        }
 +    }
 +    Ok(Some(selected))
 +}
@@ -4826,10 +4852,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..4be8ebe
+index 0000000..f534267
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1557 @@
+@@ -0,0 +1,1562 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -5294,6 +5320,11 @@ index 0000000..4be8ebe
 +        let mut wrong = accepted.clone();
 +        wrong.target = "other".into();
 +        assert!(runtime.block_on(store.remember_artifact_roster_at_source(&wrong, [&offer])).is_err());
++        let mismatched_lock: wosy_project::packages::LockedInputId =
++            serde_json::from_value(serde_json::to_value([0_u8; 32]).unwrap()).unwrap();
++        assert!(runtime.block_on(store.remember_locked_artifact_roster_at_source(
++            &accepted, &[("not_in_the_root", &mismatched_lock)], [&offer],
++        )).is_err());
 +        let after = store.plan_source_retention(current.root, &[accepted.root], &[], 20_000).unwrap();
 +        assert_eq!(before, after, "an invalid scope cannot install only a pin or only metadata");
 +        runtime.block_on(store.remember_artifact_roster_at_source(&accepted, [&offer])).unwrap();
@@ -15127,10 +15158,10 @@ index 4b59835..369ae84 100644
      let parsed = parse_source(source.clone(), text.into(), &[]);
 diff --git a/crates/wosy-daemon/src/artifact_catalogue.rs b/crates/wosy-daemon/src/artifact_catalogue.rs
 new file mode 100644
-index 0000000..63eb05d
+index 0000000..dfea940
 --- /dev/null
 +++ b/crates/wosy-daemon/src/artifact_catalogue.rs
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,279 @@
 +//! The durable index for candidate artifact metadata. This is deliberately
 +//! not an authorization boundary: a candidate pinned to a key does not
 +//! constitute signature, binary, or source-retention admission.
@@ -15207,12 +15238,26 @@ index 0000000..63eb05d
 +        &self, selected: &BuildSourceSelection,
 +        candidates: impl IntoIterator<Item = &'a ArtifactCatalogueOffer>,
 +    ) -> Result<()> {
-+        self.commit_artifact_roster(candidates, Some(selected)).await
++        self.commit_artifact_roster(candidates, Some((selected, &[]))).await
++    }
++
++    /// Bind the consumer's observed, exact locked-package identities to
++    /// the same published source that produced its artifact projection.
++    #[doc(hidden)]
++    pub async fn remember_locked_artifact_roster_at_source<'a>(
++        &self, selected: &BuildSourceSelection,
++        authorities: &[(&str, &wosy_project::packages::LockedInputId)],
++        candidates: impl IntoIterator<Item = &'a ArtifactCatalogueOffer>,
++    ) -> Result<()> {
++        if authorities.is_empty() {
++            return Err("signed artifact acceptance requires a rooted dependency authority".into());
++        }
++        self.commit_artifact_roster(candidates, Some((selected, authorities))).await
 +    }
 +
 +    async fn commit_artifact_roster<'a>(
 +        &self, candidates: impl IntoIterator<Item = &'a ArtifactCatalogueOffer>,
-+        selected: Option<&BuildSourceSelection>,
++        selected: Option<(&BuildSourceSelection, &[(&str, &wosy_project::packages::LockedInputId)])>,
 +    ) -> Result<()> {
 +        let mut rows = std::collections::BTreeMap::new();
 +        for candidate in candidates {
@@ -15228,7 +15273,7 @@ index 0000000..63eb05d
 +        }
 +        if rows.is_empty() { return Ok(()); }
 +        loop {
-+            let (mut tx, _source_guard) = if let Some(selected) = selected {
++            let (mut tx, _source_guard) = if let Some((selected, authorities)) = selected {
 +                let (tx, read, present) = self.begin_pin_update(selected.root)?;
 +                if !present {
 +                    return Err("accepted artifact requires an already published source".into());
@@ -15236,6 +15281,12 @@ index 0000000..63eb05d
 +                let (_, config) = super::source_reconciliation::checked_published_source_header_with_top(&tx, selected.root)?;
 +                if !super::source_proposal::matches_source_scope(&config, selected) {
 +                    return Err("accepted artifact source differs from its scoped workspace".into());
++                }
++                for (name, expected) in authorities {
++                    let current = config.namespaces.get(*name).and_then(|package| package.git.as_ref());
++                    if current.is_none_or(|package| package.locked != **expected) {
++                        return Err("artifact signer lock does not belong to the selected source".into());
++                    }
 +                }
 +                (tx, Some(read))
 +            } else {
@@ -15247,7 +15298,7 @@ index 0000000..63eb05d
 +                root_slot[0] = ACCEPTED_ARTIFACT_ROOTS;
 +                let pinned = tx.get_for_update(&root_slot)?;
 +                let same_offer = old.as_deref() == Some(encoded.as_slice());
-+                if let Some(selected) = selected {
++                if let Some((selected, _)) = selected {
 +                    if !same_offer || pinned.is_none() {
 +                        tx.set(&root_slot, &selected.root.0)?;
 +                    }

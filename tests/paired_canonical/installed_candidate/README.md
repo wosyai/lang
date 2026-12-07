@@ -196,3 +196,25 @@ The feature-enabled package source has passed Cargo Check. A host that refuses
 the required filesystem-local AF_UNIX socket cannot qualify this installed
 entrypoint. The change does not publish an installation or claim support for
 signed dependency variants in the public CLI.
+
+#### Per-variant executable and LLVM retention
+
+A retained Build now checks the exact variant's code-generation inputs and the
+committed local executable bytes before deciding which LLVM bodies to request.
+It does not send LLVM for a current verified binary. A new Run configuration
+still publishes new metadata while retaining the same physical executable.
+The selected roster can add or remove members: Build can reuse a verified
+member from the old roster, while Run always requires the exact current set.
+
+The exact in-process test exercises unchanged selection, a missing output,
+runner edits, a one-variant builder change, and adding/removing a variant in
+both Native64 and WASI project layouts. It compares actual LLVM transfer
+membership, builder invocations and retained binary paths. This uses the
+literal fixture builder; clang/LLD/Wasmtime qualification is separate.
+
+The catalogue's accepted-source publication stores its root protection in the
+same durable graph transaction as the qualified artifact offer, after binary
+custody. Publication against a signed dependency additionally compares the
+exact locked-input identity against the selected authored root. This does not
+claim that the public compiler already routes independently selected signed
+dependency binaries through the full installed artifact roster.
