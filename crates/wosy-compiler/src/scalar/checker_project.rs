@@ -11185,6 +11185,55 @@ fn ranked_scalar_return_origin(calls: &FunctionCallSites) -> Option<RankedScalar
 }
 
 #[cfg(feature = "internal-checker")]
+fn closed_symbolic_arithmetic_forwarder<'a>(
+    project: &'a ScalarProject, sites: &'a ProjectCallSiteResults, target: PreparedCallable,
+    body: &'a FunctionCallSites, expected: &ScalarType,
+) -> Option<(PreparedCallable, &'a FunctionCallSites, ByteSpan)> {
+    use super::reference::{CheckerIntegerCallArgument, PlainNameIdentity};
+    let (callee, _, origin, occurrence) = ranked_scalar_return_origin(body)?;
+    let caller = &project.modules.get(target.0)?.source;
+    let owner = project.modules.get(callee.0)?;
+    if callee == target || owner.source.project != caller.project || owner.source.package != caller.package
+        || !project.initialization_order.contains(&owner.source)
+        || !body.assignments.is_empty() || !body.allocation_length_calls.is_empty()
+        || !body.structure.module_storage_uses.is_empty()
+        || !body.callable_escapes.is_empty() || body.contextual_formal().is_some()
+    { return None; }
+    let ScalarItem::Function(function) = owner.items.get(callee.1)? else { return None; };
+    if !function.generic_parameters.is_empty() || !function.overload_arms.is_empty() { return None; }
+    let callee_body = sites.function_body(callee.0, callee.1, None)?;
+    let declaration = &body.sites.get(occurrence.site)?.target;
+    if !matches!(declaration, ResolvedCallTarget::ModuleCallable {
+        source, declaration_span, concrete: ConcreteCallSelection::Declaration,
+    } if source == &owner.source && *declaration_span == function.name_span)
+        || !super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(callee_body, expected)
+    { return None; }
+    let signature = body.checked_call_signatures.get(&origin.call)?;
+    let arguments = origin.arguments.as_slice();
+    let formals = body.boundary.checker_parameter_bindings.as_deref()?;
+    let [output] = callee_body.boundary.results.as_slice() else { return None; };
+    let [at_call] = signature.outputs.outputs.as_slice() else { return None; };
+    if &output.ty != expected || formals.len() != arguments.len()
+        || arguments.len() != body.boundary.parameters.len()
+        || output.ordinal != 0 || &at_call.ty != expected
+        || arguments.len() != signature.parameters.len()
+        || arguments.len() != callee_body.boundary.parameters.len()
+        // Both signatures are lowered in the same prepared project/layout.
+        || !callee_body.boundary.parameters.iter().zip(&signature.parameters)
+            .all(|(slot, parameter)| &slot.ty == parameter)
+        || !arguments.iter().zip(formals).zip(&body.boundary.parameters).zip(&signature.parameters)
+            .all(|((((ordinal, arg), formal), caller), parameter)| &caller.ty == parameter
+                && body.structure.checked_types.expressions.get(ordinal) == Some(parameter)
+                && matches!(arg, CheckerIntegerCallArgument::PlainName)
+                && matches!(body.prepared_plain_name(*ordinal),
+                    Some(PlainNameIdentity::Lexical(binding)) if binding == formal))
+    { return None; }
+    let block = body.structure.blocks.get(body.structure.root.0)?;
+    let BlockItemKind::FinalOutput(slot) = block.items.last()?.kind else { return None; };
+    Some((callee, callee_body, slot.span))
+}
+
+#[cfg(feature = "internal-checker")]
 #[derive(Default)]
 struct SymbolicSummaryIndex<'a> {
     first: Option<VerifiedSymbolicSummary<'a>>,
@@ -12239,16 +12288,33 @@ impl SelectedSymbolicProof<'_, '_> {
             return self.verify_case_citation_cohort(target, calls, function, source, effects, runtime, cases, cohort);
         }
         if let MainFlowProofCases::Bare { first, rest } = &group.cases {
-            if calls.call_occurrences.is_empty() && calls.boundary.parameters.iter().all(|p| is_integer_type(&p.ty)) {
+            let exact_source = if calls.call_occurrences.is_empty() {
+                Some((calls, None))
+            } else if let [result] = calls.boundary.results.as_slice() {
+                closed_symbolic_arithmetic_forwarder(runtime.project, runtime.calls, target, calls, &result.ty)
+                    .filter(|(callee, ..)| self.watched.first.0 != *callee && !self.watched.other.contains_key(callee))
+                    .map(|(_, provider, output)| (provider, Some(output)))
+            } else { None };
+            if let Some((exact_body, forwarded_output)) = exact_source.filter(|_|
+                calls.boundary.parameters.iter().all(|p| is_integer_type(&p.ty))) {
                 let proofs = std::iter::once(first).chain(rest);
                 let mut work = 0;
                 let exact = proofs.clone().map(|proof| {
                     let [result] = calls.boundary.results.as_slice() else { return None; };
                     super::checker_flow::charge_call_work(&mut work, 1)?;
                     let domains = proof.guard.integer_rectangle(calls, &mut work)?;
-                    super::checker_flow::ordinary_scalar_arithmetic::prove_rectangle(
-                        calls, &result.ty, &domains, proof.relation().ok()?, proof.bound.literal()?,
-                    )
+                    let mut failure = super::checker_flow::ordinary_scalar_arithmetic::prove_rectangle(
+                        exact_body, &result.ty, &domains, proof.relation().ok()?, proof.bound.literal()?,
+                    )?;
+                    if let Some((failure, forwarded_output)) = failure.as_mut().zip(forwarded_output) {
+                        // The exact argument tuple was forwarded unchanged.
+                        // Render the witness in the original caller frame.
+                        let formals = calls.boundary.checker_parameter_bindings.as_deref()?;
+                        failure.axes = formals.iter().zip(&calls.boundary.parameters)
+                            .map(|(binding, parameter)| (binding, &parameter.ty)).collect();
+                        failure.output = forwarded_output;
+                    }
+                    Some(failure)
                 }).collect::<Option<Vec<_>>>();
                 if let Some(exact) = exact {
                     for (proof, failure) in proofs.zip(exact) {
@@ -19255,13 +19321,16 @@ fn run_private_named_after_startup(
         // The rectangle recipe verifies each original operation. Dormant
         // obligations use the rectangle; reached obligations consume only
         // observations from the ordinary capped startup trace.
+        let pure_rectangle = super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(body, plan.typed.result_type);
+        let dependent_rectangle = automatic_relations && plan.proof_source == root
+            && closed_symbolic_arithmetic_forwarder(project, calls, plan.target, body, plan.typed.result_type).is_some();
         let rectangular_bound = automatic_relations && ordinals.contains_key(plan.proof_source)
             && matches!(body.boundary.parameters.as_slice(), [first, second]
                 if is_integer_type(&first.ty) && is_integer_type(&second.ty))
             && plan.has_no_authored_steps()
             && matches!(&plan.typed.goal, TypedProofGoal::Literal { .. })
-            && super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(body, plan.typed.result_type);
-        if binary_entry || rectangular_bound { binary_bare.push(plan.target); }
+            && (pure_rectangle || dependent_rectangle);
+        if binary_entry || (rectangular_bound && pure_rectangle) { binary_bare.push(plan.target); }
         let (goal_supported, typed_witness) = match &plan.typed.goal {
             // Independent pair theorems share the formal result observer
             // with an ordinary bounded authored scan. They spend no authored
@@ -19288,8 +19357,10 @@ fn run_private_named_after_startup(
         // an ordinary call or drive any authored state transition.
         // MainFlowProofCase::prepare, before any ordinary walk,
         // authenticates the exact typed witness and sole permitted step.
-        if !goal_supported || (!typed_witness && !plan.has_no_authored_steps()) || !valid_arbitrary_proof_body(body)
-            || !body.structure.checker_direct_targets.is_empty() || !names.insert((plan.proof_source, plan.name))
+        if !goal_supported || (!typed_witness && !plan.has_no_authored_steps())
+            || ((!valid_arbitrary_proof_body(body) || !body.structure.checker_direct_targets.is_empty())
+                && !(rectangular_bound && dependent_rectangle))
+            || !names.insert((plan.proof_source, plan.name))
         { return Err(ProjectCheck::Unsupported); }
         // Existing observer combines independently checked bare cases on
         // the same original body; it never issues a combined summary.
