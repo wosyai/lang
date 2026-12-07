@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "169efd84b5303675fc7a47ad229195b4ffaf18b9",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "6e5e1acb61c4d5e3f54b9c33a4767378adb38a7edb4498349e0202e1646c0b95",
+  "patch_sha256": "c4ca49f58987d55026fccb885e659989fa3c3595d192d9925574fcf0e19d960c",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -194,7 +194,7 @@
       "path": "crates/wosy-cli/src/authored_cst_wire.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "bca08eb687732e97c045fe6096ea95c1bc74f0d4cd38256b5becfb6ff8c3f7ec"
+      "sha256": "6ad5d3ac5fdbd511f3a53a83b0e369ae142fedf79d0c5e13ab8d4ed10c2685a6"
     },
     {
       "path": "crates/wosy-cli/src/canonical_check_owner.rs",

@@ -90,10 +90,10 @@ index 6a1a461..576d11c 100644
  tokio = { version = "1", features = ["io-std", "macros", "rt-multi-thread", "time"] }
 diff --git a/crates/wosy-cli/src/authored_cst_wire.rs b/crates/wosy-cli/src/authored_cst_wire.rs
 new file mode 100644
-index 0000000..2136948
+index 0000000..eb0b069
 --- /dev/null
 +++ b/crates/wosy-cli/src/authored_cst_wire.rs
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,102 @@
 +//! A private streaming encoding for one already authenticated authored CST.
 +//! Each token occurs once; an ancestor never repeats its descendants' text.
 +use rowan::{GreenNodeBuilder, NodeOrToken, WalkEvent};
@@ -143,7 +143,9 @@ index 0000000..2136948
 +        if closed { return Err("authored CST has extra events after its root"); }
 +        match event {
 +            RecvEvent::Start(kind) => {
-+                if (kind == SyntaxKind::Root) != (depth == 0) || kind == SyntaxKind::Error {
++                // The parser emits an outer transport root and a nested
++                // Root for the source grammar production. Both are real.
++                if (depth == 0 && kind != SyntaxKind::Root) || kind == SyntaxKind::Error {
 +                    return Err("invalid root or recovered syntax in authored CST");
 +                }
 +                depth += 1;
@@ -182,7 +184,9 @@ index 0000000..2136948
 +        let source = SourceIdentity::new("/project".to_owned(), "pkg".to_owned(), "src/a.w".to_owned(),
 +            blake3::hash(text.as_bytes()).to_hex().to_string());
 +        let parsed = wosy_syntax::parse(source.clone(), text.to_owned(), &[]);
++        assert!(parsed.is_valid());
 +        let snapshot = parsed.canonical_cst();
++        assert!(snapshot.root.children().any(|node| node.kind() == SyntaxKind::Root));
 +        let wire = serde_json::to_vec(&CompactCst(&snapshot.root)).unwrap();
 +        let events = serde_json::from_slice(&wire).unwrap();
 +        let recaptured = decode(source.clone(), events).unwrap();
