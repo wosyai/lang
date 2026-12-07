@@ -1,0 +1,119 @@
+[[steps]]
+source = "../borrow-mut-return.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../borrow-mut-return.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../borrow-mut-return.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../embedded-enum-alignment.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../embedded-enum-alignment.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../embedded-enum-alignment.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../generated-enum-target.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../generated-enum-target.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../generated-enum-target.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../indirect-passive.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../indirect-passive.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../indirect-passive.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../own-arrays.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../own-arrays.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../own-arrays.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../owned-callable-frame.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../owned-callable-frame.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../owned-callable-frame.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../owned-callable.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../owned-callable.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../owned-callable.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../imported/main.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../imported/main.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[assert]]
+source = "../imported/main.w"
+command = ["wosy", "run", "app"]
+exit = 0
