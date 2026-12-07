@@ -7071,6 +7071,15 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             // Leave it on the exact typed initializer/return path below.
             return Ok(None);
         }
+        if !cross_source && signature.parameters.iter().all(is_integer_type)
+            && self.observer.named_exact_watch(target).is_some_and(|watch|
+                !watch.citation && !watch.case_citation && !watch.result_pair && watch.literal_leaf.is_none())
+            && super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(body, expected)
+        {
+            // Let the same original call reach its bare typed observer.
+            // A wide ordinary argument list is not a ranked proof request.
+            return Ok(None);
+        }
         if !Observer::ENABLED { return Err(ProjectCheck::Unsupported); }
         let mut arguments = Vec::with_capacity(signature.parameters.len());
         for (i, (ty, slot)) in signature.parameters.iter().zip(&body.boundary.parameters).enumerate() {
