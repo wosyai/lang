@@ -3655,10 +3655,10 @@ index 0000000..5b66da3
 +}
 diff --git a/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
 new file mode 100644
-index 0000000..6a22079
+index 0000000..025c370
 --- /dev/null
 +++ b/crates/wosy-cli/src/declared_artifact_delivery.rs
-@@ -0,0 +1,351 @@
+@@ -0,0 +1,390 @@
 +//! The daemon's entire selected roster. An artifact index is not a binary
 +//! cache receipt: execution needs an independently verified variant result.
 +use std::{collections::BTreeMap, io};
@@ -3838,6 +3838,29 @@ index 0000000..6a22079
 +    Ok(())
 +}
 +
++/// Bind the entire delivered roster to the local target's exact
++/// code-generation declarations before any builder is authorized. This
++/// independently checks shape and the same canonical coordinates used by
++/// the compiler owner; it does not rederive any compiler result.
++pub fn check_selected_build_roster(
++    received: &VerifiedDeclaredArtifacts,
++    target_name: &str,
++    target: &wosy_project::TargetConfig,
++) -> Result<()> {
++    let profile = &received.profile;
++    check_selected_variants(&received.variants, target, profile)?;
++    for (key, input) in &received.variants {
++        let declared = target.artifacts.get(key).ok_or("selected artifact is not declared")?;
++        let profile_config = declared.profiles.get(profile).ok_or("selected artifact profile is not declared")?;
++        let expected = wosy_daemon::selected_named_codegen_identity(
++            target_name, profile, key, &declared.artifact, profile_config)?;
++        if input.variant.selected_codegen != expected {
++            return Err("selected artifact roster differs from its declared code-generation coordinates".into());
++        }
++    }
++    Ok(())
++}
++
 +pub async fn send(
 +    wire: &mut (impl AsyncWrite + Unpin),
 +    header: &Header,
@@ -3944,6 +3967,22 @@ index 0000000..6a22079
 +        assert!(check_selected_variants(&received, &target, "dev").is_err());
 +        received.insert("view".into(), input("View", "wasm-web"));
 +        assert!(check_selected_variants(&received, &target, "dev").is_ok());
++        let mut shape_only = VerifiedDeclaredArtifacts {
++            root: node, profile: "dev".into(), variants: received.iter()
++                .map(|(name, item)| (name.clone(), input(&item.variant.artifact, &item.variant.output))).collect(),
++        };
++        assert!(check_selected_build_roster(&shape_only, "app", &target).is_err());
++        for (name, item) in &mut shape_only.variants {
++            let config = &target.artifacts[name];
++            item.variant.selected_codegen = wosy_daemon::selected_named_codegen_identity(
++                "app", "dev", name, &config.artifact, &config.profiles["dev"]).unwrap();
++        }
++        assert!(check_selected_build_roster(&shape_only, "app", &target).is_ok());
++        let mut different = target.clone();
++        different.artifacts.get_mut("view").unwrap().profiles.get_mut("dev").unwrap()
++            .builder = "another-builder".into();
++        assert!(check_selected_build_roster(&shape_only, "app", &different).is_err());
++
 +        received.insert("dormant".into(), input("Dormant", "native"));
 +        assert!(check_selected_variants(&received, &target, "dev").is_err());
 +        received.remove("dormant");
@@ -4057,7 +4096,7 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..84d4c82
+index 0000000..ecf48a9
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
 @@ -0,0 +1,1141 @@
@@ -4531,7 +4570,7 @@ index 0000000..84d4c82
 +            let received = received?;
 +            if let super::declared_artifact_delivery::DeclaredArtifactDelivery::Selected(roster) = &received {
 +                let (config, _) = wosy_project::ProjectConfiguration::load_with_manifest(root)?;
-+                super::declared_artifact_delivery::check_selected_variants(roster.variants(), &config.targets["app"], "dev")?;
++                super::declared_artifact_delivery::check_selected_build_roster(roster, "app", &config.targets["app"])?;
 +            }
 +            Ok(received)
 +        })
@@ -7572,10 +7611,10 @@ index 0000000..e53da1e
 +}
 diff --git a/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
-index 0000000..9d08adc
+index 0000000..1a0fd0b
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_builder_client.rs
-@@ -0,0 +1,306 @@
+@@ -0,0 +1,307 @@
 +use std::{fs::File, future::Future, path::PathBuf, time::Duration};
 +use tokio::io::{AsyncRead, AsyncWrite};
 +use wosy_cli::source_state::{
@@ -7836,10 +7875,11 @@ index 0000000..9d08adc
 +        let image = wosy_protocol::compiler_image_digest(&mut owner)?;
 +        owner.seek(SeekFrom::Start(0))?;
 +        let root = selected.root;
++        let target_name = selected.target.clone();
 +        let mut stream = activate(owner, selected, profile, lifetime, sequence, BuildCommand::DeclaredInputs { max_bytes }).await?;
 +        let inputs = super::declared_artifact_delivery::read(&mut stream, root, profile, sequence, image, max_bytes).await?;
 +        if let super::declared_artifact_delivery::DeclaredArtifactDelivery::Selected(roster) = &inputs {
-+            super::declared_artifact_delivery::check_selected_variants(roster.variants(), target_config, profile)?;
++            super::declared_artifact_delivery::check_selected_build_roster(roster, &target_name, target_config)?;
 +        }
 +        Ok(inputs)
 +    }).await?
