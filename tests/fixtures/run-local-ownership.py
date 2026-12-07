@@ -42,9 +42,11 @@ VALID = {
         if (&initialized == null) { 0 } else {
             Cell moved = initialized;
             *Cell read = &moved;
-            (*read).value
+            u8 observed = (*read).value;
+            moved.value = 11;
+            observed + moved.value
         }
-    """, 7, 7),
+    """, 18, 18),
     "reassign moved field before whole shared borrow": ("""
         Holder item = { .cell = { .value = 2; }; .other = 5; };
         Cell saved = item.cell;
@@ -196,6 +198,15 @@ VALID = {
 # Each rejection has a single ownership violation. Artifact construction must
 # fail with an ownership diagnostic identifying the conflicting place or loan.
 INVALID = {
+    "guarded nominal successor cannot be written while shared borrow is live": """
+        Cell initialized =? { .value = 7; };
+        if (&initialized == null) { 0 } else {
+            Cell moved = initialized;
+            *Cell reader = &moved;
+            moved.value = 11;
+            (*reader).value
+        }
+    """,
     "read moved owner": """
         Cell first = { .value = 1; };
         Cell next = first;

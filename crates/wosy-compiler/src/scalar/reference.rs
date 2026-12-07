@@ -23532,8 +23532,13 @@ fn build_function_reference_cfg(
                         && is_lexical_field_path(&place.projections)));
             let moves = &builder.proof_points.guarded_runtime_moves;
             if !builder.proof_points.fallible_aliases.is_empty() || !moves.is_empty() {
+                let installed_records = moves.values().filter_map(|receipt|
+                    (receipt.replacement.is_none() && matches!(receipt.target_ty, ScalarType::Struct(_)))
+                        .then_some(&receipt.target))
+                    .collect::<HashSet<_>>();
                 let origins = builder.cfg.initial_points.iter().filter_map(|point|
-                    matches!(&point.kind, CfgPointKind::Borrow { place, .. } if is_guarded_projection(place))
+                    matches!(&point.kind, CfgPointKind::Borrow { place, .. } if is_guarded_projection(place)
+                        || (place.projections.is_empty() && installed_records.contains(&place.binding)))
                         .then_some(&point.source_span)).chain(moves.values().filter_map(|receipt|
                         builder.cfg.initial_points.get(receipt.moved.0).map(|point| &point.source_span)))
                     .collect::<HashSet<_>>();
