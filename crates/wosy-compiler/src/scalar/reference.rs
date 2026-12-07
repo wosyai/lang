@@ -1121,6 +1121,20 @@ impl<'a> ReferenceFlowBuilder<'a> {
             return self.match_result(scrutinee, arms, scrutinee_type.as_deref(), primary.span, scope,
                 OccurrenceParent::Expression(primary.expression), Some(&row.types));
         }
+        for (output, slot) in block.final_outputs().enumerate() {
+            assert_eq!((slot.item, slot.output, slot.expression), (primary.item, output, primary.expression));
+        }
+        self.projected_if(expression, scope, primary.expression, primary.span, row)
+    }
+
+    fn projected_if(
+        &mut self,
+        expression: &ScalarExpression,
+        scope: ReferenceScopeId,
+        ordinal: OccurrenceOrdinal,
+        span: ByteSpan,
+        row: &ConditionalOutputProjection,
+    ) -> Result<ReferenceBlockResult, ReferenceAnalysisError> {
         let ScalarExpression::If {
             condition,
             then_branch,
@@ -1130,7 +1144,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         else {
             unreachable!("checked output projection requires a value conditional")
         };
-        let region = &self.call_sites.conditionals[&primary.expression];
+        let region = &self.call_sites.conditionals[&ordinal];
         let [then_arm, else_arm] = self.conditional_branches(
             condition,
             then_branch,
@@ -1199,11 +1213,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             scalar: None,
             output_points: Vec::with_capacity(arity),
         };
-        for (output, slot) in block.final_outputs().enumerate() {
-            assert_eq!(
-                (slot.item, slot.output, slot.expression),
-                (primary.item, output, primary.expression),
-            );
+        for output in 0..arity {
             if matches!(row.types[output], ScalarType::CheckedReference { .. }) {
                 result.scalar = Some(ReferenceValue::Uncomputed);
             }
@@ -1212,7 +1222,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     then_point: then_arm.result.output_points[output],
                     else_point: else_arm.result.output_points[output],
                 },
-                slot.span,
+                span,
                 scope,
                 None,
             );
@@ -1650,6 +1660,16 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 else_branch,
                 ..
             } => {
+                if let Some(row) = calls.structure.conditional_output_projections.get(&ordinal) {
+                    let result = self.projected_if(expression, scope, ordinal, span, row)?;
+                    if matches!(row.types.first(), Some(ScalarType::CheckedReference { .. })) {
+                        self.uncomputed_point(CfgPointKind::ProjectedOutputForward {
+                            captured: result.output_points[0],
+                        }, span, scope);
+                    }
+                    self.projected_expression_outputs.insert(ordinal, result.output_points);
+                    return Ok(result.scalar.unwrap_or(ReferenceValue::Other));
+                }
                 let region = &calls.conditionals[&ordinal];
                 assert!(
                     matches!(region, ConditionalRegion::Value { .. }),
@@ -7791,7 +7811,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             parent,
             edge,
         );
-        if matches!(expression, ScalarExpression::Match { .. }) {
+        if matches!(expression, ScalarExpression::Match { .. } | ScalarExpression::If { .. }) {
             if let Some(types) = self.occurrence_typing.take_tail_conditional_outputs(expression) {
                 assert!(self.structure.conditional_output_projections
                     .insert(ordinal, ConditionalOutputProjection { types }).is_none());
@@ -9052,7 +9072,7 @@ impl StructuralWalker<'_, '_> {
                 for (producer, expression) in evaluations.iter().zip(&assignment.values) {
                     let lanes = match expression {
                         ScalarExpression::Assignment(previous) => previous.targets.len(),
-                        ScalarExpression::Match { .. } => self.structure.conditional_output_projections
+                        ScalarExpression::Match { .. } | ScalarExpression::If { .. } => self.structure.conditional_output_projections
                             .get(&producer.expression).map_or(1, |row| row.types.len()),
                         ScalarExpression::Call { .. } => self.checked_call_signatures.get(&producer.expression)
                             .map(|signature| signature.outputs.outputs.len())

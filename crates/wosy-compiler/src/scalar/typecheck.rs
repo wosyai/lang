@@ -910,7 +910,7 @@ impl TailConditionalTyping<'_> {
         }
         if binding.output_origin == ScalarBindingOutputOrigin::SingleExpression
             && binding.receivers.len() > 1
-            && matches!(binding.value, ScalarExpression::Match { .. })
+            && matches!(binding.value, ScalarExpression::Match { .. } | ScalarExpression::If { .. })
         {
             return tail_match_types(&binding.value, &binding.output_sequence.outputs, scope,
                 visible_names, folded_names, self, diagnostics, unsafe_context, overloads,
@@ -1656,6 +1656,43 @@ pub(super) fn block_item_type_in_module(
 // A match contributes its actual ordered result sequence, irrespective of
 // how many assignment destinations are already declared. The receiver only
 // supplies type context; it may not decide the number of produced values.
+fn assignment_branch_types(
+    expression: &ScalarExpression,
+    expected: &[Option<ScalarType>],
+    scope: &BTreeMap<String, ScalarType>,
+    names: &BTreeSet<String>,
+    folded_names: &BTreeMap<String, (String, ByteSpan)>,
+    typing: TailConditionalTyping<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+    unsafe_context: bool,
+    overloads: &ScalarTypingView<'_>,
+    inference: &mut ScalarInferenceBuilder<'_>,
+) -> Vec<ScalarType> {
+    if let ScalarExpression::If { condition, then_branch, else_branch, span } = expression {
+        let scope = BlockLexicalScope::new(scope, names, folded_names);
+        let before = diagnostics.len();
+        let condition_ty = typing.expression_type(condition, Some(&ScalarType::Bool), &scope.types,
+            &scope.names, &scope.folded_names, diagnostics, unsafe_context, overloads, inference);
+        typing.expect_type(&ScalarType::Bool, &condition_ty, *span, diagnostics);
+        let first = assignment_branch_arm_types(then_branch, expected, &scope.types, &scope.names,
+            &scope.folded_names, typing, diagnostics, unsafe_context, overloads, inference);
+        let second = assignment_branch_arm_types(else_branch, expected, &scope.types, &scope.names,
+            &scope.folded_names, typing, diagnostics, unsafe_context, overloads, inference);
+        if !match_output_sequences_equal(&first, &second) {
+            diagnostics.push(typing.diagnostic("B0003", "conditional branches must return the same sequence of types", *span));
+        }
+        if let Some(first) = first.first() {
+            inference.record_expression_type(expression, first, true);
+        }
+        if first.len() > 1 && before == diagnostics.len() {
+            inference.record_tail_conditional_outputs(expression, &first);
+        }
+        return first;
+    }
+    assignment_match_types(expression, expected, scope, names, folded_names, typing,
+        diagnostics, unsafe_context, overloads, inference)
+}
+
 fn assignment_match_types(
     expression: &ScalarExpression,
     expected: &[Option<ScalarType>],
@@ -1681,7 +1718,7 @@ fn assignment_match_types(
     };
     let actual = check_match_arm_sequences(ty, enums, arms, *span, scope, names, folded_names,
         typing, diagnostics, |block, types, names, folded, diagnostics|
-            assignment_match_arm_types(block, expected, types, names, folded, typing,
+            assignment_branch_arm_types(block, expected, types, names, folded, typing,
                 diagnostics, unsafe_context, overloads, inference));
     if let Some(first) = actual.first() {
         inference.record_expression_type(expression, first, true);
@@ -1692,7 +1729,7 @@ fn assignment_match_types(
     actual
 }
 
-fn assignment_match_arm_types(
+fn assignment_branch_arm_types(
     block: &ScalarBlock,
     expected: &[Option<ScalarType>],
     types: &BTreeMap<String, ScalarType>,
@@ -1722,38 +1759,16 @@ fn assignment_match_arm_types(
     let mut outputs = Vec::new();
     for (value, _) in block.final_expressions() {
         let offset = outputs.len();
-        if matches!(value, ScalarExpression::Match { .. }) {
-            outputs.extend(assignment_match_types(value, expected.get(offset..).unwrap_or_default(),
+        if matches!(value, ScalarExpression::Match { .. } | ScalarExpression::If { .. }) {
+            outputs.extend(assignment_branch_types(value, expected.get(offset..).unwrap_or_default(),
                 &scope.types, &scope.names, &scope.folded_names, typing, diagnostics,
                 unsafe_context, overloads, inference));
-            continue;
-        }
-        if let ScalarExpression::If { condition, then_branch, else_branch, span } = value {
-            let before = diagnostics.len();
-            let condition_ty = typing.expression_type(condition, Some(&ScalarType::Bool), &scope.types,
-                &scope.names, &scope.folded_names, diagnostics, unsafe_context, overloads, inference);
-            typing.expect_type(&ScalarType::Bool, &condition_ty, *span, diagnostics);
-            let context = expected.get(offset..).unwrap_or_default();
-            let first = assignment_match_arm_types(then_branch, context, &scope.types, &scope.names,
-                &scope.folded_names, typing, diagnostics, unsafe_context, overloads, inference);
-            let second = assignment_match_arm_types(else_branch, context, &scope.types, &scope.names,
-                &scope.folded_names, typing, diagnostics, unsafe_context, overloads, inference);
-            if !match_output_sequences_equal(&first, &second) {
-                diagnostics.push(typing.diagnostic("B0003", "conditional branches must return the same sequence of types", *span));
-            }
-            if let Some(first) = first.first() {
-                inference.record_expression_type(value, first, true);
-            }
-            if first.len() > 1 && before == diagnostics.len() {
-                inference.record_tail_conditional_outputs(value, &first);
-            }
-            outputs.extend(first);
             continue;
         }
         let context = expected.get(offset).and_then(Option::as_ref);
         if context.is_none() && is_float_literal_arithmetic(value, inference) {
             diagnostics.push(typing.diagnostic("B0003",
-                "floating-point match output requires an f32 or f64 type constraint", expression_span(value)));
+                "floating-point branch output requires an f32 or f64 type constraint", expression_span(value)));
             outputs.push(ScalarType::Error);
             continue;
         }
@@ -1880,8 +1895,8 @@ pub(super) fn assignment_type_in_module(
         .iter()
         .enumerate()
         .map(|(operand, value)| {
-            if matches!(value, ScalarExpression::Match { .. }) {
-                let types = assignment_match_types(value, expected.get(position..).unwrap_or_default(),
+            if matches!(value, ScalarExpression::Match { .. } | ScalarExpression::If { .. }) {
+                let types = assignment_branch_types(value, expected.get(position..).unwrap_or_default(),
                     scope, visible_names, folded_names, TailConditionalTyping::Module { module, modules }, diagnostics,
                     unsafe_context, overloads, inference);
                 position += types.len();
@@ -4114,10 +4129,10 @@ pub(super) fn tail_match_types(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> Vec<ScalarType> {
     let context: Vec<_> = expected.iter().map(|output| Some(output.ty.clone())).collect();
-    let mut actual = assignment_match_types(expression, &context, scope, visible_names,
+    let mut actual = assignment_branch_types(expression, &context, scope, visible_names,
         folded_names, typing, diagnostics, unsafe_context, overloads, inference);
     if actual.len() < expected.len() {
-        diagnostics.push(typing.diagnostic("B0004", "match has fewer outputs than receiving positions", expression_span(expression)));
+        diagnostics.push(typing.diagnostic("B0004", "branch expression has fewer outputs than receiving positions", expression_span(expression)));
         actual.resize(expected.len(), ScalarType::Error);
     }
     actual.truncate(expected.len());
@@ -8878,8 +8893,8 @@ pub(super) fn assignment_type(
         .iter()
         .enumerate()
         .map(|(operand, value)| {
-            if matches!(value, ScalarExpression::Match { .. }) {
-                let types = assignment_match_types(value, expected.get(position..).unwrap_or_default(),
+            if matches!(value, ScalarExpression::Match { .. } | ScalarExpression::If { .. }) {
+                let types = assignment_branch_types(value, expected.get(position..).unwrap_or_default(),
                     scope, visible_names, folded_names, TailConditionalTyping::Program(program), diagnostics,
                     unsafe_context, overloads, inference);
                 position += types.len();

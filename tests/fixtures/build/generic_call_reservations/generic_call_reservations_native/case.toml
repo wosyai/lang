@@ -174,3 +174,33 @@ exit = 0
 source = "../ordered-overload-match.w"
 command = ["wosy", "run", "app"]
 exit = 0
+
+[[steps]]
+source = "../ordered-overload-if-bind.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-overload-if-bind.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-overload-if-bind.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-overload-if-assign.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-overload-if-assign.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-overload-if-assign.w"
+command = ["wosy", "run", "app"]
+exit = 0

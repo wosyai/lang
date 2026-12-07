@@ -23,7 +23,7 @@ pub(crate) struct InitializerCallNodes<'a> {
     names: HashMap<*const ScalarExpression, &'a InitializationName>,
     generated_array_types: HashMap<*const ScalarExpression, &'a ScalarType>,
     float_types: HashMap<*const ScalarExpression, &'a ScalarType>,
-    match_outputs: HashMap<*const ScalarExpression, &'a [ScalarType]>,
+    branch_outputs: HashMap<*const ScalarExpression, &'a [ScalarType]>,
     integer_conversion_sources: HashMap<*const ScalarExpression, &'a ScalarType>,
     ordered_comparison_operands: HashMap<*const ScalarExpression, &'a ScalarType>,
     module_introductions: std::collections::HashSet<*const ScalarPlace>,
@@ -60,8 +60,8 @@ impl<'a> InitializerCallNodes<'a> {
         Some((&signature.parameters, &signature.outputs))
     }
 
-    pub(crate) fn checked_match_outputs(&self, expression: &ScalarExpression) -> Option<&'a [ScalarType]> {
-        self.match_outputs.get(&std::ptr::from_ref(expression)).copied()
+    pub(crate) fn checked_branch_outputs(&self, expression: &ScalarExpression) -> Option<&'a [ScalarType]> {
+        self.branch_outputs.get(&std::ptr::from_ref(expression)).copied()
     }
 
     pub(crate) fn introduced_module_place(&self, place: &ScalarPlace) -> Option<&SourceIdentity> {
@@ -87,7 +87,7 @@ impl<'a> InitializerCallNodes<'a> {
             names: HashMap::new(),
             float_types: HashMap::new(),
             generated_array_types: HashMap::new(),
-            match_outputs: HashMap::new(),
+            branch_outputs: HashMap::new(),
             integer_conversion_sources: HashMap::new(),
             ordered_comparison_operands: HashMap::new(),
             module_introductions: std::collections::HashSet::new(),
@@ -159,9 +159,9 @@ impl<'a> InitializerCallNodes<'a> {
             if let Some(identity) = topology.identities.names.get(&ordinal) {
                 nodes.names.insert(std::ptr::from_ref(expression), identity);
             }
-            if matches!(expression, ScalarExpression::Match { .. }) {
+            if matches!(expression, ScalarExpression::Match { .. } | ScalarExpression::If { .. }) {
                 if let Some(row) = topology.structure.conditional_output_projections.get(&ordinal) {
-                    nodes.match_outputs.insert(std::ptr::from_ref(expression), &row.types);
+                    nodes.branch_outputs.insert(std::ptr::from_ref(expression), &row.types);
                 }
             }
             if let ScalarExpression::Binary { operator, left, .. } = expression {
@@ -1083,7 +1083,7 @@ impl<'a> CallableBodyCallNodes<'a> {
         self.proof_nodes.calls?.prepared_direct_destination(ordinal)
     }
 
-    pub(crate) fn checked_match_outputs(&self, expression: &ScalarExpression) -> Option<&'a [ScalarType]> {
+    pub(crate) fn checked_branch_outputs(&self, expression: &ScalarExpression) -> Option<&'a [ScalarType]> {
         let ordinal = self.proof_nodes.expressions.get(&std::ptr::from_ref(expression))?;
         self.proof_nodes.calls?.structure.conditional_output_projections.get(ordinal)
             .map(|row| row.types.as_slice())

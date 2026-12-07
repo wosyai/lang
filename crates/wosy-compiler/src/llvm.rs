@@ -2232,13 +2232,13 @@ fn emit_binding_value<'ctx, 'module>(
         }
     }
     if binding.output_origin == ScalarBindingOutputOrigin::SingleExpression
-        && binding.receivers.len() > 1 && matches!(binding.value, ScalarExpression::Match { .. })
+        && binding.receivers.len() > 1 && matches!(binding.value, ScalarExpression::Match { .. } | ScalarExpression::If { .. })
     {
-        if let Some(result) = expression::emit_projected_match(context, state, &binding.value,
+        if let Some(result) = expression::emit_projected_branch_outputs(context, state, &binding.value,
             binding.receivers.len(), expression::ExpressionPath::Single)? {
             return Ok(result);
         }
-        return expression::emit_ordered_match(context, state, &binding.value,
+        return expression::emit_ordered_branch_outputs(context, state, &binding.value,
             &binding.output_sequence, expression::ExpressionPath::Single);
     }
     if binding.output_sequence.outputs.len() == 1 {
@@ -2898,13 +2898,13 @@ fn emit_project_binding_value<'ctx, 'module>(
         }
     }
     if binding.output_origin == ScalarBindingOutputOrigin::SingleExpression
-        && binding.receivers.len() > 1 && matches!(binding.value, ScalarExpression::Match { .. })
+        && binding.receivers.len() > 1 && matches!(binding.value, ScalarExpression::Match { .. } | ScalarExpression::If { .. })
     {
-        if let Some(result) = expression::emit_projected_match(context, state, &binding.value,
+        if let Some(result) = expression::emit_projected_branch_outputs(context, state, &binding.value,
             binding.receivers.len(), expression::ExpressionPath::Project { module, modules })? {
             return Ok(result);
         }
-        return expression::emit_ordered_match(context, state, &binding.value,
+        return expression::emit_ordered_branch_outputs(context, state, &binding.value,
             &binding.output_sequence, expression::ExpressionPath::Project { module, modules });
     }
     if binding.output_sequence.outputs.len() == 1 {
@@ -4197,7 +4197,7 @@ fn emit_project_block_at<'ctx, 'module>(
                 store_binding_outputs(context, state, binding, value)?;
             }
             ScalarBlockItem::Expression(expression) => {
-                if expression::emit_projected_match(context, state, expression, 0,
+                if expression::emit_projected_branch_outputs(context, state, expression, 0,
                     expression::ExpressionPath::Project { module, modules })?.is_none() {
                     emit_project_expression(context, state, expression, module, modules)?;
                 }
@@ -4297,11 +4297,11 @@ fn emit_final_outputs<'ctx, 'module>(
         return build_aggregate(context, state, outputs, values);
     }
     if let (Some(expression), Some(outputs)) = (block.tail_match(), emission.ordered_outputs()) {
-        if let Some(result) = expression::emit_projected_match(context, state, expression,
+        if let Some(result) = expression::emit_projected_branch_outputs(context, state, expression,
             outputs.outputs.len(), expression::ExpressionPath::Single)? {
             return Ok(result);
         }
-        return expression::emit_ordered_match(context, state, expression, outputs, expression::ExpressionPath::Single);
+        return expression::emit_ordered_branch_outputs(context, state, expression, outputs, expression::ExpressionPath::Single);
     }
     let inline = emission.return_outputs().is_some() && return_memory::inline_return_storage(state).is_some();
     if let Some(tail) = canonical_tail_if(block, emission, inline) {
@@ -4441,11 +4441,11 @@ fn emit_project_final_outputs<'ctx, 'module>(
         return build_aggregate(context, state, outputs, values);
     }
     if let (Some(expression), Some(outputs)) = (block.tail_match(), emission.ordered_outputs()) {
-        if let Some(result) = expression::emit_projected_match(context, state, expression,
+        if let Some(result) = expression::emit_projected_branch_outputs(context, state, expression,
             outputs.outputs.len(), expression::ExpressionPath::Project { module, modules })? {
             return Ok(result);
         }
-        return expression::emit_ordered_match(context, state, expression, outputs, expression::ExpressionPath::Project { module, modules });
+        return expression::emit_ordered_branch_outputs(context, state, expression, outputs, expression::ExpressionPath::Project { module, modules });
     }
     let inline = emission.return_outputs().is_some() && return_memory::inline_return_storage(state).is_some();
     if let Some(tail) = canonical_tail_if(block, emission, inline) {
@@ -5360,19 +5360,19 @@ fn emit_assignment<'ctx, 'module>(
         assignment.targets.len(),
         |position| expected.get(position).and_then(Option::as_ref),
         |state, value, expected, remaining| match expected {
-            _ if matches!(value, ScalarExpression::Match { .. }) => {
-                if let Some(result) = expression::emit_projected_match(context, state, value, remaining,
+            _ if matches!(value, ScalarExpression::Match { .. } | ScalarExpression::If { .. }) => {
+                if let Some(result) = expression::emit_projected_branch_outputs(context, state, value, remaining,
                     expression::ExpressionPath::Single)? {
                     return Ok(result);
                 }
-                let outputs = state.body_call_nodes.and_then(|nodes| nodes.checked_match_outputs(value))
-                    .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.checked_match_outputs(value)));
+                let outputs = state.body_call_nodes.and_then(|nodes| nodes.checked_branch_outputs(value))
+                    .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.checked_branch_outputs(value)));
                 if let Some(types) = outputs {
-                    let ScalarExpression::Match { span, .. } = value else { unreachable!() };
+                    let (ScalarExpression::Match { span, .. } | ScalarExpression::If { span, .. }) = value else { unreachable!() };
                     let span = *span;
                     let sequence = crate::ScalarOutputSequence { span, outputs: types.iter().cloned()
                         .map(|ty| crate::scalar::ScalarOutput { ty, span }).collect() };
-                    expression::emit_ordered_match(context, state, value, &sequence, expression::ExpressionPath::Single)
+                    expression::emit_ordered_branch_outputs(context, state, value, &sequence, expression::ExpressionPath::Single)
                 } else {
                     match expected {
                         Some(ty) => emit_typed_expression(context, state, value, ty),
@@ -5546,19 +5546,19 @@ fn emit_project_assignment<'ctx, 'module>(
         assignment.targets.len(),
         |position| expected.get(position).and_then(|(ty, _)| ty.as_ref()),
         |state, value, expected, remaining| match expected {
-            _ if matches!(value, ScalarExpression::Match { .. }) => {
-                if let Some(result) = expression::emit_projected_match(context, state, value, remaining,
+            _ if matches!(value, ScalarExpression::Match { .. } | ScalarExpression::If { .. }) => {
+                if let Some(result) = expression::emit_projected_branch_outputs(context, state, value, remaining,
                     expression::ExpressionPath::Project { module, modules })? {
                     return Ok(result);
                 }
-                let outputs = state.body_call_nodes.and_then(|nodes| nodes.checked_match_outputs(value))
-                    .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.checked_match_outputs(value)));
+                let outputs = state.body_call_nodes.and_then(|nodes| nodes.checked_branch_outputs(value))
+                    .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.checked_branch_outputs(value)));
                 if let Some(types) = outputs {
-                    let ScalarExpression::Match { span, .. } = value else { unreachable!() };
+                    let (ScalarExpression::Match { span, .. } | ScalarExpression::If { span, .. }) = value else { unreachable!() };
                     let span = *span;
                     let sequence = crate::ScalarOutputSequence { span, outputs: types.iter().cloned()
                         .map(|ty| crate::scalar::ScalarOutput { ty, span }).collect() };
-                    expression::emit_ordered_match(context, state, value, &sequence, expression::ExpressionPath::Project { module, modules })
+                    expression::emit_ordered_branch_outputs(context, state, value, &sequence, expression::ExpressionPath::Project { module, modules })
                 } else {
                     match expected {
                         Some(ty) => emit_project_typed_expression(context, state, value, ty, module, modules),
@@ -6471,7 +6471,7 @@ fn emit_block_item<'ctx, 'module>(
         ScalarBlockItem::Expression(ScalarExpression::Assignment(assignment)) =>
             emit_assignment(context, state, assignment, 0),
         ScalarBlockItem::Expression(expression) => {
-            if let Some(result) = expression::emit_projected_match(context, state, expression, 0, expression::ExpressionPath::Single)? {
+            if let Some(result) = expression::emit_projected_branch_outputs(context, state, expression, 0, expression::ExpressionPath::Single)? {
                 return Ok(result);
             }
             emit_expression(context, state, expression)
@@ -6521,7 +6521,7 @@ fn emit_project_block_item<'ctx, 'module>(
         ScalarBlockItem::Expression(ScalarExpression::Assignment(assignment)) =>
             emit_project_assignment(context, state, assignment, module, modules, 0),
         ScalarBlockItem::Expression(expression) => {
-            if let Some(result) = expression::emit_projected_match(context, state, expression, 0,
+            if let Some(result) = expression::emit_projected_branch_outputs(context, state, expression, 0,
                 expression::ExpressionPath::Project { module, modules })? {
                 return Ok(result);
             }

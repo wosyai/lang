@@ -118,7 +118,7 @@ pub(super) fn emit_expression<'ctx, 'module>(
     match expression {
         ScalarExpression::CallableLiteral(literal) => super::closure_cells::emit_literal(context, state, literal),
         ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } => {
-            if let Some(result) = emit_projected_match(context, state, expression, 1, ExpressionPath::Single)? {
+            if let Some(result) = emit_projected_branch_outputs(context, state, expression, 1, ExpressionPath::Single)? {
                 return Ok(result);
             }
             let value = emit_expression(context, state, scrutinee)?;
@@ -557,7 +557,7 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
     match expression {
         ScalarExpression::CallableLiteral(literal) => super::closure_cells::emit_literal(context, state, literal),
         ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } => {
-            if let Some(result) = emit_projected_match(context, state, expression, 1, ExpressionPath::Project { module, modules })? {
+            if let Some(result) = emit_projected_branch_outputs(context, state, expression, 1, ExpressionPath::Project { module, modules })? {
                 return Ok(result);
             }
             let value = emit_project_expression(context, state, scrutinee, module, modules)?;
@@ -3142,52 +3142,65 @@ pub(super) fn emit_unary_value<'ctx, 'module>(
     result.map(EmitValue::Basic).map_err(builder_error)
 }
 
-pub(super) fn emit_ordered_match<'ctx, 'module>(
+pub(super) fn emit_ordered_branch_outputs<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     expression: &ScalarExpression,
     outputs: &crate::ScalarOutputSequence,
     path: ExpressionPath<'_>,
 ) -> Result<EmitValue<'ctx>, String> {
+    emit_ordered_branch(context, state, expression, path, |state, block| {
+        path.emit_block(context, state, block, BlockEmission::TailArm(outputs))
+    })
+}
+
+fn emit_ordered_branch<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    expression: &ScalarExpression,
+    path: ExpressionPath<'_>,
+    emit_arm: impl Fn(&mut EmitState<'ctx, 'module>, &ScalarBlock) -> Result<EmitValue<'ctx>, String>,
+) -> Result<EmitValue<'ctx>, String> {
+    if let ScalarExpression::If { condition, then_branch, else_branch, .. } = expression {
+        let condition = take_basic(path.emit(context, state, condition)?)?.into_int_value();
+        return emit_if_value(context, state, condition, then_branch, else_branch, emit_arm);
+    }
     let ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } = expression else {
         unreachable!("expected an ordered match expression");
     };
     let value = path.emit(context, state, scrutinee)?;
     let ty = scrutinee_type.as_deref().ok_or("match scrutinee type was not resolved")?;
-    emit_match_value(context, state, value, ty, arms, |state, block| {
-        path.emit_block(context, state, block, BlockEmission::TailArm(outputs))
-    })
+    emit_match_value(context, state, value, ty, arms, emit_arm)
 }
 
 /// Evaluate the selected arm's complete checked result before selecting the
 /// receiver prefix. Do the discarded-result cleanup inside that arm, where
 /// its result ownership (and any effects used to compute it) is still known.
-pub(super) fn emit_projected_match<'ctx, 'module>(
+pub(super) fn emit_projected_branch_outputs<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     expression: &ScalarExpression,
     retained: usize,
     path: ExpressionPath<'_>,
 ) -> Result<Option<EmitValue<'ctx>>, String> {
-    let ScalarExpression::Match { scrutinee, arms, scrutinee_type, span } = expression else {
-        return Ok(None);
+    let span = match expression {
+        ScalarExpression::Match { span, .. } | ScalarExpression::If { span, .. } => *span,
+        _ => return Ok(None),
     };
-    let types = state.body_call_nodes.and_then(|nodes| nodes.checked_match_outputs(expression))
-        .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.checked_match_outputs(expression)));
+    let types = state.body_call_nodes.and_then(|nodes| nodes.checked_branch_outputs(expression))
+        .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.checked_branch_outputs(expression)));
     let Some(types) = types.filter(|types| types.len() > retained && types.len() > 1) else {
         return Ok(None);
     };
     let all = crate::ScalarOutputSequence {
-        span: *span,
-        outputs: types.iter().cloned().map(|ty| crate::scalar::ScalarOutput { ty, span: *span }).collect(),
+        span,
+        outputs: types.iter().cloned().map(|ty| crate::scalar::ScalarOutput { ty, span }).collect(),
     };
     let selected = crate::ScalarOutputSequence {
-        span: *span,
+        span,
         outputs: all.outputs[..retained].to_vec(),
     };
-    let scrutinee_value = path.emit(context, state, scrutinee)?;
-    let ty = scrutinee_type.as_deref().ok_or("match scrutinee type was not resolved")?;
-    emit_match_value(context, state, scrutinee_value, ty, arms, |state, block| {
+    emit_ordered_branch(context, state, expression, path, |state, block| {
         let full = path.emit_block(context, state, block, BlockEmission::TailArm(&all))?;
         let mut values = Vec::with_capacity(retained);
         for (position, output) in all.outputs.iter().enumerate() {
@@ -3195,7 +3208,7 @@ pub(super) fn emit_projected_match<'ctx, 'module>(
             if position < retained {
                 values.push(value);
             } else if matches!(output.ty, ScalarType::RuntimeArray { .. }) {
-                let slot = entry_storage_alloca(context, state, &output.ty, "discarded_match_array")?;
+                let slot = entry_storage_alloca(context, state, &output.ty, "discarded_branch_array")?;
                 store_value(context, state, slot, &output.ty, value)?;
                 runtime_array::drop_inline_owners(context, state, slot, &output.ty)?;
             } else if memory::uses_address_value(&output.ty, state.layouts) {
@@ -3217,7 +3230,7 @@ pub(super) fn emit_contextual_match<'ctx, 'module>(
     expected: &ScalarType,
     path: ExpressionPath<'_>,
 ) -> Result<EmitValue<'ctx>, String> {
-    if let Some(result) = emit_projected_match(context, state, expression, 1, path)? {
+    if let Some(result) = emit_projected_branch_outputs(context, state, expression, 1, path)? {
         return Ok(result);
     }
     let ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } = expression else {
