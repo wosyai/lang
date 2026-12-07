@@ -173,11 +173,12 @@ pub(in super::super) struct ProductComposition {
     entry: Vec<Rc<IntegerSet>>,
     lanes: Vec<ProductLane>,
 }
-pub(in super::super) enum ArgumentSource<'a> { Slot(usize), Literal(&'a BigInt) }
+pub(in super::super) enum ArgumentSource<'a> { Slot(usize), Literal(&'a BigInt), Affine(usize, IntegerAffineTransform) }
 fn argument_expression(arg: &ArgumentSource<'_>, bindings: &[IntegerPairPartitionOutput]) -> Option<IntegerPairPartitionOutput> {
     match arg {
         ArgumentSource::Literal(n) => Some(IntegerPairPartitionOutput::Singleton(Rc::new(IntegerSet::singleton(n)))),
         ArgumentSource::Slot(slot) => bindings.get(*slot).cloned(),
+        ArgumentSource::Affine(slot, t) => transform_expression(bindings.get(*slot)?, t),
     }
 }
 

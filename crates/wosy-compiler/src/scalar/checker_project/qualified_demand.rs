@@ -509,6 +509,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
             let mut output_sources: HashMap<&ReferenceBindingId, HashSet<&ReferenceBindingId>> = HashMap::new();
             let mut returns = Vec::with_capacity(leaves.len());
             let mut shared_source = false;
+            let mut has_inline_affine = false;
             let mut projected_outputs = HashSet::new();
             use super::super::checker_flow::{ArgumentSource,ProductComposition};
             let compose = |returns: &[(usize, ActualCallResult, Vec<Rc<IntegerSet>>)], work: &mut usize| {
@@ -521,6 +522,10 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                         CheckerIntegerCallArgument::PlainName=> {
                             let PlainNameIdentity::Lexical(id)=body.prepared_plain_name(*site)? else {return None;};
                             Some(ArgumentSource::Slot(*slots.get(id)?))
+                        }
+                        CheckerIntegerCallArgument::AffineLexical { source, reflected, offset } => {
+                            let PlainNameIdentity::Lexical(id)=body.prepared_plain_name(*source)? else {return None;};
+                            Some(ArgumentSource::Affine(*slots.get(id)?, IntegerAffineTransform::unit(*reflected,offset.clone())))
                         }
                         _=>None,
                     }).collect::<Option<Vec<_>>>()?;
@@ -537,8 +542,12 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
             };
             let consumed: HashSet<_> = leaves.iter().flat_map(|&(_, _, origin, ..)| origin.arguments.as_slice())
                 .filter_map(|(expression, argument)| {
-                    if !matches!(argument, CheckerIntegerCallArgument::PlainName) { return None; }
-                    let PlainNameIdentity::Lexical(binding) = body.prepared_plain_name(*expression)? else { return None; };
+                    let site = match argument {
+                        CheckerIntegerCallArgument::PlainName => *expression,
+                        CheckerIntegerCallArgument::AffineLexical { source, .. } => *source,
+                        _ => return None,
+                    };
+                    let PlainNameIdentity::Lexical(binding) = body.prepared_plain_name(site)? else { return None; };
                     Some(binding)
                 }).collect();
             for &(provider, position, origin, owner, provider_body, provider_fn, provider_first, provider_rest, result) in &leaves {
@@ -553,7 +562,15 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                 let mut correlated_arguments = false;
                 for (expression, argument) in arguments {
                     let domain = match argument {
-                        CheckerIntegerCallArgument::PlainName => match body.prepared_plain_name(*expression) {
+                        CheckerIntegerCallArgument::PlainName | CheckerIntegerCallArgument::AffineLexical {..} => {
+                            let (site, transform) = match argument {
+                                CheckerIntegerCallArgument::AffineLexical {source, reflected, offset} => {
+                                    has_inline_affine = true;
+                                    (*source, Some(IntegerAffineTransform::unit(*reflected, offset.clone())))
+                                }
+                                _ => (*expression, None),
+                            };
+                            match body.prepared_plain_name(site) {
                             Some(PlainNameIdentity::Lexical(input)) => {
                                 let mut add_source = |source| {
                                     let fresh = distinct_formals.insert(source);
@@ -563,9 +580,16 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                                     else { output_sources.get(input).ok_or(ProjectCheck::Unsupported)?
                                         .iter().fold(true, |all, source| add_source(*source) && all) };
                                 if !independent || projected_outputs.contains(input) { correlated_arguments = true; }
-                                Rc::clone(formal_domains.get(input).or_else(|| outputs.get(input)).ok_or(ProjectCheck::Unsupported)?)
+                                let original = formal_domains.get(input).or_else(|| outputs.get(input)).ok_or(ProjectCheck::Unsupported)?;
+                                if let Some(transform) = transform {
+                                    let ty = body.structure.checked_types.expressions.get(expression).ok_or(ProjectCheck::Unsupported)?;
+                                    let (min,max) = super::super::typecheck::integer_bounds(ty).ok_or(ProjectCheck::Unsupported)?;
+                                    transform.fits(original,&min,&max).ok_or(ProjectCheck::Unsupported)?;
+                                    Rc::new(transform.apply(original,false))
+                                } else { Rc::clone(original) }
                             }
                             _ => return Err(ProjectCheck::Unsupported),
+                            }
                         },
                         CheckerIntegerCallArgument::Literal(value) => Rc::new(IntegerSet::singleton(value)),
                         _ => return Err(ProjectCheck::Unsupported),
@@ -658,6 +682,10 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                                     let PlainNameIdentity::Lexical(id) = body.prepared_plain_name(*site)? else { return None; };
                                     Some(ArgumentSource::Slot(*slots.get(id)?))
                                 }
+                                CheckerIntegerCallArgument::AffineLexical { source, reflected, offset } => {
+                                    let PlainNameIdentity::Lexical(id)=body.prepared_plain_name(*source)? else {return None;};
+                                    Some(ArgumentSource::Affine(*slots.get(id)?, IntegerAffineTransform::unit(*reflected,offset.clone())))
+                                }
                                 _ => None,
                             }).collect::<Option<Vec<_>>>().ok_or(ProjectCheck::Unsupported)?;
                             let Some(reached_failure) = plan.verify_reached(&actual, &args, provider_body, &domain, goal, &mut self.qualified.work)
@@ -698,7 +726,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                 MainFlowProofBound::Literal(bound) => Some(PartitionedProofGoal::Literal(case.relation()?,bound)),
                 _ => None,
             };
-            if let Some(goal) = composable_goal.filter(|_| !conditional && !outputs.is_empty()) {
+            if let Some(goal) = composable_goal.filter(|_| !conditional && (!outputs.is_empty() || has_inline_affine)) {
                 let (plan, _, entry) = compose(&returns,&mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
                 let root=body.structure.blocks.get(body.structure.root.0).ok_or(ProjectCheck::Unsupported)?;
                 let Some(BlockItem{kind:BlockItemKind::FinalOutput(last),..})=root.items.last() else{return Err(ProjectCheck::Unsupported);};
@@ -712,7 +740,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
             }
             // The ordinary representation stores only one affine class.
             // Do not attach a projected rectangle to a correlated invocation.
-            if shared_source { return Err(ProjectCheck::Unsupported); }
+            if shared_source || has_inline_affine { return Err(ProjectCheck::Unsupported); }
             let mut imports = Vec::with_capacity(returns.len());
             for (position, actual, supplied) in &returns {
                 let (result, domain) = match actual {

@@ -1658,7 +1658,7 @@ impl IntegerAffineTransform {
         Self { reflected, offset }
     }
 
-    fn apply(&self, domain: &IntegerSet, inverse: bool) -> IntegerSet {
+    pub(super) fn apply(&self, domain: &IntegerSet, inverse: bool) -> IntegerSet {
         domain.affine_unit(self.reflected, &self.offset, inverse)
     }
 
@@ -1706,7 +1706,7 @@ impl IntegerAffineTransform {
             && self.offset.magnitude() == inner.offset.magnitude()
     }
 
-    fn fits(&self, domain: &IntegerSet, minimum: &BigInt, maximum: &BigInt) -> Option<()> {
+    pub(super) fn fits(&self, domain: &IntegerSet, minimum: &BigInt, maximum: &BigInt) -> Option<()> {
         let (first, last) = domain.extremes()?;
         let (first, last) = if self.reflected {
             (&self.offset - last, &self.offset - first)
@@ -11451,7 +11451,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             CheckerIntegerCallArgument::Literal(value) => Argument::Literal(value),
                             CheckerIntegerCallArgument::ContextualValue => return None,
                             #[cfg(feature = "internal-checker")]
-                            CheckerIntegerCallArgument::RankedSelfDescent | CheckerIntegerCallArgument::ExactBoolean => return None,
+                            CheckerIntegerCallArgument::RankedSelfDescent | CheckerIntegerCallArgument::ExactBoolean | CheckerIntegerCallArgument::AffineLexical { .. } => return None,
                             CheckerIntegerCallArgument::PlainName => {
                                 let PlainNameIdentity::Lexical(argument) = calls.prepared_plain_name(*ordinal)? else {
                                     return None;
@@ -11645,7 +11645,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     #[cfg(feature = "internal-checker")]
                     if origin.arguments.as_slice().is_empty()
                         || origin.arguments.as_slice().iter().any(|(_, argument)| matches!(argument,
-                            CheckerIntegerCallArgument::RankedSelfDescent | CheckerIntegerCallArgument::ExactBoolean))
+                            CheckerIntegerCallArgument::RankedSelfDescent | CheckerIntegerCallArgument::ExactBoolean | CheckerIntegerCallArgument::AffineLexical { .. }))
                     {
                         // Nullary, ranked and Bool typed origins are consumed
                         // only by the explicitly gated exact stack.

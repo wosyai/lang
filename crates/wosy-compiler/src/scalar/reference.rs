@@ -6270,6 +6270,8 @@ pub(super) enum CheckerIntegerCallArgument {
     #[cfg(feature = "internal-checker")]
     RankedSelfDescent,
     #[cfg(feature = "internal-checker")]
+    AffineLexical { source: OccurrenceOrdinal, reflected: bool, offset: BigInt },
+    #[cfg(feature = "internal-checker")]
     ExactBoolean,
 }
 
@@ -10794,6 +10796,20 @@ impl StructuralWalker<'_, '_> {
                 ScalarExpression::Binary { operator: super::BinaryOperator::Subtract, .. }
                     if arguments.len() == 1 && self.structure.checker_integer_call_subtractions.contains_key(argument) =>
                     CheckerIntegerCallArgument::RankedSelfDescent,
+                #[cfg(feature = "internal-checker")]
+                ScalarExpression::Binary { .. } => {
+                    let (op, [left, right]) = self.simple_integer_operation(*argument, expression, false)?;
+                    let (source, reflected, offset) = match (op, left, right) {
+                        (BinaryOperator::Add, (name,None), (_,Some(v)))
+                        | (BinaryOperator::Add, (_,Some(v)), (name,None)) => (name,false,v.into_owned()),
+                        (BinaryOperator::Subtract, (name,None), (_,Some(v))) => (name,false,-v.into_owned()),
+                        (BinaryOperator::Subtract, (_,Some(v)), (name,None)) => (name,true,v.into_owned()),
+                        _ => return None,
+                    };
+                    let PlainNameFacts::Prepared(names) = &self.plain_names else {return None;};
+                    if !matches!(names.get(&source),Some(PlainNameIdentity::Lexical(_))) {return None;}
+                    CheckerIntegerCallArgument::AffineLexical { source, reflected, offset }
+                }
                 _ => return None,
             };
             Some((*argument, origin))
@@ -10825,7 +10841,7 @@ impl StructuralWalker<'_, '_> {
                     let site = describe(i, argument, ty)?;
                     match &site.1 {
                         CheckerIntegerCallArgument::Literal(value) if super::typecheck::integer_literal_fits_type(value, ty) => Some(site),
-                        CheckerIntegerCallArgument::PlainName => Some(site),
+                        CheckerIntegerCallArgument::PlainName | CheckerIntegerCallArgument::AffineLexical {..} => Some(site),
                         _ => None,
                     }
                 }).collect::<Option<Box<[_]>>>()?;
