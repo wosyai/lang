@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "1cdb997c5ebfa74049b260376d039bcf9c38bc61",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "a1a89f49f80fce356ffd1e7ad882d936a3d0d7b2ca8f5fb3debbe3fc3ede2303",
+  "patch_sha256": "3998ad8d662f00bf49859f69bfa3a8cf107fc05bf34a934664b2b7e8305aa5fd",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -500,7 +500,7 @@
       "path": "crates/wosy-cli/src/source_state/diagnostic_report.rs",
       "base": "dev6",
       "base_sha256": "928e5ed3747b060c5de7de8790eab47ec252032be7eeadc0a0b8e374ce04acd4",
-      "sha256": "3334709db682d346fbb6d5439be37d50ae794d08235fdf1ced03707af6c7bcb4"
+      "sha256": "6a43778d58aa0a30dd99decb68c26513096cbe1a3c11779313ca55c681fde880"
     },
     {
       "path": "crates/wosy-cli/src/source_state/diagnostics.rs",
@@ -1724,7 +1724,7 @@
       "path": "crates/wosy-project/src/lib.rs",
       "base": "dev6",
       "base_sha256": "b55bdf48215f6b32fbd65034eeb5042606e7f04bbd09c0898409e62756107ec6",
-      "sha256": "9bc4694a7ce0e603f128b2c11ffc9888a6d056aa4cc150f6e1dc9f686a851944"
+      "sha256": "2e0029d74f27300c771bb37539388a208a6c85797d0bf6ab391c12e55452d6eb"
     },
     {
       "path": "crates/wosy-project/src/packages/add.rs",
@@ -1742,7 +1742,7 @@
       "path": "crates/wosy-project/src/packages/artifact_generation.rs",
       "base": "dev6",
       "base_sha256": "4b4a1799fd65b5ae7fc55158707c66537a8315c548a6964a36ed452182086c1a",
-      "sha256": "77e5f326facc6f66bd85e5a50f0cf4d9de86c0e5a6d9d44074577dbbba820844"
+      "sha256": "af51a1ec413b182b8024ec46787ad4d476f289cf6cfc2f14b57aefb6dc286781"
     },
     {
       "path": "crates/wosy-project/src/packages/comptime_process.rs",
@@ -1850,7 +1850,7 @@
       "path": "crates/wosy-project/src/packages.rs",
       "base": "dev3",
       "base_sha256": "1060a88d870b282bf6af6e29650185201ceab1a6699e0889c0e87e7293ba02a9",
-      "sha256": "cf817e4ff7b0fdbb28fa3c22702a7dbefc209cfa41f9866bb3e63ccbf6264a8f"
+      "sha256": "a21a5fe9957fa7daafc34de250e9a0627f86642ee2dffee2f04a5e81ba587e34"
     },
     {
       "path": "crates/wosy-protocol/Cargo.toml",

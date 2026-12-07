@@ -7466,7 +7466,7 @@ index 08efbcc..e2e5843 100644
          current.delta.nodes.retain(|id, _| closure.nodes.contains(id));
          Ok(Self { current, files, usage: closure.usage(), limits })
 diff --git a/crates/wosy-cli/src/source_state/diagnostic_report.rs b/crates/wosy-cli/src/source_state/diagnostic_report.rs
-index 07db628..2c38215 100644
+index 07db628..8189573 100644
 --- a/crates/wosy-cli/src/source_state/diagnostic_report.rs
 +++ b/crates/wosy-cli/src/source_state/diagnostic_report.rs
 @@ -20,7 +20,7 @@ use wosy_protocol::{
@@ -7558,7 +7558,7 @@ index 07db628..2c38215 100644
          #[cfg(target_os = "linux")]
          profile: projection.profile,
          #[cfg(all(target_os = "linux", feature = "native-diagnostics"))]
-@@ -1240,6 +1269,102 @@ impl SqliteSourceState {
+@@ -1240,6 +1269,108 @@ impl SqliteSourceState {
              &selected.target, profile, artifact, config, observed.source, partition.to_owned(), output)?))
      }
 
@@ -7651,17 +7651,23 @@ index 07db628..2c38215 100644
 +            }
 +            published.insert(name, prepared);
 +        }
++        let names = issued.keys().cloned().collect();
++        let output = roster.output_dir();
++        let prepared = roster.prepare(&source.selection().target, profile, source.selection().root.0, &names, published)?;
++        require_diagnostic_time(deadline)?;
++        if !self.revalidate_retained_named_inputs(source, profile, partitions, issued, &output, timeout)? {
++            return Ok(false);
++        }
 +        let Some(_held) = self.hold_publication_selection(source)? else { return Ok(false); };
 +        require_diagnostic_time(deadline)?;
-+        let names = issued.keys().cloned().collect();
-+        roster.publish(&source.selection().target, profile, source.selection().root.0, &names, published)?;
++        prepared.publish()?;
 +        Ok(true)
 +    }
 +
      /// Reobserve exact ordinary inputs while the caller holds its artifact
      /// writer reservation. This does not exclude non-participating editors.
      pub fn revalidate_ordinary_build_inputs(
-@@ -1602,7 +1727,7 @@ main_artifact = "main"
+@@ -1602,7 +1733,7 @@ main_artifact = "main"
          fs::write(&inputs.manifest.executable, b"storage-only fixture bytes").unwrap();
          (AcknowledgedOrdinaryBuilderInputs {
              source: captured.source, project: observed.project, paths, inputs,
@@ -14397,7 +14403,7 @@ index 56bd171..daf28d9 100644
  }
 
 diff --git a/crates/wosy-project/src/lib.rs b/crates/wosy-project/src/lib.rs
-index 40c15b3..f02898d 100644
+index 40c15b3..299b04c 100644
 --- a/crates/wosy-project/src/lib.rs
 +++ b/crates/wosy-project/src/lib.rs
 @@ -12,7 +12,7 @@ mod comptime_tools;
@@ -14405,7 +14411,7 @@ index 40c15b3..f02898d 100644
  #[cfg(target_os = "linux")]
  #[doc(hidden)]
 -pub use packages::{PreparedArtifactGeneration, SelectedArtifactGeneration, StagedArtifactGeneration, StagedOutput};
-+pub use packages::{PreparedArtifactGeneration, SelectedArtifactGeneration, StagedArtifactGeneration, StagedArtifactRoster, StagedOutput};
++pub use packages::{PreparedArtifactGeneration, PreparedArtifactRoster, SelectedArtifactGeneration, StagedArtifactGeneration, StagedArtifactRoster, StagedOutput};
  pub use comptime_tools::{
      declared_comptime_parameters, ComptimeBuildMountDeclaration, ComptimeMountAccess,
      DeclaredComptimeParameter, ObservedClosedComptimeProfile, SelectedComptimeTools,
@@ -14739,10 +14745,10 @@ index 1f77394..941b642 100644
          openat2(libc::AT_FDCWD, path, FILE_FLAGS | libc::O_DIRECTORY, NO_LINKS)
      }
 diff --git a/crates/wosy-project/src/packages/artifact_generation.rs b/crates/wosy-project/src/packages/artifact_generation.rs
-index 7f7dada..06be555 100644
+index 7f7dada..0c17cae 100644
 --- a/crates/wosy-project/src/packages/artifact_generation.rs
 +++ b/crates/wosy-project/src/packages/artifact_generation.rs
-@@ -44,6 +44,188 @@ pub struct StagedArtifactGeneration {
+@@ -44,6 +44,225 @@ pub struct StagedArtifactGeneration {
      builder_inputs: Option<HeldBuilderInputs>,
  }
 
@@ -14792,6 +14798,14 @@ index 7f7dada..06be555 100644
 +    committed: bool,
 +}
 +
++/// Complete durable members waiting for the final authored-source cut.
++#[doc(hidden)]
++pub struct PreparedArtifactRoster {
++    stage: StagedArtifactRoster,
++    pending: PathBuf,
++    pointer: StagedOutput,
++}
++
 +impl StagedArtifactRoster {
 +    pub fn create(parent_path: &Path) -> io::Result<Self> {
 +        let writer = open_parent(parent_path)?;
@@ -14811,13 +14825,12 @@ index 7f7dada..06be555 100644
 +
 +    pub fn output_dir(&self) -> PathBuf { self.parent_path.join(&self.name) }
 +
-+    /// This short cut runs only under the caller's exact source reservation.
-+    /// Individual successful outputs belong to an invisible generation;
-+    /// the sole public switch happens after every requested member exists.
-+    pub fn publish(mut self, target: &str, profile: &str, source: [u8; 32],
++    /// Flush successful outputs into an invisible generation. The final
++    /// authored-source reservation does not have to cover this I/O.
++    pub fn prepare(self, target: &str, profile: &str, source: [u8; 32],
 +        expected: &std::collections::BTreeSet<String>,
 +        prepared: std::collections::BTreeMap<String, PreparedArtifactGeneration>,
-+    ) -> io::Result<()> {
++    ) -> io::Result<PreparedArtifactRoster> {
 +        if target.is_empty() || profile.is_empty() || expected.is_empty() || !expected.iter().eq(prepared.keys()) {
 +            return Err(io::Error::other("prepared artifact roster is incomplete"));
 +        }
@@ -14849,24 +14862,23 @@ index 7f7dada..06be555 100644
 +        }
 +        let pending = self.name.with_extension("pending");
 +        let pending_path = self.parent.descriptor_path()?.join(&pending);
-+        let result = (|| {
++        let result: io::Result<_> = (|| {
 +            let file = open_new(&pending_path)?;
-+            fill_held(file, &bytes)?.file.sync_all()?;
++            let pointer = fill_held(file, &bytes)?;
++            pointer.file.sync_all()?;
 +            self.generation.sync()?;
 +            self.parent.sync()?;
-+            self.parent.rename(&pending, &self.parent, Path::new(ROSTER_POINTER))
++            Ok(pointer)
 +        })();
-+        if result.is_err() { let _ = fs::remove_file(pending_path); }
-+        result?;
-+        // Once selected, never let cleanup remove this roster, even if a
-+        // post-rename I/O error prevents a durable success acknowledgement.
-+        self.committed = true;
-+        self.parent.sync()?;
-+        Ok(())
++        match result {
++            Ok(pointer) => Ok(PreparedArtifactRoster { stage: self, pending, pointer }),
++            Err(error) => {
++                let _ = fs::remove_file(pending_path);
++                Err(error)
++            }
++        }
 +    }
 +
-+    /// Open the exact main or named variant indexed by the selected roster.
-+    /// This is a stored generation claim, not live source or runner authority.
 +    pub fn open_variant(parent_path: &Path, target: &str, profile: &str, variant: &str,
 +        expected_members: &std::collections::BTreeSet<String>) -> io::Result<Option<([u8; 32], SelectedArtifactGeneration)>>
 +    {
@@ -14919,6 +14931,37 @@ index 7f7dada..06be555 100644
 +    }
 +}
 +
++impl PreparedArtifactRoster {
++    /// The caller holds the exact fresh authored-source selection here.
++    /// No builder work or member syncing can delay the selection cut.
++    pub fn publish(mut self) -> io::Result<()> {
++        let stage = &mut self.stage;
++        let current_parent = GitDirectory::new(GitDirectory::open_absolute(&stage.parent_path)?)
++            .map_err(io::Error::other)?;
++        if current_parent != stage.parent
++            || stage.parent.directory(&stage.name).map_err(io::Error::other)?.as_ref() != Some(&stage.generation)
++        {
++            return Err(io::Error::other("prepared roster directory was replaced"));
++        }
++        self.pointer.verify_at(&stage.parent, &self.pending)?;
++        stage.parent.rename(&self.pending, &stage.parent, Path::new(ROSTER_POINTER))?;
++        // An error durably acknowledging the rename must not remove
++        // a generation already visible to readers.
++        stage.committed = true;
++        stage.parent.sync()
++    }
++}
++
++impl Drop for PreparedArtifactRoster {
++    fn drop(&mut self) {
++        if !self.stage.committed {
++            if let Ok(parent) = self.stage.parent.descriptor_path() {
++                let _ = fs::remove_file(parent.join(&self.pending));
++            }
++        }
++    }
++}
++
 +impl Drop for StagedArtifactRoster {
 +    fn drop(&mut self) {
 +        if self.committed { return; }
@@ -14931,7 +14974,7 @@ index 7f7dada..06be555 100644
  /// A materialized manifest and pointer candidate, not yet visible as current.
  #[doc(hidden)]
  pub struct PreparedArtifactGeneration(StagedArtifactGeneration, StagedOutput);
-@@ -551,7 +733,11 @@ impl PreparedArtifactGeneration {
+@@ -551,7 +770,11 @@ impl PreparedArtifactGeneration {
      /// The caller holds its final selected source/configuration reservation
      /// around this short cut. Return the specific generation manifest, not
      /// the mutable current path. Atomic replacement, not crash durability.
@@ -14944,7 +14987,7 @@ index 7f7dada..06be555 100644
          let mut stage = self.0;
          let current_parent = GitDirectory::new(GitDirectory::open_absolute(&stage.parent_path)?)
              .map_err(io::Error::other)?;
-@@ -569,10 +755,22 @@ impl PreparedArtifactGeneration {
+@@ -569,10 +792,22 @@ impl PreparedArtifactGeneration {
          publication.pointer.verify_at(&stage.parent, &stage.name.with_extension("manifest"))
              .map_err(|error| io::Error::other(format!("prepared generation pointer changed: {error}")))?;
          self.1.verify_at(&stage.dir, Path::new(OUTPUT))?;
@@ -14969,7 +15012,7 @@ index 7f7dada..06be555 100644
      }
  }
 diff --git a/crates/wosy-project/src/packages.rs b/crates/wosy-project/src/packages.rs
-index 4dddf29..00cd2f5 100644
+index 4dddf29..e4e85ba 100644
 --- a/crates/wosy-project/src/packages.rs
 +++ b/crates/wosy-project/src/packages.rs
 @@ -7,6 +7,13 @@ use toml_edit::{Item, Table};
@@ -14991,7 +15034,7 @@ index 4dddf29..00cd2f5 100644
  pub use add::add_dependency;
  pub use anchored::GitDirectory;
 +#[cfg(target_os = "linux")]
-+pub use artifact_generation::{PreparedArtifactGeneration, SelectedArtifactGeneration, StagedArtifactGeneration, StagedArtifactRoster, StagedOutput};
++pub use artifact_generation::{PreparedArtifactGeneration, PreparedArtifactRoster, SelectedArtifactGeneration, StagedArtifactGeneration, StagedArtifactRoster, StagedOutput};
 +#[cfg(target_os = "linux")]
 +pub use comptime_scratch::ComptimeScratch;
 +#[cfg(target_os = "linux")]
