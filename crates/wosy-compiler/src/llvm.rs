@@ -1993,6 +1993,30 @@ fn install_local_runtime_array<'ctx, 'module>(
     Ok(())
 }
 
+fn release_discarded_assignment_output<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    expression: &ScalarExpression,
+    position: usize,
+    ty: &ScalarType,
+    value: EmitValue<'ctx>,
+) -> Result<(), String> {
+    let ScalarExpression::Assignment(assignment) = expression else { return Ok(()); };
+    if matches!(ty, ScalarType::RuntimeArray { .. }) {
+        let key = (assignment.span.start, assignment.span.end, position);
+        let owns = *state.assignment_array_receipts.get(&key)
+            .ok_or_else(|| format!("missing discarded previous array owner at {:?}", assignment.span))?;
+        if owns {
+            let slot = entry_storage_alloca(context, state, ty, "discarded_previous_array")?;
+            store_value(context, state, slot, ty, value)?;
+            runtime_array::drop_inline_owners(context, state, slot, ty)?;
+        }
+    } else if memory::uses_address_value(ty, state.layouts) {
+        runtime_array::drop_inline_owners(context, state, take_basic(value)?.into_pointer_value(), ty)?;
+    }
+    Ok(())
+}
+
 fn store_binding_outputs<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -2042,6 +2066,12 @@ fn store_binding_outputs<'ctx, 'module>(
             &binding.value,
             position,
         )?;
+    }
+    if let EmitValue::Aggregate { outputs, .. } = &value {
+        for (position, ty) in outputs.iter().enumerate().skip(receivers.len()) {
+            let previous = extract_output(state, &value, position)?;
+            release_discarded_assignment_output(context, state, &binding.value, position, ty, previous)?;
+        }
     }
     Ok(())
 }
@@ -4110,7 +4140,7 @@ fn emit_assignment<'ctx, 'module>(
         .iter()
         .map(|target| assignment_target_type(state, target))
         .collect::<Vec<_>>();
-    let values = materialize_assignment_values(
+    let mut values = materialize_assignment_values(
         context,
         state,
         &assignment.values,
@@ -4173,6 +4203,7 @@ fn emit_assignment<'ctx, 'module>(
         stage_joined_assignment_owners(context, state, assignment, &values, &mut previous)?;
     let runtime_arrays =
         stage_runtime_array_assignments(context, state, assignment, &values, &destinations, capture_result)?;
+    let discarded = values.split_off(assignment.targets.len().min(values.len()));
     for (position, (((((target, staged), destination), previous), joined_owner), runtime_array)) in
         assignment
             .targets
@@ -4216,6 +4247,10 @@ fn emit_assignment<'ctx, 'module>(
         store_value(context, state, destination, &ty, value)?;
         aggregate_transfer::enroll_scalar_descriptor(state, target, expression, position, &ty, call_flag)?;
     }
+    for value in discarded {
+        release_discarded_assignment_output(context, state, &assignment.values[value.source_expression],
+            value.source_output, &value.ty, value.value)?;
+    }
     if saved.len() < 2 {
         return Ok(saved.pop().map_or(EmitValue::Unit, |(_, value)| value));
     }
@@ -4250,7 +4285,7 @@ fn emit_project_assignment<'ctx, 'module>(
             }
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let values = materialize_assignment_values(
+    let mut values = materialize_assignment_values(
         context,
         state,
         &assignment.values,
@@ -4327,6 +4362,7 @@ fn emit_project_assignment<'ctx, 'module>(
         stage_joined_assignment_owners(context, state, assignment, &values, &mut previous)?;
     let runtime_arrays =
         stage_runtime_array_assignments(context, state, assignment, &values, &destinations, capture_result)?;
+    let discarded = values.split_off(assignment.targets.len().min(values.len()));
     for (position, (((((target, staged), destination), previous), joined_owner), runtime_array)) in
         assignment
             .targets
@@ -4369,6 +4405,10 @@ fn emit_project_assignment<'ctx, 'module>(
         transition_runtime_array_assignment(context, state, target, runtime_array)?;
         store_value(context, state, destination, &ty, value)?;
         aggregate_transfer::enroll_scalar_descriptor(state, target, expression, position, &ty, call_flag)?;
+    }
+    for value in discarded {
+        release_discarded_assignment_output(context, state, &assignment.values[value.source_expression],
+            value.source_output, &value.ty, value.value)?;
     }
     if saved.len() < 2 {
         return Ok(saved.pop().map_or(EmitValue::Unit, |(_, value)| value));
@@ -4927,6 +4967,7 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
             EmitValue::Aggregate { outputs, .. } => outputs.clone(),
             EmitValue::Unit => vec![ScalarType::Unit],
             EmitValue::Basic(value) => vec![expected_type
+                .or_else(|| state.body_call_nodes.and_then(|nodes| nodes.checked_expression_type(expression)))
                 .cloned()
                 .unwrap_or_else(|| basic_value_type(*value))],
         };
