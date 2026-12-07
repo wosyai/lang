@@ -3651,6 +3651,27 @@ fn type_core_raw_memory(
     result
 }
 
+fn type_core_layout_query(
+    expression: &ScalarExpression,
+    typing: TailConditionalTyping<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+    inference: &mut ScalarInferenceBuilder<'_>,
+) -> Option<ScalarType> {
+    let ScalarExpression::Call { receiver, name, type_arguments, arguments, span, .. } = expression else {
+        return None;
+    };
+    if receiver.as_deref() != Some("core") || !matches!(name.as_str(), "size_of" | "align_of") {
+        return None;
+    }
+    if type_arguments.len() != 1 || !arguments.is_empty() {
+        diagnostics.push(typing.diagnostic("B0004",
+            &format!("core.{name} requires one type argument and no value arguments"), *span));
+        return Some(ScalarType::Error);
+    }
+    inference.record_core_call_signature(expression, Vec::new(), &ScalarType::U64, *span);
+    Some(ScalarType::U64)
+}
+
 fn type_core_float_rounding(
     expression: &ScalarExpression,
     expected: Option<&ScalarType>,
@@ -4858,6 +4879,9 @@ fn check_expression_type_in_module(
                     overloads,
                     inference,
                 );
+            }
+            if let Some(ty) = type_core_layout_query(expression, TailConditionalTyping::Module { module, modules }, diagnostics, inference) {
+                return ty;
             }
             if let Some(ty) = type_core_float_rounding(expression, None, scope, visible_names, folded_names,
                 TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference)
@@ -9892,6 +9916,9 @@ fn check_expression_type(
                     overloads,
                     inference,
                 );
+            }
+            if let Some(ty) = type_core_layout_query(expression, TailConditionalTyping::Program(program), diagnostics, inference) {
+                return ty;
             }
             if let Some(ty) = type_core_float_rounding(expression, None, scope, visible_names, folded_names,
                 TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference)

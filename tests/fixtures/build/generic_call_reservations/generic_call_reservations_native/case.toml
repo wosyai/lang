@@ -577,3 +577,44 @@ source = "../core-float-rounding-invalid-type.w"
 command = ["wosy", "build", "app"]
 exit = 1
 stderr_contains = ["requires an f32 or f64 operand"]
+
+[[steps]]
+source = "../core-layout-generic.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../core-layout-generic.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../core-layout-generic.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../core-layout-native-pointer.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../core-layout-native-pointer.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../core-layout-native-pointer.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../core-layout-arity-reject.w"
+command = ["wosy", "build", "app"]
+exit = 1
+
+[[assert]]
+source = "../core-layout-arity-reject.w"
+command = ["wosy", "build", "app"]
+exit = 1
+stderr_contains = ["requires one type argument and no value arguments"]

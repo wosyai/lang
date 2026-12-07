@@ -428,6 +428,8 @@ pub enum CoreOperationId {
     FloatFloor,
     FloatCeil,
     FloatRoundNearest,
+    SizeOf,
+    AlignOf,
 }
 
 impl CoreOperationId {
@@ -481,6 +483,8 @@ impl CoreOperationId {
             "float_floor" => Self::FloatFloor,
             "float_ceil" => Self::FloatCeil,
             "float_round_nearest" => Self::FloatRoundNearest,
+            "size_of" => Self::SizeOf,
+            "align_of" => Self::AlignOf,
             _ => return None,
         })
     }
@@ -3744,6 +3748,13 @@ pub(crate) fn callable_descriptor_layout(target: ScalarTargetLayout) -> ScalarLa
         size: 2 * target.pointer_size,
         alignment: target.pointer_alignment,
     }
+}
+
+pub(crate) fn primitive_layout_for_query(
+    ty: &ScalarType,
+    target_layout: ScalarTargetLayout,
+) -> Option<ScalarLayout> {
+    layout_for_type(ty, target_layout).ok()
 }
 
 fn layout_for_type(

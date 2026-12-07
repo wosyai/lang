@@ -321,6 +321,9 @@ pub(super) fn emit_expression<'ctx, 'module>(
                 return emit_core_system_panic(context, state, arguments);
             }
             if receiver == Some("core") {
+                if matches!(name, "size_of" | "align_of") {
+                    return emit_core_layout_query(context, state, name, type_arguments, arguments);
+                }
                 if let Some(intrinsic) = CoreOperationId::from_name(name).and_then(CoreOperationId::float_rounding_intrinsic) {
                     return emit_core_float_rounding(context, state, arguments, intrinsic, ExpressionPath::Single);
                 }
@@ -714,6 +717,9 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
                 return emit_core_system_panic(context, state, arguments);
             }
             if receiver == Some("core") {
+                if matches!(name, "size_of" | "align_of") {
+                    return emit_core_layout_query(context, state, name, type_arguments, arguments);
+                }
                 if let Some(intrinsic) = CoreOperationId::from_name(name).and_then(CoreOperationId::float_rounding_intrinsic) {
                     return emit_core_float_rounding(context, state, arguments, intrinsic, ExpressionPath::Project { module, modules });
                 }
@@ -965,6 +971,8 @@ fn initializer_core_name(operation: CoreOperationId) -> &'static str {
         FloatFloor => "float_floor",
         FloatCeil => "float_ceil",
         FloatRoundNearest => "float_round_nearest",
+        SizeOf => "size_of",
+        AlignOf => "align_of",
     }
 }
 
@@ -2252,6 +2260,44 @@ fn float_type<'ctx>(
         ScalarType::F32 => Ok(context.f32_type()),
         ScalarType::F64 => Ok(context.f64_type()),
         _ => Err("expected floating-point type".to_owned()),
+    }
+}
+
+fn emit_core_layout_query<'ctx>(
+    context: &'ctx Context,
+    state: &EmitState<'ctx, '_>,
+    operation: &str,
+    type_arguments: &[crate::scalar::ScalarTypeArgument],
+    arguments: &[ScalarExpression],
+) -> Result<EmitValue<'ctx>, String> {
+    let [ty] = type_arguments else {
+        return Err("checked core layout query lost its type argument".into());
+    };
+    if !arguments.is_empty() {
+        return Err("checked core layout query has unexpected value arguments".into());
+    }
+    let ty = match state.generic_substitutions {
+        Some(types) => crate::scalar::substitute_type(&ty.ty, types),
+        None => ty.ty.clone(),
+    };
+    let layout = query_target_layout(&ty, state)?;
+    let value = if operation == "size_of" { layout.size } else { layout.alignment };
+    Ok(EmitValue::Basic(context.i64_type().const_int(value, false).into()))
+}
+
+fn query_target_layout(ty: &ScalarType, state: &EmitState<'_, '_>) -> Result<crate::ScalarLayout, String> {
+    match ty {
+        ScalarType::Struct(id) => state.layouts.aggregate(id).and_then(|layout| layout.layout.clone())
+            .ok_or_else(|| "struct has no checked target layout".into()),
+        ScalarType::Enum(id) => state.layouts.enumeration(id).map(|layout| layout.layout.clone())
+            .ok_or_else(|| "enum has no checked target layout".into()),
+        ScalarType::Array { element, length, .. } => {
+            let element = query_target_layout(element, state)?;
+            let size = element.size.checked_mul(*length).ok_or("array layout exceeds the target size")?;
+            Ok(crate::ScalarLayout { size, alignment: element.alignment })
+        }
+        _ => crate::scalar::primitive_layout_for_query(ty, state.target_layout)
+            .ok_or_else(|| "core layout query requires a complete sized type".into()),
     }
 }
 
