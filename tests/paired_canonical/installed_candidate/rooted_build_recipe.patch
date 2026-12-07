@@ -10391,8 +10391,151 @@ index 08efbcc..e2e5843 100644
          let closure = reachable(current.root, &current.delta, None, limits)?;
          current.delta.nodes.retain(|id, _| closure.nodes.contains(id));
          Ok(Self { current, files, usage: closure.usage(), limits })
+diff --git a/crates/wosy-cli/src/source_state/current_view.rs b/crates/wosy-cli/src/source_state/current_view.rs
+index dbdd1a0..4460bb1 100644
+--- a/crates/wosy-cli/src/source_state/current_view.rs
++++ b/crates/wosy-cli/src/source_state/current_view.rs
+@@ -49,6 +49,24 @@ impl AcknowledgedSourceGeneration {
+     pub fn entry_cst_current_json(
+         &self, local: &mut SqliteSourceState, budget: CstExpansionBudget, json_bytes: usize,
+     ) -> Result<Option<Vec<u8>>> {
++        let Some(entry) = self.load_current_entry(local, budget, json_bytes)? else { return Ok(None); };
++        let bytes = entry.encode(json_bytes)?;
++        Ok(self.is_current(local)?.then_some(bytes))
++    }
++
++    /// Same revision-bound authored selection as the tooling view, without
++    /// rendering its projection or starting the parser again. Callers
++    /// independently authenticate current source before using it in Build.
++    pub(super) fn selected_entry_cst(
++        &self, local: &mut SqliteSourceState, budget: CstExpansionBudget,
++    ) -> Result<Option<(SourceIdentity, CstNode)>> {
++        Ok(self.load_current_entry(local, budget, usize::MAX)?
++            .map(|entry| (entry.source, entry.tree)))
++    }
++
++    fn load_current_entry(
++        &self, local: &mut SqliteSourceState, budget: CstExpansionBudget, json_bytes: usize,
++    ) -> Result<Option<AuthoredEntry>> {
+         let selected = self.selection();
+         if local.project.to_str() != Some(selected.project.as_str()) { return Ok(None); }
+         let tx = local.db.transaction_with_behavior(TransactionBehavior::Deferred)?;
+@@ -56,20 +74,21 @@ impl AcknowledgedSourceGeneration {
+         let entry = load_entry(&tx, &local.project, &selected.target, selected.root,
+             SourceHeaderRead::Active, local.limits, budget, json_bytes)?;
+         tx.commit()?;
+-        let bytes = entry.encode(json_bytes)?;
+-        Ok(self.is_current(local)?.then_some(bytes))
++        Ok(self.is_current(local)?.then_some(entry))
+     }
+ }
+
+ struct AuthoredEntry {
+-    display_source: SourceIdentity,
++    source: SourceIdentity,
+     tree: CstNode,
+     comments: Vec<TypedComment>,
+ }
+
+ impl AuthoredEntry {
+     fn encode(self, json_bytes: usize) -> Result<Vec<u8>> {
+-        let projected = wosy_compiler::publication_from_cst(&self.display_source, &self.tree, &self.comments, &[]);
++        let mut display = self.source;
++        display.path = display.path.replace('\\', "/");
++        let projected = wosy_compiler::publication_from_cst(&display, &self.tree, &self.comments, &[]);
+         let mut encoded = BoundedJson { bytes: Vec::new(), limit: json_bytes };
+         serde_json::to_writer_pretty(&mut encoded, &projected)?;
+         encoded.write_all(b"\n")?;
+@@ -97,14 +116,13 @@ fn load_entry(
+     }
+     let entry = entry.ok_or("persisted entry file is missing")?;
+     let path = entry.metadata.source.path.as_path().to_str().ok_or("source path is not UTF-8")?;
+-    // Only the legacy tool view uses display separators; the rooted
+-    // lookup above compares the actual typed package-relative path.
+-    let display_source = SourceIdentity::new(
+-        entry.metadata.source.project.clone(), config.entry.package, path.replace('\\', "/"), entry.metadata.revision.hex(),
++    // Preserve authored identity; only JSON presentation uses display separators.
++    let source = SourceIdentity::new(
++        entry.metadata.source.project.clone(), config.entry.package, path.to_owned(), entry.metadata.revision.hex(),
+     );
+     let (tree, comments) = read_authored_entry(&mut read, &mut budget, &entry,
+         &config.parser.categories, kind_encoding, json_bytes)?;
+-    Ok(AuthoredEntry { display_source, tree, comments })
++    Ok(AuthoredEntry { source, tree, comments })
+ }
+
+ fn read_authored_entry(
+@@ -187,3 +205,68 @@ impl Write for BoundedJson {
+
+     fn flush(&mut self) -> io::Result<()> { Ok(()) }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn typed_site_discovery_uses_only_the_current_authored_cst() {
++        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++        let scratch = std::env::temp_dir().join(format!("wosy-selected-typed-sites-{}-{nonce}", std::process::id()));
++        struct Cleanup(std::path::PathBuf);
++        impl Drop for Cleanup {
++            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
++        }
++        let _cleanup = Cleanup(scratch.clone());
++        std::fs::create_dir_all(scratch.join("src")).unwrap();
++        std::fs::write(scratch.join("wosy.toml"), r#"
++[package]
++name = "app"
++default_target = "app"
++[comments]
++categories = []
++[builders.local]
++command = ["not-run"]
++toolchain_identity = "fixture"
++[runners.local]
++command = ["not-run"]
++[targets.app]
++root = "src/main.w"
++[targets.app.artifacts.main]
++artifact = "Main"
++[targets.app.artifacts.main.profiles.dev]
++backend = "llvm"
++output = "wasm-wasip1"
++builder = "local"
++run_runner = "local"
++[targets.app.profiles.dev]
++main_artifact = "main"
++"#).unwrap();
++        let mut client = SqliteSourceState::open(&scratch, ClientSourceLimits { nodes: 100_000, encoded_bytes: 8 << 20 }).unwrap();
++        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
++        let store = rt.block_on(async { wosy_daemon::SourceStore::open(&scratch.join("daemon-store"), 1 << 20) }).unwrap();
++        let select = |name: &str, client: &mut SqliteSourceState| {
++            let text = format!("%%start\nu32 value = comptime {name} {{\n7\n}};\n%%end\n");
++            std::fs::write(scratch.join("src/main.w"), text).unwrap();
++            let stage = client.stage_local_proposal_with_authored_reader("app", &store).unwrap();
++            let pending = stage.pending.expect("first observation of exact root");
++            let replay = client.replay("app", super::super::ReplaySource::Pending).unwrap().unwrap();
++            rt.block_on(store.publish(stage.root, &replay.source.delta)).unwrap();
++            assert!(client.acknowledge("app", pending).unwrap());
++            client.capture_acknowledged_source("app").unwrap().unwrap()
++        };
++        let budget = || CstExpansionBudget::new(8 << 20, 100_000, 512, 1 << 20);
++        let old = select("first", &mut client);
++        let (source, tree) = old.selected_entry_cst(&mut client, budget()).unwrap().unwrap();
++        assert_eq!(source.path, "src/main.w");
++        let sites = |tree: CstNode| tree.descendants().filter_map(|node|
++            wosy_syntax::ComptimeCst::from_node(&node).map(|site| site.id.text().to_owned())
++        ).collect::<Vec<_>>();
++        assert_eq!(sites(tree), ["first"]);
++        let new = select("second", &mut client);
++        assert!(old.selected_entry_cst(&mut client, budget()).unwrap().is_none());
++        assert_eq!(sites(new.selected_entry_cst(&mut client, budget()).unwrap().unwrap().1), ["second"]);
++        rt.block_on(store.close()).unwrap();
++    }
++}
 diff --git a/crates/wosy-cli/src/source_state/diagnostic_report.rs b/crates/wosy-cli/src/source_state/diagnostic_report.rs
-index 07db628..0d22403 100644
+index 07db628..ede7410 100644
 --- a/crates/wosy-cli/src/source_state/diagnostic_report.rs
 +++ b/crates/wosy-cli/src/source_state/diagnostic_report.rs
 @@ -20,7 +20,7 @@ use wosy_protocol::{
@@ -10484,7 +10627,41 @@ index 07db628..0d22403 100644
          #[cfg(target_os = "linux")]
          profile: projection.profile,
          #[cfg(all(target_os = "linux", feature = "native-diagnostics"))]
-@@ -946,8 +975,9 @@ impl SqliteSourceState {
+@@ -861,7 +890,6 @@ impl SqliteSourceState {
+         &mut self, expected: &AcknowledgedSourceGeneration, target: &str, profile: &str, private_parent: &Path, output: &Path, budget: SelectedPairToolBudget,
+     ) -> Result<Option<SelectedPairOrdinaryInputs>> {
+         use crate::source_preparation::{prepare_wasip1_comptime_inputs, Wasip1ComptimeInputSelection};
+-        use wosy_project::{ProjectConfiguration, ContentRevision};
+         use wosy_syntax::ComptimeCst;
+         let deadline = budget.timeout.map(|value| diagnostic_deadline(value)).transpose()?;
+         let Ok(initial) = self.capture_live(target, profile, deadline, usize::MAX, true)? else {
+@@ -880,18 +908,15 @@ impl SqliteSourceState {
+         let Some(expected) = observed.source.iter().find(|observation| {
+             Path::new(&observation.source.project) == self.project && observation.source.path == entry
+         }) else { return Ok(None); };
+-        let current = std::fs::read(self.project.join(entry.as_path()))?;
+-        if ContentRevision(blake3::hash(&current).to_hex().to_string()) != expected.content_revision {
++        let budget_cst = CstExpansionBudget::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX);
++        let Some((authored, tree)) = source.selected_entry_cst(self, budget_cst)? else { return Ok(None); };
++        if authored.project != expected.source.project || authored.package != expected.source.package
++            || entry.as_path().to_str() != Some(authored.path.as_str())
++            || authored.revision != expected.content_revision.0
++        {
+             return Ok(None);
+         }
+-        let (_, manifest) = ProjectConfiguration::load_with_manifest(&self.project)?;
+-        let context = wosy_project::ProjectContext::from_manifest(&self.project, target, manifest.as_table())?;
+-        let parsed = wosy_syntax::parse_with_snapshot(SourceIdentity::new(
+-            expected.source.project.clone(), expected.source.package.clone(),
+-            entry.as_path().to_string_lossy().into_owned(), expected.content_revision.0.clone(),
+-        ), String::from_utf8(current)?, &context.comment_categories);
+-        if !parsed.result().is_valid() { return Ok(None); }
+-        let sites: Vec<_> = parsed.result().root.descendants().filter_map(|node| ComptimeCst::from_node(&node))
++        let sites: Vec<_> = tree.descendants().filter_map(|node| ComptimeCst::from_node(&node))
+             .map(|site| site.id.text().to_owned()).collect();
+         if sites.is_empty() { return Ok(None); }
+         let unique: std::collections::BTreeSet<_> = sites.iter().collect();
+@@ -946,8 +971,9 @@ impl SqliteSourceState {
          let started = Instant::now();
          let mut inputs = pending_builder_inputs(&observed.configuration, observed.configuration_identity,
              target, profile, artifact, config, observed.source, String::new(), output)?;
@@ -10496,7 +10673,7 @@ index 07db628..0d22403 100644
          let mut observations = completed.iter().map(|terminal| terminal.observation.clone());
          let mut observation = observations.next().expect("one or more distinct typed sites");
          if observations.any(|other| {
-@@ -966,18 +996,22 @@ impl SqliteSourceState {
+@@ -966,18 +992,22 @@ impl SqliteSourceState {
              return Ok(None);
          }
          observation.result_root = result_root.identity().0;
@@ -10527,7 +10704,7 @@ index 07db628..0d22403 100644
                  blake3::hash(runtime.as_bytes()).as_bytes(),
              )).ok()?;
              Some(hash.finalize())
-@@ -991,7 +1025,10 @@ impl SqliteSourceState {
+@@ -991,7 +1021,10 @@ impl SqliteSourceState {
                      return Ok(None);
                  }
                  let Some(prior) = previous.comptime.as_ref() else { return Ok(None); };
@@ -10539,7 +10716,7 @@ index 07db628..0d22403 100644
                      return Ok(None);
                  }
                  let Some(bytes) = selected.retained_compiler_partition(&key)? else { return Ok(None); };
-@@ -1240,6 +1277,125 @@ impl SqliteSourceState {
+@@ -1240,6 +1273,125 @@ impl SqliteSourceState {
              &selected.target, profile, artifact, config, observed.source, partition.to_owned(), output)?))
      }
 
@@ -10665,7 +10842,7 @@ index 07db628..0d22403 100644
      /// Reobserve exact ordinary inputs while the caller holds its artifact
      /// writer reservation. This does not exclude non-participating editors.
      pub fn revalidate_ordinary_build_inputs(
-@@ -1602,7 +1758,7 @@ main_artifact = "main"
+@@ -1602,7 +1754,7 @@ main_artifact = "main"
          fs::write(&inputs.manifest.executable, b"storage-only fixture bytes").unwrap();
          (AcknowledgedOrdinaryBuilderInputs {
              source: captured.source, project: observed.project, paths, inputs,
