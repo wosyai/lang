@@ -18580,7 +18580,7 @@ fn run_private_named_after_startup(
                     && origins.iter().any(|(target, ..)| project.modules.get(target.0)
                         .is_some_and(|callee| owner.reached_foreign_catalog(&callee.source)));
                 if foreign_catalog { break; }
-            } else if qualified_demand::same_package_product_edge(selected.function, selected.body, &origins, calls) {
+            } else if qualified_demand::same_package_product_edge((selected.function.0, selected.function.1), selected.body, &origins, calls) {
                 local_product = true;
             }
         }
