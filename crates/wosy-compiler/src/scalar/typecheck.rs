@@ -3671,7 +3671,12 @@ fn type_core_integer_arithmetic(
             &format!("core.{operation} requires one integer type argument"), span));
         return ScalarType::Error;
     };
-    if integer_width(&type_argument.ty).is_none() {
+    // A nominal parameter that is in the callable's value signature is
+    // still symbolic here. Its concrete arithmetic obligation is discharged
+    // when the complete specialization is materialized, before LLVM emission.
+    let symbolic = matches!(&type_argument.ty, ScalarType::Named { .. })
+        && scope.values().any(|scoped| scalar_type_equal(scoped, &type_argument.ty));
+    if integer_width(&type_argument.ty).is_none() && !symbolic {
         diagnostics.push(typing.diagnostic("B0003",
             &format!("core.{operation} requires an integer type"), type_argument.span));
         return ScalarType::Error;

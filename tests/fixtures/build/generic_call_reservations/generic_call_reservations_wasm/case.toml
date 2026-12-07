@@ -535,3 +535,24 @@ source = "../integer-mode-width-reject.w"
 command = ["wosy", "build", "app"]
 exit = 1
 stderr_contains = ["B0003", "arithmetic mode requires two operands of the same integer type"]
+
+[[steps]]
+source = "../core-integer-generic.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../core-integer-generic.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../core-integer-generic-non-integer.w"
+command = ["wosy", "build", "app"]
+exit = 1
+
+[[assert]]
+source = "../core-integer-generic-non-integer.w"
+command = ["wosy", "build", "app"]
+exit = 1
+stderr_contains = ["specialized core arithmetic requires a concrete integer type"]

@@ -2261,6 +2261,9 @@ fn emit_core_integer_arithmetic<'ctx, 'module>(
         Some(substitutions) => crate::scalar::substitute_type(&requested.ty, substitutions),
         None => requested.ty.clone(),
     };
+    if integer_width(&ty).is_none() {
+        return Err("specialized core arithmetic requires a concrete integer type".into());
+    }
     let [left, right] = arguments else {
         return Err("checked core integer operation lost its operands".to_owned());
     };
