@@ -89,6 +89,16 @@ pub(super) fn emit_expression<'ctx, 'module>(
     state: &mut EmitState<'ctx, 'module>,
     expression: &ScalarExpression,
 ) -> Result<EmitValue<'ctx>, String> {
+    let value = emit_expression_inner(context, state, expression)?;
+    super::checked_retirement::track_selected_release_expression(context, state, expression, &value)?;
+    Ok(value)
+}
+
+fn emit_expression_inner<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    expression: &ScalarExpression,
+) -> Result<EmitValue<'ctx>, String> {
     match expression {
         ScalarExpression::GeneratedArray { .. } => Err("unprepared generated fixed array".into()),
         ScalarExpression::AnonymousCallable { .. } => Err("unprepared inline callable".into()),
@@ -391,6 +401,18 @@ pub(super) fn emit_project_typed_expression<'ctx, 'module>(
 }
 
 pub(super) fn emit_project_expression<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    expression: &ScalarExpression,
+    module: &ScalarModule,
+    modules: &[&ScalarModule],
+) -> Result<EmitValue<'ctx>, String> {
+    let value = emit_project_expression_inner(context, state, expression, module, modules)?;
+    super::checked_retirement::track_selected_release_expression(context, state, expression, &value)?;
+    Ok(value)
+}
+
+fn emit_project_expression_inner<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     expression: &ScalarExpression,
@@ -1235,7 +1257,7 @@ fn emit_prepared_retirement_call<'ctx>(
     values: Vec<EmitValue<'ctx>>,
     mut flows: Vec<(usize, Vec<InvalidationCandidate>)>,
 ) -> Result<EmitValue<'ctx>, String> {
-    let mut operands = values.into_iter().map(|value| take_basic(value).map(BasicMetadataValueEnum::from))
+    let mut operands = values.iter().cloned().map(|value| take_basic(value).map(BasicMetadataValueEnum::from))
         .collect::<Result<Vec<_>, _>>()?;
     let function = *state.functions.get(target).ok_or("missing prepared checked-release callee")?;
     let count = operands.len();
@@ -1245,25 +1267,24 @@ fn emit_prepared_retirement_call<'ctx>(
         return Err("prepared checked-release callee changed its owner ABI".into());
     }
     flows.sort_by_key(|(formal, _)| *formal);
-    for (_, sites) in flows {
-        let Some(candidate) = sites.first() else { return Err("missing checked-release owner".into()); };
-        let binding = &candidate.place.binding;
-        if sites.iter().any(|other| &other.place.binding != binding) {
-            return Err("unsealed multi-owner checked-release transport".into());
+    for (formal, sites) in flows {
+        let distinct: BTreeSet<_> = sites.iter().map(|site| &site.place.binding).collect();
+        let owners: BTreeSet<_> = distinct.iter().map(|binding| {
+            let span = binding.declaration_span;
+            (span.start, span.end)
+        }).collect();
+        if distinct.len() != owners.len() {
+            return Err("ambiguous checked-release binding identity".into());
         }
-        let span = binding.declaration_span;
-        let incoming = state.checked_retirement.as_ref().and_then(|frame| {
-            frame.formal_slots.get(&(span.start, span.end)).and_then(|formal| frame.incoming.get(formal))
-        }).copied();
-        let selected = if let Some(incoming) = incoming { incoming } else {
-            let (owner, live_slot) = state.checked_retirement.as_ref()
-                .and_then(|frame| frame.local_slots.get(&(span.start, span.end))).copied()
-                .ok_or("prepared checked-release owner lost its lexical allocation slots")?;
-            let backing = state.builder.build_load(context.ptr_type(AddressSpace::default()), owner, "retire_backing")
-                .map_err(builder_error)?.into_pointer_value();
-            super::checked_retirement::PassedReleaseOwner { backing, live_slot }
+        let owner = match distinct.len() {
+            0 => return Err("missing checked-release owner".into()),
+            1 => super::checked_retirement::make_owner_sidecar(context, state.builder,
+                super::checked_retirement::original_release_owner(context, state, distinct.first().unwrap().declaration_span)?)?,
+            _ => super::checked_retirement::selected_owner_argument(
+                state, values.get(formal).ok_or("missing selected checked-release actual")?, &owners,
+            ).ok_or("unsealed multi-owner checked-release transport")?,
         };
-        operands.push(super::checked_retirement::make_owner_sidecar(context, state.builder, selected)?.into());
+        operands.push(owner.into());
     }
     let call = state.builder.build_call(function, &operands, "").map_err(builder_error)?;
     let Some(ScalarType::Callable { outputs, .. }) = state.signatures.get(target) else {
@@ -4085,7 +4106,10 @@ where
                 .build_phi(then_value.get_type(), "if")
                 .map_err(builder_error)?;
             phi.add_incoming(&[(&then_value, then_end), (&else_value, else_end)]);
-            Ok(EmitValue::Basic(phi.as_basic_value()))
+            let result = phi.as_basic_value();
+            super::checked_retirement::join_selected_release(context, state, result,
+                then_value, then_end, else_value, else_end)?;
+            Ok(EmitValue::Basic(result))
         }
         (
             EmitValue::Aggregate {

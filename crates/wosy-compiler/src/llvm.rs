@@ -2925,6 +2925,7 @@ fn store_binding_outputs<'ctx, 'module>(
     if store_widened_move(state, binding, &value)? {
         return Ok(());
     }
+    checked_retirement::remember_selected_release_binding(state, binding, &value);
     let receivers = binding_receivers(binding);
     for (position, (name, ty)) in receivers.iter().enumerate() {
         let value = extract_output(state, &value, position)?;
