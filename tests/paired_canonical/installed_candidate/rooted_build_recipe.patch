@@ -3285,7 +3285,7 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..1fbcf73
+index 0000000..ef07f04
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
 @@ -0,0 +1,821 @@
@@ -3677,7 +3677,7 @@ index 0000000..1fbcf73
 +            let frame = wosy_protocol::encode_session_frame(&Replay { source: staged.root, records }).unwrap();
 +            let owner = crate::retained_build_exchange::replay_complete_base(
 +                root, "app", crate::retained_build_exchange::SelectedBuildOwner {
-+                    source_root: staged.root, deadline_budget: std::time::Duration::from_secs(20), operation_sequence: 0,
++                    source_root: staged.root, deadline_budget: std::time::Duration::from_secs(20), operation_sequence: 0, artifact_byte_budget: None
 +                }, store, &mut server,
 +            );
 +            let client = async {
@@ -3712,7 +3712,7 @@ index 0000000..1fbcf73
 +                        completion = Some(tokio::spawn(async move {
 +                            crate::retained_build_exchange::select_ordinary_inputs(&project, "app", "dev",
 +                                crate::retained_build_exchange::SelectedBuildOwner {
-+                                    source_root: selection.root, deadline_budget: budget, operation_sequence: 1,
++                                    source_root: selection.root, deadline_budget: budget, operation_sequence: 1, artifact_byte_budget: None
 +                                }, wosy_daemon::BaseCstAdmissionLimits {
 +                                    records: 100_000, record_bytes: 16 << 20, graph_edges: 100_000,
 +                                    expanded_record_bytes: 16 << 20, cst_occurrences: 100_000,
@@ -5455,7 +5455,7 @@ index 9974f86..fb95888 100644
          root: &std::path::Path,
          project: &ProjectContext,
 diff --git a/crates/wosy-cli/src/main_flow_owner.rs b/crates/wosy-cli/src/main_flow_owner.rs
-index 17d97ab..891f54d 100644
+index 17d97ab..2f353b4 100644
 --- a/crates/wosy-cli/src/main_flow_owner.rs
 +++ b/crates/wosy-cli/src/main_flow_owner.rs
 @@ -1,36 +1,67 @@
@@ -5543,7 +5543,7 @@ index 17d97ab..891f54d 100644
              || !request.root.is_absolute()
              || request.root.canonicalize()? != request.root {
              return Err("invalid installed Check owner request".into());
-@@ -63,10 +95,123 @@ mod linux {
+@@ -63,10 +95,126 @@ mod linux {
          let actual=blake3::Hasher::new().update_reader(&provider)?.finalize();
          if actual!=hash{return Err("canonical evaluator differs from its declared image".into())}
          socket.set_read_timeout(None)?;
@@ -5576,6 +5576,9 @@ index 17d97ab..891f54d 100644
 +        storage: &wosy_daemon::SourceStorageWorker, graph: &wosy_daemon::SourceStore, mut stream: UnixStream,
 +    ) -> OwnerResult<()> {
 +        use wosy_daemon::BaseCstAdmissionLimits;
++        if matches!(operation, Operation::DeclaredArtifactInputs) != selected.artifact_byte_budget.is_some() {
++            return Err("artifact output budget does not match the selected Build operation".into());
++        }
 +        let limits = BaseCstAdmissionLimits {
 +            records: usize::MAX, record_bytes: usize::MAX, graph_edges: usize::MAX,
 +            expanded_record_bytes: usize::MAX, cst_occurrences: usize::MAX,
@@ -6127,10 +6130,10 @@ index 0000000..aae9728
 +}
 diff --git a/crates/wosy-cli/src/retained_build_exchange.rs b/crates/wosy-cli/src/retained_build_exchange.rs
 new file mode 100644
-index 0000000..455773f
+index 0000000..99d4d99
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_build_exchange.rs
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,208 @@
 +//! Drive the existing rooted Build protocols on the one daemon graph.
 +//! This transport never calls an external builder or publishes a client file.
 +use std::{path::Path, time::{Duration, Instant}};
@@ -6147,6 +6150,7 @@ index 0000000..455773f
 +    pub(super) source_root: NodeId,
 +    pub(super) deadline_budget: Duration,
 +    pub(super) operation_sequence: u64,
++    pub(super) artifact_byte_budget: Option<usize>,
 +}
 +
 +fn selected(root: &Path, target: &str, source_root: NodeId) -> Result<BuildSourceSelection> {
@@ -6240,6 +6244,8 @@ index 0000000..455773f
 +    use super::declared_artifact_delivery::{self as delivery, Header, Variant};
 +    use wosy_daemon::{RootedDeclaredArtifacts, RootedNamedArtifactProjection};
 +    if profile.is_empty() { return Err("artifact roster has no selected profile".into()); }
++    let max_bytes = activating.artifact_byte_budget
++        .ok_or("artifact roster is missing its declared output budget")?;
 +    let selection = selected(root, target, activating.source_root)?;
 +    let deadline = tokio::time::Instant::now().checked_add(activating.deadline_budget)
 +        .ok_or("artifact roster deadline overflow")?;
@@ -6247,7 +6253,7 @@ index 0000000..455773f
 +        let session = storage.open_build_diagnostics(selection, activating.deadline_budget).await?
 +            .ok_or("artifact roster cannot open the selected Build root")?;
 +        let RootedDeclaredArtifacts::Selected { root, profile, variants } =
-+            session.project_declared_root_artifacts(profile.into(), limits, usize::MAX).await?
++            session.project_declared_root_artifacts(profile.into(), limits, max_bytes).await?
 +            else { return Err("artifact roster has no selected profile in this root".into()); };
 +        let mut index = Vec::with_capacity(variants.len());
 +        let mut bodies = std::collections::BTreeMap::new();
@@ -6338,10 +6344,10 @@ index 0000000..455773f
 +}
 diff --git a/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
-index 0000000..bb1f0d5
+index 0000000..f89a22f
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_builder_client.rs
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,250 @@
 +use std::{fs::File, future::Future, path::PathBuf, time::Duration};
 +use tokio::io::{AsyncRead, AsyncWrite};
 +use wosy_cli::source_state::{
@@ -6397,7 +6403,7 @@ index 0000000..bb1f0d5
 +/// Activate a framed rooted Build operation after verifying the same
 +/// installed companion inode as Parse and Check, without a side process.
 +#[derive(Clone, Copy)]
-+pub(super) enum BuildCommand { PrepareDelta, Replay, Inputs, DeclaredInputs }
++pub(super) enum BuildCommand { PrepareDelta, Replay, Inputs, DeclaredInputs { max_bytes: usize } }
 +
 +pub(super) async fn activate(
 +    owner: File, selected: BuildSourceSelection, profile: &str, lifetime: Duration,
@@ -6410,6 +6416,8 @@ index 0000000..bb1f0d5
 +        source_root: wosy_protocol::NodeId,
 +        deadline_budget: Duration,
 +        operation_sequence: u64,
++        #[serde(skip_serializing_if = "Option::is_none")]
++        artifact_byte_budget: Option<usize>,
 +    }
 +    #[derive(Serialize)]
 +    struct Begin<'a> {
@@ -6432,12 +6440,18 @@ index 0000000..bb1f0d5
 +            BuildCommand::PrepareDelta => "prepare_build_delta",
 +            BuildCommand::Replay => "replay_build_source",
 +            BuildCommand::Inputs => "ordinary_builder_inputs",
-+            BuildCommand::DeclaredInputs => "declared_artifact_inputs",
++            BuildCommand::DeclaredInputs { .. } => "declared_artifact_inputs",
 +        },
 +        version: 9, root: &selected.project, target: Some(&selected.target), profile,
 +        demand: super::CheckDemand { main_flow_only: false, limit: None, dependencies: false },
 +        provider_blake3,
-+        selected_build: Activation { source_root: selected.root, deadline_budget: lifetime, operation_sequence },
++        selected_build: Activation {
++            source_root: selected.root, deadline_budget: lifetime, operation_sequence,
++            artifact_byte_budget: match mode {
++                BuildCommand::DeclaredInputs { max_bytes } => Some(max_bytes),
++                _ => None,
++            },
++        },
 +    })?;
 +    channel.write_all(b"\n")?;
 +    channel.flush()?;
@@ -6580,7 +6594,7 @@ index 0000000..bb1f0d5
 +) -> Result<std::collections::BTreeMap<String, super::declared_artifact_delivery::ArtifactInput>> {
 +    tokio::time::timeout(lifetime, async {
 +        let root = selected.root;
-+        let mut stream = activate(owner, selected, profile, lifetime, sequence, BuildCommand::DeclaredInputs).await?;
++        let mut stream = activate(owner, selected, profile, lifetime, sequence, BuildCommand::DeclaredInputs { max_bytes }).await?;
 +        super::declared_artifact_delivery::read(&mut stream, root, profile, sequence, max_bytes).await
 +    }).await?
 +}
