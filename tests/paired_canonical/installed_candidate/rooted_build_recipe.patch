@@ -3095,7 +3095,7 @@ index 0000000..5b66da3
 +}
 diff --git a/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
 new file mode 100644
-index 0000000..486f2be
+index 0000000..44a9415
 --- /dev/null
 +++ b/crates/wosy-cli/src/declared_artifact_delivery.rs
 @@ -0,0 +1,139 @@
@@ -3235,7 +3235,7 @@ index 0000000..486f2be
 +        assert!(read(&mut trailing.as_slice(), root, "dev", 7, total).await.is_err());
 +        let duplicate = Header { variants: vec![("main".into(), variant()), ("main".into(), variant())], ..header };
 +        let duplicate = encode_session_frame(&duplicate).unwrap();
-+        assert!(read(&mut duplicate.as_slice(), root, "dev", 7, total).await.is_err());
++        assert!(read(&mut &duplicate[..], root, "dev", 7, total).await.is_err());
 +    }
 +}
 diff --git a/crates/wosy-cli/src/embedded_check/INSTALLATION_CONTRACT.md b/crates/wosy-cli/src/embedded_check/INSTALLATION_CONTRACT.md
@@ -3285,10 +3285,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..2ea9539
+index 0000000..1fbcf73
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,822 @@
+@@ -0,0 +1,821 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -3304,8 +3304,7 @@ index 0000000..2ea9539
 +#[path = "retained_builder_client.rs"]
 +pub(crate) mod retained_builder_client;
 +#[cfg(all(target_os = "linux", feature = "installed-cache-fixture"))]
-+#[path = "declared_artifact_delivery.rs"]
-+mod declared_artifact_delivery;
++use super::declared_artifact_delivery;
 +
 +
 +// The bound companion is the single installed release selection. There is
@@ -4334,7 +4333,7 @@ index 0000000..6ea7244
 +    }
 +}
 diff --git a/crates/wosy-cli/src/main.rs b/crates/wosy-cli/src/main.rs
-index 9974f86..799d930 100644
+index 9974f86..fb95888 100644
 --- a/crates/wosy-cli/src/main.rs
 +++ b/crates/wosy-cli/src/main.rs
 @@ -14,8 +14,6 @@ use std::io::{BufWriter, Write};
@@ -4804,7 +4803,7 @@ index 9974f86..799d930 100644
  }
 
  fn source_observation_path(observation: &SourceObservation) -> std::path::PathBuf {
-@@ -521,13 +580,32 @@ fn observe_open_source(file: fs::File, path: &std::path::Path) -> Result<Content
+@@ -521,13 +580,34 @@ fn observe_open_source(file: fs::File, path: &std::path::Path) -> Result<Content
  }
 
  mod canonical_loader;
@@ -4832,12 +4831,14 @@ index 9974f86..799d930 100644
 +mod daemon_authored_exchange;
 +#[cfg(all(test, target_os = "linux", feature = "installed-cache-fixture"))]
 +mod retained_build_exchange;
++#[cfg(all(target_os = "linux", feature = "installed-cache-fixture"))]
++mod declared_artifact_delivery;
 +#[cfg(all(feature = "internal-checker", target_os = "linux"))]
 +mod authored_cst_wire;
  #[cfg(feature = "internal-checker")]
  use configured_check::{InternalCheckEffect, InternalCheckStatus, OrderedCheckEffects};
 
-@@ -859,6 +937,29 @@ fn compile_project_with_persistence(
+@@ -859,6 +939,29 @@ fn compile_project_with_persistence(
      target_layout: ScalarTargetLayout,
      persist: Option<canonical_loader::PersistCst>,
      root_exports: Option<&BTreeMap<String, String>>,
@@ -4867,7 +4868,7 @@ index 9974f86..799d930 100644
  ) -> Result<(LlvmPartition, Vec<SourceObservation>), String> {
      let CanonicalProjectInputs {
          declarations,
-@@ -866,7 +967,11 @@ fn compile_project_with_persistence(
+@@ -866,7 +969,11 @@ fn compile_project_with_persistence(
          graph,
          texts,
          ..
@@ -4880,7 +4881,7 @@ index 9974f86..799d930 100644
          .map_err(|failure| failure.report("build"))?;
      #[cfg(test)]
      routing_observations::record(|counts| counts.preparations += 1);
-@@ -941,75 +1046,7 @@ fn persist_fresh_cst(
+@@ -941,75 +1048,7 @@ fn persist_fresh_cst(
      root: &std::path::Path,
      fresh: &wosy_syntax::FreshParseResult,
  ) -> Result<(), String> {
@@ -4957,7 +4958,7 @@ index 9974f86..799d930 100644
  }
 
  #[cfg(test)]
-@@ -1186,11 +1223,21 @@ fn check_and_publish(
+@@ -1186,11 +1225,21 @@ fn check_and_publish(
      scope: ScalarCheckerScope, dependencies: bool, limit: Option<std::num::NonZeroUsize>,
      load: impl FnOnce(&std::path::Path) -> Result<Vec<configured_check::ConfiguredCheckReceipt>, configured_check::ConfiguredCheckLoadError>,
  ) -> Result<u8, String> {
@@ -4982,7 +4983,7 @@ index 9974f86..799d930 100644
              LoadError::Canonical(failure) | LoadError::Dormant(failure) => failure.report_check(limit),
              LoadError::Root => "check: invalid project root".to_owned(),
              LoadError::Manifest(error) => format!("check: invalid manifest: {error}"),
-@@ -1200,11 +1247,7 @@ fn check_and_publish(
+@@ -1200,11 +1249,7 @@ fn check_and_publish(
              LoadError::Dependency(error) => format!("check: {error}"),
              LoadError::PackageSourceRoot(error) => format!("check: {error}"),
              LoadError::DormantPath => "check: invalid declared source path".to_owned(),
@@ -4995,7 +4996,7 @@ index 9974f86..799d930 100644
  }
 
  #[cfg(all(test, feature = "internal-checker"))]
-@@ -1217,31 +1260,7 @@ fn publish_configured_check_receipts(
+@@ -1217,31 +1262,7 @@ fn publish_configured_check_receipts(
  }
 
  #[cfg(feature = "internal-checker")]
@@ -5028,7 +5029,7 @@ index 9974f86..799d930 100644
 
  #[cfg(feature = "internal-checker")]
  fn publish_configured_check_receipts_with_limit(
-@@ -1307,378 +1326,6 @@ fn publish_configured_check_receipts_with_limit(
+@@ -1307,378 +1328,6 @@ fn publish_configured_check_receipts_with_limit(
      Ok(if authored_status != 0 { authored_status } else { u8::from(has_failure) })
  }
 
@@ -5407,7 +5408,7 @@ index 9974f86..799d930 100644
 
  fn invoke_direct_with_arguments(
      root: &std::path::Path,
-@@ -1796,6 +1443,11 @@ mod routing_observations {
+@@ -1796,6 +1445,11 @@ mod routing_observations {
  mod tests {
      use super::*;
 
@@ -5419,7 +5420,7 @@ index 9974f86..799d930 100644
      fn snapshot_test_path(name: &str) -> std::path::PathBuf {
          let current_thread = std::thread::current();
          let thread_name = current_thread.name().expect("named test thread");
-@@ -1889,6 +1541,33 @@ mod tests {
+@@ -1889,6 +1543,33 @@ mod tests {
          (project, configuration)
      }
 
