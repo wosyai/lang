@@ -2850,6 +2850,39 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     }
                     (!shared_reads.is_empty()).then_some(shared_reads)
                 })();
+                // This certificate has exactly one checked result, in slot zero.
+                // Projections of the scalar results never inherit its loan.
+                let mixed_return_alias = (|| {
+                    if calls.declared_unsafe_calls.contains(&ordinal.0) { return None; }
+                    let CfgPointKind::Call { target, argument_points, output: 0, .. } = &call else { return None; };
+                    let effect = shared_scalar_read_effect(&self.source, calls, ordinal, target,
+                        self.shared_scalar_read_effects)?;
+                    if !effect.returns_formal || !effect.joined_only { return None; }
+                    let signature = signature?;
+                    let [first, rest @ ..] = &signature.outputs.outputs[..] else { return None; };
+                    if rest.is_empty() || !rest.iter().all(|out| aggregate::ordinary_value(&out.ty))
+                        || signature.parameters.get(effect.parameter) != Some(&first.ty)
+                        || signature.parameters.len() != argument_points.len()
+                    { return None; }
+                    for (slot, (&point, ty)) in argument_points.iter().zip(&signature.parameters).enumerate() {
+                        let occurrence = self.expression_ordinal(parent, OccurrenceEdge::CallArgument(slot));
+                        let actual = self.cfg.points.get(point.0)?;
+                        let CfgPointKind::Read { binding } = &actual.kind else { return None; };
+                        if actual.scope != scope || argument_entries.get(slot) != Some(&point)
+                            || calls.structure.checked_types.expressions.get(&occurrence) != Some(ty)
+                            || !matches!(calls.prepared_plain_name(occurrence),
+                                Some(PlainNameIdentity::Lexical(resolved)) if resolved == binding)
+                            || !(if slot == effect.parameter { shared_scalar_formal_type(ty) }
+                                else { aggregate::ordinary_value(ty) })
+                        { return None; }
+                        match (argument_points.get(slot + 1), actual.successors.as_slice()) {
+                            (Some(next), [successor]) if next == successor => {},
+                            (None, []) => {},
+                            _ => return None,
+                        }
+                    }
+                    argument_points.get(effect.parameter).copied()
+                })();
                 let read_effect_argument = if !calls.declared_unsafe_calls.contains(&ordinal.0)
                 {
                     (|| {
@@ -3019,6 +3052,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     }
                 }
                 if self.joined_local_reborrow {
+                    if let Some(argument) = mixed_return_alias {
+                        self.proof_points.joined_shared_return_calls.push((id, argument));
+                    }
                     if let Some(arguments) = paired_read_effect {
                         self.proof_points.shared_scalar_read_calls.extend(arguments.into_iter().map(|argument| (id, argument)));
                     }
@@ -12097,7 +12133,7 @@ fn joined_root_reborrow_binding<'a>(
     descendant_sites: &[CfgPointId],
     read_calls: &HashMap<CfgPointId, CfgPointId>,
     write_moves: &[(CfgPointId, CfgPointId, CfgPointId)],
-    return_calls: &[(CfgPointId, CfgPointId)],
+    return_calls: &HashMap<CfgPointId, CfgPointId>,
     checked_releases: &HashMap<&ReferenceBindingId, Vec<CfgPointId>>,
     scope_exits: Option<&'a HashMap<CfgPointId, super::control::ScopeExitBindings>>,
     scalar_stores: &[CfgPointId],
@@ -12266,19 +12302,34 @@ fn joined_root_reborrow_binding<'a>(
                     holders.insert(alias, birth);
                     continue;
                 }
-                if !writable && return_calls.binary_search(&(deref.id, rest.id)).is_ok() {
-                    let CfgPointKind::Call { output: 0, argument_points, .. } = &deref.kind else { return None };
-                    let [bind] = deref.successors.as_slice() else { return None };
+                if let Some(&call) = (!writable).then(|| return_calls.get(&rest.id)).flatten()
+                {
+                    let call = points.get(call.0)?;
+                    let CfgPointKind::Call { output: 0, argument_points, .. } = &call.kind else { return None };
+                    let tail = argument_points.iter().position(|argument| *argument == rest.id)
+                        .and_then(|position| argument_points.get(position + 1..))?;
+                    // Every suffix point was certified by the typed exact call
+                    // proof as a plain lexical scalar read. Check this is
+                    // exactly the CFG chain traversed here.
+                    let mut successor = deref.id;
+                    for &argument in tail {
+                        if successor != argument { return None; }
+                        let slot = points.get(argument.0)?;
+                        let [next] = slot.successors.as_slice() else { return None };
+                        if !matches!(slot.kind, CfgPointKind::Read { .. }) || slot.scope != rest.scope { return None; }
+                        successor = *next;
+                    }
+                    if successor != call.id { return None; }
+                    let [bind] = call.successors.as_slice() else { return None };
                     let bound = points.get(bind.0)?;
                     let CfgPointKind::Bind { binding: alias } = &bound.kind else { return None };
-                    if argument_points.as_slice() != [rest.id] || bound.scope != deref.scope
+                    if bound.scope != call.scope || call.scope != rest.scope
                         || !contains_loan_site(alias, bound) || alias == binding || holders.contains_key(alias)
-                        || initializers.binary_search(&(*bind, deref.id)).is_err()
-
+                        || initializers.binary_search(&(*bind, call.id)).is_err()
                     {
                         return None;
                     }
-                    returned_aliases.insert(deref.id, (holder, rest.id));
+                    returned_aliases.insert(call.id, (holder, rest.id));
                     holders.insert(alias, birth);
                     continue;
                 }
@@ -13590,6 +13641,8 @@ fn transfer_reference_facts(
     let joined_carrier_releases = joined_releases_by_carrier(original_points, cfg.joined_checked_releases);
     let joined_call_reads = cfg.shared_scalar_read_calls.iter()
         .map(|&(call, read)| (read, call)).collect::<HashMap<_, _>>();
+    let joined_return_calls = cfg.joined_shared_return_calls.iter()
+        .map(|&(call, argument)| (argument, call)).collect::<HashMap<_, _>>();
     let mut forward_single_observation = None;
     let ordinary_forward = strictly_forward && pending.is_none() && descriptor.is_none();
     let mut errors = Vec::new();
@@ -13796,7 +13849,7 @@ fn transfer_reference_facts(
             joined_carrier_releases.as_ref().and_then(|releases| joined_root_reborrow_binding(
                 original_points, initial_point, cfg.checked_binding_initializers, cfg.checked_pointee_reads,
                 cfg.joined_shared_aliases, cfg.joined_reborrow_descendants, &joined_call_reads,
-                cfg.exclusive_scalar_write_moves, cfg.joined_shared_return_calls, releases, cfg.scope_exit_bindings,
+                cfg.exclusive_scalar_write_moves, &joined_return_calls, releases, cfg.scope_exit_bindings,
                 cfg.checked_named_scalar_stores, &grouped_installs, cfg.raw_address_exposures,
             ))
         } else {
@@ -16486,7 +16539,6 @@ impl SharedScalarReadEffect {
         {
             return None;
         }
-        let [result] = calls.boundary.results.as_slice() else { return None };
         let structure = &calls.structure;
         let lexical_name = |occurrence, block_span, span| {
             matches!(calls.prepared_plain_name(occurrence), Some(PlainNameIdentity::Lexical(binding))
@@ -16495,6 +16547,37 @@ impl SharedScalarReadEffect {
                     && binding.kind == ReferenceBindingKind::Declared)
         };
         let formal_name = |occurrence, span| lexical_name(occurrence, function.body.span, span);
+        let [result] = calls.boundary.results.as_slice() else {
+            let [reference, rest @ ..] = calls.boundary.results.as_slice() else { return None };
+            if rest.is_empty() || !shared_scalar_formal_type(&reference.ty)
+                || !rest.iter().all(|result| aggregate::ordinary_value(&result.ty))
+                || !calls.call_occurrences.is_empty()
+                || !structure.module_storage_uses.is_empty()
+                || function.body.items.len() != 1 + rest.len()
+            { return None; }
+            let parameters = &calls.boundary.parameters;
+            let parameter = parameters.iter().find(|param| shared_scalar_formal_type(&param.ty))?;
+            if parameter.ty != reference.ty || parameters.iter().any(|other|
+                other.ordinal != parameter.ordinal && !aggregate::ordinary_value(&other.ty))
+            { return None; }
+            for (position, result) in calls.boundary.results.iter().enumerate() {
+                let ScalarBlockItem::Expression(ScalarExpression::Name { .. }) =
+                    &function.body.items[position] else { return None };
+                let OccurrenceNode::Expression(output) = *structure.edges.get(&(
+                    OccurrenceParent::Block(structure.root), OccurrenceEdge::FinalOutput {
+                        item: position, output: result.ordinal,
+                    },
+                ))? else { return None };
+                if structure.checked_types.expressions.get(&output) != Some(&result.ty)
+                    || !(if position == 0 { formal_name(output, parameter.span) }
+                        else { parameters.iter().any(|param| param.ordinal != parameter.ordinal
+                            && param.ty == result.ty && formal_name(output, param.span)) })
+                { return None; }
+            }
+            return Some(Self { parameter: parameter.ordinal, descriptor: false, joined_only: true,
+                bool_prefix: false, returns_formal: true, staged_local_forward: false,
+                complete_shared_inputs: false });
+        };
         // A scalar temporary may be overwritten within the reader without
         // touching the borrowed owner. Resolve the write from the same typed
         // occurrence graph, never from the spelling of the local.

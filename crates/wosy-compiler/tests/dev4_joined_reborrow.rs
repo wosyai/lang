@@ -2099,3 +2099,59 @@ if (inspect(true) != 5 || inspect(false) != 10) { core.system_panic(); };
     assert_ne!(program, effectful);
     check(&effectful, Expected::Declined);
 }
+
+#[test]
+fn joined_reference_result_keeps_its_loan_through_an_independent_scalar_result() {
+    let program = r#"%%start
+(*u8, bool)(*u8, bool) pass = fn(view, flag) { view, flag };
+u8(bool) inspect = fn(choose) {
+    u8 first = 7;
+    u8 second = 9;
+    *!u8 parent = null;
+    if (choose) { parent = &!first; } else { parent = &!second; };
+    *u8 child = &(*parent);
+    *u8 echoed, bool flag = pass(child, choose);
+    u8 value = if (flag) { *echoed } else { *echoed + 1 };
+    first = 3;
+    if (first == 3) { value } else { 0 }
+};
+if (inspect(true) != 7 || inspect(false) != 10) { core.system_panic(); };
+%%end"#;
+    check_case(program, Expected::Valid, Some("WOSY_JOINED_MIXED_RETURN_IR_DIR"));
+    let live = program.replace(
+        "    u8 value = if (flag) { *echoed } else { *echoed + 1 };\n    first = 3;",
+        "    first = 3;\n    u8 value = if (flag) { *echoed } else { *echoed + 1 };",
+    );
+    assert_ne!(live, program);
+    check(&live, Expected::LiveConflict);
+
+    let reversed = program.replace(
+        "(*u8, bool)(*u8, bool) pass = fn(view, flag)",
+        "(*u8, bool)(bool, *u8) pass = fn(flag, view)",
+    ).replace("pass(child, choose)", "pass(choose, child)");
+    check(&reversed, Expected::Valid);
+}
+
+#[test]
+fn direct_shared_mixed_return_has_an_independent_scalar_control() {
+    let program = r#"%%start
+(*u8, bool)(*u8, bool) pass = fn(view, flag) { view, flag };
+u8(bool) inspect = fn(choose) {
+    u8 first = 7;
+    u8 second = 9;
+    *u8 child = if (choose) { &first } else { &second };
+    *u8 echoed, bool flag = pass(child, choose);
+    u8 value = if (flag) { *echoed } else { *echoed + 1 };
+    first = 22;
+    if (first == 22) { value } else { 0 }
+};
+if (inspect(true) != 7 || inspect(false) != 10) { core.system_panic(); };
+%%end"#;
+    check(program, Expected::Valid);
+    let live = program.replace(
+        "    u8 value = if (flag) { *echoed } else { *echoed + 1 };\n    first = 22;",
+        "    first = 22;\n    u8 value = if (flag) { *echoed } else { *echoed + 1 };",
+    );
+    assert_ne!(live, program);
+    check(&live, Expected::Declined);
+}
