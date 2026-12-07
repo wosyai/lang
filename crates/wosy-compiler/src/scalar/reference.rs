@@ -1369,6 +1369,16 @@ impl<'a> ReferenceFlowBuilder<'a> {
         }
         let mut captured = Vec::with_capacity(destinations.len());
         for ((target, saved), &checked) in assignment.targets.iter().zip(&destinations).zip(&checked_outputs) {
+            if checked {
+                if let ReferenceAssignmentDestination::Resolved(place) = saved {
+                    if place.projections.is_empty() {
+                        captured.push(self.point_with_origins(CfgPointKind::Read {
+                            binding: place.binding.clone(),
+                        }, target.target_span, scope, None));
+                        continue;
+                    }
+                }
+            }
             let (pointer_point, candidates) = match saved {
                 ReferenceAssignmentDestination::Resolved(place) => (None, vec![place.clone()]),
                 ReferenceAssignmentDestination::Through(point) => (Some(*point), Vec::new()),
