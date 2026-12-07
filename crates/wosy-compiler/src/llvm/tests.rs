@@ -10358,8 +10358,8 @@ u8(Choice) record = fn(tag) {
     match (tag) { one { changed = 1; 4, 1 } two { changed = 2; 9, 2 } };
     changed
 };
-(u8,u8)(Choice) second_position = fn(choice) {
-    3, match (choice) { one { 4, 1 } two { 9, 2 } }
+(u8,u8)(Choice) second_position = fn(case_input) {
+    3, match (case_input) { one { 4, 1 } two { 9, 2 } }
 };
 Choice active_case = Choice::two;
 u8 a, u8 b = second_position(active_case);
