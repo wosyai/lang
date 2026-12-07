@@ -11785,6 +11785,13 @@ fn joined_reborrow_calls_are_supported(
         if calls.declared_unsafe_calls.contains(&call.ordinal.0) {
             return false;
         }
+        if *target == ResolvedCallTarget::Core(CoreOperationId::SystemPanic) {
+            // The resolved zero-argument terminal operation cannot observe
+            // or escape any loan. Its presence on another edge does not
+            // replace the ordinary liveness checks on the surviving path.
+            return calls.checked_call_signatures.get(&call.ordinal).is_some_and(|signature|
+                signature.parameters.is_empty() && signature.outputs.outputs.is_empty());
+        }
         if calls.exclusive_scalar_writers.contains(&call.ordinal)
             || shared_scalar_read_effect(source, calls, call.ordinal, target, effects).is_some() {
             return true;
