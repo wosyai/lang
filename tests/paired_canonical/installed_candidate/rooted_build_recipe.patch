@@ -105,6 +105,33 @@ index 1fc5539..32bf780 100644
  use configured_check::{
      check_target, CheckPublicationError, ConfiguredCheckLoadError, InternalCheckStatus,
      PlannedCheckEffect, PlannedCheckPublication,
+diff --git a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
+index 8d3e53e..2485c54 100644
+--- a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
++++ b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
+@@ -151,6 +151,22 @@ impl VerifiedCompilerPartition {
+         Self { source, profile: profile.to_owned(), digest, key, retained: None }
+     }
+
++    /// Obtain LLVM-only authority from a fully verified declared delivery.
++    /// This does not publish or identify any executed tool output.
++    pub fn from_declared_roster(
++        roster: &crate::declared_artifact_delivery::VerifiedDeclaredArtifacts,
++        source: &AcknowledgedSourceGeneration, profile: &str, name: &str,
++    ) -> Result<Self, String> {
++        if roster.root() != source.selection().root || roster.profile() != profile {
++            return Err("declared compiler partition differs from its live source selection".into());
++        }
++        let input = roster.variants().get(name).ok_or("declared compiler partition is absent")?;
++        Ok(Self::issued(source.clone(), profile, blake3::Hash::from(input.variant.llvm_digest.0)
++            .to_hex().to_string(), None))
++    }
++
++    pub fn digest(&self) -> &str { &self.digest }
++
+     pub fn from_comparison(
+         comparison: crate::local_build_daemon::ComparedOrdinaryLlvm, cut: Option<&OrdinaryCompilerCut>,
+     ) -> Self {
 diff --git a/crates/wosy-cli/src/artifact_reuse/objects.rs b/crates/wosy-cli/src/artifact_reuse/objects.rs
 new file mode 100644
 index 0000000..e04b115
@@ -3095,10 +3122,10 @@ index 0000000..5b66da3
 +}
 diff --git a/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
 new file mode 100644
-index 0000000..5d899a2
+index 0000000..dcb1c69
 --- /dev/null
 +++ b/crates/wosy-cli/src/declared_artifact_delivery.rs
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,222 @@
 +//! The daemon's entire selected roster. An artifact index is not a binary
 +//! cache receipt: execution needs an independently verified variant result.
 +use std::{collections::BTreeMap, io};
@@ -3110,39 +3137,54 @@ index 0000000..5d899a2
 +
 +#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 +#[serde(deny_unknown_fields)]
-+pub(super) struct Variant {
-+    pub(super) artifact: String,
-+    pub(super) output: String,
-+    pub(super) package_sources: NodeId,
-+    pub(super) dependency_routes: NodeId,
-+    pub(super) locked_inputs_and_patches: NodeId,
-+    pub(super) selected_codegen: NodeId,
-+    pub(super) compiler_image: NodeId,
-+    pub(super) llvm_digest: NodeId,
-+    pub(super) llvm_length: usize,
++pub struct Variant {
++    pub artifact: String,
++    pub output: String,
++    pub package_sources: NodeId,
++    pub dependency_routes: NodeId,
++    pub locked_inputs_and_patches: NodeId,
++    pub selected_codegen: NodeId,
++    pub compiler_image: NodeId,
++    pub llvm_digest: NodeId,
++    pub llvm_length: usize,
 +}
 +
 +#[derive(Debug, Serialize, Deserialize)]
 +#[serde(deny_unknown_fields)]
-+pub(super) struct Header {
-+    pub(super) root: NodeId,
-+    pub(super) profile: String,
-+    pub(super) sequence: u64,
++pub struct Header {
++    pub root: NodeId,
++    pub profile: String,
++    pub sequence: u64,
 +    // Vec intentionally rejects repeated keys after decoding; JSON maps
 +    // may otherwise keep only the last occurrence of a duplicate key.
-+    pub(super) variants: Vec<(String, Variant)>,
++    pub variants: Vec<(String, Variant)>,
 +}
 +
 +#[derive(Debug, Eq, PartialEq)]
-+pub(super) struct ArtifactInput {
-+    pub(super) variant: Variant,
-+    pub(super) llvm: Vec<u8>,
++pub struct ArtifactInput {
++    pub variant: Variant,
++    pub llvm: Vec<u8>,
++}
++
++/// A complete frame and payload bound to an expected compiler image and
++/// selected operation. Only the receiving protocol creates this witness;
++/// independently revalidate the exact local selection before using it.
++pub struct VerifiedDeclaredArtifacts {
++    root: NodeId,
++    profile: String,
++    variants: BTreeMap<String, ArtifactInput>,
++}
++
++impl VerifiedDeclaredArtifacts {
++    pub fn root(&self) -> NodeId { self.root }
++    pub fn profile(&self) -> &str { &self.profile }
++    pub fn variants(&self) -> &BTreeMap<String, ArtifactInput> { &self.variants }
 +}
 +
 +/// Validate completeness against the authoritative manifest loaded for this
 +/// command, not the response's own self-declared keys. A missing or extra
 +/// variant makes the entire delivery unusable.
-+pub(super) fn check_selected_variants(
++pub fn check_selected_variants(
 +    received: &BTreeMap<String, ArtifactInput>,
 +    target: &wosy_project::TargetConfig,
 +    profile: &str,
@@ -3164,7 +3206,7 @@ index 0000000..5d899a2
 +    Ok(())
 +}
 +
-+pub(super) async fn send(
++pub async fn send(
 +    wire: &mut (impl AsyncWrite + Unpin),
 +    header: &Header,
 +    body: BTreeMap<String, Vec<u8>>,
@@ -3187,14 +3229,14 @@ index 0000000..5d899a2
 +    Ok(())
 +}
 +
-+pub(super) async fn read(
++pub async fn read(
 +    wire: &mut (impl AsyncRead + Unpin),
 +    root: NodeId,
 +    profile: &str,
 +    sequence: u64,
 +    expected_image: NodeId,
 +    max_bytes: usize,
-+) -> Result<BTreeMap<String, ArtifactInput>> {
++) -> Result<VerifiedDeclaredArtifacts> {
 +    let Some(header) = SessionFrameReader::default().read::<_, Header>(wire).await? else {
 +        return Err("artifact roster has no selected header".into());
 +    };
@@ -3227,7 +3269,7 @@ index 0000000..5d899a2
 +    if wire.read_u8().await.err().is_none_or(|e| e.kind() != io::ErrorKind::UnexpectedEof) {
 +        return Err("artifact roster did not terminate at the selected payload".into());
 +    }
-+    Ok(accepted)
++    Ok(VerifiedDeclaredArtifacts { root, profile: profile.to_owned(), variants: accepted })
 +}
 +
 +#[cfg(test)]
@@ -3290,7 +3332,7 @@ index 0000000..5d899a2
 +        ])).await.unwrap();
 +        let total = payload.len() * 2;
 +        let result = read(&mut &bytes[..], root, "dev", 7, root, total).await.unwrap();
-+        assert_eq!(result["view"].llvm, payload);
++        assert_eq!(result.variants()["view"].llvm, payload);
 +        assert!(read(&mut &bytes[..], root, "dev", 7, root, total - 1).await.is_err());
 +        assert!(read(&mut &bytes[..], root, "dev", 6, root, total).await.is_err());
 +        assert!(read(&mut &bytes[..], root, "dev", 7, NodeId([18; 32]), total).await.is_err());
@@ -3353,10 +3395,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..a64da90
+index 0000000..45ea32c
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,960 @@
+@@ -0,0 +1,965 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -3802,7 +3844,7 @@ index 0000000..a64da90
 +    fn named_artifacts(
 +        root: &Path, selection: wosy_protocol::NodeId, budget: usize,
 +        worker: &Arc<SourceStorageWorker>,
-+    ) -> Result<std::collections::BTreeMap<String, super::declared_artifact_delivery::ArtifactInput>,
++    ) -> Result<super::declared_artifact_delivery::VerifiedDeclaredArtifacts,
 +        Box<dyn std::error::Error + Send + Sync>> {
 +        use wosy_daemon::BaseCstAdmissionLimits;
 +        let runtime = tokio::runtime::Handle::current();
@@ -3826,7 +3868,7 @@ index 0000000..a64da90
 +            owner?;
 +            let received = received?;
 +            let (config, _) = wosy_project::ProjectConfiguration::load_with_manifest(root)?;
-+            super::declared_artifact_delivery::check_selected_variants(&received, &config.targets["app"], "dev")?;
++            super::declared_artifact_delivery::check_selected_variants(received.variants(), &config.targets["app"], "dev")?;
 +            Ok(received)
 +        })
 +    }
@@ -4185,11 +4227,11 @@ index 0000000..a64da90
 +            assert_eq!(cold.0, selected.root);
 +            assert!(!cold.3, "a cold graph must derive its partition");
 +            let cold_named = named_artifacts(&root, selected.root, 16 << 20, &worker).unwrap();
-+            assert_eq!(cold_named.len(), 2);
-+            assert!(!cold_named["main"].llvm.is_empty());
-+            assert!(!cold_named["secondary"].llvm.is_empty());
-+            assert_ne!(cold_named["main"].variant.selected_codegen,
-+                cold_named["secondary"].variant.selected_codegen);
++            assert_eq!(cold_named.variants().len(), 2);
++            assert!(!cold_named.variants()["main"].llvm.is_empty());
++            assert!(!cold_named.variants()["secondary"].llvm.is_empty());
++            assert_ne!(cold_named.variants()["main"].variant.selected_codegen,
++                cold_named.variants()["secondary"].variant.selected_codegen);
 +            assert!(named_artifacts(&root, selected.root, 0, &worker).is_err());
 +            assert_eq!(read(&mut state, &worker), (cold.0, cold.1, cold.2, true));
 +            drop(worker);
@@ -4228,14 +4270,14 @@ index 0000000..a64da90
 +                    let wosy_daemon::RootedNamedArtifactProjection::Emitted(artifact) = candidate
 +                    else { panic!("named variant {key} must produce exact LLVM"); };
 +                    assert_eq!(artifact.partition.origin, wosy_daemon::RootedLlvmOrigin::PersistentExecutableReceipt);
-+                    assert_eq!(artifact.partition.digest, cold_named[&key].variant.llvm_digest);
++                    assert_eq!(artifact.partition.digest, cold_named.variants()[&key].variant.llvm_digest);
 +                }
 +            });
 +            assert_retained_roster(comment_selection.clone());
 +            let restored = named_artifacts(&root, comment_selection.root, 16 << 20, &worker).unwrap();
 +            for name in ["main", "secondary"] {
-+                assert_eq!(restored[name].llvm, cold_named[name].llvm);
-+                assert_eq!(restored[name].variant.llvm_digest, cold_named[name].variant.llvm_digest);
++                assert_eq!(restored.variants()[name].llvm, cold_named.variants()[name].llvm);
++                assert_eq!(restored.variants()[name].variant.llvm_digest, cold_named.variants()[name].variant.llvm_digest);
 +            }
 +            let before_builder_change = fs::read_to_string(root.join("wosy.toml")).unwrap();
 +            let builder_change = before_builder_change
@@ -4248,14 +4290,19 @@ index 0000000..a64da90
 +            assert_ne!(builder_selection.root, comment_selection.root);
 +            assert_retained_roster(builder_selection.clone());
 +            let changed_builder = named_artifacts(&root, builder_selection.root, 16 << 20, &worker).unwrap();
-+            assert_eq!(changed_builder["main"], restored["main"]);
-+            assert_ne!(changed_builder["secondary"].variant.selected_codegen, restored["secondary"].variant.selected_codegen);
-+            assert_eq!(changed_builder["secondary"].llvm, restored["secondary"].llvm);
++            assert_eq!(changed_builder.variants()["main"], restored.variants()["main"]);
++            assert_ne!(changed_builder.variants()["secondary"].variant.selected_codegen, restored.variants()["secondary"].variant.selected_codegen);
++            assert_eq!(changed_builder.variants()["secondary"].llvm, restored.variants()["secondary"].llvm);
 +            let current = state.capture_acknowledged_source("app").unwrap().unwrap();
 +            assert_eq!(current.selection().root, builder_selection.root);
++            let verified = wosy_cli::artifact_inputs::VerifiedCompilerPartition::from_declared_roster(
++                &changed_builder, &current, "dev", "secondary").unwrap();
++            assert_eq!(verified.digest(), blake3::hash(&changed_builder.variants()["secondary"].llvm).to_hex().as_str());
++            assert!(wosy_cli::artifact_inputs::VerifiedCompilerPartition::from_declared_roster(
++                &changed_builder, &current, "dev", "undeclared").is_err());
 +            let outputs = root.join(".wosy/artifacts/app/dev");
 +            let timeout = std::time::Duration::from_secs(20);
-+            let mut digests: std::collections::BTreeMap<_, _> = changed_builder.iter()
++            let mut digests: std::collections::BTreeMap<_, _> = changed_builder.variants().iter()
 +                .map(|(key, input)| (key.clone(), input.variant.llvm_digest)).collect();
 +            let mut builders = state.prepare_retained_named_inputs(&current, "dev", &digests, &outputs, timeout)
 +                .unwrap().unwrap();
@@ -4263,7 +4310,7 @@ index 0000000..a64da90
 +            assert_eq!(builders["secondary"].builder.toolchain_identity, "other-builder");
 +            assert_eq!(builders["secondary"].manifest.executable, outputs.join("secondary/main"));
 +            assert_eq!(builders["secondary"].manifest.identity.llvm_input_identity,
-+                blake3::hash(&changed_builder["secondary"].llvm).to_hex().to_string());
++                blake3::hash(&changed_builder.variants()["secondary"].llvm).to_hex().to_string());
 +            assert!(!outputs.exists(), "planning a roster cannot reserve or publish artifacts");
 +            assert!(state.revalidate_retained_named_inputs(&current, "dev", &digests, &builders, &outputs, timeout)
 +                .unwrap());
@@ -4289,12 +4336,12 @@ index 0000000..a64da90
 +                fs::write(root.join("wosy.toml"), &export_change).unwrap();
 +                let selected = publish_build_source(&root, &annotation, &mut state, &reopened);
 +                let after = named_artifacts(&root, selected.root, 16 << 20, &worker).unwrap();
-+                assert_eq!(after["main"], restored["main"]);
-+                assert_ne!(after["secondary"].variant.selected_codegen,
-+                    restored["secondary"].variant.selected_codegen);
-+                assert_ne!(after["secondary"].variant.llvm_digest, restored["secondary"].variant.llvm_digest);
-+                assert!(std::str::from_utf8(&after["secondary"].llvm).unwrap().contains("fixture_secondary"));
-+                assert!(!std::str::from_utf8(&after["main"].llvm).unwrap().contains("fixture_secondary"));
++                assert_eq!(after.variants()["main"], restored.variants()["main"]);
++                assert_ne!(after.variants()["secondary"].variant.selected_codegen,
++                    restored.variants()["secondary"].variant.selected_codegen);
++                assert_ne!(after.variants()["secondary"].variant.llvm_digest, restored.variants()["secondary"].variant.llvm_digest);
++                assert!(std::str::from_utf8(&after.variants()["secondary"].llvm).unwrap().contains("fixture_secondary"));
++                assert!(!std::str::from_utf8(&after.variants()["main"].llvm).unwrap().contains("fixture_secondary"));
 +            }
 +            fs::write(root.join("wosy.toml"), before_builder_change).unwrap();
 +            let edited = valid.replace("12", "13");
@@ -4317,6 +4364,16 @@ index 0000000..a64da90
 +    }
 +
 +}
+diff --git a/crates/wosy-cli/src/lib.rs b/crates/wosy-cli/src/lib.rs
+index d9d73f3..0e71402 100644
+--- a/crates/wosy-cli/src/lib.rs
++++ b/crates/wosy-cli/src/lib.rs
+@@ -1,3 +1,5 @@
++#[cfg(target_os = "linux")]
++pub mod declared_artifact_delivery;
+ pub mod artifact_inputs;
+ pub mod comptime_fragment;
+ pub mod diagnostic_output;
 diff --git a/crates/wosy-cli/src/local_build_daemon/owned_child.rs b/crates/wosy-cli/src/local_build_daemon/owned_child.rs
 index 9983f23..aa4d3bc 100644
 --- a/crates/wosy-cli/src/local_build_daemon/owned_child.rs
@@ -4540,7 +4597,7 @@ index 0000000..6ea7244
 +    }
 +}
 diff --git a/crates/wosy-cli/src/main.rs b/crates/wosy-cli/src/main.rs
-index 9974f86..fb95888 100644
+index 9974f86..be5669a 100644
 --- a/crates/wosy-cli/src/main.rs
 +++ b/crates/wosy-cli/src/main.rs
 @@ -14,8 +14,6 @@ use std::io::{BufWriter, Write};
@@ -5039,7 +5096,7 @@ index 9974f86..fb95888 100644
 +#[cfg(all(test, target_os = "linux", feature = "installed-cache-fixture"))]
 +mod retained_build_exchange;
 +#[cfg(all(target_os = "linux", feature = "installed-cache-fixture"))]
-+mod declared_artifact_delivery;
++use wosy_cli::declared_artifact_delivery;
 +#[cfg(all(feature = "internal-checker", target_os = "linux"))]
 +mod authored_cst_wire;
  #[cfg(feature = "internal-checker")]
@@ -5662,7 +5719,7 @@ index 9974f86..fb95888 100644
          root: &std::path::Path,
          project: &ProjectContext,
 diff --git a/crates/wosy-cli/src/main_flow_owner.rs b/crates/wosy-cli/src/main_flow_owner.rs
-index 17d97ab..2f353b4 100644
+index 17d97ab..2426405 100644
 --- a/crates/wosy-cli/src/main_flow_owner.rs
 +++ b/crates/wosy-cli/src/main_flow_owner.rs
 @@ -1,36 +1,67 @@
@@ -5696,7 +5753,7 @@ index 17d97ab..2f353b4 100644
 +#[cfg(target_os = "linux")]
 +mod retained_build_exchange;
 +#[cfg(target_os = "linux")]
-+mod declared_artifact_delivery;
++use wosy_cli::declared_artifact_delivery;
 +
 
  #[cfg(target_os = "linux")]
@@ -6551,7 +6608,7 @@ index 0000000..99d4d99
 +}
 diff --git a/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
-index 0000000..97f6a54
+index 0000000..864ca60
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_builder_client.rs
 @@ -0,0 +1,290 @@
@@ -6808,7 +6865,7 @@ index 0000000..97f6a54
 +    lifetime: Duration,
 +    sequence: u64,
 +    max_bytes: usize,
-+) -> Result<std::collections::BTreeMap<String, super::declared_artifact_delivery::ArtifactInput>> {
++) -> Result<super::declared_artifact_delivery::VerifiedDeclaredArtifacts> {
 +    tokio::time::timeout(lifetime, async {
 +        use std::io::{Seek, SeekFrom};
 +        owner.seek(SeekFrom::Start(0))?;
@@ -6817,7 +6874,7 @@ index 0000000..97f6a54
 +        let root = selected.root;
 +        let mut stream = activate(owner, selected, profile, lifetime, sequence, BuildCommand::DeclaredInputs { max_bytes }).await?;
 +        let inputs = super::declared_artifact_delivery::read(&mut stream, root, profile, sequence, image, max_bytes).await?;
-+        super::declared_artifact_delivery::check_selected_variants(&inputs, target_config, profile)?;
++        super::declared_artifact_delivery::check_selected_variants(inputs.variants(), target_config, profile)?;
 +        Ok(inputs)
 +    }).await?
 +}
@@ -6826,7 +6883,7 @@ index 0000000..97f6a54
 +/// variant. No output has been produced or selected at this stage.
 +pub(super) struct DeclaredBuildPlan {
 +    pub(super) source: wosy_cli::source_state::AcknowledgedSourceGeneration,
-+    pub(super) compiler: std::collections::BTreeMap<String, super::declared_artifact_delivery::ArtifactInput>,
++    pub(super) compiler: super::declared_artifact_delivery::VerifiedDeclaredArtifacts,
 +    pub(super) builders: std::collections::BTreeMap<String, wosy_cli::artifact_inputs::PendingBuilderInputs>,
 +}
 +
@@ -6840,7 +6897,7 @@ index 0000000..97f6a54
 +    let (target_config, _, _, _) = config.artifact_profile(target, profile)?;
 +    let compiler = select_declared_inputs(owner, source.selection().clone(), profile, target_config,
 +        lifetime, sequence + 1, max_bytes).await?;
-+    let digests = compiler.iter().map(|(key, input)| (key.clone(), input.variant.llvm_digest)).collect();
++    let digests = compiler.variants().iter().map(|(key, input)| (key.clone(), input.variant.llvm_digest)).collect();
 +    let builders = state.prepare_retained_named_inputs(&source, profile, &digests, output, lifetime)?
 +        .ok_or("live workspace changed during declared artifact selection")?;
 +    Ok(DeclaredBuildPlan { source, compiler, builders })
