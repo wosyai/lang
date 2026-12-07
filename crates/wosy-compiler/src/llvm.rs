@@ -4986,6 +4986,8 @@ fn emit_block_item<'ctx, 'module>(
             store_binding_outputs(context, state, binding, value)?;
             Ok(EmitValue::Unit)
         }
+        ScalarBlockItem::Expression(ScalarExpression::Assignment(assignment)) =>
+            emit_assignment(context, state, assignment, false),
         ScalarBlockItem::Expression(expression) => emit_expression(context, state, expression),
         ScalarBlockItem::Assignment(assignment) => emit_assignment(context, state, assignment, false),
     }
@@ -5035,6 +5037,8 @@ fn emit_project_block_item<'ctx, 'module>(
             store_binding_outputs(context, state, binding, value)?;
             Ok(EmitValue::Unit)
         }
+        ScalarBlockItem::Expression(ScalarExpression::Assignment(assignment)) =>
+            emit_project_assignment(context, state, assignment, module, modules, false),
         ScalarBlockItem::Expression(expression) => {
             emit_project_expression(context, state, expression, module, modules)
         }
