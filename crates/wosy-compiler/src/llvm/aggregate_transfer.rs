@@ -141,6 +141,7 @@ pub(super) struct AggregateEmitter<'ctx, 'plan> {
     receipt_guards: BTreeMap<usize, inkwell::values::IntValue<'ctx>>,
     inputs: BTreeMap<usize, PointerValue<'ctx>>,
     pending_nominal_releases: BTreeMap<usize, BTreeSet<(u32, u32)>>,
+    nominal_formal_live: BTreeMap<usize, PointerValue<'ctx>>,
 }
 
 fn literal_array_write(
@@ -276,6 +277,7 @@ impl<'ctx, 'plan> AggregateEmitter<'ctx, 'plan> {
             private_runtime_access_pair: None,
             inputs,
             pending_nominal_releases,
+            nominal_formal_live: BTreeMap::new(),
             destination,
             ordinary_destination,
             local_choice_destination: None,
@@ -2931,6 +2933,23 @@ fn emit_selected_call<'ctx, 'module>(
     }
 }
 
+pub(super) fn initialize_nominal_formal_liveness<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+) -> Result<(), String> {
+    let Some(plan) = state.aggregate.as_ref().map(|frame| frame.plan)
+        .filter(|plan| !plan.nominal_formal_conditional_auto.is_empty()) else { return Ok(()); };
+    for &slot in &plan.nominal_formal_conditional_auto {
+        let flag = entry_alloca(state, context.bool_type().into(), "nominal_formal_live")?;
+        state.builder.build_store(flag, context.bool_type().const_int(1, false)).map_err(builder_error)?;
+        let frame = state.aggregate.as_mut().expect("conditional nominal formal frame");
+        if frame.nominal_formal_live.insert(slot, flag).is_some() {
+            return Err("duplicate conditional nominal formal live flag".into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn release_scope<'ctx>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, '_>,
@@ -2996,7 +3015,10 @@ pub(super) fn release_scope<'ctx>(
     for slot in release_inputs.into_iter().flatten().rev() {
         let base = aggregate.inputs.remove(slot).ok_or_else(|| "missing original formal base at owner exit".to_owned())?;
         let mixed = *aggregate.plan.inputs.get(slot).ok_or("formal owner release identity mismatch")?;
-        let active = if let Some(guard) = aggregate.plan.input_release_guard {
+        let active = if let Some(flag) = aggregate.nominal_formal_live.remove(slot) {
+            Some(state.builder.build_load(context.bool_type(), flag, "nominal_formal_still_live")
+                .map_err(builder_error)?.into_int_value())
+        } else if let Some(guard) = aggregate.plan.input_release_guard {
             Some(aggregate.receipt_guards.get(&guard).copied()
                 .ok_or_else(|| "missing guarded formal receipt at scope cleanup".to_owned())?)
         } else if mixed {
@@ -3074,11 +3096,16 @@ pub(super) fn retire_nominal_formal<'ctx>(
     let free = state.module.get_function(CORE_FREE_SYMBOL).ok_or("missing nominal formal release runtime")?;
     state.builder.build_call(free, &[base.into()], "guarded_nominal_formal_release").map_err(builder_error)?;
     let aggregate = state.aggregate.as_mut().expect("prepared nominal formal release");
+    if let Some(flag) = aggregate.nominal_formal_live.get(&slot).copied() {
+        state.builder.build_store(flag, context.bool_type().const_zero()).map_err(builder_error)?;
+    }
     let sites = aggregate.pending_nominal_releases.get_mut(&slot).expect("checked release slot");
     assert!(sites.remove(&occurrence));
     if sites.is_empty() {
         aggregate.pending_nominal_releases.remove(&slot);
-        aggregate.inputs.remove(&slot);
+        if !aggregate.plan.nominal_formal_conditional_auto.contains(&slot) {
+            aggregate.inputs.remove(&slot);
+        }
     }
     Ok(true)
 }
@@ -3614,7 +3641,7 @@ pub(super) fn finish_return<'ctx>(
     {
         return Err("local conditional owner was not committed to lexical storage".into());
     }
-    if !aggregate.pending_nominal_releases.is_empty() {
+    if !aggregate.pending_nominal_releases.is_empty() || !aggregate.nominal_formal_live.is_empty() {
         return Err("not all proved nominal formal release sites were emitted".into());
     }
     if !aggregate.receipts.is_empty() || !aggregate.multi_allocations.is_empty() || aggregate.receipt_guards.len() != aggregate.plan.conditional_guard_count || !aggregate.inputs.is_empty() {

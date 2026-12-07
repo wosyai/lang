@@ -3923,6 +3923,7 @@ fn emit_function<'ctx, 'module>(
         return aggregate_transfer::emit_array_descriptor_forward(context, &state, value, function, call, ArrayDescriptorForward::GuardedProducer);
     }
     initialize_joined_return_bindings(context, &mut state, joined_bindings)?;
+    aggregate_transfer::initialize_nominal_formal_liveness(context, &mut state)?;
     let in_place_nominal_slot = if in_place_nominal_formal {
         Some(guarded_nominal_abi_slot(&function.signature).ok_or("missing in-place nominal formal")?)
     } else { None };
@@ -4358,6 +4359,7 @@ fn emit_project_function<'ctx, 'module>(
         return aggregate_transfer::emit_array_descriptor_forward(context, &state, value, function, call, ArrayDescriptorForward::GuardedProducer);
     }
     initialize_joined_return_bindings(context, &mut state, joined_bindings)?;
+    aggregate_transfer::initialize_nominal_formal_liveness(context, &mut state)?;
     let in_place_nominal_slot = if in_place_nominal_formal {
         Some(guarded_nominal_abi_slot(&function.signature).ok_or("missing in-place nominal formal")?)
     } else { None };

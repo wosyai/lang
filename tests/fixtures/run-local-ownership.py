@@ -939,6 +939,20 @@ if __name__ == "__main__":
             };
         """),
     ])
+    cases.append(("explicit retirement on one path and automatic retirement on the other", """
+        Cell guarded =? { .value = 7; };
+        if (&guarded == null) { 0 } else { close_maybe(guarded, flag) }
+    """, (7, 9), """
+        u8(Cell, bool) close_maybe = fn(item, choice) {
+            u8 value = item.value;
+            if (choice) {
+                core.free(&item);
+                value
+            } else {
+                item.value + 2
+            }
+        };
+    """))
     formal_release_calls = """
         Cell guarded =? { .value = 7; };
         if (&guarded == null) { 0 } else { dispose(guarded) }

@@ -3632,6 +3632,7 @@ pub(crate) struct ClosedBody {
     pub(crate) inputs: BTreeMap<usize, bool>,
     pub(crate) guarded_nominal_owner_formals: BTreeSet<usize>,
     pub(crate) nominal_formal_releases: BTreeMap<(u32, u32), (usize, ByteSpan)>,
+    pub(crate) nominal_formal_conditional_auto: BTreeSet<usize>,
     // Checked primary call occurrence -> exact destination place occurrence.
     pub(crate) same_array_rebinds: BTreeMap<usize, usize>,
     pub(crate) fresh_array_recommits: BTreeMap<usize, ClosedFreshRecommit>,
@@ -5901,26 +5902,28 @@ fn plain_guarded_call_argument(
                 if place.binding == *binding && owner == binding && place.projections.is_empty())
 }
 
-fn nominal_releases_cover_returns(cfg: &ScalarReferenceCfg, sites: &BTreeSet<CfgPointId>) -> bool {
-    let Some(entry) = cfg.points.first() else { return false; };
+fn nominal_release_paths(cfg: &ScalarReferenceCfg, sites: &BTreeSet<CfgPointId>) -> Option<bool> {
+    let entry = cfg.points.first()?;
     let mut pending = vec![(entry.id, false)];
     let mut visited = BTreeSet::new();
     let mut reached = BTreeSet::new();
+    let mut automatic = false;
     while let Some((point, mut released)) = pending.pop() {
         if !visited.insert((point, released)) { continue; }
-        let Some(node) = cfg.points.get(point.0) else { return false; };
+        let node = cfg.points.get(point.0)?;
         if sites.contains(&point) {
-            if released { return false; }
+            if released { return None; }
             reached.insert(point);
             released = true;
         }
-        if (node.successors.is_empty()
-            || matches!(node.kind, CfgPointKind::Return | CfgPointKind::ReturnOutput { .. }))
-            && !released
-        { return false; }
+        if node.successors.is_empty()
+            || matches!(node.kind, CfgPointKind::Return | CfgPointKind::ReturnOutput { .. })
+        {
+            automatic |= !released;
+        }
         pending.extend(node.successors.iter().copied().map(|next| (next, released)));
     }
-    !reached.is_empty() && &reached == sites
+    (!reached.is_empty() && &reached == sites).then_some(automatic)
 }
 
 fn target_body(
@@ -11510,6 +11513,7 @@ fn closed_aggregates<'a>(
     }
     let mut guarded_nominal_owner_formals = BTreeMap::<BodyKey, BTreeSet<usize>>::new();
     let mut nominal_formal_releases = BTreeMap::<BodyKey, BTreeMap<(u32, u32), (usize, ByteSpan)>>::new();
+    let mut nominal_formal_conditional_auto = BTreeMap::<BodyKey, BTreeSet<usize>>::new();
     let mut input_plans = BTreeMap::<BodyKey, BTreeMap<usize, (Option<(CfgPointId, usize)>, bool)>>::new();
     let mut input_calls = BTreeMap::<BodyKey, BTreeMap<usize, ClosedInputArguments>>::new();
     // A single direct transfer needs no join. Up to two terminal transfers may
@@ -11778,11 +11782,14 @@ fn closed_aggregates<'a>(
             }
             guarded_nominal_owner_formals.entry(callee).or_default().insert(slot);
         }
-        let explicit = if required_nominal_releases.remove(&(callee, slot)) {
+        let suppress_automatic = if required_nominal_releases.remove(&(callee, slot)) {
             let explicit = facts.nominal_formal_releases.iter().filter(|(_, (formal, _))| *formal == slot);
             let sites = explicit.clone().map(|(site, _)| *site).collect();
-            if !guarded_nominal || mixed || !nominal_releases_cover_returns(body.cfg, &sites) {
-                return Err(format!("nominal formal release must retire the original backing exactly once in {:?}", body.source));
+            let automatic = (guarded_nominal && !mixed && release.is_some())
+                .then(|| nominal_release_paths(body.cfg, &sites)).flatten()
+                .ok_or_else(|| format!("nominal formal release must retire the original backing exactly once in {:?}", body.source))?;
+            if automatic {
+                nominal_formal_conditional_auto.entry(callee).or_default().insert(slot);
             }
             let plan = nominal_formal_releases.entry(callee).or_default();
             for (&site, (_, binding)) in explicit {
@@ -11791,7 +11798,7 @@ fn closed_aggregates<'a>(
                     return Err("duplicate prepared nominal release occurrence".into());
                 }
             }
-            true
+            !automatic
         } else {
             false
         };
@@ -11934,7 +11941,7 @@ fn closed_aggregates<'a>(
                 }
             }
         }
-        if input_plans.entry(callee).or_default().insert(slot, (if explicit { None } else { release }, mixed)).is_some() {
+        if input_plans.entry(callee).or_default().insert(slot, (if suppress_automatic { None } else { release }, mixed)).is_some() {
             return Err(format!("duplicate aggregate owning formal in {:?} at slot {slot}", body.source));
         }
     }
@@ -12189,6 +12196,9 @@ fn closed_aggregates<'a>(
         }
         if let Some(sites) = nominal_formal_releases.remove(&key) {
             plan.nominal_formal_releases = sites;
+        }
+        if let Some(slots) = nominal_formal_conditional_auto.remove(&key) {
+            plan.nominal_formal_conditional_auto = slots;
         }
         if let Some(inputs) = input_plans.get(&key) {
             for (&slot, &(release, mixed)) in inputs {
