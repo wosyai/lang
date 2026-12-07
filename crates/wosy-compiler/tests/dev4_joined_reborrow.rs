@@ -2732,12 +2732,21 @@ if (selected(4,true) != 7 || selected(4,false) != 9) { core.system_panic(); };
     if (choose) { parent = &!first[1]; } else { parent = &!second[1]; };
     *u8 view = &(*parent);",
     );
+    let descendant_expression = program.replace("*!u8 view = if", "*!u8 parent = if")
+        .replace("    u8 old = *view;", "    *u8 view = &(*parent);
+    u8 old = *view;");
+    assert_ne!(descendant_expression, program);
+    let live_child = descendant.replace("    core.free(view);
+    old", "    core.free(view);
+    old + *view");
+    assert_ne!(live_child, descendant);
     assert_ne!(descendant, program);
     for (target, layout) in [("native64", ScalarTargetLayout::NATIVE64), ("wasm32", ScalarTargetLayout::WASM32)] {
         let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
         for (text, transport, output) in [
             (program, "retire.selected_owner", "WOSY_CHECKED_LOCAL_RELEASE_IR_DIR"),
             (descendant.as_str(), "retire.lexical_owner", "WOSY_CHECKED_DESCENDANT_RELEASE_IR_DIR"),
+            (descendant_expression.as_str(), "retire.selected_owner", "WOSY_CHECKED_DESCENDANT_EXPR_IR_DIR"),
         ] {
             let parsed = parse_source(source.clone(), text.to_owned(), &[]);
             assert!(parsed.diagnostics.is_empty(), "{target}: {:?}", parsed.diagnostics);
@@ -2756,5 +2765,13 @@ if (selected(4,true) != 7 || selected(4,false) != 9) { core.system_panic(); };
                 }
             }
         }
+        let parsed = parse_source(source.clone(), live_child.clone(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{target}: {:?}", parsed.diagnostics);
+        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        let prepared = prepare_scalar_project(vec![(declarations, vec![])], vec![source],
+            ScalarPreparationInputs { target_layout: layout }).unwrap();
+        let result = analyze_scalar_build(&prepared);
+        assert!(result.diagnostics().iter().any(|d| d.code == "B0003"),
+            "{target}: {:?}", result.diagnostics());
     }
 }
