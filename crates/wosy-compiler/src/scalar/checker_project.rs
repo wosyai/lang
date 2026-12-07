@@ -13786,6 +13786,10 @@ impl<'a> MainFlowProofObserver<'a> {
         let (_, calls) = prepared.parts();
         let mut exact_nested = Vec::new();
         for (target, group) in std::iter::once((&self.first.0, &mut self.first.1)).chain(&mut self.other) {
+            if self.dormant_arithmetic_peers.iter().any(|(_, peer)| peer == target) {
+                group.compile_exact_citations(&mut self.named_exact_work)?;
+                continue;
+            }
             if let Some((sites, unsupported)) = calls.nested_proof_coverage(*target) {
                 let scalar = sites != 0 && group.exact_watch().supports_nested_scalar();
                 if scalar { exact_nested.push(*target); }
@@ -13809,7 +13813,8 @@ impl<'a> MainFlowProofObserver<'a> {
         // same-package nested edge to the exact proof declaration. An
         // unused-root proof cannot replace such a call context.
         if std::iter::once((&self.first.0, &self.first.1)).chain(&self.other)
-            .any(|(&target, group)| group.requires_named_root_coverage() && calls.has_nested_proof_use(target))
+            .any(|(&target, group)| group.requires_named_root_coverage() && calls.has_nested_proof_use(target)
+                && !self.dormant_arithmetic_peers.iter().any(|(_, peer)| *peer == target))
         {
             return Err(ProjectCheck::Unsupported);
         }
@@ -15262,6 +15267,52 @@ fn import_entry_catalog_plan(plan: &PlannedModuleProof<'_>) -> bool {
         && plan.typed.body.checker_pure_calling_frame()
 }
 
+// Positively classify ordinary non-activating edges between two selected
+// proofs. The caller derives its answer from a resolved body, not the peer's
+// claimed bound. The peer still has a separate selected proof root.
+#[cfg(feature = "internal-checker")]
+fn configured_dormant_arithmetic_peers(
+    owner: &PreparedProofModule, scope: ScalarCheckerScope, plans: &[&PlannedModuleProof<'_>],
+) -> Option<HashSet<(PreparedCallable, PreparedCallable)>> {
+    let (project, calls) = owner.prepared.parts();
+    if scope != ScalarCheckerScope::CurrentPackage || project.modules.len() != project.initialization_order.len() {
+        return None;
+    }
+    let scalar_literal = |plan: &PlannedModuleProof<'_>| plan.has_no_authored_steps()
+        && plan.typed.measure.is_none() && matches!(&plan.typed.goal, TypedProofGoal::Literal { .. })
+        && plan.proof_source == &plan.typed.target.source
+        && is_integer_type(plan.typed.result_type)
+        && plan.typed.body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty));
+    let mut peers = HashSet::new();
+    let mut edges = Vec::new();
+    for plan in plans.iter().copied().filter(|plan| scalar_literal(plan)) {
+        let Some((chain, body, _)) = closed_symbolic_arithmetic_forwarder(
+            project, calls, plan.target, plan.typed.body, plan.typed.result_type,
+        ) else { continue; };
+        let [peer] = chain.as_slice() else { continue; };
+        let mut cases = plans.iter().copied().filter(|other| other.target == *peer).peekable();
+        if cases.peek().is_none() || !cases.all(|other| scalar_literal(other)
+            && super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(body, other.typed.result_type))
+        { continue; }
+        let (_, _, origin, _) = ranked_scalar_return_origin(plan.typed.body)?;
+        edges.push((plan.proof_source, plan.target.1, origin.call));
+        peers.insert((plan.target, *peer));
+    }
+    if peers.is_empty() { return Some(peers); }
+    let sources = project.initialization_order.iter().collect::<Vec<_>>();
+    let qualified = sources.iter().copied().filter(|source| owner.reached_foreign_catalog(source)).collect::<Vec<_>>();
+    let incoming = calls.owned_startup_callable_uses_by_source(
+        &owner.source, &sources, plans.iter().map(|plan| (plan.proof_source, plan.function.name_span)),
+        None, None, &[], true, &qualified, &edges,
+    )?;
+    for plan in plans {
+        if peers.iter().any(|(caller, peer)| *caller == plan.target || *peer == plan.target)
+            && !incoming.get(&(plan.proof_source, plan.function.name_span))?.is_empty()
+        { return None; }
+    }
+    Some(peers)
+}
+
 #[cfg(feature = "internal-checker")]
 fn run_named_configured_check<const LOCAL_CATALOGS: bool>(
     prepared: &PreparedProofModule, scope: ScalarCheckerScope, startup_count: usize,
@@ -15368,6 +15419,9 @@ fn run_named_configured_check_with_checkpoint<const LOCAL_CATALOGS: bool>(
         observer.insert(scope, plan.proof_source == &prepared.source, plan, prepare_ordered_public_observation(plan, citations.as_ref())?);
         if LOCAL_CATALOGS { observer.enroll_qualified(scope, &prepared.source, startup_count, plan)?; }
     }
+    let selected = std::iter::once(&first_plan).chain(&plans).collect::<Vec<_>>();
+    observer.dormant_arithmetic_peers =
+        configured_dormant_arithmetic_peers(prepared, scope, &selected).unwrap_or_default();
     observer.finish_plans(&prepared.prepared, scope)?;
     catalog_composition::run_with_checkpoint(
         &prepared, scope, startup_count, NamedOrderedEvidence { observed: observer }, cohort.as_ref(), checkpoint,
@@ -19702,6 +19756,7 @@ fn run_private_named_after_startup(
         for plan in rest {
             observer.insert(scope, false, plan, MainFlowProofCase::prepare(plan, plan.proof_source)?);
         }
+        observer.dormant_arithmetic_peers = dormant_arithmetic_peers;
         observer.finish_plans(&owner.prepared, scope)?;
         Some(observer)
     } else { None };
@@ -19758,7 +19813,6 @@ fn run_private_named_after_startup(
     if !observed_targets.is_subset(&invoked) { return Err(ProjectCheck::Unsupported); }
     let replayed = if selected_qualified_prefix { &observed_targets } else { &invoked };
     if let Some(observer) = &mut observer {
-        observer.dormant_arithmetic_peers = dormant_arithmetic_peers;
         if !shared_bare_targets.is_empty() {
             let mut costs = HashMap::with_capacity(shared_bare_targets.len());
             for &target in shared_bare_targets.intersection(replayed) {
