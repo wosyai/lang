@@ -7287,9 +7287,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             parent,
             edge,
         );
-        if matches!(expression, ScalarExpression::Match { .. })
-            && matches!(edge, OccurrenceEdge::AssignmentRhs { .. } | OccurrenceEdge::AssignmentExpressionRhs(_))
-        {
+        if matches!(expression, ScalarExpression::Match { .. }) {
             if let Some(types) = self.occurrence_typing.take_tail_conditional_outputs(expression) {
                 assert!(self.structure.conditional_output_projections
                     .insert(ordinal, ConditionalOutputProjection { types }).is_none());
@@ -8327,12 +8325,6 @@ impl StructuralWalker<'_, '_> {
             };
             secondary.push(output);
         }
-        if matches!(&binding.value, ScalarExpression::Match { .. }) {
-            if let Some(types) = self.occurrence_typing.take_tail_conditional_outputs(&binding.value) {
-                assert!(self.structure.conditional_output_projections
-                    .insert(primary, ConditionalOutputProjection { types }).is_none());
-            }
-        }
         Ok(BindingOutputs { primary, secondary })
     }
 
@@ -8428,18 +8420,13 @@ impl StructuralWalker<'_, '_> {
                             expression: producer,
                             span: metadata.span,
                         };
-                        if let Some(types) = self
-                            .occurrence_typing
-                            .take_tail_conditional_outputs(expression)
-                        {
+                        if let Some(types) = self.occurrence_typing.take_tail_conditional_outputs(expression) {
+                            assert!(self.structure.conditional_output_projections
+                                .insert(producer, ConditionalOutputProjection { types }).is_none());
+                        }
+                        if let Some(projection) = self.structure.conditional_output_projections.get(&producer) {
                             slot.span = expression_span(expression);
-                            self.structure.blocks[ordinal.0]
-                                .project_tail_outputs(slot, types.len());
-                            assert!(self
-                                .structure
-                                .conditional_output_projections
-                                .insert(producer, ConditionalOutputProjection { types })
-                                .is_none());
+                            self.structure.blocks[ordinal.0].project_tail_outputs(slot, projection.types.len());
                         }
                         BlockItemKind::FinalOutput(slot)
                     }
