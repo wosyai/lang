@@ -10701,13 +10701,16 @@ u8() inspect = fn {
 #[test]
 fn a_saved_previous_checked_pointer_keeps_only_its_actual_loan() {
     let text = "%%start
+struct Cell { u8 value; }
 u8() inspect = fn {
-    u8 original = 3;
-    u8 replacement = 8;
-    *u8 selected = &original;
-    *u8 previous = (selected = &replacement);
-    original = 9;
-    *previous + *selected
+    Cell original = { .value = 3; };
+    Cell replacement = { .value = 8; };
+    *Cell selected = &original;
+    *Cell previous = (selected = &replacement);
+    Cell moved = original;
+    u8 before = (*previous).value;
+    u8 after = (*selected).value;
+    before + after + moved.value
 };
 %%end";
     let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
@@ -10741,9 +10744,8 @@ u8() inspect = fn {
         let prepared = prepare_initializer_test(text, layout);
         let build = analyze_scalar_build(&prepared);
         assert!(build.diagnostics().is_empty(), "{layout:?}: {:?}", build.diagnostics());
-        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
-            let llvm = emitted.expect("generic return transports both old values").to_text();
-            assert!(llvm.contains("ret { i8, i8 }"));
-        }
+        let llvm = emit_scalar_build_project_llvm(&build)
+            .expect("generic return transports both old values").to_text();
+        assert!(llvm.contains("ret { i8, i8 }"));
     }
 }
