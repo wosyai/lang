@@ -7509,6 +7509,25 @@ fn independent_derived_import_arguments_keep_the_sources_of_both_derived_values(
             let result=project.run(flags);
             assert_eq!(result.status.code(),Some(1),"{result:?}");
             assert!(String::from_utf8_lossy(&result.stderr).contains("consumer_claim"));
+            let nested_provider=provider.replace(") choose = fn(a,b,c)",") inner_choose = fn(a,b,c)")
+                .replace("proof select_claim for choose", "proof inner_claim for inner_choose")
+                .replace("%%end", r#"
+                    i16(i16,i16,i16) choose = fn(a,b,c) {
+                        i16 actual = inner_choose(a,b,c);
+                        actual
+                    };
+                    proof select_claim for choose(a,b,c) -> (out)
+                        where (a > 0 && b > 0) ensures (out == core.old(c)) {}
+                %%end"#);
+            fs::write(project.0.join("src/main.w"),source).unwrap();
+            fs::write(project.0.join("dep/src/main.w"),&nested_provider).unwrap();
+            assert_terminal(&project.run(flags),0,b"",b"");
+            fs::write(project.0.join("dep/src/main.w"),nested_provider.replacen("out == core.old(c)","out == core.old(b)",1)).unwrap();
+            let result=project.run(flags);
+            assert_eq!(result.status.code(),Some(1),"{result:?}");
+            let diagnostic=String::from_utf8_lossy(&result.stderr);
+            assert!(diagnostic.contains("inner_claim") && diagnostic.contains("proof obligation failed"),"{diagnostic}");
+            fs::write(project.0.join("dep/src/main.w"),provider).unwrap();
             let inline = source.lines().filter(|line| !line.contains("i16 first") && !line.contains("i16 second"))
                 .collect::<Vec<_>>().join("\n")
                 .replace("depmod.choose(first,second,z)", "depmod.choose(x+1,y-1,z)");

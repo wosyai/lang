@@ -519,6 +519,117 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
         Ok(())
     }
 
+    fn capture_nested_import<'run>(
+        &mut self, provider: PreparedCallable, body: &'run FunctionCallSites,
+        supplied: &[Rc<IntegerSet>], runtime: SymbolicProofRuntime<'run>, failure_position: usize,
+    ) -> Result<ActualCallResult,ProjectCheck> {
+        use super::super::checker_flow::{ArgumentSource,IntegerAffineTransform,PartitionedProofGoal,ProductComposition};
+        struct Frame<'a> {
+            target: PreparedCallable,
+            body: &'a FunctionCallSites,
+            calls: Vec<RankedScalarOrigin<'a>>,
+            next: usize,
+            slots: HashMap<&'a ReferenceBindingId,usize>,
+            plan: ProductComposition,
+        }
+        fn frame<'a>(target:PreparedCallable,body:&'a FunctionCallSites,domains:Vec<Rc<IntegerSet>>) -> Option<Frame<'a>> {
+            if !body.checker_pure_calling_frame() || !body.structure.checker_directives.is_empty()
+                || !body.structure.module_storage_uses.is_empty() || !body.callable_escapes.is_empty()
+                || body.contextual_formal().is_some() {return None;}
+            let (calls,_)=scalar_return_origins(body,true)?;
+            let formals=body.boundary.checker_parameter_bindings.as_deref()?;
+            if formals.len()!=domains.len() {return None;}
+            Some(Frame{target,body,calls,next:0,slots:formals.iter().enumerate().map(|(i,id)|(id,i)).collect(),
+                plan:ProductComposition::new(domains)})
+        }
+        let watched=self.watched;
+        let target_group=|target| if watched.first.0==target {Some(&watched.first.1)}else{watched.other.get(&target)};
+        let mut stack=vec![frame(provider,body,supplied.to_vec()).ok_or(ProjectCheck::Unsupported)?];
+        let mut child_return=None;
+        let identity=Rc::new(IntegerAffineTransform::unit(false,BigInt::default()));
+        let mut active=HashSet::from([provider]);
+        while let Some(caller)=stack.last_mut() {
+            if caller.next==caller.calls.len() {
+                let completed=stack.pop().ok_or(ProjectCheck::Unsupported)?;
+                let root=completed.body.structure.blocks.get(completed.body.structure.root.0).ok_or(ProjectCheck::Unsupported)?;
+                let Some(BlockItem{kind:BlockItemKind::FinalOutput(last),..})=root.items.last() else {
+                    return Err(ProjectCheck::Unsupported);
+                };
+                if !ProductComposition::supports_output(completed.body,*last) {return Err(ProjectCheck::Unsupported);}
+                let returned=completed.plan.finish_output(completed.body,*last,&completed.slots,&mut self.qualified.work)
+                    .ok_or(ProjectCheck::Unsupported)?;
+                if !returned.has_unconstrained_pieces() {return Err(ProjectCheck::Unsupported);}
+                active.remove(&completed.target);
+                let actual=ActualCallResult::Product(returned);
+                if stack.is_empty(){return Ok(actual);}
+                child_return=Some(actual);
+                continue;
+            }
+            let (callee,position,origin,occurrence)=caller.calls[caller.next];
+            let caller_module=runtime.project.modules.get(caller.target.0).ok_or(ProjectCheck::MissingRoot)?;
+            let module=runtime.project.modules.get(callee.0).ok_or(ProjectCheck::MissingRoot)?;
+            let ScalarItem::Function(function)=module.items.get(callee.1).ok_or(ProjectCheck::MissingRoot)? else {
+                return Err(ProjectCheck::Unsupported);
+            };
+            let callee_body=runtime.calls.function_body(callee.0,callee.1,None).ok_or(ProjectCheck::Unsupported)?;
+            let [output]=callee_body.boundary.results.as_slice() else{return Err(ProjectCheck::Unsupported);};
+            if !callee_body.checker_pure_calling_frame() || !callee_body.structure.checker_directives.is_empty()
+                || !callee_body.structure.module_storage_uses.is_empty() || !callee_body.callable_escapes.is_empty()
+                || callee_body.contextual_formal().is_some() {
+                return Err(ProjectCheck::Unsupported);
+            }
+            let resolved = &caller.body.sites.get(occurrence.site).ok_or(ProjectCheck::MissingRootOccurrences)?.target;
+            let group=target_group(callee);
+            let canonical=if let Some(group)=group {
+                let issuer=group.qualified_issuer.as_ref().ok_or(ProjectCheck::Unsupported)?;
+                if !std::ptr::eq(issuer.body,callee_body){return Err(ProjectCheck::Unsupported);}
+                issuer.canonical_target
+            }else{resolved};
+            checked_edge(caller.target,caller_module,caller.body,(callee,position,origin,occurrence),canonical,callee_body,runtime)?;
+            let mut args=origin.arguments.as_slice().iter().map(|a|map_import_argument(caller.body,&caller.slots,a))
+                .collect::<Option<Vec<_>>>().ok_or(ProjectCheck::Unsupported)?;
+            let repeated=args.len()>1 && args.windows(2).all(|pair|
+                matches!((&pair[0],&pair[1]),(ArgumentSource::Slot(a),ArgumentSource::Slot(b)) if a==b));
+            let signature=caller.body.checked_call_signatures.get(&origin.call).ok_or(ProjectCheck::MissingRootOccurrences)?;
+            let actual=if let Some(actual)=child_return.take(){actual}
+                else if callee_body.call_occurrences.is_empty() {
+                    let images=caller.plan.argument_images(&args,&signature.parameters,&mut self.qualified.work)
+                        .ok_or(ProjectCheck::Unsupported)?;
+                    capture_imported_rectangle(callee,callee_body,&module.source,&output.ty,&images,repeated,runtime,&mut self.qualified.work)?
+                } else {
+                    if !active.insert(callee) {return Err(ProjectCheck::Unsupported);}
+                    let (images,complete)=caller.plan.argument_product(&args,&signature.parameters,&mut self.qualified.work)
+                        .ok_or(ProjectCheck::Unsupported)?;
+                    if !complete {return Err(ProjectCheck::Unsupported);}
+                    stack.push(frame(callee,callee_body,images).ok_or(ProjectCheck::Unsupported)?);
+                    continue;
+                };
+            if let Some(group)=group {
+                let MainFlowProofCases::Bare{first,rest}=&group.cases else{return Err(ProjectCheck::Unsupported);};
+                for claim in std::iter::once(first).chain(rest) {
+                    let guard=claim.guard.integer_rectangle(callee_body,&mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
+                    let goal=match claim.bound {
+                        MainFlowProofBound::Literal(v)=>PartitionedProofGoal::Literal(claim.relation()?,v),
+                        MainFlowProofBound::Entry(slot)=>PartitionedProofGoal::EntryAffineComparison {slot,transform:&identity,relation:claim.relation()?},
+                        MainFlowProofBound::EntryAffine{slot,transform}=>PartitionedProofGoal::EntryAffineComparison {slot,transform,relation:claim.relation()?},
+                        _=>return Err(ProjectCheck::Unsupported),
+                    };
+                    if let Some(failure)=caller.plan.verify_reached(&actual,&args,callee_body,&guard,goal,&mut self.qualified.work)
+                        .ok_or(ProjectCheck::Unsupported)? {
+                        if self.qualified.reported_import_failures.insert((callee,claim.proof,guard)) {
+                            self.record(claim,function,&module.source,failure_position,failure,None)?;
+                        }
+                    }
+                }
+            }
+            if repeated && matches!(actual,ActualCallResult::PartitionedInteger(_)){args.truncate(1);}
+            caller.plan.invoke(&actual,&args,&mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
+            if caller.slots.insert(&origin.binding,caller.slots.len()).is_some(){return Err(ProjectCheck::Unsupported);}
+            caller.next+=1;
+        }
+        Err(ProjectCheck::Unsupported)
+    }
+
     fn check_imported_entry(
         &mut self, target: PreparedCallable, body: &FunctionCallSites, function: &ScalarFunction,
         source: &SourceIdentity, effects: &OrderedFailures, runtime: SymbolicProofRuntime<'_>,
@@ -556,7 +667,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
             };
             checked_edge(target, caller, body, (provider, position, origin, occurrence),
                 issuer, provider_body, runtime)?;
-            if !provider_body.checker_pure_calling_frame() || !provider_body.call_occurrences.is_empty()
+            if !provider_body.checker_pure_calling_frame()
                 || !provider_body.structure.checker_directives.is_empty() || !provider_body.structure.module_storage_uses.is_empty()
                 || !provider_body.callable_escapes.is_empty() || provider_body.contextual_formal().is_some()
             {
@@ -678,9 +789,14 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                         .ok_or(ProjectCheck::Unsupported)?;
                 }
                 shared_source |= correlated_arguments;
-                let actual = capture_imported_rectangle(
-                    provider, provider_body, &owner.source, &result.ty, &supplied, repeated, runtime, &mut self.qualified.work,
-                )?;
+                let actual = if provider_body.call_occurrences.is_empty() {
+                    capture_imported_rectangle(
+                        provider,provider_body,&owner.source,&result.ty,&supplied,repeated,runtime,&mut self.qualified.work,
+                    )?
+                } else {
+                    if correlated_arguments || repeated {return Err(ProjectCheck::Unsupported);}
+                    self.capture_nested_import(provider,provider_body,&supplied,runtime,effects.records.len())?
+                };
 
                 for claim in provider_cases.into_iter().flat_map(|(first,rest)|std::iter::once(first).chain(rest)) {
                     let mut domain = claim.guard.integer_rectangle(provider_body, &mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
@@ -714,14 +830,15 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                             PartitionedProofGoal::EntryAffineComparison { slot, transform, relation: claim.relation()? },
                         _ => return Err(ProjectCheck::Unsupported),
                     };
-                    let verdict = match domain.as_slice() {
-                        [_, _, _, ..] => match &actual { ActualCallResult::Product(r) => r.verify(provider_body,&domain,goal,&mut self.qualified.work), _ => None },
+                    let verdict = if let ActualCallResult::Product(r)=&actual {
+                        r.verify(provider_body,&domain,goal,&mut self.qualified.work)
+                    } else {match domain.as_slice() {
                         [axis] if repeated => verify_coincident_call_return(provider_body, &actual, axis, goal, &mut self.qualified.work),
                         [unary] => verify_partitioned_call_return(provider_body, &actual, unary, false, goal, Some(&mut self.qualified.work)),
                         [_, _] => verify_named_pair_return(provider_body, &actual,
                             domain.as_slice().try_into().map_err(|_| ProjectCheck::Unsupported)?, goal, &mut self.qualified.work),
                         _ => return Err(ProjectCheck::Unsupported),
-                    }.ok_or(ProjectCheck::Unsupported)?;
+                    }}.ok_or(ProjectCheck::Unsupported)?;
                     if !verdict.applicable { return Err(ProjectCheck::Unsupported); }
                     if let Some(failure) = verdict.failure {
                         let failure = if correlated_arguments {
