@@ -4238,7 +4238,7 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..0c8c178
+index 0000000..f0c4f6b
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
 @@ -0,0 +1,1230 @@
@@ -5156,7 +5156,7 @@ index 0000000..0c8c178
 +                assert_eq!(restored.variants()[name].variant.retained_partition, cold_named.variants()[name].variant.retained_partition);
 +            }
 +            let before_builder_change = fs::read_to_string(root.join("wosy.toml")).unwrap();
-+            let observe_runner_cut = |state: &mut SqliteSourceState, roster: &VerifiedDeclaredArtifacts| {
++            let observe_runner_cut = |state: &mut SqliteSourceState, roster: &super::declared_artifact_delivery::VerifiedDeclaredArtifacts| {
 +                let source = state.capture_acknowledged_source("app").unwrap().unwrap();
 +                let config = wosy_project::ProjectConfiguration::load(&root).unwrap();
 +                let digests = roster.variants().iter().map(|(name, input)| (name.clone(), input.variant.llvm_digest)).collect();
