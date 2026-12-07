@@ -12409,7 +12409,7 @@ enum MainFlowAuthoredShows<'a> {
 enum RectangularProofShow<'a> {
     Literal(IntegerRelation, Cow<'a, BigInt>),
     Entry(usize),
-    Affine(usize, Rc<super::checker_flow::IntegerAffineTransform>),
+    Affine(usize, Rc<super::checker_flow::IntegerAffineTransform>, IntegerRelation),
 }
 
 #[cfg(feature = "internal-checker")]
@@ -12419,7 +12419,7 @@ impl RectangularProofShow<'_> {
         match self {
             Self::Literal(relation, bound) => PartitionedProofGoal::Literal(*relation, bound),
             Self::Entry(slot) => PartitionedProofGoal::EntryEquality(*slot),
-            Self::Affine(slot, transform) => PartitionedProofGoal::EntryAffineComparison { slot: *slot, transform, relation: IntegerRelation::from_operator(&BinaryOperator::Equal).unwrap() },
+            Self::Affine(slot, transform, relation) => PartitionedProofGoal::EntryAffineComparison { slot: *slot, transform, relation: *relation },
         }
     }
 }
@@ -12948,10 +12948,10 @@ impl<'a> MainFlowProofCase<'a> {
             let mut legacy_entry = None;
             for (step, &terminated) in steps.iter().zip(&plan.steps.terminated_items) {
                 let (span, claim) = show_claim(step, terminated)?;
-                let show = if let Some(TypedProofGoal::EntryAffine { slot, transform, .. }) = checked_affine_old_output(
+                let show = if let Some(TypedProofGoal::EntryAffine { slot, transform, relation }) = checked_affine_old_output(
                     claim, &plan.typed.output, &plan.typed.input_names, body, plan.typed.result_type,
                 ) {
-                    RectangularProofShow::Affine(slot, transform)
+                    RectangularProofShow::Affine(slot, transform, relation)
                 } else if let Some(checked) = checked_old_output_relation(
                     claim, &plan.typed.output, &plan.typed.input_names, body, plan.typed.result_type,
                 ) {
@@ -22749,7 +22749,7 @@ fn supports_rectangular_calling_proof(body: &FunctionCallSites) -> bool {
 fn checked_affine_old_output(
     expression: &ScalarExpression, output: &str, inputs: &[String], body: &FunctionCallSites, result: &ScalarType,
 ) -> Option<TypedProofGoal> {
-    let ScalarExpression::Binary { operator: BinaryOperator::Equal, left, right, .. } = expression else { return None; };
+    let ScalarExpression::Binary { operator: comparison, left, right, .. } = expression else { return None; };
     let ScalarExpression::Name { name, .. } = left.as_ref() else { return None; };
     if name != output || is_null_literal_name(name) || !is_integer_type(result) { return None; }
     let ScalarExpression::Binary { operator, left, right, .. } = right.as_ref() else { return None; };
@@ -22772,7 +22772,7 @@ fn checked_affine_old_output(
         _ => return None,
     };
     Some(TypedProofGoal::EntryAffine {
-        slot, relation: IntegerRelation::from_operator(&BinaryOperator::Equal)?,
+        slot, relation: IntegerRelation::from_operator(comparison)?,
         transform: Rc::new(super::checker_flow::IntegerAffineTransform::unit(reflected, offset)),
     })
 }
