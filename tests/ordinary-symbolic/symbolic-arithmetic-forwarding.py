@@ -8,7 +8,7 @@ import tempfile
 cli = Path(sys.argv[1]).resolve(strict=True)
 
 
-def package(path, name, layout):
+def package(path, name, layout, extra=""):
     (path / "src").mkdir(parents=True)
     (path / "wosy.toml").write_text(f"""
 [package]
@@ -31,6 +31,7 @@ builder = "never"
 run_runner = "never"
 [targets.app.profiles.dev]
 main_artifact = "main"
+{extra}
 """, encoding="utf-8")
 
 
@@ -42,19 +43,25 @@ operations = (
 )
 count = 0
 for layout in ("native", "wasm-wasip1"):
-    for boundary in ("same-file", "module"):
+    for boundary in ("same-file", "module", "dependency"):
         with tempfile.TemporaryDirectory(prefix="dev3-symbolic-arithmetic-forwarding-") as directory:
             root = Path(directory)
-            package(root, "app", layout)
+            package(root, "app", layout,
+                    '[dependencies.dep]\npath = "dep"' if boundary == "dependency" else "")
+            if boundary == "dependency":
+                package(root / "dep", "dep", layout)
             app = root / "src/main.w"
             for expr, maximum in operations:
                 provider = f"i32(i32,i32) math = fn(x,y) {{ {expr} }};\n"
                 context = {
                     "same-file": (provider, "math"),
                     "module": ('p = namespace app "math.w";\n', "p.math"),
+                    "dependency": ('p = namespace dep "main.w";\n', "p.math"),
                 }
                 if boundary == "module":
                     (root / "src/math.w").write_text(f"%%start\n{provider}%%end\n", encoding="utf-8")
+                if boundary == "dependency":
+                    (root / "dep/src/main.w").write_text(f"%%start\n{provider}%%end\n", encoding="utf-8")
                 prefix, call = context[boundary]
                 for cap in (maximum, maximum - 1):
                     app.write_text(
