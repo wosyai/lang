@@ -11713,15 +11713,7 @@ u8(u8) first = same(true);
 u8(u8) second = choose(false);
 if (first(7) != 8 || second(7) != 7) { core.system_panic(); };
 %%end"#;
-        let parsed = parse_source(source(), text.into(), &[]);
-        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-        let root = declarations.source.clone();
-        let prepared = prepare_scalar_project(
-            vec![(declarations, Vec::new())],
-            vec![root],
-            ScalarPreparationInputs { target_layout },
-        ).unwrap_or_else(|error| panic!("{target_layout:?}: {:?}", error.diagnostics));
+        let prepared = prepare_initializer_test(text, target_layout);
         let build = analyze_scalar_build(&prepared);
         assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
         for result in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
