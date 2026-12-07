@@ -402,6 +402,7 @@ fn validate_shape(node: &Node) -> Result<()> {
         SemanticComptime | SemanticBuild | SemanticCheck => count == 1,
         SemanticCheckPartial => count == 3,
         SemanticCheckModulePartial => count == 2,
+        SemanticCheckQuery => node.data.len() >= 65,
     };
     if good { Ok(()) } else { Err("invalid base source schema or node shape".into()) }
 }
@@ -435,6 +436,7 @@ enum Edge {
     SemanticBuild,
     SemanticCheck,
     SemanticSource,
+    SemanticCheckDependency,
 }
 
 fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
@@ -495,6 +497,7 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
         },
         SemanticComptime | SemanticBuild | SemanticCheck =>
             (Edge::SemanticSource, Exact(SourcePreparation)),
+        SemanticCheckQuery => (Edge::SemanticCheckDependency, Exact(SemanticCheckQuery)),
         Token | Annotations | Config => unreachable!("validated leaf"),
     }
 }
@@ -1057,3 +1060,6 @@ pub use main_flow_check_wire::ActivatedMainFlow;
 
 mod canonical_check_continuation;
 pub use canonical_check_continuation::CanonicalCheckSlot;
+
+mod canonical_check_queries;
+pub use canonical_check_queries::{CanonicalCheckQuery, CanonicalCheckQueryResult};

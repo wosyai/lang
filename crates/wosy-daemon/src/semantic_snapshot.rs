@@ -194,7 +194,7 @@ pub(super) struct SnapshotPlan {
     pub(super) _source: super::retention_plan::SourceRead,
 }
 
-fn intern(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()> {
+pub(super) fn intern(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()> {
     let bytes = node.encode();
     if Node::id(&bytes) != id { return Err("semantic node identity does not match its content".into()); }
     if let Some(old) = tx.get_for_update(&key(NODES, id))? {
