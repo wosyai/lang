@@ -10299,11 +10299,11 @@ u8(Pick) collect = fn(choice) {
     }, 3;
     if (factor == 2.5) { count + extra } else { 0 }
 };
-Pick choice = Pick::after;
-u8 count = 2;
-f64 factor = 1.5;
-count, factor = match (choice) { before { 4, 1.25 } after { 9, 2.5 } };
-if (count != 9 || factor != 2.5 || collect(choice) != 12) { core.system_panic(); };
+Pick global_choice = Pick::after;
+u8 global_count = 2;
+f64 global_factor = 1.5;
+global_count, global_factor = match (global_choice) { before { 4, 1.25 } after { 9, 2.5 } };
+if (global_count != 9 || global_factor != 2.5 || collect(global_choice) != 12) { core.system_panic(); };
 %%end";
     let parsed = crate::parse_source(source.clone(), text.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -10312,7 +10312,7 @@ if (count != 9 || factor != 2.5 || collect(choice) != 12) { core.system_panic();
         let project = crate::prepare_scalar_project(
             vec![(declarations, vec![])], vec![source.clone()],
             crate::ScalarPreparationInputs { target_layout },
-        ).expect("validate both ordered assignment lanes");
+        ).unwrap_or_else(|error| panic!("validate both ordered assignment lanes: {:?}", error.diagnostics));
         let build = analyze_scalar_build(&project);
         assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
         for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
