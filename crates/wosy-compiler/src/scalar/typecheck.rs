@@ -1757,8 +1757,22 @@ fn assignment_match_arm_types(
             outputs.push(ScalarType::Error);
             continue;
         }
-        let actual = typing.expression_type(value, context, &scope.types, &scope.names,
-            &scope.folded_names, diagnostics, unsafe_context, overloads, inference);
+        let source = match typing {
+            TailConditionalTyping::Program(program) => &program.source,
+            TailConditionalTyping::Module { module, .. } => &module.source,
+        };
+        // The match may itself be one of several operands, so its arms must
+        // determine their own output width; an outer suffix is not an arity.
+        let receivers = assignment_call_receivers(value, source, overloads,
+            expected.get(offset..).unwrap_or_default(), false);
+        let mut type_value = |inference: &mut ScalarInferenceBuilder<'_>| {
+            typing.expression_type(value, context, &scope.types, &scope.names, &scope.folded_names,
+                diagnostics, unsafe_context, overloads, inference)
+        };
+        let actual = match receivers {
+            Some(receivers) => inference.with_call_receivers(value, receivers, false, type_value),
+            None => type_value(inference),
+        };
         let lanes = inference.assignment_result(value)
             .or_else(|| inference.checked_non_core_call_outputs(value));
         let actual_types = lanes.map(|lanes| lanes.outputs.iter().map(|out| out.ty.clone()).collect())
