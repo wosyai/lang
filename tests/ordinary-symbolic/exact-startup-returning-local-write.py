@@ -136,7 +136,34 @@ wide_parallel_write = f"""%%start
     i8 saved = rotate(7);
     core.require(saved != 8, {report(189,"AFTER-WIDE")});
 %%end"""
+branch_effect_order = conditional.replace("revise(7)", "revise(0)")
+branch_narrow = invalid.replace("core.require(false,", "core.narrow(false,")
+nested_branch_effect = f"""%%start
+    i8(i8) revise = fn(entry) {{
+        i8 current = 2;
+        i8 prior = current;
+        current = if (entry > 0) {{
+            i8 adjusted = entry;
+            if (adjusted > 2) {{
+                core.require(false, {report(186, "INNER", '[{.path = "branch.json"; .state = adjusted;}]')});
+                adjusted + 1
+            }} else {{ adjusted }}
+        }} else {{ entry }};
+        core.require(prior != 2, {report(187, "AFTER-BRANCH", '[{.path = "result.json"; .state = current;}]')});
+        current
+    }};
+    i8 saved = revise(7);
+    core.require(saved != 8, {report(189, "RETURNED-BRANCH")});
+%%end"""
+branch_file = {"branch.json": b'{"type":{"kind":"i8"},"value":7}\n'}
+after_branch_files = dict(branch_file, **{"result.json": b'{"type":{"kind":"i8"},"value":8}\n'})
 cases = (
+    ("narrow-in-reached-arm", branch_narrow, (197,b"ARM-EFFECT",{}), (197,b"ARM-EFFECT",{})),
+    ("nested-reached-arm-effect", nested_branch_effect, (186,b"INNER",branch_file),
+        (186,b"INNERAFTER-BRANCHRETURNED-BRANCH",after_branch_files)),
+    ("authored-order-around-arm", branch_effect_order,
+        (196,b"PRIOR",{}), (196,b"PRIORARM-EFFECTUNCHANGED-OLD",
+            {"state.json":b'{"type":{"kind":"i8"},"value":2}\n'})),
     ("wide-parallel-exact-prestate", wide_parallel_write,
         (188, b"SLOT0;", {}), (188, wide_output, {})),
     ("parallel-exact-prestate", parallel_exact_write,
