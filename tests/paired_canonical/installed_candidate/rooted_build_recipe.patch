@@ -510,10 +510,10 @@ index dfe6ec2..44c0276 100644
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/objects.rs b/crates/wosy-cli/src/artifact_reuse/objects.rs
 new file mode 100644
-index 0000000..e174764
+index 0000000..a74a4c3
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/objects.rs
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,218 @@
 +//! Candidate CAS admission for bytes whose exact artifact inputs and signer
 +//! have already been checked. This module neither selects nor runs an artifact.
 +use std::{
@@ -584,6 +584,23 @@ index 0000000..e174764
 +        use rustix::fs::{open, Mode, OFlags};
 +        let directory = File::from(open(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
 +            Mode::empty())?);
++        Self::owned_directory(directory)
++    }
++
++    /// Resolve the project-local signed cache through held directory
++    /// descriptors. A symlink in an intermediate directory is not an
++    /// implicit source of otherwise signature-valid cache bytes.
++    pub(super) fn open_project(project: &Path) -> io::Result<Self> {
++        use rustix::fs::{open, openat, Mode, OFlags};
++        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
++        let mut current = File::from(open(project, flags, Mode::empty())?);
++        for name in [".wosy", "cas", "artifacts"] {
++            current = File::from(openat(&current, name, flags, Mode::empty())?);
++        }
++        Self::owned_directory(current)
++    }
++
++    fn owned_directory(directory: File) -> io::Result<Self> {
 +        let metadata = directory.metadata()?;
 +        if !metadata.is_dir() || metadata.uid() != rustix::process::geteuid().as_raw()
 +            || metadata.permissions().mode() & 0o777 != 0o700
@@ -832,10 +849,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..3677702
+index 0000000..14dcdc5
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,941 @@
+@@ -0,0 +1,992 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -970,7 +987,7 @@ index 0000000..3677702
 +/// dependency builder commands or permits a candidate to supply a key.
 +#[doc(hidden)]
 +pub struct PreparedSignedCatalogue {
-+    slots: BTreeMap<String, (wosy_protocol::LockedArtifactCatalogueRequest, LockedArtifactAuthority, ArtifactRoots, ArtifactCodegen)>,
++    slots: BTreeMap<String, (wosy_protocol::LockedArtifactCatalogueRequest, std::sync::Arc<LockedArtifactAuthority>, ArtifactRoots, ArtifactCodegen)>,
 +    cas: super::objects::ArtifactObjects,
 +}
 +
@@ -980,20 +997,25 @@ index 0000000..3677702
 +        variants: Vec<(String, wosy_protocol::LockedArtifactOwner, crate::declared_artifact_delivery::ObservedNamedArtifactInputs)>,
 +    ) -> Result<Option<Self>> {
 +        if variants.is_empty() { return Ok(None); }
-+        let path = project.join(".wosy/cas/artifacts");
-+        let cas = match super::objects::ArtifactObjects::open(&path) {
++        let cas = match super::objects::ArtifactObjects::open_project(project) {
 +            Ok(cas) => cas,
 +            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
 +            Err(error) => return Err(error.into()),
 +        };
-+        let locked = observe_locked_git_roster(project, variants.iter().map(|(_, owner, _)| owner.namespace.as_str()))?;
++        let mut authorities = BTreeMap::new();
++        for (namespace, (git, manifest)) in observe_locked_git_roster(
++            project, variants.iter().map(|(_, owner, _)| owner.namespace.as_str()),
++        )? {
++            if let Some(authority) = LockedArtifactAuthority::from_observed_manifest(git.revision(), manifest)? {
++                authorities.insert(namespace, (git.locked().clone(), std::sync::Arc::new(authority)));
++            }
++        }
 +        let mut slots = BTreeMap::new();
 +        for (name, owner, observed) in &variants {
-+            let Some((git, manifest)) = locked.get(owner.namespace.as_str()) else { continue; };
-+            if git.locked() != &owner.locked {
++            let Some((lock, authority)) = authorities.get(owner.namespace.as_str()) else { continue; };
++            if lock != &owner.locked {
 +                return Err("signed artifact owner differs from the consumer's exact locked package".into());
 +            }
-+            let Some(authority) = LockedArtifactAuthority::from_observed_manifest(git.revision(), manifest.clone())? else { continue; };
 +            let Some(codegen) = observed.codegen_with_observed_entry() else { continue; };
 +            let key = super::ArtifactKey::from_selected_inputs(&observed.roots, &codegen)?;
 +            let request = wosy_protocol::LockedArtifactCatalogueRequest {
@@ -1002,7 +1024,7 @@ index 0000000..3677702
 +                locked_revision: authority.revision.clone(),
 +                signing_keys: authority.keys.keys().cloned().collect(),
 +            };
-+            if slots.insert(name.clone(), (request, authority, observed.roots.clone(), codegen)).is_some() {
++            if slots.insert(name.clone(), (request, authority.clone(), observed.roots.clone(), codegen)).is_some() {
 +                return Err("duplicate compiler-selected signed variant".into());
 +            }
 +        }
@@ -1722,11 +1744,57 @@ index 0000000..3677702
 +            slots: BTreeMap::from([("main".into(), (wosy_protocol::LockedArtifactCatalogueRequest {
 +                namespace: "leaf".into(), locked: locks["leaf"].0.locked().clone(), artifact_key: offer.artifact_key,
 +                locked_revision: offer.locked_revision.clone(), signing_keys: vec![offer.signing_key.clone()],
-+            }, LockedArtifactAuthority::read(&consumer, "leaf").unwrap().unwrap(), inputs().0, inputs().1))]),
++            }, std::sync::Arc::new(LockedArtifactAuthority::read(&consumer, "leaf").unwrap().unwrap()), inputs().0, inputs().1))]),
 +            cas: super::super::objects::ArtifactObjects::open(&corrupt_path).unwrap(),
 +        };
 +        assert!(current.select(vec![("main".into(), vec![offer.clone()])]).unwrap().is_empty(),
 +            "optional corrupt bytes must leave this source variant for its ordinary builder");
++        let standard_cache = consumer.join(".wosy/cas/artifacts");
++        std::fs::create_dir_all(standard_cache.parent().unwrap()).unwrap();
++        std::fs::create_dir(&standard_cache).unwrap();
++        std::fs::set_permissions(&standard_cache, std::fs::Permissions::from_mode(0o700)).unwrap();
++        let standard = super::super::objects::ArtifactObjects::open_project(&consumer).unwrap();
++        standard.admit(binary.as_slice(), digest, binary.len() as u64).unwrap();
++
++        let build_root = consumer.join("build-tool-fixture");
++        std::fs::write(&build_root, b"fixture-selected-codegen").unwrap();
++        std::fs::set_permissions(&build_root, std::fs::Permissions::from_mode(0o700)).unwrap();
++        let mut exact = crate::declared_artifact_delivery::ObservedNamedArtifactInputs {
++            roots: roots.clone(), compiler_image: wosy_protocol::NodeId([10; 32]), compiler: "verified".into(),
++            llvm: "llvm-image".into(), runtime_ir: blake3::hash(b"runtime"), emitted_llvm: wosy_protocol::NodeId([11; 32]),
++            target: "app".into(), artifact: "dependency".into(), profile: "release".into(),
++            roster_name: "leaf".into(), selected_codegen: wosy_protocol::NodeId([12; 32]),
++            backend: "llvm".into(), output: "native".into(), builder_name: "consumer".into(),
++            builder: wosy_project::BuilderConfig { command: vec!["./build-tool-fixture".into()], args: vec![],
++                toolchain_identity: "consumer toolchain".into() },
++            direct_builder: None,
++        };
++        exact.direct_builder = crate::artifact_inputs::ObservedDirectBuilder::observe(&consumer, &exact.builder);
++        assert_eq!(exact.direct_builder.unwrap().bytes, blake3::hash(b"fixture-selected-codegen"));
++        let definition = wosy_protocol::LockedArtifactOwner {
++            namespace: "leaf".into(), entry: wosy_project::PackageRelativePath::new("src/leaf.w".into()).unwrap(),
++            locked: locks["leaf"].0.locked().clone(),
++        };
++        let claim = ArtifactProvenanceClaim::from_build(
++            &offer.locked_revision, exact.roots.clone(), exact.codegen_with_observed_entry().unwrap(), &digest,
++        ).unwrap().canonical_bytes().unwrap();
++        let signed_offer = wosy_protocol::ArtifactCatalogueOffer {
++            artifact_key: wosy_protocol::NodeId(*super::super::ArtifactKey::from_selected_inputs(
++                &exact.roots, &exact.codegen_with_observed_entry().unwrap()).unwrap().digest().as_bytes()),
++            signature: OpenSsl3Ed25519::sign(seed.as_bytes(), &claim).unwrap().to_vec(),
++            canonical_manifest: claim, ..offer.clone()
++        };
++        let select_product = PreparedSignedCatalogue::prepare(
++            &consumer, vec![("leaf".into(), definition, exact)],
++        ).unwrap().unwrap();
++        assert_eq!(select_product.requests()[0].1.artifact_key, signed_offer.artifact_key);
++        let secured = select_product.select(vec![("leaf".into(), vec![signed_offer])]).unwrap();
++        assert_eq!(secured["leaf"].image.digest, digest);
++        let alias = consumer.join("directory-alias-test");
++        std::fs::create_dir(&alias).unwrap();
++        std::os::unix::fs::symlink(consumer.join(".wosy"), alias.join(".wosy")).unwrap();
++        assert!(super::super::objects::ArtifactObjects::open_project(&alias).is_err(),
++            "an intermediate symlink must not select a different workspace's cache");
 +        let wrong_scope = wosy_protocol::BuildSourceSelection {
 +            target: "not-selected".into(), ..selected.clone()
 +        };
