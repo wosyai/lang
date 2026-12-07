@@ -290,7 +290,7 @@ impl ProductComposition {
                     relation,transform_expression(slots.get(*arguments.get(slot)?)?,transform)?),
             };
             let [declared]=provider.boundary.results.as_slice()else{return None;};
-            ensure_expression_type(&expected,&domains,&declared.ty)?;
+            ensure_expression_type(&expected,&domains,cuts,&declared.ty,work)?;
             let Some(point)=constrained_point(domains,cuts,output,relation.complement(),&expected,work)?
                 else{continue;};
             let cells=arguments.iter().map(|i|Some(Rc::new(IntegerSet::singleton(&evaluate_at(slots.get(*i)?,&point)?))))
@@ -308,18 +308,22 @@ impl ProductComposition {
     ) -> Option<Vec<Vec<Rc<IntegerSet>>>> {
         if args.len()!=parameters.len() {return None;}
         let mut boxes=Vec::with_capacity(self.lanes.len());
-        for (inputs,binding,_) in &self.lanes {
+        for (inputs,binding,cuts) in &self.lanes {
             let mut row=Vec::with_capacity(args.len());
             for (arg,parameter) in args.iter().zip(parameters) {
-                let (lo,hi)=super::super::typecheck::integer_bounds(parameter)?;
                 let expression=argument_expression(arg,binding)?;
+                ensure_expression_type(&expression,inputs,cuts,parameter,work)?;
                 let image=match expression {
                     IntegerPairPartitionOutput::Singleton(value)=>value,
                     IntegerPairPartitionOutput::InputAlias(axis)=>inputs.get(axis)?.clone(),
                     IntegerPairPartitionOutput::InputAffine(axis,t)=>{
-                        let input=inputs.get(axis)?;
-                        t.fits(input,&lo,&hi)?;
-                        Rc::new(t.apply(input,false))
+                        let raw=t.apply(inputs.get(axis)?,false);
+                        let bounds=IntegerSet::from_type(parameter)?;
+                        Rc::new(match raw.intersection(&bounds) {
+                            IntegerIntersection::Unchanged=>raw,
+                            IntegerIntersection::Changed(v)=>v,
+                            IntegerIntersection::Empty=>return None,
+                        })
                     }
                 };
                 charge_call_work(work,image.interval_count().saturating_add(1))?;
@@ -429,7 +433,7 @@ impl ProductComposition {
                     PartitionedProofGoal::EntryAffineComparison {slot, transform, relation} => {
                         let wanted=transform_expression(values.get(slot)?,transform)?;
                         let [declared]=provider.boundary.results.as_slice() else{return None;};
-                        ensure_expression_type(&wanted,&domains,&declared.ty)?;
+                        ensure_expression_type(&wanted,&domains,cuts,&declared.ty,work)?;
                         (relation,wanted)
                     }
                     PartitionedProofGoal::Literal(relation,bound)=>
@@ -911,18 +915,27 @@ fn constrained_point(
 
 
 fn ensure_expression_type(
-    expression:&IntegerPairPartitionOutput, domains:&[Rc<IntegerSet>], ty:&ScalarType,
+    expression:&IntegerPairPartitionOutput, domains:&[Rc<IntegerSet>], cuts:&[difference::DifferenceCut],
+    ty:&ScalarType, work:&mut usize,
 ) -> Option<()> {
     let (lo,hi)=super::super::typecheck::integer_bounds(ty)?;
-    match expression {
+    let fits=match expression {
         IntegerPairPartitionOutput::Singleton(n) => {
             let n=n.singleton_value()?;
-            (n>=&lo && n<=&hi).then_some(())
+            n>=&lo && n<=&hi
         }
         IntegerPairPartitionOutput::InputAlias(axis) => {
             let (first,last)=domains.get(*axis)?.extremes()?;
-            (first>=&lo && last<=&hi).then_some(())
+            first>=&lo && last<=&hi
         }
-        IntegerPairPartitionOutput::InputAffine(axis,t)=>t.fits(domains.get(*axis)?,&lo,&hi),
+        IntegerPairPartitionOutput::InputAffine(axis,t)=>t.fits(domains.get(*axis)?,&lo,&hi).is_some(),
+    };
+    if fits {return Some(());}
+    if cuts.is_empty(){return None;}
+    for (op,bound) in [(BinaryOperator::Less,lo),(BinaryOperator::Greater,hi)] {
+        let goal=IntegerRelation::from_operator(&op)?;
+        let bound=IntegerPairPartitionOutput::Singleton(Rc::new(IntegerSet::singleton(&bound)));
+        if constrained_point(domains.to_vec(),cuts,expression,goal,&bound,work)?.is_some(){return None;}
     }
+    Some(())
 }

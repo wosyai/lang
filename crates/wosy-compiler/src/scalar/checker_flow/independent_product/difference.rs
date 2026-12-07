@@ -124,6 +124,9 @@ fn signed_point(
 pub(super) fn feasible_point(
     domain: &[Rc<IntegerSet>], cuts: &[DifferenceCut], work: &mut usize,
 ) -> Option<Option<Vec<BigInt>>> {
+    if cuts.is_empty() {
+        return Some(domain.iter().map(|values| values.extremes().map(|(first,_)|first.clone())).collect());
+    }
     let intervals: Vec<Vec<_>> = domain.iter().map(|d| d.intervals().collect()).collect();
     if intervals.iter().any(Vec::is_empty) { return Some(None); }
     let mut cursor = vec![0; intervals.len()];
