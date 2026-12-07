@@ -8604,7 +8604,10 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             let matches_plain_snapshot = snapshot_candidate
                 && closed_snapshot_history(body, linked_fixed_snapshot);
             let plain_unit_tree = search.proof_free_scalar_initializers && *expected == ScalarType::Unit
-                && (!body.call_occurrences.is_empty() || closed_startup_lexical_literal_writes(body))
+                && (!body.call_occurrences.is_empty() || closed_startup_lexical_literal_writes(body)
+                    || body.structure.checker_directives.iter().any(|(site, directive)|
+                        directive.operation == CheckerOperation::Narrow
+                        && super::checker_flow::exact_startup_ordinary_atom(&body.structure, *site)))
                 && closed_actual_unit_with_scalar_history_frame(body);
             let ordinary_qualified = search.proof_free_scalar_initializers
                 && (matches_plain_scalar || plain_unit_tree || (*expected == ScalarType::Unit
@@ -17004,7 +17007,7 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
         })
         && (witness_history_directives(body, true) || (actual
             && body.structure.checker_directives.iter().all(|(site, directive)|
-                directive.operation == CheckerOperation::Require
+                matches!(directive.operation, CheckerOperation::Require | CheckerOperation::Narrow)
                 && super::checker_flow::exact_startup_ordinary_atom(&body.structure, *site)
                 && !directive.output.has_module_values
                 && directive.output.state_files.is_empty()
