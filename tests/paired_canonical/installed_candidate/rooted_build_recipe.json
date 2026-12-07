@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "1cdb997c5ebfa74049b260376d039bcf9c38bc61",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "aad51bbd6f334fdddfe1bfef9527b9c11dfe0991f5ad88329cbe825620be758b",
+  "patch_sha256": "2302dde1a48e5a2fa7d4cde9c4556721e982ed323584bc8cd09cf7cf92351645",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -278,7 +278,7 @@
       "path": "crates/wosy-cli/src/configured_check.rs",
       "base": "dev3",
       "base_sha256": "9da8ed9699d7f655f7cea72969008b5165933811d4131aa6717e720f5bf52588",
-      "sha256": "a94e3325952e5442b515c56baec64c55466a6fa0d404ae0cfe2b0113f9edd11a"
+      "sha256": "767ed87e07c6f180d055badf6af6738c814ef06cfe6d2a95551f05c33ecf31f6"
     },
     {
       "path": "crates/wosy-cli/src/configured_check_delivery.rs",

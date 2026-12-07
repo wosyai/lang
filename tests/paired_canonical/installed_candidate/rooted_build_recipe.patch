@@ -1920,7 +1920,7 @@ index 648189b..fc02d4b 100644
 +}
 +
 diff --git a/crates/wosy-cli/src/configured_check.rs b/crates/wosy-cli/src/configured_check.rs
-index dcd5e49..b904cd9 100644
+index dcd5e49..3037366 100644
 --- a/crates/wosy-cli/src/configured_check.rs
 +++ b/crates/wosy-cli/src/configured_check.rs
 @@ -9,7 +9,7 @@ use wosy_compiler::{
@@ -1993,7 +1993,15 @@ index dcd5e49..b904cd9 100644
  fn normalized_output_path(requested: &str) -> Option<PathBuf> {
      if requested.as_bytes().contains(&0) {
          return None;
-@@ -259,9 +298,20 @@ fn prepare_configured_target(
+@@ -207,6 +246,7 @@ fn normalized_output_path(requested: &str) -> Option<PathBuf> {
+         && components.all(|component| matches!(component, Component::Normal(_)))).then_some(path)
+ }
+
++#[derive(Debug)]
+ pub(crate) enum ConfiguredCheckLoadError {
+     Root,
+     Manifest(String),
+@@ -259,9 +299,20 @@ fn prepare_configured_target(
      prepare_target_from_manifest(&root, &configuration, &manifest, target, profile, scope, dormant_paths)
  }
 
@@ -2015,7 +2023,7 @@ index dcd5e49..b904cd9 100644
  ) -> Result<PreparedConfiguredCheckReceipt, ConfiguredCheckLoadError> {
      use ConfiguredCheckLoadError as LoadError;
      let target = configuration.resolve_target(target).map_err(|_| LoadError::Target)?;
-@@ -277,7 +327,8 @@ fn prepare_target_from_manifest(
+@@ -277,7 +328,8 @@ fn prepare_target_from_manifest(
          ),
      };
      let opaque_artifact=configuration.builders.contains_key(&artifact.builder);
@@ -2025,7 +2033,7 @@ index dcd5e49..b904cd9 100644
  }
 
  pub(crate) fn check_target_with_dependencies(
-@@ -310,7 +361,7 @@ pub(crate) fn check_targets_with_private_authored_limit(
+@@ -310,7 +362,7 @@ pub(crate) fn check_targets_with_private_authored_limit(
      limit: std::num::NonZeroUsize,
  ) -> Result<Vec<ConfiguredCheckReceipt>, ConfiguredCheckLoadError> {
      let prepared = map_dependency_owners(root, target, profile, scope, std::convert::identity)?;
@@ -2034,30 +2042,30 @@ index dcd5e49..b904cd9 100644
  }
 
  pub(crate) fn check_target_with_private_authored_limit(
-@@ -319,11 +370,20 @@ pub(crate) fn check_target_with_private_authored_limit(
+@@ -319,11 +371,20 @@ pub(crate) fn check_target_with_private_authored_limit(
  ) -> Result<Vec<ConfiguredCheckReceipt>, ConfiguredCheckLoadError> {
      let prepared = prepare_configured_target(root, target, profile, scope,
          (scope == ScalarCheckerScope::MainFlowOnly).then(Vec::new))?;
 -    Ok(run_private_prepared_owners(vec![prepared], limit))
 +    Ok(run_private_prepared_owners(vec![prepared], limit, None))
- }
-
--fn run_private_prepared_owners(
++}
++
 +pub(crate) fn run_private_prepared_owners(
-     prepared: Vec<PreparedConfiguredCheckReceipt>, limit: std::num::NonZeroUsize,
++    prepared: Vec<PreparedConfiguredCheckReceipt>, limit: std::num::NonZeroUsize,
 +    queries: Option<std::rc::Rc<dyn wosy_compiler::ScalarCheckQueryStore>>,
 +) -> Vec<ConfiguredCheckReceipt> {
 +    run_private_prepared_owners_with_sessions(prepared, limit,
 +        |index| (index == 0).then(|| queries.clone()).flatten())
-+}
-+
+ }
+
+-fn run_private_prepared_owners(
 +pub(crate) fn run_private_prepared_owners_with_sessions(
-+    prepared: Vec<PreparedConfiguredCheckReceipt>, limit: std::num::NonZeroUsize,
+     prepared: Vec<PreparedConfiguredCheckReceipt>, limit: std::num::NonZeroUsize,
 +    mut sessions: impl FnMut(usize) -> Option<std::rc::Rc<dyn wosy_compiler::ScalarCheckQueryStore>>,
  ) -> Vec<ConfiguredCheckReceipt> {
      // Input failures precede selection and any staged output, even if a
      // previous package would exhaust the shared authored quota.
-@@ -338,7 +398,7 @@ fn run_private_prepared_owners(
+@@ -338,7 +399,7 @@ fn run_private_prepared_owners(
          DependencyBoundedProof(PreparedScalarOrderedCheck),
      }
      let mut owners = Vec::with_capacity(prepared.len());
@@ -2066,7 +2074,7 @@ index dcd5e49..b904cd9 100644
          let classified = check.and_then(|check| {
              if index == 0 {
                  return Ok(Owner::Primary(check));
-@@ -359,10 +419,14 @@ fn run_private_prepared_owners(
+@@ -359,10 +420,14 @@ fn run_private_prepared_owners(
      }
      let mut remaining = limit.get();
      let mut selected = Vec::new();
@@ -2083,7 +2091,7 @@ index dcd5e49..b904cd9 100644
                      if report.directives.is_empty() { Ok(report) }
                      else { Err(ScalarOrderedCheckerOutcome::Unsupported) }
                  });
-@@ -371,7 +435,9 @@ fn run_private_prepared_owners(
+@@ -371,7 +436,9 @@ fn run_private_prepared_owners(
                  continue;
              }
              Owner::DependencyBoundedProof(check) if remaining == 0 => {
@@ -2094,7 +2102,7 @@ index dcd5e49..b904cd9 100644
                  if outcome.is_err() { return vec![ConfiguredCheckReceipt { root, outcome, texts }]; }
                  selected.push(ConfiguredCheckReceipt { root, outcome, texts });
                  continue;
-@@ -379,10 +445,14 @@ fn run_private_prepared_owners(
+@@ -379,10 +446,14 @@ fn run_private_prepared_owners(
              authored => authored,
          };
          let Some(cap) = std::num::NonZeroUsize::new(remaining) else { continue; };
@@ -2113,7 +2121,7 @@ index dcd5e49..b904cd9 100644
          } {
              Ok(report) => report,
              Err(error) => return vec![ConfiguredCheckReceipt { root, outcome: Err(error), texts }],
-@@ -418,10 +488,20 @@ pub(crate) fn check_direct_dependency_primary(
+@@ -418,10 +489,20 @@ pub(crate) fn check_direct_dependency_primary(
 
  fn prepare_resolved_dependency_primary(
      selection: &wosy_project::DirectDependencyCheckTarget,
@@ -2135,7 +2143,7 @@ index dcd5e49..b904cd9 100644
      )
  }
 
-@@ -431,12 +511,12 @@ fn prepare_configured_proof_scope(
+@@ -431,12 +512,12 @@ fn prepare_configured_proof_scope(
      checkout: Option<&wosy_project::packages::GitDirectory>,
      opaque_artifact: bool,
      exports: Option<&BTreeMap<String, String>>,
@@ -2151,7 +2159,7 @@ index dcd5e49..b904cd9 100644
      let (purpose, dormant_paths) = match selection {
          DormantSelection::Explicit(paths) => {
              if checkout.is_some() { return Err(LoadError::DormantPath); }
-@@ -455,14 +535,32 @@ fn prepare_configured_proof_scope(
+@@ -455,14 +536,32 @@ fn prepare_configured_proof_scope(
              (CanonicalLoadPurpose::PackageProofs(sources, checkout.cloned()), (paths, true))
          }
      };
@@ -2186,7 +2194,7 @@ index dcd5e49..b904cd9 100644
      let selected_root = loaded.graph.nodes.first().map(|entry| crate::canonical_loader::compiler_source_identity(&entry.source, &entry.content_revision));
      let check = prepare_loaded_scalar_ordered_local_proof_contexts(
          loaded.declarations, loaded.proofs.into_values().chain(loaded.reached_dependency_proofs), loaded.initialization_order,
-@@ -476,7 +574,7 @@ fn prepare_configured_proof_scope(
+@@ -476,7 +575,7 @@ fn prepare_configured_proof_scope(
          Some(_) => Ok(prepared),
          None => Err(ScalarOrderedCheckerOutcome::Unsupported),
      });
@@ -2195,7 +2203,7 @@ index dcd5e49..b904cd9 100644
  }
 
  #[derive(Debug, PartialEq)]
-@@ -550,6 +648,99 @@ mod tests {
+@@ -550,6 +649,99 @@ mod tests {
          }
      }
 
@@ -2242,7 +2250,7 @@ index dcd5e49..b904cd9 100644
 +main_artifact = "main"
 +"#)).unwrap();
 +            let text = r#"%%start
-+math = namespace app "src/math.w";
++math = namespace app "math.w";
 +i32 value = 5 + 7;
 +core.require(value == 12, { .stdout = "wrong"; .stderr = ""; .code = 1; .files = []; });
 +%%end
@@ -2259,7 +2267,7 @@ index dcd5e49..b904cd9 100644
 +                    Some("app"), "dev", scope, Some(Vec::new()), |_, _| Ok(None), |id, fresh| {
 +                        files.insert(id.clone(), fresh.result().canonical_cst().clone());
 +                        Ok(())
-+                    }).unwrap_or_else(|_| panic!("cannot capture Check fixture"));
++                    }).unwrap();
 +                let graph = live.graph.clone();
 +                assert_eq!(files.len(), graph.nodes.len());
 +                assert_eq!(graph.nodes.len(), 2);
@@ -2295,7 +2303,7 @@ index dcd5e49..b904cd9 100644
      #[cfg(windows)]
      #[test]
      fn planned_output_paths_reject_drive_prefixes_in_interior_components() {
-@@ -558,3 +749,4 @@ mod tests {
+@@ -558,3 +750,4 @@ mod tests {
          }
      }
  }
