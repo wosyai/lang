@@ -172,11 +172,16 @@ batch. An ineligible member leaves the existing selection unchanged.
 An interruption during durable storage may leave unindexed verified
 bytes, but cannot acknowledge an incomplete batch.
 
-These signed-component tests do not establish signed selection by the
-public CLI. The candidate does not yet skip arbitrary external builders,
-wire the signed dependency variants through the public artifact roster,
-or qualify the installed socket. A retained compiler IR hit is not a
-retained binary hit.
+The packaged Linux consumer branch asks the same owner for candidate metadata
+only for a variant rooted in a locked dependency's admitted entry. It verifies
+the exact key and Git revision again, then accepts a binary only from its
+own verified project CAS. A missing or invalid candidate leaves that variant
+in the ordinary LLVM/body demand. Exact signed Git and transport fixtures
+exercise signature/source validation, sealed staging and selective LLVM
+selection separately. They do not prove that ordinary source lowering
+discovers every dependency entry, that a package is installed, or that
+arbitrary external builders may be skipped. A retained compiler IR hit is
+not a retained binary hit.
 
 #### Package entrypoint without an instrumentation switch
 
@@ -194,8 +199,8 @@ retains the same executable bytes. Its literal builder tests routing rather than
 Native/WASI execution; the independent real-tool harness tests both layouts.
 The feature-enabled package source has passed Cargo Check. A host that refuses
 the required filesystem-local AF_UNIX socket cannot qualify this installed
-entrypoint. The change does not publish an installation or claim support for
-signed dependency variants in the public CLI.
+entrypoint. The package feature does not publish an installation, and an
+in-process fixture cannot establish installed signed artifact selection.
 
 #### Per-variant executable and LLVM retention
 
@@ -215,6 +220,15 @@ literal fixture builder; clang/LLD/Wasmtime qualification is separate.
 The catalogue's accepted-source publication stores its root protection in the
 same durable graph transaction as the qualified artifact offer, after binary
 custody. Publication against a signed dependency additionally compares the
-exact locked-input identity against the selected authored root. This does not
-claim that the public compiler already routes independently selected signed
-dependency binaries through the full installed artifact roster.
+exact locked-input identity against the selected authored root. A declared
+artifact can use an independently admitted entry without changing the owner of
+the containing authored graph; an unrelated application edit then need not
+invalidate the dependency's cut. The fixture supplies the internal lowering
+output directly rather than asserting that ordinary source lowering already
+provides it.
+
+Generated roster directories have explicit writer and reader leases.
+After Build publishes a complete selection, cleanup may reclaim only
+version-marked generations that no current binary or manifest references
+and that no cooperating reader or producer still holds. Unmarked directories
+are not assumed to be generated cache data.
