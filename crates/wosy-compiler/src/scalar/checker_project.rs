@@ -8721,6 +8721,12 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 .then_some(leaf)
         });
         #[cfg(feature = "internal-checker")]
+        let ordinary_result_pair = ACTUAL_STARTUP && pair_receivers.is_some()
+            && !self.observer.named_exact_watch(target).is_some_and(|watch| watch.result_pair) && self.permits_authored_startup_scalars()
+            && pure_result_pair_proof(body) && body.structure.module_storage_uses.is_empty()
+            && body.callable_escapes.is_empty() && body.contextual_formal().is_none()
+            && collection.is_some_and(|(caller, _)| caller == &owner.source);
+        #[cfg(feature = "internal-checker")]
         let (startup_named, startup_plain_scalar, startup_ranked, startup_cited, startup_wide_rank, plain_unit_root) = if let Some((caller, ordered)) = collection.filter(|(_, ordered)| ordered.failures.borrow().startup_search.is_some()) {
             let effects = ordered.failures.borrow();
             let mut search = effects.startup_search.as_ref().ok_or(ProjectCheck::Unsupported)?.borrow_mut();
@@ -8742,7 +8748,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && closed_startup_qualified_scalar_wrapper(body, &owner.source);
             let matches_plain_scalar = search.proof_free_scalar_initializers
                 && ordered.startup_site.is_some()
-                && ((is_integer_type(expected) || (module_bool_initializer && *expected == ScalarType::Bool))
+                && (ordinary_result_pair
+                    || (is_integer_type(expected) || (module_bool_initializer && *expected == ScalarType::Bool))
                     && closed_startup_scalar_history(body)
                     || (is_integer_type(expected) && caller == &owner.source
                         && (closed_startup_integer_chain_frame(body, &owner.source)
@@ -8940,12 +8947,6 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         {
             return Err(ProjectCheck::Unsupported);
         }
-        #[cfg(feature = "internal-checker")]
-        let ordinary_result_pair = ACTUAL_STARTUP && pair_receivers.is_some()
-            && named_literal.is_none() && self.permits_authored_startup_scalars()
-            && pure_result_pair_proof(body) && body.structure.module_storage_uses.is_empty()
-            && body.callable_escapes.is_empty() && body.contextual_formal().is_none()
-            && collection.is_some_and(|(caller, _)| caller == &owner.source);
         if let Some(receivers) = pair_receivers {
             #[cfg(feature = "internal-checker")]
             if ACTUAL_STARTUP && (ordinary_result_pair || named_literal.is_some_and(|watch| watch.result_pair))
