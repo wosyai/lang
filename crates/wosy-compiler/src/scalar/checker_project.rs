@@ -16454,7 +16454,7 @@ fn closed_startup_scalar_history(body: &FunctionCallSites) -> bool {
         // Boolean formals lower to ordinary typed predicates, rather than
         // the older literal/integer predicate table. Both identify only the
         // same authenticated directive and never evaluate a hypothetical call.
-        && witness_history_directives_mode(body, bool_result, bool_result)
+        && witness_history_directives_mode(body, bool_result, bool_result, false)
 }
 
 /// Authenticate shape only. The live exact cursor still checks each
@@ -16468,7 +16468,7 @@ fn closed_pure_integer_chain_frame(body: &FunctionCallSites, owner: &SourceIdent
 fn closed_startup_integer_chain_frame(body: &FunctionCallSites, owner: &SourceIdentity) -> bool {
     body.checker_closed_calling_frame() && body.contextual_formal().is_none()
         && body.structure.checker_ordinary_directive_calls.is_empty()
-        && witness_history_directives_mode(body, true, false)
+        && witness_history_directives_mode(body, true, false, false)
         && closed_integer_chain_arguments(body, owner, true)
 }
 
@@ -16538,11 +16538,11 @@ fn literal_history_directives(body: &FunctionCallSites) -> bool {
 
 #[cfg(feature = "internal-checker")]
 fn witness_history_directives(body: &FunctionCallSites, compound: bool) -> bool {
-    witness_history_directives_mode(body, compound, false)
+    witness_history_directives_mode(body, compound, false, false)
 }
 
 #[cfg(feature = "internal-checker")]
-fn witness_history_directives_mode(body: &FunctionCallSites, compound: bool, bool_formal: bool) -> bool {
+fn witness_history_directives_mode(body: &FunctionCallSites, compound: bool, bool_formal: bool, conditional_local: bool) -> bool {
     use super::checker_directive::{CheckerStateSelection, CheckerStateType};
     use super::reference::CheckerOrdinaryBoolean;
     let authenticated_boolean_formal = |tree: &CheckerOrdinaryBoolean| {
@@ -16550,6 +16550,15 @@ fn witness_history_directives_mode(body: &FunctionCallSites, compound: bool, boo
         bool_formal && body.boundary.checker_parameter_bindings.as_deref().is_some_and(|bindings|
             bindings.iter().zip(&body.boundary.parameters).any(|(entry, formal)|
                 binding == entry && formal.ty == ScalarType::Bool))
+    };
+    let authenticated_conditional_local = |mut tree: &CheckerOrdinaryBoolean| {
+        if !conditional_local { return false; }
+        while let CheckerOrdinaryBoolean::Not(inner) = tree { tree = inner; }
+        let CheckerOrdinaryBoolean::Binding(binding) = tree else { return false; };
+        body.structure.checker_ordinary_scalar_locals.values().any(|local|
+            &local.binding == binding
+                && matches!(local.kind, super::reference::CheckerOrdinaryScalarLocalKind::Conditional)
+                && body.structure.checked_types.expressions.get(&local.source) == Some(&ScalarType::Bool))
     };
     body.structure.checker_directives.iter().all(|(site, directive)| matches!(directive.operation,
         CheckerOperation::Require | CheckerOperation::Narrow)
@@ -16559,7 +16568,7 @@ fn witness_history_directives_mode(body: &FunctionCallSites, compound: bool, boo
                     super::checker_flow::call_free_history_boolean(tree)
                     || (directive.operation == CheckerOperation::Require
                         && (super::checker_flow::single_lexical_requirement(tree).is_some()
-                            || authenticated_boolean_formal(tree)))
+                            || authenticated_boolean_formal(tree) || authenticated_conditional_local(tree)))
                     || (directive.operation == CheckerOperation::Narrow
                         && body.structure.checker_has_exact_boolean_narrow
                         && !body.structure.checker_has_unsupported_boolean_narrow_body
@@ -17161,7 +17170,7 @@ fn closed_conditional_scalar_unit(body: &FunctionCallSites) -> bool {
         && structure.checker_ordinary_scalar_locals.values().any(|local| matches!(local.kind, LocalKind::Conditional))
         && structure.checker_ordinary_scalar_locals.values().all(|local|
             matches!(local.kind, LocalKind::Conditional | LocalKind::Copy | LocalKind::BoolLiteral(_) | LocalKind::BoolComparison(_)))
-        && witness_history_directives(body, true)
+        && witness_history_directives_mode(body, true, false, true)
 }
 
 #[cfg(feature = "internal-checker")]
