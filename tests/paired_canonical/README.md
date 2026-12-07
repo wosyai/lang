@@ -40,3 +40,28 @@ Parse/Build/Run/Check/Run lifecycle with its declared builder and runner, and
 checks that running Check neither rewrites the Build manifest nor changes the
 artifact. This is command independence and parity evidence, not evidence that
 the four commands already share preparation nodes.
+
+## Distinguish source reuse from Check query reuse
+
+The Dev6 Linux CLI's ordinary opt-in Parse reads an acknowledged authored CST
+from the existing Build source store, only for the same project, target, entry
+path, source digest and parser policy. It leaves other project files out of the
+root-only Parse key. The incremental-generations test uses the public command
+and checks warm/cold byte equality, an unrelated dependency edit, parser-policy
+mismatch, and fresh diagnostics after an entry edit.
+
+The daemon regression `ordinary_edit_reparses_only_changed_leaf_and_keeps_independent_subgraphs`
+uses real client preparation and daemon publication. An edit to an imported leaf
+parses 1 of 5 files, reuses the other 4 authored CSTs, changes semantic module roots
+only for the leaf and its two dependents, keeps the two independent module roots,
+and produces the same graph root as preparing cold. This test isn't a claim
+about Check queries: the pinned installed Check provider still prepares its own
+input and restores an exact whole-startup continuation.
+
+Acceptance for incremental Check must additionally edit one provider in a
+project with two independent providers, on each supported layout. An observer
+at the actual Dev3 query work/restore boundary must independently report the
+changed provider and its consumers recomputed and the unrelated owners restored
+without evaluation. The resulting report and diagnostics must match a cold
+Check of the same edited project. A fresh receipt after invalidating the whole
+startup is not evidence of this.
