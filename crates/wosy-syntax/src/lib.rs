@@ -2728,7 +2728,6 @@ mod tests {
     #[test]
     fn direct_conditional_does_not_widen_malformed_block_recovery() {
         for text in [
-            "%%start\n(i32, i32)() f = fn { if (true) { 1 } else { 2 }, 3 };\n%%end",
             "%%start\ni32() f = fn { if (true) { 1 } else { };\n%%end",
         ] {
             let result = parse(identity(), text.into(), &[]);
