@@ -9,24 +9,43 @@ fn ordinary_entry_type<'ctx>(
     state: &EmitState<'ctx, '_>,
     signature: &ScalarType,
 ) -> Result<(FunctionType<'ctx>, Option<BasicTypeEnum<'ctx>>), String> {
+    #[derive(PartialEq)]
+    enum InlineNominal {
+        Record(crate::ScalarStructId),
+        Variant(crate::ScalarEnumId),
+    }
     fn fixed_passive(
         state: &EmitState<'_, '_>,
         ty: &ScalarType,
-        path: &mut Vec<crate::ScalarStructId>,
+        path: &mut Vec<InlineNominal>,
     ) -> bool {
         match ty {
             ScalarType::Unit | ScalarType::Bool | ScalarType::Char
             | ScalarType::F32 | ScalarType::F64 => true,
             ScalarType::Array { element, .. } => fixed_passive(state, element, path),
-            // A tag-only enum has no physical address or result sidecar.
-            ScalarType::Enum(id) => state.layouts.enumeration(id)
-                .is_some_and(|entry| entry.layout.size == 4 && entry.layout.alignment == 4
-                    && entry.variant_types.iter().all(Vec::is_empty)),
-            ScalarType::Struct(id) if !path.contains(id) => {
+            ScalarType::Enum(id) => {
+                let marker = InlineNominal::Variant(id.clone());
+                if path.contains(&marker) {
+                    return false;
+                }
+                let Some(layout) = state.layouts.enumeration(id) else {
+                    return false;
+                };
+                path.push(marker);
+                let passive = layout.variant_types.iter().flatten()
+                    .all(|field| fixed_passive(state, field, path));
+                path.pop();
+                passive
+            }
+            ScalarType::Struct(id) => {
+                let marker = InlineNominal::Record(id.clone());
+                if path.contains(&marker) {
+                    return false;
+                }
                 let Ok(decl) = structure(state.structs, id.clone()) else {
                     return false;
                 };
-                path.push(id.clone());
+                path.push(marker);
                 let passive = decl.fields.iter().all(|field| fixed_passive(state, &field.ty, path));
                 path.pop();
                 passive

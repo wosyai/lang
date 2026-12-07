@@ -11629,3 +11629,39 @@ if (select(make()) != 12 || select(make_value()) != 12) {
         }
     }
 }
+
+#[test]
+fn passive_enum_payload_moves_through_typed_indirect_calls() {
+    let text = r#"%%start
+enum Data { none; item(u8,u8); }
+Data(bool) produce = fn(flag) {
+    if (flag) { Data::item(3,8) } else { Data.none }
+};
+u8(Data) read = fn(input) {
+    match (input) {
+        none { 0 }
+        item(left,right) { left + right }
+    }
+};
+Data(bool) producer = produce;
+u8(Data) consumer = read;
+Data payload = producer(true);
+Data empty = producer(false);
+if (consumer(payload) != 11 || consumer(empty) != 0) { core.system_panic(); };
+%%end"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for emitted in [
+            emit_scalar_build_single_module_llvm(&build),
+            emit_scalar_build_project_llvm(&build),
+        ] {
+            let ir = emitted.expect("passive enum payload with inline lifetime").to_text();
+            assert!(ir.lines().any(|line| line.contains("call [")
+                && line.contains(" x i8] %callable_code")), "{ir}");
+            assert!(ir.contains("call i8 %callable_code"), "{ir}");
+            assert!(ir.contains("switch i32"), "{ir}");
+        }
+    }
+}
