@@ -177,3 +177,22 @@ public CLI. The candidate does not yet skip arbitrary external builders,
 wire the signed dependency variants through the public artifact roster,
 or qualify the installed socket. A retained compiler IR hit is not a
 retained binary hit.
+
+#### Package entrypoint without an instrumentation switch
+
+The rooted recipe has a separate `installed-retained-owner` package feature.
+With the installed companion digest bound at packaging time, Parse, Check,
+Build and Run use that companion without reading the qualification switch
+`WOSY_TEST_USER_DAEMON`. The legacy fixture continues to provide diagnostic
+receipts independently; the retained package does not include that observer.
+
+Use `WOSY_QUALIFY_RETAINED_PACKAGE=1` with `run_global_candidate.sh` and the
+rooted recipe to test the actual installed entrypoint. The disposable test checks
+Parse and Check without selecting an executable, Build then Run, no second
+builder invocation on an unchanged Build, and a fresh runner manifest that
+retains the same executable bytes. Its literal builder tests routing rather than
+Native/WASI execution; the independent real-tool harness tests both layouts.
+The feature-enabled package source has passed Cargo Check. A host that refuses
+the required filesystem-local AF_UNIX socket cannot qualify this installed
+entrypoint. The change does not publish an installation or claim support for
+signed dependency variants in the public CLI.

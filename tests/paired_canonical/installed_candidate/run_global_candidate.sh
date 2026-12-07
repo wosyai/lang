@@ -49,7 +49,11 @@ python3 "$scripts/compose_source.py" "$recipe" "$dev3" "$dev6" "$source_dir"
 "$WOSY_BUILD_SLOT" bash -euc '
   stage=$1; source_dir=$2; scripts=$3; profile=$4
   cd "$source_dir"
-  args=(--features installed-cache-fixture)
+  case "${WOSY_QUALIFY_RETAINED_PACKAGE:-0}" in
+    0) args=(--features installed-cache-fixture) ;;
+    1) args=(--features installed-retained-owner,trusted-openssl3-verifier) ;;
+    *) echo "invalid retained package qualification mode" >&2; exit 64 ;;
+  esac
   if [[ $profile == release ]]; then args+=(--release); fi
   # The restored private source has no prior Cargo outputs of its own.
   # Validating the receipts prevents a cache path from standing in for it.
@@ -88,4 +92,8 @@ python3 "$scripts/compose_source.py" "$recipe" "$dev3" "$dev6" "$source_dir"
   python3 "$scripts/verify_shared_compiler.py" "$stage/owner.json" "$stage/cli.json" "$source_dir"
   sha256sum "$stage/bin/wosy" "$stage/libexec/wosy-main-flow-owner"
 ' bash "$stage" "$source_dir" "$scripts" "$profile"
-env -u WOSY_INCREMENTAL python3 -u "$scripts/global_parse_check.py" "$stage/bin/wosy"
+if [[ ${WOSY_QUALIFY_RETAINED_PACKAGE:-0} == 1 ]]; then
+  env -u WOSY_TEST_USER_DAEMON -u WOSY_INCREMENTAL python3 -u "$scripts/retained_package_frontdoor.py" "$stage/bin/wosy"
+else
+  env -u WOSY_INCREMENTAL python3 -u "$scripts/global_parse_check.py" "$stage/bin/wosy"
+fi

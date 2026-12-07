@@ -41,14 +41,18 @@ index 28b84a1..bd0b06e 100644
  name = "wosy-syntax"
  version = "0.1.0"
 diff --git a/crates/wosy-cli/Cargo.toml b/crates/wosy-cli/Cargo.toml
-index 6a1a461..5771ca2 100644
+index 6a1a461..3cca7be 100644
 --- a/crates/wosy-cli/Cargo.toml
 +++ b/crates/wosy-cli/Cargo.toml
-@@ -5,12 +5,21 @@ edition.workspace = true
+@@ -5,12 +5,25 @@ edition.workspace = true
  license.workspace = true
 
  [features]
 +default = ["internal-checker"]
++# A retained package always uses its digest-pinned local daemon. A
++# developer binary without the package pin does not claim the owner.
++installed-retained-owner = ["internal-checker"]
++# Qualification witnesses only; do not enable in production packages.
 +installed-cache-fixture = []
 +trusted-openssl3-verifier = ["dep:toml_edit"]
 +internal-checker = ["wosy-compiler/internal-checker", "wosy-project/internal-checker", "dep:toml_edit"]
@@ -66,7 +70,7 @@ index 6a1a461..5771ca2 100644
  [dependencies]
  wosy-daemon = { path = "../wosy-daemon" }
  rowan.workspace = true
-@@ -21,18 +30,21 @@ clap.workspace = true
+@@ -21,18 +34,21 @@ clap.workspace = true
  codespan-reporting.workspace = true
  serde.workspace = true
  serde_json.workspace = true
@@ -4577,31 +4581,42 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..15c3760
+index 0000000..6cc8a6a
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1321 @@
+@@ -0,0 +1,1328 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
 +const PACKAGED_OWNER_BLAKE3: Option<&str> = option_env!("WOSY_INSTALLED_MAIN_FLOW_OWNER_BLAKE3");
-+#[cfg(all(target_os = "linux", feature = "installed-cache-fixture"))]
++#[cfg(all(target_os = "linux", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
 +#[path = "local_daemon_socket.rs"]
 +mod local_daemon_socket;
-+#[cfg(all(target_os = "linux", feature = "installed-cache-fixture"))]
++#[cfg(all(target_os = "linux", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
 +#[path = "retained_daemon_client.rs"]
 +mod retained_daemon_client;
 +
-+#[cfg(all(target_os = "linux", feature = "installed-cache-fixture"))]
++#[cfg(all(target_os = "linux", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
 +#[path = "retained_builder_client.rs"]
 +pub(crate) mod retained_builder_client;
-+#[cfg(all(target_os = "linux", feature = "installed-cache-fixture"))]
++#[cfg(all(target_os = "linux", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
 +use super::declared_artifact_delivery;
 +
 +
 +// The bound companion is the single installed release selection. There is
 +// no second setting which can accidentally turn off incremental phases.
 +pub(super) fn is_installed() -> bool { PACKAGED_OWNER_BLAKE3.is_some() }
++
++#[cfg(target_os = "linux")]
++pub(crate) fn retained_owner_selected() -> bool {
++    if !is_installed() { return false; }
++    if cfg!(feature = "installed-retained-owner") { return true; }
++    #[cfg(feature = "installed-cache-fixture")]
++    { std::env::var_os("WOSY_TEST_USER_DAEMON").is_some() }
++    #[cfg(not(feature = "installed-cache-fixture"))]
++    { false }
++}
++
 +
 +/// Unbound developer builds intentionally keep their incumbent Check. A
 +/// bound installation must use its pinned owner or fail; it never retries
@@ -4652,7 +4667,7 @@ index 0000000..15c3760
 +    Ok(owner)
 +}
 +
-+#[cfg(all(target_os = "linux", feature = "installed-cache-fixture"))]
++#[cfg(all(target_os = "linux", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
 +#[path = "retained_authored_client.rs"]
 +pub(crate) mod retained_authored_client;
 +
@@ -4684,17 +4699,13 @@ index 0000000..15c3760
 +    let mut payload = serde_json::to_vec(&SelectedCheck { version: 10, root: &root, target, profile, demand, provider_blake3 })
 +        .map_err(|e| error(&e.to_string()))?;
 +    payload.push(b'\n');
-+    #[cfg(feature = "installed-cache-fixture")]
-+    let retained = std::env::var_os("WOSY_TEST_USER_DAEMON").is_some();
-+    #[cfg(not(feature = "installed-cache-fixture"))]
-+    let retained = false;
-+    let (mut channel, mut child) = if retained {
-+        #[cfg(feature = "installed-cache-fixture")]
++    let (mut channel, mut child) = if retained_owner_selected() {
++        #[cfg(any(feature = "installed-retained-owner", feature = "installed-cache-fixture"))]
 +        {
 +            (retained_daemon_client::connect(&owner).map_err(|e| error(&e.to_string()))?, None)
 +        }
-+        #[cfg(not(feature = "installed-cache-fixture"))]
-+        { unreachable!("retained fixture is not present") }
++        #[cfg(not(any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
++        { unreachable!("the legacy package does not select a retained owner") }
 +    } else {
 +        let (channel, peer) = UnixStream::pair().map_err(|e| error(&e.to_string()))?;
 +        // Exec the actual file descriptor that was hashed.
@@ -6135,7 +6146,7 @@ index 0000000..6ea7244
 +    }
 +}
 diff --git a/crates/wosy-cli/src/main.rs b/crates/wosy-cli/src/main.rs
-index 9974f86..1fd64bc 100644
+index 9974f86..445aeda 100644
 --- a/crates/wosy-cli/src/main.rs
 +++ b/crates/wosy-cli/src/main.rs
 @@ -14,8 +14,6 @@ use std::io::{BufWriter, Write};
@@ -6338,8 +6349,8 @@ index 9974f86..1fd64bc 100644
 -    let llvm_input_identity = write_llvm_partition(&partition_path, &llvm)?;
 +    let paths = BuilderInputPaths::new(root.join(".wosy/artifacts")
 +        .join(&target_name).join(profile).join(artifact_name));
-+    #[cfg(all(target_os = "linux", feature = "internal-checker", feature = "installed-cache-fixture"))]
-+    if installed_main_flow::retained_authored_client::selected() {
++    #[cfg(all(target_os = "linux", feature = "internal-checker", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
++    if installed_main_flow::retained_owner_selected() {
 +        return ordinary_incremental::build_from_retained_owner(&root, &target_name, profile, &paths);
 +    }
 +    // A no-comptime receipt predates selected-tool admission and cannot
@@ -6511,13 +6522,13 @@ index 9974f86..1fd64bc 100644
      let manifest_path =
          artifact_manifest_path(&root, &target_name, profile, &target_profile.main_artifact);
 -    let manifest = load_artifact_manifest(&manifest_path)
-+    #[cfg(all(target_os = "linux", feature = "internal-checker", feature = "installed-cache-fixture"))]
-+    let selected = if installed_main_flow::retained_authored_client::selected() {
++    #[cfg(all(target_os = "linux", feature = "internal-checker", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
++    let selected = if installed_main_flow::retained_owner_selected() {
 +        ordinary_incremental::select_for_declared_run(&root, &target_name, profile, &configuration)?
 +    } else {
 +        ordinary_incremental::select_for_run(&manifest_path)?
 +    };
-+    #[cfg(all(target_os = "linux", not(all(feature = "internal-checker", feature = "installed-cache-fixture"))))]
++    #[cfg(all(target_os = "linux", not(all(feature = "internal-checker", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))))]
 +    let selected = ordinary_incremental::select_for_run(&manifest_path)?;
 +    #[cfg(target_os = "linux")]
 +    if ordinary_incremental::packaged_default() && selected.is_none() {
@@ -6671,7 +6682,7 @@ index 9974f86..1fd64bc 100644
 +mod daemon_authored_exchange;
 +#[cfg(all(test, target_os = "linux", feature = "installed-cache-fixture"))]
 +mod retained_build_exchange;
-+#[cfg(all(target_os = "linux", feature = "installed-cache-fixture"))]
++#[cfg(all(target_os = "linux", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
 +use wosy_cli::declared_artifact_delivery;
 +#[cfg(all(feature = "internal-checker", target_os = "linux"))]
 +mod authored_cst_wire;
@@ -7513,7 +7524,7 @@ index 17d97ab..2426405 100644
      }
  }
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..e4037db 100644
+index df9c9fd..5382871 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
 @@ -1,4 +1,4 @@
@@ -7660,8 +7671,8 @@ index df9c9fd..e4037db 100644
 +    if !enabled() { return Ok(()); }
 +    let result = fresh.result();
 +    let source = &result.source;
-+    #[cfg(feature = "installed-cache-fixture")]
-+    if crate::installed_main_flow::retained_authored_client::selected() {
++    #[cfg(any(feature = "installed-retained-owner", feature = "installed-cache-fixture"))]
++    if crate::installed_main_flow::retained_owner_selected() {
 +        return crate::installed_main_flow::retained_authored_client::retain(root, fresh, categories);
 +    }
 +    let policy = authored_policy(categories);
@@ -7690,8 +7701,8 @@ index df9c9fd..e4037db 100644
      root: &Path, target: &str, source: &SourceIdentity, categories: &[String],
  ) -> Result<Option<wosy_daemon::AuthoredFile>, String> {
      if !enabled() { return Ok(None); }
-+    #[cfg(feature = "installed-cache-fixture")]
-+    if crate::installed_main_flow::retained_authored_client::selected() {
++    #[cfg(any(feature = "installed-retained-owner", feature = "installed-cache-fixture"))]
++    if crate::installed_main_flow::retained_owner_selected() {
 +        return crate::installed_main_flow::retained_authored_client::lookup(root, source, categories);
 +    }
      let policy = authored_policy(categories);
@@ -7730,7 +7741,7 @@ index df9c9fd..e4037db 100644
      Ok(())
  }
 
-+#[cfg(all(feature = "internal-checker", feature = "installed-cache-fixture"))]
++#[cfg(all(feature = "internal-checker", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
 +fn declared_store(root: &Path, target: &str, profile: &str) -> Result<std::path::PathBuf, String> {
 +    for name in [target, profile] {
 +        let mut components = Path::new(name).components();
@@ -7745,7 +7756,7 @@ index df9c9fd..e4037db 100644
 +
 +/// Build declared outputs through the selected owner, then switch Run's
 +/// view exactly once after every builder completed and source was checked.
-+#[cfg(all(feature = "internal-checker", feature = "installed-cache-fixture"))]
++#[cfg(all(feature = "internal-checker", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
 +pub(super) fn build_from_retained_owner(
 +    root: &Path, target: &str, profile: &str, _ordinary_paths: &BuilderInputPaths,
 +) -> Result<(), String> {
@@ -7783,7 +7794,7 @@ index df9c9fd..e4037db 100644
 +    complete_declared_plan(root, &mut state, profile, roster, plan)
 +}
 +
-+#[cfg(all(feature = "internal-checker", feature = "installed-cache-fixture"))]
++#[cfg(all(feature = "internal-checker", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
 +pub(crate) fn complete_declared_plan(
 +    root: &Path, state: &mut SqliteSourceState, profile: &str,
 +    roster: wosy_project::StagedArtifactRoster,
@@ -7807,7 +7818,7 @@ index df9c9fd..e4037db 100644
 +/// Each member must independently hold the bytes committed under the
 +/// same compiler and builder key. Fresh Runtime metadata will require a
 +/// separate publication path when the source selection itself changes.
-+#[cfg(all(feature = "internal-checker", feature = "installed-cache-fixture"))]
++#[cfg(all(feature = "internal-checker", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
 +fn hold_unchanged_declared_roster(
 +    root: &Path, state: &mut SqliteSourceState, profile: &str,
 +    stage: &wosy_project::StagedArtifactRoster,
@@ -7875,7 +7886,7 @@ index df9c9fd..e4037db 100644
 +        source == selected.root.0 && member.manifest_path() == first.manifest_path()))
 +}
 +
-+#[cfg(all(feature = "internal-checker", feature = "installed-cache-fixture"))]
++#[cfg(all(feature = "internal-checker", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
 +pub(super) fn select_for_declared_run(
 +    root: &Path, target: &str, profile: &str, configuration: &ProjectConfiguration,
 +) -> Result<Option<SelectedArtifactGeneration>, String> {
@@ -7907,7 +7918,7 @@ index df9c9fd..e4037db 100644
 +/// Hold every completed named builder generation without changing any
 +/// public pointer. The enclosing generation's publisher must commit them
 +/// as one selected set, and revalidate the authored source before doing so.
-+#[cfg(all(feature = "internal-checker", feature = "installed-cache-fixture"))]
++#[cfg(all(feature = "internal-checker", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
 +#[allow(dead_code)]
 +struct ExecutedDeclaredRoster {
 +    source: AcknowledgedSourceGeneration,
@@ -7916,7 +7927,7 @@ index df9c9fd..e4037db 100644
 +    outputs: BTreeMap<String, wosy_cli::artifact_inputs::SelectedDeclaredOutput>,
 +}
 +
-+#[cfg(all(feature = "internal-checker", feature = "installed-cache-fixture"))]
++#[cfg(all(feature = "internal-checker", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
 +#[allow(dead_code)]
 +fn execute_declared_plan(
 +    root: &Path, state: &mut SqliteSourceState, profile: &str, generation_dir: &Path,
@@ -8034,10 +8045,10 @@ index df9c9fd..e4037db 100644
      })
 diff --git a/crates/wosy-cli/src/retained_authored_client.rs b/crates/wosy-cli/src/retained_authored_client.rs
 new file mode 100644
-index 0000000..aae9728
+index 0000000..0c55802
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_authored_client.rs
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,154 @@
 +use std::{
 +    fs::File,
 +    io::{BufRead, BufReader, Write},
@@ -8050,10 +8061,6 @@ index 0000000..aae9728
 +use wosy_project::PackageRelativePath;
 +use wosy_syntax::{FreshParseResult, SourceIdentity, TypedComment};
 +use crate::authored_cst_wire::{CompactCst, RecvEvent};
-+
-+pub(crate) fn selected() -> bool {
-+    super::is_installed() && std::env::var_os("WOSY_TEST_USER_DAEMON").is_some()
-+}
 +
 +#[derive(Serialize)]
 +struct FileDemand<'a> {
