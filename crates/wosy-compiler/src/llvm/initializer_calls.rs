@@ -490,7 +490,7 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
         match concrete {
             ConcreteCallSelection::Declaration => Ok(base.as_str()),
             ConcreteCallSelection::Overload(selection) => self.call_targets
-                .get(&selected_overload_lookup_key(base, selection))
+                .get(&self.concrete_overload_key(base, selection))
                 .map(String::as_str)
                 .ok_or_else(|| format!("missing closed aggregate selected definition {base}")),
         }
@@ -501,6 +501,20 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
             .expect("prepared LLVM symbol table")
     }
 
+    fn concrete_overload_key(&self, base: &str, selected: &ScalarOverloadSelection) -> String {
+        if let Some(substitutions) = self.generic_substitutions {
+            let concrete = ScalarOverloadSelection {
+                arm_index: selected.arm_index,
+                substitutions: selected.substitutions.iter().map(|(name, ty)|
+                    (name.clone(), crate::scalar::substitute_type(ty, substitutions))
+                ).collect(),
+            };
+            selected_overload_lookup_key(base, &concrete)
+        } else {
+            selected_overload_lookup_key(base, selected)
+        }
+    }
+
     fn direct_symbol(
         &self,
         base: &'module str,
@@ -509,7 +523,7 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
         match concrete {
             ConcreteCallSelection::Declaration => Ok(Cow::Borrowed(base)),
             ConcreteCallSelection::Overload(selection) => {
-                let key = selected_overload_lookup_key(base, selection);
+                let key = self.concrete_overload_key(base, selection);
                 self.call_targets
                     .get(&key)
                     .map(|symbol| Cow::Borrowed(symbol.as_str()))

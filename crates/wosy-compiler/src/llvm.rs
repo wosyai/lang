@@ -760,14 +760,16 @@ fn emit_single_module_llvm<'a>(
             .map(|_| initialization_region),
         &initializer_symbols,
     )?;
-    collect_body_overload_reservations(
-        generic_input,
-        0,
-        items,
-        initialization_region,
-        &initializer_symbols,
-        &mut prepared_overloads,
-    )?;
+    if !prepared_render {
+        collect_body_overload_reservations(
+            generic_input,
+            0,
+            items,
+            initialization_region,
+            &initializer_symbols,
+            &mut prepared_overloads,
+        )?;
+    }
     let mut overload_reservations = BTreeMap::from([(0, selected_overload_specializations(
         items,
         str::to_owned,
@@ -775,7 +777,7 @@ fn emit_single_module_llvm<'a>(
     ))]);
     if let GenericInitializerInput::PreparedRows(_, build) = generic_input {
         reserve_checked_body_generics(
-            build, &[(0, source, items)], &mut ordinary_reservations, &overload_reservations, |_, name| name.to_owned(),
+            build, &[(0, source, items)], &mut ordinary_reservations, &mut overload_reservations, |_, name| name.to_owned(),
         )?;
     }
     let specializations = ordinary_reservations.remove(&0).expect("single module has a specialization set");
@@ -1325,6 +1327,7 @@ fn emit_project_llvm<'a>(
             .flat_map(|_| regions.iter().copied()),
         &initializer_symbols,
     )?;
+    if !prepared_render {
     for (&(ordinal, source_module), &region) in ordered_modules.iter().zip(&regions) {
         collect_body_overload_reservations(
             generic_input,
@@ -1334,6 +1337,7 @@ fn emit_project_llvm<'a>(
             &initializer_symbols,
             &mut prepared_overloads,
         )?;
+    }
     }
     let mut overload_reservations = BTreeMap::new();
     for &(ordinal, source_module) in &ordered_modules {
@@ -1350,7 +1354,7 @@ fn emit_project_llvm<'a>(
         let generic_modules = ordered_modules.iter().map(|(ordinal, module)|
             (*ordinal, &module.source, module.items.as_slice())).collect::<Vec<_>>();
         reserve_checked_body_generics(
-            build, &generic_modules, &mut prepared_specializations, &overload_reservations, project_function_name,
+            build, &generic_modules, &mut prepared_specializations, &mut overload_reservations, project_function_name,
         )?;
     }
     let mut reservations = crate::scalar::AggregateReservations::default();
@@ -6859,38 +6863,41 @@ fn selected_overload_specializations(
             continue;
         };
         let base = symbol(&overload.name);
-        let arguments = arm
-            .generic_parameters
-            .iter()
-            .map(|parameter| selection.substitutions[&parameter.name].clone())
-            .collect::<Vec<_>>();
         let lookup = selected_overload_lookup_key(&base, &selection);
-        let name = generic_specialization_name(
-            &encoded_llvm_name(
-                "wosy_overload",
-                [base.as_str(), &selection.arm_index.to_string()],
-            ),
-            &arguments,
-        );
-        specializations
-            .entry(lookup)
-            .or_insert_with(|| LlvmSpecialization {
-                function: if arguments.is_empty() {
-                    Cow::Borrowed(arm)
-                } else {
-                    let mut function = arm.clone();
-                    function.signature = substitute_generic_signature(arm, &arguments);
-                    function.generic_parameters.clear();
-                    Cow::Owned(function)
-                },
-                name,
-                template: arm,
-                item_ordinal,
-                arm_index: Some(selection.arm_index),
-                substitutions: selection.substitutions,
-            });
+        specializations.entry(lookup).or_insert_with(||
+            make_overload_specialization(arm, item_ordinal, &base, selection));
     }
     specializations
+}
+
+fn make_overload_specialization<'a>(
+    arm: &'a ScalarFunction,
+    item_ordinal: usize,
+    base: &str,
+    selection: ScalarOverloadSelection,
+) -> LlvmSpecialization<'a> {
+    let arguments = arm.generic_parameters.iter()
+        .map(|parameter| selection.substitutions[&parameter.name].clone())
+        .collect::<Vec<_>>();
+    let name = generic_specialization_name(
+        &encoded_llvm_name("wosy_overload", [base, &selection.arm_index.to_string()]),
+        &arguments,
+    );
+    LlvmSpecialization {
+        function: if arguments.is_empty() {
+            Cow::Borrowed(arm)
+        } else {
+            let mut function = arm.clone();
+            function.signature = substitute_generic_signature(arm, &arguments);
+            function.generic_parameters.clear();
+            Cow::Owned(function)
+        },
+        name,
+        template: arm,
+        item_ordinal,
+        arm_index: Some(selection.arm_index),
+        substitutions: selection.substitutions,
+    }
 }
 
 fn selected_overload_lookup_key(name: &str, selection: &ScalarOverloadSelection) -> String {

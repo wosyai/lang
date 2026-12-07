@@ -39,10 +39,10 @@ impl SpecializationDependencies {
         caller: GenericBody,
         parameters: &[crate::scalar::ScalarGenericParameter],
         callee: GenericBody,
-        arguments: &[crate::scalar::ScalarTypeArgument],
+        arguments: &[&ScalarType],
     ) {
         for (destination, argument) in arguments.iter().enumerate() {
-            visit_generic_type_occurrences(&argument.ty, false, &mut |name, wrapped| {
+            visit_generic_type_occurrences(argument, false, &mut |name, wrapped| {
                 if let Some(origin) = parameters.iter().position(|parameter| parameter.name == name) {
                     let from = (caller, origin);
                     let to = (callee, destination);
@@ -75,32 +75,57 @@ impl SpecializationDependencies {
     }
 }
 
-type CheckedGenericCall<'a> = (GenericBody, &'a [crate::scalar::ScalarTypeArgument]);
+#[derive(Clone)]
+struct CheckedGenericCall<'a> {
+    body: GenericBody,
+    arguments: Vec<&'a ScalarType>,
+}
+
 fn checked_generic_calls<'a>(
     cfg: &'a ScalarReferenceCfg,
-    declarations: &HashMap<(&wosy_syntax::SourceIdentity, wosy_syntax::ByteSpan), GenericBody>,
+    declarations: &HashMap<(&wosy_syntax::SourceIdentity, wosy_syntax::ByteSpan), (usize, usize)>,
+    bodies: &BTreeMap<GenericBody, (&wosy_syntax::SourceIdentity, &ScalarFunction)>,
 ) -> Result<Vec<CheckedGenericCall<'a>>, String> {
-        let mut calls = Vec::new();
-        for point in &cfg.initial_points {
-            let CfgPointKind::Call {
-                output: 0, expression: ScalarExpression::Call { type_arguments, .. },
-                target: ResolvedCallTarget::ModuleCallable {
-                    source, declaration_span, concrete: crate::scalar::ConcreteCallSelection::Declaration,
-                }, ..
-            } = &point.kind else { continue; };
-            if type_arguments.is_empty() { continue; }
-            let &target = declarations.get(&(source, *declaration_span))
-                .ok_or("validated generic body call does not resolve to its checked template")?;
-            calls.push((target, type_arguments.as_slice()));
+    let mut calls = Vec::new();
+    for point in &cfg.initial_points {
+        let CfgPointKind::Call {
+            output: 0,
+            expression: ScalarExpression::Call { type_arguments, .. },
+            target: ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete },
+            ..
+        } = &point.kind else { continue; };
+        if type_arguments.is_empty()
+            && matches!(concrete, crate::scalar::ConcreteCallSelection::Declaration)
+        {
+            continue;
         }
-        Ok(calls)
+        let &(module, item) = declarations.get(&(source, *declaration_span))
+            .ok_or("validated generic body call does not resolve to its checked template")?;
+        let call = match concrete {
+            crate::scalar::ConcreteCallSelection::Declaration => CheckedGenericCall {
+                body: (module, item, None),
+                arguments: type_arguments.iter().map(|argument| &argument.ty).collect(),
+            },
+            crate::scalar::ConcreteCallSelection::Overload(selection) => {
+                let body = (module, item, Some(selection.arm_index));
+                let (_, selected) = bodies.get(&body).ok_or("missing validated overload arm")?;
+                let arguments = selected.generic_parameters.iter().map(|formal|
+                    selection.substitutions.get(&formal.name)
+                        .ok_or("missing validated overload substitution")
+                ).collect::<Result<_, _>>()?;
+                CheckedGenericCall { body, arguments }
+            }
+        };
+        calls.push(call);
+    }
+    Ok(calls)
 }
 
 pub(super) fn reserve_checked_body_generics<'a>(
     build: &crate::scalar::ScalarBuildValidation<'_>,
     modules: &[(usize, &'a wosy_syntax::SourceIdentity, &'a [ScalarItem])],
     specializations: &mut BTreeMap<usize, BTreeMap<String, LlvmSpecialization<'a>>>,
-    overloads: &BTreeMap<usize, BTreeMap<String, LlvmSpecialization<'a>>>,
+    overloads: &mut BTreeMap<usize, BTreeMap<String, LlvmSpecialization<'a>>>,
     symbol: impl Fn(&wosy_syntax::SourceIdentity, &str) -> String,
 ) -> Result<(), String> {
     use std::collections::VecDeque;
@@ -113,23 +138,20 @@ pub(super) fn reserve_checked_body_generics<'a>(
     for &(module, source, items) in modules {
         for (item, row) in items.iter().enumerate() {
             let ScalarItem::Function(function) = row else { continue; };
+            declarations.insert((source, function.name_span), (module, item));
             for (arm, body) in std::iter::once((None, function))
                 .chain(function.overload_arms.iter().enumerate().map(|(i, arm)| (Some(i), arm)))
             {
                 if !body.overload_arms.is_empty() { continue; }
                 let key = (module, item, arm);
                 bodies.insert(key, (source, body));
-                if arm.is_none() {
-                    if body.generic_parameters.is_empty() {
-                        pending.push_back((key, BTreeMap::new()));
-                    } else {
-                        declarations.insert((source, body.name_span), key);
-                    }
+                if arm.is_none() && body.generic_parameters.is_empty() {
+                    pending.push_back((key, BTreeMap::new()));
                 }
             }
         }
     }
-    for (&module, rows) in specializations.iter().chain(overloads) {
+    for (&module, rows) in specializations.iter().chain(overloads.iter()) {
         pending.extend(rows.values().map(|row| (
             (module, row.item_ordinal, row.arm_index), row.substitutions.clone(),
         )));
@@ -142,7 +164,7 @@ pub(super) fn reserve_checked_body_generics<'a>(
     let mut startup_calls = Vec::new();
     for &(module, _, _) in modules {
         for cfg in build.startup_lexical_reference_cfgs(module) {
-            startup_calls.extend(checked_generic_calls(cfg, &declarations)?);
+            startup_calls.extend(checked_generic_calls(cfg, &declarations, &bodies)?);
         }
     }
     while !startup_calls.is_empty() || !pending.is_empty() {
@@ -156,10 +178,10 @@ pub(super) fn reserve_checked_body_generics<'a>(
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     let mut calls = Vec::new();
                     for cfg in build.all_body_reference_cfgs(caller.0, caller.1, caller.2) {
-                        calls.extend(checked_generic_calls(cfg, &declarations)?);
+                        calls.extend(checked_generic_calls(cfg, &declarations, &bodies)?);
                     }
-                    for &(callee, arguments) in &calls {
-                        growth.call(caller, &declaration.generic_parameters, callee, arguments);
+                    for call in &calls {
+                        growth.call(caller, &declaration.generic_parameters, call.body, &call.arguments);
                     }
                     growth.validate_finite()?;
                     entry.insert(calls)
@@ -167,17 +189,41 @@ pub(super) fn reserve_checked_body_generics<'a>(
             };
             (Cow::Borrowed(calls.as_slice()), substitutions)
         };
-        for &(callee, authored) in calls.iter() {
+        for call in calls.iter() {
+            let callee = call.body;
             let (source, template) = bodies[&callee];
-            let arguments = authored.iter().map(|row|
-                crate::scalar::substitute_type(&row.ty, &substitutions)
+            let arguments = call.arguments.iter().map(|ty|
+                crate::scalar::substitute_type(ty, &substitutions)
             ).collect::<Vec<_>>();
-            let base = symbol(source, &template.name);
-            let key = generic_specialization_key(&base, &arguments);
-            let rows = specializations.get_mut(&callee.0).expect("indexed specialization destination");
-            if rows.contains_key(&key) { continue; }
-            insert_generic_specialization(rows, template, callee.1, &arguments, &base)?;
-            pending.push_back((callee, rows[&key].substitutions.clone()));
+            let base = if callee.2.is_some() {
+                let (_, _, items) = modules.iter().find(|entry| entry.0 == callee.0)
+                    .ok_or("missing indexed overload module")?;
+                let ScalarItem::Function(declaration) = &items[callee.1] else {
+                    return Err("missing indexed overload declaration".into());
+                };
+                symbol(source, &declaration.name)
+            } else {
+                symbol(source, &template.name)
+            };
+            if let Some(arm_index) = callee.2 {
+                let selection = ScalarOverloadSelection {
+                    arm_index,
+                    substitutions: template.generic_parameters.iter().zip(arguments.iter())
+                        .map(|(parameter, ty)| (parameter.name.clone(), ty.clone())).collect(),
+                };
+                let key = selected_overload_lookup_key(&base, &selection);
+                let rows = overloads.get_mut(&callee.0).expect("indexed overload destination");
+                if rows.contains_key(&key) { continue; }
+                let row = make_overload_specialization(template, callee.1, &base, selection);
+                pending.push_back((callee, row.substitutions.clone()));
+                rows.insert(key, row);
+            } else {
+                let key = generic_specialization_key(&base, &arguments);
+                let rows = specializations.get_mut(&callee.0).expect("indexed specialization destination");
+                if rows.contains_key(&key) { continue; }
+                insert_generic_specialization(rows, template, callee.1, &arguments, &base)?;
+                pending.push_back((callee, rows[&key].substitutions.clone()));
+            }
         }
     }
     Ok(())
