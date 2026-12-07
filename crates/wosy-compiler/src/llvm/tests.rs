@@ -10290,3 +10290,45 @@ enum Data { one(u8); two(u8, u8); }
         }
     }
 }
+
+#[test]
+fn moved_enum_retains_the_active_array_payload_across_calls() {
+    let text = "%%start
+enum Data { empty; bytes(u8[]); }
+Data(u8) make = fn(value) {
+    u64 length = 1;
+    u8[length] storage;
+    storage[0] = value;
+    Data::bytes(storage)
+};
+u8(Data) read = fn(data) {
+    match (data) {
+        empty { 0 }
+        bytes(payload) { payload[0] }
+    }
+};
+u8() inspect = fn {
+    Data first = make(3);
+    Data second = make(8);
+    read(first) + read(second)
+};
+%%end";
+    let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let parsed = parse_source(source.clone(), text.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        declarations.clear_enum_development_gate_for_internal_test();
+        let prepared = prepare_scalar_project(vec![(declarations, Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout })
+            .unwrap_or_else(|error| panic!("{target_layout:?}: {:?}", error.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = emitted.expect("move active tagged array through its owner").to_text();
+            assert!(llvm.contains("switch i32"));
+            assert!(llvm.contains("match.field"));
+            assert!(llvm.contains("inline_return_value"));
+        }
+    }
+}
