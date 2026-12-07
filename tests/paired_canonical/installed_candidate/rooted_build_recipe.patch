@@ -1870,6 +1870,447 @@ index dcd5e49..1cea177 100644
      #[cfg(windows)]
      #[test]
      fn planned_output_paths_reject_drive_prefixes_in_interior_components() {
+diff --git a/crates/wosy-cli/src/configured_check_delivery.rs b/crates/wosy-cli/src/configured_check_delivery.rs
+new file mode 100644
+index 0000000..95d3812
+--- /dev/null
++++ b/crates/wosy-cli/src/configured_check_delivery.rs
+@@ -0,0 +1,435 @@
++//! Shared Check selection and serializable output. This stage calculates
++//! no filesystem writes and makes no terminal calls.
++use std::collections::BTreeMap;
++use std::num::NonZeroUsize;
++use serde::{Deserialize, Serialize};
++use wosy_compiler::{Diagnostic, ScalarCheckerScope};
++use wosy_syntax::SourceIdentity;
++use wosy_project::{PackageRelativePath, SourceIdentity as ProjectSourceIdentity};
++
++use super::configured_check;
++
++#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
++#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
++pub(crate) enum CheckEffect {
++    Stdout { bytes: Vec<u8> },
++    Stderr { bytes: Vec<u8> },
++    DeferredFile { path: std::path::PathBuf, bytes: Vec<u8> },
++}
++
++/// Own only presentation data; compiler receipts/cursors do not leave the
++/// worker, and this type supplies no authority to select the project root.
++#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
++#[serde(deny_unknown_fields)]
++pub(crate) struct CheckDelivery {
++    pub(crate) status: u8,
++    pub(crate) effects: Vec<CheckEffect>,
++    pub(crate) reports: Vec<DiagnosticBatch>,
++}
++
++#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
++#[serde(deny_unknown_fields)]
++pub(crate) struct DiagnosticBatch {
++    pub(crate) diagnostics: Vec<Diagnostic>,
++    pub(crate) texts: Vec<(ProjectSourceIdentity, String)>,
++}
++
++pub(crate) fn select_check_delivery(
++    receipts: &[configured_check::ConfiguredCheckReceipt], scope: ScalarCheckerScope,
++    limit: Option<NonZeroUsize>,
++) -> Result<CheckDelivery, String> {
++    use configured_check::{CheckPublicationError, InternalCheckStatus, PlannedCheckEffect};
++    use wosy_compiler::ScalarOrderedCheckerOutcome;
++    let mut budget = ReportedCheckErrors::new(limit);
++    let unsupported_output = || "check: result requires unsupported output; no result published".to_owned();
++    let primary = receipts.first().ok_or_else(unsupported_output)?;
++    let checked = match checked_publication_reports(receipts) {
++        Ok(checked) => checked,
++        Err(receipt) => match &receipt.outcome {
++            Err(ScalarOrderedCheckerOutcome::Invalid(diagnostics)) => {
++                let diagnostics = diagnostics.iter().filter(|item| budget.admits(item)).cloned().collect();
++                return Ok(CheckDelivery {
++                    status: 2, effects: Vec::new(),
++                    reports: vec![DiagnosticBatch { diagnostics, texts: receipt.texts.clone().into_iter().collect() }],
++                });
++            }
++            _ => return Err("check: unsupported analysis; no result published".to_owned()),
++        },
++    };
++    let actual = checked.iter().try_fold(0usize, |sum, report| sum.checked_add(report.directives.len()))
++        .ok_or_else(unsupported_output)?;
++    budget.reserve_authored(actual)?;
++    let publication = if receipts.len() == 1 {
++        primary.plan_publication()
++    } else {
++        configured_check::plan_publication_for(checked[0], &primary.texts, checked.iter().copied())
++    }.map_err(|error| match error {
++        CheckPublicationError::Incomplete(_) => "check: unsupported analysis; no result published".to_owned(),
++        CheckPublicationError::InvalidPath { .. } | CheckPublicationError::ConflictingPath { .. } => unsupported_output(),
++    })?;
++    if scope == ScalarCheckerScope::MainFlowOnly
++        && (publication.report.symbolic_diagnostic.is_some() || !publication.report.additional_symbolic_diagnostics.is_empty())
++    {
++        return Err(unsupported_output());
++    }
++    let mut diagnostics = checked.iter().zip(receipts)
++        .map(|(report, receipt)| ordered_check_diagnostics(report, &receipt.texts))
++        .collect::<Result<Vec<_>, _>>()?;
++    let has_failure = diagnostics.iter().flatten().any(|item|
++        limit.is_none() || item.severity == wosy_compiler::DiagnosticSeverity::Error);
++    let reports = diagnostics.iter_mut().zip(receipts).map(|(items, receipt)| {
++        items.retain(|item| budget.admits(item));
++        DiagnosticBatch {
++            diagnostics: std::mem::take(items),
++            texts: receipt.texts.clone().into_iter().collect(),
++        }
++    }).collect();
++    let status = match publication.status {
++        InternalCheckStatus::Zero => u8::from(has_failure),
++        InternalCheckStatus::FirstNonzero(report) => u8::try_from(report.code())
++            .map_err(|_| "check: selected exit code is outside 0..=255; no result published".to_owned())?,
++    };
++    let effects = publication.effects.into_iter().map(|effect| match effect {
++        PlannedCheckEffect::Stdout(bytes) => CheckEffect::Stdout { bytes: bytes.to_vec() },
++        PlannedCheckEffect::Stderr(bytes) => CheckEffect::Stderr { bytes: bytes.to_vec() },
++        PlannedCheckEffect::DeferredFile { relative, request, .. } =>
++            CheckEffect::DeferredFile { path: relative, bytes: request.text.as_ref().to_vec() },
++    }).collect();
++    Ok(CheckDelivery { status, effects, reports })
++}
++
++#[cfg(feature = "internal-checker")]
++pub(crate) struct ReportedCheckErrors(Option<usize>);
++
++#[cfg(feature = "internal-checker")]
++impl ReportedCheckErrors {
++    pub(crate) fn new(limit: Option<std::num::NonZeroUsize>) -> Self {
++        Self(limit.map(std::num::NonZeroUsize::get))
++    }
++
++    pub(crate) fn reserve_authored(&mut self, count: usize) -> Result<(), String> {
++        if let Some(left) = self.0.as_mut() {
++            *left = left.checked_sub(count).ok_or_else(||
++                "check: invalid selected error count; no result published".to_owned())?;
++        }
++        Ok(())
++    }
++
++    pub(crate) fn admits(&mut self, diagnostic: &wosy_compiler::Diagnostic) -> bool {
++        if diagnostic.severity != wosy_compiler::DiagnosticSeverity::Error { return true; }
++        match self.0.as_mut() {
++            None => true,
++            Some(0) => false,
++            Some(left) => { *left -= 1; true }
++        }
++    }
++}
++
++#[cfg(feature = "internal-checker")]
++pub(crate) fn checked_publication_reports(
++    receipts: &[configured_check::ConfiguredCheckReceipt],
++) -> Result<Vec<&wosy_compiler::MainFlowProofReceipt>, &configured_check::ConfiguredCheckReceipt> {
++    receipts.iter().map(|receipt| receipt.outcome.as_ref().map_err(|_| receipt)).collect()
++}
++
++#[cfg(feature = "internal-checker")]
++pub(crate) fn ordered_check_diagnostics(
++    report: &wosy_compiler::MainFlowProofReceipt,
++    texts: &BTreeMap<ProjectSourceIdentity, String>,
++) -> Result<Vec<wosy_compiler::Diagnostic>, String> {
++    use wosy_compiler::{Diagnostic, DiagnosticLabel, DiagnosticLabelKind, DiagnosticSeverity};
++    let actual = report.diagnostics.iter().map(|failure| {
++        let mut labels = vec![
++            DiagnosticLabel {
++                kind: DiagnosticLabelKind::Primary,
++                span: failure.failed_step.clone().unwrap_or_else(|| failure.goal.clone()),
++                message: "not satisfied by this call".to_owned(),
++            },
++            DiagnosticLabel {
++                kind: DiagnosticLabelKind::Secondary,
++                span: failure.proof.clone(),
++                message: "proof declaration".to_owned(),
++            },
++            DiagnosticLabel {
++                kind: DiagnosticLabelKind::Secondary,
++                span: failure.invocation.call.clone(),
++                message: "applicable call".to_owned(),
++            },
++        ];
++        if failure.failed_step.is_some() {
++            labels.push(DiagnosticLabel {
++                kind: DiagnosticLabelKind::Secondary,
++                span: failure.goal.clone(),
++                message: "proof goal".to_owned(),
++            });
++        }
++        labels.extend(failure.invocation.intermediate_calls.iter().map(|span| DiagnosticLabel {
++            kind: DiagnosticLabelKind::Secondary,
++            span: span.clone(),
++            message: "through this call".to_owned(),
++        }));
++        if let Some(outer) = &failure.invocation.outer_call {
++            labels.push(DiagnosticLabel {
++                kind: DiagnosticLabelKind::Secondary,
++                span: outer.clone(),
++                message: "reached from this call".to_owned(),
++            });
++        }
++        if let Some(owner) = &failure.invocation.namespaced_callable {
++            labels.push(DiagnosticLabel {
++                kind: DiagnosticLabelKind::Secondary, span: owner.clone(),
++                message: "proved callable declared here".to_owned(),
++            });
++        }
++        let value = proof_scalar_text(&failure.invocation.returned, failure.invocation.returned_literal);
++        let mut notes = vec![if let Some(pair) = &failure.invocation.returned_pair {
++            format!("call returned {}", proof_pair_text(pair))
++        } else if let Some(slot) = failure.invocation.result_slot {
++            format!("call returned output {} = {value}", slot + 1)
++        } else { format!("call returned {value}") }];
++        if let Some((name, value)) = &failure.quantified_witness {
++            notes.push(format!("quantified witness input: {name} = {value}"));
++        }
++        if (failure.entry_dependent_witness || failure.invocation.outer_call.is_some()
++            || failure.invocation.result_slot.is_some() || failure.invocation.returned_pair.is_some()
++            || matches!(failure.invocation.returned_literal, Some(wosy_compiler::ScalarCheckerProofLiteral::Character(_))))
++            && !failure.invocation.arguments.is_empty()
++        {
++            let entries = failure.invocation.arguments.iter().enumerate().map(|(index, (ty, value))| {
++                format!("argument {} = {}", index + 1, proof_scalar_text(value, wosy_compiler::ScalarCheckerProofLiteral::from_atom(ty, value)))
++            }).collect::<Vec<_>>();
++            notes.push(format!("call entry: {}", entries.join(", ")));
++        }
++        Diagnostic {
++            code: String::new(), severity: DiagnosticSeverity::Error,
++            message: "proof obligation failed".to_owned(), labels, notes,
++        }
++    });
++    let symbolic = report.symbolic_diagnostic.iter().chain(&report.additional_symbolic_diagnostics).map(|failure| {
++        let mut labels = vec![
++            DiagnosticLabel {
++                kind: DiagnosticLabelKind::Primary,
++                span: failure.failed_step.clone().unwrap_or_else(|| failure.goal.clone()),
++                message: "not satisfied by this symbolic call".to_owned(),
++            },
++            DiagnosticLabel {
++                kind: DiagnosticLabelKind::Secondary,
++                span: failure.proof.clone(),
++                message: "proof declaration".to_owned(),
++            },
++            DiagnosticLabel {
++                kind: DiagnosticLabelKind::Secondary,
++                span: failure.callable.clone(),
++                message: "unused function checked symbolically".to_owned(),
++            },
++            DiagnosticLabel {
++                kind: DiagnosticLabelKind::Secondary,
++                span: failure.output.clone(),
++                message: "return with a counterexample".to_owned(),
++            },
++        ];
++        if let Some(output) = &failure.other_output {
++            labels.push(DiagnosticLabel {
++                kind: DiagnosticLabelKind::Secondary,
++                span: output.clone(),
++                message: "other output from this return".to_owned(),
++            });
++        }
++        if failure.failed_step.is_some() {
++            labels.push(DiagnosticLabel {
++                kind: DiagnosticLabelKind::Secondary,
++                span: failure.goal.clone(),
++                message: "proof goal".to_owned(),
++            });
++        }
++        let value = proof_scalar_text(&failure.returned, failure.returned_literal);
++        let mut notes = vec![if let Some(pair) = &failure.returned_pair {
++            format!("symbolic call can return {}", proof_pair_text(pair))
++        } else if let Some(slot) = failure.result_slot {
++            format!("symbolic call can return output {} = {value}", slot + 1)
++        } else { format!("symbolic call can return {value}") }];
++        if let Some((name, value)) = &failure.quantified_witness {
++            notes.push(format!("quantified witness input: {name} = {value}"));
++        }
++        if let Some(ieee) = &failure.ieee_entry {
++            let name = entry_binding_name(&ieee.binding.source, ieee.binding.range, texts).unwrap_or("argument 1");
++            use wosy_compiler::ScalarCheckerIeeeValue;
++            let detail = match ieee.value {
++                ScalarCheckerIeeeValue::F32(bits) => format!("{:?} (f32 bits 0x{bits:08x})", f32::from_bits(bits)),
++                ScalarCheckerIeeeValue::F64(bits) => format!("{:?} (f64 bits 0x{bits:016x})", f64::from_bits(bits)),
++            };
++            notes.push(format!("symbolic call entry: {name} = {detail}"));
++        } else if let Some(entry) = entry_point_note(&failure.witness, texts, false, failure.returned_literal.is_some()) {
++            notes.push(entry);
++        }
++        Diagnostic {
++            code: String::new(), severity: DiagnosticSeverity::Error,
++            message: "proof obligation failed".to_owned(), labels,
++            notes,
++        }
++    });
++    let contextual = report.contextual_diagnostic.iter().chain(&report.additional_contextual_diagnostics).map(|failure| {
++        let mut labels = vec![
++            DiagnosticLabel { kind: DiagnosticLabelKind::Primary, span: failure.goal.clone(),
++                message: if failure.symbolic { "not satisfied by this symbolic contextual call" }
++                    else { "not satisfied by this contextual call" }.to_owned() },
++            DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: failure.proof.clone(),
++                message: "proof declaration".to_owned() },
++        ];
++        if failure.symbolic {
++            labels.push(DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: failure.call.clone(),
++                message: "unused callable checked with an arbitrary contextual entry".to_owned() });
++        } else {
++            labels.extend([
++                DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: failure.supplying_call.clone(),
++                    message: "call supplying this context".to_owned() },
++                DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: failure.call.clone(),
++                    message: "checked call".to_owned() },
++                DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: failure.binding.clone(),
++                    message: "active contextual binding".to_owned() },
++            ]);
++        }
++        let mut notes = vec![format!("contextual value at entry: {}; at exit: {}", failure.entry, failure.exit)];
++        if let Some((name, value)) = &failure.explicit_entry {
++            let origin = if failure.symbolic { "symbolic" } else { "call" };
++            notes.push(format!("explicit {origin} entry: {name} = {value}"));
++        }
++        Diagnostic {
++            code: String::new(), severity: DiagnosticSeverity::Error,
++            message: "proof obligation failed".to_owned(), labels, notes,
++        }
++    });
++    let aggregate = report.aggregate_diagnostics.iter().map(|failure| {
++        let actual = failure.call.is_some();
++        let (primary, output, note) = if let Some(cell) = &failure.cell {
++            ("not satisfied by this returned array cell", "returned cell",
++                if actual { format!("call returned cell [{}] = {}", cell.index, cell.value) }
++                else { format!("symbolic call can return cell [{}] = {}", cell.index, cell.value) })
++        } else {
++            ("no index satisfies this existential goal", "returned array",
++                if actual { "call returned an array with no matching index".to_owned() }
++                else { "symbolic call can return an array with no matching index".to_owned() })
++        };
++        let mut labels = vec![
++            DiagnosticLabel {
++                kind: DiagnosticLabelKind::Primary,
++                span: failure.failed_step.as_ref().unwrap_or(&failure.goal).clone(),
++                message: primary.to_owned(),
++            },
++            DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: failure.proof.clone(),
++                message: "proof declaration".to_owned() },
++            DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: failure.output.clone(),
++                message: output.to_owned() },
++        ];
++        if failure.failed_step.is_some() {
++            labels.push(DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: failure.goal.clone(),
++                message: "proof goal".to_owned() });
++        }
++        if let Some(call) = &failure.call {
++            labels.push(DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: call.clone(),
++                message: "applicable call".to_owned() });
++        }
++        let mut notes = vec![note];
++        if let Some((name, value)) = failure.cell.as_ref().and_then(|cell| cell.universal.as_ref()) {
++            notes.push(format!("quantified witness input: {name} = {value}"));
++        }
++        if let Some(entry) = entry_point_note(&failure.witness, texts, actual, false) {
++            notes.push(entry);
++        }
++        Diagnostic {
++            code: String::new(), severity: DiagnosticSeverity::Error,
++            message: "proof obligation failed".to_owned(), labels, notes,
++        }
++    });
++    let pointer_effect = report.pointer_effect_diagnostic.iter().map(|failure| Diagnostic {
++        code: String::new(), severity: DiagnosticSeverity::Error,
++        message: "proof obligation failed".to_owned(),
++        labels: vec![
++            DiagnosticLabel { kind: DiagnosticLabelKind::Primary, span: failure.goal.clone(),
++                message: "not satisfied by this symbolic pointee update".to_owned() },
++            DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: failure.proof.clone(),
++                message: "proof declaration".to_owned() },
++            DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: failure.read.clone(),
++                message: "first read of the entry pointee".to_owned() },
++            DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: failure.write.clone(),
++                message: "write determining the exit pointee".to_owned() },
++        ],
++        notes: std::iter::once(format!("pointee at entry: {}; at exit: {}; goal requires: {}",
++            failure.entry, failure.observed, failure.expected))
++            .chain(failure.guard.map(|value| format!("Boolean guard input at entry: {value}"))).collect(),
++    });
++    let mut diagnostics = Vec::new();
++    if let Some(positions) = &report.mixed_context_after_scalar {
++        let mut scalar = actual.chain(symbolic);
++        let mut contextual = contextual;
++        let mut emitted = 0;
++        for &position in positions {
++            if position < emitted { return Err("check: invalid mixed proof diagnostic order".to_owned()); }
++            while emitted < position {
++                diagnostics.push(scalar.next().ok_or_else(|| "check: incomplete mixed proof diagnostic order".to_owned())?);
++                emitted += 1;
++            }
++            diagnostics.push(contextual.next().ok_or_else(|| "check: missing mixed contextual diagnostic".to_owned())?);
++        }
++        if contextual.next().is_some() { return Err("check: incomplete mixed contextual diagnostic order".to_owned()); }
++        diagnostics.extend(scalar);
++    } else {
++        diagnostics.extend(actual);
++        diagnostics.extend(symbolic);
++        diagnostics.extend(contextual);
++    }
++    diagnostics.extend(aggregate);
++    diagnostics.extend(pointer_effect);
++    Ok(diagnostics)
++}
++
++#[cfg(feature = "internal-checker")]
++fn proof_scalar_text(value: impl std::fmt::Display, literal: Option<wosy_compiler::ScalarCheckerProofLiteral>) -> String {
++    use wosy_compiler::ScalarCheckerProofLiteral::{Boolean, Character};
++    match literal {
++        Some(Boolean(value)) => value.to_string(),
++        Some(Character(value)) => format!("{value:?}"),
++        None => value.to_string(),
++    }
++}
++
++#[cfg(feature = "internal-checker")]
++fn proof_pair_text<T: std::fmt::Display>([(left, left_literal), (right, right_literal)]: &[(T, Option<wosy_compiler::ScalarCheckerProofLiteral>); 2])
++    -> String
++{
++    format!("(output 1 = {}, output 2 = {})", proof_scalar_text(left, *left_literal), proof_scalar_text(right, *right_literal))
++}
++
++#[cfg(feature = "internal-checker")]
++fn entry_binding_name<'a>(
++    binding_source: &SourceIdentity,
++    declaration: wosy_syntax::ByteSpan,
++    texts: &'a BTreeMap<ProjectSourceIdentity, String>,
++) -> Option<&'a str> {
++    PackageRelativePath::new(binding_source.path.clone().into()).ok()
++        .map(|path| ProjectSourceIdentity::new(binding_source.project.clone(), binding_source.package.clone(), path))
++        .and_then(|source| texts.get(&source))
++        .and_then(|text| text.get(declaration.start as usize..declaration.end as usize))
++}
++
++#[cfg(feature = "internal-checker")]
++fn entry_point_note(
++    witness: &wosy_compiler::ScalarCheckerIntegerWitness,
++    texts: &BTreeMap<ProjectSourceIdentity, String>,
++    actual: bool, categorical: bool,
++) -> Option<String> {
++    if witness.row_count() != 1 || witness.axes().len() == 0 { return None; }
++    let entries = witness.axes().enumerate().map(|(axis, (binding, ty))| {
++        let mut points = witness.intervals_at(0, axis)?;
++        let (first, last) = points.next()?;
++        if first != last || points.len() != 0 { return None; }
++        let name = entry_binding_name(&binding.source, binding.declaration_span, texts);
++        let name = name.map_or_else(|| format!("argument {}", axis + 1), str::to_owned);
++        let literal = if categorical { wosy_compiler::ScalarCheckerProofLiteral::from_atom(ty, first) } else { None };
++        Some(format!("{name} = {}", proof_scalar_text(first, literal)))
++    }).collect::<Option<Vec<_>>>()?;
++    let origin = if actual { "call entry" } else { "symbolic call entry" };
++    Some(format!("{origin}: {}", entries.join(", ")))
++}
++
++
 diff --git a/crates/wosy-cli/src/daemon_authored_exchange.rs b/crates/wosy-cli/src/daemon_authored_exchange.rs
 new file mode 100644
 index 0000000..5b66da3
@@ -2038,10 +2479,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..f0154c5
+index 0000000..988f94f
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,833 @@
+@@ -0,0 +1,841 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -2757,19 +3198,27 @@ index 0000000..f0154c5
 +                    let inputs = crate::canonical_loader::load_captured_configured_check(
 +                        &project, &config, graph, BTreeMap::from([(identity,cst.materialize())]), false, &[])
 +                        .map_err(|error| format!("cannot derive admitted Check: {error:?}"))?;
-+                    let work = check::prepare_configured_check_captured(&root, inputs, Vec::new(), layout,
-+                        scope, false, None).check.map_err(|error| format!("{error:?}"))?
++                    use crate::configured_check_delivery::{CheckDelivery, CheckEffect, select_check_delivery};
++                    let prepared = check::prepare_configured_check_captured(&root, inputs, Vec::new(), layout,
++                        scope, false, None);
++                    let (outcome, reuse) = prepared.check.map_err(|error| format!("{error:?}"))?
 +                        .run_ordered_with_queries(stores.remove(0));
-+                    let report = work.0.map_err(|error| format!("{error:?}"))?;
-+                    assert_eq!(report.directives.len(), 1);
-+                    Ok(work.1)
++                    assert_eq!(outcome.as_ref().map_err(|error| format!("{error:?}"))?.directives.len(), 1);
++                    let receipt = check::ConfiguredCheckReceipt { root, outcome, texts: prepared.texts };
++                    let delivery = select_check_delivery(&[receipt], scope, None)?;
++                    assert_eq!(delivery.status, 1);
++                    assert_eq!(delivery.effects, [CheckEffect::Stdout { bytes: b"received".to_vec() }]);
++                    let encoded = serde_json::to_vec(&delivery)?;
++                    assert_eq!(serde_json::from_slice::<CheckDelivery>(&encoded)?, delivery);
++                    Ok((reuse, delivery))
 +                })).unwrap()
 +            };
-+            let cold = call();
++            let (cold, cold_delivery) = call();
 +            assert!(cold.evaluated > 0);
 +            assert_eq!(cold.restored, 0);
-+            let warm = call();
++            let (warm, warm_delivery) = call();
 +            assert_eq!(warm.restored, cold.evaluated);
++            assert_eq!(cold_delivery, warm_delivery);
 +            assert_eq!(warm.evaluated, 0);
 +        }
 +        drop(worker);
@@ -3098,7 +3547,7 @@ index 0000000..6ea7244
 +    }
 +}
 diff --git a/crates/wosy-cli/src/main.rs b/crates/wosy-cli/src/main.rs
-index 9974f86..5c6f514 100644
+index 9974f86..ad51b6f 100644
 --- a/crates/wosy-cli/src/main.rs
 +++ b/crates/wosy-cli/src/main.rs
 @@ -24,9 +24,11 @@ use wosy_compiler::{
@@ -3559,7 +4008,12 @@ index 9974f86..5c6f514 100644
  }
 
  fn source_observation_path(observation: &SourceObservation) -> std::path::PathBuf {
-@@ -528,6 +589,16 @@ mod configured_check;
+@@ -525,9 +586,21 @@ mod canonical_loader;
+ #[allow(dead_code)]
+ mod configured_check;
+ #[cfg(feature = "internal-checker")]
++mod configured_check_delivery;
++#[cfg(feature = "internal-checker")]
  mod main_flow_provider;
  #[cfg(feature = "internal-checker")]
  mod installed_main_flow;
@@ -3576,7 +4030,7 @@ index 9974f86..5c6f514 100644
  #[cfg(feature = "internal-checker")]
  use configured_check::{InternalCheckEffect, InternalCheckStatus, OrderedCheckEffects};
 
-@@ -859,6 +930,29 @@ fn compile_project_with_persistence(
+@@ -859,6 +932,29 @@ fn compile_project_with_persistence(
      target_layout: ScalarTargetLayout,
      persist: Option<canonical_loader::PersistCst>,
      root_exports: Option<&BTreeMap<String, String>>,
@@ -3606,7 +4060,7 @@ index 9974f86..5c6f514 100644
  ) -> Result<(LlvmPartition, Vec<SourceObservation>), String> {
      let CanonicalProjectInputs {
          declarations,
-@@ -866,7 +960,11 @@ fn compile_project_with_persistence(
+@@ -866,7 +962,11 @@ fn compile_project_with_persistence(
          graph,
          texts,
          ..
@@ -3619,7 +4073,7 @@ index 9974f86..5c6f514 100644
          .map_err(|failure| failure.report("build"))?;
      #[cfg(test)]
      routing_observations::record(|counts| counts.preparations += 1);
-@@ -1186,11 +1284,21 @@ fn check_and_publish(
+@@ -1186,11 +1286,21 @@ fn check_and_publish(
      scope: ScalarCheckerScope, dependencies: bool, limit: Option<std::num::NonZeroUsize>,
      load: impl FnOnce(&std::path::Path) -> Result<Vec<configured_check::ConfiguredCheckReceipt>, configured_check::ConfiguredCheckLoadError>,
  ) -> Result<u8, String> {
@@ -3644,7 +4098,7 @@ index 9974f86..5c6f514 100644
              LoadError::Canonical(failure) | LoadError::Dormant(failure) => failure.report_check(limit),
              LoadError::Root => "check: invalid project root".to_owned(),
              LoadError::Manifest(error) => format!("check: invalid manifest: {error}"),
-@@ -1200,11 +1308,7 @@ fn check_and_publish(
+@@ -1200,11 +1310,7 @@ fn check_and_publish(
              LoadError::Dependency(error) => format!("check: {error}"),
              LoadError::PackageSourceRoot(error) => format!("check: {error}"),
              LoadError::DormantPath => "check: invalid declared source path".to_owned(),
@@ -3657,10 +4111,350 @@ index 9974f86..5c6f514 100644
  }
 
  #[cfg(all(test, feature = "internal-checker"))]
-@@ -1614,71 +1718,6 @@ fn entry_point_note(
-     Some(format!("{origin}: {}", entries.join(", ")))
+@@ -1217,31 +1323,7 @@ fn publish_configured_check_receipts(
  }
 
+ #[cfg(feature = "internal-checker")]
+-struct ReportedCheckErrors(Option<usize>);
+-
+-#[cfg(feature = "internal-checker")]
+-impl ReportedCheckErrors {
+-    fn new(limit: Option<std::num::NonZeroUsize>) -> Self {
+-        Self(limit.map(std::num::NonZeroUsize::get))
+-    }
+-
+-    fn reserve_authored(&mut self, count: usize) -> Result<(), String> {
+-        if let Some(left) = self.0.as_mut() {
+-            *left = left.checked_sub(count).ok_or_else(||
+-                "check: invalid selected error count; no result published".to_owned())?;
+-        }
+-        Ok(())
+-    }
+-
+-    fn admits(&mut self, diagnostic: &wosy_compiler::Diagnostic) -> bool {
+-        if diagnostic.severity != wosy_compiler::DiagnosticSeverity::Error { return true; }
+-        match self.0.as_mut() {
+-            None => true,
+-            Some(0) => false,
+-            Some(left) => { *left -= 1; true }
+-        }
+-    }
+-}
++use configured_check_delivery::{ordered_check_diagnostics, checked_publication_reports, ReportedCheckErrors};
+
+ #[cfg(feature = "internal-checker")]
+ fn publish_configured_check_receipts_with_limit(
+@@ -1307,378 +1389,6 @@ fn publish_configured_check_receipts_with_limit(
+     Ok(if authored_status != 0 { authored_status } else { u8::from(has_failure) })
+ }
+
+-#[cfg(feature = "internal-checker")]
+-fn checked_publication_reports(
+-    receipts: &[configured_check::ConfiguredCheckReceipt],
+-) -> Result<Vec<&wosy_compiler::MainFlowProofReceipt>, &configured_check::ConfiguredCheckReceipt> {
+-    receipts.iter().map(|receipt| receipt.outcome.as_ref().map_err(|_| receipt)).collect()
+-}
+-
+-#[cfg(feature = "internal-checker")]
+-fn ordered_check_diagnostics(
+-    report: &wosy_compiler::MainFlowProofReceipt,
+-    texts: &BTreeMap<ProjectSourceIdentity, String>,
+-) -> Result<Vec<wosy_compiler::Diagnostic>, String> {
+-    use wosy_compiler::{Diagnostic, DiagnosticLabel, DiagnosticLabelKind, DiagnosticSeverity};
+-    let actual = report.diagnostics.iter().map(|failure| {
+-        let mut labels = vec![
+-            DiagnosticLabel {
+-                kind: DiagnosticLabelKind::Primary,
+-                span: failure.failed_step.clone().unwrap_or_else(|| failure.goal.clone()),
+-                message: "not satisfied by this call".to_owned(),
+-            },
+-            DiagnosticLabel {
+-                kind: DiagnosticLabelKind::Secondary,
+-                span: failure.proof.clone(),
+-                message: "proof declaration".to_owned(),
+-            },
+-            DiagnosticLabel {
+-                kind: DiagnosticLabelKind::Secondary,
+-                span: failure.invocation.call.clone(),
+-                message: "applicable call".to_owned(),
+-            },
+-        ];
+-        if failure.failed_step.is_some() {
+-            labels.push(DiagnosticLabel {
+-                kind: DiagnosticLabelKind::Secondary,
+-                span: failure.goal.clone(),
+-                message: "proof goal".to_owned(),
+-            });
+-        }
+-        labels.extend(failure.invocation.intermediate_calls.iter().map(|span| DiagnosticLabel {
+-            kind: DiagnosticLabelKind::Secondary,
+-            span: span.clone(),
+-            message: "through this call".to_owned(),
+-        }));
+-        if let Some(outer) = &failure.invocation.outer_call {
+-            labels.push(DiagnosticLabel {
+-                kind: DiagnosticLabelKind::Secondary,
+-                span: outer.clone(),
+-                message: "reached from this call".to_owned(),
+-            });
+-        }
+-        if let Some(owner) = &failure.invocation.namespaced_callable {
+-            labels.push(DiagnosticLabel {
+-                kind: DiagnosticLabelKind::Secondary, span: owner.clone(),
+-                message: "proved callable declared here".to_owned(),
+-            });
+-        }
+-        let value = proof_scalar_text(&failure.invocation.returned, failure.invocation.returned_literal);
+-        let mut notes = vec![if let Some(pair) = &failure.invocation.returned_pair {
+-            format!("call returned {}", proof_pair_text(pair))
+-        } else if let Some(slot) = failure.invocation.result_slot {
+-            format!("call returned output {} = {value}", slot + 1)
+-        } else { format!("call returned {value}") }];
+-        if let Some((name, value)) = &failure.quantified_witness {
+-            notes.push(format!("quantified witness input: {name} = {value}"));
+-        }
+-        if (failure.entry_dependent_witness || failure.invocation.outer_call.is_some()
+-            || failure.invocation.result_slot.is_some() || failure.invocation.returned_pair.is_some()
+-            || matches!(failure.invocation.returned_literal, Some(wosy_compiler::ScalarCheckerProofLiteral::Character(_))))
+-            && !failure.invocation.arguments.is_empty()
+-        {
+-            let entries = failure.invocation.arguments.iter().enumerate().map(|(index, (ty, value))| {
+-                format!("argument {} = {}", index + 1, proof_scalar_text(value, wosy_compiler::ScalarCheckerProofLiteral::from_atom(ty, value)))
+-            }).collect::<Vec<_>>();
+-            notes.push(format!("call entry: {}", entries.join(", ")));
+-        }
+-        Diagnostic {
+-            code: String::new(), severity: DiagnosticSeverity::Error,
+-            message: "proof obligation failed".to_owned(), labels, notes,
+-        }
+-    });
+-    let symbolic = report.symbolic_diagnostic.iter().chain(&report.additional_symbolic_diagnostics).map(|failure| {
+-        let mut labels = vec![
+-            DiagnosticLabel {
+-                kind: DiagnosticLabelKind::Primary,
+-                span: failure.failed_step.clone().unwrap_or_else(|| failure.goal.clone()),
+-                message: "not satisfied by this symbolic call".to_owned(),
+-            },
+-            DiagnosticLabel {
+-                kind: DiagnosticLabelKind::Secondary,
+-                span: failure.proof.clone(),
+-                message: "proof declaration".to_owned(),
+-            },
+-            DiagnosticLabel {
+-                kind: DiagnosticLabelKind::Secondary,
+-                span: failure.callable.clone(),
+-                message: "unused function checked symbolically".to_owned(),
+-            },
+-            DiagnosticLabel {
+-                kind: DiagnosticLabelKind::Secondary,
+-                span: failure.output.clone(),
+-                message: "return with a counterexample".to_owned(),
+-            },
+-        ];
+-        if let Some(output) = &failure.other_output {
+-            labels.push(DiagnosticLabel {
+-                kind: DiagnosticLabelKind::Secondary,
+-                span: output.clone(),
+-                message: "other output from this return".to_owned(),
+-            });
+-        }
+-        if failure.failed_step.is_some() {
+-            labels.push(DiagnosticLabel {
+-                kind: DiagnosticLabelKind::Secondary,
+-                span: failure.goal.clone(),
+-                message: "proof goal".to_owned(),
+-            });
+-        }
+-        let value = proof_scalar_text(&failure.returned, failure.returned_literal);
+-        let mut notes = vec![if let Some(pair) = &failure.returned_pair {
+-            format!("symbolic call can return {}", proof_pair_text(pair))
+-        } else if let Some(slot) = failure.result_slot {
+-            format!("symbolic call can return output {} = {value}", slot + 1)
+-        } else { format!("symbolic call can return {value}") }];
+-        if let Some((name, value)) = &failure.quantified_witness {
+-            notes.push(format!("quantified witness input: {name} = {value}"));
+-        }
+-        if let Some(ieee) = &failure.ieee_entry {
+-            let name = entry_binding_name(&ieee.binding.source, ieee.binding.range, texts).unwrap_or("argument 1");
+-            use wosy_compiler::ScalarCheckerIeeeValue;
+-            let detail = match ieee.value {
+-                ScalarCheckerIeeeValue::F32(bits) => format!("{:?} (f32 bits 0x{bits:08x})", f32::from_bits(bits)),
+-                ScalarCheckerIeeeValue::F64(bits) => format!("{:?} (f64 bits 0x{bits:016x})", f64::from_bits(bits)),
+-            };
+-            notes.push(format!("symbolic call entry: {name} = {detail}"));
+-        } else if let Some(entry) = entry_point_note(&failure.witness, texts, false, failure.returned_literal.is_some()) {
+-            notes.push(entry);
+-        }
+-        Diagnostic {
+-            code: String::new(), severity: DiagnosticSeverity::Error,
+-            message: "proof obligation failed".to_owned(), labels,
+-            notes,
+-        }
+-    });
+-    let contextual = report.contextual_diagnostic.iter().chain(&report.additional_contextual_diagnostics).map(|failure| {
+-        let mut labels = vec![
+-            DiagnosticLabel { kind: DiagnosticLabelKind::Primary, span: failure.goal.clone(),
+-                message: if failure.symbolic { "not satisfied by this symbolic contextual call" }
+-                    else { "not satisfied by this contextual call" }.to_owned() },
+-            DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: failure.proof.clone(),
+-                message: "proof declaration".to_owned() },
+-        ];
+-        if failure.symbolic {
+-            labels.push(DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: failure.call.clone(),
+-                message: "unused callable checked with an arbitrary contextual entry".to_owned() });
+-        } else {
+-            labels.extend([
+-                DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: failure.supplying_call.clone(),
+-                    message: "call supplying this context".to_owned() },
+-                DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: failure.call.clone(),
+-                    message: "checked call".to_owned() },
+-                DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: failure.binding.clone(),
+-                    message: "active contextual binding".to_owned() },
+-            ]);
+-        }
+-        let mut notes = vec![format!("contextual value at entry: {}; at exit: {}", failure.entry, failure.exit)];
+-        if let Some((name, value)) = &failure.explicit_entry {
+-            let origin = if failure.symbolic { "symbolic" } else { "call" };
+-            notes.push(format!("explicit {origin} entry: {name} = {value}"));
+-        }
+-        Diagnostic {
+-            code: String::new(), severity: DiagnosticSeverity::Error,
+-            message: "proof obligation failed".to_owned(), labels, notes,
+-        }
+-    });
+-    let aggregate = report.aggregate_diagnostics.iter().map(|failure| {
+-        let actual = failure.call.is_some();
+-        let (primary, output, note) = if let Some(cell) = &failure.cell {
+-            ("not satisfied by this returned array cell", "returned cell",
+-                if actual { format!("call returned cell [{}] = {}", cell.index, cell.value) }
+-                else { format!("symbolic call can return cell [{}] = {}", cell.index, cell.value) })
+-        } else {
+-            ("no index satisfies this existential goal", "returned array",
+-                if actual { "call returned an array with no matching index".to_owned() }
+-                else { "symbolic call can return an array with no matching index".to_owned() })
+-        };
+-        let mut labels = vec![
+-            DiagnosticLabel {
+-                kind: DiagnosticLabelKind::Primary,
+-                span: failure.failed_step.as_ref().unwrap_or(&failure.goal).clone(),
+-                message: primary.to_owned(),
+-            },
+-            DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: failure.proof.clone(),
+-                message: "proof declaration".to_owned() },
+-            DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: failure.output.clone(),
+-                message: output.to_owned() },
+-        ];
+-        if failure.failed_step.is_some() {
+-            labels.push(DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: failure.goal.clone(),
+-                message: "proof goal".to_owned() });
+-        }
+-        if let Some(call) = &failure.call {
+-            labels.push(DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: call.clone(),
+-                message: "applicable call".to_owned() });
+-        }
+-        let mut notes = vec![note];
+-        if let Some((name, value)) = failure.cell.as_ref().and_then(|cell| cell.universal.as_ref()) {
+-            notes.push(format!("quantified witness input: {name} = {value}"));
+-        }
+-        if let Some(entry) = entry_point_note(&failure.witness, texts, actual, false) {
+-            notes.push(entry);
+-        }
+-        Diagnostic {
+-            code: String::new(), severity: DiagnosticSeverity::Error,
+-            message: "proof obligation failed".to_owned(), labels, notes,
+-        }
+-    });
+-    let pointer_effect = report.pointer_effect_diagnostic.iter().map(|failure| Diagnostic {
+-        code: String::new(), severity: DiagnosticSeverity::Error,
+-        message: "proof obligation failed".to_owned(),
+-        labels: vec![
+-            DiagnosticLabel { kind: DiagnosticLabelKind::Primary, span: failure.goal.clone(),
+-                message: "not satisfied by this symbolic pointee update".to_owned() },
+-            DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: failure.proof.clone(),
+-                message: "proof declaration".to_owned() },
+-            DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: failure.read.clone(),
+-                message: "first read of the entry pointee".to_owned() },
+-            DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: failure.write.clone(),
+-                message: "write determining the exit pointee".to_owned() },
+-        ],
+-        notes: std::iter::once(format!("pointee at entry: {}; at exit: {}; goal requires: {}",
+-            failure.entry, failure.observed, failure.expected))
+-            .chain(failure.guard.map(|value| format!("Boolean guard input at entry: {value}"))).collect(),
+-    });
+-    let mut diagnostics = Vec::new();
+-    if let Some(positions) = &report.mixed_context_after_scalar {
+-        let mut scalar = actual.chain(symbolic);
+-        let mut contextual = contextual;
+-        let mut emitted = 0;
+-        for &position in positions {
+-            if position < emitted { return Err("check: invalid mixed proof diagnostic order".to_owned()); }
+-            while emitted < position {
+-                diagnostics.push(scalar.next().ok_or_else(|| "check: incomplete mixed proof diagnostic order".to_owned())?);
+-                emitted += 1;
+-            }
+-            diagnostics.push(contextual.next().ok_or_else(|| "check: missing mixed contextual diagnostic".to_owned())?);
+-        }
+-        if contextual.next().is_some() { return Err("check: incomplete mixed contextual diagnostic order".to_owned()); }
+-        diagnostics.extend(scalar);
+-    } else {
+-        diagnostics.extend(actual);
+-        diagnostics.extend(symbolic);
+-        diagnostics.extend(contextual);
+-    }
+-    diagnostics.extend(aggregate);
+-    diagnostics.extend(pointer_effect);
+-    Ok(diagnostics)
+-}
+-
+-#[cfg(feature = "internal-checker")]
+-fn proof_scalar_text(value: impl std::fmt::Display, literal: Option<wosy_compiler::ScalarCheckerProofLiteral>) -> String {
+-    use wosy_compiler::ScalarCheckerProofLiteral::{Boolean, Character};
+-    match literal {
+-        Some(Boolean(value)) => value.to_string(),
+-        Some(Character(value)) => format!("{value:?}"),
+-        None => value.to_string(),
+-    }
+-}
+-
+-#[cfg(feature = "internal-checker")]
+-fn proof_pair_text<T: std::fmt::Display>([(left, left_literal), (right, right_literal)]: &[(T, Option<wosy_compiler::ScalarCheckerProofLiteral>); 2])
+-    -> String
+-{
+-    format!("(output 1 = {}, output 2 = {})", proof_scalar_text(left, *left_literal), proof_scalar_text(right, *right_literal))
+-}
+-
+-#[cfg(feature = "internal-checker")]
+-fn entry_binding_name<'a>(
+-    binding_source: &SourceIdentity,
+-    declaration: wosy_syntax::ByteSpan,
+-    texts: &'a BTreeMap<ProjectSourceIdentity, String>,
+-) -> Option<&'a str> {
+-    PackageRelativePath::new(binding_source.path.clone().into()).ok()
+-        .map(|path| ProjectSourceIdentity::new(binding_source.project.clone(), binding_source.package.clone(), path))
+-        .and_then(|source| texts.get(&source))
+-        .and_then(|text| text.get(declaration.start as usize..declaration.end as usize))
+-}
+-
+-#[cfg(feature = "internal-checker")]
+-fn entry_point_note(
+-    witness: &wosy_compiler::ScalarCheckerIntegerWitness,
+-    texts: &BTreeMap<ProjectSourceIdentity, String>,
+-    actual: bool, categorical: bool,
+-) -> Option<String> {
+-    if witness.row_count() != 1 || witness.axes().len() == 0 { return None; }
+-    let entries = witness.axes().enumerate().map(|(axis, (binding, ty))| {
+-        let mut points = witness.intervals_at(0, axis)?;
+-        let (first, last) = points.next()?;
+-        if first != last || points.len() != 0 { return None; }
+-        let name = entry_binding_name(&binding.source, binding.declaration_span, texts);
+-        let name = name.map_or_else(|| format!("argument {}", axis + 1), str::to_owned);
+-        let literal = if categorical { wosy_compiler::ScalarCheckerProofLiteral::from_atom(ty, first) } else { None };
+-        Some(format!("{name} = {}", proof_scalar_text(first, literal)))
+-    }).collect::<Option<Vec<_>>>()?;
+-    let origin = if actual { "call entry" } else { "symbolic call entry" };
+-    Some(format!("{origin}: {}", entries.join(", ")))
+-}
+-
 -fn artifact_identity(
 -    configuration_identity: String,
 -    configuration: &ProjectConfiguration,
@@ -3729,7 +4523,7 @@ index 9974f86..5c6f514 100644
 
  fn invoke_direct_with_arguments(
      root: &std::path::Path,
-@@ -1796,6 +1835,11 @@ mod routing_observations {
+@@ -1796,6 +1506,11 @@ mod routing_observations {
  mod tests {
      use super::*;
 
@@ -3741,7 +4535,7 @@ index 9974f86..5c6f514 100644
      fn snapshot_test_path(name: &str) -> std::path::PathBuf {
          let current_thread = std::thread::current();
          let thread_name = current_thread.name().expect("named test thread");
-@@ -1889,6 +1933,33 @@ mod tests {
+@@ -1889,6 +1604,33 @@ mod tests {
          (project, configuration)
      }
 
