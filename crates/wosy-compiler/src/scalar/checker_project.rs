@@ -8647,13 +8647,15 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             let scoped_context = search.proof_free_scalar_initializers && caller == &owner.source
                 && Observer::EXACT_CONTEXTUAL_BOOLEAN_UNIT
                 && (closed_scoped_contextual_boolean_frame(body) || closed_scoped_contextual_integer_counter(body));
+            let conditional_scalar_tree = caller == &owner.source && Observer::REAL_EXTENDED_SCALAR_LOCALS
+                && closed_conditional_scalar_unit(body);
             let plain_unit_tree = search.proof_free_scalar_initializers && *expected == ScalarType::Unit
-                && (!body.call_occurrences.is_empty() || !body.structure.checker_ordinary_directive_calls.is_empty()
+                && (conditional_scalar_tree || ((!body.call_occurrences.is_empty() || !body.structure.checker_ordinary_directive_calls.is_empty()
                     || closed_startup_lexical_literal_writes(body)
                     || body.structure.checker_directives.iter().any(|(site, directive)|
                         directive.operation == CheckerOperation::Narrow
                         && super::checker_flow::exact_startup_ordinary_atom(&body.structure, *site)))
-                && closed_actual_unit_with_scalar_history_frame(body);
+                && closed_actual_unit_with_scalar_history_frame(body)));
             let ordinary_qualified = search.proof_free_scalar_initializers
                 && (matches_plain_scalar || plain_unit_tree || (*expected == ScalarType::Unit
                     && body.checker_named_route_frame() && literal_history_directives(body)));
