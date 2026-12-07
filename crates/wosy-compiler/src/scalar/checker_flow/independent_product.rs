@@ -268,6 +268,20 @@ impl ProductComposition {
         }
         Some((start..start+args.len()).collect())
     }
+    pub(in super::super) fn slot_count(&self) -> Option<usize> {
+        Some(self.lanes.first()?.1.len())
+    }
+    pub(in super::super) fn finish_frame(&mut self, base:usize, result:usize) -> Option<usize> {
+        // Expressions point to original entry axes, not lexical slot indices.
+        // Only the selected result survives this invocation's lexical scope.
+        for (_,slots,_) in &mut self.lanes {
+            if base>slots.len(){return None;}
+            let output=slots.get(result)?.clone();
+            slots.truncate(base);
+            slots.push(output);
+        }
+        Some(base)
+    }
     pub(in super::super) fn last_slot(&self) -> Option<usize> {
         self.lanes.first()?.1.len().checked_sub(1)
     }

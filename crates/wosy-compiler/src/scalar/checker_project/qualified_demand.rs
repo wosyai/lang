@@ -551,8 +551,9 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
             next: usize,
             slots: HashMap<&'a ReferenceBindingId,usize>,
             formals: Vec<usize>,
+            base: usize,
         }
-        fn frame<'a>(target:PreparedCallable,body:&'a FunctionCallSites,slots:Vec<usize>) -> Option<Frame<'a>> {
+        fn frame<'a>(target:PreparedCallable,body:&'a FunctionCallSites,slots:Vec<usize>,base:usize) -> Option<Frame<'a>> {
             if !body.checker_pure_calling_frame() || !body.structure.checker_directives.is_empty()
                 || !body.structure.module_storage_uses.is_empty() || !body.callable_escapes.is_empty()
                 || body.contextual_formal().is_some() {return None;}
@@ -560,12 +561,12 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
             let formals=body.boundary.checker_parameter_bindings.as_deref()?;
             if formals.len()!=slots.len() {return None;}
             Some(Frame{target,body,calls,next:0,slots:formals.iter().zip(&slots).map(|(id,n)|(id,*n)).collect(),
-                formals:slots})
+                formals:slots,base})
         }
         let watched=self.watched;
         let target_group=|target| if watched.first.0==target {Some(&watched.first.1)}else{watched.other.get(&target)};
         let mut plan=ProductComposition::new(supplied.to_vec());
-        let mut stack=vec![frame(provider,body,(0..supplied.len()).collect()).ok_or(ProjectCheck::Unsupported)?];
+        let mut stack=vec![frame(provider,body,(0..supplied.len()).collect(),0).ok_or(ProjectCheck::Unsupported)?];
         let identity=Rc::new(IntegerAffineTransform::unit(false,BigInt::default()));
         let mut active=HashSet::from([provider]);
         while let Some(caller)=stack.last_mut() {
@@ -607,6 +608,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                         }
                     }
                 }
+                let returned=plan.finish_frame(completed.base,returned).ok_or(ProjectCheck::Unsupported)?;
                 let origin=parent.calls[parent.next].2;
                 if parent.slots.insert(&origin.binding,returned).is_some(){return Err(ProjectCheck::Unsupported);}
                 parent.next+=1;
@@ -645,7 +647,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
             } else {
                 if !active.insert(callee) {return Err(ProjectCheck::Unsupported);}
                 let slots=plan.bind_arguments(&args).ok_or(ProjectCheck::Unsupported)?;
-                stack.push(frame(callee,callee_body,slots).ok_or(ProjectCheck::Unsupported)?);
+                stack.push(frame(callee,callee_body,slots,base).ok_or(ProjectCheck::Unsupported)?);
                 continue;
             };
             if let Some(group)=group {
