@@ -1533,7 +1533,7 @@ index 648189b..8cbdecd 100644
      source: &ProjectSourceIdentity,
      revision: &ContentRevision,
 diff --git a/crates/wosy-cli/src/configured_check.rs b/crates/wosy-cli/src/configured_check.rs
-index dcd5e49..704293b 100644
+index dcd5e49..1cea177 100644
 --- a/crates/wosy-cli/src/configured_check.rs
 +++ b/crates/wosy-cli/src/configured_check.rs
 @@ -9,7 +9,7 @@ use wosy_compiler::{
@@ -1825,7 +1825,7 @@ index dcd5e49..704293b 100644
 +                    Some("app"), "dev", scope, Some(Vec::new()), |_, _| Ok(None), |id, fresh| {
 +                        files.insert(id.clone(), fresh.result().canonical_cst().clone());
 +                        Ok(())
-+                    }).unwrap();
++                    }).map_err(|error| crate::format_configured_check_error(error, None)).unwrap();
 +                let graph = live.graph.clone();
 +                assert_eq!(files.len(), graph.nodes.len());
 +                let live = live.run().outcome.unwrap();
@@ -2017,7 +2017,7 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..ee2eab2
+index 0000000..dabb3b6
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
 @@ -0,0 +1,832 @@
@@ -2712,7 +2712,7 @@ index 0000000..ee2eab2
 +                        id, &policy, cst, &result.comments).map_err(|error| error.to_string())?;
 +                    assert!(fresh_file.replace((id.clone(), cst.clone(), file, data)).is_none());
 +                    Ok(())
-+                }).unwrap();
++                }).map_err(|error| crate::format_configured_check_error(error, None)).unwrap();
 +            let graph = staged.graph;
 +            let (identity, cst, file, data) = fresh_file.unwrap();
 +            assert_eq!(identity.path, path);
