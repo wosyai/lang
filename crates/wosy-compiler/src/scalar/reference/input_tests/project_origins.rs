@@ -494,6 +494,7 @@ fn actual_empty_module_keeps_its_successful_ordinal_slot() {
                 steps: Vec::new(),
                 detail: ModuleInitializationDetail::Occurrences(Box::new(
                     ModuleInitializationTopology {
+                        lexical_calls: HashMap::new(),
                         structure: OccurrenceStructure::new(ByteSpan::new(0, 0)),
                         occurrences: Vec::new(),
                         calls: Vec::new(),

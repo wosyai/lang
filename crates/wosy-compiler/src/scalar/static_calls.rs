@@ -101,6 +101,20 @@ impl PreparedProgram {
         bind_lexical_callable(source, body, calls)
     }
 
+    pub(crate) fn bind_initializer_lexical_build_body<'a>(
+        &'a self,
+        path: &[ByteSpan],
+        body: &'a ScalarBlock,
+    ) -> Result<(BoundLexicalCallable<'a>, &'a ScalarReferenceCfg, bool), String> {
+        let region = self.initialization_region();
+        let calls = region.lexical_call_sites(path)
+            .ok_or_else(|| format!("missing prepared initializer lexical occurrence {path:?}"))?;
+        let bound = bind_lexical_callable(&region.source, body, calls)?;
+        let flow = self.lexical.startup_body(path)
+            .ok_or_else(|| format!("missing analyzed initializer lexical occurrence {path:?}"))?;
+        Ok((bound, &flow.cfg, flow.view_confined))
+    }
+
     pub(crate) fn bind_lexical_build_body<'a>(
         &'a self,
         item: usize,
@@ -456,6 +470,22 @@ impl<'a> ScalarBuildValidation<'a> {
 
     pub(crate) fn uses_owned_capture_runtime(&self) -> bool {
         self.results.uses_owned_capture_runtime()
+    }
+
+    pub(crate) fn bind_initializer_lexical_build_body<'b>(
+        &'b self,
+        module: usize,
+        path: &[ByteSpan],
+        body: &'b ScalarBlock,
+    ) -> Result<(BoundLexicalCallable<'b>, &'b ScalarReferenceCfg, bool), String> {
+        let region = self.prepared.initialization_region(module)
+            .ok_or_else(|| format!("missing initializer module {module}"))?;
+        let calls = region.lexical_call_sites(path)
+            .ok_or_else(|| format!("missing prepared initializer lexical occurrence {path:?}"))?;
+        let bound = bind_lexical_callable(&region.source, body, calls)?;
+        let flow = self.results.startup_body(module, path)
+            .ok_or_else(|| format!("missing analyzed initializer lexical occurrence {path:?}"))?;
+        Ok((bound, &flow.cfg, flow.view_confined))
     }
 
     pub(crate) fn bind_lexical_build_body<'b>(

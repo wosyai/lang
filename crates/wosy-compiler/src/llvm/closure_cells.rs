@@ -534,6 +534,17 @@ pub(super) struct CapturePromotionIndex {
 }
 
 impl CapturePromotionIndex {
+    pub(super) fn merge(&mut self, other: &Self) -> Result<(), String> {
+        for (identity, ty) in &other.cells {
+            if let Some(previous) = self.cells.insert(identity.clone(), ty.clone()) {
+                if &previous != ty {
+                    return Err("initializer promotion identity changed type".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.cells.is_empty()
     }
@@ -585,39 +596,49 @@ pub(super) struct LexicalReservation<'ctx, 'body, 'outer> {
     pub(super) source: &'outer wosy_syntax::SourceIdentity,
     pub(super) generic_input: &'body GenericInitializerInput<'body>,
     pub(super) module: usize,
-    pub(super) item: usize,
-    pub(super) arm: Option<usize>,
+    pub(super) owner: LexicalReservationOwner,
     pub(super) structs: &'outer [&'outer ScalarStruct],
     pub(super) layouts: &'outer crate::scalar::layout::ScalarLayoutIndex<'outer>,
     pub(super) target: ScalarTargetLayout,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LexicalReservationOwner {
+    Body { item: usize, arm: Option<usize> },
+    Initializer,
 }
 
 impl<'ctx, 'body> LexicalReservation<'ctx, 'body, '_> {
     pub(super) fn reserve(
         &self,
         name: &str,
-        nodes: &CallableBodyCallNodes<'body>,
+        occurrences: &[crate::scalar::control::AuthoredLexicalOccurrence<'body>],
     ) -> Result<PreparedLexicalEmission<'ctx, 'body>, String> {
         let mut bodies = Vec::new();
         let mut promotions = CapturePromotionIndex::default();
-        let entries = self.reserve_inner(name, nodes, &mut Vec::new(), &mut bodies, &mut promotions)?;
+        let entries = self.reserve_inner(name, occurrences, &mut Vec::new(), &mut bodies, &mut promotions)?;
         Ok(PreparedLexicalEmission { entries, bodies, promotions })
     }
 
     fn reserve_inner(
         &self,
         name: &str,
-        nodes: &CallableBodyCallNodes<'body>,
+        occurrences: &[crate::scalar::control::AuthoredLexicalOccurrence<'body>],
         path: &mut Vec<wosy_syntax::ByteSpan>,
         bodies: &mut Vec<CheckedLexicalBody<'ctx, 'body>>,
         promotions: &mut CapturePromotionIndex,
     ) -> Result<LexicalEntries<'ctx, 'body>, String> {
         let mut entries = LexicalEntries::new(name);
-        for &occurrence in nodes.lexical_constructions() {
+        for &occurrence in occurrences {
             path.push(occurrence.span());
-            let (bound, cfg, view_confined) = self.generic_input.bind_lexical_for_emission(
-                self.module, self.item, self.arm, path, occurrence.body(),
-            )?;
+            let (bound, cfg, view_confined) = match self.owner {
+                LexicalReservationOwner::Body { item, arm } => self.generic_input.bind_lexical_for_emission(
+                    self.module, item, arm, path, occurrence.body(),
+                ),
+                LexicalReservationOwner::Initializer => self.generic_input.bind_initializer_lexical_for_emission(
+                    self.module, path, occurrence.body(),
+                ),
+            }?;
             if !view_confined {
                 for cell in bound.cells {
                     promotions.record(cell)?;
@@ -628,7 +649,7 @@ impl<'ctx, 'body> LexicalReservation<'ctx, 'body, '_> {
                 self.structs, self.layouts, self.target,
             )?;
             let child_name = input.entry.get_name().to_str().map_err(|error| error.to_string())?;
-            let children = self.reserve_inner(child_name, &bound.nodes, path, bodies, promotions)?;
+            let children = self.reserve_inner(child_name, bound.nodes.lexical_constructions(), path, bodies, promotions)?;
             bodies.push(CheckedLexicalBody {
                 occurrence,
                 nodes: bound.nodes,

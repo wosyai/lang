@@ -74,6 +74,13 @@ pub(crate) struct ModuleInitializationRegion {
 }
 
 impl ModuleInitializationRegion {
+    pub(super) fn lexical_call_sites(&self, path: &[ByteSpan]) -> Option<&super::reference::FunctionCallSites> {
+        let ModuleInitializationDetail::Occurrences(topology) = &self.detail else { return None; };
+        let (first, remainder) = path.split_first()?;
+        let root = topology.lexical_calls.get(first)?;
+        if remainder.is_empty() { Some(root) } else { root.lexical_descendant(remainder) }
+    }
+
     #[cfg(test)]
     pub(crate) fn remove_first_member_fact(&mut self, remove_type: bool) -> (ByteSpan, usize) {
         use super::reference::InitializerMemberRequirement;
@@ -174,6 +181,7 @@ pub(super) enum ModuleInitializationDetail {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ModuleInitializationTopology {
+    pub(super) lexical_calls: HashMap<ByteSpan, super::reference::FunctionCallSites>,
     pub(super) structure: OccurrenceStructure,
     pub(super) occurrences: Vec<OccurrenceMetadata>,
     pub(super) calls: Vec<OccurrenceOrdinal>,

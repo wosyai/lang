@@ -923,8 +923,8 @@ fn emit_single_module_llvm<'a>(
         let lexical = nodes.as_ref().filter(|nodes| !nodes.lexical_constructions().is_empty())
             .map(|nodes| closure_cells::LexicalReservation {
                 context: &context, llvm: &module, source, generic_input: &generic_input,
-                module: 0, item, arm, structs: &structs, layouts: &layouts, target: target_layout,
-            }.reserve(name, nodes))
+                module: 0, owner: closure_cells::LexicalReservationOwner::Body { item, arm }, structs: &structs, layouts: &layouts, target: target_layout,
+            }.reserve(name, nodes.lexical_constructions()))
             .transpose()?;
         emit_function(
             prepared_render,
@@ -984,10 +984,33 @@ fn emit_single_module_llvm<'a>(
             }
         }
     }
+    let startup = initializer_nodes.as_ref().filter(|nodes| !nodes.lexical_constructions().is_empty())
+        .map(|nodes| closure_cells::LexicalReservation {
+            context: &context, llvm: &module, source, generic_input: &generic_input,
+            module: 0, owner: closure_cells::LexicalReservationOwner::Initializer,
+            structs: &structs, layouts: &layouts, target: target_layout,
+        }.reserve("main", nodes.lexical_constructions()))
+        .transpose()?;
+    if let Some(prepared) = &startup {
+        for child in &prepared.bodies {
+            let entry = child.input.entry.get_name().to_str().map_err(|error| error.to_string())?;
+            emit_function(
+                prepared_render, None, &context, &builder, &functions, &call_targets,
+                &signatures, &runtime_array_results, &dynamic_owner_outputs, &globals,
+                child.occurrence.into(), child.cfg, Some(&child.nodes), Some(child.input),
+                Some(&child.entries),
+                uses_owned_capture_runtime.then_some((&prepared.promotions, source)),
+                &initializer_symbols, entry, &names, &module, &structs, &layouts, target_layout,
+            )?;
+        }
+    }
     emit_main(
         prepared_render,
         !exports.is_empty(),
-        uses_owned_capture_runtime.then_some((&no_local_promotions, source)),
+        uses_owned_capture_runtime.then(|| (
+            startup.as_ref().map_or(&no_local_promotions, |prepared| &prepared.promotions), source,
+        )),
+        startup.as_ref().map(|prepared| &prepared.entries),
         aggregates.initializer(source),
         &context,
         &builder,
@@ -1516,8 +1539,8 @@ fn emit_project_llvm<'a>(
         let lexical = nodes.as_ref().filter(|nodes| !nodes.lexical_constructions().is_empty())
             .map(|nodes| closure_cells::LexicalReservation {
                 context: &context, llvm: &module, source: &source_module.source, generic_input: &generic_input,
-                module: ordinal, item, arm, structs: &all_structs, layouts: &layouts, target: target_layout,
-            }.reserve(name, nodes))
+                module: ordinal, owner: closure_cells::LexicalReservationOwner::Body { item, arm }, structs: &all_structs, layouts: &layouts, target: target_layout,
+            }.reserve(name, nodes.lexical_constructions()))
             .transpose()?;
         emit_project_function(
             prepared_render,
@@ -1583,10 +1606,44 @@ fn emit_project_llvm<'a>(
             }
         }
     }
+    let mut startup_promotions = closure_cells::CapturePromotionIndex::default();
+    let mut startup = (0..modules.len()).map(|_| None).collect::<Vec<_>>();
+    if let Some(initializers) = initializer_nodes.as_deref() {
+        for (ordinal, &position) in ordered_positions.iter().enumerate() {
+            let source_module = modules[position];
+            let nodes = &initializers[position];
+            if nodes.lexical_constructions().is_empty() { continue; }
+            let prepared = closure_cells::LexicalReservation {
+                context: &context, llvm: &module, source: &source_module.source, generic_input: &generic_input,
+                module: ordinal, owner: closure_cells::LexicalReservationOwner::Initializer,
+                structs: &all_structs, layouts: &layouts, target: target_layout,
+            }.reserve(&project_function_name(&source_module.source, "main"), nodes.lexical_constructions())?;
+            startup_promotions.merge(&prepared.promotions)?;
+            startup[position] = Some(prepared);
+        }
+    }
+    for (position, entry) in startup.iter().enumerate() {
+        let Some(prepared) = entry else { continue; };
+        let source_module = modules[position];
+        for child in &prepared.bodies {
+            let name = child.input.entry.get_name().to_str().map_err(|error| error.to_string())?;
+            emit_project_function(
+                prepared_render, None, &context, &builder, &functions, &call_targets,
+                &signatures, &runtime_array_results, &dynamic_owner_outputs,
+                child.occurrence.into(), child.cfg, Some(&child.nodes), Some(child.input),
+                Some(&child.entries),
+                uses_owned_capture_runtime.then_some((&startup_promotions, &source_module.source)),
+                &initializer_symbols, source_module, &modules, &globals, &names,
+                &names.scopes[position], name, &module, &all_structs, &layouts, target_layout,
+            )?;
+        }
+    }
+    let startup_entries = startup.iter().map(|entry| entry.as_ref().map(|prepared| &prepared.entries)).collect::<Vec<_>>();
     emit_project_main(
         prepared_render,
         !exports.is_empty(),
-        uses_owned_capture_runtime.then(|| (&no_local_promotions, &modules[0].source)),
+        uses_owned_capture_runtime.then(|| (&startup_promotions, &modules[0].source)),
+        &startup_entries,
         &aggregates,
         &context,
         &builder,
@@ -3129,6 +3186,7 @@ fn emit_main<'ctx, 'module>(
     prepared_render: bool,
     keep_exported_globals: bool,
     capture_plan: Option<(&'module closure_cells::CapturePromotionIndex, &wosy_syntax::SourceIdentity)>,
+    lexical_entries: Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>,
     initializer_plan: Option<&'module crate::scalar::ClosedInitializer>,
     context: &'ctx Context,
     builder: &'ctx Builder<'ctx>,
@@ -3168,7 +3226,7 @@ fn emit_main<'ctx, 'module>(
         initializer_aggregate: initializer_plan.map(aggregate_transfer::InitializerEmitter::new),
         initializer_nodes,
         body_call_nodes: None,
-        lexical_entries: None,
+        lexical_entries,
         capture_lifetimes,
 
         initializer_symbols: Some(initializer_symbols),
@@ -3539,6 +3597,7 @@ fn emit_project_main<'ctx, 'module>(
     prepared_render: bool,
     keep_exported_globals: bool,
     capture_plan: Option<(&'module closure_cells::CapturePromotionIndex, &wosy_syntax::SourceIdentity)>,
+    startup_entries: &[Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>],
     aggregates: &'module crate::scalar::ClosedAggregates,
     context: &'ctx Context,
     builder: &'ctx Builder<'ctx>,
@@ -3633,6 +3692,7 @@ fn emit_project_main<'ctx, 'module>(
         regions,
         names,
         initializer_nodes,
+        startup_entries,
         &mut vec![false; modules.len()],
     )?;
     if let Some(lifetime) = &mut state.capture_lifetimes {
@@ -3693,6 +3753,7 @@ fn initialize_project_module<'ctx, 'module>(
     regions: &[&ModuleInitializationRegion],
     names: &'module ProjectNames<'ctx, 'module>,
     initializer_nodes: Option<&'module [InitializerCallNodes<'module>]>,
+    startup_entries: &[Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>],
     initialized: &mut [bool],
 ) -> Result<(), String> {
     let module = modules[position];
@@ -3707,6 +3768,10 @@ fn initialize_project_module<'ctx, 'module>(
         aggregates.initializer(&module.source).map(aggregate_transfer::InitializerEmitter::new));
     let previous_nodes = state.initializer_nodes;
     state.initializer_nodes = initializer_nodes.map(|nodes| &nodes[position]);
+    let previous_entries = std::mem::replace(&mut state.lexical_entries, startup_entries[position]);
+    let previous_declaring = state.capture_lifetimes.as_mut()
+        .map(|lifetime| lifetime.select_initializer(&module.source)).transpose()?;
+
 
     let values = std::mem::take(&mut state.values);
     let storage = std::mem::take(&mut state.storage);
@@ -3746,6 +3811,7 @@ fn initialize_project_module<'ctx, 'module>(
                     regions,
                     names,
                     initializer_nodes,
+                    startup_entries,
                     initialized,
                 )?;
             }
@@ -3803,6 +3869,11 @@ fn initialize_project_module<'ctx, 'module>(
     aggregate_transfer::finish_initializer(state)?;
     state.initializer_aggregate = previous_aggregate;
     state.initializer_nodes = previous_nodes;
+    state.lexical_entries = previous_entries;
+    if let (Some(previous), Some(lifetime)) = (previous_declaring, state.capture_lifetimes.as_mut()) {
+        lifetime.restore_initializer(previous);
+    }
+
     state.globals = current_globals;
     state.unit_values = current_unit_values;
     state.values = values;
@@ -6566,6 +6637,19 @@ impl GenericInitializerInput<'_> {
             Self::RawStandalone(prepared) => prepared.uses_owned_capture_runtime(),
             Self::RawProject(_, validation) | Self::PreparedRows(_, validation) =>
                 validation.uses_owned_capture_runtime(),
+        }
+    }
+
+    fn bind_initializer_lexical_for_emission<'a>(
+        &'a self,
+        module: usize,
+        path: &[wosy_syntax::ByteSpan],
+        body: &'a ScalarBlock,
+    ) -> Result<(crate::scalar::BoundLexicalCallable<'a>, &'a ScalarReferenceCfg, bool), String> {
+        match self {
+            Self::RawStandalone(prepared) => prepared.bind_initializer_lexical_build_body(path, body),
+            Self::RawProject(_, validation) | Self::PreparedRows(_, validation) =>
+                validation.bind_initializer_lexical_build_body(module, path, body),
         }
     }
 

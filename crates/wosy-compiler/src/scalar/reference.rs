@@ -132,18 +132,25 @@ pub(super) fn record_program_reference_origins(
 }
 
 pub(super) struct ProgramReferenceResults {
+    startup_lexical: Vec<PreparedLexicalFlow>,
     updates: Vec<(usize, FunctionReferenceResult)>,
     errors: Vec<ReferenceAnalysisError>,
 }
 
 #[derive(Default)]
 pub(super) struct LexicalFlowIndex {
+    startup: Vec<PreparedLexicalFlow>,
     roots: HashMap<(usize, Option<usize>), Vec<PreparedLexicalFlow>>,
 }
 
 impl LexicalFlowIndex {
     pub(super) fn uses_owned_capture_runtime(&self) -> bool {
-        self.roots.values().any(|scope| scope.iter().any(PreparedLexicalFlow::uses_owned_capture_runtime))
+        self.startup.iter().any(PreparedLexicalFlow::uses_owned_capture_runtime)
+            || self.roots.values().any(|scope| scope.iter().any(PreparedLexicalFlow::uses_owned_capture_runtime))
+    }
+
+    pub(super) fn startup_body(&self, path: &[ByteSpan]) -> Option<&PreparedLexicalFlow> {
+        lexical_flow_at(&self.startup, path)
     }
 
     pub(super) fn body(&self, item: usize, arm: Option<usize>, path: &[ByteSpan]) -> Option<&PreparedLexicalFlow> {
@@ -154,7 +161,7 @@ impl LexicalFlowIndex {
 impl ProgramReferenceResults {
     pub(super) fn install_retaining_aggregate(self, program: &mut ScalarProgram) -> (Vec<ReferenceAnalysisError>, aggregate::InstalledAggregateFacts, LexicalFlowIndex) {
         let mut facts = aggregate::InstalledAggregateFacts::default();
-        let mut lexical = LexicalFlowIndex::default();
+        let mut lexical = LexicalFlowIndex { startup: self.startup_lexical, ..Default::default() };
         for (ordinal, mut result) in self.updates {
             if !result.lexical.is_empty() {
                 lexical.roots.insert((ordinal, None), std::mem::take(&mut result.lexical));
@@ -194,7 +201,10 @@ pub(super) fn analyze_program_references(
             &program.enums,
         ));
     }
-    ProgramReferenceResults { updates, errors }
+    let startup_lexical = if errors.is_empty() {
+        derive_initializer_lexical_flows(&call_sites.initialization, &program.items, &program.structs, &program.enums, &mut errors)
+    } else { Vec::new() };
+    ProgramReferenceResults { updates, errors, startup_lexical }
 }
 
 fn derive_and_converge_program_references(
@@ -7508,6 +7518,7 @@ enum WalkMode<'a> {
     ModuleInitialization {
         source: &'a SourceIdentity,
         declarations: &'a CallDeclarationIndex<'a>,
+        assignment_outputs: &'a HashMap<ResolvedAssignmentOutputId, ScalarType>,
     },
     StructuralOnly,
 }
@@ -7653,12 +7664,18 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
     ) -> Result<(), ReferenceAnalysisError> {
         // Detached body facts use an independent occurrence namespace. The
         // enclosing body owns only the descriptor construction occurrence.
-        let WalkMode::Callable(caller) = &self.mode else { return Ok(()) };
-        let owner = caller.target_resolver;
+        let (source, declarations, assignments, prepared) = match &self.mode {
+            WalkMode::Callable(caller) => (
+                caller.target_resolver.source, caller.target_resolver.declarations,
+                caller.assignment_outputs, caller.prepared,
+            ),
+            WalkMode::ModuleInitialization { source, declarations, assignment_outputs } =>
+                (*source, *declarations, *assignment_outputs, true),
+            WalkMode::CallableAllocationLength(_) | WalkMode::StructuralOnly => return Ok(()),
+        };
         let mut nested = walk_callable_source(
-            owner.source, span, signature, parameter_names, parameter_spans, body, &[],
-            owner.declarations, caller.assignment_outputs, caller.prepared, self.occurrence_typing,
-            names, types, Vec::new(),
+            source, span, signature, parameter_names, parameter_spans, body, &[],
+            declarations, assignments, prepared, self.occurrence_typing, names, types, Vec::new(),
         )?;
         nested.lexical_body_identity = Some(scalar_block_identity(body));
         assert!(self.closure_bodies.insert(span, nested).is_none());
@@ -7669,7 +7686,8 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         match &self.mode {
             WalkMode::Callable(callable) => Some(callable.target_resolver.function_span),
             WalkMode::CallableAllocationLength(resolver) => Some(resolver.function_span),
-            WalkMode::ModuleInitialization { .. } | WalkMode::StructuralOnly => None,
+            WalkMode::ModuleInitialization { .. } => Some(ByteSpan::new(0, 0)),
+            WalkMode::StructuralOnly => None,
         }
     }
 
@@ -7860,10 +7878,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         }
         if let (
             ScalarExpression::Name { name, .. },
-            WalkMode::ModuleInitialization {
-                source,
-                declarations,
-            },
+            WalkMode::ModuleInitialization { source, declarations, .. },
         ) = (expression, &self.mode)
         {
             self.occurrences[ordinal.0].requires_plain_name = true;
@@ -7958,10 +7973,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 name_span,
                 ..
             },
-            WalkMode::ModuleInitialization {
-                source,
-                declarations,
-            },
+            WalkMode::ModuleInitialization { source, declarations, .. },
         ) = (expression, &self.mode)
         {
             self.occurrences[ordinal.0].initializer_member =
@@ -8358,10 +8370,7 @@ impl StructuralWalker<'_, '_> {
                             .insert(ordinal, target)
                             .is_none());
                     }
-                    WalkMode::ModuleInitialization {
-                        source,
-                        declarations,
-                    } => {
+                    WalkMode::ModuleInitialization { source, declarations, .. } => {
                         let target = initialization_call_target(
                             source,
                             declarations,
@@ -8605,7 +8614,7 @@ impl StructuralWalker<'_, '_> {
             ScalarPlace::Name { name, .. } => {
                 if !self.structure.resolved_namespace_places.contains_key(&ordinal) {
                     let context = match &self.mode {
-                        WalkMode::ModuleInitialization { source, declarations } => Some((*source, *declarations, false)),
+                        WalkMode::ModuleInitialization { source, declarations, .. } => Some((*source, *declarations, false)),
                         WalkMode::Callable(callable) => Some((callable.target_resolver.source,
                             callable.target_resolver.declarations, true)),
                         WalkMode::CallableAllocationLength(resolver) => Some((resolver.source, resolver.declarations, true)),
@@ -8622,10 +8631,7 @@ impl StructuralWalker<'_, '_> {
                         }
                     }
                 }
-                if let WalkMode::ModuleInitialization {
-                    source,
-                    declarations,
-                } = &self.mode
+                if let WalkMode::ModuleInitialization { source, declarations, .. } = &self.mode
                 {
                     if !matches!(edge, OccurrenceEdge::AssignmentDestination { .. }) {
                         self.occurrences[ordinal.0].requires_named_place_root = true;
@@ -9145,10 +9151,7 @@ impl StructuralWalker<'_, '_> {
                     }
                     names.extend(introduced);
                 }
-                if let WalkMode::ModuleInitialization {
-                    source,
-                    declarations,
-                } = &self.mode
+                if let WalkMode::ModuleInitialization { source, declarations, .. } = &self.mode
                 {
                     for (target, slot) in assignment.targets.iter().zip(&slots) {
                         let ScalarPlace::Name { name, .. } = &target.place else {
@@ -9269,10 +9272,7 @@ fn resolve_module_call_sites(
     }
     let mut initialization = module_initialization_region(source, items, namespace_bindings);
     let initialization_mode = if select_executable_calls {
-        WalkMode::ModuleInitialization {
-            source,
-            declarations,
-        }
+        WalkMode::ModuleInitialization { source, declarations, assignment_outputs }
     } else {
         WalkMode::StructuralOnly
     };
@@ -9327,7 +9327,7 @@ fn walk_module_initialization(
                     binding.span,
                     &mut startup_scope,
                 )?;
-                if let (WalkMode::ModuleInitialization { source, declarations },
+                if let (WalkMode::ModuleInitialization { source, declarations, .. },
                     BindingInitialization::Outputs(outputs), [receiver]) =
                     (&walker.mode, &binding_region.initialization, binding.receivers.as_slice())
                 {
@@ -9416,6 +9416,7 @@ fn walk_module_initialization(
         call_targets: walker.initialization_call_targets,
         legacy_reservations: walker.initialization_reservations,
         checked_call_signatures: walker.checked_call_signatures,
+        lexical_calls: walker.closure_bodies,
         identities: walker.initialization_identities,
         callable_escapes: walker.callable_escapes,
         assignments: walker.assignments,
@@ -9706,14 +9707,16 @@ pub(super) fn record_project_reference_origins(
 }
 
 pub(super) struct ProjectReferenceResults {
+    startup_lexical: BTreeMap<usize, Vec<PreparedLexicalFlow>>,
     updates: Vec<(usize, Vec<(usize, FunctionReferenceResult)>)>,
     errors: Vec<ReferenceAnalysisError>,
 }
 
 impl ProjectReferenceResults {
     pub(super) fn uses_owned_capture_runtime(&self) -> bool {
-        self.updates.iter().flat_map(|(_, functions)| functions.iter())
-            .any(|(_, body)| body.uses_owned_capture_runtime())
+        self.startup_lexical.values().any(|scope| scope.iter().any(PreparedLexicalFlow::uses_owned_capture_runtime))
+            || self.updates.iter().flat_map(|(_, functions)| functions.iter())
+                .any(|(_, body)| body.uses_owned_capture_runtime())
     }
 
     pub(super) fn errors(&self) -> &[ReferenceAnalysisError] {
@@ -9731,6 +9734,10 @@ impl ProjectReferenceResults {
                 .function_result(module_ordinal, item_ordinal, arm_index)?
                 .cfg,
         )
+    }
+
+    pub(super) fn startup_body(&self, module: usize, path: &[ByteSpan]) -> Option<&PreparedLexicalFlow> {
+        lexical_flow_at(self.startup_lexical.get(&module)?, path)
     }
 
     pub(super) fn lexical_body_flow(
@@ -9797,6 +9804,7 @@ pub(super) fn analyze_project_references_with_call_points(
 ) -> ProjectReferenceResults {
     let (mut updates, mut errors, inventory) =
         derive_and_converge_project_references(modules, call_sites, capture_call_points);
+    let mut startup_lexical = BTreeMap::new();
     if errors.is_empty() && !modules.is_empty() {
         let (structs, enums) =
             inventory.expect("successful module call lookup built aggregate inventory");
@@ -9809,8 +9817,17 @@ pub(super) fn analyze_project_references_with_call_points(
             })
             .collect::<Vec<_>>();
         errors.extend(specialize_reference_results(&mut views, &structs, &enums));
+        if errors.is_empty() {
+            for (index, module) in modules.iter().enumerate() {
+                let Some(region) = call_sites.initialization_region(index) else { continue; };
+                let roots = derive_initializer_lexical_flows(region, &module.items, &structs, &enums, &mut errors);
+                if !roots.is_empty() {
+                    startup_lexical.insert(index, roots);
+                }
+            }
+        }
     }
-    ProjectReferenceResults { updates, errors }
+    ProjectReferenceResults { updates, errors, startup_lexical }
 }
 
 fn derive_and_converge_project_references(
@@ -10526,6 +10543,58 @@ fn lexical_flow_at<'a>(mut roots: &'a [PreparedLexicalFlow], path: &[ByteSpan]) 
         node = roots.iter().find(|entry| entry.span == *span)?;
     }
     Some(node)
+}
+
+fn derive_initializer_lexical_flows(
+    region: &ModuleInitializationRegion,
+    items: &[ScalarItem],
+    structs: &[ScalarStruct],
+    enums: &[ScalarEnum],
+    errors: &mut Vec<ReferenceAnalysisError>,
+) -> Vec<PreparedLexicalFlow> {
+    let ModuleInitializationDetail::Occurrences(topology) = &region.detail else { return Vec::new(); };
+    if topology.lexical_calls.is_empty() { return Vec::new(); }
+    let source = &region.source;
+    let Ok(nodes) = super::control::InitializerCallNodes::bind(region, items) else {
+        errors.push(missing_capture_cell(SourceSpan::new(source.clone(), ByteSpan::new(0, 0))));
+        return Vec::new();
+    };
+    if nodes.lexical_constructions().len() != topology.lexical_calls.len() {
+        errors.push(missing_capture_cell(SourceSpan::new(source.clone(), ByteSpan::new(0, 0))));
+        return Vec::new();
+    }
+    let module_names = items.iter().filter_map(|item| match item {
+        ScalarItem::Binding(binding) => Some(binding.name.clone()),
+        ScalarItem::Function(function) => Some(function.name.clone()),
+        ScalarItem::Namespace(namespace) => Some(namespace.binding.clone()),
+        ScalarItem::Extern(decl) => Some(decl.binding.clone()),
+        ScalarItem::Executable(_) => None,
+    }).collect::<HashSet<_>>();
+    nodes.lexical_constructions().iter().copied().filter_map(|occurrence| {
+        let span = occurrence.span();
+        let Some(sites) = topology.lexical_calls.get(&span) else {
+            errors.push(missing_capture_cell(SourceSpan::new(source.clone(), span)));
+            return None;
+        };
+        let body = occurrence.body();
+        let Some(cells) = sites.lexical_capture_cells(body) else {
+            errors.push(missing_capture_cell(SourceSpan::new(source.clone(), span)));
+            return None;
+        };
+        // Startup lexical values can survive namespace initialization.
+        // A captured startup binding needs managed storage unless its
+        // confinement is established, just as a returned lexical value.
+        let view_confined = cells.is_empty();
+        let builder = ReferenceFlowBuilder::from_body_span(source, span, &module_names, sites, structs, enums);
+        let (cfg, child_errors, facts, _) = build_reference_body_cfg(
+            builder, span, occurrence.signature(), body, true,
+        );
+        errors.extend(child_errors);
+        let children = derive_lexical_flow_tree(
+            source, body, span, &cfg, &facts, sites, &module_names, structs, enums, errors,
+        );
+        Some(PreparedLexicalFlow { span, cfg, view_confined, children })
+    }).collect()
 }
 
 fn derive_lexical_flow_tree<'a>(

@@ -26,6 +26,7 @@ pub(crate) struct InitializerCallNodes<'a> {
     integer_conversion_sources: HashMap<*const ScalarExpression, &'a ScalarType>,
     ordered_comparison_operands: HashMap<*const ScalarExpression, &'a ScalarType>,
     module_introductions: std::collections::HashSet<*const ScalarPlace>,
+    lexical_constructions: Vec<AuthoredLexicalOccurrence<'a>>,
     items: PhantomData<&'a [ScalarItem]>,
 }
 
@@ -60,7 +61,7 @@ impl<'a> InitializerCallNodes<'a> {
         self.module_introductions.contains(&std::ptr::from_ref(place)).then_some(self.source)
     }
 
-    pub(super) fn bind(
+    pub(in crate::scalar) fn bind(
         region: &'a ModuleInitializationRegion,
         items: &'a [ScalarItem],
     ) -> Result<Self, String> {
@@ -82,6 +83,7 @@ impl<'a> InitializerCallNodes<'a> {
             integer_conversion_sources: HashMap::new(),
             ordered_comparison_operands: HashMap::new(),
             module_introductions: std::collections::HashSet::new(),
+            lexical_constructions: Vec::new(),
             items: PhantomData,
         };
         let mut bind_call = |ordinal: OccurrenceOrdinal, expression: &'a ScalarExpression| {
@@ -182,6 +184,10 @@ impl<'a> InitializerCallNodes<'a> {
                 nodes.module_introductions.insert(std::ptr::from_ref(place));
             }
         };
+        let mut proof = CallableProofNodes {
+            initializer_lexical_calls: Some(&topology.lexical_calls),
+            ..Default::default()
+        };
         Binder {
             structure: &topology.structure,
             source: &region.source,
@@ -189,9 +195,10 @@ impl<'a> InitializerCallNodes<'a> {
             bind_call: &mut bind_call,
             bind_type: Some(&mut bind_type),
             bind_named_place: Some(&mut bind_named_place),
-            proof_nodes: None,
+            proof_nodes: Some(&mut proof),
         }
         .initializer_items(region, items)?;
+        nodes.lexical_constructions = proof.lexical_constructions;
         if nodes.targets.len() != topology.calls.len() {
             return Err(format!(
                 "internal error: initializer call topology does not match canonical items in {:?}",
@@ -199,6 +206,10 @@ impl<'a> InitializerCallNodes<'a> {
             ));
         }
         Ok(nodes)
+    }
+
+    pub(crate) fn lexical_constructions(&self) -> &[AuthoredLexicalOccurrence<'a>] {
+        &self.lexical_constructions
     }
 
     pub(crate) fn checked_generated_array_type(&self, expression: &ScalarExpression) -> Option<&'a ScalarType> {
@@ -312,12 +323,26 @@ pub(crate) struct CallableBodyCallNodes<'a> {
 struct CallableProofNodes<'a> {
     calls: Option<&'a FunctionCallSites>,
     initializer_bindings: bool,
+    initializer_lexical_calls: Option<&'a HashMap<ByteSpan, FunctionCallSites>>,
     expressions: HashMap<*const ScalarExpression, OccurrenceOrdinal>,
     places: HashMap<*const ScalarPlace, OccurrenceOrdinal>,
     bindings: HashMap<*const ScalarBinding, BlockPosition>,
     blocks: HashMap<*const ScalarBlock, BlockOrdinal>,
     final_outputs: HashMap<*const ScalarExpression, usize>,
     lexical_constructions: Vec<AuthoredLexicalOccurrence<'a>>,
+}
+
+impl<'a> CallableProofNodes<'a> {
+    fn tracks_lexical_constructions(&self) -> bool {
+        self.calls.is_some() || self.initializer_lexical_calls.is_some()
+    }
+
+    fn lexical_child(&self, span: ByteSpan) -> Option<&'a FunctionCallSites> {
+        if let Some(calls) = self.calls {
+            return calls.lexical_descendant(&[span]);
+        }
+        self.initializer_lexical_calls?.get(&span)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1210,11 +1235,11 @@ impl<'a> Binder<'a, '_> {
             // inspecting the parent's descriptor construction occurrence.
             ScalarExpression::CallableLiteral(literal) => {
                 if let Some(nodes) = &mut self.proof_nodes {
-                    if let Some(calls) = nodes.calls {
+                    if nodes.tracks_lexical_constructions() {
                         let signature = self.structure.checked_types.expressions.get(&ordinal)
                             .filter(|ty| matches!(ty, ScalarType::Callable { .. }))
                             .ok_or_else(|| "missing checked lexical literal signature".to_owned())?;
-                        let child = calls.lexical_descendant(&[literal.span])
+                        let child = nodes.lexical_child(literal.span)
                             .and_then(|calls| calls.lexical_capture_cells(&literal.body));
                         if child.is_none() {
                             return Err("literal differs from its checked lexical body receipt".into());
@@ -1409,19 +1434,19 @@ impl<'a> Binder<'a, '_> {
         match statement {
             ScalarBlockItem::LocalFunction(function) => {
                 if let Some(nodes) = &mut self.proof_nodes {
-                    if let Some(calls) = nodes.calls {
+                    if nodes.tracks_lexical_constructions() {
                         let Parent::Block(ordinal) = parent else {
                             return Err("lexical declaration does not belong to a block".into());
                         };
                         let row = self.structure.blocks.get(ordinal.0)
-                            .and_then(|region| region.items.get(item));
+                            .and_then(|region| region.items.iter().find(|row| row.position == item));
                         if !matches!(row, Some(row)
                             if row.position == item && matches!(&row.kind,
                                 BlockItemKind::ClosureConstruction { span } if *span == function.span))
                         {
                             return Err("lexical declaration differs from its checked block occurrence".into());
                         }
-                        let child = calls.lexical_descendant(&[function.span])
+                        let child = nodes.lexical_child(function.span)
                             .and_then(|calls| calls.lexical_capture_cells(&function.body));
                         if child.is_none() {
                             return Err("declaration differs from its checked lexical body receipt".into());

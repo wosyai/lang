@@ -7,6 +7,8 @@ use crate::scalar::ReferenceBindingId;
 use super::closure_cells::CapturePromotionIndex;
 use super::closure_runtime::{ActiveCaptureCells, CaptureNode, CaptureRuntime};
 
+pub(super) type CapturedDeclarations = BTreeMap<(u32, u32), (ReferenceBindingId, ScalarType)>;
+
 pub(super) struct CaptureLifetimes<'ctx, 'plan> {
     pub(super) plan: &'plan CapturePromotionIndex,
     pub(super) live: ActiveCaptureCells<'ctx>,
@@ -14,7 +16,7 @@ pub(super) struct CaptureLifetimes<'ctx, 'plan> {
     pub(super) keep_exported_globals: bool,
     trace: closure_capture_layout::CaptureTraceRegistry<'ctx>,
     drop: CapturePayloadDropRegistry<'ctx>,
-    declaring: BTreeMap<(u32, u32), (ReferenceBindingId, ScalarType)>,
+    declaring: CapturedDeclarations,
     external: Vec<Vec<(PointerValue<'ctx>, closure_capture_layout::DescriptorFootprint)>>,
 }
 
@@ -38,6 +40,18 @@ impl<'ctx, 'plan> CaptureLifetimes<'ctx, 'plan> {
             drop: CapturePayloadDropRegistry::new(symbol),
             live: ActiveCaptureCells::default(),
         })
+    }
+
+    pub(super) fn select_initializer(
+        &mut self,
+        source: &wosy_syntax::SourceIdentity,
+    ) -> Result<CapturedDeclarations, String> {
+        let declarations = self.plan.for_body(source, wosy_syntax::ByteSpan::new(0, 0))?;
+        Ok(std::mem::replace(&mut self.declaring, declarations))
+    }
+
+    pub(super) fn restore_initializer(&mut self, declarations: CapturedDeclarations) {
+        self.declaring = declarations;
     }
 
     pub(super) fn enter_scope(&mut self) {

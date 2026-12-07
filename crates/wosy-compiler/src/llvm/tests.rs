@@ -9948,6 +9948,27 @@ unit(*!Buffer, *Buffer, u64, u64) partial = fn(a,b,i,n) {
 }
 
 #[test]
+fn module_initializer_has_exact_lexical_callable_entries() {
+    let text = "%%start
+u64(u64) value = (fn(_) { 7 });
+u64 received = value(9);
+if (received != 7) { core.system_panic(); };
+%%end";
+    for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for llvm in [
+            emit_scalar_build_single_module_llvm(&build),
+            emit_scalar_build_project_llvm(&build),
+        ] {
+            let llvm = llvm.expect("initializer lexical callable emission").to_text();
+            assert!(llvm.contains("wosy_lexical_entry"), "{llvm}");
+        }
+    }
+}
+
+#[test]
 fn ignored_runtime_array_parameter_keeps_ownership_until_ordinary_exit() {
     let text = "%%start
 unit(u8[], u64) discard = fn(_, _) {};
