@@ -12965,10 +12965,10 @@ index 3398902..7ca5b16 100644
  pub use canonical_check_queries::{CanonicalCheckQuery, CanonicalCheckQueryResult};
 diff --git a/crates/wosy-daemon/src/persisted_executable_llvm.rs b/crates/wosy-daemon/src/persisted_executable_llvm.rs
 new file mode 100644
-index 0000000..1e4147e
+index 0000000..4d65e39
 --- /dev/null
 +++ b/crates/wosy-daemon/src/persisted_executable_llvm.rs
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,230 @@
 +//! Recomputable executable LLVM derivation. Publication never selects an
 +//! artifact, runs a tool, or retains an authored workspace generation.
 +use crate::{key, read_verified_node_with, Kind, Node, NodeId, Result};
@@ -12984,13 +12984,17 @@ index 0000000..1e4147e
 +    pub identity: NodeId,
 +    pub executable: NodeId,
 +    pub dependencies: NodeId,
++    /// The authenticated named projection commits its reachable source and
++    /// import edges into identity. The broader snapshot edges remain
++    /// provenance, not reuse inputs, for this kind of cut.
++    pub named_projection: bool,
 +}
 +
 +impl DependencyCut {
 +    fn index(self) -> [u8; 33] { key(EXECUTABLE_LLVM_BY_INPUT, self.identity) }
 +
-+    fn verify_children(self, tx: &Transaction) -> Result<()> {
-+        for (id, expected) in [(self.executable, Kind::Executables), (self.dependencies, Kind::Dependencies)] {
++    fn verify_children(tx: &Transaction, executable: NodeId, dependencies: NodeId) -> Result<()> {
++        for (id, expected) in [(executable, Kind::Executables), (dependencies, Kind::Dependencies)] {
 +            if read_verified_node_with(tx, id, |_| Ok(()))?.kind != expected {
 +                return Err("retained executable LLVM has a different dependency shape".into());
 +            }
@@ -13007,7 +13011,8 @@ index 0000000..1e4147e
 +            if len <= limit.saturating_add(137).max(169) { Ok(()) }
 +            else { Err("retained executable LLVM exceeds the selected output budget".into()) }
 +        })?;
-+        if node.kind != Kind::RetainedExecutableLlvm || !node.children.starts_with(&[self.executable, self.dependencies])
++        if node.kind != Kind::RetainedExecutableLlvm
++            || (!self.named_projection && !node.children.starts_with(&[self.executable, self.dependencies]))
 +            || node.data.len() < 64 || node.data[..32] != self.identity.0
 +        {
 +            return Err("retained executable LLVM differs from its immutable dependency cut".into());
@@ -13032,7 +13037,13 @@ index 0000000..1e4147e
 +        }
 +        let digest = NodeId(*blake3::hash(bytes).as_bytes());
 +        if node.data[32..64] != digest.0 { return Err("retained executable LLVM content digest differs".into()); }
-+        self.verify_children(tx)?;
++        // Validate both the stored derivation provenance and the live input
++        // graph shape. A matching named projection may have distinct outer
++        // workspace roots without losing its original derivation edges.
++        Self::verify_children(tx, node.children[0], node.children[1])?;
++        if self.named_projection && !node.children.starts_with(&[self.executable, self.dependencies]) {
++            Self::verify_children(tx, self.executable, self.dependencies)?;
++        }
 +        Ok(Some(Arc::new(ExecutableLlvmReceipt { digest, bytes: bytes.into() })))
 +    }
 +
@@ -13053,7 +13064,7 @@ index 0000000..1e4147e
 +                        Err("two different executable LLVM results for an identical dependency cut".into())
 +                    };
 +                }
-+                self.verify_children(&tx)?;
++                Self::verify_children(&tx, self.executable, self.dependencies)?;
 +                let mut data = Vec::with_capacity(64);
 +                data.extend_from_slice(&self.identity.0);
 +                data.extend_from_slice(&digest.0);
@@ -13108,7 +13119,7 @@ index 0000000..1e4147e
 +            tx.commit().await?;
 +            roots
 +        };
-+        let cut = |flags: &[u8]| DependencyCut { identity: NodeId(*blake3::hash(flags).as_bytes()), executable, dependencies };
++        let cut = |flags: &[u8]| DependencyCut { identity: NodeId(*blake3::hash(flags).as_bytes()), executable, dependencies, named_projection: false };
 +        let bytes: Arc<[u8]> = Arc::from(b"serialized identical LLVM IR".as_slice());
 +        let digest = NodeId(*blake3::hash(&bytes).as_bytes());
 +        for selected in [cut(b"A"), cut(b"B")] {
@@ -13131,6 +13142,62 @@ index 0000000..1e4147e
 +        store.close().await?;
 +        Ok(())
 +    }
++    #[tokio::test]
++    async fn named_cut_reuses_equal_projection_without_relabelling_provenance() -> Result<()> {
++        use std::sync::atomic::{AtomicU64, Ordering};
++        static COUNT: AtomicU64 = AtomicU64::new(0);
++        let scratch = std::env::temp_dir().join(format!("wosy-named-ir-{}-{}", std::process::id(),
++            COUNT.fetch_add(1, Ordering::Relaxed)));
++        std::fs::create_dir(&scratch)?;
++        struct Clean(std::path::PathBuf);
++        impl Drop for Clean {
++            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
++        }
++        let _clean = Clean(scratch.clone());
++        let database = crate::SourceStore::open(&scratch, 8 << 20)?;
++        let (executable, original_dependencies, changed_dependencies) = {
++            let mut tx = database.tree.begin()?;
++            let mut seed = |kind, data, children| -> Result<NodeId> {
++                let node = Node { kind, data, children };
++                let id = Node::id(&node.encode());
++                crate::semantic_snapshot::intern(&mut tx, id, &node)?;
++                Ok(id)
++            };
++            let cst = seed(Kind::Syntax, (wosy_syntax::SyntaxKind::Root as u16).to_be_bytes().to_vec(), vec![])?;
++            let leaf = seed(Kind::ExecutableFile, serde_json::to_vec(&wosy_protocol::FileKey {
++                package: "unreachable".into(),
++                path: wosy_project::PackageRelativePath::new("src/extra.w".into())?,
++            })?, vec![cst])?;
++            let module = seed(Kind::Module, vec![], vec![leaf])?;
++            let roots = (seed(Kind::Executables, vec![], vec![])?,
++                seed(Kind::Dependencies, vec![], vec![])?,
++                seed(Kind::Dependencies, vec![], vec![module])?);
++            tx.commit().await?;
++            roots
++        };
++        let identity = NodeId(*blake3::hash(b"same projected inputs").as_bytes());
++        let old = DependencyCut { identity, executable, dependencies: original_dependencies, named_projection: true };
++        let new = DependencyCut { dependencies: changed_dependencies, ..old };
++        let unrelated = DependencyCut { identity: NodeId(*blake3::hash(b"changed projected inputs").as_bytes()), ..new };
++        let bytes: Arc<[u8]> = Arc::from(b"one retained named LLVM partition".as_slice());
++        let digest = NodeId(*blake3::hash(&bytes).as_bytes());
++        old.publish(QueryPhases::direct(&database), bytes.clone(), digest).await?;
++        database.close().await?;
++        let reopened = crate::SourceStore::open(&scratch, 8 << 20)?;
++        new.publish(QueryPhases::direct(&reopened), bytes.clone(), digest).await?;
++        {
++            let tx = reopened.tree.begin_with_mode(Mode::ReadOnly)?;
++            assert_eq!(new.load(&tx, bytes.len())?.unwrap().digest, digest);
++            assert!(unrelated.load(&tx, bytes.len())?.is_none());
++            assert!((DependencyCut { named_projection: false, ..new }).load(&tx, bytes.len()).is_err());
++            let stored = tx.get(&old.index())?.unwrap();
++            let node = read_verified_node_with(&tx, NodeId(stored.as_slice().try_into()?), |_| Ok(()))?;
++            assert_eq!(node.children[1], original_dependencies);
++        }
++        reopened.close().await?;
++        Ok(())
++    }
++
 +}
 diff --git a/crates/wosy-daemon/src/retention_plan.rs b/crates/wosy-daemon/src/retention_plan.rs
 index 5c3b482..e42312a 100644
@@ -13173,7 +13240,7 @@ index 5c3b482..e42312a 100644
              image, PROTECTED, limit, &mut marks)?;
          walk(&mut reader, candidates.iter().map(|&root| (root, WalkOrigin::Published)),
 diff --git a/crates/wosy-daemon/src/rooted_llvm.rs b/crates/wosy-daemon/src/rooted_llvm.rs
-index 2f4e297..b4d9d3b 100644
+index 2f4e297..6037385 100644
 --- a/crates/wosy-daemon/src/rooted_llvm.rs
 +++ b/crates/wosy-daemon/src/rooted_llvm.rs
 @@ -9,7 +9,7 @@ use super::{
@@ -13342,7 +13409,7 @@ index 2f4e297..b4d9d3b 100644
 +            let identity = ExecutableLlvmKey::new(plan.image, inputs, parts.executable, parts.dependencies,
 +                &plan.profile, &plan.order).identity();
 +            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(DependencyCut {
-+                identity, executable: parts.executable, dependencies: parts.dependencies,
++                identity, executable: parts.executable, dependencies: parts.dependencies, named_projection: false,
 +            })
 +        }).transpose()?;
 +        let previous = cut.map(|cut| cut.load(&tx, output_bytes)).transpose()?.flatten();
@@ -13429,13 +13496,13 @@ index 2f4e297..b4d9d3b 100644
 +            (Some(key), Some(linked)) => {
 +                let top = read_verified_node_with(&tx, lease.grant().root, |_| Ok(()))?;
 +                let parts = source_preparation_parts(&top).ok_or("named artifact has no verified source closure")?;
-+                let mut hash = blake3::Hasher::new_derive_key("WOSY retained named executable LLVM v1");
-+                for id in [key.identity(), linked, parts.executable, parts.dependencies] {
++                let mut hash = blake3::Hasher::new_derive_key("WOSY retained named reachable executable LLVM v2");
++                for id in [key.identity(), linked] {
 +                    hash.update(&id.0);
 +                }
 +                Some(DependencyCut {
 +                    identity: NodeId(*hash.finalize().as_bytes()),
-+                    executable: parts.executable, dependencies: parts.dependencies,
++                    executable: parts.executable, dependencies: parts.dependencies, named_projection: true,
 +                })
 +            }
 +            _ => None,
