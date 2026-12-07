@@ -84,4 +84,4 @@ for output in ('native','wasm-wasip1'):
                         assert (result.returncode, result.stderr) == expected and not result.stdout, (label, output, wrong, scope, flags, expected, result)
                         print("PASS", label, output, wrong, scope, flags, flush=True)
                         assert not (root / '.wosy/artifacts').exists(), 'Check must not build'
-    
+
