@@ -14830,8 +14830,10 @@ fn transfer_reference_facts(
                         && cfg.guarded_indexed_stores.is_some_and(|stores| stores.contains(&id));
                     let checked_scalar_field_store = cfg.guarded_scalar_field_stores
                         .is_some_and(|stores| stores.contains(&id));
+                    let moved_backing = checked_scalar_field_store && state.moved.iter().any(|(moved, _)|
+                        moved.binding == target.binding && moved.projections.is_empty());
                     let error = if checked_indexed_store || checked_scalar_field_store {
-                        unavailable.then_some(ReferenceAnalysisErrorReason::UnavailableFallibleAllocation)
+                        (unavailable || moved_backing).then_some(ReferenceAnalysisErrorReason::UnavailableFallibleAllocation)
                     } else {
                         guarded_allocation_overwrite_error(
                             site.whole_copy,
