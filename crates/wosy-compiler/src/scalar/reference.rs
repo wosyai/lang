@@ -473,6 +473,7 @@ pub(super) struct ReferenceFlowBuilder<'a> {
     pub(super) names: BTreeMap<String, ReferenceBindingId>,
     pub(super) module_names: &'a HashSet<String>,
     pub(super) call_sites: &'a FunctionCallSites,
+    retirement_plan: Option<&'a checked_retirement::PreparedRetirement>,
     pub(super) origins: HashMap<ReferenceBindingId, BTreeSet<ReferenceOriginId>>,
     pub(super) checked: HashSet<ReferenceBindingId>,
     pub(super) binding_types: ReferenceBindingTypes,
@@ -580,6 +581,14 @@ enum PreparedPlaceRoot<'a> {
 }
 
 impl<'a> ReferenceFlowBuilder<'a> {
+    fn install_build_retirement(&mut self, plan: Option<&'a checked_retirement::PreparedRetirement>) {
+        self.retirement_plan = plan;
+        self.cfg.checked_retirement = plan.map(|plan| Box::new(CheckedRetirementFlow {
+            required_inputs: plan.required_inputs.clone(),
+            ..Default::default()
+        }));
+    }
+
     pub(super) fn new(
         source: &SourceIdentity,
         function: &ScalarFunction,
@@ -607,6 +616,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             root_return_points: 0..0,
             mixed_owners: None,
             shared_scalar_read_effects: None,
+            retirement_plan: None,
             local_borrow: (matches!(&call_sites.named_place_roots, NamedPlaceRootFacts::Prepared(roots)
                 if !roots.is_empty() || (call_sites.conditionals.len() == 1
                     && matches!(call_sites.conditionals.values().next(), Some(ConditionalRegion::Unit { .. }))))
@@ -2672,7 +2682,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             BTreeSet::new(),
                         );
                         if let Some(plan) = self.cfg.checked_retirement.as_deref_mut() {
-                            if let Some(&formal) = calls.checked_retirement.as_ref()
+                            if let Some(&formal) = self.retirement_plan
                                 .and_then(|recipe| recipe.formal_release_sites.get(&ordinal))
                             {
                                 plan.formal_sites.insert(release, formal);
@@ -3157,12 +3167,12 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             _ => false,
                         }));
                 if let Some(plan) = self.cfg.checked_retirement.as_deref_mut() {
-                    if let Some(required) = calls.checked_retirement.as_ref()
+                    if let Some(required) = self.retirement_plan
                         .and_then(|recipe| recipe.direct_calls.get(&ordinal))
                     {
                         plan.call_requirements.insert(id, required.clone());
                     }
-                    if let Some(peers) = calls.checked_retirement.as_ref()
+                    if let Some(peers) = self.retirement_plan
                         .and_then(|recipe| recipe.shared_peers.get(&ordinal))
                     {
                         plan.shared_peers.insert(id, peers.clone());
@@ -17386,7 +17396,6 @@ fn borrowed_struct_fields(function: &ScalarFunction, sites: &FunctionCallSites) 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct FunctionCallSites {
     pub(super) boundary: CallableBoundary,
-    checked_retirement: Option<Box<checked_retirement::PreparedRetirement>>,
     pub(super) sites: Vec<ResolvedCallSite>,
     pub(super) arms: Vec<FunctionCallSites>,
     pub(super) occurrences: Vec<OccurrenceMetadata>,
@@ -18723,12 +18732,6 @@ fn resolve_project_call_sites_impl(
                 }
                 function.attach_imported_reference_effects(&module.source, &readers, &writers);
             }
-        }
-    }
-    for ((module, item), plan) in checked_retirement::prepare_project_retirement(modules, &result) {
-        if let Ok(sites) = &mut result.modules[module] {
-            sites.functions.get_mut(&item)
-                .expect("prepared retirement declaration").checked_retirement = Some(Box::new(plan));
         }
     }
     result
@@ -21040,7 +21043,6 @@ fn resolve_function_call_sites(
     };
     Ok(FunctionCallSites {
         boundary,
-        checked_retirement: None,
         sites: callable.sites,
         arms,
         occurrences: resolver.occurrences,
@@ -21319,7 +21321,7 @@ fn derive_module_reference_origins(
     let mut targets = HashMap::new();
     let capture = ReferenceCapture { call_points: capture_call_points, ..Default::default() };
     let (mut updates, mut errors, cohort) =
-        derive_module_reference_cohort(source, items, call_sites, structs, enums, capture, &mut targets, |_| {});
+        derive_module_reference_cohort(source, items, call_sites, structs, enums, capture, &mut targets, |_| None, |_| {});
     if errors.is_empty() {
         if let Some(cohort) = cohort {
             let owners = cohort.grounds(source, items, call_sites, &mut updates, &targets);
@@ -21339,6 +21341,7 @@ fn derive_module_reference_cohort(
     source: &SourceIdentity, items: &[ScalarItem], call_sites: &ModuleCallSites,
     structs: &[ScalarStruct], enums: &[ScalarEnum], capture: ReferenceCapture,
     mixed_targets: &mut MixedReceiptTargets,
+    retirement: impl Fn(usize) -> Option<std::sync::Arc<checked_retirement::PreparedRetirement>>,
     mut pending_runtime_read: impl FnMut(usize),
 ) -> (Vec<(usize, FunctionReferenceResult)>, Vec<ReferenceAnalysisError>, Option<MixedReceiptCohort>) {
     #[cfg(test)]
@@ -21362,7 +21365,7 @@ fn derive_module_reference_cohort(
         if let ScalarItem::Function(function) = item {
             let result = derive_function_reference_result(
                 source, function, &module_names, &call_sites.functions[&index],
-                structs, enums, Some(&call_sites.shared_scalar_read_effects), capture, &mut errors,
+                structs, enums, Some(&call_sites.shared_scalar_read_effects), retirement(index), capture, &mut errors,
             );
             if capture.private_runtime_reads && (
                 (!result.cfg.runtime_array_read_sites.is_empty()
@@ -21630,6 +21633,10 @@ fn derive_project_reference_origins(
     let mut cohorts = Vec::new();
     let mut updates = Vec::new();
     let mut errors = Vec::new();
+    // This relation validates owner custody, not static call resolution
+    // or symbolic Check. Build derives it only when collecting loan facts.
+    let retirement = capture.checked_retirement.then(||
+        checked_retirement::prepare_project_retirement(modules, call_sites));
     for (index, (module, calls)) in modules.iter().zip(&call_sites.modules).enumerate() {
         match calls {
             Ok(sites) => {
@@ -21653,6 +21660,7 @@ fn derive_project_reference_origins(
                     enums,
                     capture,
                     &mut targets,
+                    |item| retirement.as_ref().and_then(|plans| plans.get(&(index, item))).cloned(),
                     |item| pending_runtime_reads.push((index, item)),
                 );
                 if let Some(cohort) = cohort {
@@ -22517,6 +22525,7 @@ impl CheckedContractReturn {
 
 struct FunctionReferenceResult {
     cfg: ScalarReferenceCfg,
+    retirement: Option<std::sync::Arc<checked_retirement::PreparedRetirement>>,
     checked_contract_returns: Vec<CheckedContractReturn>,
     whole_generic_formal: Option<String>,
     inline_checked_origins: Vec<(CfgPointId, std::sync::Arc<[ReferenceOrigin]>)>,
@@ -22666,6 +22675,7 @@ impl FunctionReferenceResult {
         builder.capture_generic_tree_candidates = capture.projected_owners
             && !function.generic_parameters.is_empty() && sites.has_indexed_tree_call_candidate();
         builder.capture_private_runtime_reads = capture.private_runtime_reads && function.overload_arms.is_empty();
+        builder.install_build_retirement(self.retirement.as_deref());
         builder.mixed_owners = Some(owners);
         builder.aggregate_facts.multi_forwarder = owners.is_multi_forwarder(source, &function.name_span);
         builder.shared_scalar_read_effects = Some(effects);
@@ -22722,6 +22732,7 @@ pub(super) fn record_function_reference_origins(
         call_sites,
         structs,
         enums,
+        None,
         None,
         ReferenceCapture::default(),
         &mut errors,
@@ -22876,6 +22887,7 @@ fn derive_function_reference_result(
     structs: &[ScalarStruct],
     enums: &[ScalarEnum],
     effects: Option<&HashMap<ByteSpan, SharedScalarReadEffect>>,
+    retirement: Option<std::sync::Arc<checked_retirement::PreparedRetirement>>,
     capture: ReferenceCapture,
     errors: &mut Vec<ReferenceAnalysisError>,
 ) -> FunctionReferenceResult {
@@ -22891,6 +22903,7 @@ fn derive_function_reference_result(
             structs,
             enums,
             effects,
+            None,
             ReferenceCapture { private_runtime_reads: false, ..capture },
             errors,
         ));
@@ -22898,14 +22911,7 @@ fn derive_function_reference_result(
     let mut builder =
         ReferenceFlowBuilder::new(source, function, module_names, call_sites, structs, enums);
     builder.capture_call_points = capture.call_points;
-    if capture.checked_retirement {
-        if let Some(plan) = &call_sites.checked_retirement {
-            builder.cfg.checked_retirement = Some(Box::new(CheckedRetirementFlow {
-                required_inputs: plan.required_inputs.clone(),
-                ..Default::default()
-            }));
-        }
-    }
+    builder.install_build_retirement(retirement.as_deref());
     builder.capture_projected_owners = capture.projected_owners && function.generic_parameters.is_empty();
     builder.capture_generic_tree_candidates = capture.projected_owners
         && !function.generic_parameters.is_empty() && call_sites.has_indexed_tree_call_candidate();
@@ -22927,6 +22933,7 @@ fn derive_function_reference_result(
         whole_generic_formal,
         inline_checked_origins,
         cfg,
+        retirement,
         arms,
         proof_points,
         aggregate,
@@ -24066,7 +24073,7 @@ unit(bool,u64,u64,u64) inspect = fn(change, first, second, index) {{
                     let mut errors = Vec::new();
                     let inactive = derive_function_reference_result(
                         &source, function, &HashSet::new(), prepared.function_calls(0, item),
-                        &module.structs, &module.enums, None, capture, &mut errors,
+                        &module.structs, &module.enums, None, None, capture, &mut errors,
                     );
                     assert!(errors.is_empty(), "{errors:?}");
                     assert_eq!(inactive.cfg.points.iter().filter(|point| matches!(&point.kind,

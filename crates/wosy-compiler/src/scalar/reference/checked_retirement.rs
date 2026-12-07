@@ -1,6 +1,12 @@
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    static BUILT_PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+
 struct FormalRelease {
     caller: usize,
     formal: usize,
@@ -49,6 +55,31 @@ fn propagate_formal_release(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_retirement_is_not_computed_during_shared_typed_preparation() {
+        let program = r#"%%start
+unit(*!u8) retire = fn(view) { core.free(view); };
+unit(u64) prepare_value = fn(count) {
+    u8[count] bytes;
+    bytes[0] = 7;
+    *!u8 view = &!bytes[0];
+    retire(view);
+};
+prepare_value(2);
+%%end"#;
+        let before = BUILT_PLANS.with(std::cell::Cell::get);
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+        let parsed = crate::parse_source(source.clone(), program.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let declarations = crate::derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        let typed = crate::prepare_scalar_project(vec![(declarations, vec![])], vec![source],
+            crate::ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 }).unwrap();
+        assert_eq!(BUILT_PLANS.with(std::cell::Cell::get), before);
+        let result = crate::analyze_scalar_build(&typed);
+        assert!(result.diagnostics().is_empty(), "{:?}", result.diagnostics());
+        assert_eq!(BUILT_PLANS.with(std::cell::Cell::get), before + 1);
+    }
 
     #[test]
     fn release_equations_reach_recursion_only_from_an_actual_release() {
@@ -492,7 +523,9 @@ pub(super) struct PreparedRetirement {
 pub(super) fn prepare_project_retirement(
     modules: &[ScalarModule],
     preparation: &ProjectCallSiteResults,
-) -> BTreeMap<(usize, usize), PreparedRetirement> {
+) -> BTreeMap<(usize, usize), std::sync::Arc<PreparedRetirement>> {
+    #[cfg(test)]
+    BUILT_PLANS.with(|count| count.set(count.get() + 1));
     let mut declarations = HashMap::new();
     let mut bodies = Vec::new();
     let mut roots = Vec::new();
@@ -632,6 +665,6 @@ pub(super) fn prepare_project_retirement(
         row.required_inputs = required;
     }
     bodies.into_iter().zip(rows).filter_map(|((module, item, _, _, _, _), row)|
-        (!row.required_inputs.is_empty() || !row.direct_calls.is_empty()).then_some(((module, item), row))
+        (!row.required_inputs.is_empty() || !row.direct_calls.is_empty()).then_some(((module, item), std::sync::Arc::new(row)))
     ).collect()
 }
