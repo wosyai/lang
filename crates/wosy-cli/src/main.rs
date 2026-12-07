@@ -977,6 +977,33 @@ mod tests {
         (project, configuration)
     }
 
+    #[test]
+    fn compiler_build_retained_authored_cst_matches_cold_on_both_layouts() {
+        let sources = [
+            ("main.w", "%%start\nmath = namespace app \"math.w\";\ni32 result = math.score();\n%%end\n"),
+            ("math.w", "%%start\ni32() score = fn { 42 };\n%%end\n"),
+        ];
+        let (project, config) = routing_test_project("mixed-author-cst", &sources);
+        for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let (cold, cold_sources) = compile_project(&project.root, &project, &config, layout, None).unwrap();
+            let mut restored = Vec::new();
+            let (warm, warm_sources) = compile_project_with_cst(&project.root, &project, &config, layout, None,
+                |_, source| {
+                    if source.path != "math.w" { return Ok(None); }
+                    let (fresh, diagnostics) = parse_source_with_snapshot(
+                        source.clone(), sources[1].1.to_owned(), &project.comment_categories,
+                    );
+                    assert!(diagnostics.is_empty());
+                    restored.push(source.path.clone());
+                    Ok(Some(fresh.into_result().canonical_cst().clone()))
+                }).unwrap();
+            assert_eq!(restored, ["math.w"]);
+            assert_eq!(cold.to_text(), warm.to_text());
+            assert_eq!(cold_sources, warm_sources);
+        }
+        fs::remove_dir_all(&project.root).expect("remove routing fixture");
+    }
+
     fn assert_wasm_root_forwarder(llvm: &str, label: &str, result: &str, types: &[&str]) {
         let header = format!("define {result} @{label}(");
         let body = llvm
