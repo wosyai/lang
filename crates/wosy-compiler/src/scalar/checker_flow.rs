@@ -10411,8 +10411,15 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             && trace.borrow().admits_typed_ordinary_startup()
                             && (exact_row || (directive.operation == CheckerOperation::Require && roots.linked_access_body))
                             && exact_startup_ordinary_atom(structure, expression);
-                        if evaluated_guard.1.is_some() || !(ordinary ||
-                            matches!(directive.predicate, Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_))))
+                        let exact_bare_call = trace.borrow().admits_typed_ordinary_startup()
+                            && structure.checker_ordinary_directive_calls.contains_key(&expression)
+                            && evaluated_guard.1.as_ref().is_some_and(|before|
+                                matches!(before.0.as_slice(), [row]
+                                    if row.iter().all(|domain| domain.singleton_value().is_some())))
+                            && evaluated_guard.0.as_ref().is_some_and(|[rejected, accepted]|
+                                rejected.is_unreachable() != accepted.is_unreachable());
+                        if !exact_bare_call && (evaluated_guard.1.is_some() || !(ordinary ||
+                            matches!(directive.predicate, Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))))
                         { return None; }
                     }
                     #[cfg(feature = "internal-checker")]

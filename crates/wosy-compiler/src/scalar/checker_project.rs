@@ -7628,6 +7628,13 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                         if local_scalar && frame.plain_unit_frame {
                             trace.borrow_mut().charge_plain_history_frame(child.body).ok_or(ProjectCheck::Unsupported)?;
                         }
+                        // A prepared bare predicate is evaluated on the exact row,
+                        // but is not a real startup call and cannot mark its leaf reached.
+                        if parent_exact_predicate(&trace.borrow(), frame, &child, call) {
+                            trace.borrow_mut().charge_plain_history_frame(child.body).ok_or(ProjectCheck::Unsupported)?;
+                            frames.push(child);
+                            continue;
+                        }
                         if !(qualified_scalar || local_scalar || exact_self || context_edge || cited_helper || wide_forward || plain_unit_edge
                             || (rank_self && frame.source == child.source)) {
                             return Err(ProjectCheck::Unsupported);
@@ -7781,6 +7788,14 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     }
                     #[cfg(feature = "internal-checker")]
                     if let Some(trace) = collection.and_then(|ordered| ordered.failures.borrow().startup_search.clone()) {
+                        if hypothetical {
+                            if !parent_exact_predicate(&trace.borrow(), parent, &completed, effect)
+                                || !matches!(&result, ActualCallResult::Integer(value)
+                                    if super::checker_flow::bool_result_lane(value).is_some())
+                            { return Err(ProjectCheck::Unsupported); }
+                            parent.cursor.resume(effect, caller_axis, result).ok_or(ProjectCheck::Unsupported)?;
+                            continue;
+                        }
                         let plain_unit_return = (parent.plain_unit_frame && completed.plain_unit_frame
                             && matches!(effect, ExactCallEffect::Unit(_)))
                             || (completed.plain_unit_frame && is_linked_access_source(completed.source)
@@ -8604,7 +8619,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             let matches_plain_snapshot = snapshot_candidate
                 && closed_snapshot_history(body, linked_fixed_snapshot);
             let plain_unit_tree = search.proof_free_scalar_initializers && *expected == ScalarType::Unit
-                && (!body.call_occurrences.is_empty() || closed_startup_lexical_literal_writes(body)
+                && (!body.call_occurrences.is_empty() || !body.structure.checker_ordinary_directive_calls.is_empty()
+                    || closed_startup_lexical_literal_writes(body)
                     || body.structure.checker_directives.iter().any(|(site, directive)|
                         directive.operation == CheckerOperation::Narrow
                         && super::checker_flow::exact_startup_ordinary_atom(&body.structure, *site)))
@@ -16997,7 +17013,9 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
                     && body.structure.checker_contextual_occurrences.contains(&destination))
         });
     body.checker_returns_unit() && forwarded_float_history_frame(body)
-        && (body.checker_named_route_frame() || scoped_context || (actual && closed_startup_lexical_literal_writes(body)))
+        && (body.checker_named_route_frame() || scoped_context || (actual
+            && (closed_startup_lexical_literal_writes(body) || (body.checker_closed_calling_frame()
+                && !body.structure.checker_ordinary_directive_calls.is_empty()))))
         && body.contextual_formal().is_none() && body.boundary.parameters.iter().all(|parameter|
             is_integer_type(&parameter.ty) || matches!(parameter.ty, ScalarType::F32 | ScalarType::F64)
             || (parameter.ty == ScalarType::Bool && (actual || body.checker_has_authored_match_history())))
@@ -17022,7 +17040,9 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
         && (witness_history_directives(body, true) || (actual
             && body.structure.checker_directives.iter().all(|(site, directive)|
                 matches!(directive.operation, CheckerOperation::Require | CheckerOperation::Narrow)
-                && super::checker_flow::exact_startup_ordinary_atom(&body.structure, *site)
+                && (super::checker_flow::exact_startup_ordinary_atom(&body.structure, *site)
+                    || body.structure.checker_ordinary_directive_calls.contains_key(site)
+                    || matches!(directive.predicate, Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_))))
                 && !directive.output.has_module_values
                 && directive.output.state_files.is_empty()
                 && matches!(directive.output.code_value, CheckerCode::Literal(_)))))
@@ -17054,6 +17074,17 @@ fn has_bound_startup_bool_return(body: &FunctionCallSites, call: OccurrenceOrdin
     use super::reference::CheckerOrdinaryScalarLocalKind;
     body.structure.checker_ordinary_scalar_locals.values().any(|local|
         matches!(local.kind, CheckerOrdinaryScalarLocalKind::BoolCall(site) if site == call))
+}
+
+#[cfg(feature = "internal-checker")]
+fn parent_exact_predicate(
+    trace: &failure_search::StartUpSearch, parent: &ExactCallActivation<'_>,
+    child: &ExactCallActivation<'_>, effect: ExactCallEffect<'_>,
+) -> bool {
+    trace.proof_free_scalar_initializers && parent.plain_unit_frame && parent.source == child.source
+        && matches!(effect, ExactCallEffect::Scalar { binding: None, ty, .. } if *ty == ScalarType::Bool)
+        && parent.body.structure.checker_ordinary_directive_calls.contains_key(&effect.occurrence())
+        && closed_independent_boolean_root(child.body) && child.body.structure.checker_directives.is_empty()
 }
 
 #[cfg(feature = "internal-checker")]
