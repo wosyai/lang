@@ -439,7 +439,9 @@ fn resolve_item_places(
                     owners,
                 );
             }
-            scope.insert(binding.name.clone(), binding.declared_type.clone());
+            for receiver in &binding.receivers {
+                scope.insert(receiver.name.clone(), receiver.ty.clone());
+            }
         }
         ScalarBlockItem::Expression(expression) => resolve_expression_places(
             expression,
@@ -992,6 +994,12 @@ fn resolve_binding_types_project(
         receiver.ty =
             resolve_scoped_type_in_project(&receiver.ty, declarations, current_module, generics);
     }
+    for output in &mut binding.output_sequence.outputs {
+        output.ty = resolve_scoped_type_in_project(&output.ty, declarations, current_module, generics);
+    }
+    for output in &mut binding.output_values {
+        output.ty = resolve_scoped_type_in_project(&output.ty, declarations, current_module, generics);
+    }
     resolve_expression_types_project(&mut binding.value, declarations, current_module, generics);
     if binding.output_origin == ScalarBindingOutputOrigin::IndependentExpressions {
         for output in &mut binding.output_values {
@@ -1371,7 +1379,9 @@ fn resolve_item_module_places(
                     owners,
                 );
             }
-            scope.insert(binding.name.clone(), binding.declared_type.clone());
+            for receiver in &binding.receivers {
+                scope.insert(receiver.name.clone(), receiver.ty.clone());
+            }
         }
         ScalarBlockItem::Expression(expression) => resolve_expression_module_places(
             expression,
