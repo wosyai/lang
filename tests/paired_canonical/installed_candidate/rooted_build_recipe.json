@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "1cdb997c5ebfa74049b260376d039bcf9c38bc61",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "48ddc2d6eb1246bd97e0268df72eaaa177b656e1db176d7d9e67017cba988675",
+  "patch_sha256": "ce363a96c96629afe2fe232791eab6f844f68efa9a1d05794cb2e9fd5cd2be82",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -173,6 +173,12 @@
       "sha256": "75c06b4f9173e492135b0d60a9b94111f3a3cb2e0787cd4be581b467829b9a11"
     },
     {
+      "path": "crates/wosy-cli/src/artifact_inputs/builder_entry.rs",
+      "base": "new",
+      "base_sha256": null,
+      "sha256": "c8953fc119a1caa10bc925fc6e906aead84f048eac7c124c84529dd5f0466907"
+    },
+    {
       "path": "crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs",
       "base": "dev6",
       "base_sha256": "ddfe5a1114bc8b19a6524404b8b57afe0a10daf1e1b13f1aef7f558ede14b25c",
@@ -182,7 +188,7 @@
       "path": "crates/wosy-cli/src/artifact_inputs.rs",
       "base": "dev6",
       "base_sha256": "83888d990571ccbb06ffe1a90eecb16e6c320e233db48344a9fd5cc97b870b70",
-      "sha256": "83888d990571ccbb06ffe1a90eecb16e6c320e233db48344a9fd5cc97b870b70"
+      "sha256": "697c91323e82e2839b659fc99d875045977ed1bdfec33f12f9a1a3a02282004f"
     },
     {
       "path": "crates/wosy-cli/src/artifact_reuse/objects.rs",
@@ -302,7 +308,7 @@
       "path": "crates/wosy-cli/src/declared_artifact_delivery.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "5e35947199d66436eeead97c6eac8dae27fbe99b559cb6561773dff83ab15b1e"
+      "sha256": "a6644f63ff464ea0c6ec8e7700dda044834cac5d03f1bf819c3b1e155d5d4b9c"
     },
     {
       "path": "crates/wosy-cli/src/diagnostic_output.rs",
@@ -350,7 +356,7 @@
       "path": "crates/wosy-cli/src/installed_main_flow.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "1364987517b26742cd6bcf46e5c15354db6cdec24e2fc67f4bb110e755b76aab"
+      "sha256": "02a623165c72911154201640dfd2331f17c76deb4bd5993c304e41a916751fa6"
     },
     {
       "path": "crates/wosy-cli/src/lib.rs",

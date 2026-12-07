@@ -105,6 +105,58 @@ index 1fc5539..32bf780 100644
  use configured_check::{
      check_target, CheckPublicationError, ConfiguredCheckLoadError, InternalCheckStatus,
      PlannedCheckEffect, PlannedCheckPublication,
+diff --git a/crates/wosy-cli/src/artifact_inputs/builder_entry.rs b/crates/wosy-cli/src/artifact_inputs/builder_entry.rs
+new file mode 100644
+index 0000000..f803c71
+--- /dev/null
++++ b/crates/wosy-cli/src/artifact_inputs/builder_entry.rs
+@@ -0,0 +1,46 @@
++//! Observe the direct, project-relative entry of a selected host builder.
++//! This is not a proof of the tool's interpreter, child programs, or reads.
++use std::{fs::{File, Metadata}, io::Read, os::unix::fs::MetadataExt, path::{Component, Path}};
++use rustix::fs::{self, Mode, OFlags, ResolveFlags};
++
++#[derive(Debug, Eq, PartialEq)]
++pub struct ObservedDirectBuilder {
++    pub bytes: blake3::Hash,
++}
++
++fn unchanged(a: &Metadata, b: &Metadata) -> bool {
++    (a.dev(), a.ino(), a.len(), a.ctime(), a.ctime_nsec(), a.mode()) ==
++        (b.dev(), b.ino(), b.len(), b.ctime(), b.ctime_nsec(), b.mode())
++}
++
++impl ObservedDirectBuilder {
++    pub fn observe(project: &Path, builder: &wosy_project::BuilderConfig) -> Option<Self> {
++        let entry = builder.command.first()?;
++        let relative = Path::new(entry);
++        // A bare executable is PATH-resolved by Command and is not
++        // equivalent to a file in the working directory. Do not pretend
++        // to observe resolution of PATH, a linked executable, or a mount.
++        if !project.is_absolute() || !entry.contains('/') ||
++            !relative.components().all(|item| matches!(item, Component::CurDir | Component::Normal(_)))
++        {
++            return None;
++        }
++        let root = fs::openat2(fs::CWD, project, OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY,
++            Mode::empty(), ResolveFlags::NO_SYMLINKS).ok()?;
++        let open = || {
++            fs::openat2(&root, relative, OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY,
++                Mode::empty(), ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV).map(File::from)
++        };
++        let mut bound = open().ok()?;
++        let before = bound.metadata().ok()?;
++        if !before.is_file() || before.mode() & 0o111 == 0 { return None; }
++        let mut contents = (&mut bound).take(before.len());
++        let bytes = blake3::Hasher::new().update_reader(&mut contents).ok()?.finalize();
++        if contents.limit() != 0 || !unchanged(&before, &bound.metadata().ok()?) ||
++            !unchanged(&before, &open().ok()?.metadata().ok()?)
++        {
++            return None;
++        }
++        Some(Self { bytes })
++    }
++}
 diff --git a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
 index 8d3e53e..1634573 100644
 --- a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
@@ -158,6 +210,22 @@ index 8d3e53e..1634573 100644
      pub fn from_comparison(
          comparison: crate::local_build_daemon::ComparedOrdinaryLlvm, cut: Option<&OrdinaryCompilerCut>,
      ) -> Self {
+diff --git a/crates/wosy-cli/src/artifact_inputs.rs b/crates/wosy-cli/src/artifact_inputs.rs
+index dfe6ec2..b8e6226 100644
+--- a/crates/wosy-cli/src/artifact_inputs.rs
++++ b/crates/wosy-cli/src/artifact_inputs.rs
+@@ -3,6 +3,11 @@ use std::{borrow::Cow, path::{Path, PathBuf}};
+ use wosy_project::{ArtifactConfig, ArtifactIdentity, ArtifactManifest, ArtifactProfile, BuilderConfig,
+     ProjectConfiguration, SourceObservation};
+
++#[cfg(target_os = "linux")]
++mod builder_entry;
++#[cfg(target_os = "linux")]
++pub use builder_entry::ObservedDirectBuilder;
++
+ #[cfg(target_os = "linux")]
+ mod ordinary_generation;
+ #[cfg(target_os = "linux")]
 diff --git a/crates/wosy-cli/src/artifact_reuse/objects.rs b/crates/wosy-cli/src/artifact_reuse/objects.rs
 new file mode 100644
 index 0000000..67f123d
@@ -3655,10 +3723,10 @@ index 0000000..5b66da3
 +}
 diff --git a/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
 new file mode 100644
-index 0000000..30880c8
+index 0000000..cef6316
 --- /dev/null
 +++ b/crates/wosy-cli/src/declared_artifact_delivery.rs
-@@ -0,0 +1,390 @@
+@@ -0,0 +1,393 @@
 +//! The daemon's entire selected roster. An artifact index is not a binary
 +//! cache receipt: execution needs an independently verified variant result.
 +use std::{collections::BTreeMap, io};
@@ -3759,6 +3827,7 @@ index 0000000..30880c8
 +    pub output: String,
 +    pub builder_name: String,
 +    pub builder: wosy_project::BuilderConfig,
++    pub direct_builder: Option<crate::artifact_inputs::ObservedDirectBuilder>,
 +}
 +
 +impl VerifiedDeclaredArtifacts {
@@ -3809,6 +3878,8 @@ index 0000000..30880c8
 +            output: variant.output.clone(),
 +            builder_name: selected.builder.clone(),
 +            builder: builder.clone(),
++            direct_builder: crate::artifact_inputs::ObservedDirectBuilder::observe(
++                std::path::Path::new(&source.selection().project), builder),
 +        }))
 +    }
 +}
@@ -4096,10 +4167,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..c08b3e4
+index 0000000..e657795
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1144 @@
+@@ -0,0 +1,1159 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -5152,6 +5223,21 @@ index 0000000..c08b3e4
 +            };
 +            fs::write(&builder, builder_source).unwrap();
 +            fs::set_permissions(&builder, fs::Permissions::from_mode(0o700)).unwrap();
++            let mut local_builder = wosy_project::BuilderConfig {
++                command: vec!["./fixture-builder".into()],
++                args: Vec::new(), toolchain_identity: "literal-fixture".into(),
++            };
++            let initial = wosy_cli::artifact_inputs::ObservedDirectBuilder::observe(&root, &local_builder).unwrap();
++            assert_eq!(initial.bytes, blake3::hash(builder_source.as_bytes()));
++            let modified = format!("{builder_source}\n# independently observed entry edit");
++            fs::write(&builder, modified.as_bytes()).unwrap();
++            let edited = wosy_cli::artifact_inputs::ObservedDirectBuilder::observe(&root, &local_builder).unwrap();
++            assert_eq!(edited.bytes, blake3::hash(modified.as_bytes()));
++            assert_ne!(initial, edited);
++            local_builder.command[0] = "fixture-builder".into();
++            assert!(wosy_cli::artifact_inputs::ObservedDirectBuilder::observe(&root, &local_builder).is_none());
++            fs::write(&builder, builder_source).unwrap();
++
 +            let mut command = Vec::new();
 +            if let Some(slot) = &real_slot { command.push(slot.to_str().expect("UTF-8 fixture slot")); }
 +            command.push(builder.to_str().unwrap());
