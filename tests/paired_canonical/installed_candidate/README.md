@@ -164,7 +164,13 @@ the verified locked Git manifest, cold CAS admission, and warm
 reauthentication after reopening SurrealKV. An edited signer declaration
 or absent/mismatched binary cannot supply the selected artifact. The
 daemon's catalogue stores metadata; it does not run builders or use
-binary contents to decide which IR to reuse.
+binary contents to decide which IR to reuse. A catalogue batch checks
+every selected variant's authority, input identities, signature, and
+payload digest before writing new blobs. After verified blobs are
+durable, one SurrealKV commit publishes the metadata for the whole
+batch. An ineligible member leaves the existing selection unchanged.
+An interruption during durable storage may leave unindexed verified
+bytes, but cannot acknowledge an incomplete batch.
 
 These signed-component tests do not establish signed selection by the
 public CLI. The candidate does not yet skip arbitrary external builders,
