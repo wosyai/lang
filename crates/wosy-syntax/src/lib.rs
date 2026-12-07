@@ -2537,6 +2537,23 @@ mod tests {
     }
 
     #[test]
+    fn conditional_followed_by_comma_is_an_ordered_final_expression() {
+        let text = "%%start\n(u8, u8)(bool) pair = fn(flag) { if (flag) { 1 } else { 2 }, 3 };\n%%end";
+        let result = parse(identity(), text.into(), &[]);
+        assert!(result.is_valid(), "{:?}", result.errors);
+        assert_eq!(result.reconstruct(), text);
+        let body = result.root.descendants().find(|node| node.kind() == SyntaxKind::Block)
+            .expect("callable body");
+        let list = body.children().find(|node| node.kind() == SyntaxKind::FinalOutputList)
+            .expect("body output list");
+        let list = list.children().find(|node| node.kind() == SyntaxKind::OutputList)
+            .expect("ordered outputs");
+        assert_eq!(list.children().filter(|node| node.kind() == SyntaxKind::Expression)
+            .map(|node| node.text().to_string().trim().to_owned()).collect::<Vec<_>>(),
+            vec!["if (flag) { 1 } else { 2 }", "3"]);
+    }
+
+    #[test]
     fn final_single_expression_and_terminated_items_keep_distinct_forms() {
         let single = "%%start\ni32() one = fn {\n\t1\n};\n%%end";
         let single_result = parse(identity(), single.into(), &[]);
