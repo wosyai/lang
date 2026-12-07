@@ -1146,7 +1146,7 @@ fn joined_child_crosses_grounded_forward_reader_chain() {
     assert_ne!(composed, program);
     check(&composed, Expected::Valid);
 
-    let ungrounded = program.replace("{ *value };", "{ u8 local = *value; local = local + 1; local };");
+    let ungrounded = program.replace("{ *value };", "{ u8 local = *value; if (local == 0) { core.system_panic(); }; local };");
     assert_ne!(ungrounded, program);
     check(&ungrounded, Expected::NullParent);
 
@@ -2074,9 +2074,9 @@ u8 global = 0;
 u8(bool,*u8) read_selected = fn(adjust, value) {
     u8 scratch = *value;
     if (adjust) {
-        u8 scratch = 2;
-        scratch = scratch + 3;
-        scratch
+        u8 inner_scratch = 2;
+        inner_scratch = inner_scratch + 3;
+        inner_scratch
     } else {
         scratch = scratch + 1;
         scratch
@@ -2095,7 +2095,7 @@ u8(bool) inspect = fn(choose) {
 if (inspect(true) != 5 || inspect(false) != 10) { core.system_panic(); };
 %%end"#;
     check_case(program, Expected::Valid, Some("WOSY_JOINED_LOCAL_WRITE_IR_DIR"));
-    let effectful = program.replace("scratch = scratch + 3;", "global = scratch + 3;");
+    let effectful = program.replace("inner_scratch = inner_scratch + 3;", "global = inner_scratch + 3;");
     assert_ne!(program, effectful);
     check(&effectful, Expected::Declined);
 }
