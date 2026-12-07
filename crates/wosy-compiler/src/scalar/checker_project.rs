@@ -504,6 +504,8 @@ trait OrderedRunEvidence: ActualIntegerObserver {
     fn consume_mixed_startup(&mut self, _: MixedStartupTap) -> Result<MixedProofOrder, ProjectCheck> {
         Err(ProjectCheck::Unsupported)
     }
+    fn checkpoint_evidence(&self) -> Option<MainFlowCheckpointEvidence> { None }
+    fn restore_checkpoint_evidence(&mut self, _: MainFlowCheckpointEvidence) -> Option<()> { None }
     fn complete_startup(&self, reached: &HashSet<PreparedCallable>) -> Result<bool, ProjectCheck>;
     fn symbolic(&self) -> Self::Symbolic<'_>;
     fn finish_symbolic<'run>(proof: Self::Symbolic<'run>) -> Self::SymbolicReport where Self: 'run;
@@ -551,6 +553,11 @@ impl OrderedRunEvidence for ProofFreeOrderedEvidence {
     type Symbolic<'a> = ProofFreeSymbolic;
     type SymbolicReport = ();
 
+    fn checkpoint_evidence(&self) -> Option<MainFlowCheckpointEvidence> { Some(MainFlowCheckpointEvidence::Plain) }
+    fn restore_checkpoint_evidence(&mut self, evidence: MainFlowCheckpointEvidence) -> Option<()> {
+        matches!(evidence, MainFlowCheckpointEvidence::Plain).then_some(())
+    }
+
     fn complete_startup(&self, _: &HashSet<PreparedCallable>) -> Result<bool, ProjectCheck> { Ok(false) }
     fn symbolic(&self) -> Self::Symbolic<'_> { ProofFreeSymbolic { ordinary_projected_effects: false, citation_only: false, named_pair: false, named_mixed_pair: false, named_pair_work: 0 } }
     fn finish_symbolic<'run>(_: Self::Symbolic<'run>) -> Self::SymbolicReport where Self: 'run {}
@@ -587,7 +594,7 @@ fn run_prepared_ordered_check_with_effects<E: OrderedRunEvidence>(
 #[cfg(feature = "internal-checker")]
 fn run_prepared_ordered_check_profiles<E: OrderedRunEvidence, const PASSIVE_MIXED_STARTUP: bool, const FIXED_INDEX_OBSERVATION: bool>(
     prepared: &PreparedCheckerProject, scope: ScalarCheckerScope, startup_count: usize,
-    policy: OrderedReachPolicy, evidence: E, mut effects: OrderedFailures,
+    policy: OrderedReachPolicy, mut evidence: E, mut effects: OrderedFailures,
     mut checkpoint: Option<&mut MainFlowStartupExchange<'_>>,
 ) -> Result<PreparedOrderedRun<E>, ProjectCheck> {
     let (project, _) = prepared.parts();
@@ -610,7 +617,7 @@ fn run_prepared_ordered_check_profiles<E: OrderedRunEvidence, const PASSIVE_MIXE
         prove_typed_local_roots(prepared, &mut authored_roots)?
     } else { Vec::new() };
     let restored = checkpoint.as_deref_mut().and_then(|exchange|
-        exchange.restore(project, root, startup_count, &ordinals));
+        exchange.restore(project, root, startup_count, &ordinals, &mut evidence));
     let (initialization, mut evidence) = if let Some((initialization, output_work, passive_work, contextual_work)) = restored {
         effects.startup_output_work = output_work;
         effects.passive_literal_work = passive_work;
@@ -636,7 +643,7 @@ fn run_prepared_ordered_check_profiles<E: OrderedRunEvidence, const PASSIVE_MIXE
             ),
         }?;
         if let Some(exchange) = checkpoint {
-            exchange.capture(project, root, startup_count, &completed.0, &effects);
+            exchange.capture(project, root, startup_count, &completed.0, &effects, &completed.1);
         }
         completed
     };
@@ -10719,6 +10726,8 @@ pub struct ContextualProofDiagnostic {
 
 #[cfg(feature = "internal-checker")]
 #[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[doc(hidden)]
 pub struct MainFlowProofDiagnostic {
     pub proof: wosy_syntax::SourceSpan,
@@ -10726,11 +10735,14 @@ pub struct MainFlowProofDiagnostic {
     pub failed_step: Option<wosy_syntax::SourceSpan>,
     pub entry_dependent_witness: bool,
     pub quantified_witness: Option<(String, BigInt)>,
+    #[serde(with = "checkpoint_invocation")]
     pub invocation: Rc<MainFlowProofInvocation>,
 }
 
 #[cfg(feature = "internal-checker")]
 #[cfg_attr(not(test), allow(dead_code))]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[doc(hidden)]
 pub struct MainFlowProofInvocation {
     pub outer_call: Option<wosy_syntax::SourceSpan>,
@@ -10744,6 +10756,25 @@ pub struct MainFlowProofInvocation {
     pub result_slot: Option<usize>,
     pub returned_pair: Option<[(BigInt, Option<ScalarCheckerProofLiteral>); 2]>,
 }
+
+#[cfg(feature = "internal-checker")]
+mod checkpoint_invocation {
+    use super::{MainFlowProofInvocation, Rc};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(value: &Rc<MainFlowProofInvocation>, serializer: S)
+        -> Result<S::Ok, S::Error>
+    {
+        value.as_ref().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D)
+        -> Result<Rc<MainFlowProofInvocation>, D::Error>
+    {
+        MainFlowProofInvocation::deserialize(deserializer).map(Rc::new)
+    }
+}
+
 
 #[cfg(feature = "internal-checker")]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -13985,6 +14016,74 @@ impl<'a> OrderedRunEvidence for NamedOrderedEvidence<'a> {
     type Symbolic<'run> = SelectedSymbolicProof<'a, 'run> where Self: 'run;
     type SymbolicReport = (Option<SymbolicProofDiagnostic>, Vec<SymbolicProofDiagnostic>);
 
+    fn checkpoint_evidence(&self) -> Option<MainFlowCheckpointEvidence> {
+        let observer = &self.observed;
+        // Plans, typed boundaries and their graph indices are freshly prepared.
+        // The persisted portion describes only the completed observations.
+        if observer.incomplete { return None; }
+        let mut targets: Vec<_> = std::iter::once((&observer.first.0, &observer.first.1))
+            .chain(&observer.other)
+            .map(|(&target, group)| {
+                let mut nested: Vec<_> = group.observed_nested.iter().cloned().collect();
+                nested.sort_unstable_by(|a, b| {
+                    (&a.source.project, &a.source.package, &a.source.path, &a.source.revision, a.range.start, a.range.end)
+                        .cmp(&(&b.source.project, &b.source.package, &b.source.path, &b.source.revision, b.range.start, b.range.end))
+                });
+                NamedCheckpointTarget { target, seen: group.seen, nested }
+            }).collect();
+        targets.sort_unstable_by_key(|row| row.target);
+        Some(MainFlowCheckpointEvidence::Named(NamedCheckpointEvidence {
+            targets,
+            active: observer.active,
+            work: observer.named_exact_work,
+            diagnostics: observer.diagnostics.clone(),
+        }))
+    }
+
+    fn restore_checkpoint_evidence(&mut self, evidence: MainFlowCheckpointEvidence) -> Option<()> {
+        let MainFlowCheckpointEvidence::Named(state) = evidence else { return None; };
+        let observer = &mut self.observed;
+        let targets = std::iter::once((&observer.first.0, &observer.first.1)).chain(&observer.other);
+        if state.targets.len() != observer.other.len() + 1
+            || state.targets.windows(2).any(|pair| pair[0].target >= pair[1].target)
+            || state.work < observer.named_exact_work
+            || targets.clone().any(|(target, group)| {
+                let Ok(index) = state.targets.binary_search_by_key(target, |row| row.target) else { return true; };
+                let row = &state.targets[index];
+                row.nested.len() > group.required_nested
+                    || row.nested.iter().collect::<HashSet<_>>().len() != row.nested.len()
+                    || (!row.seen && !row.nested.is_empty())
+            })
+        { return None; }
+        let mut proof_goals = HashSet::new();
+        for (_, group) in targets {
+            let mut insert = |proof: &MainFlowProofCase<'_>| {
+                proof_goals.insert((proof.proof_source.clone(), proof.proof, proof.goal));
+            };
+            match &group.cases {
+                MainFlowProofCases::Bare { first, rest } => std::iter::once(first).chain(rest).for_each(&mut insert),
+                MainFlowProofCases::Authored(cases) => cases.iter().for_each(|(case, _)| insert(case)),
+            }
+        }
+        if state.diagnostics.iter().any(|diagnostic| {
+            diagnostic.proof.source != diagnostic.goal.source
+                || !proof_goals.contains(&(diagnostic.proof.source.clone(), diagnostic.proof.range, diagnostic.goal.range))
+        }) { return None; }
+
+        // No mutation until the entire snapshot has matched this prepared
+        // observer. The incumbent finalizer still checks named coverage.
+        for row in state.targets {
+            let group = if row.target == observer.first.0 { &mut observer.first.1 }
+                else { observer.other.get_mut(&row.target)? };
+            group.seen = row.seen;
+            group.observed_nested = row.nested.into_iter().collect();
+        }
+        observer.active = state.active;
+        observer.named_exact_work = state.work;
+        observer.diagnostics = state.diagnostics;
+        Some(())
+    }
+
     fn consume_mixed_startup(&mut self, tap: MixedStartupTap) -> Result<MixedProofOrder, ProjectCheck> {
         let mut order = Vec::new();
         self.observed.named_exact_work = tap.work;
@@ -14838,6 +14937,14 @@ fn import_entry_catalog_plan(plan: &PlannedModuleProof<'_>) -> bool {
 fn run_named_configured_check<const LOCAL_CATALOGS: bool>(
     prepared: &PreparedProofModule, scope: ScalarCheckerScope, startup_count: usize,
 ) -> Result<MainFlowProofReceipt, ProjectCheck> {
+    run_named_configured_check_with_checkpoint::<LOCAL_CATALOGS>(prepared, scope, startup_count, None)
+}
+
+#[cfg(feature = "internal-checker")]
+fn run_named_configured_check_with_checkpoint<const LOCAL_CATALOGS: bool>(
+    prepared: &PreparedProofModule, scope: ScalarCheckerScope, startup_count: usize,
+    checkpoint: Option<&mut MainFlowStartupExchange<'_>>,
+) -> Result<MainFlowProofReceipt, ProjectCheck> {
     let project = prepared.prepared.parts().0;
     let sources = if LOCAL_CATALOGS {
         project.initialization_order.as_slice()
@@ -14933,8 +15040,8 @@ fn run_named_configured_check<const LOCAL_CATALOGS: bool>(
         if LOCAL_CATALOGS { observer.enroll_qualified(scope, &prepared.source, startup_count, plan)?; }
     }
     observer.finish_plans(&prepared.prepared, scope)?;
-    catalog_composition::run(
-        &prepared, scope, startup_count, NamedOrderedEvidence { observed: observer }, cohort.as_ref(),
+    catalog_composition::run_with_checkpoint(
+        &prepared, scope, startup_count, NamedOrderedEvidence { observed: observer }, cohort.as_ref(), checkpoint,
     )
 }
 
@@ -15027,6 +15134,7 @@ impl PreparedScalarOrderedCheck {
         if self.scope != ScalarCheckerScope::MainFlowOnly {
             return self.run().map(|receipt| (receipt, None, false));
         }
+        let mut exchange = MainFlowStartupExchange { key, cached, captured: None, reused: false };
         let (owner, startup_count) = match self.owner {
             PreparedConfiguredCheck::Plain { owner, startup_count } => (owner, startup_count),
             // Same exact admission as the unbounded named runner when no
@@ -15034,10 +15142,15 @@ impl PreparedScalarOrderedCheck {
             PreparedConfiguredCheck::Named { owner, startup_count } if
                 owner.context.is_none() && owner.proofs.values().all(|c| c.definitions.is_empty()) =>
                     (owner.prepared, startup_count),
+            PreparedConfiguredCheck::Named { owner, startup_count } => {
+                let run = run_named_configured_check_with_checkpoint::<true>(
+                    &owner, self.scope, startup_count, Some(&mut exchange),
+                ).map_err(configured_ordered_error)?;
+                return Ok((run, exchange.captured, exchange.reused));
+            }
             owner => return run_configured_ordered_check::<true>(owner, self.scope)
                 .map(|receipt| (receipt, None, false)).map_err(configured_ordered_error),
         };
-        let mut exchange = MainFlowStartupExchange { key, cached, captured: None, reused: false };
         let run = run_prepared_ordered_check_profiles::<_, false, false>(
             &owner, self.scope, startup_count, OrderedReachPolicy::Closed,
             ProofFreeOrderedEvidence, OrderedFailures::default(), Some(&mut exchange),
@@ -17232,6 +17345,32 @@ struct MainFlowStartupExchange<'a> {
 
 #[cfg(feature = "internal-checker")]
 #[derive(serde::Serialize, serde::Deserialize)]
+enum MainFlowCheckpointEvidence {
+    Plain,
+    Named(NamedCheckpointEvidence),
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamedCheckpointTarget {
+    target: PreparedCallable,
+    seen: bool,
+    nested: Vec<wosy_syntax::SourceSpan>,
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamedCheckpointEvidence {
+    targets: Vec<NamedCheckpointTarget>,
+    active: bool,
+    work: usize,
+    diagnostics: Vec<MainFlowProofDiagnostic>,
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MainFlowStartupCheckpoint {
     key: [u8; 32],
@@ -17241,14 +17380,15 @@ struct MainFlowStartupCheckpoint {
     reached: Vec<PreparedCallable>,
     had_obligations: bool,
     work: (usize, usize, usize),
+    evidence: MainFlowCheckpointEvidence,
 }
 
 #[cfg(feature = "internal-checker")]
 impl MainFlowStartupExchange<'_> {
-    fn restore<'a>(&mut self, project: &'a ScalarProject, root: &SourceIdentity, count: usize,
-        ordinals: &HashMap<&'a SourceIdentity, usize>) -> Option<(CheckedInitialization<'a>, usize, usize, usize)> {
+    fn restore<'a, E: OrderedRunEvidence>(&mut self, project: &'a ScalarProject, root: &SourceIdentity, count: usize,
+        ordinals: &HashMap<&'a SourceIdentity, usize>, evidence: &mut E) -> Option<(CheckedInitialization<'a>, usize, usize, usize)> {
         let state: MainFlowStartupCheckpoint = serde_json::from_slice(self.cached?).ok()?;
-        if state.key != self.key || state.version != 1 || state.root != *root
+        if state.key != self.key || state.version != 2 || state.root != *root
             || state.modules.len() != project.modules.len()
             || state.modules.iter().zip(&project.modules).any(|((identity, layout), module)|
                 *identity != module.source || *layout != module.target_layout)
@@ -17256,6 +17396,7 @@ impl MainFlowStartupExchange<'_> {
             || state.reached.iter().any(|&(module, item)|
                 module >= count || !matches!(project.modules[module].items.get(item), Some(ScalarItem::Function(_))))
         { return None; }
+        evidence.restore_checkpoint_evidence(state.evidence)?;
         self.reused = true;
         Some((CheckedInitialization {
             visits: (0..project.modules.len()).map(|index|
@@ -17267,18 +17408,19 @@ impl MainFlowStartupExchange<'_> {
         }, state.work.0, state.work.1, state.work.2))
     }
 
-    fn capture(&mut self, project: &ScalarProject, root: &SourceIdentity, count: usize,
-        initialization: &CheckedInitialization<'_>, effects: &OrderedFailures) {
+    fn capture<E: OrderedRunEvidence>(&mut self, project: &ScalarProject, root: &SourceIdentity, count: usize,
+        initialization: &CheckedInitialization<'_>, effects: &OrderedFailures, evidence: &E) {
         let CheckedInitialization { visits, reached, ordinals: _, had_obligations, projected_storage, completed_arrays } = initialization;
         if visits.len() != project.modules.len() || visits.iter().enumerate().any(|(index, visit)|
             *visit != if index < count { InitializationVisit::Completed } else { InitializationVisit::Unseen })
             || *projected_storage != Default::default() || !completed_arrays.is_empty()
         { return; }
         let Some(work) = checkpoint_work_counters(effects) else { return; };
+        let Some(evidence) = evidence.checkpoint_evidence() else { return; };
         let mut reached: Vec<_> = reached.iter().copied().collect();
         reached.sort_unstable();
         self.captured = serde_json::to_vec(&MainFlowStartupCheckpoint {
-            key: self.key, version: 1, root: root.clone(), reached, had_obligations: *had_obligations, work,
+            key: self.key, version: 2, root: root.clone(), reached, had_obligations: *had_obligations, work, evidence,
             modules: project.modules.iter().map(|module| (module.source.clone(), module.target_layout)).collect(),
         }).ok();
     }
@@ -22819,7 +22961,7 @@ fn proof_literal_polarity(mut expression: &ScalarExpression) -> (&ScalarExpressi
 }
 
 #[cfg(feature = "internal-checker")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[doc(hidden)]
 pub enum ScalarCheckerProofLiteral {
     Boolean(bool),
@@ -27765,6 +27907,59 @@ i32(i32) transform=fn(x) { x };
             assert_eq!(after_edit.directives, expected_edit.directives);
             assert_eq!(after_edit.directives.len(), 1);
             assert_eq!(MAIN_FLOW_CHECKPOINT_WALKS.with(|walks| walks.get()), before + 2);
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn unbounded_main_flow_restores_named_evidence_without_rewalking_startup() {
+        use serde_json::{Value, json};
+        let app = source("src/main.w", "durable-named");
+        let checked = r#"%%start
+            i16(i16) same = fn(v) { v };
+            i16 result = same(7);
+            proof unchanged for same(entry) -> (out) ensures (out == core.old(entry)) {}
+        %%end"#;
+        let refuted = checked.replace("out ==", "out !=");
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let prepare = |text: &str| {
+                let catalog = crate::parse_proof_source(app.clone(), text.to_owned(), &[]).unwrap().1;
+                prepare_loaded_scalar_ordered_local_proof_contexts(
+                    Vec::new(), [(catalog, Vec::new())], vec![app.clone()],
+                    ScalarPreparationInputs { target_layout }, ScalarCheckerScope::MainFlowOnly, Vec::new(),
+                ).unwrap()
+            };
+            let digest = |run: &MainFlowProofReceipt| serde_json::to_value(&run.diagnostics).unwrap();
+            let walks = || MAIN_FLOW_CHECKPOINT_WALKS.with(|count| count.get());
+            let before = walks();
+            let mut saved_valid = None;
+            for (program, key, failures) in [(checked, [14; 32], 0), (refuted.as_str(), [15; 32], 1)] {
+                let expected = prepare(program).run().unwrap();
+                let old = saved_valid.as_deref();
+                let (cold, checkpoint, hit) = prepare(program).run_main_flow_with_startup_checkpoint(key, old).unwrap();
+                let checkpoint = checkpoint.unwrap();
+                assert!(!hit && expected.active && cold.active);
+                assert_eq!(cold.diagnostics.len(), failures);
+                assert_eq!(digest(&cold), digest(&expected));
+                assert_eq!(cold.directives, expected.directives);
+                let before_resume = walks();
+                let (warm, next, hit) = prepare(program).run_main_flow_with_startup_checkpoint(key, Some(&checkpoint)).unwrap();
+                assert!(hit && next.is_none() && warm.active);
+                assert_eq!(walks(), before_resume);
+                assert_eq!(digest(&warm), digest(&expected));
+                assert_eq!(warm.directives, expected.directives);
+                if failures == 0 {
+                    saved_valid = Some(checkpoint);
+                } else {
+                    let mut corrupted: Value = serde_json::from_slice(&checkpoint).unwrap();
+                    corrupted["evidence"]["Named"]["targets"][0]["target"] = json!([999, 999]);
+                    let corrupted = serde_json::to_vec(&corrupted).unwrap();
+                    let (recovered, next, hit) = prepare(program).run_main_flow_with_startup_checkpoint(key, Some(&corrupted)).unwrap();
+                    assert!(!hit && next.is_some());
+                    assert_eq!(digest(&recovered), digest(&expected));
+                }
+            }
+            assert_eq!(walks(), before + 3);
         }
     }
 

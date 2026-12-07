@@ -170,6 +170,14 @@ pub(super) fn run<Scalar: ScalarCatalogEvidence>(
     prepared: &PreparedProofModule, scope: ScalarCheckerScope, startup_count: usize,
     scalar: Scalar, arrays: Option<&array_quantifier::Cohort<'_>>,
 ) -> Result<MainFlowProofReceipt, ProjectCheck> {
+    run_with_checkpoint(prepared, scope, startup_count, scalar, arrays, None)
+}
+
+pub(super) fn run_with_checkpoint<Scalar: ScalarCatalogEvidence>(
+    prepared: &PreparedProofModule, scope: ScalarCheckerScope, startup_count: usize,
+    scalar: Scalar, arrays: Option<&array_quantifier::Cohort<'_>>,
+    checkpoint: Option<&mut MainFlowStartupExchange<'_>>,
+) -> Result<MainFlowProofReceipt, ProjectCheck> {
     let (active, directives, scalar, aggregate_diagnostics, entry_evidence) = if let Some(arrays) = arrays {
         let evidence = WithArrays { scalar, array: array_quantifier::Evidence::new(arrays)? };
         let run = run_prepared_ordered_check(&prepared.prepared, scope, startup_count, OrderedReachPolicy::Closed, evidence)?;
@@ -177,7 +185,9 @@ pub(super) fn run<Scalar: ScalarCatalogEvidence>(
         let aggregate = run.actual.array.into_diagnostics(scope, array)?;
         (run.active, run.directives, run.actual.scalar.into_diagnostics(scalar), aggregate, run.entry_evidence)
     } else {
-        let run = run_prepared_ordered_check(&prepared.prepared, scope, startup_count, OrderedReachPolicy::Closed, scalar)?;
+        let run = run_prepared_ordered_check_profiles::<_, false, false>(
+            &prepared.prepared, scope, startup_count, OrderedReachPolicy::Closed, scalar, OrderedFailures::default(), checkpoint,
+        )?;
         (run.active, run.directives, run.actual.into_diagnostics(run.symbolic), Vec::new(), run.entry_evidence)
     };
     Ok(MainFlowProofReceipt {
