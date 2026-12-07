@@ -1211,11 +1211,16 @@ impl<'ctx> GuardedScalarSites<'ctx> {
             runtime_literal_length: proof.runtime_literal_length(),
             runtime_returned: proof.runtime_returned(), movable: !proof.runtime_moves().is_empty() || !proof.releases().is_empty(),
         }).collect::<Vec<_>>();
+        let moved_sources = proofs.iter().flat_map(|proof| proof.runtime_moves()).map(|receipt| {
+            let span = receipt.source.declaration_span;
+            (span.start, span.end)
+        }).collect::<BTreeSet<_>>();
         let mut runtime_moves = HashMap::new();
-        for (source, proof) in proofs.iter().enumerate() {
+        for proof in proofs {
             for receipt in proof.runtime_moves() {
-                if &receipt.source != proof.binding() { return None; }
                 if receipt.replacement.is_some() { continue; }
+                let from = receipt.source.declaration_span;
+                let &source = declarations.get(&(from.start, from.end))?;
                 let span = receipt.target.declaration_span;
                 let declaration = (span.start, span.end);
                 let target = sites.len();
@@ -1223,13 +1228,15 @@ impl<'ctx> GuardedScalarSites<'ctx> {
                     || runtime_moves.insert(declaration, (source, target, receipt.rhs)).is_some()
                 { return None; }
                 sites.push(GuardedScalarSite { scope: receipt.target.block_span, ty: receipt.target_ty.clone(),
-                    runtime_literal_length: None, runtime_returned: matches!(&receipt.target_ty, ScalarType::RuntimeArray { .. }), movable: false });
+                    runtime_literal_length: None, runtime_returned: matches!(&receipt.target_ty, ScalarType::RuntimeArray { .. }),
+                    movable: moved_sources.contains(&declaration) });
             }
         }
         let mut runtime_replacements = HashMap::new();
         for (source, proof) in proofs.iter().enumerate() {
             for receipt in proof.runtime_moves() {
                 let Some(destination) = receipt.replacement else { continue; };
+                if &receipt.source != proof.binding() { return None; }
                 let span = receipt.target.declaration_span;
                 let &target = declarations.get(&(span.start, span.end))?;
                 if sites[target].movable || sites[target].ty != receipt.target_ty

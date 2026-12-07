@@ -47,6 +47,15 @@ VALID = {
             observed + moved.value
         }
     """, 18, 18),
+    "guarded nominal move keeps one backing through a chain of lexical owners": ("""
+        Cell initialized =? { .value = 7; };
+        if (&initialized == null) { 0 } else {
+            Cell middle = initialized;
+            Cell last = middle;
+            *Cell reader = &last;
+            (*reader).value
+        }
+    """, 7, 7),
     "reassign moved field before whole shared borrow": ("""
         Holder item = { .cell = { .value = 2; }; .other = 5; };
         Cell saved = item.cell;
@@ -198,6 +207,14 @@ VALID = {
 # Each rejection has a single ownership violation. Artifact construction must
 # fail with an ownership diagnostic identifying the conflicting place or loan.
 INVALID = {
+    "intermediate owner is consumed by a second guarded nominal move": """
+        Cell initialized =? { .value = 7; };
+        if (&initialized == null) { 0 } else {
+            Cell middle = initialized;
+            Cell last = middle;
+            middle.value + last.value
+        }
+    """,
     "guarded nominal successor cannot be written while shared borrow is live": """
         Cell initialized =? { .value = 7; };
         if (&initialized == null) { 0 } else {

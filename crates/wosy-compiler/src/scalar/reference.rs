@@ -422,6 +422,7 @@ enum ExpressionReadMode {
     ArrayLengthArgument,
     ExclusiveRuntimeCallArgument,
     GuardedWholeReleaseArgument,
+    GuardedNominalTransfer(ByteSpan),
     WidenedBorrowAddress(ByteSpan),
     WidenedOwningRoundtrip(ByteSpan),
     FixedCopyOwningArgument(ByteSpan, u64),
@@ -3671,7 +3672,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 if let Some(call) = self.proof_points.ordinary_array_receivers.get(&binding) {
                     self.aggregate_result.ordinary_array_incompatible_uses.insert(*call);
                 }
-                if self.proof_points.guarded_runtime_receivers.contains(&binding) {
+                if self.proof_points.guarded_runtime_receivers.contains(&binding)
+                    && !matches!(read_mode, ExpressionReadMode::GuardedNominalTransfer(source)
+                        if source == binding.declaration_span)
+                {
                     return Err(self.missing_origin(span, binding, ReferenceAnalysisErrorReason::UnsupportedFallibleAllocationAccess));
                 }
                 if let Some(owner) = self.proof_points.fallible_aliases.get(&binding) {
@@ -7254,7 +7258,30 @@ impl<'a> ReferenceFlowBuilder<'a> {
             && (calls.candidate_fallible_composite(primary, primary_ordinal)
                 || matches!(primary, ScalarExpression::Call { .. }
                     if receiver.ty == ScalarType::Bool || calls.structure.callful_arguments.contains(&primary_ordinal)));
-        let value = if let Some((owner, count)) = fixed_copy_receiver {
+        let guarded_move = (|| {
+            if binding.is_allocation || binding.fallible_assignment.is_some() || block.unsafe_context
+                || !self.generic_parameters.is_empty() || binding_region.receivers().len() != 1
+                || !outputs.secondary.is_empty()
+            { return None; }
+            let ScalarExpression::Name { span, .. } = primary else { return None; };
+            let Some(PlainNameIdentity::Lexical(source)) = self.prepared_name_identity(primary_ordinal, *span).ok().flatten()
+            else { return None; };
+            if self.proof_points.fallible_allocation_bindings.as_ref().and_then(|sites| sites.get(source))
+                .is_some_and(|site| site.moves_backing_to(&receiver.ty))
+            {
+                Some((source.clone(), false))
+            } else if self.proof_points.guarded_runtime_receivers.contains(source)
+                && matches!(&receiver.ty, ScalarType::Struct(_))
+                && self.binding_types.get(source) == Some(&receiver.ty)
+            {
+                Some((source.clone(), true))
+            } else {
+                None
+            }
+        })();
+        let value = if let Some((owner, true)) = &guarded_move {
+            self.expression_with_read_mode(primary, scope, primary_ordinal, ExpressionReadMode::GuardedNominalTransfer(owner.declaration_span))?
+        } else if let Some((owner, count)) = fixed_copy_receiver {
             self.expression_with_read_mode(primary, scope, primary_ordinal, ExpressionReadMode::FixedCopyOwningArgument(owner, count))?
         } else if let Some(owner) = widened_receiver_source {
             self.expression_with_read_mode(primary, scope, primary_ordinal, ExpressionReadMode::WidenedOwningRoundtrip(owner))?
@@ -7406,17 +7433,6 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 .evaluations
                 .insert(primary_ordinal, initializer.expect("raw null evaluation"));
         }
-        let guarded_move = (|| {
-            if binding.is_allocation || binding.fallible_assignment.is_some() || block.unsafe_context
-                || !self.generic_parameters.is_empty() || binding_region.receivers().len() != 1
-                || !outputs.secondary.is_empty()
-            { return None; }
-            let ScalarExpression::Name { span, .. } = primary else { return None; };
-            let Some(PlainNameIdentity::Lexical(source)) = self.prepared_name_identity(primary_ordinal, *span).ok().flatten()
-            else { return None; };
-            let site = self.proof_points.fallible_allocation_bindings.as_ref()?.get(source)?;
-            site.moves_backing_to(&receiver.ty).then(|| source.clone())
-        })();
         let ordinary_array_receive = ordinary_runtime_receive
             .then(|| self.guarded_runtime_call_paths(primary, primary_ordinal, &receiver.ty))
             .flatten();
@@ -7489,7 +7505,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 primary_ordinal, aggregate::OrdinaryArrayDestination::Declaration(receiver.span), paths,
             ));
         }
-        if let Some(source) = guarded_move {
+        if let Some((source, _)) = guarded_move {
             *declares_guarded_owner = true;
             let read = initializer.ok_or_else(|| self.missing_context(expression_span(primary),
                 ReferenceAnalysisErrorReason::UnprovedWidenedArrayTransfer))?;
@@ -22814,9 +22830,19 @@ fn seal_guarded_scalar_allocations(
         owners[*owner_indices.get(owner)?].2.push(ordinal.0);
     }
     let mut moves_by_owner = HashMap::<&ReferenceBindingId, Vec<GuardedRuntimeMove>>::new();
+    // A later transfer can originate at an earlier exact nominal install.
+    // Preserve the original allocation's receipt chain in CFG order.
+    let mut installed_records = HashMap::<&ReferenceBindingId, (&ReferenceBindingId, &ScalarType)>::new();
     for (read, receipt) in &points.guarded_runtime_moves {
-        let source = bindings.get(&receipt.source)?;
-        if !source.moves_backing_to(&receipt.target_ty) { return None; }
+        let (root, original_site, installed_ty) = if let Some(site) = bindings.get(&receipt.source) {
+            (&receipt.source, Some(site), None)
+        } else {
+            let &(root, ty) = installed_records.get(&receipt.source)?;
+            (root, None, Some(ty))
+        };
+        let moves_backing_to = |ty: &ScalarType| original_site.is_some_and(|site| site.moves_backing_to(ty))
+            || installed_ty == Some(ty);
+        if !moves_backing_to(&receipt.target_ty) { return None; }
         let before = cfg.points.get(read.0)?;
         let moved = cfg.points.get(receipt.moved.0)?;
         let [installed] = moved.successors.as_slice() else { return None; };
@@ -22827,7 +22853,7 @@ fn seal_guarded_scalar_allocations(
             || before.successors.as_slice() != [moved.id]
             || !matches!(&moved.kind, CfgPointKind::Move { place, owner, ty }
                 if owner == &receipt.source && place.binding == receipt.source && place.projections.is_empty()
-                    && source.moves_backing_to(ty) && source.moves_backing_to(&receipt.target_ty))
+                    && moves_backing_to(ty))
             || !match (&installed.kind, receipt.replacement) {
                 (CfgPointKind::Bind { binding }, None) => binding == &receipt.target,
                 (CfgPointKind::Assign { target, rhs_point, .. }, Some(_)) =>
@@ -22836,7 +22862,10 @@ fn seal_guarded_scalar_allocations(
             }
             || !points.scope_exit_bindings.as_ref()?.get(&exit)?.contains(&receipt.target)
         { return None; }
-        moves_by_owner.entry(&receipt.source).or_default().push(receipt.clone());
+        if receipt.replacement.is_none() && matches!(&receipt.target_ty, ScalarType::Struct(_))
+            && installed_records.insert(&receipt.target, (root, &receipt.target_ty)).is_some()
+        { return None; }
+        moves_by_owner.entry(root).or_default().push(receipt.clone());
     }
     let mut releases_by_owner = HashMap::<&ReferenceBindingId, Vec<ByteSpan>>::new();
     for (point, binding) in &points.guarded_releases {
