@@ -950,7 +950,7 @@ enum ScalarExpressionIdentity {
     Match(Box<ScalarExpressionIdentity>, Vec<(String, Vec<String>, ScalarBlockIdentity)>),
     Name(String),
     Member(String, String),
-    ValueField(Box<ScalarExpressionIdentity>, String),
+    ValueField(Box<ScalarExpressionIdentity>, String, Vec<ScalarExpressionIdentity>),
     Integer(BigInt),
     InvalidInteger,
     Float(f64),
@@ -1090,8 +1090,10 @@ fn scalar_expression_identity(expression: &ScalarExpression) -> ScalarExpression
         ScalarExpression::Member { receiver, name, .. } => {
             ScalarExpressionIdentity::Member(receiver.clone(), name.clone())
         }
-        ScalarExpression::ValueField { receiver, name, .. } =>
-            ScalarExpressionIdentity::ValueField(Box::new(scalar_expression_identity(receiver)), name.clone()),
+        ScalarExpression::ValueField { receiver, name, indices, .. } => ScalarExpressionIdentity::ValueField(
+            Box::new(scalar_expression_identity(receiver)), name.clone(),
+            indices.iter().map(scalar_expression_identity).collect(),
+        ),
         ScalarExpression::Integer { value, .. } => ScalarExpressionIdentity::Integer(value.clone()),
         ScalarExpression::InvalidInteger { .. } => ScalarExpressionIdentity::InvalidInteger,
         ScalarExpression::Float { value, .. } => ScalarExpressionIdentity::Float(*value),
@@ -1891,6 +1893,7 @@ pub enum ScalarExpression {
     },
     ValueField {
         receiver: Box<ScalarExpression>,
+        indices: Vec<ScalarExpression>,
         name: String,
         name_span: ByteSpan,
         span: ByteSpan,
@@ -2729,16 +2732,8 @@ fn collect_scalar_diagnostics(
             NodeOrToken::Node(node) if node.kind() == SyntaxKind::FixedArrayLength => {
                 lengths.extend(fixed_array_length_diagnostic(&canonical.source, &node));
             }
-            NodeOrToken::Node(node)
-                if node.kind() == SyntaxKind::InvalidTemporaryPlace
-                    || (node.kind() == SyntaxKind::ValueField
-                        && node.children().any(|child| child.kind() == SyntaxKind::IndexSuffix)) =>
-            {
-                let message = if node.kind() == SyntaxKind::InvalidTemporaryPlace {
-                    "a field of a temporary is not an assignable or borrowable place"
-                } else {
-                    "an indexed call result field is not supported"
-                };
+            NodeOrToken::Node(node) if node.kind() == SyntaxKind::InvalidTemporaryPlace => {
+                let message = "a field of a temporary is not an assignable or borrowable place";
                 projections.push(Diagnostic {
                     code: "B0003".to_owned(),
                     severity: DiagnosticSeverity::Error,
@@ -4846,8 +4841,15 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
         SyntaxKind::ValueField => {
             let receiver = actual.children().next().expect("value field receiver");
             let name = direct_token(actual, SyntaxKind::Identifier).expect("value field identifier");
+            let indices = actual.children().filter(|child| child.kind() == SyntaxKind::IndexSuffix)
+                .map(|suffix| {
+                    let node = suffix.children().find(|child| child.kind() == SyntaxKind::Expression)
+                        .expect("indexed value field expression");
+                    derive_expression(&node)
+                }).collect();
             ScalarExpression::ValueField {
                 receiver: Box::new(derive_expression(&receiver)),
+                indices,
                 name: name.text().to_owned(),
                 name_span: token_span(&name),
                 span: wosy_syntax::byte_span(actual),

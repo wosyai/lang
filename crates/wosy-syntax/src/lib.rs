@@ -577,7 +577,7 @@ fn build_pair(
         let mut children = pair.into_inner();
         let call = children.next().expect("call primary head");
         if let Some(field) = children.next() {
-            build_value_field(builder, call, field, None, text, comments, errors);
+            build_value_field(builder, call, field, children.next(), text, comments, errors);
         } else {
             build_pair(builder, call, text, comments, errors);
         }
@@ -2279,6 +2279,22 @@ mod tests {
             assert_eq!(projection.descendants_with_tokens().filter(|element|
                 element.kind() == SyntaxKind::TypedComment).count(), comment_count);
             assert!(!projection.descendants().any(|node| node.kind() == SyntaxKind::DereferencedField));
+        }
+    }
+
+    #[test]
+    fn value_field_indexing_preserves_direct_and_grouped_receivers() {
+        for projection in ["make().bytes[first()][second()]", "(make()).bytes[first()][second()]"] {
+            let text = format!("%%start\nu8 result = {projection};\n%%end");
+            let parsed = parse(identity(), text.clone(), &[]);
+            assert!(parsed.is_valid(), "{:?}", parsed.errors);
+            assert_eq!(parsed.reconstruct(), text);
+            let value = parsed.root.descendants().find(|node| node.kind() == SyntaxKind::ValueField)
+                .expect("temporary field value");
+            assert_eq!(value.text(), projection);
+            let slots = value.children().filter(|node| node.kind() == SyntaxKind::IndexSuffix)
+                .map(|node| node.text().to_string()).collect::<Vec<_>>();
+            assert_eq!(slots, ["[first()]", "[second()]"]);
         }
     }
 

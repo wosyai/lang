@@ -255,7 +255,11 @@ fn resolve_expression_type_operands(
             resolve(left);
             resolve(right);
         }
-        ScalarExpression::Unary { operand, .. } | ScalarExpression::ValueField { receiver: operand, .. } => resolve(operand),
+        ScalarExpression::Unary { operand, .. } => resolve(operand),
+        ScalarExpression::ValueField { receiver, indices, .. } => {
+            resolve(receiver);
+            indices.iter_mut().for_each(resolve);
+        }
         ScalarExpression::StructLiteral { fields, .. } => {
             for field in fields {
                 resolve(&mut field.value);
@@ -739,7 +743,7 @@ fn resolve_expression_places(
                 owners,
             );
         }
-        ScalarExpression::Unary { operand, .. } | ScalarExpression::ValueField { receiver: operand, .. } => {
+        ScalarExpression::Unary { operand, .. } => {
             resolve_expression_places(
                 operand,
                 scope,
@@ -749,6 +753,11 @@ fn resolve_expression_places(
                 overloads,
                 owners,
             );
+        }
+        ScalarExpression::ValueField { receiver, indices, .. } => {
+            for operand in std::iter::once(receiver.as_mut()).chain(indices.iter_mut()) {
+                resolve_expression_places(operand, scope, program, names, unsafe_context, overloads, owners);
+            }
         }
         ScalarExpression::Call {
             receiver,
@@ -1765,7 +1774,7 @@ fn resolve_expression_module_places(
                 owners,
             );
         }
-        ScalarExpression::Unary { operand, .. } | ScalarExpression::ValueField { receiver: operand, .. } => {
+        ScalarExpression::Unary { operand, .. } => {
             resolve_expression_module_places(
                 operand,
                 scope,
@@ -1778,6 +1787,11 @@ fn resolve_expression_module_places(
                 overloads,
                 owners,
             );
+        }
+        ScalarExpression::ValueField { receiver, indices, .. } => {
+            for operand in std::iter::once(receiver.as_mut()).chain(indices.iter_mut()) {
+                resolve_expression_module_places(operand, scope, module, modules, names, unsafe_context, declarations, current_module, overloads, owners);
+            }
         }
         ScalarExpression::Call {
             receiver,

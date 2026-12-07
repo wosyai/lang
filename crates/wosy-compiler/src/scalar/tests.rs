@@ -7757,7 +7757,7 @@ fn direct_and_grouped_value_field_reads_canonically_derive_both_spans() {
             ScalarItem::Function(function) if function.name == "get" => Some(function),
             _ => None,
         }).expect("reader function");
-        let [ScalarBlockItem::Expression(ScalarExpression::ValueField { receiver, name, name_span, span })] =
+        let [ScalarBlockItem::Expression(ScalarExpression::ValueField { receiver, name, name_span, span, .. })] =
             get.body.items.as_slice() else { panic!("{:?}", get.body.items) };
         assert!(matches!(receiver.as_ref(), ScalarExpression::Call { name, .. } if name == "make"));
         assert_eq!(name, "value");

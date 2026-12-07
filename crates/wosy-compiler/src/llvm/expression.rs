@@ -460,7 +460,9 @@ pub(super) fn emit_contextual_runtime_array<'ctx, 'module>(
         ScalarExpression::IndexedRead { place, .. } | ScalarExpression::Dereference { place, .. } =>
             memory::qualified_projected_place_type(state, place, project)?,
         ScalarExpression::ValueField { .. } => state.body_call_nodes
-            .and_then(|nodes| nodes.checked_expression_type(expression)).cloned(),
+            .and_then(|nodes| nodes.checked_expression_type(expression))
+            .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.checked_value_projection(expression))
+                .map(|(_, ty)| ty)).cloned(),
         ScalarExpression::Call { .. } if state.has_prepared_calls() => {
             let single = |outputs: &crate::ScalarOutputSequence| match outputs.outputs.as_slice() {
                 [output] => Some(output.ty.clone()),
@@ -2155,7 +2157,27 @@ fn emit_value_field<'ctx, 'module>(
             .ok_or_else(|| "missing checked initializer field projection".to_owned())?
     };
     let base = aggregate_transfer::emit_value_field_receiver(context, state, receiver, &field.structure, project)?;
-    let pointer = resolved_field_pointer(context, state, base, field)?;
+    let mut pointer = resolved_field_pointer(context, state, base, field)?;
+    let ScalarExpression::ValueField { indices, .. } = expression else {
+        unreachable!("checked value projection belongs to its receiver");
+    };
+    if !indices.is_empty() {
+        let structure = structure(state.structs, field.structure.clone())?;
+        let mut array = &structure.fields.get(field.index)
+            .filter(|candidate| &candidate.id == field)
+            .ok_or("missing checked array field")?.ty;
+        let project = project.map(|(module, modules)| ProjectCallScope { module, modules });
+        for index in indices {
+            let ScalarType::Array { element, .. } = array else {
+                return Err("indexed value field has no checked array extent".to_owned());
+            };
+            pointer = memory::checked_value_field_element_pointer(context, state, array, pointer, index, project)?;
+            array = element;
+        }
+        if !crate::scalar::scalar_type_equal(array, ty) {
+            return Err("indexed value field has inconsistent checked type".to_owned());
+        }
+    }
     load_place_value(context, state, pointer, ty)
 }
 

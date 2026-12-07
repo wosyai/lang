@@ -247,6 +247,51 @@ source = "../ordered-aggregate-initializer-field.w"
 command = ["wosy", "run", "app"]
 exit = 0
 
+[[steps]]
+source = "../ordered-aggregate-indexed-field-init.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-aggregate-indexed-field-init.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-aggregate-indexed-field-init.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-aggregate-indexed-field-body.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-aggregate-indexed-field-body.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-aggregate-indexed-field-body.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-aggregate-indexed-field-nested.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-aggregate-indexed-field-nested.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-aggregate-indexed-field-nested.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
 [[assert]]
 source = "../body-overload-nongeneric.w"
 command = ["wosy", "run", "app"]

@@ -1330,8 +1330,11 @@ impl<'a> Binder<'a, '_> {
                 self.block(parent, Edge::ThenBranch, then_branch)?;
             }
             ScalarExpression::Block(block) => self.block(parent, Edge::BlockBody, block)?,
-            ScalarExpression::ValueField { receiver, .. } => {
+            ScalarExpression::ValueField { receiver, indices, .. } => {
                 self.expression(parent, Edge::ValueFieldReceiver, receiver)?;
+                for (i, index) in indices.iter().enumerate() {
+                    self.expression(parent, Edge::ValueFieldIndex(i), index)?;
+                }
             }
             ScalarExpression::RawAddress { place, .. }
             | ScalarExpression::CheckedAddress { place, .. }

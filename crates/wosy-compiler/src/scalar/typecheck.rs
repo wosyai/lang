@@ -4107,6 +4107,36 @@ pub(super) fn tail_assignment_types(
     types
 }
 
+fn check_value_field_indices(
+    mut receiver: ScalarType,
+    indices: &[ScalarExpression],
+    scope: &BTreeMap<String, ScalarType>,
+    names: &BTreeSet<String>,
+    folded_names: &BTreeMap<String, (String, ByteSpan)>,
+    typing: TailConditionalTyping<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+    unsafe_context: bool,
+    overloads: &ScalarTypingView<'_>,
+    inference: &mut ScalarInferenceBuilder<'_>,
+) -> ScalarType {
+    for index in indices {
+        let span = expression_span(index);
+        let index_type = typing.expression_type(index, Some(&ScalarType::U64), scope, names,
+            folded_names, diagnostics, unsafe_context, overloads, inference);
+        typing.expect_type(&ScalarType::U64, &index_type, span, diagnostics);
+        match receiver {
+            ScalarType::Array { element, .. } => receiver = *element,
+            ScalarType::Error => return ScalarType::Error,
+            _ => {
+                diagnostics.push(typing.diagnostic("B0003",
+                    "an indexed call field must contain a fixed array", span));
+                return ScalarType::Error;
+            }
+        }
+    }
+    receiver
+}
+
 pub(super) fn tail_match_types(
     expression: &ScalarExpression,
     expected: &[ScalarOutput],
@@ -4178,7 +4208,7 @@ fn check_expression_type_in_module(
             assignment_type_in_module(assignment, &mut effects_scope, visible_names, folded_names,
                 module, modules, diagnostics, unsafe_context, overloads, inference, true).0
         }
-        ScalarExpression::ValueField { receiver, name, name_span, span } => {
+        ScalarExpression::ValueField { receiver, name, name_span, span, indices } => {
             if !matches!(receiver.as_ref(), ScalarExpression::Call { .. }) {
                 diagnostics.push(module_diagnostic(module, "B0003", "field value receiver must be a call result", *span));
                 return ScalarType::Error;
@@ -4193,7 +4223,8 @@ fn check_expression_type_in_module(
             match checked_value_field(&ty, name, modules.iter().flat_map(|module| module.structs.iter())) {
                 Ok(field) => {
                     inference.record_value_field(expression, &field.id);
-                    field.ty.clone()
+                    check_value_field_indices(field.ty.clone(), indices, scope, visible_names, folded_names,
+                        TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference)
                 }
                 Err(message) => {
                     diagnostics.push(module_diagnostic(module, "B0003", message, *name_span));
@@ -7713,8 +7744,14 @@ fn validate_unit_if_position(
             validate_unit_if_position(left, false, source, diagnostics);
             validate_unit_if_position(right, false, source, diagnostics);
         }
-        ScalarExpression::Unary { operand, .. } | ScalarExpression::ValueField { receiver: operand, .. } => {
+        ScalarExpression::Unary { operand, .. } => {
             validate_unit_if_position(operand, false, source, diagnostics);
+        }
+        ScalarExpression::ValueField { receiver, indices, .. } => {
+            validate_unit_if_position(receiver, false, source, diagnostics);
+            for index in indices {
+                validate_unit_if_position(index, false, source, diagnostics);
+            }
         }
         ScalarExpression::Call { arguments, .. } => {
             for argument in arguments {
@@ -8399,8 +8436,11 @@ impl<'tree> StaticUseAnalyzer<'tree> {
             }
             ScalarExpression::Name { name, .. } => self.use_name(name),
             ScalarExpression::Member { receiver, .. } => self.use_name(receiver),
-            ScalarExpression::Unary { operand, .. } | ScalarExpression::ValueField { receiver: operand, .. } =>
-                self.expression(operand),
+            ScalarExpression::Unary { operand, .. } => self.expression(operand),
+            ScalarExpression::ValueField { receiver, indices, .. } => {
+                self.expression(receiver);
+                indices.iter().for_each(|index| self.expression(index));
+            }
             ScalarExpression::Binary { left, right, .. } => {
                 self.expression(left);
                 self.expression(right);
@@ -9208,7 +9248,7 @@ fn check_expression_type(
             assignment_type(assignment, &mut effects_scope, visible_names, folded_names,
                 program, diagnostics, unsafe_context, overloads, inference, true).0
         }
-        ScalarExpression::ValueField { receiver, name, name_span, span } => {
+        ScalarExpression::ValueField { receiver, name, name_span, span, indices } => {
             if !matches!(receiver.as_ref(), ScalarExpression::Call { .. }) {
                 diagnostics.push(diagnostic(program, "B0003", "field value receiver must be a call result", *span));
                 return ScalarType::Error;
@@ -9223,7 +9263,8 @@ fn check_expression_type(
             match checked_value_field(&ty, name, program.structs.iter()) {
                 Ok(field) => {
                     inference.record_value_field(expression, &field.id);
-                    field.ty.clone()
+                    check_value_field_indices(field.ty.clone(), indices, scope, visible_names, folded_names,
+                        TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference)
                 }
                 Err(message) => {
                     diagnostics.push(diagnostic(program, "B0003", message, *name_span));

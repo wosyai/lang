@@ -596,6 +596,27 @@ fn fixed_array_element_pointer<'ctx>(
     .map_err(builder_error)
 }
 
+pub(super) fn checked_value_field_element_pointer<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    ty: &ScalarType,
+    base: PointerValue<'ctx>,
+    index: &ScalarExpression,
+    project: Option<ProjectCallScope<'_>>,
+) -> Result<PointerValue<'ctx>, String> {
+    let ScalarType::Array { length, .. } = ty else {
+        return Err("array field has no fixed extent".to_owned());
+    };
+    let index = emit_place_index(context, state, index, project)?;
+    let word = context.i64_type();
+    // Preserve the logical index width through the standard-library contract.
+    if !index.get_zero_extended_constant().is_some_and(|value| value < *length) {
+        emit_checked_access_call(state, CHECKED_IN_EXTENT,
+            &[index.into(), word.const_int(*length, false).into()], &[word.into(), word.into()])?;
+    }
+    fixed_array_element_pointer(context, state, ty, base, index)
+}
+
 pub(super) fn checked_fixed_assignment_element_pointer<'ctx>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, '_>,

@@ -500,8 +500,11 @@ fn record_expression_overload_selection(
         ScalarExpression::Unary { operand, .. } => {
             record_expression_overload_selection(operand, expected, scope, overloads)
         }
-        ScalarExpression::ValueField { receiver, .. } => {
-            record_expression_overload_selection(receiver, None, scope, overloads)
+        ScalarExpression::ValueField { receiver, indices, .. } => {
+            record_expression_overload_selection(receiver, None, scope, overloads);
+            for index in indices {
+                record_expression_overload_selection(index, Some(&ScalarType::U64), scope, overloads);
+            }
         }
         ScalarExpression::If {
             condition,

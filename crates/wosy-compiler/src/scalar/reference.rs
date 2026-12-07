@@ -2097,8 +2097,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 }
                 Ok(ReferenceValue::Other)
             }
-            ScalarExpression::ValueField { receiver, .. } => {
+            ScalarExpression::ValueField { receiver, indices, .. } => {
                 self.expression_child(receiver, scope, parent, OccurrenceEdge::ValueFieldReceiver)?;
+                for (i, index) in indices.iter().enumerate() {
+                    self.expression_child(index, scope, parent, OccurrenceEdge::ValueFieldIndex(i))?;
+                }
                 self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
                 Ok(ReferenceValue::Other)
             }
@@ -6884,6 +6887,7 @@ pub(super) enum OccurrenceEdge {
     BinaryRight,
     UnaryOperand,
     ValueFieldReceiver,
+    ValueFieldIndex(usize),
     Condition,
     ThenBranch,
     ElseBranch,
@@ -8586,8 +8590,11 @@ impl StructuralWalker<'_, '_> {
                 };
                 self.place_at(place, names, types, parent, OccurrenceEdge::ExpressionPlace, role)?;
             }
-            ScalarExpression::ValueField { receiver, .. } => {
+            ScalarExpression::ValueField { receiver, indices, .. } => {
                 self.expression(receiver, names, types, parent, OccurrenceEdge::ValueFieldReceiver)?;
+                for (i, index) in indices.iter().enumerate() {
+                    self.expression(index, names, types, parent, OccurrenceEdge::ValueFieldIndex(i))?;
+                }
                 if let Some(id) = self.occurrence_typing.take_value_field(expression) {
                     self.structure.value_fields.insert(ordinal, id);
                 }
