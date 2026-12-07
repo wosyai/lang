@@ -13112,6 +13112,123 @@ index 4b59835..369ae84 100644
 
  fn declarations(source: &SourceIdentity, text: &str) -> ScalarSourceDeclarations {
      let parsed = parse_source(source.clone(), text.into(), &[]);
+diff --git a/crates/wosy-daemon/src/artifact_catalogue.rs b/crates/wosy-daemon/src/artifact_catalogue.rs
+new file mode 100644
+index 0000000..7ea85b9
+--- /dev/null
++++ b/crates/wosy-daemon/src/artifact_catalogue.rs
+@@ -0,0 +1,111 @@
++//! The durable index for candidate artifact metadata. This is deliberately
++//! not an authorization boundary: a candidate pinned to a key does not
++//! constitute signature, binary, or source-retention admission.
++use crate::{key, NodeId, Result, SourceStore};
++use surrealkv::{Durability, Mode};
++use wosy_protocol::ArtifactCatalogueOffer;
++
++const ARTIFACT_CANDIDATES: u8 = 32;
++
++fn catalogue_slot(artifact: NodeId, revision: &str, signer: &str) -> Result<[u8; 33]> {
++    if revision.is_empty() || signer.is_empty() {
++        return Err("artifact catalogue requires an exact locked revision and named signer".into());
++    }
++    let mut hash = blake3::Hasher::new_derive_key("Wosy locked artifact candidate slot v1");
++    serde_json::to_writer(&mut hash, &(artifact, revision, signer))?;
++    Ok(key(ARTIFACT_CANDIDATES, NodeId(*hash.finalize().as_bytes())))
++}
++
++fn check_offer(candidate: &ArtifactCatalogueOffer) -> Result<()> {
++    if candidate.canonical_manifest.is_empty() || candidate.signature.len() != 64 || candidate.binary_length == 0 {
++        return Err("artifact catalogue candidate has an incomplete signed manifest or binary descriptor".into());
++    }
++    Ok(())
++}
++
++impl SourceStore {
++    /// Store candidate metadata in a separate durable namespace. The lookup
++    /// consumer must independently authenticate the offer and hold the exact
++    /// binary bytes. This operation is not exposed as an upload request and
++    /// does not pin an authored or semantic root.
++    #[doc(hidden)]
++    pub async fn remember_artifact_candidate(&self, candidate: &ArtifactCatalogueOffer) -> Result<()> {
++        check_offer(candidate)?;
++        let slot = catalogue_slot(candidate.artifact_key, &candidate.locked_revision, &candidate.signing_key)?;
++        let encoded = serde_json::to_vec(candidate)?;
++        loop {
++            let mut tx = self.tree.begin_with_mode(Mode::ReadWrite)?;
++            let old = tx.get_for_update(&slot)?;
++            if old.as_deref() != Some(encoded.as_slice()) {
++                tx.set(&slot, &encoded)?;
++            }
++            tx.set_durability(Durability::Immediate);
++            match tx.commit().await {
++                Ok(()) => {
++                    // A no-op transaction may observe an earlier caller;
++                    // the returned result is still a durable acknowledgement.
++                    self.tree.flush_wal(true)?;
++                    return Ok(());
++                }
++                Err(surrealkv::Error::TransactionWriteConflict) => continue,
++                Err(error) => return Err(error.into()),
++            }
++        }
++    }
++
++    /// Retrieve only the exact dependency revision and named signer slot.
++    /// No other cached revision, signer or variant is eligible as fallback.
++    #[doc(hidden)]
++    pub fn artifact_candidate(
++        &self, artifact: NodeId, revision: &str, signer: &str,
++    ) -> Result<Option<ArtifactCatalogueOffer>> {
++        let slot = catalogue_slot(artifact, revision, signer)?;
++        let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
++        let Some(bytes) = tx.get(&slot)? else { return Ok(None); };
++        let offer: ArtifactCatalogueOffer = serde_json::from_slice(&bytes)?;
++        check_offer(&offer)?;
++        if offer.artifact_key != artifact || offer.locked_revision != revision || offer.signing_key != signer
++            || serde_json::to_vec(&offer)? != bytes
++        {
++            return Err("artifact catalogue candidate differs from its canonical slot".into());
++        }
++        Ok(Some(offer))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::os::unix::fs::DirBuilderExt;
++
++    #[tokio::test]
++    async fn artifact_offer_survives_restart_only_in_its_exact_slot() {
++        let scratch = std::env::temp_dir().join(format!("wosy-artifact-catalogue-{}", std::process::id()));
++        std::fs::DirBuilder::new().mode(0o700).create(&scratch).unwrap();
++        struct Clean(std::path::PathBuf);
++        impl Drop for Clean {
++            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
++        }
++        let _clean = Clean(scratch.clone());
++        let offer = ArtifactCatalogueOffer {
++            artifact_key: NodeId([7; 32]), locked_revision: "selected-lock".into(),
++            signing_key: "release".into(), canonical_manifest: b"opaque signed candidate".to_vec(),
++            signature: vec![11; 64], binary_digest: NodeId([13; 32]), binary_length: 17,
++        };
++        let before = SourceStore::open(&scratch, 1 << 20).unwrap();
++        before.remember_artifact_candidate(&offer).await.unwrap();
++        before.remember_artifact_candidate(&offer).await.unwrap();
++        before.close().await.unwrap();
++        let reopened = SourceStore::open(&scratch, 1 << 20).unwrap();
++        assert_eq!(reopened.artifact_candidate(offer.artifact_key, "selected-lock", "release").unwrap(), Some(offer.clone()));
++        for (key, revision, signer) in [(offer.artifact_key, "other-lock", "release"),
++            (offer.artifact_key, "selected-lock", "other-signer"),
++            (NodeId([17; 32]), "selected-lock", "release")]
++        {
++            assert!(reopened.artifact_candidate(key, revision, signer).unwrap().is_none());
++        }
++        let malformed = ArtifactCatalogueOffer { signature: vec![1; 63], ..offer };
++        assert!(reopened.remember_artifact_candidate(&malformed).await.is_err());
++        reopened.close().await.unwrap();
++    }
++}
 diff --git a/crates/wosy-daemon/src/authored_file_cache.rs b/crates/wosy-daemon/src/authored_file_cache.rs
 new file mode 100644
 index 0000000..89936a9
@@ -13530,10 +13647,18 @@ index dc22c3a..f3664c5 100644
                          }},
                      Ok(Completed::OrdinaryLlvm(..)) => Reply::Refused { reason: Refusal::OrdinaryLlvmUnavailable },
 diff --git a/crates/wosy-daemon/src/lib.rs b/crates/wosy-daemon/src/lib.rs
-index 3398902..7ca5b16 100644
+index 3398902..3fddfe2 100644
 --- a/crates/wosy-daemon/src/lib.rs
 +++ b/crates/wosy-daemon/src/lib.rs
-@@ -60,6 +60,7 @@ mod native_diagnostics;
+@@ -14,6 +14,7 @@ use wosy_syntax::{
+     TypedComment,
+ };
+
++mod artifact_catalogue;
+ mod semantic_pins;
+ pub use semantic_pins::{SemanticPinIntent, SemanticPinKey, SemanticPinReflection};
+ mod semantic_snapshot;
+@@ -60,6 +61,7 @@ mod native_diagnostics;
  #[cfg(all(target_os = "linux", feature = "native-diagnostics"))]
  pub use native_diagnostics::{NativeKnownDiagnostics, NativeKnownExecutableInputs};
  mod grammar_receipts;
@@ -13541,7 +13666,7 @@ index 3398902..7ca5b16 100644
  mod installed_git_scope;
  mod derivation_image;
  mod diagnostic_jobs;
-@@ -79,6 +80,7 @@ pub use main_flow_input::{MainFlowAuthoredEdge, MainFlowAuthoredModule, MainFlow
+@@ -79,6 +81,7 @@ pub use main_flow_input::{MainFlowAuthoredEdge, MainFlowAuthoredModule, MainFlow
  mod rooted_llvm;
  mod retention_plan;
  mod rooted_llvm_receipts;
@@ -13549,7 +13674,7 @@ index 3398902..7ca5b16 100644
  mod saved_diagnostics;
  pub use saved_diagnostics::{SavedBuildDiagnostic, SavedBuildDiagnosticView, SavedBuildPhase};
  mod source_impact;
-@@ -111,7 +113,7 @@ pub use rooted_comptime::{
+@@ -111,7 +114,7 @@ pub use rooted_comptime::{
      RootedForwardedPairStartupComptimePlan, RootedForwardedPairStartupComptimeProjection,
      RootedPairCallGraphComptimePlan, RootedPairCallGraphComptimeProjection, RootedStartupComptimeEvaluator,
  };
@@ -13558,7 +13683,7 @@ index 3398902..7ca5b16 100644
  pub use retention_plan::{SourceCasInventory, SourceRetentionInventory, SourceRetentionPlan};
  pub use source_impact::{SourceFileChange, SourceImpact, SourceImpactLimits};
  pub use source_proposal::{
-@@ -235,7 +237,7 @@ impl SourceStore {
+@@ -235,7 +238,7 @@ impl SourceStore {
                      }
                  }
              };
@@ -13567,7 +13692,7 @@ index 3398902..7ca5b16 100644
                  added.and_then(|delta| delta.nodes.get(&id))
                      .or_else(|| base.and_then(|delta| delta.nodes.get(&id))).map(Vec::as_slice)
              })?;
-@@ -319,9 +321,9 @@ fn source_top(tx: &Transaction, root: NodeId) -> Result<Option<Node>> {
+@@ -319,9 +322,9 @@ fn source_top(tx: &Transaction, root: NodeId) -> Result<Option<Node>> {
  }
 
  fn intern_closure<'a>(
@@ -13579,7 +13704,7 @@ index 3398902..7ca5b16 100644
      let mut visited = HashMap::new();
      let mut inserted = 0;
      while let Some((id, expected)) = work.pop() {
-@@ -404,6 +406,12 @@ fn validate_shape(node: &Node) -> Result<()> {
+@@ -404,6 +407,12 @@ fn validate_shape(node: &Node) -> Result<()> {
          SemanticComptime | SemanticBuild | SemanticCheck => count == 1,
          SemanticCheckPartial => count == 3,
          SemanticCheckModulePartial => count == 2,
@@ -13592,7 +13717,7 @@ index 3398902..7ca5b16 100644
          SemanticCheckQuery => node.data.len() >= 65,
          SemanticCheckQueryWithFact => node.data.len() >= 65 && count != 0,
          SemanticCheckScalarFact => wosy_protocol::canonical_check_value::ScalarFact::decode(node).is_some(),
-@@ -442,6 +450,9 @@ enum Edge {
+@@ -442,6 +451,9 @@ enum Edge {
      SemanticSource,
      SemanticCheckDependency,
      SemanticCheckProducedValue,
@@ -13602,7 +13727,7 @@ index 3398902..7ca5b16 100644
  }
 
  fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
-@@ -502,11 +513,18 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -502,11 +514,18 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
          },
          SemanticComptime | SemanticBuild | SemanticCheck =>
              (Edge::SemanticSource, Exact(SourcePreparation)),
@@ -13622,7 +13747,7 @@ index 3398902..7ca5b16 100644
      }
  }
 
-@@ -939,6 +957,7 @@ struct ConfiguredSourceView {
+@@ -939,6 +958,7 @@ struct ConfiguredSourceView {
  }
 
  pub struct AuthoredFile {
@@ -13630,7 +13755,7 @@ index 3398902..7ca5b16 100644
      pub cst: CanonicalCstRoot,
      pub comments: Vec<TypedComment>,
  }
-@@ -1070,6 +1089,7 @@ impl SourceView {
+@@ -1070,6 +1090,7 @@ impl SourceView {
      pub fn authored(&self, key: &FileKey) -> Result<AuthoredFile> {
          let file = self.files.get(key).ok_or("file outside selected source root")?;
          Ok(AuthoredFile {
@@ -13638,7 +13763,7 @@ index 3398902..7ca5b16 100644
              cst: CanonicalCstRoot::new(file_source(file)?, read_cst(&self.tx, file.authored)?),
              comments: read_comments(&self.tx, file.annotation)?,
          })
-@@ -1080,5 +1100,7 @@ mod main_flow_check_wire;
+@@ -1080,5 +1101,7 @@ mod main_flow_check_wire;
  pub use main_flow_check_wire::ActivatedMainFlow;
 
 
