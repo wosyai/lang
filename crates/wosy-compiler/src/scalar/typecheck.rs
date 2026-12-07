@@ -4559,6 +4559,16 @@ fn check_expression_type_in_module_expected(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
+    if let ScalarExpression::Match { scrutinee, arms, span, .. } = expression {
+        let ty = expression_type_in_module(scrutinee, scope, visible_names, folded_names,
+            module, modules, diagnostics, unsafe_context, overloads, inference);
+        return check_match_arms(ty, module.enums.iter().chain(modules.iter().flat_map(|entry| entry.enums)),
+            arms, *span, scope, visible_names, diagnostics,
+            |message, span| module_diagnostic(module, "B0003", message, span),
+            |block, scope, names, diagnostics| block_type_in_module_expected(block, expected, scope, names, folded_names,
+                module, modules, diagnostics, unsafe_context, overloads, inference));
+    }
+
     if expected.is_some_and(is_error_type) {
         return ScalarType::Error;
     }
@@ -9255,6 +9265,15 @@ fn check_expression_type_expected(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
+    if let ScalarExpression::Match { scrutinee, arms, span, .. } = expression {
+        let ty = expression_type(scrutinee, scope, visible_names, folded_names,
+            program, diagnostics, unsafe_context, overloads, inference);
+        return check_match_arms(ty, program.enums.iter(), arms, *span, scope, visible_names, diagnostics,
+            |message, span| diagnostic(program, "B0003", message, span),
+            |block, scope, names, diagnostics| block_type_expected(block, expected, scope, names, folded_names,
+                program, diagnostics, unsafe_context, overloads, inference));
+    }
+
     if is_error_type(expected) {
         return ScalarType::Error;
     }
