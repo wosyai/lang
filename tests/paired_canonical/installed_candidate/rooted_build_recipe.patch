@@ -621,10 +621,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..a1a646e
+index 0000000..a294a92
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,648 @@
+@@ -0,0 +1,668 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -893,10 +893,10 @@ index 0000000..a1a646e
 +    pub bytes: &'a [u8],
 +}
 +
-+/// Authenticate every requested member before making any of the metadata
-+/// visible. An earlier accepted CAS object may remain recomputable and
-+/// unindexed if a later member fails. A restart sees no partial roster
-+/// publication, and warming still reauthenticates the retained objects.
++/// Verify the complete requested roster while its payloads are still in
++/// memory. A bad sibling leaves both the metadata and blob store unchanged.
++/// If durable installation is interrupted, already verified bytes may
++/// remain unindexed but the roster remains unacknowledged.
 +pub(super) async fn record_catalogue_roster(
 +    project: &Path, inputs: &[IncomingDependencyArtifact<'_>],
 +    cas: &super::objects::ArtifactObjects, store: &wosy_daemon::SourceStore,
@@ -909,13 +909,31 @@ index 0000000..a1a646e
 +            authorities.insert(dependency, authority);
 +        }
 +    }
-+    let mut selected = Vec::new();
++    let mut verified = Vec::with_capacity(inputs.len());
++    let mut slots = BTreeMap::new();
 +    for input in inputs {
 +        let Some(authority) = authorities.get(input.variant.dependency) else { return Ok(None); };
-+        let Some(artifact) = select_offer_under_authority(
-+            authority, input.variant.roots, input.variant.codegen, input.offer, input.bytes, cas,
++        let Some((candidate, digest)) = bind_offer(authority, input.variant.roots, input.variant.codegen, input.offer)?
++        else { return Ok(None); };
++        let slot = (input.offer.artifact_key.0, input.offer.locked_revision.as_str(), input.offer.signing_key.as_str());
++        if slots.insert(slot, input.offer).is_some_and(|previous| previous != input.offer) {
++            return Ok(None);
++        }
++        let Some(provenance) = authenticate_provenance(
++            authority, candidate, input.variant.roots, input.variant.codegen, &digest,
++            &super::openssl::OpenSsl3Ed25519,
 +        )? else { return Ok(None); };
-+        selected.push(artifact);
++        if u64::try_from(input.bytes.len())? != input.offer.binary_length
++            || blake3::hash(input.bytes) != provenance.content
++        {
++            return Ok(None);
++        }
++        verified.push((input, provenance.content));
++    }
++    let mut selected = Vec::with_capacity(verified.len());
++    for (input, digest) in verified {
++        let object = cas.admit(input.bytes, digest, input.offer.binary_length)?;
++        selected.push(seal_selected_object(input.variant.roots, input.variant.codegen, digest, object)?);
 +    }
 +    if !selected.is_empty() {
 +        cas.sync_directory()?;
@@ -1218,7 +1236,9 @@ index 0000000..a1a646e
 +        ];
 +        let refused = runtime.block_on(record_catalogue_roster(
 +            &consumer, &roster_input(b"wrong payload"), &cas, &graph));
-+        assert!(!matches!(refused, Ok(Some(_))), "an invalid sibling may not publish a partial roster");
++        assert!(matches!(refused, Ok(None)), "an invalid sibling is an ineligible roster");
++        assert!(cas.retain(digest, binary.len() as u64).unwrap().is_none(),
++            "an invalid sibling must not persist even the otherwise eligible new payload");
 +        assert!(graph.artifact_candidate(offer.artifact_key, &offer.locked_revision, &offer.signing_key).unwrap().is_none());
 +        assert!(graph.artifact_candidate(other_offer.artifact_key, &other_offer.locked_revision, &other_offer.signing_key).unwrap().is_none());
 +        assert_eq!(runtime.block_on(record_catalogue_roster(
