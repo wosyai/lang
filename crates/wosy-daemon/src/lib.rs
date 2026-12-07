@@ -1058,8 +1058,6 @@ impl SourceView {
 mod main_flow_check_wire;
 pub use main_flow_check_wire::ActivatedMainFlow;
 
-mod canonical_check_continuation;
-pub use canonical_check_continuation::CanonicalCheckSlot;
 
 mod canonical_check_queries;
 pub use canonical_check_queries::{CanonicalCheckQuery, CanonicalCheckQueryResult};

@@ -5,6 +5,9 @@ use std::process::ExitCode;
 mod canonical_check_owner;
 
 #[cfg(target_os = "linux")]
+mod canonical_check_queries;
+
+#[cfg(target_os = "linux")]
 mod linux {
     use serde::Deserialize;
     use std::{fs::File, io::{self, Read}, os::unix::{fs::MetadataExt, net::UnixStream},
@@ -47,7 +50,7 @@ mod linux {
         std::io::BufRead::read_until(&mut (&mut reader).take(32769),b'\n',&mut bytes)?;
         if bytes.len() > 32768 { return Err("oversized Check owner request".into()); }
         let request: Request = serde_json::from_slice(&bytes)?;
-        if request.version != 2 || !request.root.is_absolute()
+        if request.version != 3 || !request.root.is_absolute()
             || request.root.canonicalize()? != request.root {
             return Err("invalid installed Check owner request".into());
         }

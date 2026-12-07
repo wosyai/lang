@@ -59,11 +59,11 @@
      let provider_blake3 = blake3::Hasher::new().update_reader(&mut running)
          .map_err(|_| error("cannot hash the running Check image"))?.finalize().to_hex().to_string();
 -    let mut payload = serde_json::to_vec(&SelectedCheck { version: 1, root: &root, target, profile, provider_blake3 })
-+    let mut payload = serde_json::to_vec(&SelectedCheck { version: 2, root: &root, target, profile, provider_blake3 })
++    let mut payload = serde_json::to_vec(&SelectedCheck { version: 3, root: &root, target, profile, provider_blake3 })
          .map_err(|e| error(&e.to_string()))?;
      payload.push(b'\n');
      let (mut channel, peer) = UnixStream::pair().map_err(|e| error(&e.to_string()))?;
-@@ -66,13 +66,68 @@
+@@ -66,13 +66,139 @@
          .arg("main-flow-owner").env_clear().stdin(Stdio::from(OwnedFd::from(peer)))
          .stdout(Stdio::inherit()).stderr(Stdio::inherit())
          .spawn().map_err(|e| error(&e.to_string()))?;
@@ -86,7 +86,7 @@
 -        .ok_or_else(|| error("companion terminated without an exit status"))
 +    if !status.success(){return Err(error("companion did not finish the canonical exchange"));}
 +    handshake
- }
++}
 +
 +
 +#[cfg(target_os="linux")]
@@ -125,16 +125,87 @@
 +    send(channel,&Selection{target:&name,profile,layout:artifact.target_layout()?,categories:&project.comment_categories,
 +        opaque_artifact:config.builders.contains_key(&artifact.builder),exports:&artifact.exports,
 +        manifest_digest:*blake3::hash(manifest.raw().as_bytes()).as_bytes(),graph:&prepared.graph,texts})?;
-+    #[derive(serde::Deserialize)]struct Offer{key:[u8;32],previous:Option<Vec<u8>>}
-+    let offer:Offer=read(&mut inbox)?;
-+    let result=prepared.check.and_then(|p|p.run_main_flow_with_startup_checkpoint(offer.key,offer.previous.as_deref()));
-+    let (outcome,checkpoint,consumed)=match result{Ok((report,next,hit))=>(Ok(report),next,hit),Err(err)=>(Err(err),None,false)};
-+    #[derive(serde::Serialize)]struct Receipt{key:[u8;32],consumed:bool,checkpoint:Option<Vec<u8>>}
-+    send(channel,&Receipt{key:offer.key,consumed,checkpoint})?;
-+    if read::<String>(&mut inbox)?!="committed"{return Err("Check state was not committed".into())}
++    if read::<String>(&mut inbox)? != "selected" {
++        return Err("Check owner rejected the selected configuration".into());
++    }
++    use std::{cell::RefCell, io::BufReader, os::unix::net::UnixStream, rc::Rc};
++    type Wire = (UnixStream, BufReader<UnixStream>);
++    struct Queries {
++        wire: RefCell<Wire>,
++        first_error: RefCell<Option<String>>,
++    }
++    #[derive(serde::Serialize)]
++    struct Query<'a> { id: [u8; 32], dependencies: &'a [[u8; 32]] }
++    #[derive(serde::Serialize)]
++    #[serde(tag = "op", rename_all = "snake_case")]
++    enum Request<'a> {
++        Load { query: Query<'a> },
++        Restore { query: Query<'a> },
++        Save { query: Query<'a>, proof: &'a [u8] },
++        Done,
++    }
++    #[derive(serde::Deserialize)]
++    #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
++    enum Reply {
++        Loaded { proof: Option<Vec<u8>> },
++        Recorded,
++        Committed,
++    }
++
++    impl Queries {
++        fn exchange(&self, request: Request<'_>) -> Result<Reply, String> {
++            if let Some(error) = self.first_error.borrow().as_ref() {
++                return Err(error.clone());
++            }
++            let (w, r) = &mut *self.wire.borrow_mut();
++            let reply = send(w, &request).and_then(|()| read(r));
++            if let Err(error) = &reply {
++                self.first_error.replace(Some(error.clone()));
++            }
++            reply
++        }
++
++        fn expect_recorded(&self, request: Request<'_>) {
++            if let Ok(reply) = self.exchange(request) {
++                if !matches!(reply, Reply::Recorded) {
++                    self.first_error.replace(Some("invalid Check query acknowledgement".into()));
++                }
++            }
++        }
++    }
++    impl wosy_compiler::ScalarCheckQueryStore for Queries {
++        fn load(&self, id: [u8; 32], dependencies: &[[u8; 32]]) -> Option<Vec<u8>> {
++            match self.exchange(Request::Load { query: Query { id, dependencies } }) {
++                Ok(Reply::Loaded { proof }) => proof,
++                Ok(_) => {
++                    self.first_error.replace(Some("invalid Check query response".into()));
++                    None
++                }
++                Err(_) => None,
++            }
++        }
++
++        fn save(&self, id: [u8; 32], dependencies: &[[u8; 32]], proof: &[u8]) {
++            self.expect_recorded(Request::Save { query: Query { id, dependencies }, proof });
++        }
++
++        fn restored(&self, id: [u8; 32], dependencies: &[[u8; 32]]) {
++            self.expect_recorded(Request::Restore { query: Query { id, dependencies } });
++        }
++
++        fn evaluated(&self, _id: [u8; 32], _dependencies: &[[u8; 32]]) {}
++    }
++    let queries = Rc::new(Queries {
++        wire: RefCell::new((channel.try_clone().map_err(|e| e.to_string())?, inbox)),
++        first_error: RefCell::new(None),
++    });
++    let outcome = prepared.check.and_then(|check| check.run_main_flow_with_queries(queries.clone()).0);
++    if !matches!(queries.exchange(Request::Done)?, Reply::Committed) {
++        return Err("Check query exchange was not completed".into());
++    }
 +    let receipt=cfg::ConfiguredCheckReceipt{root:prepared.root,outcome,texts:prepared.texts};
 +    let stderr=crate::StandardStream::stderr(crate::ColorChoice::Auto);
 +    let status=crate::publish_configured_check_receipts_with_limit(&[receipt],scope,false,&mut std::io::stdout().lock(),&mut stderr.lock(),None);
 +    send(channel,&if status.is_ok() {"published"} else {"publication_failed"})?;
 +    status
-+}
+ }

@@ -30,8 +30,8 @@ slot=(); [[ -z ${WOSY_BUILD_SLOT:-} ]] || slot=("$WOSY_BUILD_SLOT")
   ln "$CARGO_TARGET_DIR/debug/wosy" "$stage/incumbent"
   export GIT_CEILING_DIRECTORIES="$stage"
   before=$(git hash-object crates/wosy-cli/src/installed_main_flow.rs)
-  git apply --check "$scripts/dev3-installed-v2.patch"
-  git apply "$scripts/dev3-installed-v2.patch"
+  git apply --check "$scripts/dev3-installed-v3.patch"
+  git apply "$scripts/dev3-installed-v3.patch"
   test "$before" != "$(git hash-object crates/wosy-cli/src/installed_main_flow.rs)"
   digest=$("${WOSY_B3SUM:-b3sum}" "$stage/libexec/wosy-main-flow-owner")
   export WOSY_INSTALLED_MAIN_FLOW_OWNER_BLAKE3=${digest%% *}

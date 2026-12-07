@@ -153,58 +153,69 @@ proof unchanged for same(entry) -> (out) ensures (out == core.old(entry)) {}
 
 
 def proof_reuse(binary, incumbent):
-    """Observe the canonical evaluator's receipt after durable owner commit."""
-    source = """%%start
-i16(i16) same = fn(v) { v };
-i16 result = same(7);
-proof unchanged for same(entry) -> (out) ensures (out == core.old(entry)) {}
+    """Witness actual Dev3 evaluation/restoration in independent processes."""
+    main = """%%start
+a = namespace app "a.w";
+b = namespace app "b.w";
+c = namespace app "c.w";
+i32 d = a.value + 9;
+core.require(d == 21 && b.value == 6 && c.value == 13, {
+    .stdout = "changed"; .stderr = ""; .code = 19; .files = [];
+});
 %%end
 """
-    for profile, transitive in product(("dev", "wasm"), (False, True)):
-        with tempfile.TemporaryDirectory(prefix="wosy-installed-reuse-") as tmp:
+    old_a = "%%start\ni32 value = 5 + 7;\n%%end\n"
+    new_a = old_a.replace("5 + 7", "155 + 7")
+    source_b = "%%start\ni32 value = 2 + 4;\n%%end\n"
+    source_c = "%%start\ni32 value = 6 + 7;\n%%end\n"
+    for profile in ("dev", "wasm"):
+        with tempfile.TemporaryDirectory(prefix="wosy-installed-query-") as tmp:
             tmp = Path(tmp)
             warm, cold = tmp / "warm", tmp / "cold"
-            leaf = fixture(warm, "true", single=not transitive, transitive=transitive)
-            cold_leaf = fixture(cold, "true", single=not transitive, transitive=transitive)
-            if transitive:
-                # Import the producer without inventing a second startup call.
-                for folder in (warm, cold):
-                    (folder / "main.w").write_text(MAIN.replace("library.w", "middle.w"))
-                    (folder / "middle.w").write_text(MAIN)
-            leaf.write_text(source)
-            cold_leaf.write_text(source)
+            for project, a in ((warm, old_a), (cold, new_a)):
+                fixture(project, "true", single=True).write_text(main)
+                for name, source in (("a", a), ("b", source_b), ("c", source_c)):
+                    (project / f"{name}.w").write_text(source)
             trace = tmp / "receipt.jsonl"
 
-            def run(project, expected):
+            def run(project):
                 command = [binary, "check", "app", "--profile", profile,
                            "--main-flow-only", "--all-errors"]
                 result = subprocess.run(command, cwd=project, capture_output=True, timeout=30,
                                         env=dict(os.environ, WOSY_TEST_RECEIPT_PATH=str(trace)))
-                lines = trace.read_text().splitlines()
-                assert len(lines) == 1, lines
+                reply = (result.returncode, result.stdout, result.stderr)
+                assert trace.exists(), (profile, reply, "no typed query work was observed")
+                events = [json.loads(row) for row in trace.read_text().splitlines()]
                 trace.unlink()
-                pid, offered, consumed, produced = json.loads(lines[0])
-                assert (offered, consumed, produced) == expected, (profile, transitive, lines)
-                return pid, (result.returncode, result.stdout, result.stderr)
+                assert len(events) == 4, (profile, reply, events)
+                assert len(set(row[0] for row in events)) == 1
+                pid = events[0][0]
+                return pid, [(op, bytes(key).hex(), [bytes(dep).hex() for dep in deps])
+                             for _, op, key, deps in events], reply
 
-            first_pid, first = run(warm, (False, False, True))
-            second_pid, second = run(warm, (True, True, False))
-            assert first_pid != second_pid
-            assert first == second == check(incumbent, cold, profile) == (0, b"", b"")
-            changed = source.replace("out ==", "out !=")
-            leaf.write_text(changed)
-            cold_leaf.write_text(changed)
-            oracle = check(incumbent, cold, profile)
-            assert oracle[0] == 1 and b"proof obligation failed" in oracle[2], (profile, transitive, oracle)
-            changed_pid, result = run(warm, (False, False, True))
-            resumed_pid, resumed = run(warm, (True, True, False))
-            _, independently_cold = run(cold, (False, False, True))
-            assert changed_pid != resumed_pid
-            assert result == resumed == independently_cold == oracle
-            leaf.write_text(source)
-            _, reverted = run(warm, (False, False, True))
-            assert reverted == first
-            print(f"{profile}: {'transitive leaf' if transitive else 'root'} named proof valid and refuted reused across PIDs; edit invalidated; cold diagnostics identical")
+            first_pid, first, initial = run(warm)
+            assert initial == check(incumbent, warm, profile) == (0, b"", b""), (profile, initial, first)
+            assert [op for op, _, _ in first] == ["evaluated"] * 4, first
+            dependencies = [deps for _, _, deps in first]
+            assert dependencies == [[], [], [], [first[0][1]]], first
+
+            warm_pid, restarts, same = run(warm)
+            assert same == initial and warm_pid != first_pid
+            assert restarts == [("restored", key, deps) for _, key, deps in first], restarts
+
+            (warm / "a.w").write_text(new_a)
+            changed_pid, changed, updated = run(warm)
+            assert changed_pid != warm_pid
+            assert updated == check(incumbent, cold, profile) == (19, b"changed", b""), (profile, updated, changed)
+            assert [op for op, _, _ in changed] == ["evaluated", "restored", "restored", "evaluated"], changed
+            assert changed[1:3] == restarts[1:3], changed
+            assert changed[0][1] != first[0][1] and changed[3][1] != first[3][1]
+            assert changed[3][2] == [changed[0][1]], changed
+
+            _, without_cache, independently_cold = run(cold)
+            assert [op for op, _, _ in without_cache] == ["evaluated"] * 4, without_cache
+            assert updated == independently_cold
+            print(f"{profile}: typed queries A/D re-evaluated, B/C restored, diagnostics match wholly cold Check")
 
 
 def malformed_parity(binary,incumbent):
