@@ -939,6 +939,25 @@ if __name__ == "__main__":
             };
         """),
     ])
+    formal_release_calls = """
+        Cell guarded =? { .value = 7; };
+        if (&guarded == null) { 0 } else { dispose(guarded) }
+    """
+    cases.extend([
+        ("reading a field of a formally retired owner is invalid", formal_release_calls, None, """
+            u8(Cell) dispose = fn(item) {
+                core.free(&item);
+                item.value
+            };
+        """, "read or move of unavailable place"),
+        ("formal owner retirement cannot invalidate a live reader", formal_release_calls, None, """
+            u8(Cell) dispose = fn(item) {
+                *u8 reader = &item.value;
+                core.free(&item);
+                *reader
+            };
+        """),
+    ])
     update_owned_cell = """
         Cell(Cell) update_owned_cell = fn(item) {
             item.value = item.value + 6;

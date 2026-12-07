@@ -140,6 +140,7 @@ pub(super) struct AggregateEmitter<'ctx, 'plan> {
     // SSA join values indexed by the function-local, shared guard plan.
     receipt_guards: BTreeMap<usize, inkwell::values::IntValue<'ctx>>,
     inputs: BTreeMap<usize, PointerValue<'ctx>>,
+    pending_nominal_releases: BTreeMap<usize, BTreeSet<(u32, u32)>>,
 }
 
 fn literal_array_write(
@@ -263,6 +264,10 @@ impl<'ctx, 'plan> AggregateEmitter<'ctx, 'plan> {
             definition.get_nth_param(index).map(|value| value.into_pointer_value())
                 .ok_or_else(|| "missing ordered owning return destination".to_owned())
         }).collect::<Result<Vec<_>, _>>()?;
+        let mut pending_nominal_releases = BTreeMap::<_, BTreeSet<_>>::new();
+        for (&site, &(slot, _)) in &plan.nominal_formal_releases {
+            pending_nominal_releases.entry(slot).or_default().insert(site);
+        }
         Ok(Some(Self {
             plan,
             fallible_relay_next: 0,
@@ -270,6 +275,7 @@ impl<'ctx, 'plan> AggregateEmitter<'ctx, 'plan> {
             borrowed_extent: None,
             private_runtime_access_pair: None,
             inputs,
+            pending_nominal_releases,
             destination,
             ordinary_destination,
             local_choice_destination: None,
@@ -3048,6 +3054,10 @@ pub(super) fn retire_nominal_formal<'ctx>(
         else { return Err("nominal formal release lost its checked address".into()); };
     let [candidate] = candidates else { return Err("nominal formal release lost its exact origin".into()); };
     let base = *aggregate.inputs.get(&slot).ok_or("nominal formal backing already retired")?;
+    let occurrence = (span.start, span.end);
+    if !aggregate.pending_nominal_releases.get(&slot).is_some_and(|sites| sites.contains(&occurrence)) {
+        return Err("nominal formal release occurrence emitted more than once".into());
+    }
     if candidate.place.binding.declaration_span != formal
         || !candidate.place.projections.is_empty()
         || state.body_call_nodes.and_then(|nodes| nodes.lexical_place_declaration(place)) != Some(formal)
@@ -3057,12 +3067,19 @@ pub(super) fn retire_nominal_formal<'ctx>(
     if !matches!(state.storage.get(name), Some((pointer, ScalarType::Struct(_))) if *pointer == base) {
         return Err("nominal formal release storage differs from the sealed backing".into());
     }
-    // Proven sibling release sites share the incoming LLVM parameter,
-    // not runtime state. The ownership planner excludes this slot from
-    // automatic retirement and proves no path can reach two sites.
+    // Proven sibling release sites share one incoming pointer. Keep its
+    // SSA value until every authored alternative has been emitted; each
+    // runtime path reaches exactly one alternative by the closed proof.
     declare_core_runtime(context, state.module);
     let free = state.module.get_function(CORE_FREE_SYMBOL).ok_or("missing nominal formal release runtime")?;
     state.builder.build_call(free, &[base.into()], "guarded_nominal_formal_release").map_err(builder_error)?;
+    let aggregate = state.aggregate.as_mut().expect("prepared nominal formal release");
+    let sites = aggregate.pending_nominal_releases.get_mut(&slot).expect("checked release slot");
+    assert!(sites.remove(&occurrence));
+    if sites.is_empty() {
+        aggregate.pending_nominal_releases.remove(&slot);
+        aggregate.inputs.remove(&slot);
+    }
     Ok(true)
 }
 
@@ -3596,6 +3613,9 @@ pub(super) fn finish_return<'ctx>(
         || aggregate.local_choice_visited != 0 || aggregate.local_choice_destination.is_some()
     {
         return Err("local conditional owner was not committed to lexical storage".into());
+    }
+    if !aggregate.pending_nominal_releases.is_empty() {
+        return Err("not all proved nominal formal release sites were emitted".into());
     }
     if !aggregate.receipts.is_empty() || !aggregate.multi_allocations.is_empty() || aggregate.receipt_guards.len() != aggregate.plan.conditional_guard_count || !aggregate.inputs.is_empty() {
         return Err("unreleased closed aggregate receipt".into());
