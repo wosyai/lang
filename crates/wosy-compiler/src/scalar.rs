@@ -3031,7 +3031,8 @@ fn typecheck_scalar_project_with_occurrences(
                 ScalarItem::Namespace(_) | ScalarItem::Extern(_) => {}
                 ScalarItem::Binding(binding) => {
                     if binding.is_allocation {
-                        typing.validate_array_construction(binding, &mut diagnostics);
+                        TailConditionalTyping::Module { module, modules: &modules }
+                            .validate_array_construction(binding, &mut diagnostics);
                         for receiver in &binding.receivers {
                             let Some(length) = &receiver.allocation_length else {
                                 continue;
