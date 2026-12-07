@@ -3067,6 +3067,24 @@ unit(u64, u8) prepare_read = fn(count, value) {
 };
 prepare_read(2, 7);
 prepare_read(2, 11);
+unit(*u8, *u8, bool) retire_with_samples = fn(left, right, first) {
+    u8 sample = *left;
+    if (first) {
+        u8 branch_sample = *right;
+        if (sample == branch_sample) { core.free(right); } else { core.free(left); };
+    } else {
+        if (sample == 7) { core.free(left); } else { core.free(right); };
+    };
+};
+unit(u64, u8, bool) prepare_samples = fn(count, value, first) {
+    u8[count] values;
+    values[0] = value;
+    *u8 view = &values[0];
+    retire_with_samples(view, view, first);
+};
+prepare_samples(2, 7, true);
+prepare_samples(2, 7, false);
+prepare_samples(2, 11, false);
 %%end"#;
     for (target, target_layout) in [
         ("native64", ScalarTargetLayout::NATIVE64),

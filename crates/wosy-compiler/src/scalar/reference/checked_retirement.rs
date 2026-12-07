@@ -584,8 +584,27 @@ fn direct_exclusive_release_pair(
     body: &FunctionCallSites,
     release_sites: &HashMap<OccurrenceOrdinal, usize>,
 ) -> Option<(usize, usize)> {
-    fn only_evaluation(block: &BlockRegion) -> Option<OccurrenceOrdinal> {
-        let [item] = block.items.as_slice() else { return None; };
+    fn terminal_evaluation(body: &FunctionCallSites, block: &BlockRegion) -> Option<OccurrenceOrdinal> {
+        let (item, prefix) = block.items.split_last()?;
+        // A typed scalar declaration can materialize a pre-release read without
+        // changing custody. Call coverage and the formal-use proof still inspect
+        // its initializer. Do not admit allocations, assignments or early exits.
+        for item in prefix {
+            let BlockItemKind::Binding(binding) = &item.kind else { return None; };
+            let [receiver] = binding.receivers() else { return None; };
+            let BindingInitialization::Outputs(outputs) = &binding.initialization
+                else { return None; };
+            let OccurrenceNode::Place(place) = *body.structure.edges.get(&(
+                OccurrenceParent::Expression(outputs.primary), OccurrenceEdge::ExpressionPlace,
+            ))? else { return None; };
+            if !outputs.secondary.is_empty()
+                || !aggregate::ordinary_value(&receiver.ty)
+                || body.structure.checked_types.expressions.get(&outputs.primary) != Some(&receiver.ty)
+                || body.structure.checked_types.places.get(&place) != Some(&receiver.ty)
+            {
+                return None;
+            }
+        }
         match item.kind {
             BlockItemKind::Evaluation { expression } => Some(expression),
             _ => None,
@@ -596,7 +615,7 @@ fn direct_exclusive_release_pair(
     }
 
     let structure = &body.structure;
-    let mut pending = vec![only_evaluation(structure.blocks.get(structure.root.0)?)?];
+    let mut pending = vec![terminal_evaluation(body, structure.blocks.get(structure.root.0)?)?];
     let mut seen = HashSet::new();
     let mut actuals: BTreeMap<usize, BTreeSet<OccurrenceOrdinal>> = BTreeMap::new();
     let mut proved_releases = 0;
@@ -614,7 +633,7 @@ fn direct_exclusive_release_pair(
             let OccurrenceNode::Block(branch) = *structure.edges.get(&(
                 OccurrenceParent::Expression(site), edge,
             ))? else { return None; };
-            pending.push(only_evaluation(structure.blocks.get(branch.0)?)?);
+            pending.push(terminal_evaluation(body, structure.blocks.get(branch.0)?)?);
         }
     }
     if proved_releases != release_sites.len() || actuals.len() != 2 { return None; }
