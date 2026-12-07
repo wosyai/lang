@@ -312,7 +312,9 @@ def ordinary_command(tool, arguments):
     command = [tool, *arguments]
     slot = os.environ.get("WOSY_BUILD_SLOT")
     if slot and arguments[0] == "build":
-        command.insert(0, slot)
+        # The Build budget starts after the queue admits it. A link in
+        # another front must not spend this project's compiler timeout.
+        return [slot, "timeout", "--kill-after=5s", "90s", *command]
     return command
 
 
@@ -331,7 +333,7 @@ def run_ordinary(tool, arguments, *, cwd, env=None):
     cutoff = time.monotonic() + 180
     warned = False
     while True:
-        result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, timeout=240)
+        result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, timeout=900)
         if result.returncode != 73 or result.stdout or not result.stderr.startswith(capacity):
             return result
         suffix = result.stderr[len(capacity):]
