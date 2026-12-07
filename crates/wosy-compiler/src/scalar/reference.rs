@@ -9630,10 +9630,12 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         }
         #[cfg(feature = "internal-checker")]
         if checker_enabled && matches!(self.mode, WalkMode::Callable(_))
-            && matches!(edge, OccurrenceEdge::FinalOutput { .. })
+            && matches!(edge, OccurrenceEdge::FinalOutput { .. } | OccurrenceEdge::AssignmentRhs { .. })
         {
-            if let Some(operation) = self.record_integer_operation(ordinal, expression) {
-                self.structure.checker_integer_final_operations.insert(ordinal, operation);
+            if matches!(edge, OccurrenceEdge::FinalOutput { .. }) {
+                if let Some(operation) = self.record_integer_operation(ordinal, expression) {
+                    self.structure.checker_integer_final_operations.insert(ordinal, operation);
+                }
             }
             if self.structure.checked_types.expressions.get(&ordinal) == Some(&ScalarType::Bool) {
                 if let Some(compound) = self.ordinary_compound(expression, names, Some(ordinal)) {

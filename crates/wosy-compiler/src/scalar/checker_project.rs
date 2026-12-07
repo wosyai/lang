@@ -17586,7 +17586,10 @@ fn closed_conditional_scalar_unit(body: &FunctionCallSites) -> bool {
         ).is_some_and(|members| members.len() > 1 && members.into_iter().all(|(_, ty, expr, _)| {
             matches!(body.prepared_plain_name(expr), Some(super::reference::PlainNameIdentity::Lexical(_)))
                 || (is_integer_type(ty) && structure.checker_integer_literals.contains_key(&expr))
-                || (*ty == ScalarType::Bool && structure.checker_ordinary_literal_atoms.contains_key(&expr))
+                || (*ty == ScalarType::Bool && (structure.checker_ordinary_literal_atoms.contains_key(&expr)
+                    || structure.checker_simple_bool_values.contains_key(&expr)
+                    || structure.checker_ordinary_booleans.contains_key(&expr)
+                    || structure.checker_ordinary_integer_comparisons.contains_key(&expr)))
                 || matches!(body.conditionals.get(&expr), Some(ConditionalRegion::Value { .. }))
         }))
     });
@@ -17601,7 +17604,8 @@ fn closed_conditional_scalar_unit(body: &FunctionCallSites) -> bool {
         && structure.blocks.iter().all(|block| !block.unsafe_context)
         && (symbolic_writes || structure.checker_ordinary_scalar_locals.values().any(|local| matches!(local.kind, LocalKind::Conditional)))
         && structure.checker_ordinary_scalar_locals.values().all(|local|
-            matches!(local.kind, LocalKind::Conditional | LocalKind::Copy | LocalKind::BoolLiteral(_) | LocalKind::BoolComparison(_)))
+            matches!(local.kind, LocalKind::Conditional | LocalKind::Copy | LocalKind::BoolLiteral(_)
+                | LocalKind::BoolComparison(_) | LocalKind::Arithmetic { .. }))
         && witness_history_directives_mode(body, true, false, true)
 }
 
