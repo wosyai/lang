@@ -482,10 +482,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..20ed754
+index 0000000..f87d3e3
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,387 @@
+@@ -0,0 +1,433 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -872,6 +872,52 @@ index 0000000..20ed754
 +        let invalid = SignedClaim { key: "fixture", manifest: &manifest, signature: &signature };
 +        assert!(authenticate_provenance(&authority, invalid, &roots(), &codegen(), &digest, &provider).unwrap().is_none());
 +    }
++    #[test]
++    fn catalogue_authority_comes_from_verified_locked_git_manifest() {
++        use std::os::unix::fs::DirBuilderExt;
++        use std::process::Command;
++        let root = std::env::temp_dir().join(format!("wosy-catalogue-locked-{}", std::process::id()));
++        std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
++        struct Clean(std::path::PathBuf);
++        impl Drop for Clean { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
++        let _clean = Clean(root.clone());
++        let repository = root.join("upstream");
++        let consumer = root.join("consumer");
++        for path in [&repository, &consumer] {
++            std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
++        }
++        let git = |args: &[&str]| {
++            let result = Command::new("git").env_clear()
++                .env("PATH", std::env::var_os("PATH").unwrap())
++                .env("HOME", &root).env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
++                .env("GIT_ALLOW_PROTOCOL", "file")
++                .current_dir(&repository).args(args).output().unwrap();
++            assert!(result.status.success(), "fixture Git invocation failed: {}", String::from_utf8_lossy(&result.stderr));
++            String::from_utf8(result.stdout).unwrap()
++        };
++        git(&["init", "--quiet", "--template=", "--object-format=sha1"]);
++        let key = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
++        let dependency = format!("[package]\nname = \"leaf\"\n[artifact-signing.ed25519-pubkeys]\nfixture = \"{key}\"\n");
++        std::fs::write(repository.join("wosy.toml"), &dependency).unwrap();
++        git(&["add", "--", "wosy.toml"]);
++        git(&["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "core.hooksPath=/dev/null",
++            "commit", "--quiet", "--no-gpg-sign", "-m", "fixture"]);
++        let revision = git(&["rev-parse", "HEAD"]).trim().to_owned();
++        std::fs::write(consumer.join("wosy.toml"), "[package]\nname = \"consumer\"\n").unwrap();
++        wosy_project::packages::add_dependency(&consumer, "../upstream", None).unwrap();
++        wosy_project::packages::sync_dependencies(&consumer).unwrap();
++        let authority = LockedArtifactAuthority::read(&consumer, "leaf").unwrap().unwrap();
++        assert_eq!(authority.revision, revision);
++        assert_eq!(authority.keys["fixture"], *blake3::Hash::from_hex(key).unwrap().as_bytes());
++        assert!(LockedArtifactAuthority::read(&consumer, "unselected").unwrap().is_none());
++
++        let fixture_manifest = consumer.join("deps/leaf/wosy.toml");
++        let unselected = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
++        std::fs::write(&fixture_manifest, dependency.replace(key, unselected)).unwrap();
++        assert!(!matches!(LockedArtifactAuthority::read(&consumer, "leaf"), Ok(Some(_))),
++            "mutable checkout must not change signer authority");
++    }
++
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse.rs b/crates/wosy-cli/src/artifact_reuse.rs
 index a4d17d6..72f94b8 100644
