@@ -69,6 +69,10 @@ impl<'a> Machine<'a> {
                 _ => return None,
             };
             cursor.roots.callable_history = Some(tracker);
+            if symbolic && super::super::checker_project::closed_projected_integer_narrow_body(body) {
+                cursor.allow_empty_projected_integer()?;
+                cursor.roots.projected_history_prunes = Some(RefCell::new(Vec::new()));
+            }
             return Some(Self::Scalar { cursor, inputs });
         }
         let ids = body.boundary.checker_parameter_bindings.as_deref()?;
@@ -350,6 +354,8 @@ pub(in super::super) fn drive_finite_history<'p>(
                     cursor.advance::<true>(body, Some(&mut apply), false, false, false, true, &mut sink)
                 } else if boolean {
                     cursor.advance::<true>(body, None, false, false, false, true, &mut sink)
+                } else if cursor.roots.projected_history_prunes.is_some() {
+                    cursor.advance::<true>(body, None, false, false, false, false, &mut sink)
                 } else {
                     cursor.advance::<false>(body, Some(&mut apply), false, arithmetic, arithmetic, false, &mut sink)
                 };
@@ -364,7 +370,7 @@ pub(in super::super) fn drive_finite_history<'p>(
                             || cursor.roots.ready_callback_argument_offset != 0 { return None; }
                         return Some(CallableHistoryCompletion::Exhausted(observed.get() || active));
                     }
-                    ExactCallProgress::Done { active, result } if !independent && (boolean || !active) => {
+                    ExactCallProgress::Done { active, result } if !independent && (boolean || !active || cursor.roots.projected_history_prunes.is_some()) => {
                         observed.set(observed.get() || active);
                         let Machine::Scalar { cursor, inputs } = stack.pop()?.machine else { return None; };
                         if !ready.is_empty() { return None; }

@@ -2690,6 +2690,8 @@ struct IntegerRoots<'a> {
     #[cfg(feature = "internal-checker")]
     projected_narrow_integer: bool,
     #[cfg(feature = "internal-checker")]
+    projected_history_prunes: Option<std::cell::RefCell<Vec<Rc<IntegerSet>>>>,
+    #[cfg(feature = "internal-checker")]
     projected_scalar_local_write: bool,
     #[cfg(feature = "internal-checker")]
     allow_ordinary_contextual_places: bool,
@@ -4722,8 +4724,17 @@ fn finish_closed_scalar_history(
     // Every receipt must carry an original row's branch history, including
     // a typed arithmetic return computed from that very row.
     let result = match (result, inputs.as_slice()) {
+        (ActualCallResult::EmptyScalar, [entry]) if cursor.roots.projected_history_prunes.is_some() => {
+            if !partitioned_history_covers(&[], &cursor.roots.projected_history_prunes.as_ref()?.borrow(), entry, &mut receipt_work)? {
+                return None;
+            }
+            work.set(receipt_work);
+            CallableHistoryCall::ScalarPartitions(Vec::new(), Vec::new())
+        }
         (ActualCallResult::PartitionedInteger(pieces), [entry]) => {
-            if !unary_partitions_cover(&pieces, entry, &mut receipt_work)? { return None; }
+            if let Some(pruned) = &cursor.roots.projected_history_prunes {
+                if !partitioned_history_covers(&pieces, &pruned.borrow(), entry, &mut receipt_work)? { return None; }
+            } else if !unary_partitions_cover(&pieces, entry, &mut receipt_work)? { return None; }
             work.set(receipt_work);
             if cursor.unary_receipt_history.len() != pieces.len() { return None; }
             let steps = cursor.unary_receipt_history.iter().map(|&node| tracker.retained(node))
@@ -6027,6 +6038,24 @@ pub(super) fn covers_all_partitioned_call_inputs(
 ) -> Option<bool> {
     let ActualCallResult::PartitionedInteger(pieces) = returned else { return None; };
     unary_partitions_cover(pieces, domain, work)
+}
+
+/// A projected Narrow may have fewer outputs than inputs only if the
+/// exact typed evaluator certified the rest as pruned.
+#[cfg(feature = "internal-checker")]
+fn partitioned_history_covers(
+    returned: &[IntegerReturnPartition], pruned: &[Rc<IntegerSet>], domain: &IntegerSet, work: &mut usize,
+) -> Option<bool> {
+    let intervals = returned.iter().map(|piece| piece.input.interval_count())
+        .chain(pruned.iter().map(|set| set.interval_count())).try_fold(0usize, usize::checked_add)?;
+    let sort_depth = (usize::BITS - intervals.leading_zeros()) as usize;
+    charge_call_work(work, intervals.saturating_mul(sort_depth.saturating_mul(2).saturating_add(5))
+        .saturating_add(domain.interval_count()))?;
+    let outputs = IntegerSet::union(returned.iter().map(|piece| piece.input.as_ref()));
+    let removed = IntegerSet::union(pruned.iter().map(Rc::as_ref));
+    if !outputs.is_disjoint(&removed) { return Some(false); }
+    let combined = IntegerSet::union([&outputs, &removed]);
+    Some(combined.is_subset_of(domain) && domain.is_subset_of(&combined))
 }
 
 #[cfg(feature = "internal-checker")]
@@ -10670,6 +10699,14 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             for group in groups {
                                 for row in &group.0 { charge_row(row)?; }
                                 let (passing, failing, _) = group.split(roots, predicate)?;
+                                if let Some(prunes) = &roots.projected_history_prunes {
+                                    let mut prunes = prunes.borrow_mut();
+                                    for row in &failing.0 {
+                                        let pruned = row.entry_domain(0);
+                                        histories.borrow().charge(1 + pruned.interval_count())?;
+                                        prunes.push(Rc::clone(pruned));
+                                    }
+                                }
                                 if passing.is_unreachable() {
                                     if !failing.is_unreachable() { emit(failing)?; }
                                 } else {
@@ -11919,7 +11956,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                 _ => return None,
                             };
                             let ActualCallResult::PartitionedInteger(pieces) = result else { return None; };
-                            if pieces.len() != steps.len() || (axis.is_none() && pieces.len() != 1) { return None; }
+                            if pieces.len() != steps.len() || (axis.is_none() && pieces.len() > 1) { return None; }
                             for (piece, steps) in pieces.into_iter().zip(steps) {
                                 tracker.charge(1)?;
                                 let mut work = tracker.work.get();

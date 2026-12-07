@@ -17483,12 +17483,29 @@ fn authenticate_prepared_direct_edge(
 }
 
 #[cfg(feature = "internal-checker")]
+pub(super) fn closed_projected_integer_narrow_body(body: &FunctionCallSites) -> bool {
+    let structure = &body.structure;
+    body.checker_closed_calling_frame() && body.contextual_formal().is_none()
+        && body.call_occurrences.is_empty() && body.callable_escapes.is_empty()
+        && structure.checker_direct_targets.is_empty() && structure.module_storage_uses.is_empty()
+        && matches!(body.boundary.parameters.as_slice(), [slot] if is_integer_type(&slot.ty))
+        && matches!(body.boundary.results.as_slice(), [slot] if is_integer_type(&slot.ty))
+        && structure.blocks.len() == 1 && structure.blocks.iter().all(|block| !block.unsafe_context)
+        && body.conditionals.is_empty() && structure.checker_has_simple_narrow
+        && !structure.checker_has_nonsimple_directive && structure.checker_ordinary_directive_calls.is_empty()
+        && structure.checker_directives.values().all(|directive|
+            matches!(directive.predicate, Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_))))
+        && witness_history_directives(body, false)
+}
+
+#[cfg(feature = "internal-checker")]
 fn projected_scalar_history_children(
     project: &ScalarProject, calls: &ProjectCallSiteResults, target: PreparedCallable, work: &mut usize,
 ) -> Option<Vec<PreparedCallable>> {
     let body = calls.function_body(target.0, target.1, None)?;
     super::checker_flow::charge_call_work(work, body.occurrences.len())?;
     let [output] = body.boundary.results.as_slice() else { return None; };
+    if closed_projected_integer_narrow_body(body) { return Some(Vec::new()); }
     if !(1..=2).contains(&body.boundary.parameters.len())
         || !body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty)) || !is_integer_type(&output.ty) || !body.checker_pure_calling_frame()
         || body.contextual_formal().is_some() || !body.structure.module_storage_uses.is_empty() || !body.callable_escapes.is_empty()
