@@ -697,6 +697,7 @@ pub(crate) struct CheckedRetirementFlow {
     pub(crate) formal_sites: BTreeMap<CfgPointId, usize>,
     pub(crate) required_inputs: BTreeSet<usize>,
     pub(crate) call_requirements: HashMap<CfgPointId, BTreeSet<usize>>,
+    pub(crate) shared_peers: HashMap<CfgPointId, BTreeSet<(usize, usize)>>,
     pub(crate) outgoing: BTreeMap<CfgPointId, Vec<(usize, Vec<InvalidationCandidate>)>>,
 }
 

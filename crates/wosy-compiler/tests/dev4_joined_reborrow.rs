@@ -2569,3 +2569,52 @@ if (prepare_value(2) != 7) { core.system_panic(); };
         }
     }
 }
+
+#[test]
+fn a_shared_peer_can_read_the_same_owner_only_before_release() {
+    use wosy_compiler::emit_scalar_build_single_module_llvm;
+
+    let valid = r#"%%start
+u8(*u8, *u8) read_then_release = fn(releaser, reader) {
+    u8 seen = *reader;
+    core.free(releaser);
+    seen
+};
+u8(u64) prepare_value = fn(count) {
+    u8[count] bytes;
+    bytes[0] = 7;
+    *u8 view = &bytes[0];
+    read_then_release(view, view)
+};
+if (prepare_value(2) != 7) { core.system_panic(); };
+%%end"#;
+    let late = valid.replace(
+        "    u8 seen = *reader;\n    core.free(releaser);",
+        "    core.free(releaser);\n    u8 seen = *reader;",
+    );
+    assert_ne!(late, valid);
+    for (target, layout) in [("native64", ScalarTargetLayout::NATIVE64), ("wasm32", ScalarTargetLayout::WASM32)] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+        let prepare = |text: &str| {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{target}: {:?}", parsed.diagnostics);
+            let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+            prepare_scalar_project(vec![(declarations, vec![])], vec![source.clone()],
+                ScalarPreparationInputs { target_layout: layout }).unwrap()
+        };
+        let early = prepare(valid);
+        let result = analyze_scalar_build(&early);
+        assert!(result.diagnostics().is_empty(), "{target}: {:?}", result.diagnostics());
+        let single = emit_scalar_build_single_module_llvm(&result).expect("peer read standalone").to_text();
+        let project = emit_scalar_build_project_llvm(&result).expect("peer read project").to_text();
+        if let Some(out) = std::env::var_os("WOSY_CHECKED_PEER_RELEASE_IR_DIR") {
+            for (route, ir) in [("standalone", single), ("project", project)] {
+                std::fs::write(std::path::PathBuf::from(&out).join(format!("{target}-{route}.ll")), ir).unwrap();
+            }
+        }
+        let late = prepare(&late);
+        let rejected = analyze_scalar_build(&late);
+        assert!(rejected.diagnostics().iter().any(|d| d.code == "B0003"),
+            "{target}: {:?}", rejected.diagnostics());
+    }
+}

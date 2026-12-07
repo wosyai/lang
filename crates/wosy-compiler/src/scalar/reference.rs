@@ -3162,6 +3162,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     {
                         plan.call_requirements.insert(id, required.clone());
                     }
+                    if let Some(peers) = calls.checked_retirement.as_ref()
+                        .and_then(|recipe| recipe.shared_peers.get(&ordinal))
+                    {
+                        plan.shared_peers.insert(id, peers.clone());
+                    }
                 }
                 if self.capture_call_points || self.private_scalar_tail_active || capture_runtime_pair {
                     let previous = self.cfg.primary_call_points.insert(ordinal, id);
@@ -14635,7 +14640,7 @@ fn transfer_reference_facts(
                     if let Some(required) = retirement.call_requirements.get(&id) {
                         match checked_retirement::authorize_release_arguments(
                             point, argument_points, required, &retirement.required_inputs,
-                            &state, cfg.facts, cfg.allocations, &liveness,
+                            retirement.shared_peers.get(&id), &state, cfg.facts, cfg.allocations, &liveness,
                         ) {
                             Ok(transports) => {
                                 checked_retirement::retire_call_summary_on_return(&mut state, cfg.facts, &transports);

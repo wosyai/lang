@@ -73,6 +73,7 @@ pub(super) fn authorize_release_arguments(
     arguments: &[CfgPointId],
     required: &BTreeSet<usize>,
     acquired_formals: &BTreeSet<usize>,
+    compatible_inputs: Option<&BTreeSet<(usize, usize)>>,
     state: &ReferenceEdgeState,
     facts: &[ReferenceOrigin],
     allocated: &BTreeSet<ReferenceBindingId>,
@@ -103,20 +104,23 @@ pub(super) fn authorize_release_arguments(
             {
                 return Err(missing());
             }
-            // Callee validation on distinct formal roots cannot prove
-            // ordering for two actual arguments aliasing one allocation.
-            // Until a specialized same-owner graph is available, do not
-            // issue this certificate for such a call.
-            let another_actual = arguments.iter().enumerate().any(|(index, argument)| {
+            // The callee proof identifies explicitly compatible peer slots.
+            // No unproved alias of the retired owner crosses this boundary.
+            let incompatible_actual = arguments.iter().enumerate().any(|(index, argument)| {
                 index != formal && state.point_values.get(*argument).is_some_and(|origins| {
-                    origins.iter().any(|other| matches!(facts.get(other.0),
-                        Some(ReferenceOrigin::Fresh { loan, .. } | ReferenceOrigin::BorrowedFrom { loan, .. })
-                            if loan.origin_place.binding == owner.binding))
+                    origins.iter().any(|other| match facts.get(other.0) {
+                        Some(ReferenceOrigin::Fresh { loan: other, .. } | ReferenceOrigin::BorrowedFrom { loan: other, .. })
+                            if other.origin_place.binding == owner.binding =>
+                        {
+                            loan.mode != ScalarReferenceMutability::Shared
+                                || other.mode != ScalarReferenceMutability::Shared
+                                || compatible_inputs.is_none_or(|pairs| !pairs.contains(&(formal, index)))
+                        }
+                        _ => false,
+                    })
                 })
             });
-            if another_actual {
-                return Err(missing());
-            }
+            if incompatible_actual { return Err(missing()); }
             let conflicts = conflicting_live_loan(
                 liveness, facts, state, point.id, &owner, LoanAccess::Direct,
             );
@@ -284,11 +288,59 @@ fn nominal_release_sites(
     }).collect()
 }
 
+// A precise cross-formal contract for a straight-line consumer: a shared
+// peer can alias the released allocation only if its entire authored use is
+// an ordinary read before that exact release. No other call may hide a use.
+fn consumed_shared_peers(
+    function: &ScalarFunction,
+    calls: &FunctionCallSites,
+    release_sites: &HashMap<OccurrenceOrdinal, usize>,
+) -> BTreeSet<(usize, usize)> {
+    let mut sites = release_sites.iter();
+    let Some((&release, &releasing)) = sites.next() else { return BTreeSet::new(); };
+    if sites.next().is_some() { return BTreeSet::new(); }
+    let is_shared_scalar = |ty: &ScalarType| matches!(ty,
+        ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner }
+            if aggregate::ordinary_value(inner));
+    if calls.call_occurrences.len() != 1 || !calls.conditionals.is_empty()
+        || !calls.structure.blocks.get(calls.structure.root.0).is_some_and(|root| root.span == function.body.span
+            && root.items.iter().any(|item| matches!(item.kind, BlockItemKind::Evaluation { expression } if expression == release)))
+        || !calls.boundary.parameters.get(releasing).is_some_and(|slot| is_shared_scalar(&slot.ty))
+    {
+        return BTreeSet::new();
+    }
+    let Some(release_site) = calls.occurrences.get(release.0) else { return BTreeSet::new(); };
+    let PlainNameFacts::Prepared(names) = &calls.plain_names else { return BTreeSet::new(); };
+    let parents: HashMap<_, _> = calls.structure.edges.iter().filter_map(|(&(parent, edge), node)| match node {
+        OccurrenceNode::Expression(id) => Some((*id, (parent, edge))),
+        _ => None,
+    }).collect();
+    let value_sources: HashMap<_, _> = calls.structure.edges.iter().filter_map(|(&(parent, edge), node)| match (parent, edge, node) {
+        (OccurrenceParent::Expression(expression), OccurrenceEdge::ExpressionPlace, OccurrenceNode::Place(place)) =>
+            Some((*place, expression)),
+        _ => None,
+    }).collect();
+    calls.boundary.parameters.iter().filter_map(|peer| {
+        if peer.ordinal == releasing || !is_shared_scalar(&peer.ty) { return None; }
+        let ScalarType::CheckedReference { inner, .. } = &peer.ty else { return None; };
+        let exact_uses = names.iter().filter(|(_, identity)| matches!(identity, PlainNameIdentity::Lexical(binding)
+            if binding.declaration_span == peer.span && binding.block_span == function.body.span)).all(|(read, _)| {
+            let Some((OccurrenceParent::Place(place), OccurrenceEdge::DereferencePointer)) = parents.get(read) else { return false; };
+            let Some(result) = value_sources.get(place) else { return false; };
+            calls.structure.checked_types.expressions.get(result) == Some(inner.as_ref())
+                && calls.structure.checked_types.places.get(place) == Some(inner.as_ref())
+                && calls.occurrences.get(result.0).is_some_and(|site| site.span.end <= release_site.span.start)
+        });
+        exact_uses.then_some((releasing, peer.ordinal))
+    }).collect()
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct PreparedRetirement {
     pub(super) formal_release_sites: HashMap<OccurrenceOrdinal, usize>,
     pub(super) required_inputs: BTreeSet<usize>,
     pub(super) direct_calls: HashMap<OccurrenceOrdinal, BTreeSet<usize>>,
+    pub(super) shared_peers: HashMap<OccurrenceOrdinal, BTreeSet<(usize, usize)>>,
 }
 
 pub(super) fn prepare_project_retirement(
@@ -375,10 +427,16 @@ pub(super) fn prepare_project_retirement(
             }
         }
     }
+    let compatible_peers: Vec<_> = bodies.iter().zip(&rows).map(|((_, _, _, function, body, _), row)|
+        consumed_shared_peers(function, body, &row.formal_release_sites)).collect();
     for (call, occurrence) in calls.iter().zip(occurrences) {
         let effects = &demand[call.callee];
         if !effects.is_empty() {
             rows[call.caller].direct_calls.insert(occurrence, effects.clone());
+            let peers = &compatible_peers[call.callee];
+            if !peers.is_empty() {
+                rows[call.caller].shared_peers.insert(occurrence, peers.clone());
+            }
         }
     }
     for (row, required) in rows.iter_mut().zip(demand) {
