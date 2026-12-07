@@ -161,6 +161,10 @@ fn resolve_expression_types(
     generics: &[ScalarGenericParameter],
 ) {
     match expression {
+        ScalarExpression::Match { scrutinee, arms, .. } => {
+            resolve_expression_types(scrutinee, names, generics);
+            for arm in arms { resolve_block_types(&mut arm.body, names, generics); }
+        }
         ScalarExpression::EnumConstructor { arguments, .. } => {
             for argument in arguments { resolve_expression_types(argument, names, generics); }
         }
@@ -526,6 +530,18 @@ fn resolve_expression_places(
     owners: &ScalarAssignmentOwners,
 ) {
     match expression {
+        ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } => {
+            resolve_expression_places(scrutinee, scope, program, names, unsafe_context, overloads, owners);
+            let mut scratch = ScalarInferenceBuilder::new(owners);
+            let ty = expression_type(scrutinee, scope, &BTreeSet::new(), &BTreeMap::new(), program,
+                &mut Vec::new(), unsafe_context, overloads, &mut scratch);
+            for arm in arms {
+                let mut arm_scope = scope.clone();
+                resolve_pattern_scope(arm, &ty, program.enums.iter(), &mut arm_scope);
+                resolve_block_places(&mut arm.body, &mut arm_scope, program, names, unsafe_context, overloads, owners);
+            }
+            *scrutinee_type = Some(ty);
+        }
         ScalarExpression::EnumConstructor { enumeration, variant, arguments, resolved, .. } => {
             *resolved = program.enums.iter().find(|item| item.name == *enumeration).and_then(|item| item.variants.iter().find(|entry| entry.name == *variant).map(|entry| (item, entry)))
                 .map(|(declaration, entry)| ScalarEnumConstructor {
@@ -1037,6 +1053,10 @@ fn resolve_expression_types_project(
     generics: &[ScalarGenericParameter],
 ) {
     match expression {
+        ScalarExpression::Match { scrutinee, arms, .. } => {
+            resolve_expression_types_project(scrutinee, declarations, current_module, generics);
+            for arm in arms { resolve_block_types_project(&mut arm.body, declarations, current_module, generics); }
+        }
         ScalarExpression::EnumConstructor { arguments, .. } => {
             for argument in arguments { resolve_expression_types_project(argument, declarations, current_module, generics); }
         }
@@ -1466,6 +1486,18 @@ fn resolve_expression_module_places(
     owners: &ScalarAssignmentOwners,
 ) {
     match expression {
+        ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } => {
+            resolve_expression_module_places(scrutinee, scope, module, modules, names, unsafe_context, declarations, current_module, overloads, owners);
+            let mut scratch = ScalarInferenceBuilder::new(owners);
+            let ty = expression_type_in_module(scrutinee, scope, &BTreeSet::new(), &BTreeMap::new(), module, modules,
+                &mut Vec::new(), unsafe_context, overloads, &mut scratch);
+            for arm in arms {
+                let mut arm_scope = scope.clone();
+                resolve_pattern_scope(arm, &ty, module.enums.iter().chain(modules.iter().flat_map(|entry| entry.enums)), &mut arm_scope);
+                resolve_block_module_places(&mut arm.body, &mut arm_scope, module, modules, names, unsafe_context, declarations, current_module, overloads, owners);
+            }
+            *scrutinee_type = Some(ty);
+        }
         ScalarExpression::EnumConstructor { enumeration, variant, arguments, resolved, .. } => {
             *resolved = enum_variant_in_module(module, modules, enumeration, variant)
                 .map(|(declaration, entry)| ScalarEnumConstructor {
@@ -1748,6 +1780,34 @@ fn resolve_expression_module_places(
         | ScalarExpression::Boolean { .. }
         | ScalarExpression::Char { .. }
         | ScalarExpression::Utf8 { .. } => {}
+    }
+}
+
+fn resolve_pattern_scope<'a>(
+    arm: &mut ScalarMatchArm,
+    scrutinee: &ScalarType,
+    enums: impl Iterator<Item = &'a ScalarEnum>,
+    scope: &mut BTreeMap<String, ScalarType>,
+) {
+    let (id, access) = match scrutinee {
+        ScalarType::Enum(id) => (id, None),
+        ScalarType::CheckedReference { mutability, inner } => match inner.as_ref() {
+            ScalarType::Enum(id) => (id, Some(*mutability)),
+            _ => return,
+        },
+        _ => return,
+    };
+    let Some(variant) = enums.into_iter().find(|shape| &shape.id == id)
+        .and_then(|shape| shape.variants.iter().find(|entry| entry.name == arm.variant)) else {
+        return;
+    };
+    arm.tag = Some(variant.tag);
+    arm.payload_types = variant.payload.iter().map(|ty| match access {
+        Some(mutability) => ScalarType::CheckedReference { mutability, inner: Box::new(ty.clone()) },
+        None => ty.clone(),
+    }).collect();
+    for ((name, _), ty) in arm.bindings.iter().zip(&arm.payload_types) {
+        scope.insert(name.clone(), ty.clone());
     }
 }
 

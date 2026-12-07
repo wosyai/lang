@@ -90,6 +90,7 @@ pub(super) fn emit_expression<'ctx, 'module>(
     expression: &ScalarExpression,
 ) -> Result<EmitValue<'ctx>, String> {
     match expression {
+        ScalarExpression::Match { .. } => Err("match has no qualified lowering".into()),
         ScalarExpression::EnumConstructor { resolved, arguments, .. } =>
             memory::emit_enum_constructor(context, state,
                 resolved.as_ref().ok_or("missing checked enum constructor selection")?, arguments,
@@ -405,6 +406,7 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
     match expression {
+        ScalarExpression::Match { .. } => Err("match has no qualified lowering".into()),
         ScalarExpression::EnumConstructor { resolved, arguments, .. } =>
             memory::emit_enum_constructor(context, state,
                 resolved.as_ref().ok_or("missing checked enum constructor selection")?, arguments,

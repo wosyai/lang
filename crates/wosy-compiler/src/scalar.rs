@@ -953,6 +953,7 @@ enum ScalarFieldIdentity {
 enum ScalarExpressionIdentity {
     Assignment(Vec<ScalarPlaceIdentity>, Vec<ScalarExpressionIdentity>),
     EnumConstructor(String, String, Vec<ScalarExpressionIdentity>),
+    Match(Box<ScalarExpressionIdentity>, Vec<(String, Vec<String>, ScalarBlockIdentity)>),
     Name(String),
     Member(String, String),
     ValueField(Box<ScalarExpressionIdentity>, String),
@@ -1072,6 +1073,11 @@ fn scalar_place_target_span(place: &ScalarPlace) -> ByteSpan {
 
 fn scalar_expression_identity(expression: &ScalarExpression) -> ScalarExpressionIdentity {
     match expression {
+        ScalarExpression::Match { scrutinee, arms, .. } => ScalarExpressionIdentity::Match(
+            Box::new(scalar_expression_identity(scrutinee)),
+            arms.iter().map(|arm| (arm.variant.clone(), arm.bindings.iter().map(|(name, _)| name.clone()).collect(),
+                scalar_block_identity(&arm.body))).collect(),
+        ),
         ScalarExpression::EnumConstructor { enumeration, variant, arguments, .. } =>
             ScalarExpressionIdentity::EnumConstructor(enumeration.clone(), variant.clone(),
                 arguments.iter().map(scalar_expression_identity).collect()),
@@ -1797,6 +1803,16 @@ pub enum UnaryOperator {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScalarMatchArm {
+    pub variant: String,
+    pub variant_span: ByteSpan,
+    pub bindings: Vec<(String, ByteSpan)>,
+    pub tag: Option<u32>,
+    pub payload_types: Vec<ScalarType>,
+    pub body: ScalarBlock,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScalarEnumConstructor {
     pub enumeration: ScalarEnumId,
     pub tag: u32,
@@ -1806,6 +1822,12 @@ pub struct ScalarEnumConstructor {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ScalarExpression {
     Assignment(Box<ScalarAssignment>),
+    Match {
+        scrutinee: Box<ScalarExpression>,
+        arms: Vec<ScalarMatchArm>,
+        scrutinee_type: Option<ScalarType>,
+        span: ByteSpan,
+    },
     EnumConstructor {
         enumeration: String,
         variant: String,
@@ -2623,12 +2645,7 @@ fn collect_scalar_diagnostics(
                 } else {
                     "value match is not implemented"
                 };
-                let diagnostics = if node.kind() != SyntaxKind::MatchExpr {
-                    &mut strings
-                } else {
-                    &mut projections
-                };
-                diagnostics.push(Diagnostic {
+                strings.push(Diagnostic {
                     code: "B0003".to_owned(),
                     severity: DiagnosticSeverity::Error,
                     message: message.to_owned(),
@@ -4407,6 +4424,31 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
         node
     };
     match actual.kind() {
+        SyntaxKind::MatchExpr => {
+            let scrutinee = actual.children().find(|child| child.kind() == SyntaxKind::Expression)
+                .expect("match scrutinee");
+            let arms = actual.children().filter(|child| child.kind() == SyntaxKind::MatchArm)
+                .map(|arm| {
+                    let variant = direct_token(&arm, SyntaxKind::Identifier).expect("match variant");
+                    let bindings = arm.children().find(|child| child.kind() == SyntaxKind::Parameters)
+                        .into_iter()
+                        .flat_map(|node| node.children_with_tokens().filter_map(NodeOrToken::into_token)
+                            .filter(|token| token.kind() == SyntaxKind::Identifier))
+                        .map(|token| (token.text().to_owned(), token_span(&token))).collect();
+                    let body = arm.children().find(|child| child.kind() == SyntaxKind::Block)
+                        .expect("match arm body");
+                    ScalarMatchArm {
+                        variant: variant.text().to_owned(),
+                        variant_span: token_span(&variant),
+                        bindings,
+                        tag: None,
+                        payload_types: Vec::new(),
+                        body: derive_block(&body),
+                    }
+                }).collect();
+            ScalarExpression::Match { scrutinee: Box::new(derive_expression(&scrutinee)), arms,
+                scrutinee_type: None, span: wosy_syntax::byte_span(actual) }
+        }
         SyntaxKind::EnumConstructor => {
             let mut names = actual.children_with_tokens().filter_map(NodeOrToken::into_token)
                 .filter(|token| token.kind() == SyntaxKind::Identifier)
@@ -4991,7 +5033,7 @@ fn token_span(token: &CstToken) -> ByteSpan {
 fn span_of(expression: &ScalarExpression) -> ByteSpan {
     match expression {
         ScalarExpression::Assignment(assignment) => assignment.span,
-        ScalarExpression::EnumConstructor { span, .. } => *span,
+        ScalarExpression::EnumConstructor { span, .. } | ScalarExpression::Match { span, .. } => *span,
         ScalarExpression::Name { span, .. }
         | ScalarExpression::Member { span, .. }
         | ScalarExpression::ValueField { span, .. }

@@ -6135,6 +6135,8 @@ pub(super) enum OccurrenceEdge {
     AggregateField(usize),
     AggregateElement(usize),
     ExpressionPlace,
+    MatchScrutinee,
+    MatchArm(usize),
     AssignmentExpressionRhs(usize),
     AssignmentExpressionDestination(usize),
     PlaceBase,
@@ -7285,6 +7287,13 @@ impl StructuralWalker<'_, '_> {
     ) -> Result<(), ReferenceAnalysisError> {
         let parent = OccurrenceParent::Expression(ordinal);
         match expression {
+            ScalarExpression::Match { scrutinee, arms, .. } => {
+                self.expression_at(scrutinee, names, types, parent, OccurrenceEdge::MatchScrutinee)?;
+                for (index, arm) in arms.iter().enumerate() {
+                    self.block(&arm.body, names, types, parent, OccurrenceEdge::MatchArm(index), false)?;
+                }
+            }
+
             ScalarExpression::EnumConstructor { arguments, .. } => {
                 for (index, argument) in arguments.iter().enumerate() {
                     self.expression_at(argument, names, types, parent, OccurrenceEdge::AggregateElement(index))?;

@@ -392,6 +392,7 @@ fn scalar_call_result_in_module(outputs: &ScalarOutputSequence) -> ScalarType {
 
 pub(super) fn expression_span(expression: &ScalarExpression) -> ByteSpan {
     match expression {
+        ScalarExpression::Match { span, .. } => *span,
         ScalarExpression::EnumConstructor { span, .. } => *span,
         ScalarExpression::Assignment(assignment) => assignment.span,
         ScalarExpression::Name { span, .. }
@@ -3406,6 +3407,73 @@ pub(super) fn expression_type_in_module(
     ty
 }
 
+fn check_match_arms<'a>(
+    scrutinee: ScalarType,
+    enums: impl Iterator<Item = &'a ScalarEnum>,
+    arms: &[ScalarMatchArm],
+    span: ByteSpan,
+    scope: &BTreeMap<String, ScalarType>,
+    names: &BTreeSet<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+    diagnostic: impl Fn(&str, ByteSpan) -> Diagnostic,
+    mut evaluate: impl FnMut(&ScalarBlock, &BTreeMap<String, ScalarType>, &BTreeSet<String>, &mut Vec<Diagnostic>) -> ScalarType,
+) -> ScalarType {
+    let (id, access) = match &scrutinee {
+        ScalarType::Error => return ScalarType::Error,
+        ScalarType::Enum(id) => (id, None),
+        ScalarType::CheckedReference { inner, mutability } => match inner.as_ref() {
+            ScalarType::Enum(id) => (id, Some(*mutability)),
+            _ => { diagnostics.push(diagnostic("match expects an enum or checked reference to an enum", span)); return ScalarType::Error; }
+        },
+        _ => { diagnostics.push(diagnostic("match expects an enum or checked reference to an enum", span)); return ScalarType::Error; }
+    };
+    let Some(declaration) = enums.into_iter().find(|item| item.id == *id) else {
+        diagnostics.push(diagnostic("match enum declaration not found", span));
+        return ScalarType::Error;
+    };
+    let mut seen = BTreeSet::new();
+    let mut result = None;
+    for arm in arms {
+        let Some(variant) = declaration.variants.iter().find(|variant| variant.name == arm.variant) else {
+            diagnostics.push(diagnostic("unknown enum variant in match", arm.variant_span));
+            continue;
+        };
+        if !seen.insert(variant.tag) {
+            diagnostics.push(diagnostic("match variant appears more than once", arm.variant_span));
+        }
+        if arm.bindings.len() != variant.payload.len() {
+            diagnostics.push(diagnostic("match binding count does not match the variant payload", arm.variant_span));
+            continue;
+        }
+        let mut types = scope.clone();
+        let mut names = names.clone();
+        let mut used_names = BTreeSet::new();
+        for ((name, name_span), ty) in arm.bindings.iter().zip(&variant.payload) {
+            if !used_names.insert(name.as_str()) {
+                diagnostics.push(diagnostic("duplicate binding in match pattern", *name_span));
+            }
+            let ty = match access {
+                Some(mutability) => ScalarType::CheckedReference { mutability, inner: Box::new(ty.clone()) },
+                None => ty.clone(),
+            };
+            types.insert(name.clone(), ty);
+            names.insert(name.clone());
+        }
+        let arm_type = evaluate(&arm.body, &types, &names, diagnostics);
+        match &result {
+            Some(expected) if expected != &arm_type && !is_error_type(expected) && !is_error_type(&arm_type) => {
+                diagnostics.push(diagnostic("match arms must return the same type", arm.body.span))
+            }
+            None => result = Some(arm_type),
+            _ => {}
+        }
+    }
+    if seen.len() != declaration.variants.len() {
+        diagnostics.push(diagnostic("match must cover every enum variant", span));
+    }
+    result.unwrap_or(ScalarType::Error)
+}
+
 fn check_expression_type_in_module(
     expression: &ScalarExpression,
     scope: &BTreeMap<String, ScalarType>,
@@ -3419,6 +3487,14 @@ fn check_expression_type_in_module(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
     match expression {
+        ScalarExpression::Match { scrutinee, arms, span, .. } => {
+            let ty = expression_type_in_module(scrutinee, scope, visible_names, folded_names,
+                module, modules, diagnostics, unsafe_context, overloads, inference);
+            check_match_arms(ty, module.enums.iter().chain(modules.iter().flat_map(|entry| entry.enums)), arms, *span, scope,
+                visible_names, diagnostics, |message, span| module_diagnostic(module, "B0003", message, span),
+                |block, scope, names, diagnostics| block_type_in_module(block, scope, names, folded_names,
+                    module, modules, diagnostics, unsafe_context, overloads, inference))
+        }
         ScalarExpression::EnumConstructor { enumeration, variant, arguments, span, .. } => {
             let Some((declaration, arm)) = super::resolution::enum_variant_in_module(module, modules, enumeration, variant) else {
                 diagnostics.push(module_diagnostic(module, "B0003", "unknown enum variant constructor", *span));
@@ -6854,6 +6930,10 @@ fn validate_unit_if_position(
     diagnostics: &mut Vec<super::Diagnostic>,
 ) {
     match expression {
+        ScalarExpression::Match { scrutinee, arms, .. } => {
+            validate_unit_if_position(scrutinee, false, source, diagnostics);
+            for arm in arms { validate_unit_if_positions_in_block(&arm.body, source, diagnostics); }
+        }
         ScalarExpression::EnumConstructor { arguments, .. } => {
             for argument in arguments { validate_unit_if_position(argument, false, source, diagnostics); }
         }
@@ -7478,6 +7558,10 @@ impl<'tree> StaticUseAnalyzer<'tree> {
 
     fn expression(&mut self, expression: &'tree ScalarExpression) {
         match expression {
+            ScalarExpression::Match { scrutinee, arms, .. } => {
+                self.expression(scrutinee);
+                for arm in arms { self.block(&arm.body); }
+            }
             ScalarExpression::EnumConstructor { arguments, .. } => {
                 for argument in arguments { self.expression(argument); }
             }
@@ -8140,6 +8224,14 @@ fn check_expression_type(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
     match expression {
+        ScalarExpression::Match { scrutinee, arms, span, .. } => {
+            let ty = expression_type(scrutinee, scope, visible_names, folded_names,
+                program, diagnostics, unsafe_context, overloads, inference);
+            check_match_arms(ty, program.enums.iter(), arms, *span, scope,
+                visible_names, diagnostics, |message, span| diagnostic(program, "B0003", message, span),
+                |block, scope, names, diagnostics| block_type(block, scope, names, folded_names,
+                    program, diagnostics, unsafe_context, overloads, inference))
+        }
         ScalarExpression::EnumConstructor { enumeration, variant, arguments, span, .. } => {
             let Some((declaration, arm)) = program.enums.iter().find(|item| item.name == *enumeration).and_then(|item| item.variants.iter().find(|arm| arm.name == *variant).map(|arm| (item, arm))) else {
                 diagnostics.push(diagnostic(program, "B0003", "unknown enum variant constructor", *span));
@@ -9977,4 +10069,46 @@ fn declare_program_name(
         folded_names.insert(folded, (name.to_owned(), span));
     }
     true
+}
+
+#[cfg(test)]
+mod match_scope_tests {
+    use super::*;
+
+    #[test]
+    fn match_pattern_scope_types_follow_access_and_reports_missing_variants() {
+        let source = SourceIdentity::new("test".into(), "sample".into(), "match.w".into(), "1".into());
+        let source_text = "%%start\nenum Item { ready(i32); unavailable; }\n%%end";
+        let parsed = wosy_syntax::parse(source.clone(), source_text.to_owned(), &[]);
+        let declarations = derive_scalar_declarations_from_cst(parsed.canonical_cst());
+        let declaration = &declarations.enums[0];
+
+        let expression_text = "%%start\ni32() result = fn { match (&slot) { ready(value) { 7 } } };\n%%end";
+        let parsed_expression = wosy_syntax::parse(source.clone(), expression_text.to_owned(), &[]);
+        let node = parsed_expression.canonical_cst().root.descendants()
+            .find(|node| node.kind() == SyntaxKind::MatchExpr).unwrap();
+        let ScalarExpression::Match { arms, span, .. } = derive_expression(&node)
+            else { panic!("expected match expression"); };
+
+        for mode in [None, Some(ScalarReferenceMutability::Shared), Some(ScalarReferenceMutability::Mutable)] {
+            let nominal = ScalarType::Enum(declaration.id.clone());
+            let scrutinee = mode.map_or_else(|| nominal.clone(), |mutability|
+                ScalarType::CheckedReference { mutability, inner: Box::new(nominal.clone()) });
+            let expected = mode.map_or(ScalarType::I32, |mutability|
+                ScalarType::CheckedReference { mutability, inner: Box::new(ScalarType::I32) });
+            let mut diagnostics = Vec::new();
+            let result = check_match_arms(scrutinee, std::iter::once(declaration), &arms,
+                span, &BTreeMap::new(), &BTreeSet::new(), &mut diagnostics,
+                |message, _| Diagnostic { code: "B0003".into(), severity: DiagnosticSeverity::Error,
+                    message: message.into(), labels: Vec::new(), notes: Vec::new() },
+                |_, types, names, _| {
+                    assert_eq!(types.get("value"), Some(&expected));
+                    assert!(names.contains("value"));
+                    ScalarType::I32
+                });
+            assert_eq!(result, ScalarType::I32);
+            assert_eq!(diagnostics.len(), 1);
+            assert!(diagnostics[0].message.contains("every enum variant"));
+        }
+    }
 }

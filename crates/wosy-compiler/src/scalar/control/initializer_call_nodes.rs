@@ -1090,6 +1090,12 @@ impl<'a> Binder<'a, '_> {
         }
         let parent = Parent::Expression(ordinal);
         match expression {
+            ScalarExpression::Match { scrutinee, arms, .. } => {
+                self.expression(parent, Edge::MatchScrutinee, scrutinee)?;
+                for (index, arm) in arms.iter().enumerate() {
+                    self.block(parent, Edge::MatchArm(index), &arm.body)?;
+                }
+            }
             ScalarExpression::EnumConstructor { arguments, .. } => {
                 for (index, argument) in arguments.iter().enumerate() {
                     self.expression(parent, Edge::AggregateElement(index), argument)?;
