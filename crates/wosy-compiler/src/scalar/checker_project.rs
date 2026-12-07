@@ -17593,10 +17593,7 @@ fn ordinary_parallel_scalar_write_shape(body: &FunctionCallSites) -> bool {
         let position = super::control::BlockPosition { block, item };
         super::checker_flow::scalar_value_arm_assignment(body, position).is_some()
         || super::checker_flow::exact_lexical_scalar_assignment_members(body, position)
-            .is_some_and(|members| members.len() > 1
-                && members.iter().filter(|(_, ty, expr, _)|
-                    super::checker_flow::parallel_scalar_call_operand(body, *expr, ty)).count() <= 1
-                && members.into_iter().all(|(_, ty, expr, _)| {
+            .is_some_and(|members| members.len() > 1 && members.into_iter().all(|(_, ty, expr, _)| {
             matches!(body.prepared_plain_name(expr), Some(super::reference::PlainNameIdentity::Lexical(_)))
                 || (is_integer_type(ty) && (structure.checker_integer_literals.contains_key(&expr)
                     || structure.checker_integer_assignment_operations.contains_key(&expr)))

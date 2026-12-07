@@ -9473,8 +9473,9 @@ enum PendingAssignmentCall {
 #[cfg(feature = "internal-checker")]
 struct ParallelAssignmentCall {
     changes: Vec<Option<ParallelScalarSource>>,
-    occurrence: OccurrenceOrdinal,
-    destination: usize,
+    calls: Vec<(OccurrenceOrdinal, usize)>,
+    next: usize,
+    temporary: usize,
 }
 
 #[cfg(feature = "internal-checker")]
@@ -10145,7 +10146,19 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
     loop {
         #[cfg(feature = "internal-checker")]
         if let Some(pending) = assignment_call.take() {
-            let PendingAssignmentCall::Exact(completed) = pending else { return None; };
+            let completed = match pending {
+                PendingAssignmentCall::Exact(completed) => completed,
+                PendingAssignmentCall::Parallel(pending) if SUSPEND_CALL && suspend_integer => {
+                    let &(call, destination) = pending.calls.get(pending.next)?;
+                    let &(binding, ty) = roots.axes.get(destination)?;
+                    *cursor = IntegerBlockCursor { block, next, depth, path, branches, terminal,
+                        guard, assignment_call: Some(PendingAssignmentCall::Parallel(pending)) };
+                    return Some(IntegerControl::PendingCall(ExactCallEffect::Scalar {
+                        call, binding: Some(binding), ty,
+                    }));
+                }
+                _ => return None,
+            };
             if !SUSPEND_CALL || !completed.ready || !roots.exact_returning_local_writes { return None; }
             if !path.is_unreachable() {
                 match resume_exact_assignment(calls, roots, completed.assignment, path, block, next, depth, branches, terminal, guard)? {
@@ -11676,20 +11689,28 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     if roots.callable_history.is_some_and(|tracker| tracker.borrow().shared)
                         || (SUSPEND_CALL && suspend_integer)
                     {
-                        if let Some((pending, destination, ty)) = parallel_assignment_call(calls, roots, group) {
-                            let call = pending.occurrence;
+                        if let Some(mut pending) = parallel_assignment_call(calls, roots, group) {
                             if let Some(histories) = roots.callable_history.filter(|tracker| tracker.borrow().shared) {
+                                let stage = match roots.ready_history_call {
+                                    Some(site) => pending.calls.iter().position(|(call, _)| *call == site)?,
+                                    None => 0,
+                                };
+                                let &(call, destination) = pending.calls.get(stage)?;
+                                let &(binding, ty) = roots.axes.get(destination)?;
+                                let width = roots.axes.len();
+                                if path.0.iter().any(|row| Some(row.len()) != width.checked_add(stage)) {
+                                    return None;
+                                }
                                 if roots.park_history_call(call) {
                                     *cursor = IntegerBlockCursor { block, next, depth, path, branches, terminal,
                                         guard, assignment_call: None };
                                     return Some(IntegerControl::PendingCall(ExactCallEffect::Scalar {
-                                        call, binding: Some(destination), ty,
+                                        call, binding: Some(binding), ty,
                                     }));
                                 }
                                 let handle = handle_call.as_mut()?;
                                 let signature = calls.checked_call_signatures.get(&call)?;
                                 let span = calls.occurrences.get(call.0)?.span;
-                                let width = roots.axes.len();
                                 let mut survivors = IntegerInputs::default();
                                 for mut row in std::mem::take(&mut path.0) {
                                     {
@@ -11705,16 +11726,32 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                     append_unary_history_return(histories, &exact, operands, result, ty, span,
                                         roots, &mut survivors)?;
                                 }
-                                let mut changes = pending.changes;
-                                changes[pending.destination] = Some(ParallelScalarSource::Copy(width));
+                                if survivors.is_unreachable() {
+                                    path = survivors;
+                                    continue;
+                                }
+                                let count = stage.checked_add(1)?;
+                                if let Some(&(call, destination)) = pending.calls.get(count) {
+                                    let &(binding, ty) = roots.axes.get(destination)?;
+                                    *cursor = IntegerBlockCursor { block, next, depth, path: survivors,
+                                        branches, terminal, guard, assignment_call: None };
+                                    return Some(IntegerControl::PendingCall(ExactCallEffect::Scalar {
+                                        call, binding: Some(binding), ty,
+                                    }));
+                                }
+                                for (offset, (_, axis)) in pending.calls.into_iter().enumerate() {
+                                    pending.changes[axis] = Some(ParallelScalarSource::Copy(width.checked_add(offset)?));
+                                }
                                 let work = roots.ordinary_local_work.get_or_insert(0);
-                                path = survivors.parallel_overwrite_with_temporary(&changes, 1, work)?;
+                                path = survivors.parallel_overwrite_with_temporary(&pending.changes, count, work)?;
                                 continue;
                             }
+                            let &(call, destination) = pending.calls.first()?;
+                            let &(binding, ty) = roots.axes.get(destination)?;
                             *cursor = IntegerBlockCursor { block, next, depth, path, branches, terminal,
                                 guard, assignment_call: Some(PendingAssignmentCall::Parallel(pending)) };
                             return Some(IntegerControl::PendingCall(ExactCallEffect::Scalar {
-                                call, binding: Some(destination), ty,
+                                call, binding: Some(binding), ty,
                             }));
                         }
                     }
@@ -13016,7 +13053,7 @@ fn append_unary_history_return(
         let returned = if let Some(axis) = axis {
             let mut joined = ScalarOutputRows::Bound(IntegerInputs::default());
             transfer_unary_return_partitions(&exact.0, axis, roots.axes.get(axis)?.1,
-                ty, roots.axes.len(), std::slice::from_ref(&piece), &mut joined,
+                ty, exact.0.first()?.len().checked_add(1)?, std::slice::from_ref(&piece), &mut joined,
                 &mut roots.affine_work, Some(&mut work))?;
             let ScalarOutputRows::Bound(rows) = joined else { return None; };
             rows
@@ -13610,43 +13647,52 @@ impl<'a> ExactCallCursor<'a> {
                 return None;
             };
             let ExactCallEffect::Scalar { call, binding: Some(destination), ty } = effect else { return None; };
-            if call != pending.occurrence || self.roots.lookup(destination)? != (pending.destination, ty)
+            let &(occurrence, destination_axis) = pending.calls.get(pending.next)?;
+            if call != occurrence || self.roots.lookup(destination)? != (destination_axis, ty)
                 || pending.changes.len() != self.roots.axes.len()
             {
                 return None;
             }
-            let (incoming, extra) = match result {
+            let width = self.roots.axes.len();
+            let columns = width.checked_add(pending.temporary)?;
+            if self.block.path.0.iter().any(|row| row.len() != columns) { return None; }
+            match result {
                 ActualCallResult::Integer(value) => {
                     let (min, max) = super::typecheck::integer_bounds(ty)?;
                     if value < min || value > max { return None; }
-                    pending.changes[pending.destination] =
+                    pending.changes[destination_axis] =
                         Some(ParallelScalarSource::Literal(Rc::new(IntegerSet::singleton(&value))));
-                    (std::mem::take(&mut self.block.path), 0)
                 }
                 ActualCallResult::PartitionedInteger(pieces) => {
                     let axis = caller_axis?;
-                    let width = self.roots.axes.len();
-                    // The temporary stays live across the partition product.
-                    // Count its copies even when all returned values are
-                    // aliases or singletons and no affine stage ran before.
+                    // All returned values remain private until every RHS has
+                    // completed. Charge each carried temporary column as well.
                     let mut retained = Some(self.roots.affine_work.unwrap_or_default());
                     let mut output = ScalarOutputRows::Bound(IntegerInputs::default());
                     transfer_unary_return_partitions(&self.block.path.0, axis,
-                        self.roots.axes.get(axis)?.1, ty, width.checked_add(1)?,
+                        self.roots.axes.get(axis)?.1, ty, columns.checked_add(1)?,
                         &pieces, &mut output, &mut retained, None)?;
                     self.roots.affine_work = retained;
                     let ScalarOutputRows::Bound(rows) = output else { return None; };
-                    pending.changes[pending.destination] = Some(ParallelScalarSource::Copy(width));
-                    (rows, 1)
+                    pending.changes[destination_axis] = Some(ParallelScalarSource::Copy(columns));
+                    pending.temporary = pending.temporary.checked_add(1)?;
+                    self.block.path = rows;
                 }
                 ActualCallResult::EmptyScalar => {
                     self.block.path = IntegerInputs::default();
                     return Some(());
                 }
                 _ => return None,
-            };
+            }
+            if self.block.path.is_unreachable() { return Some(()); }
+            pending.next = pending.next.checked_add(1)?;
+            if pending.next < pending.calls.len() {
+                self.block.assignment_call = Some(PendingAssignmentCall::Parallel(pending));
+                return Some(());
+            }
             let work = self.roots.ordinary_local_work.get_or_insert(0);
-            self.block.path = incoming.parallel_overwrite_with_temporary(&pending.changes, extra, work)?;
+            self.block.path = std::mem::take(&mut self.block.path)
+                .parallel_overwrite_with_temporary(&pending.changes, pending.temporary, work)?;
             return Some(());
         }
         match (effect, result) {
@@ -14786,9 +14832,9 @@ pub(super) fn parallel_scalar_call_operand(calls: &FunctionCallSites, rhs: Occur
 }
 
 #[cfg(feature = "internal-checker")]
-fn parallel_assignment_call<'a>(
-    calls: &'a FunctionCallSites, roots: &mut IntegerRoots<'_>, position: BlockPosition,
-) -> Option<(ParallelAssignmentCall, &'a ReferenceBindingId, &'a ScalarType)> {
+fn parallel_assignment_call(
+    calls: &FunctionCallSites, roots: &mut IntegerRoots<'_>, position: BlockPosition,
+) -> Option<ParallelAssignmentCall> {
     let group = calls.assignments.get(&(position.block, position.item))?;
     if !group.rhs_evaluations().any(|right| calls.structure.checker_direct_targets.contains_key(&right.expression)) {
         return None;
@@ -14800,22 +14846,23 @@ fn parallel_assignment_call<'a>(
         width.saturating_mul(2).saturating_add(authored.len().saturating_mul(8)))?;
     let mut changes = vec![None; width];
     let mut used = vec![false; width];
-    let mut retained = None;
+    let mut retained = Vec::new();
     for (binding, ty, rhs, _) in authored {
         let (axis, actual) = roots.lookup(binding)?;
         if axis < roots.parameters || ty != actual || std::mem::replace(used.get_mut(axis)?, true) {
             return None;
         }
         if parallel_scalar_call_operand(calls, rhs, ty) {
-            if retained.replace((rhs, axis, binding, ty)).is_some() { return None; }
+            retained.push((rhs, axis));
         } else {
             // Only authored lexical reads / literals are independent of
             // the pending call. Other operand effects need their own step.
             changes[axis] = Some(lexical_parallel_operand(calls, roots, ty, rhs)?);
         }
     }
-    let (occurrence, destination, binding, ty) = retained?;
-    Some((ParallelAssignmentCall { changes, occurrence, destination }, binding, ty))
+    (!retained.is_empty()).then_some(ParallelAssignmentCall {
+        changes, calls: retained, next: 0, temporary: 0,
+    })
 }
 
 #[cfg(feature = "internal-checker")]

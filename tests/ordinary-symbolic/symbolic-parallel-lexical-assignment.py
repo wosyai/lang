@@ -276,6 +276,10 @@ narrow_direct_call = ordinary_call_rhs.replace(
     "i8 forwarded = forward(input);\n        first, second = forwarded, first;",
     "first, second = forward(input), first;",
 )
+two_direct_calls = affine_bound_call.replace(
+    "i8 forwarded = advance(input);\n        first, second = forwarded, input;",
+    "first, second = advance(input), advance(input);",
+).replace("second != 2", "second != 3")
 cases = (
     ("reached-direct-call-in-simultaneous-rhs", ordinary_call_rhs.replace(
         "i8 forwarded = forward(input);\n        first, second = forwarded, first;",
@@ -296,6 +300,11 @@ cases = (
     ("reached-direct-call-narrow-prunes-whole-set",
         narrow_direct_call.replace("%%end", "audit(-1);\n%%end"),
         194, b"CALL-NARROW", b"", {"callee.json": b'{"type":{"kind":"i8"},"value":-1}\n'}, {}),
+    ("two-direct-affine-calls-share-the-original-input", two_direct_calls,
+        196, b"AFFINE-CALL", b"", {"branch.json": b'{"type":{"kind":"i8"},"value":3}\n'}, {}),
+    ("reached-direct-call-pair-shares-the-original-input",
+        two_direct_calls.replace("%%end", "audit(2);\n%%end"),
+        196, b"AFFINE-CALL", b"", {"branch.json": b'{"type":{"kind":"i8"},"value":3}\n'}, {}),
     ("direct-affine-call-in-simultaneous-rhs", affine_bound_call.replace(
         "i8 forwarded = advance(input);\n        first, second = forwarded, input;",
         "first, second = advance(input), input;"),
