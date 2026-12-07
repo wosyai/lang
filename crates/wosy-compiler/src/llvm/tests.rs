@@ -9772,7 +9772,7 @@ Vector(f64) vector = fn(value) { { .x = value + 1.0; .y = 2.0; .z = 3.0; } };
 }
 
 #[test]
-fn inline_copy_result_preserves_static_multi_outputs_and_declines_unknown_singletons() {
+fn inline_aggregate_results_keep_static_outputs_by_value_and_decline_unknown_singletons() {
     let static_pair = "%%start
 struct copy Sample { u32 number; }
 Sample fixed = { .number = 11; };
@@ -9787,7 +9787,7 @@ Packet() packet = fn { { .data = null; } };
         let checked = analyze_scalar_build(&prepared);
         assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
         let llvm = emit_scalar_build_single_module_llvm(&checked).unwrap().to_text();
-        assert!(llvm.contains("define { ptr, i32 } @pair("), "{llvm}");
+        assert!(llvm.contains("define { [4 x i8], i32 } @pair("), "{llvm}");
         let prepared = prepare_initializer_test(unsupported, layout);
         let checked = analyze_scalar_build(&prepared);
         assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
