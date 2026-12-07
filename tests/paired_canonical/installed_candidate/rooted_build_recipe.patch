@@ -4238,10 +4238,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..33beb83
+index 0000000..0c8c178
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1197 @@
+@@ -0,0 +1,1230 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -5156,6 +5156,39 @@ index 0000000..33beb83
 +                assert_eq!(restored.variants()[name].variant.retained_partition, cold_named.variants()[name].variant.retained_partition);
 +            }
 +            let before_builder_change = fs::read_to_string(root.join("wosy.toml")).unwrap();
++            let observe_runner_cut = |state: &mut SqliteSourceState, roster: &VerifiedDeclaredArtifacts| {
++                let source = state.capture_acknowledged_source("app").unwrap().unwrap();
++                let config = wosy_project::ProjectConfiguration::load(&root).unwrap();
++                let digests = roster.variants().iter().map(|(name, input)| (name.clone(), input.variant.llvm_digest)).collect();
++                let pending = state.prepare_retained_named_inputs(
++                    &source, "dev", &digests, &root.join(".wosy/runner-only"), std::time::Duration::from_secs(20),
++                ).unwrap().unwrap();
++                pending.iter().map(|(name, issued)| (
++                    name.clone(),
++                    (roster.observed_no_comptime_named_inputs(name, &source, &config, issued).unwrap().unwrap(),
++                     issued.manifest.identity.runner_identity.clone()),
++                )).collect::<std::collections::BTreeMap<_, _>>()
++            };
++            let initial_runtime = observe_runner_cut(&mut state, &restored);
++            let runner_change = before_builder_change.replace(
++                "[runners.never]\ncommand = [\"never\"]\nargs = []",
++                "[runners.never]\ncommand = [\"never\"]\nargs = [\"different-runtime-only-argument\"]",
++            );
++            assert_ne!(runner_change, before_builder_change);
++            fs::write(root.join("wosy.toml"), runner_change).unwrap();
++            let runtime_selection = publish_build_source(&root, &annotation, &mut state, &reopened);
++            assert_ne!(runtime_selection.root, comment_selection.root);
++            assert_retained_roster(runtime_selection.clone());
++            let runtime_roster = named_artifacts(&root, runtime_selection.root, 16 << 20, &worker).unwrap();
++            let new_runtime = observe_runner_cut(&mut state, &runtime_roster);
++            for name in ["main", "secondary"] {
++                assert_eq!(runtime_roster.variants()[name], restored.variants()[name],
++                    "changing the runner must retain exact named LLVM and its provenance");
++                assert_eq!(new_runtime[name].0, initial_runtime[name].0,
++                    "changing the runner must retain every independently observed codegen input");
++                assert_ne!(new_runtime[name].1, initial_runtime[name].1,
++                    "the new runtime plan must still independently select the changed runner");
++            }
 +            let builder_change = before_builder_change
 +                .replace("[runners.never]", "[builders.other]\ncommand = [\"never\"]\nargs = []\ntoolchain_identity = \"other-builder\"\n[runners.never]");
 +            let secondary = builder_change.rfind("builder = \"never\"").unwrap();
