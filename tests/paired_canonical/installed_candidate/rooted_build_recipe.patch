@@ -3348,10 +3348,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..1f9bc75
+index 0000000..d650aa5
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,873 @@
+@@ -0,0 +1,896 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -4202,6 +4202,29 @@ index 0000000..1f9bc75
 +                "editing a declared typed comment must preserve compiler inputs");
 +            drop((before_shape, after_shape));
 +            assert_eq!(read(&mut state, &worker), (comment_selection.root, cold.1, cold.2, true));
++            // This clone of the owner was created after the persistent store
++            // reopened. Neither lexical result nor its LLVM body can come from
++            // a previous process-local named-artifact memo.
++            runtime.block_on(async {
++                let budget = std::time::Duration::from_secs(20);
++                let session = worker.open_build_diagnostics(comment_selection.clone(), budget)
++                    .await.unwrap().unwrap();
++                let limits = wosy_daemon::BaseCstAdmissionLimits {
++                    records: 100_000, record_bytes: 16 << 20, graph_edges: 100_000,
++                    expanded_record_bytes: 16 << 20, cst_occurrences: 100_000,
++                    cst_depth: 1024, authored_bytes: 1 << 20,
++                };
++                let wosy_daemon::RootedDeclaredArtifacts::Selected { variants, .. } =
++                    session.project_declared_root_artifacts("dev".into(), limits, 16 << 20).await.unwrap()
++                else { panic!("the reopened graph must restore the declared roster"); };
++                assert_eq!(variants.len(), 2);
++                for (key, candidate) in variants {
++                    let wosy_daemon::RootedNamedArtifactProjection::Emitted(artifact) = candidate
++                    else { panic!("named variant {key} must produce exact LLVM"); };
++                    assert_eq!(artifact.partition.origin, wosy_daemon::RootedLlvmOrigin::PersistentExecutableReceipt);
++                    assert_eq!(artifact.partition.digest, cold_named[&key].variant.llvm_digest);
++                }
++            });
 +            let restored = named_artifacts(&root, comment_selection.root, 16 << 20, &worker).unwrap();
 +            for name in ["main", "secondary"] {
 +                assert_eq!(restored[name].llvm, cold_named[name].llvm);
