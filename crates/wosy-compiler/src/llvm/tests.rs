@@ -43,6 +43,35 @@ fn prepare_initializer_test(
 }
 
 #[test]
+fn callable_array_factory_contract_through_checked_llvm_lowering() {
+    let cases = [
+        ("fixed zero and order at startup", include_str!("../../../../tests/fixtures/build/array_factory_order/fixed-zero-and-observable-order.w")),
+        ("fixed zero and order in a callable", include_str!("../../../../tests/fixtures/build/array_factory_order/fixed-zero-and-observable-order-lexical.w")),
+        ("captured index factory at startup", include_str!("../../../../tests/fixtures/build/array_factory_order/runtime-captured-factory.w")),
+        ("captured index factory in a callable", include_str!("../../../../tests/fixtures/build/array_factory_order/runtime-captured-factory-lexical.w")),
+        ("factory selection before count at startup", include_str!("../../../../tests/fixtures/build/array_factory_order/selection-before-count.w")),
+        ("factory selection before count in a callable", include_str!("../../../../tests/fixtures/build/array_factory_order/selection-before-count-lexical.w")),
+        ("ignored formals at startup", include_str!("../../../../tests/fixtures/build/array_factory_order/ignored-arguments-in-startup.w")),
+        ("ignored formals in a callable", include_str!("../../../../tests/fixtures/build/array_factory_order/ignored-arguments-in-lexical.w")),
+    ];
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (case, source) in cases {
+            let prepared = prepare_initializer_test(source, target);
+            let build = analyze_scalar_build(&prepared);
+            assert!(
+                build.diagnostics().is_empty(),
+                "{target:?} {case}: {:?}",
+                build.diagnostics(),
+            );
+            emit_scalar_build_single_module_llvm(&build)
+                .unwrap_or_else(|error| panic!("{target:?} {case}: {error:?}"));
+            emit_scalar_build_project_llvm(&build)
+                .unwrap_or_else(|error| panic!("{target:?} {case}: {error:?}"));
+        }
+    }
+}
+
+#[test]
 fn callable_storage_uses_two_target_pointers() {
     let context = Context::create();
     let descriptor = super::memory::callable_descriptor_type(&context);
