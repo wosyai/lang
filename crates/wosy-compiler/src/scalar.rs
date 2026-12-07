@@ -4362,7 +4362,10 @@ fn derive_block_item(node: &CstNode) -> ScalarBlockItem {
             let actual = child.children().next().expect("expression");
             match actual.kind() {
                 SyntaxKind::Assignment => ScalarBlockItem::Assignment(derive_assignment(&actual)),
-                _ => ScalarBlockItem::Expression(derive_expression(&child)),
+                _ => match derive_expression(&child) {
+                    ScalarExpression::Assignment(assignment) => ScalarBlockItem::Assignment(*assignment),
+                    expression => ScalarBlockItem::Expression(expression),
+                },
             }
         }
         _ => panic!("block item grammar"),
