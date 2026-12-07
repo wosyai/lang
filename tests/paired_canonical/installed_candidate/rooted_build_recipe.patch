@@ -3095,10 +3095,10 @@ index 0000000..5b66da3
 +}
 diff --git a/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
 new file mode 100644
-index 0000000..44a9415
+index 0000000..6bf322f
 --- /dev/null
 +++ b/crates/wosy-cli/src/declared_artifact_delivery.rs
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,164 @@
 +//! The daemon's entire selected roster. An artifact index is not a binary
 +//! cache receipt: execution needs an independently verified variant result.
 +use std::{collections::BTreeMap, io};
@@ -3137,6 +3137,31 @@ index 0000000..44a9415
 +pub(super) struct ArtifactInput {
 +    pub(super) variant: Variant,
 +    pub(super) llvm: Vec<u8>,
++}
++
++/// Validate completeness against the authoritative manifest loaded for this
++/// command, not the response's own self-declared keys. A missing or extra
++/// variant makes the entire delivery unusable.
++pub(super) fn check_selected_variants(
++    received: &BTreeMap<String, ArtifactInput>,
++    target: &wosy_project::TargetConfig,
++    profile: &str,
++) -> Result<()> {
++    let target_profile = target.profiles.get(profile).ok_or("unknown artifact roster profile")?;
++    if !received.contains_key(&target_profile.main_artifact) {
++        return Err("selected artifact roster omitted the declared main variant".into());
++    }
++    let mut expected = target.artifacts.iter().filter_map(|(key, configuration)| {
++        configuration.profiles.get(profile)
++            .map(|selected| (key.as_str(), configuration.artifact.as_str(), selected.output.as_str()))
++    });
++    let actual = received.iter().map(|(key, input)| {
++        (key.as_str(), input.variant.artifact.as_str(), input.variant.output.as_str())
++    });
++    if !expected.by_ref().eq(actual) {
++        return Err("selected artifact roster does not match the declared profile variants".into());
++    }
++    Ok(())
 +}
 +
 +pub(super) async fn send(
@@ -6344,10 +6369,10 @@ index 0000000..99d4d99
 +}
 diff --git a/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
-index 0000000..f89a22f
+index 0000000..9171b2f
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_builder_client.rs
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,253 @@
 +use std::{fs::File, future::Future, path::PathBuf, time::Duration};
 +use tokio::io::{AsyncRead, AsyncWrite};
 +use wosy_cli::source_state::{
@@ -6588,6 +6613,7 @@ index 0000000..f89a22f
 +    owner: File,
 +    selected: BuildSourceSelection,
 +    profile: &str,
++    target_config: &wosy_project::TargetConfig,
 +    lifetime: Duration,
 +    sequence: u64,
 +    max_bytes: usize,
@@ -6595,7 +6621,9 @@ index 0000000..f89a22f
 +    tokio::time::timeout(lifetime, async {
 +        let root = selected.root;
 +        let mut stream = activate(owner, selected, profile, lifetime, sequence, BuildCommand::DeclaredInputs { max_bytes }).await?;
-+        super::declared_artifact_delivery::read(&mut stream, root, profile, sequence, max_bytes).await
++        let inputs = super::declared_artifact_delivery::read(&mut stream, root, profile, sequence, max_bytes).await?;
++        super::declared_artifact_delivery::check_selected_variants(&inputs, target_config, profile)?;
++        Ok(inputs)
 +    }).await?
 +}
 diff --git a/crates/wosy-cli/src/retained_daemon_client.rs b/crates/wosy-cli/src/retained_daemon_client.rs
