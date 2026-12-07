@@ -662,27 +662,81 @@ pub(super) fn emit_value_field_receiver<'ctx, 'module>(
     } else {
         let resolved = state.prepared_call(receiver)?
             .ok_or_else(|| "field projection requires a prepared fixed copy callable".to_owned())?;
-        let symbol = resolved.symbol()
-            .ok_or_else(|| "field projection requires a direct fixed copy callable".to_owned())?;
-        let target = state.functions.get(symbol)
-            .ok_or_else(|| "missing fixed copy callable for field projection".to_owned())?;
-        let matches_owner = matches!(state.signatures.get(symbol),
-            Some(ScalarType::Callable { outputs, .. })
-                if matches!(outputs.outputs.as_slice(), [output]
-                    if matches!(&output.ty, ScalarType::Struct(id) if id == owner)));
-        if !matches_owner || target.get_linkage() == Linkage::Internal
-            || state.dynamic_owner_outputs.get(symbol).map(|owners| &owners.dynamic).is_some_and(|owners| !owners.is_empty())
-            || !target.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) {
-            return Err("call result has no proven caller-owned storage for field projection".to_owned());
+        let projection_error = || "call result has no proven caller-owned storage for field projection".to_owned();
+        let matches_owner = |outputs: &crate::ScalarOutputSequence| {
+            matches!(outputs.outputs.first().map(|output| &output.ty),
+                Some(ScalarType::Struct(id)) if id == owner)
+                && outputs.outputs.iter().skip(1).all(|output|
+                    projection_discard_is_owner_free(state, &output.ty))
+        };
+        let inline_first = |ty: Option<BasicTypeEnum<'ctx>>, arity: usize| match ty {
+            Some(BasicTypeEnum::ArrayType(_)) => arity == 1,
+            Some(BasicTypeEnum::StructType(tuple)) => {
+                let fields = tuple.get_field_types();
+                arity > 1 && arity == fields.len()
+                    && fields.first().is_some_and(|field| field.is_array_type())
+            }
+            _ => false,
+        };
+        let safe_inline_result = match &resolved {
+            PreparedCall::Indirect(call) => {
+                let (parameters, outputs) = call.signature().ok_or_else(projection_error)?;
+                let signature = ScalarType::Callable {
+                    parameters: parameters.to_vec(), outputs: outputs.clone(),
+                };
+                let signature = match state.generic_substitutions {
+                    Some(substitutions) => crate::scalar::substitute_type(&signature, substitutions),
+                    None => signature,
+                };
+                let ScalarType::Callable { outputs, .. } = &signature else { unreachable!() };
+                // Invoking this exact signature returns the inline bytes by value.
+                // Invocation materializes those bytes in caller-owned storage.
+                if matches_owner(outputs) {
+                    let (abi, _) = callable_value::ordinary_entry_type(context, state, &signature)?;
+                    inline_first(abi.get_return_type(), outputs.outputs.len())
+                } else {
+                    false
+                }
+            }
+            PreparedCall::Symbol(symbol) => {
+                let symbol = symbol.as_ref();
+                let target = state.functions.get(symbol).ok_or_else(projection_error)?;
+                matches!(state.signatures.get(symbol),
+                    Some(ScalarType::Callable { outputs, .. }) if matches_owner(outputs)
+                        && inline_first(target.get_type().get_return_type(), outputs.outputs.len()))
+                    && target.get_linkage() != Linkage::Internal
+                    && !state.dynamic_owner_outputs.get(symbol).map(|owners| &owners.dynamic)
+                        .is_some_and(|owners| !owners.is_empty())
+            }
+            PreparedCall::Core(_) => false,
+        };
+        if !safe_inline_result {
+            return Err(projection_error());
         }
         match project {
             Some((module, modules)) => emit_project_expression(context, state, receiver, module, modules)?,
             None => emit_expression(context, state, receiver)?,
         }
     };
-    match take_basic(value)? {
+    // Discarding trailing owner-free copies must not skip evaluation of the
+    // call or any of its outputs. Project the first value after one emission.
+    let first = extract_output(state, &value, 0)?;
+    match take_basic(first)? {
         BasicValueEnum::PointerValue(pointer) => Ok(pointer),
         _ => Err("proven field receiver did not yield caller-owned storage".to_owned()),
+    }
+}
+
+fn projection_discard_is_owner_free(state: &EmitState<'_, '_>, ty: &ScalarType) -> bool {
+    match ty {
+        ScalarType::Unit | ScalarType::Bool | ScalarType::Char | ScalarType::F32 | ScalarType::F64 => true,
+        ty if integer_width(ty).is_some() => true,
+        ScalarType::Array { element, .. } => projection_discard_is_owner_free(state, element),
+        ScalarType::Struct(id) => structure(state.structs, id.clone()).is_ok_and(|definition| {
+            definition.copy_policy == crate::scalar::CopyPolicy::Copy
+                && definition.fields.iter().all(|field| projection_discard_is_owner_free(state, &field.ty))
+        }),
+        _ => false,
     }
 }
 
