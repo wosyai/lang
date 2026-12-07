@@ -2351,6 +2351,7 @@ fn runtime_array_assignment_provenance(
         ScalarExpression::Member { .. }
         | ScalarExpression::ArrayLiteral { .. }
         | ScalarExpression::If { .. }
+        | ScalarExpression::Match { .. }
         | ScalarExpression::Block(_) => RuntimeArrayAssignmentProvenance {
             result: RuntimeArrayResultProvenance::FreshCall,
             source_name: None,

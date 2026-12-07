@@ -10931,3 +10931,34 @@ enum Result { missing; payload(u8, u64); }
         assert!(text.contains("store i64 17"), "{text}");
     }
 }
+
+#[test]
+fn selected_match_array_result_owns_its_backing_until_receiver_scope_exit() {
+    let text = "%%start
+enum Data { bytes(u8[]); other(u8[]); }
+u8(Data) inspect = fn(sample) {
+    u8[] selected = match (sample) {
+        bytes(value) { value }
+        other(value) { value }
+    };
+    selected[0]
+};
+%%end";
+    let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let parsed = parse_source(source.clone(), text.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        declarations.clear_enum_development_gate_for_internal_test();
+        let prepared = prepare_scalar_project(vec![(declarations, Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout })
+            .unwrap_or_else(|error| panic!("{target_layout:?}: {:?}", error.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = emitted.expect("the selected array must keep the actual backing owner").to_text();
+            assert!(llvm.contains("phi { ptr, i64 }"), "{llvm}");
+            assert!(llvm.contains("selected_runtime_array_owner"), "{llvm}");
+        }
+    }
+}
