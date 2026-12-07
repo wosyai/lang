@@ -71,6 +71,7 @@ python3 "$scripts/compose_source.py" "$recipe" "$dev3" "$dev6" "$source_dir"
   python3 "$scripts/verify_shared_compiler.py" "$stage/owner.json" "$stage/cli.json" "$source_dir"
   sha256sum "$stage/bin/wosy" "$stage/libexec/wosy-main-flow-owner"
 ' bash "$stage" "$source_dir" "$scripts" "$profile"
+env -u WOSY_INCREMENTAL python3 -u "$scripts/dependency_owner_query_reuse.py" "$stage/bin/wosy"
 # Actual checks, parse and execution run without the Rust build slot.
 # Only the fixture commands which do perform Build acquire it.
 env -u WOSY_INCREMENTAL WOSY_TEST_ALL_ERRORS=1 \

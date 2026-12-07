@@ -199,10 +199,10 @@ index 0000000..eb0b069
 +}
 diff --git a/crates/wosy-cli/src/canonical_check_owner.rs b/crates/wosy-cli/src/canonical_check_owner.rs
 new file mode 100644
-index 0000000..1346ea0
+index 0000000..7fe0aef
 --- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_owner.rs
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,268 @@
 +//! Version 7 of the packaged private exchange. Custody is acquired before the
 +//! compiler loads the project. The same prepared compiler then evaluates and
 +//! renders its own result; the companion never parses or evaluates the program.
@@ -222,11 +222,12 @@ index 0000000..1346ea0
 +    if r.read_until(b'\n',&mut frame)?==0 || frame.last()!=Some(&b'\n'){return Err("truncated canonical Check exchange".into())}
 +    Ok(serde_json::from_slice(&frame)?)
 +}
-+#[derive(Deserialize, Eq, PartialEq)]
++#[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
 +#[serde(deny_unknown_fields)]
 +pub(super) struct CheckDemand {
 +    pub(super) main_flow_only: bool,
 +    pub(super) limit: Option<NonZeroUsize>,
++    pub(super) dependencies: bool,
 +}
 +#[derive(Deserialize)]
 +#[serde(deny_unknown_fields)]
@@ -280,6 +281,145 @@ index 0000000..1346ea0
 +    }
 +}
 +
++type AdmittedFiles = std::collections::BTreeMap<
++    wosy_project::SourceIdentity, (NodeId, NodeId, wosy_syntax::CanonicalCstRoot),
++>;
++
++fn authenticated_owner_selection(
++    root: &Path, demand: &CheckDemand, image: [u8; 32], selected: Selected, mut admitted: AdmittedFiles,
++) -> Result<(wosy_daemon::CanonicalCheckSelection, Vec<NodeId>)> {
++    if demand.main_flow_only && selected.graph.initialization_order.len() != selected.graph.nodes.len() {
++        return Err("main-flow Check received a dormant package projection".into());
++    }
++    if selected.graph.nodes.first().is_none_or(|m|Path::new(&m.source.project)!=root){
++        return Err("canonical Check graph belongs to a different project".into());
++    }
++    let policy = wosy_protocol::ParserPolicy {
++        categories: selected.categories.clone(),
++        schema: NodeId(*wosy_syntax::base_cst_schema()),
++    }.id();
++    let mut graph = blake3::Hasher::new_derive_key("WOSY installed Check source graph v1");
++    serde_json::to_writer(&mut graph, &selected.graph)?;
++    let mut files = Vec::with_capacity(selected.graph.nodes.len());
++    visit_canonical_check_modules(selected.graph, |module| {
++        let (observed_policy, file, cst) = admitted.remove(&module.source)
++            .ok_or("selected canonical module was not admitted during preparation")?;
++        if observed_policy != policy || cst.source.revision != module.content_revision.0 {
++            return Err("selected canonical module differs from the admitted authored state");
++        }
++        files.push(file);
++        Ok(cst.root.text().to_string())
++    }, |_| ())?;
++    if !admitted.is_empty() {
++        return Err("canonical selection omitted admitted authored files".into());
++    }
++    // Scope by the selected configuration and evaluator build, never by
++    // source text, module paths, or the complete selected source revision.
++    let mut digest=blake3::Hasher::new_derive_key("WOSY packaged typed Check query epoch v4");
++    serde_json::to_writer(&mut digest,&(&image,&selected.target,&selected.profile,
++        &selected.layout,&selected.categories,selected.opaque_artifact,&selected.exports))?;
++    let epoch=NodeId(*digest.finalize().as_bytes());
++    let selection = wosy_daemon::CanonicalCheckSelection {
++        project: root.to_str().ok_or("selected Check project path is not UTF-8")?.to_owned(),
++        target: selected.target,
++        profile: selected.profile,
++        main_flow_only: demand.main_flow_only,
++        graph: NodeId(*graph.finalize().as_bytes()),
++        configuration: NodeId(selected.manifest_digest),
++        epoch,
++    };
++    Ok((selection, files))
++}
++
++async fn prepare_owner(
++    root: &Path, target: Option<&str>, profile: &str, demand: CheckDemand,
++    image: [u8; 32], store: &wosy_daemon::SourceStore, has_shared_build_client: bool,
++    r: &mut impl BufRead, w: &mut impl Write,
++    assert_owner: impl FnOnce(&Selected) -> Result<()>,
++) -> Result<Option<(wosy_daemon::CanonicalCheckSelection, Vec<NodeId>)>> {
++    // The canonical frontend may reject the source before it has any
++    // admissible selection. This is a terminal compiler diagnostic, not
++    // a broken transport or another reason to evaluate the source.
++    let mut prepared_target = None::<String>;
++    let mut authored_view = None;
++    let mut missing = None;
++    let mut admitted = std::collections::BTreeMap::new();
++    loop {
++        match read::<DuringPreparation>(r)? {
++            DuringPreparation::Disposition(value) if value == "cancel" => return Ok(None),
++            DuringPreparation::Disposition(value) if value == "select" => {
++                if missing.is_some() { return Err("selected Check before completing its authored miss".into()); }
++                break;
++            }
++            DuringPreparation::Disposition(_) => return Err("invalid canonical Check preparation disposition".into()),
++            DuringPreparation::Authored(query) => {
++                if missing.is_some() { return Err("previous identical file receipt was not completed".into()); }
++                if query.file.project != query.source.project || query.file.package != query.source.package
++                    || query.file.path.as_path().to_str() != Some(query.source.path.as_str())
++                {
++                    return Err("authored CST probe has inconsistent compiler and project file identities".into());
++                }
++                if target.is_some_and(|v| v != query.target)
++                    || prepared_target.as_ref().is_some_and(|v| v != &query.target)
++                {
++                    return Err("authored CST probe differs from requested Check target".into());
++                }
++                if prepared_target.is_none() {
++                    if has_shared_build_client {
++                        authored_view = acknowledged_view(root, &query.target, store)?;
++                    }
++                    prepared_target = Some(query.target.clone());
++                }
++                let indexed = store.independently_retained_authored_file(&query.file, &query.source, &query.policy)?;
++                let restored = if indexed.is_some() { indexed } else {
++                    authored_view.as_ref().map(|view| {
++                        let key = wosy_protocol::FileKey::from(&query.file);
++                        view.authored_parse_file(&query.target, &key, &query.source, &query.policy)
++                    }).transpose()?.flatten()
++                };
++                #[derive(Serialize)]
++                struct AuthoredReply<T> { cst: Option<T> }
++                send(w, &AuthoredReply {
++                    cst: restored.as_ref().map(|item| super::authored_cst_wire::CompactCst(&item.cst.root)),
++                })?;
++                if let Some(restored) = restored {
++                    if admitted.insert(query.file, (query.policy.id(), restored.file, restored.cst)).is_some() {
++                        return Err("duplicate canonical Check source observation".into());
++                    }
++                } else {
++                    missing = Some(query);
++                }
++            }
++            DuringPreparation::Fresh(fresh) => {
++                let query = missing.take().ok_or("fresh authored data without a matching cache miss")?;
++                if fresh.source != query.source {
++                    return Err("fresh authored record differs from the exact cache miss".into());
++                }
++                let cst = super::authored_cst_wire::decode(fresh.source, fresh.cst)?;
++                let (file, delta) = wosy_cli::source_preparation::pack_authenticated_authored_file(
++                    &query.file, &query.policy, &cst, &fresh.comments)?;
++                store.retain_fresh_authored_file_from_bound_compiler(file, &delta, &query.policy).await?;
++                if admitted.insert(query.file, (query.policy.id(), file, cst)).is_some() {
++                    return Err("duplicate canonical Check source observation".into());
++                }
++                send(w, &"retained")?;
++            }
++        }
++    }
++    drop(authored_view);
++    let selected:Selected=read(r)?;
++    if prepared_target.as_ref().is_some_and(|name| name != &selected.target) {
++        return Err("selected target differs from authored CST probes".into());
++    }
++    if selected.profile!=profile || target.is_some_and(|t|t!=selected.target) || selected.demand!=demand {
++        return Err("canonical Check selection differs from requested target/profile/scope/limit".into());
++    }
++    assert_owner(&selected)?;
++    let (selection, files) = authenticated_owner_selection(root, &demand, image, selected, admitted)?;
++    send(w,&"selected")?;
++    Ok(Some((selection, files)))
++}
++
 +pub(super) async fn run(root:&Path,target:Option<&str>,profile:&str,demand:CheckDemand,image:[u8;32],
 +                        r:&mut impl BufRead,w:&mut impl Write)->Result<()> {
 +    let custody=SourceStoreCustody::try_acquire(root)?.ok_or("Check store is already reserved")?;
@@ -288,123 +428,40 @@ index 0000000..1346ea0
 +    let storage=SourceStorageWorker::new(Arc::clone(&store),tokio::runtime::Handle::current(),one,one,one)?;
 +    let result=async {
 +        send(w,&"ready")?;
-+        // The canonical frontend may reject the source before it has any
-+        // admissible selection. This is a terminal compiler diagnostic, not
-+        // a broken transport or another reason to evaluate the source.
-+        let mut prepared_target = None::<String>;
-+        let mut authored_view = None;
-+        let mut missing = None;
-+        let mut admitted = std::collections::BTreeMap::new();
-+        loop {
-+            match read::<DuringPreparation>(r)? {
-+                DuringPreparation::Disposition(value) if value == "cancel" => return Ok(()),
-+                DuringPreparation::Disposition(value) if value == "select" => {
-+                    if missing.is_some() { return Err("selected Check before completing its authored miss".into()); }
-+                    break;
-+                }
-+                DuringPreparation::Disposition(_) => return Err("invalid canonical Check preparation disposition".into()),
-+                DuringPreparation::Authored(query) => {
-+                    if missing.is_some() { return Err("previous identical file receipt was not completed".into()); }
-+                    if query.file.project != query.source.project || query.file.package != query.source.package
-+                        || query.file.path.as_path().to_str() != Some(query.source.path.as_str())
-+                    {
-+                        return Err("authored CST probe has inconsistent compiler and project file identities".into());
-+                    }
-+                    if target.is_some_and(|v| v != query.target)
-+                        || prepared_target.as_ref().is_some_and(|v| v != &query.target)
-+                    {
-+                        return Err("authored CST probe differs from requested Check target".into());
-+                    }
-+                    if prepared_target.is_none() {
-+                        authored_view = acknowledged_view(root, &query.target, &store)?;
-+                        prepared_target = Some(query.target.clone());
-+                    }
-+                    let indexed = store.independently_retained_authored_file(&query.file, &query.source, &query.policy)?;
-+                    let restored = if indexed.is_some() { indexed } else {
-+                        authored_view.as_ref().map(|view| {
-+                            let key = wosy_protocol::FileKey::from(&query.file);
-+                            view.authored_parse_file(&query.target, &key, &query.source, &query.policy)
-+                        }).transpose()?.flatten()
-+                    };
-+                    #[derive(Serialize)]
-+                    struct AuthoredReply<T> { cst: Option<T> }
-+                    send(w, &AuthoredReply {
-+                        cst: restored.as_ref().map(|item| super::authored_cst_wire::CompactCst(&item.cst.root)),
-+                    })?;
-+                    if let Some(restored) = restored {
-+                        if admitted.insert(query.file, (query.policy.id(), restored.file, restored.cst)).is_some() {
-+                            return Err("duplicate canonical Check source observation".into());
-+                        }
-+                    } else {
-+                        missing = Some(query);
-+                    }
-+                }
-+                DuringPreparation::Fresh(fresh) => {
-+                    let query = missing.take().ok_or("fresh authored data without a matching cache miss")?;
-+                    if fresh.source != query.source {
-+                        return Err("fresh authored record differs from the exact cache miss".into());
-+                    }
-+                    let cst = super::authored_cst_wire::decode(fresh.source, fresh.cst)?;
-+                    let (file, delta) = wosy_cli::source_preparation::pack_authenticated_authored_file(
-+                        &query.file, &query.policy, &cst, &fresh.comments)?;
-+                    store.retain_fresh_authored_file_from_bound_compiler(file, &delta, &query.policy).await?;
-+                    if admitted.insert(query.file, (query.policy.id(), file, cst)).is_some() {
-+                        return Err("duplicate canonical Check source observation".into());
-+                    }
-+                    send(w, &"retained")?;
-+                }
++        if demand.dependencies {
++            match read::<String>(r)?.as_str() {
++                "cancel" => return Ok(()),
++                "begin" => (),
++                _ => return Err("invalid dependency owner roster disposition".into()),
 +            }
-+        }
-+        drop(authored_view);
-+        let selected:Selected=read(r)?;
-+        if prepared_target.as_ref().is_some_and(|name| name != &selected.target) {
-+            return Err("selected target differs from authored CST probes".into());
-+        }
-+        if selected.profile!=profile || target.is_some_and(|t|t!=selected.target) || selected.demand!=demand {
-+            return Err("canonical Check selection differs from requested target/profile/scope/limit".into());
-+        }
-+        if demand.main_flow_only && selected.graph.initialization_order.len() != selected.graph.nodes.len() {
-+            return Err("main-flow Check received a dormant package projection".into());
-+        }
-+        if selected.graph.nodes.first().is_none_or(|m|Path::new(&m.source.project)!=root){
-+            return Err("canonical Check graph belongs to a different project".into());
-+        }
-+        let policy = wosy_protocol::ParserPolicy {
-+            categories: selected.categories.clone(),
-+            schema: NodeId(*wosy_syntax::base_cst_schema()),
-+        }.id();
-+        let mut graph = blake3::Hasher::new_derive_key("WOSY installed Check source graph v1");
-+        serde_json::to_writer(&mut graph, &selected.graph)?;
-+        let mut files = Vec::with_capacity(selected.graph.nodes.len());
-+        visit_canonical_check_modules(selected.graph, |module| {
-+            let (observed_policy, file, cst) = admitted.remove(&module.source)
-+                .ok_or("selected canonical module was not admitted during preparation")?;
-+            if observed_policy != policy || cst.source.revision != module.content_revision.0 {
-+                return Err("selected canonical module differs from the admitted authored state");
++            // Reuse project resolution; no compiler or source parsing here.
++            let (_, _, dependencies) = wosy_project::ProjectConfiguration::load_with_dependency_check_targets(root)?;
++            let mut owners = Vec::with_capacity(1 + dependencies.len());
++            let Some((selection, files)) = prepare_owner(root, target, profile, demand, image, &store, true, r, w, |_| Ok(())).await? else {
++                return Ok(());
++            };
++            owners.push(super::canonical_check_queries::OwnerQueries::new(selection, files));
++            for dependency in dependencies {
++                let demand = CheckDemand { main_flow_only: false, ..demand };
++                let Some((selection, files)) = prepare_owner(&dependency.project.root, Some(&dependency.target),
++                    &dependency.profile, demand, image, &store, false, r, w, |actual| {
++                        let expected_manifest = blake3::hash(dependency.manifest.raw().as_bytes());
++                        if actual.manifest_digest != *expected_manifest.as_bytes()
++                            || actual.categories != dependency.project.comment_categories
++                            || actual.layout != dependency.layout
++                            || actual.opaque_artifact != dependency.opaque_artifact
++                            || actual.exports != dependency.exports
++                        { return Err("Check dependency selection differs from its resolved owner".into()); }
++                        Ok(())
++                    }).await? else { return Ok(()); };
++                owners.push(super::canonical_check_queries::OwnerQueries::new(selection, files));
 +            }
-+            files.push(file);
-+            Ok(cst.root.text().to_string())
-+        }, |_| ())?;
-+        if !admitted.is_empty() {
-+            return Err("canonical selection omitted admitted authored files".into());
++            super::canonical_check_queries::exchange_roster(&storage, owners, r, w).await?;
++        } else {
++            let Some((selection, files)) = prepare_owner(root, target, profile, demand, image, &store, true, r, w, |_| Ok(())).await?
++                else { return Ok(()); };
++            super::canonical_check_queries::exchange(&storage, selection, files, r, w).await?;
 +        }
-+        // Scope by the selected configuration and evaluator build, never by
-+        // source text, module paths, or the complete selected source revision.
-+        let mut digest=blake3::Hasher::new_derive_key("WOSY packaged typed Check query epoch v4");
-+        serde_json::to_writer(&mut digest,&(&image,&selected.target,&selected.profile,
-+            &selected.layout,&selected.categories,selected.opaque_artifact,&selected.exports))?;
-+        let epoch=NodeId(*digest.finalize().as_bytes());
-+        send(w,&"selected")?;
-+        let selection = wosy_daemon::CanonicalCheckSelection {
-+            project: root.to_str().ok_or("selected Check project path is not UTF-8")?.to_owned(),
-+            target: selected.target,
-+            profile: selected.profile,
-+            main_flow_only: demand.main_flow_only,
-+            graph: NodeId(*graph.finalize().as_bytes()),
-+            configuration: NodeId(selected.manifest_digest),
-+            epoch,
-+        };
-+        super::canonical_check_queries::exchange(&storage,selection,files,r,w).await?;
 +        // Keep the normal project custody through the compiler's own publication.
 +        let published:String=read(r)?;
 +        if !matches!(published.as_str(),"published"|"publication_failed"){return Err("canonical Check publication not acknowledged".into())}
@@ -415,7 +472,7 @@ index 0000000..1346ea0
 +    result
 +}
 diff --git a/crates/wosy-cli/src/canonical_check_queries.rs b/crates/wosy-cli/src/canonical_check_queries.rs
-index 4627236..cbe4e2f 100644
+index 4627236..87ca664 100644
 --- a/crates/wosy-cli/src/canonical_check_queries.rs
 +++ b/crates/wosy-cli/src/canonical_check_queries.rs
 @@ -2,7 +2,7 @@
@@ -427,30 +484,138 @@ index 4627236..cbe4e2f 100644
  use wosy_protocol::{NodeId, canonical_check_value::ScalarFact};
  use super::canonical_check_owner::{read, send, Result};
 
-@@ -63,8 +63,10 @@ enum Reply {
+@@ -62,47 +62,100 @@ enum Reply {
+     Committed,
  }
 
- pub(super) async fn exchange(
+-pub(super) async fn exchange(
 -    storage: &SourceStorageWorker, epoch: NodeId, r: &mut impl BufRead, w: &mut impl Write,
+-) -> Result<()> {
+-    // An offered proof is not evidence of reuse. Only the provider's
+-    // Restore after decoding it makes its result available to dependents.
+-    let mut offered = BTreeMap::new();
+-    let mut confirmed = BTreeMap::new();
+-    loop {
+-        let request: Request = read(r)?;
+-        let canonical_query = |query: &Query| -> Result<CanonicalCheckQuery> {
+-            let dependencies = query.dependencies.iter().map(|dependency| {
+-                dependency.confirmed(&confirmed)
+-            }).collect::<Result<Vec<_>>>()?;
+-            Ok(CanonicalCheckQuery { epoch, input: NodeId(query.id), dependencies })
+-        };
+-        match request {
++pub(super) struct OwnerQueries {
++    selection: CanonicalCheckSelection,
++    files: Vec<NodeId>,
++    // An offered proof is not evidence of reuse.
++    offered: BTreeMap<Query, ConfirmedQuery>,
++    confirmed: BTreeMap<[u8; 32], ConfirmedQuery>,
++}
++
++impl OwnerQueries {
++    pub(super) fn new(selection: CanonicalCheckSelection, files: Vec<NodeId>) -> Self {
++        Self { selection, files, offered: BTreeMap::new(), confirmed: BTreeMap::new() }
++    }
++
++    fn canonical_query(&self, query: &Query) -> Result<CanonicalCheckQuery> {
++        let dependencies = query.dependencies.iter().map(|dependency| {
++            dependency.confirmed(&self.confirmed)
++        }).collect::<Result<Vec<_>>>()?;
++        Ok(CanonicalCheckQuery { epoch: self.selection.epoch, input: NodeId(query.id), dependencies })
++    }
++
++    async fn answer(&mut self, storage: &SourceStorageWorker, request: Request) -> Result<Reply> {
++        Ok(match request {
+             Request::Load { query } => {
+-                let result = storage.load_canonical_check_query(canonical_query(&query)?).await?;
+-                let proof = match result {
+-                    Some(result) => {
+-                        offered.insert(query, ConfirmedQuery { proof: result.node, scalar_fact: result.scalar_fact });
+-                        Some(result.proof)
+-                    }
+-                    None => None,
+-                };
+-                send(w, &Reply::Loaded { proof })?;
++                let result = storage.load_canonical_check_query(self.canonical_query(&query)?).await?;
++                let proof = result.map(|result| {
++                    self.offered.insert(query, ConfirmedQuery { proof: result.node, scalar_fact: result.scalar_fact });
++                    result.proof
++                });
++                Reply::Loaded { proof }
+             }
+             Request::Restore { query } => {
+-                let _ = canonical_query(&query)?;
+-                let node = offered.remove(&query).ok_or("Check evaluator reported a restore without a matching offer")?;
+-                confirm(&mut confirmed, query.id, node)?;
+-                send(w, &Reply::Recorded)?;
++                let _ = self.canonical_query(&query)?;
++                let node = self.offered.remove(&query).ok_or("Check evaluator reported a restore without a matching offer")?;
++                confirm(&mut self.confirmed, query.id, node)?;
++                Reply::Recorded
+             }
+             Request::Save { query, proof, scalar_fact } => {
+-                let (proof, scalar_fact) = storage.save_canonical_check_query_with_fact(canonical_query(&query)?, proof, scalar_fact).await?;
++                let (proof, scalar_fact) = storage.save_canonical_check_query_with_fact(self.canonical_query(&query)?, proof, scalar_fact).await?;
+                 let node = ConfirmedQuery { proof, scalar_fact };
+-                offered.remove(&query);
+-                confirm(&mut confirmed, query.id, node)?;
+-                send(w, &Reply::Recorded)?;
++                self.offered.remove(&query);
++                confirm(&mut self.confirmed, query.id, node)?;
++                Reply::Recorded
++            }
++            Request::Done => return Err("Check evaluator tried to finish one owner in the middle of an exchange".into()),
++        })
++    }
++
++    async fn commit(self, storage: &SourceStorageWorker) -> Result<()> {
++        // Retain only actual confirmed derivations, not offered records or
++        // queries beyond a bounded invocation's observed prefix.
++        let queries = self.confirmed.values().map(|query| query.proof).collect();
++        storage.retain_canonical_check_selection(self.selection, self.files, queries).await?;
++        Ok(())
++    }
++}
++
++pub(super) async fn exchange(
 +    storage: &SourceStorageWorker, selection: CanonicalCheckSelection, files: Vec<NodeId>,
 +    r: &mut impl BufRead, w: &mut impl Write,
- ) -> Result<()> {
-+    let epoch = selection.epoch;
-     // An offered proof is not evidence of reuse. Only the provider's
-     // Restore after decoding it makes its result available to dependents.
-     let mut offered = BTreeMap::new();
-@@ -102,7 +104,13 @@ pub(super) async fn exchange(
-                 confirm(&mut confirmed, query.id, node)?;
-                 send(w, &Reply::Recorded)?;
++) -> Result<()> {
++    let mut owner = OwnerQueries::new(selection, files);
++    loop {
++        let request: Request = read(r)?;
++        if matches!(request, Request::Done) {
++            owner.commit(storage).await?;
++            return send(w, &Reply::Committed);
++        }
++        send(w, &owner.answer(storage, request).await?)?;
++    }
++}
++
++#[derive(Deserialize)]
++#[serde(tag = "route", rename_all = "snake_case", deny_unknown_fields)]
++enum RoutedRequest {
++    Owner { owner: usize, request: Request },
++    Complete,
++}
++
++/// A single authenticated command may prepare multiple owners, but each
++/// owner's confirmed derivation roster and evaluator epoch stay separate.
++pub(super) async fn exchange_roster(
++    storage: &SourceStorageWorker, mut owners: Vec<OwnerQueries>,
++    r: &mut impl BufRead, w: &mut impl Write,
++) -> Result<()> {
++    loop {
++        match read::<RoutedRequest>(r)? {
++            RoutedRequest::Owner { owner, request } => {
++                let state = owners.get_mut(owner).ok_or("Check query addressed an unselected package owner")?;
++                send(w, &state.answer(storage, request).await?)?;
++            }
++            RoutedRequest::Complete => {
++                for owner in owners { owner.commit(storage).await?; }
++                return send(w, &Reply::Committed);
              }
 -            Request::Done => return send(w, &Reply::Committed),
-+            Request::Done => {
-+                // Retain only actual confirmed derivations, not offered records
-+                // or queries beyond a bounded invocation's observed prefix.
-+                let queries = confirmed.values().map(|query| query.proof).collect();
-+                storage.retain_canonical_check_selection(selection, files, queries).await?;
-+                return send(w, &Reply::Committed);
-+            }
          }
      }
  }
@@ -627,7 +792,7 @@ index 648189b..76af45f 100644
              }
          };
 diff --git a/crates/wosy-cli/src/configured_check.rs b/crates/wosy-cli/src/configured_check.rs
-index dcd5e49..443130b 100644
+index dcd5e49..6654ea5 100644
 --- a/crates/wosy-cli/src/configured_check.rs
 +++ b/crates/wosy-cli/src/configured_check.rs
 @@ -9,7 +9,7 @@ use wosy_compiler::{
@@ -696,7 +861,7 @@ index dcd5e49..443130b 100644
  }
 
  pub(crate) fn check_target_with_private_authored_limit(
-@@ -319,11 +332,12 @@ pub(crate) fn check_target_with_private_authored_limit(
+@@ -319,11 +332,20 @@ pub(crate) fn check_target_with_private_authored_limit(
  ) -> Result<Vec<ConfiguredCheckReceipt>, ConfiguredCheckLoadError> {
      let prepared = prepare_configured_target(root, target, profile, scope,
          (scope == ScalarCheckerScope::MainFlowOnly).then(Vec::new))?;
@@ -708,10 +873,18 @@ index dcd5e49..443130b 100644
 +pub(crate) fn run_private_prepared_owners(
      prepared: Vec<PreparedConfiguredCheckReceipt>, limit: std::num::NonZeroUsize,
 +    queries: Option<std::rc::Rc<dyn wosy_compiler::ScalarCheckQueryStore>>,
++) -> Vec<ConfiguredCheckReceipt> {
++    run_private_prepared_owners_with_sessions(prepared, limit,
++        |index| (index == 0).then(|| queries.clone()).flatten())
++}
++
++pub(crate) fn run_private_prepared_owners_with_sessions(
++    prepared: Vec<PreparedConfiguredCheckReceipt>, limit: std::num::NonZeroUsize,
++    mut sessions: impl FnMut(usize) -> Option<std::rc::Rc<dyn wosy_compiler::ScalarCheckQueryStore>>,
  ) -> Vec<ConfiguredCheckReceipt> {
      // Input failures precede selection and any staged output, even if a
      // previous package would exhaust the shared authored quota.
-@@ -338,7 +352,7 @@ fn run_private_prepared_owners(
+@@ -338,7 +360,7 @@ fn run_private_prepared_owners(
          DependencyBoundedProof(PreparedScalarOrderedCheck),
      }
      let mut owners = Vec::with_capacity(prepared.len());
@@ -720,26 +893,76 @@ index dcd5e49..443130b 100644
          let classified = check.and_then(|check| {
              if index == 0 {
                  return Ok(Owner::Primary(check));
-@@ -381,6 +395,8 @@ fn run_private_prepared_owners(
+@@ -359,10 +381,14 @@ fn run_private_prepared_owners(
+     }
+     let mut remaining = limit.get();
+     let mut selected = Vec::new();
+-    for (root, texts, owner) in owners {
++    for (index, (root, texts, owner)) in owners.into_iter().enumerate() {
++        let queries = sessions(index);
+         let owner = match owner {
+             Owner::DependencyProofOnly(check) => {
+-                let outcome = check.run().and_then(|report| {
++                let evaluated = if let Some(queries) = queries {
++                    check.run_ordered_with_queries(queries).0
++                } else { check.run() };
++                let outcome = evaluated.and_then(|report| {
+                     if report.directives.is_empty() { Ok(report) }
+                     else { Err(ScalarOrderedCheckerOutcome::Unsupported) }
+                 });
+@@ -371,7 +397,9 @@ fn run_private_prepared_owners(
+                 continue;
+             }
+             Owner::DependencyBoundedProof(check) if remaining == 0 => {
+-                let outcome = check.run_private_proofs_after_command_cap();
++                let outcome = if let Some(queries) = queries {
++                    check.run_private_proofs_after_cap_with_query_store(queries)
++                } else { check.run_private_proofs_after_command_cap() };
+                 if outcome.is_err() { return vec![ConfiguredCheckReceipt { root, outcome, texts }]; }
+                 selected.push(ConfiguredCheckReceipt { root, outcome, texts });
+                 continue;
+@@ -379,10 +407,14 @@ fn run_private_prepared_owners(
+             authored => authored,
+         };
          let Some(cap) = std::num::NonZeroUsize::new(remaining) else { continue; };
-         let (report, completion) = match match owner {
-             Owner::ProofFree(owner) => owner.run_report(cap),
-+            Owner::Primary(owner) if queries.is_some() => owner
-+                .run_private_authored_root_with_queries(cap, queries.as_ref().unwrap().clone()).0,
-             Owner::Primary(owner) | Owner::DependencyBoundedProof(owner) => owner.run_private_authored_root(cap),
-             Owner::DependencyProofOnly(_) => unreachable!("formal owners do not use the authored quota"),
+-        let (report, completion) = match match owner {
+-            Owner::ProofFree(owner) => owner.run_report(cap),
+-            Owner::Primary(owner) | Owner::DependencyBoundedProof(owner) => owner.run_private_authored_root(cap),
+-            Owner::DependencyProofOnly(_) => unreachable!("formal owners do not use the authored quota"),
++        let (report, completion) = match match (owner, queries) {
++            (Owner::ProofFree(owner), Some(store)) => owner.run_report_with_query_store(cap, store),
++            (Owner::ProofFree(owner), None) => owner.run_report(cap),
++            (Owner::Primary(owner) | Owner::DependencyBoundedProof(owner), Some(store)) =>
++                owner.run_private_authored_root_with_queries(cap, store).0,
++            (Owner::Primary(owner) | Owner::DependencyBoundedProof(owner), None) =>
++                owner.run_private_authored_root(cap),
++            (Owner::DependencyProofOnly(_), _) => unreachable!("formal owners do not use the authored quota"),
          } {
-@@ -421,7 +437,8 @@ fn prepare_resolved_dependency_primary(
+             Ok(report) => report,
+             Err(error) => return vec![ConfiguredCheckReceipt { root, outcome: Err(error), texts }],
+@@ -418,10 +450,20 @@ pub(crate) fn check_direct_dependency_primary(
+
+ fn prepare_resolved_dependency_primary(
+     selection: &wosy_project::DirectDependencyCheckTarget,
++) -> Result<PreparedConfiguredCheckReceipt, ConfiguredCheckLoadError> {
++    prepare_resolved_dependency_primary_with_cst(selection, |_, _| Ok(None), |_, _| Ok(()))
++}
++
++pub(crate) fn prepare_resolved_dependency_primary_with_cst(
++    selection: &wosy_project::DirectDependencyCheckTarget,
++    retained: impl FnMut(&wosy_project::SourceIdentity, &wosy_syntax::SourceIdentity)
++        -> Result<Option<wosy_syntax::CanonicalCstRoot>, String>,
++    observe: impl FnMut(&wosy_project::SourceIdentity, &wosy_syntax::FreshParseResult) -> Result<(), String>,
  ) -> Result<PreparedConfiguredCheckReceipt, ConfiguredCheckLoadError> {
      prepare_configured_proof_scope(
          &selection.project, &selection.configuration, selection.layout, ScalarCheckerScope::CurrentPackage,
 -        DormantSelection::DeclaredPackage(selection.source_directory.clone()), selection.git_checkout.as_ref(), selection.opaque_artifact, selection.exports.as_ref(),
 +        DormantSelection::DeclaredPackage(selection.source_directory.clone()), selection.git_checkout.as_ref(),
-+        selection.opaque_artifact, selection.exports.as_ref(), |_, _| Ok(None), |_, _| Ok(()),
++        selection.opaque_artifact, selection.exports.as_ref(), retained, observe,
      )
  }
 
-@@ -431,6 +448,9 @@ fn prepare_configured_proof_scope(
+@@ -431,6 +473,9 @@ fn prepare_configured_proof_scope(
      checkout: Option<&wosy_project::packages::GitDirectory>,
      opaque_artifact: bool,
      exports: Option<&BTreeMap<String, String>>,
@@ -749,7 +972,7 @@ index dcd5e49..443130b 100644
  ) -> Result<PreparedConfiguredCheckReceipt, ConfiguredCheckLoadError> {
      use ConfiguredCheckLoadError as LoadError;
      let root = project.root.as_path();
-@@ -455,13 +475,15 @@ fn prepare_configured_proof_scope(
+@@ -455,13 +500,15 @@ fn prepare_configured_proof_scope(
              (CanonicalLoadPurpose::PackageProofs(sources, checkout.cloned()), (paths, true))
          }
      };
@@ -767,7 +990,7 @@ index dcd5e49..443130b 100644
          .map_err(LoadError::Dormant)?;
      let selected_root = loaded.graph.nodes.first().map(|entry| crate::canonical_loader::compiler_source_identity(&entry.source, &entry.content_revision));
      let check = prepare_loaded_scalar_ordered_local_proof_contexts(
-@@ -476,7 +498,7 @@ fn prepare_configured_proof_scope(
+@@ -476,7 +523,7 @@ fn prepare_configured_proof_scope(
          Some(_) => Ok(prepared),
          None => Err(ScalarOrderedCheckerOutcome::Unsupported),
      });
@@ -822,10 +1045,10 @@ index ae9c58c..e5f0ee8 100644
  The two-pin integration patch and reproduction instructions live in
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
-index 48eb93e..d271c13 100644
+index 48eb93e..fecdfc6 100644
 --- a/crates/wosy-cli/src/installed_main_flow.rs
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -3,21 +3,36 @@
+@@ -3,21 +3,37 @@
 
  const PACKAGED_OWNER_BLAKE3: Option<&str> = option_env!("WOSY_INSTALLED_MAIN_FLOW_OWNER_BLAKE3");
 
@@ -844,12 +1067,13 @@ index 48eb93e..d271c13 100644
 +struct CheckDemand {
 +    main_flow_only: bool,
 +    limit: Option<NonZeroUsize>,
++    dependencies: bool,
 +}
 +
 +pub(crate) fn dispatch(target: Option<&str>, profile: &str, main_flow_only: bool,
-+                       limit: Option<NonZeroUsize>) -> Option<Result<u8, String>> {
++                       limit: Option<NonZeroUsize>, dependencies: bool) -> Option<Result<u8, String>> {
 +    PACKAGED_OWNER_BLAKE3.map(|digest| {
-+        run_installed(digest, target, profile, CheckDemand { main_flow_only, limit })
++        run_installed(digest, target, profile, CheckDemand { main_flow_only, limit, dependencies })
 +    })
  }
 
@@ -867,7 +1091,7 @@ index 48eb93e..d271c13 100644
          os::fd::{AsRawFd, OwnedFd}, os::unix::{fs::OpenOptionsExt, net::UnixStream},
          path::Path, process::{Command, Stdio}};
 
-@@ -27,6 +42,7 @@ fn run_installed(digest: &str, target: Option<&str>, profile: &str) -> Result<u8
+@@ -27,6 +43,7 @@ fn run_installed(digest: &str, target: Option<&str>, profile: &str) -> Result<u8
          root: &'a Path,
          target: Option<&'a str>,
          profile: &'a str,
@@ -875,16 +1099,16 @@ index 48eb93e..d271c13 100644
          provider_blake3: String,
      }
 
-@@ -56,7 +72,7 @@ fn run_installed(digest: &str, target: Option<&str>, profile: &str) -> Result<u8
+@@ -56,7 +73,7 @@ fn run_installed(digest: &str, target: Option<&str>, profile: &str) -> Result<u8
      let mut running = File::open("/proc/self/exe").map_err(|_| error("cannot open the running Check image"))?;
      let provider_blake3 = blake3::Hasher::new().update_reader(&mut running)
          .map_err(|_| error("cannot hash the running Check image"))?.finalize().to_hex().to_string();
 -    let mut payload = serde_json::to_vec(&SelectedCheck { version: 1, root: &root, target, profile, provider_blake3 })
-+    let mut payload = serde_json::to_vec(&SelectedCheck { version: 8, root: &root, target, profile, demand, provider_blake3 })
++    let mut payload = serde_json::to_vec(&SelectedCheck { version: 9, root: &root, target, profile, demand, provider_blake3 })
          .map_err(|e| error(&e.to_string()))?;
      payload.push(b'\n');
      let (mut channel, peer) = UnixStream::pair().map_err(|e| error(&e.to_string()))?;
-@@ -66,13 +82,247 @@ fn run_installed(digest: &str, target: Option<&str>, profile: &str) -> Result<u8
+@@ -66,13 +83,304 @@ fn run_installed(digest: &str, target: Option<&str>, profile: &str) -> Result<u8
          .arg("main-flow-owner").env_clear().stdin(Stdio::from(OwnedFd::from(peer)))
          .stdout(Stdio::inherit()).stderr(Stdio::inherit())
          .spawn().map_err(|e| error(&e.to_string()))?;
@@ -926,7 +1150,13 @@ index 48eb93e..d271c13 100644
 +    let mut inbox=std::io::BufReader::new(channel.try_clone().map_err(|e|e.to_string())?);
 +    if read::<String>(&mut inbox)?!="ready"{return Err("Check owner failed to acquire custody".into())}
 +    *waiting_for_selection=true;
-+    let (config,manifest)=ProjectConfiguration::load_with_manifest(root).map_err(|e|format!("check: invalid manifest: {e}"))?;
++    let (config, manifest, dependencies) = if demand.dependencies {
++        ProjectConfiguration::load_with_dependency_check_targets(root)
++            .map_err(|error| crate::format_configured_check_error(cfg::ConfiguredCheckLoadError::Dependency(error), demand.limit))?
++    } else {
++        let (config, manifest) = ProjectConfiguration::load_with_manifest(root).map_err(|e|format!("check: invalid manifest: {e}"))?;
++        (config, manifest, Vec::new())
++    };
 +    let name=config.resolve_target(target).map_err(|_|"check: invalid target")?;
 +    let project=crate::ProjectContext::from_manifest(root,&name,manifest.as_table()).map_err(|_|"check: invalid target")?;
 +    let (_,_,artifact,_)=config.artifact_profile(&name,profile).map_err(|_|"check: invalid target profile")?;
@@ -939,10 +1169,6 @@ index 48eb93e..d271c13 100644
 +        file: &'a wosy_project::SourceIdentity,
 +        source: &'a wosy_syntax::SourceIdentity,
 +    }
-+    let policy = wosy_protocol::ParserPolicy {
-+        categories: project.comment_categories.clone(),
-+        schema: wosy_protocol::NodeId(*wosy_syntax::base_cst_schema()),
-+    };
 +    #[derive(serde::Deserialize)]
 +    #[serde(deny_unknown_fields)]
 +    struct AuthoredReply {
@@ -954,14 +1180,34 @@ index 48eb93e..d271c13 100644
 +        cst: crate::authored_cst_wire::CompactCst<'a>,
 +        comments: &'a [wosy_syntax::TypedComment],
 +    }
-+    let prepared = {
-+        let wire = std::cell::RefCell::new((&mut *channel, &mut inbox));
-+        cfg::prepare_target_from_manifest_with_cst(root, &config, &manifest, Some(&name), profile,
-+            scope, demand.main_flow_only.then(Vec::new), |file, source| {
++    #[derive(serde::Serialize)]
++    struct Selection<'a> { target:&'a str,profile:&'a str,layout:wosy_project::TargetLayout,
++        categories:&'a [String],opaque_artifact:bool,exports:&'a Option<std::collections::BTreeMap<String,String>>,
++        demand:CheckDemand,manifest_digest:[u8;32],graph:&'a wosy_project::SourceGraph }
++    type RetainedCst<'a> = dyn FnMut(&wosy_project::SourceIdentity, &wosy_syntax::SourceIdentity)
++        -> Result<Option<wosy_syntax::CanonicalCstRoot>, String> + 'a;
++    type ObserveCst<'a> = dyn FnMut(&wosy_project::SourceIdentity, &wosy_syntax::FreshParseResult)
++        -> Result<(), String> + 'a;
++
++    fn prepare_owner(
++        target: &str, profile: &str, layout: wosy_project::TargetLayout, categories: &[String],
++        opaque_artifact: bool, exports: &Option<std::collections::BTreeMap<String,String>>,
++        manifest: &toml_edit::ImDocument<String>, demand: CheckDemand,
++        channel: &mut std::os::unix::net::UnixStream,
++        inbox: &mut std::io::BufReader<std::os::unix::net::UnixStream>,
++        prepare: impl FnOnce(&mut RetainedCst<'_>, &mut ObserveCst<'_>)
++            -> Result<cfg::PreparedConfiguredCheckReceipt, cfg::ConfiguredCheckLoadError>,
++    ) -> Result<cfg::PreparedConfiguredCheckReceipt, String> {
++        let policy = wosy_protocol::ParserPolicy {
++            categories: categories.to_vec(),
++            schema: wosy_protocol::NodeId(*wosy_syntax::base_cst_schema()),
++        };
++        let prepared = {
++            let wire = std::cell::RefCell::new((&mut *channel, &mut *inbox));
++            prepare(&mut |file, source| {
 +                let mut wire = wire.borrow_mut();
-+                send(wire.0, &AuthoredQuery { target: &name, policy: policy.clone(), file, source })?;
++                send(wire.0, &AuthoredQuery { target, policy: policy.clone(), file, source })?;
 +                let reply: AuthoredReply = read(wire.1)?;
-+                // Temporary isolated image qualification only.
 +                #[cfg(feature = "installed-cache-fixture")]
 +                if let Some(path) = std::env::var_os("WOSY_TEST_AUTHORED_CST_RECEIPTS") {
 +                    let mut stream = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| e.to_string())?;
@@ -969,7 +1215,7 @@ index 48eb93e..d271c13 100644
 +                }
 +                reply.cst.map(|events| crate::authored_cst_wire::decode(source.clone(), events))
 +                    .transpose().map_err(str::to_owned)
-+            }, |_, fresh| {
++            }, &mut |_, fresh| {
 +                let result = fresh.result();
 +                let mut wire = wire.borrow_mut();
 +                send(wire.0, &FreshAuthored {
@@ -980,24 +1226,39 @@ index 48eb93e..d271c13 100644
 +                if read::<String>(wire.1)? != "retained" { return Err("fresh authored state was not retained".into()); }
 +                Ok(())
 +            }).map_err(|error| crate::format_configured_check_error(error, demand.limit))?
-+    };
-+    #[derive(serde::Serialize)]
-+    struct Selection<'a> { target:&'a str,profile:&'a str,layout:wosy_project::TargetLayout,
-+        categories:&'a [String],opaque_artifact:bool,exports:&'a Option<std::collections::BTreeMap<String,String>>,
-+        demand:CheckDemand,manifest_digest:[u8;32],graph:&'a wosy_project::SourceGraph }
-+    *waiting_for_selection=false;
-+    send(channel,&"select")?;
-+    send(channel,&Selection{target:&name,profile,layout:artifact.target_layout()?,categories:&project.comment_categories,
-+        opaque_artifact:config.builders.contains_key(&artifact.builder),exports:&artifact.exports,
-+        demand, manifest_digest:*blake3::hash(manifest.raw().as_bytes()).as_bytes(),graph:&prepared.graph})?;
-+    if read::<String>(&mut inbox)? != "selected" {
-+        return Err("Check owner rejected the selected configuration".into());
++        };
++        send(channel,&"select")?;
++        send(channel,&Selection{target,profile,layout,categories,
++            opaque_artifact,exports,demand,manifest_digest:*blake3::hash(manifest.raw().as_bytes()).as_bytes(),graph:&prepared.graph})?;
++        if read::<String>(inbox)? != "selected" { return Err("Check owner rejected the selected configuration".into()); }
++        Ok(prepared)
 +    }
++
++    if demand.dependencies { send(channel, &"begin")?; }
++    let mut prepared = Vec::with_capacity(1 + dependencies.len());
++    prepared.push(prepare_owner(&name, profile, artifact.target_layout()?, &project.comment_categories,
++        config.builders.contains_key(&artifact.builder), &artifact.exports, &manifest, demand, channel, &mut inbox,
++        |retained, observe| cfg::prepare_target_from_manifest_with_cst(root, &config, &manifest, Some(&name), profile,
++            scope, demand.main_flow_only.then(Vec::new), retained, observe),
++    )?);
++    for dependency in dependencies {
++        let dependency_demand = CheckDemand { main_flow_only: false, ..demand };
++        prepared.push(prepare_owner(&dependency.target, &dependency.profile, dependency.layout, &dependency.project.comment_categories,
++            dependency.opaque_artifact, &dependency.exports, &dependency.manifest, dependency_demand, channel, &mut inbox,
++            |retained, observe| cfg::prepare_resolved_dependency_primary_with_cst(&dependency, retained, observe),
++        )?);
++    }
++    *waiting_for_selection = false;
 +    use std::{cell::RefCell, io::BufReader, os::unix::net::UnixStream, rc::Rc};
 +    type Wire = (UnixStream, BufReader<UnixStream>);
-+    struct Queries {
++    struct QueryConnection {
 +        wire: RefCell<Wire>,
 +        first_error: RefCell<Option<String>>,
++    }
++    struct Queries {
++        connection: Rc<QueryConnection>,
++        owner: usize,
++        dependencies: bool,
 +    }
 +    #[derive(serde::Serialize)]
 +    struct Query { id: [u8; 32], dependencies: Vec<WireDependency> }
@@ -1026,6 +1287,12 @@ index 48eb93e..d271c13 100644
 +        Save { query: Query, proof: &'a [u8], #[serde(skip_serializing_if = "Option::is_none")] scalar_fact: Option<wosy_compiler::ProducedCheckScalar> },
 +        Done,
 +    }
++    #[derive(serde::Serialize)]
++    #[serde(tag = "route", rename_all = "snake_case")]
++    enum RoutedRequest<'a> {
++        Owner { owner: usize, request: Request<'a> },
++        Complete,
++    }
 +    #[derive(serde::Deserialize)]
 +    #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 +    enum Reply {
@@ -1034,8 +1301,8 @@ index 48eb93e..d271c13 100644
 +        Committed,
 +    }
 +
-+    impl Queries {
-+        fn exchange(&self, request: Request<'_>) -> Result<Reply, String> {
++    impl QueryConnection {
++        fn exchange(&self, request: impl serde::Serialize) -> Result<Reply, String> {
 +            if let Some(error) = self.first_error.borrow().as_ref() {
 +                return Err(error.clone());
 +            }
@@ -1046,12 +1313,20 @@ index 48eb93e..d271c13 100644
 +            }
 +            reply
 +        }
++    }
++
++    impl Queries {
++        fn exchange(&self, request: Request<'_>) -> Result<Reply, String> {
++            if self.dependencies {
++                self.connection.exchange(RoutedRequest::Owner { owner: self.owner, request })
++            } else { self.connection.exchange(request) }
++        }
 +
 +        fn expect_recorded(&self, request: Request<'_>) -> bool {
 +            match self.exchange(request) {
 +                Ok(Reply::Recorded) => true,
 +                Ok(_) => {
-+                    self.first_error.replace(Some("invalid Check query acknowledgement".into()));
++                    self.connection.first_error.replace(Some("invalid Check query acknowledgement".into()));
 +                    false
 +                }
 +                Err(_) => false,
@@ -1065,7 +1340,7 @@ index 48eb93e..d271c13 100644
 +                .map_err(|error| error.to_string())
 +                .and_then(|mut trace| send(&mut trace, &(std::process::id(), action, id)));
 +            if let Err(error) = observed {
-+                self.first_error.replace(Some(error));
++                self.connection.first_error.replace(Some(error));
 +            }
 +        }
 +    }
@@ -1074,7 +1349,7 @@ index 48eb93e..d271c13 100644
 +            match self.exchange(Request::Load { query: Query::legacy(id, dependencies) }) {
 +                Ok(Reply::Loaded { proof }) => proof,
 +                Ok(_) => {
-+                    self.first_error.replace(Some("invalid Check query response".into()));
++                    self.connection.first_error.replace(Some("invalid Check query response".into()));
 +                    None
 +                }
 +                Err(_) => None,
@@ -1101,7 +1376,7 @@ index 48eb93e..d271c13 100644
 +            match self.exchange(Request::Load { query: Query::new(id, dependencies) }) {
 +                Ok(Reply::Loaded { proof }) => proof,
 +                Ok(_) => {
-+                    self.first_error.replace(Some("invalid Check query response".into()));
++                    self.connection.first_error.replace(Some("invalid Check query response".into()));
 +                    None
 +                }
 +                Err(_) => None,
@@ -1120,21 +1395,27 @@ index 48eb93e..d271c13 100644
 +            self.evaluated(id, &dependencies.iter().map(|dep| dep.producer).collect::<Vec<_>>());
 +        }
 +    }
-+    let queries = Rc::new(Queries {
++    let connection = Rc::new(QueryConnection {
 +        wire: RefCell::new((channel.try_clone().map_err(|e| e.to_string())?, inbox)),
 +        first_error: RefCell::new(None),
 +    });
++    let session = |owner| Rc::new(Queries { connection: connection.clone(), owner, dependencies: demand.dependencies });
 +    let receipts = if let Some(limit) = demand.limit {
-+        cfg::run_private_prepared_owners(vec![prepared], limit, Some(queries.clone()))
++        cfg::run_private_prepared_owners_with_sessions(prepared, limit,
++            |owner| Some(session(owner) as Rc<dyn wosy_compiler::ScalarCheckQueryStore>))
 +    } else {
-+        let outcome = prepared.check.and_then(|check| check.run_ordered_with_queries(queries.clone()).0);
-+        vec![cfg::ConfiguredCheckReceipt { root: prepared.root, outcome, texts: prepared.texts }]
++        prepared.into_iter().enumerate().map(|(owner, prepared)| {
++            let outcome = prepared.check.and_then(|check| check.run_ordered_with_queries(session(owner)).0);
++            cfg::ConfiguredCheckReceipt { root: prepared.root, outcome, texts: prepared.texts }
++        }).collect()
 +    };
-+    if !matches!(queries.exchange(Request::Done)?, Reply::Committed) {
++    let reply = if demand.dependencies { connection.exchange(RoutedRequest::Complete)? }
++                else { connection.exchange(Request::Done)? };
++    if !matches!(reply, Reply::Committed) {
 +        return Err("Check query exchange was not completed".into());
 +    }
 +    let stderr=crate::StandardStream::stderr(crate::ColorChoice::Auto);
-+    let status=crate::publish_configured_check_receipts_with_limit(&receipts,scope,false,&mut std::io::stdout().lock(),&mut stderr.lock(),demand.limit);
++    let status=crate::publish_configured_check_receipts_with_limit(&receipts,scope,demand.dependencies,&mut std::io::stdout().lock(),&mut stderr.lock(),demand.limit);
 +    send(channel,&if status.is_ok() {"published"} else {"publication_failed"})?;
 +    status
  }
@@ -1175,7 +1456,7 @@ index efddf6a..c9bdd91 100644
          if publish_staged_source(source, store, target, &mut staged, attempt).await?.is_none() {
              return Ok(None);
 diff --git a/crates/wosy-cli/src/main.rs b/crates/wosy-cli/src/main.rs
-index 9974f86..7187ded 100644
+index 9974f86..7498468 100644
 --- a/crates/wosy-cli/src/main.rs
 +++ b/crates/wosy-cli/src/main.rs
 @@ -24,9 +24,11 @@ use wosy_compiler::{
@@ -1260,17 +1541,16 @@ index 9974f86..7187ded 100644
          Command::Parse { target } => match parse_command(target.as_deref()) {
              Ok(valid) => {
                  if valid {
-@@ -166,15 +202,17 @@ fn main() -> ExitCode {
+@@ -166,15 +202,15 @@ fn main() -> ExitCode {
              } else {
                  ScalarCheckerScope::CurrentPackage
              };
 -            let installed = if all_errors && main_flow_only && !dependencies {
 -                installed_main_flow::dispatch(target.as_deref(), &profile)
+-            } else { None };
 +            let limit = (!all_errors)
 +                .then(|| max_errors.unwrap_or(std::num::NonZeroUsize::MIN));
-+            let installed = if !dependencies {
-+                installed_main_flow::dispatch(target.as_deref(), &profile, main_flow_only, limit)
-             } else { None };
++            let installed = installed_main_flow::dispatch(target.as_deref(), &profile, main_flow_only, limit, dependencies);
              let result = if let Some(dispatched) = installed {
                  dispatched
              } else if all_errors {
@@ -1281,7 +1561,7 @@ index 9974f86..7187ded 100644
                  check_and_publish(scope, dependencies, Some(limit), |root| {
                      let load = if dependencies {
                          configured_check::check_targets_with_private_authored_limit
-@@ -220,7 +258,7 @@ fn dep_command(action: impl FnOnce(&std::path::Path) -> Result<(), String>) -> R
+@@ -220,7 +256,7 @@ fn dep_command(action: impl FnOnce(&std::path::Path) -> Result<(), String>) -> R
  fn parse_command(target: Option<&str>) -> Result<bool, String> {
      let current = env::current_dir().map_err(|error| error.to_string())?;
      let root = discover_root(&current)?;
@@ -1290,7 +1570,7 @@ index 9974f86..7187ded 100644
      let source_path = project.source_path();
      let text = fs::read_to_string(&source_path)
          .map_err(|error| format!("failed to read {}: {error}", source_path.display()))?;
-@@ -236,7 +274,24 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
+@@ -236,7 +272,24 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
          relative,
          revision,
      );
@@ -1315,7 +1595,7 @@ index 9974f86..7187ded 100644
      persist_cst(
          &root,
          &fresh.result().source.revision,
-@@ -246,13 +301,7 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
+@@ -246,13 +299,7 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
          result: fresh.into_result(),
          diagnostics,
      };
@@ -1330,7 +1610,7 @@ index 9974f86..7187ded 100644
      render_diagnostics(
          &output.result.text,
          &output.diagnostics,
-@@ -261,6 +310,16 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
+@@ -261,6 +308,16 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
      Ok(output.diagnostics.is_empty())
  }
 
@@ -1347,7 +1627,7 @@ index 9974f86..7187ded 100644
  fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
      let current = env::current_dir().map_err(|error| error.to_string())?;
      let root = discover_root(&current)?;
-@@ -272,68 +331,68 @@ fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
+@@ -272,68 +329,68 @@ fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
      let target_layout = artifact_profile.target_layout().map(scalar_target_layout)?;
      let configuration_identity = project_configuration_identity(document.raw().as_bytes(), &configuration)?;
      drop(document);
@@ -1471,7 +1751,7 @@ index 9974f86..7187ded 100644
      Ok(())
  }
 
-@@ -365,62 +424,6 @@ fn write_llvm_partition(path: &std::path::Path, llvm: &LlvmPartition) -> Result<
+@@ -365,62 +422,6 @@ fn write_llvm_partition(path: &std::path::Path, llvm: &LlvmPartition) -> Result<
      Ok(writer.get_ref().identity.finalize().to_hex().to_string())
  }
 
@@ -1534,7 +1814,7 @@ index 9974f86..7187ded 100644
  fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Result<u8, String> {
      let current = env::current_dir().map_err(|error| error.to_string())?;
      let root = discover_root(&current)?;
-@@ -432,11 +435,73 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -432,11 +433,73 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
      drop(document);
      let manifest_path =
          artifact_manifest_path(&root, &target_name, profile, &target_profile.main_artifact);
@@ -1609,7 +1889,7 @@ index 9974f86..7187ded 100644
      let current_observations = manifest
          .source_observations
          .iter()
-@@ -482,7 +547,7 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -482,7 +545,7 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
              != serde_json::to_string(builder).map_err(|error| error.to_string())?
          || identity.runner_identity
              != serde_json::to_string(runner).map_err(|error| error.to_string())?
@@ -1618,7 +1898,7 @@ index 9974f86..7187ded 100644
          || identity.llvm_identity != llvm_identity()
          || identity.builder_toolchain_identity != builder.toolchain_identity
      {
-@@ -494,13 +559,7 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -494,13 +557,7 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
              manifest.executable.display()
          ));
      }
@@ -1633,7 +1913,7 @@ index 9974f86..7187ded 100644
  }
 
  fn source_observation_path(observation: &SourceObservation) -> std::path::PathBuf {
-@@ -528,6 +587,8 @@ mod configured_check;
+@@ -528,6 +585,8 @@ mod configured_check;
  mod main_flow_provider;
  #[cfg(feature = "internal-checker")]
  mod installed_main_flow;
@@ -1642,7 +1922,7 @@ index 9974f86..7187ded 100644
  #[cfg(feature = "internal-checker")]
  use configured_check::{InternalCheckEffect, InternalCheckStatus, OrderedCheckEffects};
 
-@@ -859,6 +920,29 @@ fn compile_project_with_persistence(
+@@ -859,6 +918,29 @@ fn compile_project_with_persistence(
      target_layout: ScalarTargetLayout,
      persist: Option<canonical_loader::PersistCst>,
      root_exports: Option<&BTreeMap<String, String>>,
@@ -1672,7 +1952,7 @@ index 9974f86..7187ded 100644
  ) -> Result<(LlvmPartition, Vec<SourceObservation>), String> {
      let CanonicalProjectInputs {
          declarations,
-@@ -866,7 +950,11 @@ fn compile_project_with_persistence(
+@@ -866,7 +948,11 @@ fn compile_project_with_persistence(
          graph,
          texts,
          ..
@@ -1685,7 +1965,7 @@ index 9974f86..7187ded 100644
          .map_err(|failure| failure.report("build"))?;
      #[cfg(test)]
      routing_observations::record(|counts| counts.preparations += 1);
-@@ -1186,11 +1274,21 @@ fn check_and_publish(
+@@ -1186,11 +1272,21 @@ fn check_and_publish(
      scope: ScalarCheckerScope, dependencies: bool, limit: Option<std::num::NonZeroUsize>,
      load: impl FnOnce(&std::path::Path) -> Result<Vec<configured_check::ConfiguredCheckReceipt>, configured_check::ConfiguredCheckLoadError>,
  ) -> Result<u8, String> {
@@ -1710,7 +1990,7 @@ index 9974f86..7187ded 100644
              LoadError::Canonical(failure) | LoadError::Dormant(failure) => failure.report_check(limit),
              LoadError::Root => "check: invalid project root".to_owned(),
              LoadError::Manifest(error) => format!("check: invalid manifest: {error}"),
-@@ -1200,11 +1298,7 @@ fn check_and_publish(
+@@ -1200,11 +1296,7 @@ fn check_and_publish(
              LoadError::Dependency(error) => format!("check: {error}"),
              LoadError::PackageSourceRoot(error) => format!("check: {error}"),
              LoadError::DormantPath => "check: invalid declared source path".to_owned(),
@@ -1723,7 +2003,7 @@ index 9974f86..7187ded 100644
  }
 
  #[cfg(all(test, feature = "internal-checker"))]
-@@ -1614,71 +1708,6 @@ fn entry_point_note(
+@@ -1614,71 +1706,6 @@ fn entry_point_note(
      Some(format!("{origin}: {}", entries.join(", ")))
  }
 
@@ -1795,7 +2075,7 @@ index 9974f86..7187ded 100644
 
  fn invoke_direct_with_arguments(
      root: &std::path::Path,
-@@ -1796,6 +1825,11 @@ mod routing_observations {
+@@ -1796,6 +1823,11 @@ mod routing_observations {
  mod tests {
      use super::*;
 
@@ -1807,7 +2087,7 @@ index 9974f86..7187ded 100644
      fn snapshot_test_path(name: &str) -> std::path::PathBuf {
          let current_thread = std::thread::current();
          let thread_name = current_thread.name().expect("named test thread");
-@@ -1889,6 +1923,33 @@ mod tests {
+@@ -1889,6 +1921,33 @@ mod tests {
          (project, configuration)
      }
 
@@ -1842,7 +2122,7 @@ index 9974f86..7187ded 100644
          root: &std::path::Path,
          project: &ProjectContext,
 diff --git a/crates/wosy-cli/src/main_flow_owner.rs b/crates/wosy-cli/src/main_flow_owner.rs
-index 17d97ab..c8a0cee 100644
+index 17d97ab..adf44c6 100644
 --- a/crates/wosy-cli/src/main_flow_owner.rs
 +++ b/crates/wosy-cli/src/main_flow_owner.rs
 @@ -4,6 +4,9 @@ use std::process::ExitCode;
@@ -1860,7 +2140,7 @@ index 17d97ab..c8a0cee 100644
          if bytes.len() > 32768 { return Err("oversized Check owner request".into()); }
          let request: Request = serde_json::from_slice(&bytes)?;
 -        if request.version != 4 || (!request.demand.main_flow_only && request.demand.limit.is_none())
-+        if request.version != 8
++        if request.version != 9
              || !request.root.is_absolute()
              || request.root.canonicalize()? != request.root {
              return Err("invalid installed Check owner request".into());
@@ -4355,7 +4635,7 @@ index 9a3e858..abcb92f 100644
      fn qualified_entry_dependent_summary_preserves_the_admitted_input_axis() {
          let app = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "main".into());
 diff --git a/crates/wosy-compiler/src/scalar/checker_project.rs b/crates/wosy-compiler/src/scalar/checker_project.rs
-index 981695e..91018c7 100644
+index 981695e..f2129a6 100644
 --- a/crates/wosy-compiler/src/scalar/checker_project.rs
 +++ b/crates/wosy-compiler/src/scalar/checker_project.rs
 @@ -1,7 +1,7 @@
@@ -4531,7 +4811,20 @@ index 981695e..91018c7 100644
  }
 
  #[cfg(feature = "internal-checker")]
-@@ -15222,6 +15287,23 @@ impl PreparedScalarOrderedCheck {
+@@ -15059,7 +15124,11 @@ fn run_named_configured_check_with_checkpoint<const LOCAL_CATALOGS: bool>(
+         }
+     }
+     let Some(first) = first else {
+-        return run_closed_without_named_proofs(&prepared.prepared, scope, startup_count);
++        let retained = checkpoint.filter(|exchange| exchange.queries.is_some());
++        return run_prepared_ordered_check_profiles::<_, false, false>(
++            &prepared.prepared, scope, startup_count, OrderedReachPolicy::Closed,
++            ProofFreeOrderedEvidence, OrderedFailures::default(), retained,
++        ).and_then(plain_ordered_receipt);
+     };
+     let mut array_work = 0;
+     let mut arrays = Vec::new();
+@@ -15222,6 +15291,23 @@ impl PreparedScalarOrderedCheck {
          (run, session.work())
      }
 
@@ -4555,7 +4848,21 @@ index 981695e..91018c7 100644
      fn run_main_flow_with_exchange(self, exchange: &mut MainFlowStartupExchange<'_>)
          -> Result<MainFlowProofReceipt, ScalarOrderedCheckerOutcome>
      {
-@@ -15360,6 +15442,23 @@ impl PreparedScalarOrderedCheck {
+@@ -15239,8 +15325,11 @@ impl PreparedScalarOrderedCheck {
+                 ).map_err(configured_ordered_error)?;
+                 return Ok(run);
+             }
+-            owner => return run_configured_ordered_check::<true>(owner, self.scope)
+-                .map_err(configured_ordered_error),
++            owner => {
++                let retained = exchange.queries.is_some().then_some(exchange);
++                return run_configured_ordered_check_with_exchange::<true>(owner, self.scope, retained)
++                    .map_err(configured_ordered_error);
++            }
+         };
+         let run = run_prepared_ordered_check_profiles::<_, false, false>(
+             &owner, self.scope, startup_count, OrderedReachPolicy::Closed,
+@@ -15360,6 +15449,23 @@ impl PreparedScalarOrderedCheck {
      #[doc(hidden)]
      pub fn run_private_authored_root(
          self, cap: std::num::NonZeroUsize,
@@ -4579,7 +4886,7 @@ index 981695e..91018c7 100644
      ) -> Result<(MainFlowProofReceipt, Option<StartupAuthoredCompletion>), ScalarOrderedCheckerOutcome> {
          let proof_free = match &self.owner {
              PreparedConfiguredCheck::Plain { .. } => true,
-@@ -15367,14 +15466,16 @@ impl PreparedScalarOrderedCheck {
+@@ -15367,14 +15473,16 @@ impl PreparedScalarOrderedCheck {
                  owner.context.is_none() && owner.proofs.values().all(|catalog| catalog.definitions.is_empty()),
              _ => false,
          };
@@ -4599,7 +4906,38 @@ index 981695e..91018c7 100644
              PreparedConfiguredCheck::Mixed { owner, ordinary_source, headers, configured_root, .. } =>
                  run_private_mixed_root_context(&owner, &ordinary_source, headers, self.scope, Some(cap), configured_root)
                      .map(|(report, completion)| (report, Some(completion))).map_err(configured_ordered_error),
-@@ -16549,8 +16650,7 @@ fn witness_history_directives_mode(body: &FunctionCallSites, compound: bool, boo
+@@ -15400,6 +15508,17 @@ impl PreparedScalarOrderedCheck {
+     /// budget. An unknown or uncovered route remains a transaction failure.
+     #[doc(hidden)]
+     pub fn run_private_proofs_after_command_cap(self) -> Result<MainFlowProofReceipt, ScalarOrderedCheckerOutcome> {
++        self.run_private_proofs_after_cap_with_session(None)
++    }
++
++    #[doc(hidden)]
++    pub fn run_private_proofs_after_cap_with_query_store(self, store: Rc<dyn ScalarCheckQueryStore>)
++        -> Result<MainFlowProofReceipt, ScalarOrderedCheckerOutcome> {
++        self.run_private_proofs_after_cap_with_session(Some(Rc::new(incremental_query::Session::new(store))))
++    }
++
++    fn run_private_proofs_after_cap_with_session(self, queries: Option<Rc<incremental_query::Session>>)
++        -> Result<MainFlowProofReceipt, ScalarOrderedCheckerOutcome> {
+         if !self.supports_private_proof_authored_dependency() {
+             return Err(ScalarOrderedCheckerOutcome::Unsupported);
+         }
+@@ -15407,8 +15526,10 @@ impl PreparedScalarOrderedCheck {
+             PreparedConfiguredCheck::Named { owner, .. } =>
+                 run_private_named_after_startup(&owner, self.scope, None, None)
+                     .map(|(report, completion)| (report, Some(completion))),
+-            PreparedConfiguredCheck::Contextual { owner, effects, .. } =>
+-                run_private_contextual_startup(&owner, effects, self.scope, None),
++            PreparedConfiguredCheck::Contextual { owner, mut effects, .. } => {
++                effects.incremental_queries = queries;
++                run_private_contextual_startup(&owner, effects, self.scope, None)
++            },
+             PreparedConfiguredCheck::Mixed { owner, ordinary_source, headers, configured_root, .. } =>
+                 run_private_mixed_root_context(&owner, &ordinary_source, headers, self.scope, None, configured_root)
+                     .map(|(report, completion)| (report, Some(completion))),
+@@ -16549,8 +16670,7 @@ fn witness_history_directives_mode(body: &FunctionCallSites, compound: bool, boo
      body.structure.checker_directives.iter().all(|(site, directive)| matches!(directive.operation,
          CheckerOperation::Require | CheckerOperation::Narrow)
          && (matches!(directive.predicate, Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))
@@ -4609,12 +4947,19 @@ index 981695e..91018c7 100644
                      super::checker_flow::call_free_history_boolean(tree)
                      || (directive.operation == CheckerOperation::Require
                          && (super::checker_flow::single_lexical_requirement(tree).is_some()
-@@ -17588,7 +17688,14 @@ impl PreparedStartupAuthoredCheck {
+@@ -17588,7 +17708,21 @@ impl PreparedStartupAuthoredCheck {
      pub fn run_report(
          self, cap: std::num::NonZeroUsize,
      ) -> Result<(MainFlowProofReceipt, Option<StartupAuthoredCompletion>), ScalarOrderedCheckerOutcome> {
 -        self.run(cap).map(|(directives, completion, active)| (
 +        self.run_report_with_queries(cap, None)
++    }
++
++    #[doc(hidden)]
++    pub fn run_report_with_query_store(
++        self, cap: std::num::NonZeroUsize, store: Rc<dyn ScalarCheckQueryStore>,
++    ) -> Result<(MainFlowProofReceipt, Option<StartupAuthoredCompletion>), ScalarOrderedCheckerOutcome> {
++        self.run_report_with_queries(cap, Some(Rc::new(incremental_query::Session::new(store))))
 +    }
 +
 +    fn run_report_with_queries(
@@ -4625,7 +4970,7 @@ index 981695e..91018c7 100644
              MainFlowProofReceipt {
                  active, mixed_context_after_scalar: None, directives, diagnostics: Vec::new(),
                  contextual_diagnostic: None, additional_contextual_diagnostics: Vec::new(), pointer_effect_diagnostic: None,
-@@ -17658,11 +17765,17 @@ impl PreparedStartupAuthoredCheck {
+@@ -17658,11 +17792,17 @@ impl PreparedStartupAuthoredCheck {
      }
 
      fn capture_path(&self, cap: std::num::NonZeroUsize) -> Result<StartupAuthoredContinuation<'_>, ProjectCheck> {
@@ -4644,7 +4989,7 @@ index 981695e..91018c7 100644
              )?),
          };
          Ok(StartupAuthoredContinuation { state, proven_join: !self.proven_joins.is_empty() })
-@@ -17876,7 +17989,7 @@ fn run_startup_authored_path_with_binary(
+@@ -17876,7 +18016,7 @@ fn run_startup_authored_path_with_binary(
  ) -> Result<(Vec<ScalarOrderedCheckerFailure>, StartupAuthoredCompletion, failure_search::StartUpSearch, bool), ProjectCheck> {
      capture_startup_authored_path(owner, cap, named, qualified, callable_roots, proof_free_scalars, ranked,
          retain_single_bare, wide_rank, binary_bare, allow_dormant, stop_after_qualified_authored_limit,
@@ -4653,7 +4998,7 @@ index 981695e..91018c7 100644
  }
 
  // Captured *after* the real module walk. Neither preparation nor that walk is
-@@ -17899,6 +18012,7 @@ struct CapturedAuthoredStartup<'owner> {
+@@ -17899,6 +18039,7 @@ struct CapturedAuthoredStartup<'owner> {
  fn capture_startup_authored_path<'owner>(
      owner: &'owner PreparedCheckerProject, cap: Option<std::num::NonZeroUsize>, named: &[(PreparedCallable, &[OccurrenceOrdinal])], qualified: bool, callable_roots: &'owner [PreparedCallable], proof_free_scalars: Option<&'owner [PreparedCallable]>, ranked: Option<(PreparedCallable, &[OccurrenceOrdinal])>, retain_single_bare: bool, wide_rank: Option<Rc<ranked::CappedTailRecipe>>, binary_bare: &[PreparedCallable], allow_dormant: bool, stop_after_qualified_authored_limit: bool,
      source_named: &[(PreparedCallable, &[(&SourceIdentity, OccurrenceOrdinal)])],
@@ -4661,7 +5006,7 @@ index 981695e..91018c7 100644
  ) -> Result<CapturedAuthoredStartup<'owner>, ProjectCheck> {
      let (project, _) = owner.parts();
      let count = if proof_free_scalars.is_some() || qualified { project.initialization_order.len() }
-@@ -17945,7 +18059,11 @@ fn capture_startup_authored_path<'owner>(
+@@ -17945,7 +18086,11 @@ fn capture_startup_authored_path<'owner>(
          let start = search.wide_rank_recipe.as_ref().and_then(|recipe| recipe.forwarder).map_or(target, |(wrapper, _)| wrapper);
          search.enroll_proof_sites(start, Ranked, sites).ok_or(ProjectCheck::Unsupported)?;
      }
@@ -4674,7 +5019,7 @@ index 981695e..91018c7 100644
      #[cfg(test)]
      STARTUP_AUTHORED_WALKS.with(|walks| walks.set(walks.get() + 1));
      let outcome = check_package_initialization_observing_with_policy::<_, true, true>(
-@@ -18904,28 +19022,22 @@ fn run_private_named_after_startup(
+@@ -18904,28 +19049,22 @@ fn run_private_named_after_startup(
              named_definitions.push((proof_source, is_provider, definition, catalog.first_query + index, name));
          }
      }
@@ -4717,7 +5062,7 @@ index 981695e..91018c7 100644
          && !package_obligation_roots(&owner.prepared, scope, startup_count, root)?.0
          && (0..startup_count).all(|ordinal| {
              calls.initialization_region(ordinal).is_some_and(|region|
-@@ -28382,6 +28494,68 @@ i32(i32) transform=fn(x) { x };
+@@ -28382,6 +28521,68 @@ i32(i32) transform=fn(x) { x };
          }
      }
 
@@ -7594,7 +7939,7 @@ index 5c3b482..e42312a 100644
              image, PROTECTED, limit, &mut marks)?;
          walk(&mut reader, candidates.iter().map(|&root| (root, WalkOrigin::Published)),
 diff --git a/crates/wosy-project/src/lib.rs b/crates/wosy-project/src/lib.rs
-index 40c15b3..a48c07b 100644
+index 40c15b3..8356507 100644
 --- a/crates/wosy-project/src/lib.rs
 +++ b/crates/wosy-project/src/lib.rs
 @@ -322,6 +322,18 @@ pub fn load_reachable_source_graph(
@@ -7639,13 +7984,17 @@ index 40c15b3..a48c07b 100644
      pub artifacts: std::collections::BTreeMap<String, ArtifactConfig>,
      pub profiles: std::collections::BTreeMap<String, TargetProfile>,
  }
-@@ -549,21 +570,48 @@ pub struct ProjectConfiguration {
+@@ -549,21 +570,52 @@ pub struct ProjectConfiguration {
  /// The existing immutable manifest parse paired with project configuration.
  pub type ParsedProjectManifest = toml_edit::ImDocument<String>;
 
 +#[cfg(feature = "internal-checker")]
 +#[doc(hidden)]
 +pub struct DirectDependencyCheckTarget {
++    pub owner_key: String,
++    pub target: String,
++    pub profile: String,
++    pub manifest: ParsedProjectManifest,
 +    pub source_directory: PackageRelativePath,
 +    pub git_checkout: Option<packages::GitDirectory>,
 +    pub project: ProjectContext,
@@ -7689,7 +8038,7 @@ index 40c15b3..a48c07b 100644
          let package = document
              .get("package")
              .and_then(Item::as_table)
-@@ -580,7 +628,29 @@ impl ProjectConfiguration {
+@@ -580,7 +632,29 @@ impl ProjectConfiguration {
              })
              .transpose()?;
          let dependencies = project_dependencies(root, &package_name, &document)?;
@@ -7720,7 +8069,7 @@ index 40c15b3..a48c07b 100644
          let default_target = scalar_string(package, "default_target")?;
          let builders = named_commands(document.get("builders"), "builder")?;
          let runners = named_runners(document.get("runners"))?;
-@@ -598,29 +668,93 @@ impl ProjectConfiguration {
+@@ -598,29 +672,96 @@ impl ProjectConfiguration {
                  .and_then(Item::as_value)
                  .and_then(|value| value.as_str())
                  .ok_or_else(|| format!("target {name} has no root"))?;
@@ -7822,11 +8171,14 @@ index 40c15b3..a48c07b 100644
 +        let exports = artifact.exports.clone();
 +        let git_checkout = self.git_package(dependency)?.map(|(_, checkout)| checkout.clone());
 +        let opaque_artifact=child_configuration.builders.contains_key(&artifact.builder);
-+        Ok(DirectDependencyCheckTarget { source_directory, git_checkout, project, configuration: child_configuration, layout, opaque_artifact, exports })
++        Ok(DirectDependencyCheckTarget {
++            owner_key: dependency.to_owned(), target, profile: profile.to_owned(), manifest: child,
++            source_directory, git_checkout, project, configuration: child_configuration, layout, opaque_artifact, exports,
++        })
      }
 
      pub fn git_package(&self, name: &str) -> Result<Option<(&ResolvedPackage, &packages::GitDirectory)>, String> {
-@@ -866,11 +1000,20 @@ fn load_dependency_package(
+@@ -866,11 +1007,20 @@ fn load_dependency_package(
      declaration: &DependencyDeclaration,
      git_checkout: Option<packages::GitDirectory>,
      inspected: Option<toml_edit::ImDocument<String>>,
@@ -7849,7 +8201,7 @@ index 40c15b3..a48c07b 100644
      let resolved_name = name.clone();
      let source_root = package_table
          .get("source_root")
-@@ -1369,6 +1512,34 @@ impl ProjectContext {
+@@ -1369,6 +1519,34 @@ impl ProjectContext {
          ))
      }
 
