@@ -1,5 +1,5 @@
 %%start
-i32 value = 7;
-*?i32 address = unsafe { &?value };
-core.store<i32>(address, 42);
+unit(*?u8) wrong = fn(address) {
+    core.store<u8>(address, 42);
+};
 %%end
