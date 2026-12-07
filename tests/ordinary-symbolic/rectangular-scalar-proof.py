@@ -31,7 +31,7 @@ main_artifact = "main"
 
 ONE = "a >= 0 && a <= 100"
 BOTH = ONE + " && b >= 0 && b <= 100"
-VARIANTS = (
+SMALL = (
     ("a + 1", "a", ONE, "<=", 101, 100, ("a = 100",)),
     ("a * 100", "a", ONE, "<=", 10000, 9999, ("a = 100",)),
     ("a + b", "a,b", BOTH, "<=", 200, 199, ("a = 100", "b = 100")),
@@ -41,6 +41,18 @@ VARIANTS = (
     ("a * b", "a,b", "a >= -3 && a <= 4 && b >= -5 && b <= 6",
      ">=", -20, -19, ("a = 4", "b = -5")),
 )
+I128_LOW, I128_HIGH = -(1 << 124), 1 << 125
+I128_MINIMUM = I128_LOW - I128_HIGH
+U128_MAXIMUM = 1 << 127
+VARIANTS = tuple(("i32", *variant) for variant in SMALL) + (
+    ("i16", "a + b", "a,b", "a >= 0 && a <= 8192 && b >= 0 && b <= 8192",
+     "<=", 16384, 16383, ("a = 8192", "b = 8192")),
+    ("i128", "a - b", "a,b",
+     f"a >= {I128_LOW} && a <= {I128_HIGH} && b >= {-I128_HIGH} && b <= {I128_HIGH}",
+     ">=", I128_MINIMUM, I128_MINIMUM + 1, (f"a = {I128_LOW}", f"b = {I128_HIGH}")),
+    ("u128", "a * b", "a,b", f"a >= 0 && a <= {1 << 64} && b >= 0 && b <= {1 << 63}",
+     "<=", U128_MAXIMUM, U128_MAXIMUM - 1, (f"a = {1 << 64}", f"b = {1 << 63}")),
+)
 
 checks = 0
 for layout in ("native", "wasm-wasip1"):
@@ -48,12 +60,12 @@ for layout in ("native", "wasm-wasip1"):
         root = Path(directory)
         (root / "src").mkdir()
         (root / "wosy.toml").write_text(manifest.format(layout=layout), encoding="utf-8")
-        for expression, args, guard, relation, extremum, wrong, entry in VARIANTS:
-            signature = ",".join("i32" for _ in args.split(","))
-            for body in (expression, f"i32 value = {expression}; value"):
+        for ty, expression, args, guard, relation, extremum, wrong, entry in VARIANTS:
+            signature = ",".join(ty for _ in args.split(","))
+            for body in (expression, f"{ty} value = {expression}; value"):
                 for bound in (extremum, wrong):
                     (root / "src/main.w").write_text(
-                        f"%%start\ni32({signature}) compute = fn({args}) {{ {body} }};\n"
+                        f"%%start\n{ty}({signature}) compute = fn({args}) {{ {body} }};\n"
                         f"proof wanted for compute({args}) -> (out)\n"
                         f"    where ({guard}) ensures (out {relation} {bound}) {{}}\n%%end\n",
                         encoding="utf-8",
