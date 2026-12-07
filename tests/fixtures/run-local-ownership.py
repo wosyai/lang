@@ -518,7 +518,7 @@ def check(cli, target, name, body, expected, declarations="",
 
 
 def check_source(cli, target, name, source, reject=False,
-                 diagnostic="origin of conflicting place or loan"):
+                 diagnostic="origin of conflicting place or loan", modules=None):
     with tempfile.TemporaryDirectory(prefix="wosy-local-ownership-") as tmp:
         project = Path(tmp)
         shutil.copyfile(PROJECT / "wosy.toml", project / "wosy.toml")
@@ -531,6 +531,8 @@ def check_source(cli, target, name, source, reject=False,
                 )
         (project / "src").mkdir()
         (project / "src/main.w").write_text(source.replace(" # conflict", ""))
+        for filename, body in (modules or {}).items():
+            (project / "src" / filename).write_text(body)
         build = subprocess.run([cli, "build", target], cwd=project, text=True, capture_output=True)
         if reject:
             ok = (build.returncode == 1 and "B0003" in build.stderr
@@ -1011,6 +1013,42 @@ inspect(true);
     results.extend(check_source(cli, target, "direct guarded nominal call loan needs a present edge",
                                 missing_argument_presence, reject=True,
                                 diagnostic="fallible allocation is not known to be available")
+                   for target in ("host", "wasi"))
+    imported_owner_main = """%%start
+model = namespace checked_access_release "src/model.w";
+u8() inspect = fn() {
+    model.Cell plain = { .value = 7; };
+    model.Cell plain_result = model.change(plain);
+    model.Cell guarded =? { .value = 7; };
+    if (&guarded == null) { 0 } else {
+        model.Cell changed = model.change(guarded);
+        u8 sum = changed.value + plain_result.value;
+        core.free(&changed);
+        sum
+    }
+};
+u8() clean = fn() {
+    model.Cell guarded =? { .value = 17; };
+    if (&guarded == null) { 0 } else { model.finish(guarded) }
+};
+if (inspect() != 26 || clean() != 17) { core.system_panic(); };
+%%end
+"""
+    imported_owner_model = """%%start
+struct Cell { u8 value; }
+Cell(Cell) change = fn(item) {
+    item.value = item.value + 6;
+    item
+};
+u8(Cell) finish = fn(item) {
+    u8 answer = item.value;
+    core.free(&item);
+    answer
+};
+%%end
+"""
+    results.extend(check_source(cli, target, "imported nominal moves and explicit retirement",
+                                imported_owner_main, modules={"model.w": imported_owner_model})
                    for target in ("host", "wasi"))
     print(f"{sum(results)}/{len(results)} passed")
     sys.exit(0 if all(results) else 1)

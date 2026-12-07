@@ -1176,7 +1176,11 @@ pub(super) fn block_item_type_in_module(
 ) -> ScalarType {
     match item {
         ScalarBlockItem::LocalBinding(binding) => {
-            if let Some(operator) = pending_fallible_operator(binding, module.structs, scope) {
+            if let Some(operator) = pending_fallible_operator(binding, &|id| {
+                modules.iter().find(|owner| owner.source == &id.source)
+                    .and_then(|owner| owner.structs.iter().find(|structure| &structure.id == id))
+                    .filter(|structure| &structure.id == id)
+            }, scope) {
                 diagnostics.push(fallible_assignment_diagnostic(module.source, operator));
                 scope.insert(binding.name.clone(), ScalarType::Error);
                 return ScalarType::Unit;
@@ -7122,15 +7126,15 @@ pub(super) fn guarded_runtime_rhs(expression: &ScalarExpression) -> bool {
     true
 }
 
-fn guarded_inline_struct_literal(
+fn guarded_inline_struct_literal<'a>(
     id: &ScalarStructId,
     fields: &[ScalarStructLiteralField],
-    structs: &[ScalarStruct],
+    structure: &impl Fn(&ScalarStructId) -> Option<&'a ScalarStruct>,
     scope: &BTreeMap<String, ScalarType>,
 ) -> bool {
     let mut pending = vec![(id, fields, false)];
     while let Some((id, fields, nested)) = pending.pop() {
-        let Some(structure) = structs.get(id.index).filter(|structure| &structure.id == id) else { return false; };
+        let Some(structure) = structure(id) else { return false; };
         if fields.is_empty() || structure.fields.is_empty()
             || (nested && structure.copy_policy != CopyPolicy::Copy)
         { return false; }
@@ -7169,9 +7173,9 @@ fn guarded_inline_leaf(ty: &ScalarType, value: &ScalarExpression, scope: &BTreeM
     }
 }
 
-fn pending_fallible_operator(
+fn pending_fallible_operator<'a>(
     binding: &ScalarBinding,
-    structs: &[ScalarStruct],
+    structure: &impl Fn(&ScalarStructId) -> Option<&'a ScalarStruct>,
     scope: &BTreeMap<String, ScalarType>,
 ) -> Option<ByteSpan> {
     let operator = binding.fallible_assignment?;
@@ -7199,9 +7203,9 @@ fn pending_fallible_operator(
                 && elements.iter().all(|value| array_element(element, value)) => None,
         (ScalarType::Struct(id), ScalarExpression::StructLiteral { fields, .. }) => {
             if super::has_inline_aggregate_field(fields) {
-                return (!guarded_inline_struct_literal(id, fields, structs, scope)).then_some(operator);
+                return (!guarded_inline_struct_literal(id, fields, structure, scope)).then_some(operator);
             }
-            let Some(structure) = structs.iter().find(|structure| &structure.id == id) else { return Some(operator); };
+            let Some(structure) = structure(id) else { return Some(operator); };
             if fields.is_empty() || structure.fields.is_empty()
                 || !structure.fields.iter().all(|field| is_guarded_struct_field_type(&field.ty))
             { return Some(operator); }
@@ -8383,7 +8387,9 @@ fn block_item_type(
 ) -> ScalarType {
     match item {
         ScalarBlockItem::LocalBinding(binding) => {
-            if let Some(operator) = pending_fallible_operator(binding, program.structs, scope) {
+            if let Some(operator) = pending_fallible_operator(binding, &|id| {
+                program.structs.iter().find(|structure| &structure.id == id)
+            }, scope) {
                 diagnostics.push(fallible_assignment_diagnostic(program.source, operator));
                 scope.insert(binding.name.clone(), ScalarType::Error);
                 return ScalarType::Unit;
