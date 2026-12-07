@@ -10815,6 +10815,8 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         let ordinary_exact_guard = trace.borrow().admits_typed_ordinary_startup()
                             && (matches!(structure.checker_ordinary_booleans.get(condition),
                                 Some(super::reference::CheckerOrdinaryBoolean::Binding(_)))
+                                || (roots.allow_exact_contextual_bool
+                                    && exact_startup_contextual_boolean_atom(structure, *condition))
                                 || structure.checker_ordinary_integer_comparisons.contains_key(condition)
                                 || observed_call_guard);
                         if evaluated_guard.1.is_some()
@@ -10928,6 +10930,8 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         let ordinary_exact_guard = trace.borrow().admits_typed_ordinary_startup()
                             && (matches!(structure.checker_ordinary_booleans.get(condition),
                                 Some(super::reference::CheckerOrdinaryBoolean::Binding(_)))
+                                || (roots.allow_exact_contextual_bool
+                                    && exact_startup_contextual_boolean_atom(structure, *condition))
                                 || structure.checker_ordinary_integer_comparisons.contains_key(condition));
                         if evaluated_guard.1.is_some()
                             || !(ordinary_exact_guard || matches!(structure.checker_branches.get(condition),
