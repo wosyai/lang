@@ -75,6 +75,16 @@ nested_files = {
     "current.json": b'{"type":{"kind":"i8"},"value":7}\n',
 }
 
+# Two structural call sites may report the very same source requirement.
+# Do not request the same output filename twice: that is a separate publication
+# conflict, not the ordering or identity property under test here.
+sequential = nested.replace(
+    '[{.path = "previous.json"; .state = previous;}, {.path = "current.json"; .state = current;}]', '[]'
+).replace(
+    "i8 received = revise(entry);\n        received",
+    "i8 received = revise(entry);\n        i8 next = revise(received);\n        next",
+)
+
 cases = (
     ("unreached-effect", conditional,
         (196, b"PRIOR", {}), (196, b"PRIORUNCHANGED-OLDRETURNED-SELECTED",
@@ -82,6 +92,8 @@ cases = (
     ("reached-unsupported-effect", invalid, (2,None,{}), (2,None,{})),
     ("tail-local-write", tail_forward,
         (188, b"REVISED", nested_files), (188, b"REVISEDAFTER-WRITE", nested_files)),
+    ("sequential-local-continuations", sequential,
+        (188, b"REVISED", {}), (188, b"REVISEDREVISEDAFTER-WRITE", {})),
     ("nested-local-write", nested,
         (188, b"REVISED", nested_files), (188, b"REVISEDAFTER-WRITE", nested_files)),
     ("boolean-chooses-return", boolean, (199,b"RETURNED-ELSE",{}), (199,b"RETURNED-ELSE",{})),
