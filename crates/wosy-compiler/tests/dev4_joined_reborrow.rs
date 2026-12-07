@@ -2155,3 +2155,42 @@ if (inspect(true) != 7 || inspect(false) != 10) { core.system_panic(); };
     assert_ne!(live, program);
     check(&live, Expected::Declined);
 }
+
+#[test]
+fn exact_projected_shared_reference_result_carries_only_its_own_loan() {
+    let program = r#"%%start
+(bool, *u8)(*u8, bool) pass = fn(view, enabled) { enabled, view };
+u8(bool) inspect = fn(choose) {
+    u8 first = 7;
+    u8 second = 9;
+    *!u8 parent = null;
+    if (choose) { parent = &!first; } else { parent = &!second; };
+    *u8 child = &(*parent);
+    bool flag, *u8 echoed = pass(child, choose);
+    u8 value = *echoed;
+    first = 3;
+    if (flag && first == 3) { value } else { value + 1 }
+};
+if (inspect(true) != 7 || inspect(false) != 10) { core.system_panic(); };
+%%end"#;
+    check_case(program, Expected::Valid, Some("WOSY_JOINED_PROJECTED_RETURN_IR_DIR"));
+    for value in [program.to_owned(), program
+        .replace("(bool, *u8)(*u8, bool) pass = fn(view, enabled) { enabled, view }",
+            "(bool, u8, *u8)(*u8, bool, u8) pass = fn(view, enabled, n) { enabled, n, view }")
+        .replace("bool flag, *u8 echoed = pass(child, choose);",
+            "u8 delta = 1;\n    bool flag, u8 saved, *u8 echoed = pass(child, choose, delta);")
+        .replace("else { value + 1 }", "else { value + saved }")
+    ] {
+        check(&value, Expected::Valid);
+        let premature = value.replace("    u8 value = *echoed;\n    first = 3;",
+            "    first = 3;\n    u8 value = *echoed;");
+        assert_ne!(premature, value);
+        check(&premature, Expected::LiveConflict);
+    }
+    let direct = program.replace(
+        "    *!u8 parent = null;\n    if (choose) { parent = &!first; } else { parent = &!second; };\n    *u8 child = &(*parent);",
+        "    *u8 child = if (choose) { &first } else { &second };",
+    );
+    assert_ne!(direct, program);
+    check(&direct, Expected::Valid);
+}

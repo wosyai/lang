@@ -158,7 +158,9 @@ pub(crate) struct CallablePointFacts {
     pub(super) joined_shared_aliases: Vec<(super::CfgPointId, super::CfgPointId)>,
     pub(super) exclusive_scalar_write_moves: Vec<(super::CfgPointId, super::CfgPointId, super::CfgPointId)>,
     pub(super) shared_scalar_read_calls: Vec<(super::CfgPointId, super::CfgPointId)>,
-    pub(super) joined_shared_return_calls: Vec<(super::CfgPointId, super::CfgPointId)>,
+    // (primary call, returned reference point, exact shared argument)
+    pub(super) joined_shared_return_calls: Vec<(super::CfgPointId, super::CfgPointId, super::CfgPointId)>,
+    pub(super) projected_joined_shared_returns: std::collections::HashMap<super::CfgPointId, (usize, super::CfgPointId)>,
     pub(super) joined_checked_releases: Vec<super::CfgPointId>,
     pub(super) named_reborrow_parents: Vec<NamedReborrowParent>,
     pub(super) runtime_field_borrows: HashMap<ByteSpan, (super::CfgPointId, super::ReferenceOriginId)>,

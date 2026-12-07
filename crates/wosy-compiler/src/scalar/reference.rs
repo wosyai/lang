@@ -2850,8 +2850,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     }
                     (!shared_reads.is_empty()).then_some(shared_reads)
                 })();
-                // This certificate has exactly one checked result, in slot zero.
-                // Projections of the scalar results never inherit its loan.
+                // This certificate identifies exactly one checked result.
+                // Projected scalar results never inherit its loan.
                 let mixed_return_alias = (|| {
                     if calls.declared_unsafe_calls.contains(&ordinal.0) { return None; }
                     let CfgPointKind::Call { target, argument_points, output: 0, .. } = &call else { return None; };
@@ -2859,9 +2859,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         self.shared_scalar_read_effects)?;
                     if !effect.returns_formal || !effect.joined_only { return None; }
                     let signature = signature?;
-                    let [first, rest @ ..] = &signature.outputs.outputs[..] else { return None; };
-                    if rest.is_empty() || !rest.iter().all(|out| aggregate::ordinary_value(&out.ty))
-                        || signature.parameters.get(effect.parameter) != Some(&first.ty)
+                    let outputs = &signature.outputs.outputs;
+                    let checked = outputs.iter().position(|out| shared_scalar_formal_type(&out.ty))?;
+                    if outputs.len() < 2 || outputs.iter().enumerate().any(|(slot, out)|
+                        slot != checked && !aggregate::ordinary_value(&out.ty))
+                        || signature.parameters.get(effect.parameter) != Some(&outputs[checked].ty)
                         || signature.parameters.len() != argument_points.len()
                     { return None; }
                     for (slot, (&point, ty)) in argument_points.iter().zip(&signature.parameters).enumerate() {
@@ -2881,7 +2883,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             _ => return None,
                         }
                     }
-                    argument_points.get(effect.parameter).copied()
+                    Some((checked, *argument_points.get(effect.parameter)?))
                 })();
                 let read_effect_argument = if !calls.declared_unsafe_calls.contains(&ordinal.0)
                 {
@@ -3045,15 +3047,20 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     }
                     if joined && self.joined_local_reborrow {
                         if returns_formal {
-                            self.proof_points.joined_shared_return_calls.push((id, argument));
+                            self.proof_points.joined_shared_return_calls.push((id, id, argument));
                         } else {
                             self.proof_points.shared_scalar_read_calls.push((id, argument));
                         }
                     }
                 }
                 if self.joined_local_reborrow {
-                    if let Some(argument) = mixed_return_alias {
-                        self.proof_points.joined_shared_return_calls.push((id, argument));
+                    match mixed_return_alias {
+                        Some((0, argument)) =>
+                            self.proof_points.joined_shared_return_calls.push((id, id, argument)),
+                        Some(projected) => {
+                            self.proof_points.projected_joined_shared_returns.insert(id, projected);
+                        }
+                        None => {}
                     }
                     if let Some(arguments) = paired_read_effect {
                         self.proof_points.shared_scalar_read_calls.extend(arguments.into_iter().map(|argument| (id, argument)));
@@ -6145,6 +6152,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
         }
         if checked_call_output {
             self.proof_points.resolved_checked_call_outputs.push(projection);
+            if let Some(&(slot, argument)) = self.proof_points.projected_joined_shared_returns.get(&producer) {
+                if slot == output {
+                    self.proof_points.joined_shared_return_calls.push((producer, projection, argument));
+                }
+            }
         }
         if self.aggregate_facts.array_calls.contains_key(&producer) {
             self.aggregate_facts.grouped_array_projections.insert(projection, producer);
@@ -6523,7 +6535,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             {
                                 self.joined_mutable_children.insert(binding.clone());
                             }
-                            if receiver == 0 && matches!(ty, ScalarType::CheckedReference {
+                            let returned = self.proof_points.joined_shared_return_calls.last()
+                                .is_some_and(|&(_, call, argument)| call == value
+                                    && matches!(&self.cfg.points[argument.0].kind,
+                                        CfgPointKind::Read { binding: source } if self.joined_shared_children.contains(source)));
+                            if (receiver == 0 || returned) && matches!(ty, ScalarType::CheckedReference {
                                 mutability: ScalarReferenceMutability::Shared, inner,
                             } if aggregate::ordinary_value(inner)) {
                                 let derived = (self.joined_root_reborrows.contains(&value)
@@ -6535,10 +6551,6 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 let named = self.joined_shared_alias_source(position, value, ty)
                                     && matches!(&self.cfg.points[value.0].kind,
                                         CfgPointKind::Read { binding: source } if self.joined_shared_children.contains(source));
-                                let returned = self.proof_points.joined_shared_return_calls.last()
-                                    .is_some_and(|&(call, argument)| call == value
-                                        && matches!(&self.cfg.points[argument.0].kind,
-                                            CfgPointKind::Read { binding: source } if self.joined_shared_children.contains(source)));
                                 if derived || named || returned {
                                     self.joined_shared_children.insert(binding.clone());
                                 }
@@ -11742,7 +11754,7 @@ struct ReferenceTransferCfg<'a> {
     joined_shared_aliases: &'a [(CfgPointId, CfgPointId)],
     exclusive_scalar_write_moves: &'a [(CfgPointId, CfgPointId, CfgPointId)],
     shared_scalar_read_calls: &'a [(CfgPointId, CfgPointId)],
-    joined_shared_return_calls: &'a [(CfgPointId, CfgPointId)],
+    joined_shared_return_calls: &'a [(CfgPointId, CfgPointId, CfgPointId)],
     joined_checked_releases: &'a [CfgPointId],
     checked_named_scalar_stores: &'a [CfgPointId],
     named_reborrow_parents: &'a [super::control::NamedReborrowParent],
@@ -12133,7 +12145,7 @@ fn joined_root_reborrow_binding<'a>(
     descendant_sites: &[CfgPointId],
     read_calls: &HashMap<CfgPointId, CfgPointId>,
     write_moves: &[(CfgPointId, CfgPointId, CfgPointId)],
-    return_calls: &HashMap<CfgPointId, CfgPointId>,
+    return_calls: &HashMap<CfgPointId, (CfgPointId, CfgPointId)>,
     checked_releases: &HashMap<&ReferenceBindingId, Vec<CfgPointId>>,
     scope_exits: Option<&'a HashMap<CfgPointId, super::control::ScopeExitBindings>>,
     scalar_stores: &[CfgPointId],
@@ -12302,10 +12314,10 @@ fn joined_root_reborrow_binding<'a>(
                     holders.insert(alias, birth);
                     continue;
                 }
-                if let Some(&call) = (!writable).then(|| return_calls.get(&rest.id)).flatten()
+                if let Some(&(primary, returned)) = (!writable).then(|| return_calls.get(&rest.id)).flatten()
                 {
-                    let call = points.get(call.0)?;
-                    let CfgPointKind::Call { output: 0, argument_points, .. } = &call.kind else { return None };
+                    let primary = points.get(primary.0)?;
+                    let CfgPointKind::Call { output: 0, argument_points, target, .. } = &primary.kind else { return None };
                     let tail = argument_points.iter().position(|argument| *argument == rest.id)
                         .and_then(|position| argument_points.get(position + 1..))?;
                     // Every suffix point was certified by the typed exact call
@@ -12319,7 +12331,24 @@ fn joined_root_reborrow_binding<'a>(
                         if !matches!(slot.kind, CfgPointKind::Read { .. }) || slot.scope != rest.scope { return None; }
                         successor = *next;
                     }
-                    if successor != call.id { return None; }
+                    if successor != primary.id || primary.scope != rest.scope { return None; }
+                    let mut call = primary;
+                    let mut slot = 0;
+                    while call.id != returned {
+                        let [bind] = call.successors.as_slice() else { return None; };
+                        let bind = points.get(bind.0)?;
+                        let [projection] = bind.successors.as_slice() else { return None; };
+                        let projection = points.get(projection.0)?;
+                        slot += 1;
+                        if bind.scope != primary.scope || projection.scope != primary.scope
+                            || bind.id <= call.id || projection.id <= bind.id || projection.id > returned
+                            || !matches!(&bind.kind, CfgPointKind::Bind { .. })
+                            || !matches!(&projection.kind, CfgPointKind::Call {
+                                output, target: declared, argument_points: inputs, ..
+                            } if *output == slot && declared == target && inputs == argument_points)
+                        { return None; }
+                        call = projection;
+                    }
                     let [bind] = call.successors.as_slice() else { return None };
                     let bound = points.get(bind.0)?;
                     let CfgPointKind::Bind { binding: alias } = &bound.kind else { return None };
@@ -13642,7 +13671,7 @@ fn transfer_reference_facts(
     let joined_call_reads = cfg.shared_scalar_read_calls.iter()
         .map(|&(call, read)| (read, call)).collect::<HashMap<_, _>>();
     let joined_return_calls = cfg.joined_shared_return_calls.iter()
-        .map(|&(call, argument)| (argument, call)).collect::<HashMap<_, _>>();
+        .map(|&(primary, result, argument)| (argument, (primary, result))).collect::<HashMap<_, _>>();
     let mut forward_single_observation = None;
     let ordinary_forward = strictly_forward && pending.is_none() && descriptor.is_none();
     let mut errors = Vec::new();
@@ -16548,12 +16577,14 @@ impl SharedScalarReadEffect {
         };
         let formal_name = |occurrence, span| lexical_name(occurrence, function.body.span, span);
         let [result] = calls.boundary.results.as_slice() else {
-            let [reference, rest @ ..] = calls.boundary.results.as_slice() else { return None };
-            if rest.is_empty() || !shared_scalar_formal_type(&reference.ty)
-                || !rest.iter().all(|result| aggregate::ordinary_value(&result.ty))
+            let results = &calls.boundary.results;
+            let checked = results.iter().position(|result| shared_scalar_formal_type(&result.ty))?;
+            let reference = results.get(checked)?;
+            if results.len() < 2 || results.iter().enumerate().any(|(slot, result)|
+                slot != checked && !aggregate::ordinary_value(&result.ty))
                 || !calls.call_occurrences.is_empty()
                 || !structure.module_storage_uses.is_empty()
-                || function.body.items.len() != 1 + rest.len()
+                || function.body.items.len() != results.len()
             { return None; }
             let parameters = &calls.boundary.parameters;
             let parameter = parameters.iter().find(|param| shared_scalar_formal_type(&param.ty))?;
@@ -16569,7 +16600,7 @@ impl SharedScalarReadEffect {
                     },
                 ))? else { return None };
                 if structure.checked_types.expressions.get(&output) != Some(&result.ty)
-                    || !(if position == 0 { formal_name(output, parameter.span) }
+                    || !(if position == checked { formal_name(output, parameter.span) }
                         else { parameters.iter().any(|param| param.ordinal != parameter.ordinal
                             && param.ty == result.ty && formal_name(output, param.span)) })
                 { return None; }
