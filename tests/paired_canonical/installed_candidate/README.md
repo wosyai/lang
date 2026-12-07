@@ -49,3 +49,19 @@ uses the same existing evaluator profile with eligible memo queries. Set
 to require real CST reuse under that public flag too. The independent file
 index also participates in the retention census; that alone does not claim
 logical sweep or physical compaction.
+
+For repeatable Linux qualification, use `run_candidate.sh` with the independent
+recipe and the shared build launcher. The optional `WOSY_B3SUM` names the
+locally installed BLAKE3 utility, and clang/Wasmtime must already be on PATH.
+
+    WOSY_BUILD_SLOT=/path/to/with-linux-build-slot bash run_candidate.sh \
+      independent_source_recipe.json /path/to/dev3-git /path/to/dev6-git \
+      /path/to/shared-target /path/to/staging-parent debug
+
+Both installed executables use the chosen Cargo profile. The verifier requires
+their receipts to name the same source-local library outputs rather than
+trusting successful links alone. Set the final argument to `release` for an
+optimized qualification of the same fixture. Only compilation and scoped
+retirement of generated links use the slot; the ordinary commands under test
+enter it only when they build. The package is removed after the witness; this
+driver does not install or publish a production distribution.
