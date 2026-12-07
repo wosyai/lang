@@ -76,6 +76,6 @@ The two-pin integration patch and reproduction instructions live in
 a separately linked observer tests evaluator decisions in fresh processes.
 Editing one provider must re-evaluate it and its downstream query while
 restoring independent providers, with exactly the cold diagnostics. This
-is observed for the existing typed integer queries, not for every
-preparation step, named proof, or Check mode. Parse, Build, Check, and Run
+is observed for typed startup integer queries and admitted pure Boolean
+queries, not for every preparation step, named proof, or Check mode. Parse, Build, Check, and Run
 do not yet share one fully incremental preparation graph.

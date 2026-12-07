@@ -1,0 +1,207 @@
+--- a/crates/wosy-compiler/src/scalar/checker_project.rs
++++ b/crates/wosy-compiler/src/scalar/checker_project.rs
+@@ -2305,8 +2305,17 @@
+                         Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:Some(&binding_live)}))?;
+                     let Some(value) = value else { return Ok(StartupLane::Empty); };
+                     (Some(value),called)
+-                } else { (evaluate_initializer_predicate(predicate,storage,true,
+-                    Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:Some(&binding_live)})),false) }
++                } else {
++                    let reads=QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:Some(&binding_live)};
++                    let evaluate=|| evaluate_initializer_predicate(predicate,storage,true,Some(reads));
++                    let session=failures.as_ref().and_then(|effects| effects.incremental_queries.as_ref());
++                    let value=match (session, passive_receiver) {
++                        (Some(session), Some(receiver)) => session.evaluate_boolean(source,module.target_layout,
++                            &receiver.name,receiver.span,predicate,storage,reads,evaluate),
++                        _ => evaluate(),
++                    };
++                    (value,false)
++                }
+             } else { (None,false) };
+             #[cfg(feature = "internal-checker")]
+             let passive_callable=passive_receiver.filter(|receiver|matches!(receiver.ty,ScalarType::Callable {..}))
+--- a/crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs
++++ b/crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs
+@@ -4,7 +4,8 @@
+ use super::{BigInt, BinaryOperator, ByteSpan, HashMap, InitializerValue, ObservedExactValue,
+     QualifiedStartupReads, Rc, RefCell, ScalarTargetLayout, ScalarType, SourceIdentity,
+     is_integer_type, integer_literal_fits_type};
+-use crate::scalar::checker_directive::{StartupIntegerOperand as Operand, StartupIntegerStep as Step};
++use crate::scalar::checker_directive::{InitializerIntegerOperand as ComparisonOperand, InitializerLogic as Logic,
++    InitializerPredicate as Predicate, StartupIntegerOperand as Operand, StartupIntegerStep as Step};
+ use num_bigint::Sign;
+ use std::cell::Cell;
+
+@@ -29,6 +30,7 @@
+     // Spans are used only to look up previously proven definitions in the
+     // current preparation, never serialized or fed to the key.
+     outputs: RefCell<HashMap<(String, String, String), HashMap<ByteSpan, ([u8;32], BigInt)>>>,
++    boolean_outputs: RefCell<HashMap<(String, String, String), HashMap<ByteSpan, ([u8;32], bool)>>>,
+ }
+
+ fn owner(source: &SourceIdentity) -> (String, String, String) {
+@@ -37,7 +39,7 @@
+
+ impl Session {
+     pub(super) fn new(store: Rc<dyn ScalarCheckQueryStore>) -> Self {
+-        Self { store, work: Cell::new(ScalarCheckQueryWork::default()), outputs: RefCell::new(HashMap::new()) }
++        Self { store, work: Cell::new(ScalarCheckQueryWork::default()), outputs: RefCell::new(HashMap::new()), boolean_outputs: RefCell::new(HashMap::new()) }
+     }
+
+     pub(super) fn work(&self) -> ScalarCheckQueryWork { self.work.get() }
+@@ -71,6 +73,133 @@
+         };
+         self.outputs.borrow_mut().entry(owner(source)).or_default().insert(span, (key,value.clone()));
+         Some(value)
++    }
++
++    /// Only pure prepared Boolean predicates are eligible. Authored Check
++    /// calls, lexical values and unsupported shapes run the original evaluator.
++    pub(super) fn evaluate_boolean(
++        &self, source: &SourceIdentity, layout: ScalarTargetLayout, name: &str, span: ByteSpan,
++        predicate: &Predicate, storage: &HashMap<ByteSpan, InitializerValue<'_>>,
++        reads: QualifiedStartupReads<'_, '_>, evaluate: impl FnOnce() -> Option<bool>,
++    ) -> Option<bool> {
++        let Some((key, dependencies)) = self.boolean_identity(source, layout, name, predicate, storage, reads)
++            else { return evaluate(); };
++        let mut work = self.work.get();
++        let value = if let Some(value) = self.store.load(key, &dependencies).and_then(|bytes| restore_bool(key, &bytes)) {
++            work.restored = work.restored.saturating_add(1);
++            self.work.set(work);
++            self.store.restored(key, &dependencies);
++            value
++        } else {
++            work.evaluated = work.evaluated.saturating_add(1);
++            self.work.set(work);
++            self.store.evaluated(key, &dependencies);
++            let value = evaluate()?;
++            self.store.save(key, &dependencies, &encode_bool(key, value));
++            value
++        };
++        self.boolean_outputs.borrow_mut().entry(owner(source)).or_default().insert(span, (key, value));
++        Some(value)
++    }
++
++    fn boolean_identity(
++        &self, source: &SourceIdentity, layout: ScalarTargetLayout, name: &str, predicate: &Predicate,
++        storage: &HashMap<ByteSpan, InitializerValue<'_>>, reads: QualifiedStartupReads<'_, '_>,
++    ) -> Option<([u8;32], Vec<[u8;32]>)> {
++        let mut h = blake3::Hasher::new_derive_key("wosy.check.typed-startup-boolean.v1");
++        hash_owner(&mut h, source);
++        string(&mut h, name);
++        h.update(&layout.pointer_size.to_le_bytes());
++        h.update(&layout.pointer_alignment.to_le_bytes());
++        let mut dependencies = Vec::new();
++        if let Predicate::Logic(nodes) = predicate {
++            h.update(&[6]).update(&(nodes.len() as u64).to_le_bytes());
++            for node in nodes {
++                match node {
++                    Logic::Atom(atom) => {
++                        h.update(&[1]);
++                        self.boolean_atom(&mut h, &mut dependencies, source, layout, atom, storage, reads)?;
++                    }
++                    Logic::Not(child) => { h.update(&[2]).update(&(*child as u64).to_le_bytes()); }
++                    Logic::Compare { left, right, for_equal } => {
++                        h.update(&[3, u8::from(*for_equal)])
++                            .update(&(*left as u64).to_le_bytes()).update(&(*right as u64).to_le_bytes());
++                    }
++                    // Short-circuit predicates need precise taken-edge evidence;
++                    // an effectful call is not a memoizable Boolean operation.
++                    _ => return None,
++                }
++            }
++        } else {
++            self.boolean_atom(&mut h, &mut dependencies, source, layout, predicate, storage, reads)?;
++        }
++        dependencies.sort_unstable();
++        dependencies.dedup();
++        h.update(&(dependencies.len() as u64).to_le_bytes());
++        for dependency in &dependencies { h.update(dependency); }
++        Some((*h.finalize().as_bytes(), dependencies))
++    }
++
++    fn boolean_atom(
++        &self, h: &mut blake3::Hasher, dependencies: &mut Vec<[u8;32]>, source: &SourceIdentity,
++        layout: ScalarTargetLayout, predicate: &Predicate,
++        storage: &HashMap<ByteSpan, InitializerValue<'_>>, reads: QualifiedStartupReads<'_, '_>,
++    ) -> Option<()> {
++        let boolean_support = |key, at, value| self.boolean_outputs.borrow()
++            .get(&owner(key)).and_then(|outputs| outputs.get(&at))
++            .filter(|(_, recorded)| *recorded == value).map(|(key, _)| *key);
++        match predicate {
++            Predicate::Boolean(value) => { h.update(&[1, u8::from(*value)]); }
++            Predicate::BooleanStorage(span) => {
++                let InitializerValue::Boolean(value) = storage.get(span)? else { return None; };
++                h.update(&[2, u8::from(*value)]);
++                dependencies.extend(boolean_support(source, *span, *value));
++            }
++            Predicate::QualifiedBoolean(slot) => {
++                let ObservedExactValue::Boolean(value) = reads.observed(slot)? else { return None; };
++                h.update(&[3, u8::from(value)]);
++                hash_owner(h, &slot.declaration.source);
++                dependencies.extend(boolean_support(&slot.declaration.source, slot.declaration.range, value));
++            }
++            Predicate::IntegerComparison { relation, operands } => {
++                use std::cmp::Ordering::{Equal, Greater, Less};
++                h.update(&[4, u8::from(relation.accepts(Less)), u8::from(relation.accepts(Equal)),
++                    u8::from(relation.accepts(Greater))]);
++                for operand in operands.iter() {
++                    match operand {
++                        ComparisonOperand::Literal(value) => { h.update(&[1]); hash_value(h, value); }
++                        ComparisonOperand::Storage(span) => {
++                            let InitializerValue::Integer { ty, value } = storage.get(span)? else { return None; };
++                            h.update(&[2, integer_type(ty)?]); hash_value(h, value.as_ref());
++                            dependencies.extend(self.integer_support(source, *span, value.as_ref()));
++                        }
++                        ComparisonOperand::Qualified(slot) => {
++                            let ObservedExactValue::Integer(ty, value) = reads.observed(slot)? else { return None; };
++                            h.update(&[3, integer_type(&ty)?]);
++                            hash_owner(h, &slot.declaration.source);
++                            hash_value(h, &value);
++                            dependencies.extend(self.integer_support(&slot.declaration.source, slot.declaration.range, &value));
++                        }
++                        ComparisonOperand::Expression(tape) => {
++                            let ty = match tape.last()? {
++                                Step::Operand(ty, _) | Step::Negate(ty) | Step::Complement(ty) | Step::Operation(ty, _) => ty,
++                            };
++                            let (tape_key, tape_dependencies) = self.identity(source, layout, "", ty, tape, storage, reads)?;
++                            h.update(&[4]).update(&tape_key);
++                            dependencies.extend(tape_dependencies);
++                        }
++                        ComparisonOperand::Lexical(_) => return None,
++                    }
++                }
++            }
++            _ => return None,
++        }
++        Some(())
++    }
++
++    fn integer_support(&self, source: &SourceIdentity, at: ByteSpan, value: &BigInt) -> Option<[u8;32]> {
++        self.outputs.borrow().get(&owner(source)).and_then(|outputs| outputs.get(&at))
++            .filter(|(_, recorded)| recorded == value).map(|(key, _)| *key)
+     }
+
+     fn identity(
+@@ -206,3 +335,21 @@
+     let value = BigInt::from_bytes_le(sign, magnitude);
+     integer_literal_fits_type(&value, ty).then_some(value)
+ }
++
++fn encode_bool(key: [u8; 32], value: bool) -> [u8; 33] {
++    let mut bytes = [0; 33];
++    bytes[0] = u8::from(value);
++    let check = bool_checksum(key, bytes[0]);
++    bytes[1..].copy_from_slice(check.as_bytes());
++    bytes
++}
++
++fn restore_bool(key: [u8; 32], bytes: &[u8]) -> Option<bool> {
++    let [value @ (0 | 1), payload @ ..] = bytes else { return None; };
++    (payload == bool_checksum(key, *value).as_bytes()).then_some(*value == 1)
++}
++
++fn bool_checksum(key: [u8; 32], value: u8) -> blake3::Hash {
++    let mut h = blake3::Hasher::new_derive_key("wosy.check.typed-startup-boolean.receipt.v1");
++    h.update(&key).update(&[value]).finalize()
++}

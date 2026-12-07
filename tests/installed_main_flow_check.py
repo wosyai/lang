@@ -170,8 +170,6 @@ core.require(d == 21 && b.value == 6 && c.value == 13, {
     source_c = "%%start\ni32 value = 6 + 7;\n%%end\n"
     if boolean:
         # Same dependency graph, but A, B and D now produce Boolean results.
-        # The current provider publishes only the independent integer C as
-        # a typed query. Boolean results still execute through Dev3.
         main = main.replace("i32 d = a.value + 9;", "bool d = !a.value;")
         main = main.replace("d == 21 && b.value == 6", "d && b.value")
         old_a = "%%start\nbool value = 5 > 7;\n%%end\n"
@@ -196,7 +194,7 @@ core.require(d == 21 && b.value == 6 && c.value == 13, {
                 assert trace.exists(), (profile, reply, "no typed query work was observed")
                 events = [json.loads(row) for row in trace.read_text().splitlines()]
                 trace.unlink()
-                assert len(events) == (1 if boolean else 4), (profile, reply, events)
+                assert len(events) == 4, (profile, reply, events)
                 assert len(set(row[0] for row in events)) == 1
                 pid = events[0][0]
                 return pid, [(op, bytes(key).hex(), [bytes(dep).hex() for dep in deps])
@@ -204,22 +202,7 @@ core.require(d == 21 && b.value == 6 && c.value == 13, {
 
             first_pid, first, initial = run(warm)
             assert initial == check(incumbent, warm, profile) == (0, b"", b""), (profile, initial, first)
-            assert [op for op, _, _ in first] == ["evaluated"] * (1 if boolean else 4), first
-            if boolean:
-                warm_pid, warm_events, unchanged = run(warm)
-                assert warm_pid != first_pid and unchanged == initial, (profile, unchanged)
-                assert warm_events == [("restored", key, []) for _, key, _ in first], warm_events
-                (warm / "a.w").write_text(new_a)
-                changed_pid, changed, updated = run(warm)
-                _, without_cache, independently_cold = run(cold)
-                assert changed_pid != warm_pid and changed == warm_events
-                # Independent roots can legitimately have different provider
-                # query IDs. Compare actual cold work and the public results.
-                assert [(op, deps) for op, _, deps in without_cache] == [("evaluated", [])], without_cache
-                assert updated == independently_cold, (profile, updated, independently_cold)
-                assert updated == check(incumbent, cold, profile) == (19, b"changed", b""), (profile, updated)
-                print(f"{profile}: Boolean edit follows cold Check; only independent integer C restored")
-                continue
+            assert [op for op, _, _ in first] == ["evaluated"] * 4, first
             dependencies = [deps for _, _, deps in first]
             assert dependencies == [[], [], [], [first[0][1]]], first
 
@@ -266,7 +249,7 @@ core.require(d == 21 && b.value == 6 && c.value == 13, {
             reopened_pid, recovered_warm, same_outcome = run(warm)
             assert reopened_pid != lost_pid and same_outcome == outcome
             assert recovered_warm == [("restored", key, deps) for _, key, deps in changed], recovered_warm
-            print(f"{profile}: A/D re-evaluated, B/C restored; cold parity and cache-loss reopen verified")
+            print(f"{profile}/{'mixed Boolean/integer' if boolean else 'integer'}: A/D re-evaluated, B/C restored; cold parity and cache-loss reopen verified")
 
 
 def malformed_parity(binary,incumbent):
