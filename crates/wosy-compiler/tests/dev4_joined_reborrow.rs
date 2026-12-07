@@ -2369,3 +2369,62 @@ if (observe(2, true) != 7 || observe(2, false) != 9) { core.system_panic(); };
     assert_ne!(invalid, valid);
     check(&invalid, Expected::Declined);
 }
+
+
+#[test]
+fn checked_release_contract_crosses_a_direct_call_to_the_allocated_owner() {
+    use wosy_compiler::emit_scalar_build_single_module_llvm;
+
+    let valid = r#"%%start
+unit(*!u8) dispose = fn(view) { core.free(view); };
+unit(*!u8) forward = fn(view) { dispose(view); };
+u8(u64) prepare_value = fn(count) {
+    u8[count] bytes;
+    bytes[0] = 7;
+    *!u8 view = &!bytes[0];
+    u8 value = *view;
+    forward(view);
+    value
+};
+if (prepare_value(2) != 7) { core.system_panic(); };
+%%end"#;
+    let non_owner = valid.replace(
+        "    u8[count] bytes;
+    bytes[0] = 7;
+    *!u8 view = &!bytes[0];",
+        "    if (count == 0) { core.system_panic(); };
+    u8 byte = 7;
+    *!u8 view = &!byte;",
+    );
+    assert_ne!(non_owner, valid);
+    let live_owner = valid.replace("    forward(view);
+    value", "    forward(view);
+    value + bytes[0]");
+    assert_ne!(live_owner, valid);
+    for (target, layout) in [("native64", ScalarTargetLayout::NATIVE64), ("wasm32", ScalarTargetLayout::WASM32)] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+        let prepare = |text: &str| {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{target}: {:?}", parsed.diagnostics);
+            let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+            prepare_scalar_project(vec![(declarations, vec![])], vec![source.clone()],
+                ScalarPreparationInputs { target_layout: layout }).unwrap()
+        };
+        let prepared = prepare(valid);
+        let result = analyze_scalar_build(&prepared);
+        assert!(result.diagnostics().is_empty(), "{target}: {:?}", result.diagnostics());
+        let single = emit_scalar_build_single_module_llvm(&result).expect("ordinary standalone retirement ABI").to_text();
+        let project = emit_scalar_build_project_llvm(&result).expect("ordinary project retirement ABI").to_text();
+        if let Some(out) = std::env::var_os("WOSY_CHECKED_RELEASE_CALL_IR_DIR") {
+            for (route, ir) in [("standalone", single), ("project", project)] {
+                std::fs::write(std::path::PathBuf::from(&out).join(format!("{target}-{route}.ll")), ir).unwrap();
+            }
+        }
+        for bad in [&non_owner, &live_owner] {
+            let prepared = prepare(bad);
+            let result = analyze_scalar_build(&prepared);
+            assert!(result.diagnostics().iter().any(|d| d.code == "B0003"),
+                "{target}: {:?}", result.diagnostics());
+        }
+    }
+}

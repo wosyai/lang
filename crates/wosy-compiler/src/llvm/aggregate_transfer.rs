@@ -949,6 +949,15 @@ pub(super) fn definition_type<'ctx>(
     layouts: &crate::scalar::layout::ScalarLayoutIndex<'_>,
     plan: Option<&ClosedBody>,
 ) -> Result<FunctionType<'ctx>, String> {
+    if let Some(retirement) = cfg.checked_retirement.as_ref().filter(|effect| !effect.required_inputs.is_empty()) {
+        let base = super::definition_function_type(context, function, cfg, layout, inline_results, layouts)?;
+        let mut parameters: Vec<BasicMetadataTypeEnum<'ctx>> = base.get_param_types().into_iter().map(Into::into).collect();
+        parameters.extend(retirement.required_inputs.iter().map(|_| BasicMetadataTypeEnum::from(super::checked_retirement::owner_sidecar_type(context))));
+        return Ok(match base.get_return_type() {
+            Some(result) => result.fn_type(&parameters, false),
+            None => context.void_type().fn_type(&parameters, false),
+        });
+    }
     if plan.is_some_and(|body| body.fallible_allocation_leaf || body.fallible_allocation_relay) {
         let payload = plan.and_then(|body| body.fallible_allocation_payload.as_ref())
             .ok_or("missing sealed fallible allocation payload type")?;

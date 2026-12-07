@@ -312,6 +312,7 @@ impl<'ctx> StorageBindings<'ctx> {
 type ModuleCallableSelections = HashMap<wosy_syntax::SourceSpan, HashMap<wosy_syntax::SourceSpan, BTreeSet<String>>>;
 
 struct EmitState<'ctx, 'module> {
+    checked_retirement: Option<Box<checked_retirement::RetirementEmitter<'ctx>>>,
     projected_owner: Option<Box<projected_owner::ProjectedOwnerEmitter<'ctx>>>,
     prepared_render: bool,
     require_release_checked_access: bool,
@@ -431,6 +432,17 @@ fn runtime_allocation_access<'ctx>(
     let mut unproved_writes = BTreeSet::new();
     let mut not_portable = std::collections::HashSet::new();
     let key = |span: wosy_syntax::ByteSpan| (span.start, span.end);
+    if let Some(retirement) = &reference_cfg.checked_retirement {
+        for flows in retirement.outgoing.values() {
+            for candidate in flows.iter().flat_map(|(_, candidates)| candidates) {
+                if reference_cfg.allocations.contains(&candidate.place.binding) {
+                    let declaration = key(candidate.place.binding.declaration_span);
+                    mutable.insert(declaration);
+                    not_portable.insert(declaration);
+                }
+            }
+        }
+    }
     let mut reborrows = portable_body.then(|| portable_reborrow::Census::new(reference_cfg)).flatten();
     let portable_private_sites = (portable_body && allow_private_pair_transport).then(|| {
         let mut calls = HashMap::new();
@@ -2782,6 +2794,7 @@ fn legacy_definition_function_type<'ctx>(
 }
 
 mod aggregate_transfer;
+mod checked_retirement;
 mod local_callable;
 pub(crate) use local_callable::closed_scalar_target;
 mod portable_reborrow;
@@ -3219,6 +3232,9 @@ fn store_runtime_allocation<'ctx, 'module>(
             .map_err(builder_error)?;
         aggregate_transfer::record_failure_allocation(state, binding, &receiver.name, slot, live)?;
         state.runtime_array_live.insert(receiver.name.clone(), live);
+        if let Some(retirement) = state.checked_retirement.as_mut() {
+            retirement.local_slots.insert(declaration, (backing, live));
+        }
         state.runtime_array_owners.insert(receiver.name.clone(), true);
     }
     if tracked_extent {
@@ -3733,6 +3749,7 @@ fn emit_function<'ctx, 'module>(
         runtime_allocation_access(reference_cfg, body_call_nodes, aggregate_plan, None, require_release_checked_access,
             portable_lexical_runtime_body(target_layout, require_release_checked_access, function, reference_cfg), false);
     let mut state = EmitState {
+        checked_retirement: checked_retirement::RetirementEmitter::bind(context, builder, function, value, reference_cfg)?,
         projected_owner: None,
         prepared_render,
         require_release_checked_access,
@@ -3981,6 +3998,7 @@ fn emit_main<'ctx, 'module>(
     let entry = context.append_basic_block(main, "entry");
     builder.position_at_end(entry);
     let mut state = EmitState {
+        checked_retirement: None,
         projected_owner: None,
         prepared_render,
         require_release_checked_access,
@@ -4150,6 +4168,7 @@ fn emit_project_function<'ctx, 'module>(
             project_names.require_release_checked_access,
             portable_lexical_runtime_body(target_layout, project_names.require_release_checked_access, function, reference_cfg), false));
     let mut state = EmitState {
+        checked_retirement: checked_retirement::RetirementEmitter::bind(context, builder, function, value, reference_cfg)?,
         projected_owner: projected.map(|plan| Box::new(projected_owner::ProjectedOwnerEmitter::new(plan))),
         prepared_render,
         require_release_checked_access: project_names.require_release_checked_access,
@@ -4402,6 +4421,7 @@ fn emit_project_main<'ctx, 'module>(
     let empty_globals = GlobalNames::default();
     let empty_unit_values = BTreeSet::new();
     let mut state = EmitState {
+        checked_retirement: None,
         projected_owner: None,
         prepared_render,
         require_release_checked_access: names.require_release_checked_access,

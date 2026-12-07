@@ -783,6 +783,7 @@ fn check_isolated_arm_with_declarations(
             primary_call_points: HashMap::new(), runtime_array_read_sites: HashMap::new(),
             runtime_array_child_sites: Vec::new(), runtime_array_exclusive_sites: HashMap::new(),
             runtime_array_field_sites: HashMap::new(),
+            checked_retirement: None,
             raw_indexed_array_roots: Default::default(),
         },
     };

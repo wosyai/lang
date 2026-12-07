@@ -20,6 +20,7 @@ use super::*;
 pub(crate) mod aggregate;
 pub(super) mod self_tail;
 pub(super) mod local_borrow;
+mod checked_retirement;
 
 #[cfg(test)]
 mod input_tests;
@@ -665,6 +666,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 runtime_array_child_sites: Vec::new(),
                 runtime_array_exclusive_sites: HashMap::new(),
                 runtime_array_field_sites: HashMap::new(),
+                checked_retirement: None,
                 raw_indexed_array_roots: Default::default(),
                 observed_runtime_allocations: None,
                 guarded_scalar_allocation: None,
@@ -2669,6 +2671,13 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             scope,
                             BTreeSet::new(),
                         );
+                        if let Some(plan) = self.cfg.checked_retirement.as_deref_mut() {
+                            if let Some(&formal) = calls.checked_retirement.as_ref()
+                                .and_then(|recipe| recipe.formal_release_sites.get(&ordinal))
+                            {
+                                plan.formal_sites.insert(release, formal);
+                            }
+                        }
                         if matches!(arguments.as_slice(), [ScalarExpression::CheckedAddress { .. }])
                             && self.proof_points.indexed_owner_borrows.contains_key(&address_point)
                         {
@@ -3147,6 +3156,13 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                     || aggregate::private_runtime_copy_child_store_signature(&signature.parameters, &signature.outputs.outputs)),
                             _ => false,
                         }));
+                if let Some(plan) = self.cfg.checked_retirement.as_deref_mut() {
+                    if let Some(required) = calls.checked_retirement.as_ref()
+                        .and_then(|recipe| recipe.direct_calls.get(&ordinal))
+                    {
+                        plan.call_requirements.insert(id, required.clone());
+                    }
+                }
                 if self.capture_call_points || self.private_scalar_tail_active || capture_runtime_pair {
                     let previous = self.cfg.primary_call_points.insert(ordinal, id);
                     assert!(previous.is_none(), "duplicate CFG call for {ordinal:?}");
@@ -11709,6 +11725,7 @@ impl ScalarDescriptorReplay<'_> {
 }
 
 struct ReferenceTransferCfg<'a> {
+    checked_retirement: Option<&'a mut CheckedRetirementFlow>,
     local_borrow: Option<&'a local_borrow::Sealed>,
     initial_points: &'a [ReferenceFlowPoint],
     has_grouped_assignment_capture: Option<bool>,
@@ -11764,6 +11781,7 @@ struct ReferenceTransferCfg<'a> {
 impl<'a> ReferenceTransferCfg<'a> {
     fn new(cfg: &'a mut ScalarReferenceCfg, proof: Option<&'a CallablePointFacts>) -> Self {
         Self {
+            checked_retirement: cfg.checked_retirement.as_deref_mut(),
             local_borrow: None,
             initial_points: &cfg.initial_points,
             has_grouped_assignment_capture: proof.and_then(|proof| proof.has_grouped_assignment_capture),
@@ -13245,6 +13263,9 @@ fn transfer_reference_facts(
     mut descriptor: Option<&mut ScalarDescriptorReplay<'_>>,
 ) -> Vec<ReferenceAnalysisError> {
     let original_points = cfg.initial_points;
+    if let Some(retirement) = cfg.checked_retirement.as_deref_mut() {
+        retirement.outgoing.clear();
+    }
     let mut projected_shared_children = None::<HashMap<(CfgPointId, ReferenceOriginId), ReferenceOriginId>>;
     let mut projected_child_origins = None::<ReferenceOriginIndex>;
     let return_edges = checked_return_argument_edges(original_points, contracts, cfg.resolved_checked_call_outputs);
@@ -14556,7 +14577,19 @@ fn transfer_reference_facts(
                             .is_some_and(|origin| matches!(candidates.as_slice(), [candidate]
                                 if candidate.origin == *origin && candidate.place == *selection
                                     && selection.projections.is_empty() && candidate.loan.origin_place == *selection));
-                        if !guarded && !exact_indexed_root && !cfg.allocations.contains(binding) {
+                        let formal_owner = cfg.checked_retirement.as_ref().is_some_and(|retirement| {
+                            let Some(formal) = retirement.formal_sites.get(&id) else { return false };
+                            let [candidate] = candidates.as_slice() else { return false };
+                            retirement.required_inputs.contains(formal) && candidate.place.binding == *binding
+                                && matches!(cfg.facts.get(candidate.origin.0),
+                                    Some(ReferenceOrigin::BorrowedFrom { parameter, loan })
+                                        if parameter == formal && loan == &candidate.loan)
+                        });
+                        let requires_incoming_owner = cfg.checked_retirement.as_ref()
+                            .is_some_and(|retirement| retirement.formal_sites.contains_key(&id));
+                        if (requires_incoming_owner && !formal_owner)
+                            || (!guarded && !exact_indexed_root && !formal_owner && !cfg.allocations.contains(binding))
+                        {
                             errors.push(ReferenceAnalysisError::MissingContext {
                                 source_span: address_span.clone(),
                                 reason: ReferenceAnalysisErrorReason::MissingRequiredDereferenceOrigin,
@@ -14596,6 +14629,31 @@ fn transfer_reference_facts(
                     });
                 }
                 retire_allocation_loans(&mut state, &cfg.facts, |owner| owner == binding);
+            }
+            if let CfgPointKind::Call { argument_points, output: 0, .. } = &point.kind {
+                if let Some(retirement) = cfg.checked_retirement.as_deref_mut() {
+                    if let Some(required) = retirement.call_requirements.get(&id) {
+                        match checked_retirement::authorize_release_arguments(
+                            point, argument_points, required, &retirement.required_inputs,
+                            &state, cfg.facts, cfg.allocations, &liveness,
+                        ) {
+                            Ok(transports) => {
+                                checked_retirement::retire_call_summary_on_return(&mut state, cfg.facts, &transports);
+                                let sealed = retirement.outgoing.entry(id).or_default();
+                                for (slot, candidates) in transports {
+                                    if let Some((_, seen)) = sealed.iter_mut().find(|(ordinal, _)| *ordinal == slot) {
+                                        for candidate in candidates {
+                                            if !seen.contains(&candidate) { seen.push(candidate); }
+                                        }
+                                    } else {
+                                        sealed.push((slot, candidates));
+                                    }
+                                }
+                            }
+                            Err(error) => errors.push(error),
+                        }
+                    }
+                }
             }
             if let CfgPointKind::CaptureAssignmentPrevious { writes } = &point.kind {
                 for write in writes {
@@ -17311,6 +17369,7 @@ fn borrowed_struct_fields(function: &ScalarFunction, sites: &FunctionCallSites) 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct FunctionCallSites {
     pub(super) boundary: CallableBoundary,
+    checked_retirement: Option<Box<checked_retirement::PreparedRetirement>>,
     pub(super) sites: Vec<ResolvedCallSite>,
     pub(super) arms: Vec<FunctionCallSites>,
     pub(super) occurrences: Vec<OccurrenceMetadata>,
@@ -18647,6 +18706,12 @@ fn resolve_project_call_sites_impl(
                 }
                 function.attach_imported_reference_effects(&module.source, &readers, &writers);
             }
+        }
+    }
+    for ((module, item), plan) in checked_retirement::prepare_project_retirement(modules, &result) {
+        if let Ok(sites) = &mut result.modules[module] {
+            sites.functions.get_mut(&item)
+                .expect("prepared retirement declaration").checked_retirement = Some(Box::new(plan));
         }
     }
     result
@@ -20958,6 +21023,7 @@ fn resolve_function_call_sites(
     };
     Ok(FunctionCallSites {
         boundary,
+        checked_retirement: None,
         sites: callable.sites,
         arms,
         occurrences: resolver.occurrences,
@@ -21122,6 +21188,7 @@ impl MixedReceiptPlan<'_> {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct ReferenceCapture {
+    pub(super) checked_retirement: bool,
     pub(super) call_points: bool,
     pub(super) private_runtime_reads: bool,
     pub(super) projected_owners: bool,
@@ -22334,6 +22401,7 @@ fn derive_function_specialized_copy_policies<'a>(
             let mut facts = template_cfg.facts.clone();
             let transferred = transfer_reference_facts(
                 ReferenceTransferCfg {
+                    checked_retirement: None,
                     local_borrow: None,
                     initial_points: &template_cfg.initial_points,
                     has_grouped_assignment_capture: template_result.proof_points.has_grouped_assignment_capture,
@@ -22813,6 +22881,14 @@ fn derive_function_reference_result(
     let mut builder =
         ReferenceFlowBuilder::new(source, function, module_names, call_sites, structs, enums);
     builder.capture_call_points = capture.call_points;
+    if capture.checked_retirement {
+        if let Some(plan) = &call_sites.checked_retirement {
+            builder.cfg.checked_retirement = Some(Box::new(CheckedRetirementFlow {
+                required_inputs: plan.required_inputs.clone(),
+                ..Default::default()
+            }));
+        }
+    }
     builder.capture_projected_owners = capture.projected_owners && function.generic_parameters.is_empty();
     builder.capture_generic_tree_candidates = capture.projected_owners
         && !function.generic_parameters.is_empty() && call_sites.has_indexed_tree_call_candidate();
@@ -23648,6 +23724,7 @@ u64(u64,u64) inspect = fn(first, second) {
             observed_runtime_allocations: None, primary_call_points: HashMap::new(),
             runtime_array_read_sites: HashMap::new(), runtime_array_child_sites: Vec::new(),
             runtime_array_exclusive_sites: HashMap::new(), runtime_array_field_sites: HashMap::new(),
+            checked_retirement: None,
             raw_indexed_array_roots: Default::default(),
         };
         let mut facts = CallablePointFacts { scope_exit_bindings: Some(HashMap::new()), ..Default::default() };

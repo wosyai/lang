@@ -692,9 +692,19 @@ pub(crate) struct RuntimeArrayFieldSite {
     pub(crate) borrow: Option<(ScalarReferenceMutability, ReferenceOriginId)>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CheckedRetirementFlow {
+    pub(crate) formal_sites: BTreeMap<CfgPointId, usize>,
+    pub(crate) required_inputs: BTreeSet<usize>,
+    pub(crate) call_requirements: HashMap<CfgPointId, BTreeSet<usize>>,
+    pub(crate) outgoing: BTreeMap<CfgPointId, Vec<(usize, Vec<InvalidationCandidate>)>>,
+}
+
 #[cfg_attr(not(test), derive(Clone))]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ScalarReferenceCfg {
+    #[serde(skip)]
+    pub(crate) checked_retirement: Option<Box<CheckedRetirementFlow>>,
     pub facts: Vec<ReferenceOrigin>,
     pub points: Vec<ReferenceFlowPoint>,
     pub initial_points: Vec<ReferenceFlowPoint>,
@@ -721,7 +731,8 @@ pub struct ScalarReferenceCfg {
 
 impl PartialEq for ScalarReferenceCfg {
     fn eq(&self, other: &Self) -> bool {
-        self.facts == other.facts
+        self.checked_retirement == other.checked_retirement
+            && self.facts == other.facts
             && self.points == other.points
             && self.initial_points == other.initial_points
             && self.allocations == other.allocations
@@ -756,6 +767,7 @@ impl ScalarReferenceCfg {
             runtime_array_child_sites: Vec::new(),
             runtime_array_exclusive_sites: HashMap::new(),
             runtime_array_field_sites: HashMap::new(),
+            checked_retirement: None,
             raw_indexed_array_roots: Default::default(),
         }
     }
@@ -4195,6 +4207,7 @@ fn derive_function(node: &CstNode) -> ScalarFunction {
             runtime_array_child_sites: Vec::new(),
             runtime_array_exclusive_sites: HashMap::new(),
             runtime_array_field_sites: HashMap::new(),
+            checked_retirement: None,
             raw_indexed_array_roots: Default::default(),
             observed_runtime_allocations: None,
             guarded_scalar_allocation: None,
@@ -4304,6 +4317,7 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
                     runtime_array_child_sites: Vec::new(),
                     runtime_array_exclusive_sites: HashMap::new(),
                     runtime_array_field_sites: HashMap::new(),
+                    checked_retirement: None,
                     raw_indexed_array_roots: Default::default(),
                     observed_runtime_allocations: None,
                     guarded_scalar_allocation: None,
@@ -4339,6 +4353,7 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
             runtime_array_child_sites: Vec::new(),
             runtime_array_exclusive_sites: HashMap::new(),
             runtime_array_field_sites: HashMap::new(),
+            checked_retirement: None,
             raw_indexed_array_roots: Default::default(),
             observed_runtime_allocations: None,
             guarded_scalar_allocation: None,

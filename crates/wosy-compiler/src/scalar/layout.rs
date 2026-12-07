@@ -681,6 +681,7 @@ impl Clone for ScalarReferenceCfg {
             runtime_array_exclusive_sites: self.runtime_array_exclusive_sites.clone(),
             runtime_array_field_sites: self.runtime_array_field_sites.clone(),
             raw_indexed_array_roots: self.raw_indexed_array_roots.clone(),
+            checked_retirement: self.checked_retirement.clone(),
             guarded_scalar_allocation: self.guarded_scalar_allocation.clone(),
             observed_runtime_allocations: self.observed_runtime_allocations.clone(),
         }

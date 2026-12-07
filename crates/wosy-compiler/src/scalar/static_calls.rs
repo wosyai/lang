@@ -927,7 +927,7 @@ impl<'a> ScalarBuildValidation<'a> {
         }
         let results = reference::analyze_project_references_with_call_points(
             &prepared.project.modules, &prepared.calls,
-            reference::ReferenceCapture { call_points: true, private_runtime_reads: true, projected_owners: true },
+            reference::ReferenceCapture { call_points: true, private_runtime_reads: true, projected_owners: true, ..Default::default() },
         );
         Ok((prepared, results))
     }
@@ -1145,7 +1145,7 @@ impl<'a> ScalarBuildValidation<'a> {
             original.non_null != actual.non_null { return Err(error()); }
         let results = reference::analyze_project_references_with_call_points(
             &prepared.project.modules, &prepared.calls,
-            reference::ReferenceCapture { call_points: true, private_runtime_reads: true, projected_owners: false },
+            reference::ReferenceCapture { call_points: true, private_runtime_reads: true, projected_owners: false, ..Default::default() },
         );
         let ScalarItem::Function(function) = &prepared.project.modules[0].items[0] else { return Err(error()); };
         let row_policy = match &function.signature {
@@ -1316,7 +1316,7 @@ fn analyze_scalar_build_mode(
     let results = reference::analyze_project_references_with_call_points(
         &prepared.project.modules,
         &prepared.calls,
-        reference::ReferenceCapture { call_points: true, private_runtime_reads: prepared.checked_access.is_some(), projected_owners: prepared.checked_access.is_some() },
+        reference::ReferenceCapture { call_points: true, private_runtime_reads: prepared.checked_access.is_some(), projected_owners: prepared.checked_access.is_some(), checked_retirement: true },
     );
     let diagnostics = results.errors().iter().map(ReferenceAnalysisError::diagnostic).collect();
     let mut validation = ScalarBuildValidation {

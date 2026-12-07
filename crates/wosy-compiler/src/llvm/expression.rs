@@ -1152,6 +1152,13 @@ fn emit_prepared_call<'ctx, 'module>(
         return Ok(EmitValue::Basic(record.into()));
     }
     let values = emit_contextual_arguments(context, state, arguments, parameters, project)?;
+    if let ScalarExpression::Call { span, .. } = expression {
+        if let Some(slots) = state.checked_retirement.as_ref()
+            .and_then(|frame| frame.outgoing.get(&(span.start, span.end))).cloned()
+        {
+            return emit_prepared_retirement_call(context, state, target, values, slots);
+        }
+    }
     let ordinary_fallible = aggregate_transfer::ordinary_fallible_allocation_call_at(state, expression);
     if ordinary_fallible || aggregate_transfer::fallible_allocation_call_at(state, expression) {
         let result = emit_sealed_allocation_call_values(context, state, target, &values)?;
@@ -1219,6 +1226,50 @@ fn emit_prepared_call<'ctx, 'module>(
     reject_unpaired_fixed_copy_argument(state, arguments, parameters)?;
     aggregate_transfer::capture_checked_array_argument_extent(state, expression, arguments, &values)?;
     emit_call_values(context, state, target, values)
+}
+
+fn emit_prepared_retirement_call<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    target: &str,
+    values: Vec<EmitValue<'ctx>>,
+    mut flows: Vec<(usize, Vec<InvalidationCandidate>)>,
+) -> Result<EmitValue<'ctx>, String> {
+    let mut operands = values.into_iter().map(|value| take_basic(value).map(BasicMetadataValueEnum::from))
+        .collect::<Result<Vec<_>, _>>()?;
+    let function = *state.functions.get(target).ok_or("missing prepared checked-release callee")?;
+    let count = operands.len();
+    let abi = function.get_type().get_param_types();
+    let descriptor = super::checked_retirement::owner_sidecar_type(context);
+    if abi.len() != count + flows.len() || !abi[count..].iter().all(|ty| ty == &BasicMetadataTypeEnum::StructType(descriptor)) {
+        return Err("prepared checked-release callee changed its owner ABI".into());
+    }
+    flows.sort_by_key(|(formal, _)| *formal);
+    for (_, sites) in flows {
+        let Some(candidate) = sites.first() else { return Err("missing checked-release owner".into()); };
+        let binding = &candidate.place.binding;
+        if sites.iter().any(|other| &other.place.binding != binding) {
+            return Err("unsealed multi-owner checked-release transport".into());
+        }
+        let span = binding.declaration_span;
+        let incoming = state.checked_retirement.as_ref().and_then(|frame| {
+            frame.formal_slots.get(&(span.start, span.end)).and_then(|formal| frame.incoming.get(formal))
+        }).copied();
+        let selected = if let Some(incoming) = incoming { incoming } else {
+            let (owner, live_slot) = state.checked_retirement.as_ref()
+                .and_then(|frame| frame.local_slots.get(&(span.start, span.end))).copied()
+                .ok_or("prepared checked-release owner lost its lexical allocation slots")?;
+            let backing = state.builder.build_load(context.ptr_type(AddressSpace::default()), owner, "retire_backing")
+                .map_err(builder_error)?.into_pointer_value();
+            super::checked_retirement::PassedReleaseOwner { backing, live_slot }
+        };
+        operands.push(super::checked_retirement::make_owner_sidecar(context, state.builder, selected)?.into());
+    }
+    let call = state.builder.build_call(function, &operands, "").map_err(builder_error)?;
+    let Some(ScalarType::Callable { outputs, .. }) = state.signatures.get(target) else {
+        return Err("prepared checked-release callee lost its result signature".into());
+    };
+    ordinary_call_result(call.try_as_basic_value(), outputs)
 }
 
 fn emit_sealed_allocation_call_values<'ctx>(
@@ -1493,6 +1544,17 @@ fn emit_core_invalidation<'ctx, 'module>(
         .get(&(span.start, span.end))
         .cloned()
         .ok_or_else(|| "core invalidation lacks a typed CFG event".to_owned())?;
+    if operation == CoreOperationId::Free {
+        if let Some(incoming) = state.checked_retirement.as_ref().and_then(|frame| {
+            frame.release_sites.get(&(span.start, span.end)).and_then(|formal| frame.incoming.get(formal))
+        }).copied() {
+            if !matches!(arguments, [ScalarExpression::Name { .. }]) {
+                return Err("prepared checked-release operation changed its formal occurrence".into());
+            }
+            super::checked_retirement::retire_incoming_owner(context, state, incoming)?;
+            return Ok(EmitValue::Unit);
+        }
+    }
     if operation == CoreOperationId::Free
         && ownership::release_guarded_owner_at(context, state, span, arguments, &candidates)?
     {
