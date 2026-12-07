@@ -2777,12 +2777,19 @@ fn emit_selected_call<'ctx, 'module>(
     let owner_slots = super::expression::stage_checked_return_sidecars(context, state, owner_outputs, &mut operands)?;
     match input {
         Some(CallInput::Body(inputs)) => {
-            let aggregate = state.aggregate.as_mut().expect("closed aggregate input context");
             for &(slot, input) in inputs {
                 if slot >= arguments.len() {
                     return Err("closed aggregate input slot exceeds call arity".into());
                 }
+                if let ClosedInput::GuardedTransfer { argument, owner } = input {
+                    let base = super::ownership::transfer_guarded_call_argument(
+                        context, state, &arguments[slot], argument, owner)?;
+                    operands.push(base.into());
+                    continue;
+                }
+                let aggregate = state.aggregate.as_mut().expect("closed aggregate input context");
                 let base = match input {
+                    ClosedInput::GuardedTransfer { .. } => unreachable!("guarded argument already emitted"),
                     ClosedInput::Transfer(receipt) => {
                         if aggregate.plan.deferred_call_inputs.get(&ordinal) == Some(&receipt) {
                             aggregate.receipts.get(&(receipt, None)).copied()

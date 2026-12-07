@@ -1205,6 +1205,7 @@ impl<'ctx> GuardedScalarSites<'ctx> {
         }
         let live_sources = proofs.iter().flat_map(|proof|
             proof.runtime_moves().iter().map(|receipt| &receipt.source)
+                .chain(proof.owning_inputs().iter().map(|receipt| &receipt.source))
                 .chain(proof.releases().iter().map(|release| &release.binding))
         ).map(|binding| {
             let span = binding.declaration_span;
@@ -1322,6 +1323,32 @@ pub(super) fn move_guarded_runtime_owner<'ctx>(
     { return Err("guarded move differs from its checked operands".into()); }
     transfer_guarded_runtime_owner(context, state, source, target, &receiver.name, false)?;
     Ok(true)
+}
+
+pub(super) fn transfer_guarded_call_argument<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    expression: &ScalarExpression,
+    argument: usize,
+    declaration: ByteSpan,
+) -> Result<PointerValue<'ctx>, String> {
+    let nodes = state.body_call_nodes.ok_or("guarded owned argument lacks prepared expressions")?;
+    let ScalarExpression::Name { name, .. } = expression
+        else { return Err("guarded owned argument lost its named source".into()); };
+    let sites = state.guarded_scalar.as_ref().ok_or("missing guarded owned argument sites")?;
+    let site = *sites.declarations.get(&(declaration.start, declaration.end))
+        .ok_or("missing guarded owned argument source declaration")?;
+    let backing = sites.active[site].ok_or("missing guarded owned argument source receipt")?;
+    if nodes.expression_ordinal(expression) != Some(argument)
+        || nodes.lexical_expression_declaration(expression) != Some(declaration)
+        || !matches!(state.storage.get(name), Some((pointer, ty))
+            if *pointer == backing.backing && *ty == sites.sites[site].ty)
+    {
+        return Err("guarded owned argument differs from its checked source".into());
+    }
+    let live = backing.live_slot.ok_or("guarded owned argument lost its live slot")?;
+    state.builder.build_store(live, context.bool_type().const_zero()).map_err(builder_error)?;
+    Ok(backing.backing)
 }
 
 pub(super) fn replace_guarded_runtime_owner<'ctx>(

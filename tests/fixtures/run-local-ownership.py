@@ -867,6 +867,38 @@ if __name__ == "__main__":
             edit_guarded_cell(&!available)
         """, None, guarded_editor),
     ])
+    read_owned_cell = "u8(Cell) read_owned_cell = fn(item) { item.value };"
+    cases.extend([
+        ("owned argument preserves guarded backing through automatic callee retirement", """
+            Cell first =? { .value = 7; };
+            if (&first == null) { 0 } else { read_owned_cell(first) }
+        """, (7, 7), read_owned_cell),
+        ("callee consumes guarded backing only on the selected branch", """
+            Cell first =? { .value = 7; };
+            if (&first == null) { 0 } else {
+                if (flag) { read_owned_cell(first) } else {
+                    u8 result = first.value + 2;
+                    core.free(&first);
+                    result
+                }
+            }
+        """, (7, 9), read_owned_cell),
+        ("ordinary owning call leaves the old guarded owner moved", """
+            Cell first =? { .value = 7; };
+            if (&first == null) { 0 } else {
+                u8 observed = read_owned_cell(first);
+                observed + first.value
+            }
+        """, None, read_owned_cell),
+        ("ordinary owning call cannot consume through a live guarded peer loan", """
+            Cell first =? { .value = 7; };
+            if (&first == null) { 0 } else {
+                *Cell peer = &first;
+                u8 observed = read_owned_cell(first);
+                observed + (*peer).value
+            }
+        """, None, read_owned_cell),
+    ])
     identity_cell = "Cell(Cell) relay_cell = fn(value) { value };"
     cases.extend([
         ("known guarded nominal owner moves through a same-owner relay", """

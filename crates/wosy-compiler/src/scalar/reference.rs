@@ -377,6 +377,17 @@ pub(crate) struct GuardedRuntimeMove {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct GuardedOwningInput {
+    pub(crate) source: ReferenceBindingId,
+    pub(crate) argument: OccurrenceOrdinal,
+    pub(crate) ordinal: OccurrenceOrdinal,
+    pub(crate) point: CfgPointId,
+    pub(crate) moved: CfgPointId,
+    pub(crate) slot: usize,
+    scope: ReferenceScopeId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct GuardedScalarAllocation {
     binding: ReferenceBindingId,
     ty: ScalarType,
@@ -385,6 +396,7 @@ pub(crate) struct GuardedScalarAllocation {
     guards: Box<[GuardedScalarBranch]>,
     alias_accesses: Box<[usize]>,
     runtime_moves: Box<[GuardedRuntimeMove]>,
+    owning_inputs: Box<[GuardedOwningInput]>,
     releases: Box<[GuardedOwnerRelease]>,
 }
 
@@ -406,6 +418,7 @@ impl GuardedScalarAllocation {
     pub(crate) fn binding(&self) -> &ReferenceBindingId { &self.binding }
     pub(crate) fn ty(&self) -> &ScalarType { &self.ty }
     pub(crate) fn runtime_moves(&self) -> &[GuardedRuntimeMove] { &self.runtime_moves }
+    pub(crate) fn owning_inputs(&self) -> &[GuardedOwningInput] { &self.owning_inputs }
     pub(crate) fn releases(&self) -> &[GuardedOwnerRelease] { &self.releases }
     pub(crate) fn runtime_returned(&self) -> bool { self.runtime_returned }
     pub(crate) fn runtime_literal_length(&self) -> Option<u64> { self.runtime_literal_length }
@@ -2481,6 +2494,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 })();
                 let mut borrowed_extent_formal = None;
                 let mut aggregate_arguments = BTreeMap::new();
+                let mut guarded_owning_arguments = Vec::new();
                 let mut array_argument = None;
                 let mut raw_arguments = Vec::new();
                 let parent_call_ordinal = ordinal;
@@ -2529,6 +2543,28 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             && calls.structure.checked_types.places.get(&at) == Some(&site.ty))
                             .then_some((binding.declaration_span, *requested))
                     })();
+                    let guarded_owning = (|| {
+                        if self.independent_checked_query || !self.generic_parameters.is_empty()
+                            || matches!(read_mode, ExpressionReadMode::GuardedNominalRelay(_))
+                            || calls.declared_unsafe_calls.contains(&parent_call_ordinal.0)
+                            || !matches!(&target, ResolvedCallTarget::ModuleCallable {
+                                concrete: ConcreteCallSelection::Declaration, ..
+                            })
+                        { return None; }
+                        let signature = signature?;
+                        let ty @ ScalarType::Struct(_) = signature.parameters.get(position)? else { return None; };
+                        if !signature.outputs.outputs.iter().all(|output|
+                            aggregate::ordinary_value(&output.ty) || output.ty == ScalarType::Unit)
+                        { return None; }
+                        let ScalarExpression::Name { span, .. } = argument else { return None; };
+                        let PlainNameIdentity::Lexical(binding) = self.prepared_name_identity(ordinal, *span).ok().flatten()?
+                            else { return None; };
+                        (self.proof_points.fallible_allocation_bindings.as_ref()
+                            .and_then(|sites| sites.get(binding)).is_some_and(|site| site.moves_backing_to(ty))
+                            || (self.proof_points.guarded_runtime_receivers.contains(binding)
+                                && self.binding_types.get(binding) == Some(ty)))
+                            .then(|| binding.clone())
+                    })();
                     if fixed_module_extent {
                         // This intrinsic observes metadata without making the
                         // checked address available to the program.
@@ -2548,6 +2584,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 ReferenceAnalysisErrorReason::MissingGuardedAllocationProof));
                         }
                         self.expression_with_read_mode(argument, scope, ordinal, ExpressionReadMode::GuardedNominalTransfer(owner))?;
+                    } else if let Some(owner) = &guarded_owning {
+                        self.expression_with_read_mode(argument, scope, ordinal,
+                            ExpressionReadMode::GuardedNominalTransfer(owner.declaration_span))?;
                     } else if let Some((owner, mode)) = guarded_nominal_borrow {
                         self.expression_with_read_mode(argument, scope, ordinal,
                             ExpressionReadMode::GuardedNominalBorrowArgument(owner, mode))?;
@@ -2713,6 +2752,20 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         } else {
                             aggregate::ArgumentProvenance::Unmoved
                         };
+                        if let Some(owner) = guarded_owning {
+                            let aggregate::ArgumentProvenance::WholeMove(moved) = input else {
+                                return Err(self.missing_context(expression_span(argument),
+                                    ReferenceAnalysisErrorReason::MissingGuardedAllocationProof));
+                            };
+                            let Some(read) = read else {
+                                return Err(self.missing_context(expression_span(argument),
+                                    ReferenceAnalysisErrorReason::MissingGuardedAllocationProof));
+                            };
+                            guarded_owning_arguments.push((read, GuardedOwningInput {
+                                source: owner, argument: ordinal, ordinal: parent_call_ordinal,
+                                point: CfgPointId(usize::MAX), moved, slot: position, scope,
+                            }));
+                        }
                         aggregate_arguments.insert(position, input);
                     }
                 }
@@ -3213,6 +3266,12 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             self.aggregate_facts.multi_owner_calls.insert(id, (ordinal, signature.outputs.outputs.len()));
                             self.aggregate_result.multi_selected_calls.insert(id, (ordinal, signature.outputs.outputs.len()));
                         }
+                    }
+                }
+                for (read, mut input) in guarded_owning_arguments {
+                    input.point = id;
+                    if self.proof_points.guarded_owning_inputs.insert(read, input).is_some() {
+                        return Err(self.missing_context(span, ReferenceAnalysisErrorReason::MissingGuardedAllocationProof));
                     }
                 }
                 if !aggregate_arguments.is_empty() {
@@ -11939,6 +11998,7 @@ struct ReferenceTransferCfg<'a> {
     guarded_indexed_stores: Option<&'a HashSet<CfgPointId>>,
     guarded_scalar_field_stores: Option<&'a HashSet<CfgPointId>>,
     guarded_runtime_moves: Option<&'a BTreeMap<CfgPointId, GuardedRuntimeMove>>,
+    guarded_owning_inputs: Option<&'a BTreeMap<CfgPointId, GuardedOwningInput>>,
     guarded_releases: Option<&'a BTreeMap<CfgPointId, ReferenceBindingId>>,
     indexed_release_origins: Option<BTreeMap<CfgPointId, ReferenceOriginId>>,
     indexed_root_release_origins: Option<BTreeMap<CfgPointId, ReferenceOriginId>>,
@@ -11997,6 +12057,7 @@ impl<'a> ReferenceTransferCfg<'a> {
             guarded_indexed_stores: proof.map(|proof| &proof.guarded_indexed_stores),
             guarded_scalar_field_stores: proof.map(|proof| &proof.guarded_scalar_field_stores),
             guarded_runtime_moves: proof.map(|proof| &proof.guarded_runtime_moves).filter(|moves| !moves.is_empty()),
+            guarded_owning_inputs: proof.map(|proof| &proof.guarded_owning_inputs).filter(|inputs| !inputs.is_empty()),
             guarded_releases: proof.map(|proof| &proof.guarded_releases).filter(|releases| !releases.is_empty()),
             indexed_release_origins: proof.filter(|proof| !proof.indexed_owner_releases.is_empty()).map(|proof|
                 proof.indexed_owner_releases.values().filter_map(|release|
@@ -13895,10 +13956,12 @@ fn transfer_reference_facts(
     let mut pending_sites = pending.map_or(&[][..], |pending| pending.sites.as_slice()).iter().peekable();
     // Both indexes are derived once from the exact prepared whole-move
     // receipts. Only enrolled owners use the edge-local specialized lane.
-    let (guarded_move_points, guarded_move_owners) = cfg.guarded_runtime_moves.map_or_else(
-        || (HashMap::new(), HashSet::new()),
-        |moves| moves.values().map(|receipt| ((receipt.moved, &receipt.source), &receipt.source)).unzip(),
-    );
+    let (guarded_move_points, guarded_move_owners): (HashMap<_, _>, HashSet<_>) =
+        cfg.guarded_runtime_moves.into_iter().flat_map(|moves| moves.values())
+            .map(|receipt| ((receipt.moved, &receipt.source), &receipt.source))
+            .chain(cfg.guarded_owning_inputs.into_iter().flat_map(|inputs| inputs.values())
+                .map(|input| ((input.moved, &input.source), &input.source)))
+            .unzip();
     loop {
         let id = if let Some((_, queued, ready)) = &mut fallback {
             let Some(id) = ready.pop_front() else { break };
@@ -15335,7 +15398,9 @@ fn transfer_reference_facts(
                             require_available_fallible_read(bindings, &state, owner, point, false, &mut errors);
                         } else {
                             let whole = !cfg.guarded_runtime_moves.and_then(|moves| moves.get(&id))
-                                .is_some_and(|transfer| &transfer.source == binding);
+                                .is_some_and(|transfer| &transfer.source == binding)
+                                && !cfg.guarded_owning_inputs.and_then(|inputs| inputs.get(&id))
+                                    .is_some_and(|input| &input.source == binding);
                             require_available_fallible_read(bindings, &state, binding, point, whole, &mut errors);
                         }
                     }
@@ -22633,6 +22698,7 @@ fn derive_function_specialized_copy_policies<'a>(
                     guarded_indexed_stores: Some(&template_result.proof_points.guarded_indexed_stores),
                     guarded_scalar_field_stores: Some(&template_result.proof_points.guarded_scalar_field_stores),
                     guarded_runtime_moves: Some(&template_result.proof_points.guarded_runtime_moves).filter(|moves| !moves.is_empty()),
+                    guarded_owning_inputs: None,
                     guarded_releases: Some(&template_result.proof_points.guarded_releases).filter(|releases| !releases.is_empty()),
                     indexed_release_origins: None,
                     indexed_root_release_origins: None,
@@ -23010,6 +23076,25 @@ fn seal_guarded_scalar_allocations(
         { return None; }
         moves_by_owner.entry(root).or_default().push(receipt.clone());
     }
+    let mut inputs_by_owner = HashMap::<&ReferenceBindingId, Vec<GuardedOwningInput>>::new();
+    for (&read, receipt) in &points.guarded_owning_inputs {
+        let root = if bindings.contains_key(&receipt.source) { &receipt.source }
+            else { installed_records.get(&receipt.source)?.0 };
+        let (before, moved, call) = (cfg.points.get(read.0)?,
+            cfg.points.get(receipt.moved.0)?, cfg.points.get(receipt.point.0)?);
+        let CfgPointKind::Call { output: 0, target: ResolvedCallTarget::ModuleCallable {
+            concrete: ConcreteCallSelection::Declaration, ..
+        }, argument_points, .. } = &call.kind else { return None; };
+        if before.scope != receipt.scope || moved.scope != receipt.scope || call.scope != receipt.scope
+            || argument_points.get(receipt.slot) != Some(&read) || before.successors.as_slice() != [moved.id]
+            || !matches!(&before.kind, CfgPointKind::Read { binding } if binding == &receipt.source)
+            || !matches!(&moved.kind, CfgPointKind::Move { place, owner, ty }
+                if place.binding == receipt.source && owner == &receipt.source && place.projections.is_empty()
+                    && (bindings.get(&receipt.source).is_some_and(|site| site.moves_backing_to(ty))
+                        || installed_records.get(&receipt.source).is_some_and(|(_, own)| *own == ty)))
+        { return None; }
+        inputs_by_owner.entry(root).or_default().push(receipt.clone());
+    }
     let mut releases_by_owner = HashMap::<&ReferenceBindingId, Vec<GuardedOwnerRelease>>::new();
     for (point, binding) in &points.guarded_releases {
         let root = if bindings.contains_key(binding) { binding } else { installed_records.get(binding)?.0 };
@@ -23068,6 +23153,7 @@ fn seal_guarded_scalar_allocations(
             runtime_returned: declared.runtime_returned,
             guards: guards.into_boxed_slice(), alias_accesses: accesses.into_boxed_slice(),
             runtime_moves: moves_by_owner.remove(binding).unwrap_or_default().into_boxed_slice(),
+            owning_inputs: inputs_by_owner.remove(binding).unwrap_or_default().into_boxed_slice(),
             releases: releases_by_owner.remove(binding).unwrap_or_default().into_boxed_slice(),
         })
     }).collect()

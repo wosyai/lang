@@ -2946,6 +2946,7 @@ pub(crate) enum ClosedCall {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClosedInput {
     Transfer(usize),
+    GuardedTransfer { argument: usize, owner: ByteSpan },
     ForwardFormal(usize),
     ForwardFormalDeferred(usize),
     Plain,
@@ -10309,6 +10310,7 @@ fn closed_aggregates<'a>(
     let mut conditional_forward_edges = BTreeMap::<_, BTreeSet<_>>::new();
     let mut modes = BTreeMap::<(BodyKey, usize), (bool, bool)>::new();
     let mut seed_targets = BTreeMap::<BodyKey, BTreeSet<(BodyKey, usize)>>::new();
+    let mut guarded_inputs = BTreeMap::new();
     let mut input_users = BTreeMap::<(BodyKey, usize), Vec<(BodyKey, CfgPointId, usize, ArgumentProvenance, &BTreeSet<Option<InputOrigin>>) >>::new();
     let mut array_callsites = Vec::new();
     let mut literal_array_callers = Vec::new();
@@ -10335,6 +10337,16 @@ fn closed_aggregates<'a>(
             }
             if !result.bodies.entry(key).or_default().guarded_nominal_relays.insert(receipt.rhs) {
                 return Err("ambiguous guarded nominal same-owner relay".into());
+            }
+        }
+        for input in body.cfg.guarded_scalar_allocations().iter().flat_map(|site| site.owning_inputs()) {
+            let provenance = ArgumentProvenance::WholeMove(input.moved);
+            if !body.facts.is_some_and(|facts| {
+                facts.inputs.contains_key(&(input.point, input.ordinal.0, input.slot, provenance))
+            }) || !body.is_monomorphic || key.2.is_some()
+                || guarded_inputs.insert((key, input.point, input.ordinal.0, input.slot), input).is_some()
+            {
+                return Err(format!("guarded owned argument has no exact prepared incoming proof in {:?}", body.source));
             }
         }
         if let Some(facts) = body.facts {
@@ -10421,6 +10433,10 @@ fn closed_aggregates<'a>(
                     let receiver = (target, slot);
                     input_users.entry(receiver).or_default().push((key, point, ordinal, moved, origins));
                     let mode = modes.entry(receiver).or_default();
+                    if guarded_inputs.contains_key(&(key, point, ordinal, slot)) {
+                        mode.0 = true;
+                        continue;
+                    }
                     for source in origins {
                         match *source {
                             Some(InputOrigin::Owner(OwnerSource::Call(producer)) | InputOrigin::Immediate(producer)) => {
@@ -10998,7 +11014,7 @@ fn closed_aggregates<'a>(
         seal_projected_checked_routes(&mut result);
         Ok(result)
     };
-    if outgoing.is_empty() {
+    if outgoing.is_empty() && guarded_inputs.is_empty() {
         let mut producers = bodies.iter().filter_map(|(&key, body)| {
             if !body.is_monomorphic || key.2.is_some() {
                 return None;
@@ -11516,10 +11532,16 @@ fn closed_aggregates<'a>(
                     return Err(format!("aggregate multiple owning input has inconsistent direct target in {:?}", bodies[&caller].source));
                 }
             }
-            if origins.is_empty() && !initializer_owned_formals.contains(&(callee, slot)) {
+            let guarded = guarded_inputs.remove(&(caller, consumer, ordinal, slot));
+            if origins.is_empty() && guarded.is_none() && !initializer_owned_formals.contains(&(callee, slot)) {
                 continue;
             }
-            let action = if let Some(&(owned_slot, receipt)) = local_choice_consumers.get(&(caller, consumer, ordinal)) {
+            let action = if let Some(guarded) = guarded {
+                if multiple || moved != ArgumentProvenance::WholeMove(guarded.moved) {
+                    return Err(format!("guarded owned argument has no exact scalar-result ownership lane in {:?}", bodies[&caller].source));
+                }
+                ClosedInput::GuardedTransfer { argument: guarded.argument.0, owner: guarded.source.declaration_span }
+            } else if let Some(&(owned_slot, receipt)) = local_choice_consumers.get(&(caller, consumer, ordinal)) {
                 if slot != owned_slot || mixed {
                     return Err(format!("local conditional owner requires an exact owning formal in {:?}", bodies[&caller].source));
                 }
@@ -11628,6 +11650,9 @@ fn closed_aggregates<'a>(
         if input_plans.entry(callee).or_default().insert(slot, (release, mixed)).is_some() {
             return Err(format!("duplicate aggregate owning formal in {:?} at slot {slot}", body.source));
         }
+    }
+    if !guarded_inputs.is_empty() {
+        return Err("guarded owned argument has no validated transfer route".into());
     }
     for ((caller, ordinal), callee) in multi_input_calls {
         let formals = &input_plans[&callee];
