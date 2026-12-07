@@ -811,6 +811,7 @@ fn emit_initializer_test_input(
         super::emit_single_module_llvm(
             &module.source,
             &module.items,
+            &module.inferred_storage,
             region,
             &module.structs,
             &module.layouts,
@@ -1321,6 +1322,7 @@ i32 nested = unsafe { echo(33) };
             super::emit_single_module_llvm(
                 &source,
                 &module.items,
+                &module.inferred_storage,
                 region,
                 &module.structs,
                 &module.layouts,
