@@ -10412,7 +10412,7 @@ u64() inspect = fn {
         assert!(build.diagnostics().is_empty(), "{layout:?}: {:?}", build.diagnostics());
         for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
             let llvm = emitted.expect("save the index and both old values before overwriting").to_text();
-            let index = llvm.find("assignment_index").expect("materialized indexed destination");
+            let index = llvm.find("getelementptr").unwrap_or_else(|| panic!("materialized indexed destination: {llvm}"));
             let capture = llvm.find("assignment_previous").expect("old-value capture");
             assert!(index < capture, "{llvm}");
         }

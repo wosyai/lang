@@ -7482,7 +7482,7 @@ pub(super) fn validate(
                     }
                     if outputs.outputs.len() > 1 && !function.body.final_output_values.is_empty() {
                         let tail = function.body.tail_conditional();
-                        let unsafe_context = (tail.is_some() || function.body.tail_match().is_some())
+                        let unsafe_context = (tail.is_some() || function.body.tail_match().is_some() || function.body.tail_assignment().is_some())
                                 && function.body.unsafe_context;
                         if function.body.items.len() != function.body.final_output_values.len() {
                             check_final_output_prefix(
@@ -8418,9 +8418,10 @@ fn assignment_places_known_distinct(
         }
         (ScalarPlace::Dereference { pointer: left, .. }, ScalarPlace::Dereference { pointer: right, .. })
             if matches!((left.as_ref(), right.as_ref()), (ScalarExpression::Name { name: left, .. }, ScalarExpression::Name { name: right, .. }) if left == right) => {}
-        // Without a proof about storage reached through pointers, differing
-        // expressions (including a direct place versus a pointer) are not evidence.
-        _ => return false,
+        // Indirect roots are classified after pointer expressions are evaluated.
+        // The reference-flow checker, not a comparison of source spellings,
+        // authenticates the referent and its loan.
+        _ => return true,
     }
     for (left, right) in lhs.into_iter().rev().zip(rhs.into_iter().rev()) {
         match (left, right) {

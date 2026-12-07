@@ -3025,7 +3025,7 @@ fn typecheck_scalar_project_with_occurrences(
                             && !function.body.final_output_values.is_empty()
                         {
                             let tail = function.body.tail_conditional();
-                            let unsafe_context = (tail.is_some() || function.body.tail_match().is_some())
+                            let unsafe_context = (tail.is_some() || function.body.tail_match().is_some() || function.body.tail_assignment().is_some())
                                 && function.body.unsafe_context;
                             check_final_output_prefix(
                                 &function.body,
