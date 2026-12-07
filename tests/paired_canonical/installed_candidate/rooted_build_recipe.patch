@@ -3348,10 +3348,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..35f0836
+index 0000000..1f9bc75
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,860 @@
+@@ -0,0 +1,873 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -4150,6 +4150,13 @@ index 0000000..35f0836
 +builder = "never"
 +run_runner = "never"
 +{exports}
++[targets.app.artifacts.secondary]
++artifact = "SecondaryStdio"
++[targets.app.artifacts.secondary.profiles.dev]
++backend = "llvm"
++output = "{output}"
++builder = "never"
++run_runner = "never"
 +[targets.app.profiles.dev]
 +main_artifact = "main"
 +"#)).unwrap();
@@ -4172,7 +4179,11 @@ index 0000000..35f0836
 +            assert_eq!(cold.0, selected.root);
 +            assert!(!cold.3, "a cold graph must derive its partition");
 +            let cold_named = named_artifacts(&root, selected.root, 16 << 20, &worker).unwrap();
++            assert_eq!(cold_named.len(), 2);
 +            assert!(!cold_named["main"].llvm.is_empty());
++            assert!(!cold_named["secondary"].llvm.is_empty());
++            assert_ne!(cold_named["main"].variant.selected_codegen,
++                cold_named["secondary"].variant.selected_codegen);
 +            assert!(named_artifacts(&root, selected.root, 0, &worker).is_err());
 +            assert_eq!(read(&mut state, &worker), (cold.0, cold.1, cold.2, true));
 +            drop(worker);
@@ -4192,8 +4203,10 @@ index 0000000..35f0836
 +            drop((before_shape, after_shape));
 +            assert_eq!(read(&mut state, &worker), (comment_selection.root, cold.1, cold.2, true));
 +            let restored = named_artifacts(&root, comment_selection.root, 16 << 20, &worker).unwrap();
-+            assert_eq!(restored["main"].llvm, cold_named["main"].llvm);
-+            assert_eq!(restored["main"].variant.llvm_digest, cold_named["main"].variant.llvm_digest);
++            for name in ["main", "secondary"] {
++                assert_eq!(restored[name].llvm, cold_named[name].llvm);
++                assert_eq!(restored[name].variant.llvm_digest, cold_named[name].variant.llvm_digest);
++            }
 +            let edited = valid.replace("12", "13");
 +            let changed = publish_build_source(&root, &edited, &mut state, &reopened);
 +            let recomputed = read(&mut state, &worker);
