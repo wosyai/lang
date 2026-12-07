@@ -48,6 +48,12 @@ cases = (
     } else { 0, value }
 };""", "pair(input)", "second <= first",
      "first <= 0", "first"),
+    ("""(i8, i8)(i8) pair = fn(value) {
+    if (value > 0) {
+        if (value < 100) { value + 1, value } else { 0, 0 }
+    } else { 0, 0 }
+};""", "pair(input)", "second <= first",
+     "first <= 0", "first"),
 )
 count = 0
 with tempfile.TemporaryDirectory(prefix="dev3-lexical-result-group-") as directory:
@@ -104,6 +110,10 @@ unit(i8) audit = fn(input) {{
                         if "value > 1" in provider:
                             positive = positive.replace(b'"minimum":1', b'"minimum":2')
                         exact = b'{"type":{"kind":"i8"},"value":3}\n'
+                        if "value + 1" in provider:
+                            positive = positive.replace(b'"minimum":1,"maximum":127',
+                                                        b'"minimum":2,"maximum":100')
+                            exact = exact.replace(b'"value":3',b'"value":4')
                         if reached == 0 or (reached is None and scope == ("--main-flow-only",)):
                             expected = (0, b"", b"", {})
                         else:

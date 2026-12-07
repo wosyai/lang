@@ -515,14 +515,39 @@ pub(super) fn resume_plain_result_group<'a>(
             }
             Some(Atom::Literal(value))
         }).collect::<Option<Vec<_>>>()?;
-    let outputs_for = |slots: &[(super::super::checker_project::PlainResultAtom, &ScalarType)]| slots.iter().zip(&group.bindings).map(|((source, actual), (_, ty))| {
-        if *actual != ty { return None; }
-        use super::super::checker_project::PlainResultAtom;
-        match source {
-            PlainResultAtom::Formal(index) => arguments.get(*index).cloned(),
-            PlainResultAtom::Literal(value) => Some(Atom::Literal(value.clone())),
-        }
-    }).collect::<Option<Vec<_>>>();
+    let outputs_for = |slots: &[(super::super::checker_project::PlainResultAtom, &ScalarType)],
+                       rows: &IntegerInputs, work: &mut usize| slots.iter().enumerate()
+        .map(|(position,(source, ty))| {
+            if group.bindings.get(position).is_some_and(|(_, actual)| actual != *ty) { return None; }
+            use super::super::checker_project::PlainResultAtom;
+            match source {
+                PlainResultAtom::Formal(index) => arguments.get(*index).cloned(),
+                PlainResultAtom::Literal(value) => Some(Atom::Literal(value.clone())),
+                PlainResultAtom::Affine { formal, reflected, offset } => {
+                    let (min,max) = super::super::typecheck::integer_bounds(ty)?;
+                    let step = IntegerAffineTransform::unit(*reflected,offset.clone());
+                    // Only apply the operation in its real return arm. An
+                    // unreceived trailing output was still evaluated.
+                    match arguments.get(*formal)? {
+                        Atom::Literal(value) => {
+                            let actual = step.apply_point(value);
+                            (min <= actual && actual <= max).then_some(Atom::Literal(actual))
+                        }
+                        Atom::Axis(axis) | Atom::Affine(axis,_) => {
+                            let mapped = if let Atom::Affine(_, earlier) = arguments.get(*formal)? {
+                                step.compose(earlier)
+                            } else { step };
+                            for row in &rows.0 {
+                                let domain = row.get(*axis)?;
+                                charge_call_work(work, domain.interval_count().saturating_add(1))?;
+                                mapped.fits(domain,&min,&max)?;
+                            }
+                            Some(Atom::Affine(*axis,Rc::new(mapped)))
+                        }
+                    }
+                }
+            }
+        }).collect::<Option<Vec<_>>>();
     let span = caller.occurrences.get(group.call.0)?.span;
     use super::super::checker_project::IntegerResultGroup;
     let mut lanes = Vec::new();
@@ -533,7 +558,9 @@ pub(super) fn resume_plain_result_group<'a>(
             1usize.saturating_add(path.0.len()).saturating_add(prefix.len()))?;
         match result.get(&node)? {
             IntegerResultGroup::Direct(outputs) => {
-                lanes.push((prefix, path, outputs_for(outputs)?));
+                let mut matches = outputs_for(outputs,&path,roots.ordinary_local_work.get_or_insert(0))?;
+                matches.truncate(group.bindings.len());
+                lanes.push((prefix, path, matches));
             }
             IntegerResultGroup::Branch { formal, operator, bound, condition, then_block, else_block } => {
                 let (passing, failing) = match arguments.get(*formal)? {

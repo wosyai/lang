@@ -18040,6 +18040,7 @@ fn closed_actual_unit_history_shape(body: &FunctionCallSites, bound_scalar: bool
 #[cfg(feature = "internal-checker")]
 pub(super) enum PlainResultAtom {
     Formal(usize),
+    Affine { formal: usize, reflected: bool, offset: BigInt },
     Literal(BigInt),
 }
 
@@ -18086,6 +18087,26 @@ pub(super) fn plain_integer_result_group(body: &FunctionCallSites) -> Option<
             if *ty == ScalarType::Bool {
                 let value = *body.structure.observed_bool_literals.get(&site)?;
                 return Some((PlainResultAtom::Literal(BigInt::from(u8::from(value))), ty));
+            }
+            if let Some((op, [left, right])) = body.structure.checker_integer_final_operations.get(&site) {
+                let operand = |child: OccurrenceOrdinal| {
+                    if body.structure.checked_types.expressions.get(&child) != Some(ty) { return None; }
+                    if let Some(literal) = body.structure.checker_integer_literals.get(&child) {
+                        return integer_literal_fits_type(literal,ty).then_some((Some(literal),None));
+                    }
+                    let super::reference::PlainNameIdentity::Lexical(binding) = body.prepared_plain_name(child)? else { return None; };
+                    let formal = formals.iter().position(|id| id == binding)?;
+                    (&body.boundary.parameters.get(formal)?.ty == ty).then_some((None,Some(formal)))
+                };
+                use super::BinaryOperator::{Add,Subtract};
+                let (formal,reflected,offset) = match (op,operand(*left)?,operand(*right)?) {
+                    (Add,(None,Some(formal)),(Some(k),None)) | (Add,(Some(k),None),(None,Some(formal))) =>
+                        (formal,false,k.clone()),
+                    (Subtract,(None,Some(formal)),(Some(k),None)) => (formal,false,-k),
+                    (Subtract,(Some(k),None),(None,Some(formal))) => (formal,true,k.clone()),
+                    _ => return None,
+                };
+                return Some((PlainResultAtom::Affine { formal,reflected,offset },ty));
             }
             let value = body.structure.checker_integer_literals.get(&site)?;
             integer_literal_fits_type(value, ty).then(|| (PlainResultAtom::Literal(value.clone()), ty))
