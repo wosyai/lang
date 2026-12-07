@@ -1453,10 +1453,19 @@ fn assignment_type_in_module(
             if let Some(context) = assignment_match_output_context(
                 value, &expected, position, assignment.values.len() == 1,
             ) {
+                let before = diagnostics.len();
                 let types = tail_match_types(value, &context, scope, visible_names, folded_names,
                     TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context,
                     overloads, inference);
                 position += types.len();
+                if diagnostics.len() == before && !types.iter().any(is_error_type) {
+                    // Context establishes the storage actually materialized by the
+                    // branch emitter. An array literal can have a fixed source
+                    // width while the receiver expects an owning runtime descriptor.
+                    inference.record_tail_conditional_outputs(value,
+                        &context.iter().map(|out| out.ty.clone()).collect::<Vec<_>>());
+                    return Some(context);
+                }
                 return Some(types.into_iter().zip(context).map(|(ty, out)|
                     ScalarOutput { ty, span: out.span }).collect());
             }
@@ -8256,10 +8265,19 @@ fn assignment_type(
             if let Some(context) = assignment_match_output_context(
                 value, &expected, position, assignment.values.len() == 1,
             ) {
+                let before = diagnostics.len();
                 let types = tail_match_types(value, &context, scope, visible_names, folded_names,
                     TailConditionalTyping::Program(program), diagnostics, unsafe_context,
                     overloads, inference);
                 position += types.len();
+                if diagnostics.len() == before && !types.iter().any(is_error_type) {
+                    // Context establishes the storage actually materialized by the
+                    // branch emitter. An array literal can have a fixed source
+                    // width while the receiver expects an owning runtime descriptor.
+                    inference.record_tail_conditional_outputs(value,
+                        &context.iter().map(|out| out.ty.clone()).collect::<Vec<_>>());
+                    return Some(context);
+                }
                 return Some(types.into_iter().zip(context).map(|(ty, out)|
                     ScalarOutput { ty, span: out.span }).collect());
             }

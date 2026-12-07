@@ -10299,11 +10299,17 @@ u8(Pick) collect = fn(choice) {
     }, 3;
     if (factor == 2.5) { count + extra } else { 0 }
 };
+u8(Pick) owned = fn(which) {
+    u8[] buffer = [1];
+    u64 index = 0;
+    buffer, index = match (which) { before { [7,8], 0 } after { [3,9], 1 } };
+    buffer[index]
+};
 Pick global_choice = Pick::after;
 u8 global_count = 2;
 f64 global_factor = 1.5;
 global_count, global_factor = match (global_choice) { before { 4, 1.25 } after { 9, 2.5 } };
-if (global_count != 9 || global_factor != 2.5 || collect(global_choice) != 12) { core.system_panic(); };
+if (global_count != 9 || global_factor != 2.5 || collect(global_choice) != 12 || owned(Pick::after) != 9) { core.system_panic(); };
 %%end";
     let parsed = crate::parse_source(source.clone(), text.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -10318,6 +10324,8 @@ if (global_count != 9 || global_factor != 2.5 || collect(global_choice) != 12) {
         for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
             let llvm = emitted.expect("lower startup and local assignments").to_text();
             assert!(llvm.contains("switch i32"));
+            assert!(llvm.contains("%match.results = phi") || llvm.contains("match.results"));
+            assert!(llvm.contains("phi { { ptr, i64 }, i64 }"), "{llvm}");
         }
     }
 }
