@@ -524,15 +524,36 @@ index a4d17d6..72f94b8 100644
 +mod signer;
 diff --git a/crates/wosy-cli/src/authored_cst_wire.rs b/crates/wosy-cli/src/authored_cst_wire.rs
 new file mode 100644
-index 0000000..eb0b069
+index 0000000..cf97800
 --- /dev/null
 +++ b/crates/wosy-cli/src/authored_cst_wire.rs
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,123 @@
 +//! A private streaming encoding for one already authenticated authored CST.
 +//! Each token occurs once; an ancestor never repeats its descendants' text.
 +use rowan::{GreenNodeBuilder, NodeOrToken, WalkEvent};
 +use serde::{ser::SerializeSeq, Deserialize, Serialize, Serializer};
 +use wosy_syntax::{CanonicalCstRoot, CstNode, SourceIdentity, SyntaxKind};
++
++/// Transfer verified CST ownership to a compiler worker without moving
++/// Rowan's thread-local cursor, re-reading source, or cloning token text.
++#[cfg(feature = "internal-checker")]
++#[allow(dead_code, reason = "selected by the retained Check owner")]
++pub(crate) struct RetainedCstInput {
++    source: SourceIdentity,
++    tree: rowan::GreenNode,
++}
++
++#[cfg(feature = "internal-checker")]
++#[allow(dead_code, reason = "selected by the retained Check owner")]
++impl RetainedCstInput {
++    pub(crate) fn capture(cst: CanonicalCstRoot) -> Self {
++        Self { source: cst.source, tree: cst.root.green().into_owned() }
++    }
++
++    pub(crate) fn materialize(self) -> CanonicalCstRoot {
++        CanonicalCstRoot::new(self.source, CstNode::new_root(self.tree))
++    }
++}
 +
 +pub(crate) struct CompactCst<'a>(pub(crate) &'a CstNode);
 +
@@ -2017,10 +2038,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..dabb3b6
+index 0000000..f0154c5
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,832 @@
+@@ -0,0 +1,833 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -2730,10 +2751,11 @@ index 0000000..dabb3b6
 +            let call = || {
 +                let owners = vec![OwnerQueries::new(selection.clone(), vec![file])];
 +                let (root, config, project, graph, identity, cst) =
-+                    (root.clone(), config.clone(), project.clone(), graph.clone(), identity.clone(), cst.clone());
++                    (root.clone(), config.clone(), project.clone(), graph.clone(), identity.clone(),
++                    crate::authored_cst_wire::RetainedCstInput::capture(cst.clone()));
 +                runtime.block_on(evaluate_canonical_locally(&worker, owners, move |mut stores| {
 +                    let inputs = crate::canonical_loader::load_captured_configured_check(
-+                        &project, &config, graph, BTreeMap::from([(identity,cst)]), false, &[])
++                        &project, &config, graph, BTreeMap::from([(identity,cst.materialize())]), false, &[])
 +                        .map_err(|error| format!("cannot derive admitted Check: {error:?}"))?;
 +                    let work = check::prepare_configured_check_captured(&root, inputs, Vec::new(), layout,
 +                        scope, false, None).check.map_err(|error| format!("{error:?}"))?
