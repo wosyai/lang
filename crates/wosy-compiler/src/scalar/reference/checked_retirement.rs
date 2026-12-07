@@ -108,12 +108,10 @@ if (observe(1) != 7) { core.system_panic(); };
             assert_eq!(BUILT_PLANS.with(std::cell::Cell::get), before + 3);
             if let Some(out) = std::env::var_os("WOSY_DEV4_INLINE_BUILD_IR_DIR") {
                 let target = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
-                for (route, ir) in [
-                    ("standalone", crate::emit_scalar_build_single_module_llvm(&result).expect("standalone").to_text()),
-                    ("project", crate::emit_scalar_build_project_llvm(&result).expect("project").to_text()),
-                ] {
-                    std::fs::write(std::path::PathBuf::from(&out).join(format!("{target}-{route}.ll")), ir).unwrap();
-                }
+                // The authored module uses a checked indexing helper, linked
+                // as a second prepared module, so emit the project partition.
+                let ir = crate::emit_scalar_build_project_llvm(&result).expect("project").to_text();
+                std::fs::write(std::path::PathBuf::from(&out).join(format!("{target}-project.ll")), ir).unwrap();
             }
         }
     }
