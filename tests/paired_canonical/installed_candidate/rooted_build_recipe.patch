@@ -482,10 +482,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..790e7dc
+index 0000000..b43b7ec
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,474 @@
+@@ -0,0 +1,524 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -729,6 +729,33 @@ index 0000000..790e7dc
 +    Ok(None)
 +}
 +
++/// Select any already admitted dependency variants from one metadata cut.
++/// Signers come from the exact locally selected lock; each input pair is
++/// the caller's own projection rather than an offer's claimed inputs.
++/// A miss is returned in its original variant position.
++pub(super) fn select_catalogue_roster(
++    project: &Path, dependency: &str, inputs: &[(&ArtifactRoots, &ArtifactCodegen)],
++    cas: &super::objects::ArtifactObjects, store: &wosy_daemon::SourceStore,
++) -> Result<Vec<Option<SelectedLockedArtifact>>> {
++    let Some(authority) = LockedArtifactAuthority::read(project, dependency)? else {
++        return Ok(inputs.iter().map(|_| None).collect());
++    };
++    let mut requests = Vec::with_capacity(inputs.len());
++    for (roots, codegen) in inputs {
++        let key = wosy_protocol::NodeId(*super::ArtifactKey::from_selected_inputs(roots, codegen)?.digest().as_bytes());
++        requests.push((key, authority.revision.as_str(), authority.keys.keys().map(String::as_str).collect()));
++    }
++    let offers = store.artifact_roster_candidates(&requests)?;
++    inputs.iter().zip(offers).map(|((roots, codegen), offers)| {
++        for offer in offers {
++            if let Some(selected) = select_retained_offer_under_authority(&authority, roots, codegen, &offer, cas)? {
++                return Ok(Some(selected));
++            }
++        }
++        Ok(None)
++    }).collect()
++}
++
 +fn seal_selected_object(
 +    roots: &ArtifactRoots, codegen: &ArtifactCodegen, digest: blake3::Hash,
 +    object: super::objects::ArtifactObject,
@@ -945,10 +972,33 @@ index 0000000..790e7dc
 +        let graph = runtime.block_on(async { wosy_daemon::SourceStore::open(&graph_path, 1 << 20) }).unwrap();
 +        assert!(runtime.block_on(record_catalogue_artifact(&consumer, "leaf", &roots, &codegen,
 +            &offer, binary.as_slice(), &cas, &graph)).unwrap().is_some());
++        let (other_roots, mut other_codegen) = inputs();
++        other_codegen.profile = "debug".into();
++        let (signed_other_roots, mut signed_other_codegen) = inputs();
++        signed_other_codegen.profile = other_codegen.profile.clone();
++        let other_binary = b"different bytes from an independent builder profile";
++        let other_digest = blake3::hash(other_binary);
++        let other_manifest = ArtifactProvenanceClaim::from_build(signed_other_roots, signed_other_codegen, &other_digest)
++            .unwrap().canonical_bytes().unwrap();
++        let other_signature = OpenSsl3Ed25519::sign(seed.as_bytes(), &other_manifest).unwrap();
++        let other_offer = wosy_protocol::ArtifactCatalogueOffer {
++            artifact_key: wosy_protocol::NodeId(*super::super::ArtifactKey::from_selected_inputs(&other_roots, &other_codegen).unwrap().digest().as_bytes()),
++            canonical_manifest: other_manifest, signature: other_signature.to_vec(),
++            binary_digest: wosy_protocol::NodeId(*other_digest.as_bytes()), binary_length: other_binary.len() as u64,
++            ..offer
++        };
++        assert!(runtime.block_on(record_catalogue_artifact(&consumer, "leaf", &other_roots, &other_codegen,
++            &other_offer, other_binary.as_slice(), &cas, &graph)).unwrap().is_some());
 +        runtime.block_on(graph.close()).unwrap();
 +        let graph = runtime.block_on(async { wosy_daemon::SourceStore::open(&graph_path, 1 << 20) }).unwrap();
 +        assert_eq!(select_catalogue_artifact(&consumer, "leaf", &roots, &codegen, &cas, &graph)
 +            .unwrap().unwrap().image.digest, digest);
++        let (missing_roots, mut missing_codegen) = inputs();
++        missing_codegen.profile = "unbuilt".into();
++        let roster = select_catalogue_roster(&consumer, "leaf", &[(&other_roots, &other_codegen),
++            (&missing_roots, &missing_codegen), (&roots, &codegen)], &cas, &graph).unwrap();
++        assert_eq!(roster.iter().map(|variant| variant.as_ref().map(|selected| selected.image.digest)).collect::<Vec<_>>(),
++            vec![Some(other_digest), None, Some(digest)]);
 +        let fixture_manifest = consumer.join("deps/leaf/wosy.toml");
 +        let unselected = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 +        std::fs::write(&fixture_manifest, dependency.replace(key, unselected)).unwrap();
@@ -13348,10 +13398,10 @@ index 4b59835..369ae84 100644
      let parsed = parse_source(source.clone(), text.into(), &[]);
 diff --git a/crates/wosy-daemon/src/artifact_catalogue.rs b/crates/wosy-daemon/src/artifact_catalogue.rs
 new file mode 100644
-index 0000000..e71bce3
+index 0000000..a3d6896
 --- /dev/null
 +++ b/crates/wosy-daemon/src/artifact_catalogue.rs
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,173 @@
 +//! The durable index for candidate artifact metadata. This is deliberately
 +//! not an authorization boundary: a candidate pinned to a key does not
 +//! constitute signature, binary, or source-retention admission.
@@ -13425,11 +13475,31 @@ index 0000000..e71bce3
 +        &self, artifact: NodeId, revision: &str, signers: impl IntoIterator<Item = &'a str>,
 +    ) -> Result<Vec<ArtifactCatalogueOffer>> {
 +        let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
++        Self::artifact_candidates_in(&tx, artifact, revision, signers)
++    }
++
++    /// Preserve a single catalogue cut across independently selected
++    /// variants. Each row corresponds to exactly one requested variant
++    /// and locked authority; a cache miss stays local to that row. These
++    /// are candidate envelopes and confer no signing or binary authority.
++    #[doc(hidden)]
++    pub fn artifact_roster_candidates<'a>(
++        &self, requests: &[(NodeId, &'a str, Vec<&'a str>)],
++    ) -> Result<Vec<Vec<ArtifactCatalogueOffer>>> {
++        let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
++        requests.iter().map(|(artifact, revision, signers)|
++            Self::artifact_candidates_in(&tx, *artifact, revision, signers.iter().copied())
++        ).collect()
++    }
++
++    fn artifact_candidates_in<'a>(
++        tx: &Transaction, artifact: NodeId, revision: &str, signers: impl IntoIterator<Item = &'a str>,
++    ) -> Result<Vec<ArtifactCatalogueOffer>> {
 +        let mut found = Vec::new();
 +        let mut visited = std::collections::BTreeSet::new();
 +        for signer in signers {
 +            if visited.insert(signer) {
-+                if let Some(offer) = Self::artifact_candidate_in(&tx, artifact, revision, signer)? {
++                if let Some(offer) = Self::artifact_candidate_in(tx, artifact, revision, signer)? {
 +                    found.push(offer);
 +                }
 +            }
@@ -13490,6 +13560,16 @@ index 0000000..e71bce3
 +            ["release", "unknown", "backup", "release"]).unwrap(), vec![offer.clone(), second]);
 +        assert!(reopened.artifact_candidates(offer.artifact_key, "different-lock",
 +            ["release", "backup"]).unwrap().is_empty());
++        let other = ArtifactCatalogueOffer { artifact_key: NodeId([37; 32]), locked_revision: "other-package".into(),
++            ..offer.clone() };
++        reopened.remember_artifact_candidate(&other).await.unwrap();
++        let requests = [
++            (other.artifact_key, "other-package", vec!["release"]),
++            (offer.artifact_key, "other-package", vec!["release"]),
++            (offer.artifact_key, "selected-lock", vec!["release", "release"]),
++        ];
++        assert_eq!(reopened.artifact_roster_candidates(&requests).unwrap(),
++            vec![vec![other], Vec::new(), vec![offer.clone()]]);
 +        let malformed = ArtifactCatalogueOffer { signature: vec![1; 63], ..offer };
 +        assert!(reopened.remember_artifact_candidate(&malformed).await.is_err());
 +        reopened.close().await.unwrap();
