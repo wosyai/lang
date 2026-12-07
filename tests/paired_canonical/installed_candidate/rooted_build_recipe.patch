@@ -482,10 +482,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..bb9a5ca
+index 0000000..75b95c8
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,387 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -830,23 +830,42 @@ index 0000000..bb9a5ca
 +        assert_eq!(select_offer_under_authority(&authority, &roots(), &codegen(), &offer, bytes.as_slice(), &cas)
 +            .unwrap().unwrap().variant, retained.variant);
 +        let catalogue_path = directory.join("artifact-catalogue");
-+        std::fs::DirBuilder::new().mode(0o700).create(&catalogue_path).unwrap();
++        let cold_cas_path = directory.join("empty-cas");
++        for path in [&catalogue_path, &cold_cas_path] {
++            std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
++        }
++        let cold_cas = super::super::objects::ArtifactObjects::open(&cold_cas_path).unwrap();
 +        let store = wosy_daemon::SourceStore::open(&catalogue_path, 1 << 20).unwrap();
-+        assert!(select_catalogue_under_authority(&authority, &roots(), &codegen(), &cas, &store).unwrap().is_none());
++        assert!(select_catalogue_under_authority(&authority, &roots(), &codegen(), &cold_cas, &store).unwrap().is_none());
 +        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 +        offer.signature[0] ^= 1;
 +        assert!(runtime.block_on(record_catalogue_under_authority(&authority, &roots(), &codegen(), &offer,
-+            MustNotRead, &cas, &store)).unwrap().is_none());
++            MustNotRead, &cold_cas, &store)).unwrap().is_none());
 +        assert!(store.artifact_candidate(offer.artifact_key, &offer.locked_revision, &offer.signing_key).unwrap().is_none());
 +        offer.signature[0] ^= 1;
++        let mut other_bytes = bytes.to_vec();
++        other_bytes[0] ^= 1;
 +        assert!(runtime.block_on(record_catalogue_under_authority(&authority, &roots(), &codegen(), &offer,
-+            bytes.as_slice(), &cas, &store)).unwrap().is_some());
++            other_bytes.as_slice(), &cold_cas, &store)).is_err(), "same length is not same binary");
++        assert!(store.artifact_candidate(offer.artifact_key, &offer.locked_revision, &offer.signing_key).unwrap().is_none());
++        assert!(cold_cas.retain(digest, length).unwrap().is_none());
++        let mut reader = bytes.as_slice();
++        assert!(runtime.block_on(record_catalogue_under_authority(&authority, &roots(), &codegen(), &offer,
++            &mut reader, &cold_cas, &store)).unwrap().is_some());
++        assert!(reader.is_empty(), "truly cold admission consumes the binary");
 +        runtime.block_on(store.close()).unwrap();
++        drop(cold_cas);
 +        let reopened = wosy_daemon::SourceStore::open(&catalogue_path, 1 << 20).unwrap();
-+        let found = select_catalogue_under_authority(&authority, &roots(), &codegen(), &cas, &reopened).unwrap().unwrap();
++        let warm_cas = super::super::objects::ArtifactObjects::open(&cold_cas_path).unwrap();
++        let found = select_catalogue_under_authority(&authority, &roots(), &codegen(), &warm_cas, &reopened).unwrap().unwrap();
 +        assert_eq!(found.image.digest, digest);
-+        assert!(select_catalogue_under_authority(&changed_authority, &roots(), &codegen(), &cas, &reopened).unwrap().is_none());
-+        assert!(select_catalogue_under_authority(&authority, &roots(), &changed, &cas, &reopened).unwrap().is_none());
++        assert!(select_catalogue_under_authority(&changed_authority, &roots(), &codegen(), &warm_cas, &reopened).unwrap().is_none());
++        assert!(select_catalogue_under_authority(&authority, &roots(), &changed, &warm_cas, &reopened).unwrap().is_none());
++        let missing_cas_path = directory.join("missing-cas");
++        std::fs::DirBuilder::new().mode(0o700).create(&missing_cas_path).unwrap();
++        let missing_cas = super::super::objects::ArtifactObjects::open(&missing_cas_path).unwrap();
++        assert!(select_catalogue_under_authority(&authority, &roots(), &codegen(), &missing_cas, &reopened)
++            .unwrap().is_none(), "metadata survived but missing bytes are still a miss");
 +        runtime.block_on(reopened.close()).unwrap();
 +        let mut signature = signature;
 +        signature[0] ^= 1;
