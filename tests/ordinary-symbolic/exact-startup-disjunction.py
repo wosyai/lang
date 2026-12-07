@@ -1,4 +1,4 @@
-"""Check short-circuit authored diagnostics at the exact startup boundary."""
+"""Check short-circuit authored diagnostics in startup and independent histories."""
 
 import subprocess
 import sys
@@ -43,6 +43,7 @@ CASES = (
     ('reached-narrow-and-require-pass', PROGRAM, (0, '')),
     ('reached-narrow-fails-exactly-once', PROGRAM.replace('prune(1,3);', 'prune(1,2);'), (43, 'CUT')),
     ('reached-require-fails-exactly-once', PROGRAM.replace('prune(1,3);', 'prune(2,3);'), (44, 'CHILD')),
+    ('independent-narrow-and-require', PROGRAM.replace('prune(1,3);', ''), (44, 'CHILD')),
 )
 
 for output in ('native', 'wasm-wasip1'):
@@ -52,10 +53,12 @@ for output in ('native', 'wasm-wasip1'):
         (root / 'wosy.toml').write_text(MANIFEST.format(output=output), encoding='utf-8')
         for name, source, (code, diagnostic) in CASES:
             (root / 'src/main.w').write_text(source, encoding='utf-8')
-            for flags in ([], ['--all-errors']):
-                result = subprocess.run([CLI, 'check', '--main-flow-only', *flags], cwd=root,
-                                        capture_output=True, text=True, timeout=15)
-                assert (result.returncode, result.stderr) == (code, diagnostic) and not result.stdout, (
-                    output, name, flags, (code, diagnostic), result)
-                assert not (root / '.wosy/artifacts').exists(), 'Check must not build'
-                print('PASS', output, name, flags, flush=True)
+            for scope in ('--main-flow-only', '--declared-package'):
+                expected = (0, '') if scope == '--main-flow-only' and name.startswith('independent') else (code, diagnostic)
+                for flags in ([], ['--all-errors']):
+                    result = subprocess.run([CLI, 'check', scope, *flags], cwd=root,
+                                            capture_output=True, text=True, timeout=15)
+                    assert (result.returncode, result.stderr) == expected and not result.stdout, (
+                        output, name, scope, flags, expected, result)
+                    assert not (root / '.wosy/artifacts').exists(), 'Check must not build'
+                    print('PASS', output, name, scope, flags, flush=True)
