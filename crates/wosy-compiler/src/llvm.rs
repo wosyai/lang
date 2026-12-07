@@ -1806,22 +1806,36 @@ impl<'a> InlineResultShapes<'a> {
         &self,
         ty: &ScalarType,
         memo: &mut HashMap<&'a crate::scalar::ScalarStructId, bool>,
+        move_records: bool,
     ) -> bool {
         match ty {
-            ScalarType::Bool | ScalarType::Char | ScalarType::Enum(_) | ScalarType::F32 | ScalarType::F64 => true,
+            ScalarType::Bool | ScalarType::Char | ScalarType::Enum(_) | ScalarType::F32 | ScalarType::F64 | ScalarType::RawPointer(_) => true,
             ty if integer_width(ty).is_some() => true,
-            ScalarType::Array { element, .. } => self.fixed_inline(element, memo),
+            ScalarType::Array { element, .. } => self.fixed_inline(element, memo, move_records),
             ScalarType::Struct(id) => {
                 let Some(&decl) = self.definitions.get(id) else { return false; };
                 if let Some(&fixed) = memo.get(&decl.id) { return fixed; }
                 memo.insert(&decl.id, false);
-                let fixed = decl.copy_policy == crate::scalar::CopyPolicy::Copy
-                    && decl.fields.iter().all(|field| self.fixed_inline(&field.ty, memo));
+                let fixed = (move_records || decl.copy_policy == crate::scalar::CopyPolicy::Copy)
+                    && decl.fields.iter().all(|field| self.fixed_inline(&field.ty, memo, move_records));
                 memo.insert(&decl.id, fixed);
                 fixed
             }
             _ => false,
         }
+    }
+
+    // Only inspect inline fields. Never follow a raw pointee type.
+    fn has_inline_raw_field(&self, decl: &ScalarStruct) -> bool {
+        fn nested(ty: &ScalarType, shape: &InlineResultShapes<'_>) -> bool {
+            match ty {
+                ScalarType::RawPointer(_) => true,
+                ScalarType::Array { element, length, .. } => *length != 0 && nested(element, shape),
+                ScalarType::Struct(id) => shape.definitions.get(id).is_some_and(|d| shape.has_inline_raw_field(d)),
+                _ => false,
+            }
+        }
+        decl.fields.iter().any(|field| nested(&field.ty, self))
     }
 
     fn contains_runtime_array(&self, ty: &ScalarType) -> bool {
@@ -1854,8 +1868,18 @@ impl<'a> InlineResultShapes<'a> {
         if self.contains_runtime_array(&output.ty) {
             return Ok(Some(storage_type(context, &output.ty, layouts, target_layout)?));
         }
-        if decl.copy_policy != crate::scalar::CopyPolicy::Copy { return Ok(None); }
-        if !self.fixed_inline(&output.ty, &mut self.fixed.borrow_mut()) {
+        if decl.copy_policy != crate::scalar::CopyPolicy::Copy {
+            // A plain descriptor's pointer may remain valid after return; its
+            // record storage does not. Transfer the record bytes without
+            // following any pointer or granting source-level Copy.
+            let fixed = self.fixed_inline(&output.ty, &mut HashMap::new(), true);
+            return if fixed && self.has_inline_raw_field(decl) {
+                Ok(Some(storage_type(context, &output.ty, layouts, target_layout)?))
+            } else {
+                Ok(None)
+            };
+        }
+        if !self.fixed_inline(&output.ty, &mut self.fixed.borrow_mut(), false) {
             return Err("copy struct result lacks a supported fixed inline data layout".into());
         }
         Ok(Some(storage_type(context, &output.ty, layouts, target_layout)?))
