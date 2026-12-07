@@ -178,11 +178,30 @@ arm_local_write = f"""%%start
         }};
     }};
 %%end"""
+arm_affine_return = f"""%%start
+    unit(i8) audit = fn(input) {{
+        core.narrow(input >= 0 && input <= 4, {report(190,"NO-VALID-ENTRY")});
+        i8 selected = 2;
+        i8 previous = 4;
+        selected, previous = if (input > 0) {{
+            i8 local = input + 1;
+            local
+        }} else {{ 5 }}, input;
+        if (selected == 3) {{
+            core.require(previous != 2, {report(196,"AFFINE-ARM",("branch.json","previous"))});
+        }};
+    }};
+%%end"""
 cases = (
     ("affine-reflected-origin", affine_reflect, 196, b"REFLECTED", b"",
         {"branch.json": b'{"type":{"kind":"i8"},"value":3}\n'}, {}),
     ("affine-overwrite-retains-sibling", affine_forget, 196, b"FAITHFUL", b"",
         {"branch.json": b'{"type":{"kind":"i8"},"value":3}\n'}, {}),
+    ("affine-local-returned-from-value-arm", arm_affine_return, 196, b"AFFINE-ARM", b"",
+        {"branch.json": b'{"type":{"kind":"i8"},"value":2}\n'}, {}),
+    ("private-literal-written-in-value-arm", arm_local_write.replace(
+        "i8 local = input;\n            core.require(local <= 127", "i8 local = 6;\n            core.require(local == 6"),
+        196, b"LOCAL-WRITE", b"", {"branch.json": b'{"type":{"kind":"i8"},"value":9}\n'}, {}),
     ("private-scalar-written-in-value-arm", arm_local_write, 196, b"LOCAL-WRITE", b"",
         {"branch.json": b'{"type":{"kind":"i8"},"value":9}\n'}, {}),
     ("affine-arithmetic-rhs", affine_arithmetic_rhs, 196, b"PRESTATE", b"",

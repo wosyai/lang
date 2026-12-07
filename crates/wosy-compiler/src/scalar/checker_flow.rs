@@ -14853,7 +14853,9 @@ pub(super) fn private_literal_value_arm_assignment(calls: &FunctionCallSites, po
     structure.blocks.get(position.block.0).is_some_and(|block| block.items.iter()
         .take_while(|item| item.position < position.item)
         .any(|item| matches!(item.kind, BlockItemKind::Binding(_))
-            && structure.checker_integer_locals.get(&(position.block, item.position)) == Some(binding)))
+            && (structure.checker_integer_locals.get(&(position.block, item.position)) == Some(binding)
+                || structure.checker_ordinary_scalar_locals.get(&(position.block, item.position))
+                    .is_some_and(|local| &local.binding == binding))))
 }
 
 #[cfg(feature = "internal-checker")]
@@ -14879,7 +14881,9 @@ fn ordinary_parallel_scalar_arm<'a>(
                         && structure.checked_types.expressions.get(&outputs.primary) == Some(&receiver.ty)
                         && !structure.checker_contextual_occurrences.contains(&outputs.primary) =>
                     scalar_call_literal(structure, outputs.primary, &receiver.ty, true).is_some()
-                        || matches!(calls.prepared_plain_name(outputs.primary), Some(PlainNameIdentity::Lexical(_))),
+                        || matches!(calls.prepared_plain_name(outputs.primary), Some(PlainNameIdentity::Lexical(_)))
+                        || structure.checker_ordinary_scalar_locals.get(&(arm, item.position)).is_some_and(|local|
+                            matches!(local.kind, super::reference::CheckerOrdinaryScalarLocalKind::Arithmetic { .. })),
                 _ => false,
             },
             _ => false,
@@ -14915,13 +14919,17 @@ fn ordinary_parallel_scalar_arm<'a>(
                 let origin = row.canonical_axis(source);
                 if origin < depth {
                     ParallelScalarSource::Copy(origin)
+                } else if let Some(value) = row.get(origin)?.singleton_value() {
+                    ParallelScalarSource::Literal(Rc::new(IntegerSet::singleton(value)))
                 } else {
-                    // Discard a local coordinate only if its value is exact
-                    // or it has a surviving representative. Retaining only
-                    // the marginal domain could discard a real relation.
-                    let domain = row.get(origin)?;
-                    domain.singleton_value()?;
-                    ParallelScalarSource::Literal(Rc::clone(domain))
+                    // The original affine preimage must survive projection.
+                    // A range alone cannot prove what the sibling RHS reads.
+                    let class = row.affine.as_ref()?;
+                    if class.anchor >= depth { return None; }
+                    let work = roots.ordinary_local_work.get_or_insert(0);
+                    let lookup = (usize::BITS - class.members.len().leading_zeros()) as usize;
+                    charge_call_work(work, lookup.saturating_add(4))?;
+                    ParallelScalarSource::Affine(class.anchor, class.between(class.anchor, origin)?)
                 }
             } else {
                 let IntegerReturn::Const(value) = value else { return None; };
