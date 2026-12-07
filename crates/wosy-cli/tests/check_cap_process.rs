@@ -7739,6 +7739,16 @@ fn imported_integer_products_preserve_boolean_arguments_at_their_actual_position
             let result=project.run(flags);
             assert_eq!(result.status.code(),Some(1),"{result:?}");
             assert!(String::from_utf8_lossy(&result.stderr).contains("caller_gate"));
+            let certified=derived_provider.replace("%%end",r#"
+                proof result_ready for positive(n) -> (out) where (n > 0) ensures (out) {}
+            %%end"#);
+            fs::write(project.0.join("dep/src/main.w"),&certified).unwrap();
+            assert_terminal(&project.run(flags),0,b"",b"");
+            fs::write(project.0.join("dep/src/main.w"),certified.replace("fn(n) { n > 0 }","fn(n) { n > 1 }")).unwrap();
+            let result=project.run(flags);
+            assert_eq!(result.status.code(),Some(1),"{result:?}");
+            let diagnostic=String::from_utf8_lossy(&result.stderr);
+            assert!(diagnostic.contains("result_ready") && diagnostic.contains("proof obligation failed"),"{diagnostic}");
         }
     }
 }
