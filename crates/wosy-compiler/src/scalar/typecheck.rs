@@ -3651,6 +3651,53 @@ fn type_core_raw_memory(
     result
 }
 
+fn type_core_integer_arithmetic(
+    expression: &ScalarExpression,
+    operation: &str,
+    type_arguments: &[ScalarTypeArgument],
+    arguments: &[ScalarExpression],
+    span: ByteSpan,
+    scope: &BTreeMap<String, ScalarType>,
+    names: &BTreeSet<String>,
+    folded_names: &BTreeMap<String, (String, ByteSpan)>,
+    typing: TailConditionalTyping<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+    unsafe_context: bool,
+    overloads: &ScalarTypingView<'_>,
+    inference: &mut ScalarInferenceBuilder<'_>,
+) -> ScalarType {
+    let [type_argument] = type_arguments else {
+        diagnostics.push(typing.diagnostic("B0004",
+            &format!("core.{operation} requires one integer type argument"), span));
+        return ScalarType::Error;
+    };
+    if integer_width(&type_argument.ty).is_none() {
+        diagnostics.push(typing.diagnostic("B0003",
+            &format!("core.{operation} requires an integer type"), type_argument.span));
+        return ScalarType::Error;
+    }
+    let [left, right] = arguments else {
+        diagnostics.push(typing.diagnostic("B0004",
+            &format!("core.{operation} requires two operands"), span));
+        return ScalarType::Error;
+    };
+    let before = diagnostics.len();
+    let ty = &type_argument.ty;
+    for operand in [left, right] {
+        let actual = typing.expression_type(operand, Some(ty), scope, names,
+            folded_names, diagnostics, unsafe_context, overloads, inference);
+        typing.expect_type(ty, &actual, expression_span(operand), diagnostics);
+        if is_error_type(&actual) && diagnostics.len() == before {
+            return ScalarType::Error;
+        }
+    }
+    if diagnostics.len() != before {
+        return ScalarType::Error;
+    }
+    inference.record_core_call_signature(expression, vec![ty.clone(), ty.clone()], ty, span);
+    ty.clone()
+}
+
 fn integer_conversion_source_context(
     operation: &str,
     destination: &ScalarType,
@@ -4727,6 +4774,13 @@ fn check_expression_type_in_module(
                     overloads,
                     inference,
                 );
+            }
+            if receiver.as_deref() == Some("core")
+                && CoreOperationId::from_name(name).and_then(CoreOperationId::integer_arithmetic).is_some()
+            {
+                return type_core_integer_arithmetic(expression, name, type_arguments, arguments, *span,
+                    scope, visible_names, folded_names, TailConditionalTyping::Module { module, modules },
+                    diagnostics, unsafe_context, overloads, inference);
             }
             if receiver.as_deref() == Some("core")
                 && matches!(name.as_str(), "int_trunc" | "int_extend")
@@ -9709,6 +9763,13 @@ fn check_expression_type(
                     overloads,
                     inference,
                 );
+            }
+            if receiver.as_deref() == Some("core")
+                && CoreOperationId::from_name(name).and_then(CoreOperationId::integer_arithmetic).is_some()
+            {
+                return type_core_integer_arithmetic(expression, name, type_arguments, arguments, *span,
+                    scope, visible_names, folded_names, TailConditionalTyping::Program(program),
+                    diagnostics, unsafe_context, overloads, inference);
             }
             if receiver.as_deref() == Some("core")
                 && matches!(name.as_str(), "int_trunc" | "int_extend")

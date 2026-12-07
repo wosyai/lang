@@ -315,6 +315,12 @@ pub(super) fn emit_expression<'ctx, 'module>(
             if receiver == Some("core") && name == "system_panic" {
                 return emit_core_system_panic(context, state, arguments);
             }
+            if receiver == Some("core") {
+                if let Some(operator) = CoreOperationId::from_name(name).and_then(CoreOperationId::integer_arithmetic) {
+                    return emit_core_integer_arithmetic(context, state, &operator, type_arguments,
+                        arguments, None);
+                }
+            }
             if receiver == Some("core") && matches!(name, "int_trunc" | "int_extend") {
                 return emit_int_conversion(context, state, name, type_arguments, arguments);
             }
@@ -699,6 +705,12 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             if receiver == Some("core") && name == "system_panic" {
                 return emit_core_system_panic(context, state, arguments);
             }
+            if receiver == Some("core") {
+                if let Some(operator) = CoreOperationId::from_name(name).and_then(CoreOperationId::integer_arithmetic) {
+                    return emit_core_integer_arithmetic(context, state, &operator, type_arguments,
+                        arguments, Some(ProjectCallScope { module, modules }));
+                }
+            }
             if receiver == Some("core") && matches!(name, "int_trunc" | "int_extend") {
                 return emit_int_conversion_project(
                     context,
@@ -937,6 +949,11 @@ fn initializer_core_name(operation: CoreOperationId) -> &'static str {
         Offset => "offset",
         Load => "load",
         PointerCast => "pointer_cast",
+        AddWrapping => "add_wrapping",
+        SubWrapping => "sub_wrapping",
+        MulWrapping => "mul_wrapping",
+        DivTrunc => "div_trunc",
+        Rem => "rem",
     }
 }
 
@@ -2225,6 +2242,37 @@ fn float_type<'ctx>(
         ScalarType::F64 => Ok(context.f64_type()),
         _ => Err("expected floating-point type".to_owned()),
     }
+}
+
+fn emit_core_integer_arithmetic<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    operator: &BinaryOperator,
+    type_arguments: &[crate::scalar::ScalarTypeArgument],
+    arguments: &[ScalarExpression],
+    project: Option<ProjectCallScope<'_>>,
+) -> Result<EmitValue<'ctx>, String> {
+    let [requested] = type_arguments else {
+        return Err("checked core integer operation lost its type argument".to_owned());
+    };
+    let ty = match state.generic_substitutions {
+        Some(substitutions) => crate::scalar::substitute_type(&requested.ty, substitutions),
+        None => requested.ty.clone(),
+    };
+    let [left, right] = arguments else {
+        return Err("checked core integer operation lost its operands".to_owned());
+    };
+    let mut operand = |expr| match project {
+        Some(project) => emit_project_typed_expression(
+            context, state, expr, &ty, project.module, project.modules,
+        ),
+        None => emit_typed_expression(context, state, expr, &ty),
+    };
+    let left = operand(left)?;
+    let right = operand(right)?;
+    let unsigned = matches!(ty, ScalarType::U8 | ScalarType::U16 | ScalarType::U32
+        | ScalarType::U64 | ScalarType::U128);
+    emit_binary_values(state, operator, left, right, unsigned)
 }
 
 fn integer_conversion_source_type(

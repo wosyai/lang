@@ -420,10 +420,26 @@ pub enum CoreOperationId {
     Offset,
     Load,
     PointerCast,
+    AddWrapping,
+    SubWrapping,
+    MulWrapping,
+    DivTrunc,
+    Rem,
 }
 
 impl CoreOperationId {
-    fn from_name(name: &str) -> Option<Self> {
+    pub(crate) fn integer_arithmetic(self) -> Option<BinaryOperator> {
+        Some(match self {
+            Self::AddWrapping => BinaryOperator::Add,
+            Self::SubWrapping => BinaryOperator::Subtract,
+            Self::MulWrapping => BinaryOperator::Multiply,
+            Self::DivTrunc => BinaryOperator::Divide,
+            Self::Rem => BinaryOperator::Remainder,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "array_len" => Self::ArrayLen,
             "alloc" => Self::Alloc,
@@ -445,6 +461,11 @@ impl CoreOperationId {
             "offset" => Self::Offset,
             "load" => Self::Load,
             "pointer_cast" => Self::PointerCast,
+            "add_wrapping" => Self::AddWrapping,
+            "sub_wrapping" => Self::SubWrapping,
+            "mul_wrapping" => Self::MulWrapping,
+            "div_trunc" => Self::DivTrunc,
+            "rem" => Self::Rem,
             _ => return None,
         })
     }

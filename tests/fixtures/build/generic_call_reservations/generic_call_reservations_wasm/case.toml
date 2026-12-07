@@ -337,6 +337,27 @@ source = "../ordered-multi-aggregate-init-field.w"
 command = ["wosy", "run", "app"]
 exit = 0
 
+[[steps]]
+source = "../core-integer-arithmetic.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../core-integer-arithmetic.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../core-integer-arithmetic.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[assert]]
+source = "../core-integer-non-integer-type.w"
+command = ["wosy", "build", "app"]
+exit = 1
+stderr_contains = ["B0003", "requires an integer type"]
+
 [[assert]]
 source = "../body-overload-nongeneric.w"
 command = ["wosy", "run", "app"]
