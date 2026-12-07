@@ -6339,7 +6339,10 @@ impl ProjectedUnitHistory<'_> {
         charge_call_work(&mut charged, parameters.len())?;
         let mut row = IntegerRow::new(Vec::with_capacity(parameters.len()));
         let mut aliases = HashMap::new();
-        let mut projected_affine = None;
+        // The first argument in the caller's affine class is the anchor
+        // of the callee's projected class, even if the original anchor
+        // was not passed or appears later in the argument list.
+        let mut projected_affine: Option<(usize, usize)> = None;
         for (slot, (operand, parameter)) in self.operands.iter().zip(integer_parameters).enumerate() {
             match *operand {
                 Exact((ty, value)) if ty == parameter && super::typecheck::integer_literal_fits_type(value, ty) => {
@@ -6352,13 +6355,20 @@ impl ProjectedUnitHistory<'_> {
                     if let Some(&first) = aliases.get(&canonical) {
                         row.append_alias(first, Rc::clone(domain));
                     } else {
-                        if self.row.affine.as_ref().is_some_and(|class| class.contains(canonical))
-                            && projected_affine.replace(canonical).is_some()
-                        {
-                            // Never separate distinct affine-correlated operands into a product.
-                            return None;
-                        }
                         aliases.insert(canonical, slot);
+                        if let Some(class) = self.row.affine.as_ref().filter(|class| class.contains(canonical)) {
+                            if let Some((parent_anchor, child_anchor)) = projected_affine {
+                                let identity = IntegerAffineTransform::unit(false, BigInt::default());
+                                let member = class.member(canonical).map_or(&identity, Rc::as_ref);
+                                let origin = class.member(parent_anchor).map_or(&identity, Rc::as_ref);
+                                let projection = Rc::new(member.compose(&origin.inverse()));
+                                let plan = row.prepare_affine(child_anchor, domain, &projection, &mut charged)?;
+                                row.append_affine(plan);
+                                if row.get(slot)?.as_ref() != domain.as_ref() { return None; }
+                                continue;
+                            }
+                            projected_affine = Some((canonical, slot));
+                        }
                         row.cells.push(Rc::clone(domain));
                     }
                 }
@@ -10604,6 +10614,11 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                         CallableHistoryOperand::Exact((_, value)) if domain.singleton_value() == Some(value) => {}
                                         _ => return None,
                                     }
+                                }
+                                // A nested receipt must narrow all returned
+                                // affine companions to the same caller row.
+                                if applied.iter().any(|(&axis, domain)| next.get(axis) != Some(domain)) {
+                                    return None;
                                 }
                                 tracker.resume_history(&mut next, &piece.steps)?;
                                 tracker.append(&mut next, returned);
