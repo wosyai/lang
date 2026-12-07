@@ -5999,6 +5999,7 @@ fn transfer_reference_facts(
                 | CfgPointKind::Borrow { .. }
                 | CfgPointKind::BorrowEnumPayload { .. }
                 | CfgPointKind::MatchOutput(..)
+                | CfgPointKind::ConditionalOutput { .. }
                 | CfgPointKind::AssignmentOutputForward { .. }
                 | CfgPointKind::Bind { .. }
                 | CfgPointKind::Assign { .. } => state.value = checked_value,

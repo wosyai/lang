@@ -10804,7 +10804,7 @@ enum Data { one(u8); two(u8, u8); }
 u8(Data) read = fn(sample) {
     *u8 selected = match (&sample) {
         one(value) { value }
-        two(first, second) { u8 first_seen = *first; if (first_seen == 0) { first } else { second } }
+        two(first, second) { if (*first == 0) { first } else { second } }
     };
     *selected
 };
