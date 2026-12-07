@@ -1,0 +1,88 @@
+"""An exact startup value can choose one written arm without checking an unreached arm."""
+from pathlib import Path
+import subprocess, sys, tempfile
+
+cli = Path(sys.argv[1]).resolve()
+manifest = '''
+[package]
+name = "app"
+default_target = "app"
+source_root = "src"
+[comments]
+categories = []
+[builders]
+[runners]
+[targets.app]
+root = "src/main.w"
+[targets.app.artifacts.main]
+artifact = "RuntimeStdio"
+[targets.app.artifacts.main.profiles.dev]
+backend = "llvm"
+output = "{output}"
+builder = "never"
+run_runner = "never"
+[targets.app.profiles.dev]
+main_artifact = "main"
+'''
+def report(code, label, files='[]'):
+    return '{ .stdout = ""; .stderr = "'+label+'"; .code = '+str(code)+'; .files = '+files+'; }'
+
+conditional = f"""%%start
+    i8(i8) revise = fn(entry) {{
+        i8 current = 2;
+        i8 previous = current;
+        core.require(previous != 2, {report(196,"PRIOR")});
+        current = if (entry > 0) {{ entry }} else {{
+            core.require(false, {report(197,"ARM-EFFECT")});
+            4
+        }};
+        core.require(previous != 2, {report(198,"UNCHANGED-OLD",'[{.path = "state.json"; .state = previous;}]')});
+        current
+    }};
+    i8 saved = revise(7);
+    core.require(saved != 7, {report(199,"RETURNED-SELECTED")});
+%%end"""
+boolean = f"""%%start
+    i8(i8) revise = fn(entry) {{
+        bool choosing = false;
+        bool flag = true;
+        flag = if (choosing) {{ true }} else {{ false }};
+        if (flag) {{ 9 }} else {{ entry }}
+    }};
+    i8 saved = revise(7);
+    core.require(saved != 7, {report(199,"RETURNED-ELSE")});
+%%end"""
+invalid = conditional.replace('revise(7)','revise(0)').replace('previous != 2','previous == 2')
+no_failed_require = conditional.replace('previous != 2','previous == 2').replace('saved != 7','saved == 7')
+cases = (
+    ("unreached-effect", conditional,
+        (196, b"PRIOR", {}), (196, b"PRIORUNCHANGED-OLDRETURNED-SELECTED",
+            {"state.json":b'{"type":{"kind":"i8"},"value":2}\n'})),
+    ("reached-unsupported-effect", invalid, (2,None,{}), (2,None,{})),
+    ("boolean-chooses-return", boolean, (199,b"RETURNED-ELSE",{}), (199,b"RETURNED-ELSE",{})),
+    ("proves-lexical-alias-and-return", no_failed_require, (0,b"",{}), (0,b"",{})),
+)
+count = 0
+with tempfile.TemporaryDirectory(prefix="dev3-exact-return-write-") as path:
+    root = Path(path)
+    (root/'src').mkdir()
+    for target in ("native", "wasm-wasip1"):
+        (root/'wosy.toml').write_text(manifest.format(output=target))
+        for name, text, first, all_errors in cases:
+            (root/'src/main.w').write_text(text)
+            for scope in ((),("--main-flow-only",),("--declared-package",)):
+                for quota, expected in (((),first),(("--all-errors",),all_errors)):
+                    actual = subprocess.run([cli,"check",*scope,*quota], cwd=root, capture_output=True,timeout=20)
+                    out = root/".wosy/outputs/check"
+                    artifacts = {p.name:p.read_bytes() for p in out.glob("*.json")}
+                    code, stderr, files = expected
+                    print(target,name,scope,quota,actual.returncode,actual.stderr,artifacts,flush=True)
+                    assert actual.returncode == code and not actual.stdout, actual
+                    if stderr is None:
+                        assert b"unsupported analysis" in actual.stderr and b"ARM-EFFECT" not in actual.stderr, actual
+                    else:
+                        assert actual.stderr == stderr, actual
+                    assert artifacts == files, (artifacts,files)
+                    for p in out.glob("*.json"): p.unlink()
+                    count += 1
+print(f"{count} exact scalar startup write checks passed")
