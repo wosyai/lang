@@ -70,6 +70,20 @@ compound_paths = two_paths.replace(
     "if (input > 0)",
     "if (input > 0 && input <= 6)",
 )
+nonzero_paths = two_paths.replace("input > 0", "input != 0")
+boolean_values = f"""%%start
+    unit(i8) audit = fn(input) {{
+        bool selected = true;
+        bool previous = false;
+        selected, previous = if (input > 0) {{ false }} else {{ true }}, selected;
+        if (!previous) {{ core.require(false, {report(197,"EARLY-BOOL")}); }};
+        if (selected) {{
+            core.require(input > 0, {report(196,"NEGATIVE",("branch.json","input"))});
+        }} else {{
+            core.require(input <= 0, {report(197,"POSITIVE",("state.json","input"))});
+        }};
+    }};
+%%end"""
 cases = (
     ("plain-symbolic-writes", plain, 191, b"POSITIVE", b"NEGATIVE",
         {"state.json": interval(1,127)}, {"branch.json": interval(-128,0)}),
@@ -78,6 +92,9 @@ cases = (
     ("equal-values-retain-structural-branches", two_paths, 194, b"BOTH", b"BOTH", {}, {}),
     ("nested-conditional-keeps-only-real-branches", nested_paths, 194, b"BOTH", b"BOTH", {}, {}),
     ("short-circuit-retains-three-histories", compound_paths, 194, b"BOTH", b"BOTH", {}, {}),
+    ("disjoint-values-share-one-structural-path", nonzero_paths, 194, b"BOTH", b"BOTH", {}, {}),
+    ("simultaneous-booleans-keep-old-destination", boolean_values, 196, b"NEGATIVE", b"POSITIVE",
+        {"branch.json": interval(-128,0)}, {"state.json": interval(1,127)}),
 )
 
 count=0
