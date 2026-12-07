@@ -404,18 +404,36 @@ def standard_command_lifecycle(binary, incumbent):
             before = manifest.read_bytes()
             executable = Path(json.loads(before)["executable"])
             output = executable.read_bytes()
-            source_before = (project / "src/main.w").read_bytes()
+            entry = project / "src/main.w"
+            source_before = entry.read_bytes()
             args = ("check", "app", "--profile", "dev", "--main-flow-only", "--all-errors")
             a = run(*args)
             b = run(*args)
             assert a == b == (0, b"", b""), (prefix, a, b)
             assert not trace.exists(), "a test observer leaked into a production or incumbent binary"
             assert manifest.read_bytes() == before and executable.read_bytes() == output
-            assert (project / "src/main.w").read_bytes() == source_before
+            assert entry.read_bytes() == source_before
             assert run("run", "app")[0] == 0
+
+            # A failing authoritative Check may observe a newer source
+            # revision, but never advances or overwrites the Build selection.
+            # Use a literal contract so this is a lifecycle test, not a
+            # second test of effectful startup analysis.
+            failure_source = leaf_text("false", False).encode("utf-8")
+            entry.write_bytes(failure_source)
+            try:
+                failed = run(*args)
+                assert failed == (19, b"changed", b""), (prefix, failed)
+                assert manifest.read_bytes() == before and executable.read_bytes() == output
+                assert entry.read_bytes() == failure_source
+            finally:
+                entry.write_bytes(source_before)
+            assert run("run", "app")[0] == 0
+            assert manifest.read_bytes() == before and executable.read_bytes() == output
+            assert not trace.exists(), "a test observer leaked during rejected Check"
             if prefix == "paired":
                 assert (project / ".wosy/incremental-daemon").is_dir()
-            print(f"{prefix}: Parse, Build and Run before Check; two Checks preserved executable; Run after Check", flush=True)
+            print(f"{prefix}: Parse, Build and Run before Check; passing and failing Checks preserved executable; Run after Check", flush=True)
 
 
 def reject_modified_install(path):
