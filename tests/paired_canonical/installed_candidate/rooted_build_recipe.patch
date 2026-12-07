@@ -4522,10 +4522,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..f0c4f6b
+index 0000000..c3f2513
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1230 @@
+@@ -0,0 +1,1244 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -5672,6 +5672,20 @@ index 0000000..f0c4f6b
 +                        wosy_cli::artifact_inputs::bound_artifact_builder_identity(
 +                            &serde_json::to_string(local).unwrap(), member.manifest().direct_builder_entry));
 +                    assert_ne!(member.manifest().identity.builder_identity, serde_json::to_string(local).unwrap());
++                    let source = state.capture_acknowledged_source("app").unwrap().unwrap();
++                    let compiler = named_artifacts(&root, selection.root, 16 << 20, &worker).unwrap();
++                    let digests = compiler.variants().iter().map(|(key, input)| (key.clone(), input.variant.llvm_digest)).collect();
++                    let inputs = state.prepare_retained_named_inputs(
++                        &source, "dev", &digests, &directory, timeout,
++                    ).unwrap().unwrap();
++                    let observed = compiler.observed_no_comptime_named_inputs(name, &source, &config, &inputs[name])
++                        .unwrap().unwrap();
++                    let key = wosy_cli::artifact_reuse::ArtifactKey::from_selected_inputs(
++                        &observed.roots, &observed.codegen_with_observed_entry().unwrap(),
++                    ).unwrap();
++                    assert!(member.matches_cache_receipt(key.digest()).unwrap(),
++                        "a completed variant must retain its actual committed blob under its independently observed key");
++                    assert!(!member.matches_cache_receipt(&blake3::hash(b"different input")).unwrap());
 +                    crate::validate_run_builder_entry(&root, member.manifest(), local).unwrap();
 +                    fs::write(&builder, format!("{builder_source}\n# builder edited after Build")).unwrap();
 +                    assert_eq!(crate::validate_run_builder_entry(&root, member.manifest(), local).unwrap_err(),
