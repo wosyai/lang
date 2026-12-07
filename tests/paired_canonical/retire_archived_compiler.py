@@ -9,7 +9,9 @@ from pathlib import Path
 import sys
 
 
-def retire(log, source, cargo_target):
+def retire(log, source, cargo_target, build_profile="debug"):
+    if build_profile not in {"debug", "release"}:
+        raise ValueError("unsupported Cargo output profile")
     charged = []
     expected = source / "crates/wosy-compiler/Cargo.toml"
     artifacts = [json.loads(line) for line in log.read_text().splitlines()]
@@ -20,7 +22,7 @@ def retire(log, source, cargo_target):
         # An incomplete paired build may not have emitted a private archive
         # compiler at all. Never infer a filename from prior output.
         return []
-    dependency_dir = cargo_target / "debug/deps"
+    dependency_dir = cargo_target / build_profile / "deps"
     for filename in matches[0]["filenames"]:
         path = Path(filename)
         if (path.parent != dependency_dir or not path.name.startswith("libwosy_compiler-")
@@ -48,6 +50,9 @@ def carries_proof(source, marker):
 
 
 if __name__ == "__main__":
-    log, source, cargo_target = (Path(value).resolve(strict=True) for value in sys.argv[1:])
-    for path, size in retire(log, source, cargo_target):
+    if len(sys.argv) not in (4, 5):
+        raise SystemExit("usage: retire_archived_compiler.py LOG SOURCE CARGO_TARGET [debug|release]")
+    log, source, cargo_target = (Path(value).resolve(strict=True) for value in sys.argv[1:4])
+    profile = sys.argv[4] if len(sys.argv) == 5 else "debug"
+    for path, size in retire(log, source, cargo_target, profile):
         print(f"retired private archive intermediate: {path} ({size} bytes)", file=sys.stderr)
