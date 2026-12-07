@@ -1,6 +1,6 @@
 //! Opt-in ordinary Build→Run through selected source and retained generations.
 use super::*;
-use std::{num::NonZeroUsize, os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt}, path::Path, sync::Arc, time::{Duration, Instant}};
+use std::{num::NonZeroUsize, os::unix::fs::{DirBuilderExt, PermissionsExt}, path::Path, sync::Arc, time::{Duration, Instant}};
 use wosy_cli::{
     artifact_inputs::{ExecutedOrdinaryGeneration, OrdinaryCompilerCut, VerifiedCompilerPartition},
     local_build_daemon::{compare_owned_child, establish_local_build_source, stage_local_build_source, SourceStoreCustody},
@@ -88,17 +88,6 @@ pub(super) fn compile_with_selected_cst(
     root: &Path, target: &str, project: &ProjectContext, configuration: &ProjectConfiguration,
     layout: ScalarTargetLayout, exports: Option<&BTreeMap<String, String>>,
 ) -> Result<(LlvmPartition, Vec<SourceObservation>), String> {
-    // The existing ordinary command does not grant a linked read when this
-    // destination cannot securely own a source store. Do not open the
-    // incremental database in that case; the baseline compiler path remains
-    // the same one used before this CST reuse step.
-    let owner = root.join(".wosy");
-    if fs::symlink_metadata(&owner).is_ok_and(|meta| {
-        !meta.is_dir() || meta.uid() != rustix::process::geteuid().as_raw()
-            || meta.permissions().mode() & 0o022 != 0
-    }) {
-        return compile_project(root, project, configuration, layout, exports);
-    }
     let policy = authored_policy(&project.comment_categories);
     with_acknowledged_source(root, target, |view| {
         let mut restored = 0_usize;
