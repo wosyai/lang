@@ -1373,7 +1373,7 @@ index 648189b..8cbdecd 100644
      source: &ProjectSourceIdentity,
      revision: &ContentRevision,
 diff --git a/crates/wosy-cli/src/configured_check.rs b/crates/wosy-cli/src/configured_check.rs
-index dcd5e49..29f9489 100644
+index dcd5e49..704293b 100644
 --- a/crates/wosy-cli/src/configured_check.rs
 +++ b/crates/wosy-cli/src/configured_check.rs
 @@ -9,7 +9,7 @@ use wosy_compiler::{
@@ -1407,16 +1407,16 @@ index dcd5e49..29f9489 100644
 
 -fn prepare_target_from_manifest(
 +pub(crate) fn prepare_target_from_manifest(
-     root: &Path, configuration: &ProjectConfiguration, manifest: &toml_edit::ImDocument<String>,
-     target: Option<&str>, profile: &str, scope: ScalarCheckerScope, dormant_paths: Option<Vec<&OsStr>>,
++    root: &Path, configuration: &ProjectConfiguration, manifest: &toml_edit::ImDocument<String>,
++    target: Option<&str>, profile: &str, scope: ScalarCheckerScope, dormant_paths: Option<Vec<&OsStr>>,
 +) -> Result<PreparedConfiguredCheckReceipt, ConfiguredCheckLoadError> {
 +    prepare_target_from_manifest_with_cst(root, configuration, manifest, target, profile, scope, dormant_paths,
 +        |_, _| Ok(None), |_, _| Ok(()))
 +}
 +
 +pub(crate) fn prepare_target_from_manifest_with_cst(
-+    root: &Path, configuration: &ProjectConfiguration, manifest: &toml_edit::ImDocument<String>,
-+    target: Option<&str>, profile: &str, scope: ScalarCheckerScope, dormant_paths: Option<Vec<&OsStr>>,
+     root: &Path, configuration: &ProjectConfiguration, manifest: &toml_edit::ImDocument<String>,
+     target: Option<&str>, profile: &str, scope: ScalarCheckerScope, dormant_paths: Option<Vec<&OsStr>>,
 +    retained: impl FnMut(&wosy_project::SourceIdentity, &wosy_syntax::SourceIdentity)
 +        -> Result<Option<wosy_syntax::CanonicalCstRoot>, String>,
 +    observe: impl FnMut(&wosy_project::SourceIdentity, &wosy_syntax::FreshParseResult) -> Result<(), String>,
@@ -1448,19 +1448,19 @@ index dcd5e49..29f9489 100644
          (scope == ScalarCheckerScope::MainFlowOnly).then(Vec::new))?;
 -    Ok(run_private_prepared_owners(vec![prepared], limit))
 +    Ok(run_private_prepared_owners(vec![prepared], limit, None))
-+}
-+
+ }
+
+-fn run_private_prepared_owners(
 +pub(crate) fn run_private_prepared_owners(
-+    prepared: Vec<PreparedConfiguredCheckReceipt>, limit: std::num::NonZeroUsize,
+     prepared: Vec<PreparedConfiguredCheckReceipt>, limit: std::num::NonZeroUsize,
 +    queries: Option<std::rc::Rc<dyn wosy_compiler::ScalarCheckQueryStore>>,
 +) -> Vec<ConfiguredCheckReceipt> {
 +    run_private_prepared_owners_with_sessions(prepared, limit,
 +        |index| (index == 0).then(|| queries.clone()).flatten())
- }
-
--fn run_private_prepared_owners(
++}
++
 +pub(crate) fn run_private_prepared_owners_with_sessions(
-     prepared: Vec<PreparedConfiguredCheckReceipt>, limit: std::num::NonZeroUsize,
++    prepared: Vec<PreparedConfiguredCheckReceipt>, limit: std::num::NonZeroUsize,
 +    mut sessions: impl FnMut(usize) -> Option<std::rc::Rc<dyn wosy_compiler::ScalarCheckQueryStore>>,
  ) -> Vec<ConfiguredCheckReceipt> {
      // Input failures precede selection and any staged output, even if a
@@ -1603,6 +1603,92 @@ index dcd5e49..29f9489 100644
  }
 
  #[derive(Debug, PartialEq)]
+@@ -550,6 +610,85 @@ mod tests {
+         }
+     }
+
++
++    // Exercise the real compiler, not a mock renderer or a comparison of
++    // source hashes. The captured path cannot reopen a source file.
++    #[test]
++    fn captured_check_rebuilds_exact_graph_and_proves_without_live_source() {
++        use super::*;
++        use crate::canonical_loader::load_captured_configured_check;
++        use std::sync::atomic::{AtomicU64, Ordering};
++        static NEXT: AtomicU64 = AtomicU64::new(0);
++        let temp = std::env::temp_dir().join(format!("wosy-captured-check-{}-{}",
++            std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
++        std::fs::create_dir(&temp).unwrap();
++        struct Scratch(PathBuf);
++        impl Drop for Scratch {
++            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
++        }
++        let scratch = Scratch(temp.canonicalize().unwrap());
++        for (label, output) in [("native", "native"), ("wasm", "wasm-wasip1")] {
++            let root = scratch.0.join(label);
++            std::fs::create_dir_all(root.join("src")).unwrap();
++            std::fs::write(root.join("wosy.toml"), format!(r#"
++[package]
++name = "app"
++default_target = "app"
++source_root = "src"
++[comments]
++categories = []
++[builders]
++[runners]
++[targets.app]
++root = "src/main.w"
++default_profile = "dev"
++[targets.app.artifacts.main]
++artifact = "RuntimeStdio"
++[targets.app.artifacts.main.profiles.dev]
++backend = "llvm"
++output = "{output}"
++builder = "never"
++run_runner = "never"
++[targets.app.profiles.dev]
++main_artifact = "main"
++"#)).unwrap();
++            let text = r#"%%start
++i32 value = 5 + 7;
++core.require(value == 12, { .stdout = "wrong"; .stderr = ""; .code = 1; .files = []; });
++%%end
++"#;
++            let (configuration, manifest) = ProjectConfiguration::load_with_manifest(&root).unwrap();
++            let project = ProjectContext::from_manifest(&root, "app", manifest.as_table()).unwrap();
++            let layout = configuration.artifact_profile("app", "dev").unwrap().2.target_layout().unwrap();
++            let scope = ScalarCheckerScope::MainFlowOnly;
++            for (source, expected_reports) in [(text.to_owned(), 0), (text.replace("== 12", "== 11"), 1)] {
++                std::fs::write(root.join("src/main.w"), source).unwrap();
++                let mut files = BTreeMap::new();
++                let live = prepare_target_from_manifest_with_cst(&root, &configuration, &manifest,
++                    Some("app"), "dev", scope, Some(Vec::new()), |_, _| Ok(None), |id, fresh| {
++                        files.insert(id.clone(), fresh.result().canonical_cst().clone());
++                        Ok(())
++                    }).unwrap();
++                let graph = live.graph.clone();
++                assert_eq!(files.len(), graph.nodes.len());
++                let live = live.run().outcome.unwrap();
++                assert_eq!(live.directives.len(), expected_reports);
++                std::fs::remove_file(root.join("src/main.w")).unwrap();
++                assert!(load_captured_configured_check(&project, &configuration, graph.clone(),
++                    BTreeMap::new(), false, &[]).is_err());
++                let mut forged = graph.clone();
++                forged.nodes[0].content_revision.0 = "stale revision".into();
++                assert!(load_captured_configured_check(&project, &configuration, forged,
++                    files.clone(), false, &[]).is_err());
++                let captured = load_captured_configured_check(&project, &configuration, graph,
++                    files, false, &[]).unwrap();
++                let offline = prepare_configured_check_captured(&root, captured, Vec::new(), layout,
++                    scope, false, None).run().outcome.unwrap();
++                assert_eq!(offline.directives.len(), expected_reports);
++            }
++        }
++    }
++
+     #[cfg(windows)]
+     #[test]
+     fn planned_output_paths_reject_drive_prefixes_in_interior_components() {
 diff --git a/crates/wosy-cli/src/daemon_authored_exchange.rs b/crates/wosy-cli/src/daemon_authored_exchange.rs
 new file mode 100644
 index 0000000..5b66da3
