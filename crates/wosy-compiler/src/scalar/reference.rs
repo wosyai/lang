@@ -11804,22 +11804,25 @@ fn joined_reborrow_calls_are_supported(
     source: &SourceIdentity, calls: &FunctionCallSites,
     effects: Option<&HashMap<ByteSpan, SharedScalarReadEffect>>,
 ) -> bool {
-    let mut checked_release = false;
+    let mut checked_release_carriers = HashSet::new();
     calls.call_occurrences.iter().all(|call| {
         let target = &calls.sites[call.site].target;
         if *target == ResolvedCallTarget::Core(CoreOperationId::Free) {
-            if std::mem::replace(&mut checked_release, true) {
-                return false;
-            }
             let Some(OccurrenceNode::Expression(argument)) = calls.structure.edges.get(&(
                 OccurrenceParent::Expression(call.ordinal), OccurrenceEdge::CallArgument(0),
             )) else { return false };
+            let Some(PlainNameIdentity::Lexical(carrier)) = calls.prepared_plain_name(*argument) else {
+                return false;
+            };
+            // Each exact release participates in the replay of its own
+            // carrier. A second release of the same carrier still needs a
+            // separate path proof and is not admitted here.
             return !calls.structure.edges.contains_key(&(
                 OccurrenceParent::Expression(call.ordinal), OccurrenceEdge::CallArgument(1),
-            )) && matches!(calls.prepared_plain_name(*argument), Some(PlainNameIdentity::Lexical(_)))
-                && matches!(calls.structure.checked_types.expressions.get(argument),
+            )) && matches!(calls.structure.checked_types.expressions.get(argument),
                     Some(ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Mutable, inner })
-                        if aggregate::ordinary_value(inner));
+                        if aggregate::ordinary_value(inner))
+                && checked_release_carriers.insert(carrier);
         }
         if calls.declared_unsafe_calls.contains(&call.ordinal.0) {
             return false;

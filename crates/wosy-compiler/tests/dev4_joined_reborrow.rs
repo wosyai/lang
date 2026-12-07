@@ -1514,3 +1514,46 @@ if (inspect(true) != 137 || inspect(false) != 119) { core.system_panic(); };
         check(&overlap, expected);
     }
 }
+
+
+#[test]
+fn separate_joined_carriers_can_release_their_distinct_selected_allocations() {
+    let program = r#"%%start
+u8(*u8) observe = fn(view) { *view };
+u8(u64,bool) selected = fn(count, choose) {
+    u8[count] a;
+    u8[count] b;
+    u8[count] c;
+    u8[count] d;
+    a[0] = 7;
+    b[0] = 9;
+    c[0] = 11;
+    d[0] = 13;
+    *!u8 first = null;
+    *!u8 second = null;
+    if (choose) { first = &!a[0]; } else { first = &!b[0]; };
+    if (choose) { second = &!d[0]; } else { second = &!c[0]; };
+    *u8 first_child = &(*first);
+    *u8 second_child = &(*second);
+    u8 left = observe(first_child);
+    unsafe { core.free(first); };
+    u8 right = observe(second_child);
+    unsafe { core.free(second); };
+    left + 10 * right
+};
+if (selected(2, true) != 137 || selected(2, false) != 119) { core.system_panic(); };
+%%end"#;
+    check_case(program, Expected::Valid, Some("WOSY_JOINED_TWO_CARRIER_RELEASE_IR_DIR"));
+    for (read, release) in [
+        ("u8 left = observe(first_child);", "unsafe { core.free(first); };"),
+        ("u8 right = observe(second_child);", "unsafe { core.free(second); };"),
+    ] {
+        let early = program.replace(&format!("    {read}\n    {release}"),
+            &format!("    {release}\n    {read}"));
+        assert_ne!(program, early);
+        check(&early, Expected::Declined);
+    }
+    let duplicate = program.replace("unsafe { core.free(second); };", "unsafe { core.free(first); };");
+    assert_ne!(program, duplicate);
+    check(&duplicate, Expected::Declined);
+}
