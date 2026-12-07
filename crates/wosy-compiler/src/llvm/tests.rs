@@ -10697,3 +10697,30 @@ u8() inspect = fn {
         }
     }
 }
+
+#[test]
+fn a_saved_previous_checked_pointer_keeps_only_its_actual_loan() {
+    let text = "%%start
+u8() inspect = fn {
+    u8 original = 3;
+    u8 replacement = 8;
+    *u8 selected = &original;
+    *u8 previous = (selected = &replacement);
+    original = 9;
+    *previous + *selected
+};
+%%end";
+    let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), text.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+    let prepared = prepare_scalar_project(vec![(declarations, Vec::new())], vec![source],
+        ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 });
+    let diagnostics = match prepared {
+        Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+        Err(error) => error.diagnostics.clone(),
+    };
+    assert!(diagnostics.iter().any(|entry| entry.message == "read or move of unavailable place"
+        && entry.labels.iter().any(|label| label.message == "origin of conflicting place or loan")),
+        "the saved output still borrows the original: {diagnostics:?}");
+}

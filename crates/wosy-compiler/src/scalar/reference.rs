@@ -1469,7 +1469,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             }
         }
         if checked_outputs.first() == Some(&true) {
-            self.uncomputed_point(CfgPointKind::MatchOutput(vec![first_previous.expect("first previous value")]),
+            self.uncomputed_point(CfgPointKind::AssignmentOutputForward { captured: first_previous.expect("first previous value") },
                 assignment.span, scope);
             Ok(ReferenceValue::Uncomputed)
         } else {
@@ -3248,7 +3248,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         .and_then(|outputs| outputs.get(*output)).copied()
                     {
                         if matches!(receiver.ty, ScalarType::CheckedReference { .. }) {
-                            self.uncomputed_point(CfgPointKind::MatchOutput(vec![previous]), receiver.span, scope);
+                            self.uncomputed_point(CfgPointKind::AssignmentOutputForward { captured: previous }, receiver.span, scope);
                         }
                     } else if let Some(producer) = call_producer {
                         self.project_call_output(producer, *output);
@@ -4906,6 +4906,7 @@ fn transfer_reference_facts(
             CfgPointKind::BorrowEnumPayload { scrutinee, .. } |
             CfgPointKind::MatchDispatch { scrutinee, .. } => std::slice::from_ref(scrutinee),
             CfgPointKind::MatchOutput(points) => points,
+            CfgPointKind::AssignmentOutputForward { captured } => std::slice::from_ref(captured),
             CfgPointKind::ReturnOutput { value_point, .. } => std::slice::from_ref(value_point),
             CfgPointKind::ConditionalOutput {
                 then_point,
@@ -5876,6 +5877,8 @@ fn transfer_reference_facts(
                 CfgPointKind::Join if point.possible_origins.is_none() => state.value.clone(),
                 CfgPointKind::MatchOutput(outputs) => outputs.iter()
                     .find_map(|point| state.point_values.get(*point)).cloned(),
+                CfgPointKind::AssignmentOutputForward { captured } =>
+                    state.point_values.get(*captured).cloned(),
                 CfgPointKind::ConditionalOutput {
                     then_point,
                     else_point,
@@ -5979,6 +5982,7 @@ fn transfer_reference_facts(
                 | CfgPointKind::Call { .. }
                 | CfgPointKind::Borrow { .. }
                 | CfgPointKind::BorrowEnumPayload { .. }
+                | CfgPointKind::AssignmentOutputForward { .. }
                 | CfgPointKind::Bind { .. }
                 | CfgPointKind::Assign { .. } => state.value = checked_value,
                 CfgPointKind::AssignThrough { .. } => state.value = checked_value,
