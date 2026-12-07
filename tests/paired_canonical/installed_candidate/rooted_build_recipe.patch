@@ -482,16 +482,16 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..b43b7ec
+index 0000000..ce1fdcf
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,524 @@
+@@ -0,0 +1,580 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
 +use std::path::Path;
 +use super::{ArtifactCodegen, ArtifactProvenanceClaim, ArtifactRoots};
-+use wosy_project::packages::observe_locked_git_manifest;
++use wosy_project::packages::{observe_locked_git_manifest, observe_locked_git_roster};
 +
 +type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 +
@@ -506,6 +506,10 @@ index 0000000..b43b7ec
 +    /// tree custody before returning the exact committed manifest bytes.
 +    pub(super) fn read(project: &Path, dependency: &str) -> Result<Option<Self>> {
 +        let Some((base, bytes)) = observe_locked_git_manifest(project, dependency)? else { return Ok(None); };
++        Self::from_observed_manifest(base.revision(), bytes)
++    }
++
++    fn from_observed_manifest(revision: &str, bytes: Vec<u8>) -> Result<Option<Self>> {
 +        let manifest = toml_edit::ImDocument::parse(String::from_utf8(bytes)?)?;
 +        let Some(signing) = manifest.get("artifact-signing") else { return Ok(None); };
 +        let keys = signing.get("ed25519-pubkeys").and_then(toml_edit::Item::as_table)
@@ -519,7 +523,7 @@ index 0000000..b43b7ec
 +            if name.is_empty() { return Err("locked artifact signing key has an empty identifier".into()); }
 +            authorized.insert(name.to_owned(), *raw.as_bytes());
 +        }
-+        Ok(Some(Self { revision: base.revision().to_owned(), keys: authorized }))
++        Ok(Some(Self { revision: revision.to_owned(), keys: authorized }))
 +    }
 +}
 +
@@ -729,31 +733,48 @@ index 0000000..b43b7ec
 +    Ok(None)
 +}
 +
-+/// Select any already admitted dependency variants from one metadata cut.
-+/// Signers come from the exact locally selected lock; each input pair is
-+/// the caller's own projection rather than an offer's claimed inputs.
-+/// A miss is returned in its original variant position.
++/// A variant derived from the caller's selected target, not from a
++/// catalogue claim. Several variants may name one locked dependency.
++pub(super) struct DependencyArtifactVariant<'a> {
++    pub dependency: &'a str,
++    pub roots: &'a ArtifactRoots,
++    pub codegen: &'a ArtifactCodegen,
++}
++
++/// Resolve each selected dependency's signer authority once, then select
++/// all rows from one SurrealKV metadata snapshot. A miss retains its
++/// original slot and cannot remove or replace a sibling variant.
 +pub(super) fn select_catalogue_roster(
-+    project: &Path, dependency: &str, inputs: &[(&ArtifactRoots, &ArtifactCodegen)],
++    project: &Path, inputs: &[DependencyArtifactVariant<'_>],
 +    cas: &super::objects::ArtifactObjects, store: &wosy_daemon::SourceStore,
 +) -> Result<Vec<Option<SelectedLockedArtifact>>> {
-+    let Some(authority) = LockedArtifactAuthority::read(project, dependency)? else {
-+        return Ok(inputs.iter().map(|_| None).collect());
-+    };
-+    let mut requests = Vec::with_capacity(inputs.len());
-+    for (roots, codegen) in inputs {
-+        let key = wosy_protocol::NodeId(*super::ArtifactKey::from_selected_inputs(roots, codegen)?.digest().as_bytes());
++    let mut authorities = BTreeMap::new();
++    for (dependency, (base, manifest)) in observe_locked_git_roster(project, inputs.iter().map(|input| input.dependency))? {
++        if let Some(authority) = LockedArtifactAuthority::from_observed_manifest(base.revision(), manifest)? {
++            authorities.insert(dependency, authority);
++        }
++    }
++    let mut slots = Vec::new();
++    let mut requests = Vec::new();
++    for (position, input) in inputs.iter().enumerate() {
++        let Some(authority) = authorities.get(input.dependency) else { continue; };
++        let key = wosy_protocol::NodeId(*super::ArtifactKey::from_selected_inputs(input.roots, input.codegen)?.digest().as_bytes());
++        slots.push(position);
 +        requests.push((key, authority.revision.as_str(), authority.keys.keys().map(String::as_str).collect()));
 +    }
++    let mut selected = std::iter::repeat_with(|| None).take(inputs.len()).collect::<Vec<_>>();
 +    let offers = store.artifact_roster_candidates(&requests)?;
-+    inputs.iter().zip(offers).map(|((roots, codegen), offers)| {
++    for (position, offers) in slots.into_iter().zip(offers) {
++        let input = &inputs[position];
++        let authority = authorities.get(input.dependency).expect("request created from selected lock");
 +        for offer in offers {
-+            if let Some(selected) = select_retained_offer_under_authority(&authority, roots, codegen, &offer, cas)? {
-+                return Ok(Some(selected));
++            if let Some(candidate) = select_retained_offer_under_authority(authority, input.roots, input.codegen, &offer, cas)? {
++                selected[position] = Some(candidate);
++                break;
 +            }
 +        }
-+        Ok(None)
-+    }).collect()
++    }
++    Ok(selected)
 +}
 +
 +fn seal_selected_object(
@@ -909,11 +930,12 @@ index 0000000..b43b7ec
 +        impl Drop for Clean { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
 +        let _clean = Clean(root.clone());
 +        let repository = root.join("upstream");
++        let sibling = root.join("sibling");
 +        let consumer = root.join("consumer");
-+        for path in [&repository, &consumer] {
++        for path in [&repository, &sibling, &consumer] {
 +            std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
 +        }
-+        let git = |args: &[&str]| {
++        let git_in = |repository: &Path, args: &[&str]| {
 +            let result = Command::new("git").env_clear()
 +                .env("PATH", std::env::var_os("PATH").unwrap())
 +                .env("HOME", &root).env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -922,6 +944,7 @@ index 0000000..b43b7ec
 +            assert!(result.status.success(), "fixture Git invocation failed: {}", String::from_utf8_lossy(&result.stderr));
 +            String::from_utf8(result.stdout).unwrap()
 +        };
++        let git = |args: &[&str]| git_in(&repository, args);
 +        git(&["init", "--quiet", "--template=", "--object-format=sha1"]);
 +        let key = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
 +        let dependency = format!("[package]\nname = \"leaf\"\nsource_root = \"src\"\n[artifact-signing.ed25519-pubkeys]\nfixture = \"{key}\"\n");
@@ -932,8 +955,17 @@ index 0000000..b43b7ec
 +        git(&["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "core.hooksPath=/dev/null",
 +            "commit", "--quiet", "--no-gpg-sign", "-m", "fixture"]);
 +        let revision = git(&["rev-parse", "HEAD"]).trim().to_owned();
++        let sibling_git = |args: &[&str]| git_in(&sibling, args);
++        sibling_git(&["init", "--quiet", "--template=", "--object-format=sha1"]);
++        std::fs::write(sibling.join("wosy.toml"), dependency.replace("leaf", "twig")).unwrap();
++        std::fs::create_dir(sibling.join("src")).unwrap();
++        std::fs::write(sibling.join("src/twig.w"), "%%start\nu32 value = 2;\n%%end\n").unwrap();
++        sibling_git(&["add", "--", "wosy.toml", "src/twig.w"]);
++        sibling_git(&["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "core.hooksPath=/dev/null",
++            "commit", "--quiet", "--no-gpg-sign", "-m", "sibling fixture"]);
 +        std::fs::write(consumer.join("wosy.toml"), "[package]\nname = \"consumer\"\n").unwrap();
 +        wosy_project::packages::add_dependency(&consumer, "../upstream", Some(".")).unwrap();
++        wosy_project::packages::add_dependency(&consumer, "../sibling", Some(".")).unwrap();
 +        wosy_project::packages::sync_dependencies(&consumer).unwrap();
 +        let authority = LockedArtifactAuthority::read(&consumer, "leaf").unwrap().unwrap();
 +        assert_eq!(authority.revision, revision);
@@ -985,7 +1017,7 @@ index 0000000..b43b7ec
 +            artifact_key: wosy_protocol::NodeId(*super::super::ArtifactKey::from_selected_inputs(&other_roots, &other_codegen).unwrap().digest().as_bytes()),
 +            canonical_manifest: other_manifest, signature: other_signature.to_vec(),
 +            binary_digest: wosy_protocol::NodeId(*other_digest.as_bytes()), binary_length: other_binary.len() as u64,
-+            ..offer
++            ..offer.clone()
 +        };
 +        assert!(runtime.block_on(record_catalogue_artifact(&consumer, "leaf", &other_roots, &other_codegen,
 +            &other_offer, other_binary.as_slice(), &cas, &graph)).unwrap().is_some());
@@ -995,10 +1027,34 @@ index 0000000..b43b7ec
 +            .unwrap().unwrap().image.digest, digest);
 +        let (missing_roots, mut missing_codegen) = inputs();
 +        missing_codegen.profile = "unbuilt".into();
-+        let roster = select_catalogue_roster(&consumer, "leaf", &[(&other_roots, &other_codegen),
-+            (&missing_roots, &missing_codegen), (&roots, &codegen)], &cas, &graph).unwrap();
++        let twig = LockedArtifactAuthority::read(&consumer, "twig").unwrap().unwrap();
++        assert_ne!(twig.revision, offer.locked_revision);
++        assert_eq!(twig.keys, authority.keys, "same signer name and key cannot cross locked revisions");
++        let twig_binary = b"selection belonging only to the second locked revision";
++        let twig_digest = blake3::hash(twig_binary);
++        let (twig_roots, twig_codegen) = inputs();
++        let twig_manifest = ArtifactProvenanceClaim::from_build(twig_roots, twig_codegen, &twig_digest)
++            .unwrap().canonical_bytes().unwrap();
++        let twig_offer = wosy_protocol::ArtifactCatalogueOffer {
++            artifact_key: offer.artifact_key,
++            locked_revision: twig.revision,
++            signing_key: offer.signing_key.clone(),
++            signature: OpenSsl3Ed25519::sign(seed.as_bytes(), &twig_manifest).unwrap().to_vec(),
++            canonical_manifest: twig_manifest, binary_digest: wosy_protocol::NodeId(*twig_digest.as_bytes()),
++            binary_length: twig_binary.len() as u64,
++        };
++        assert!(runtime.block_on(record_catalogue_artifact(&consumer, "twig", &roots, &codegen,
++            &twig_offer, twig_binary.as_slice(), &cas, &graph)).unwrap().is_some());
++        let roster = select_catalogue_roster(&consumer, &[
++            DependencyArtifactVariant { dependency: "twig", roots: &roots, codegen: &codegen },
++            DependencyArtifactVariant { dependency: "twig", roots: &other_roots, codegen: &other_codegen },
++            DependencyArtifactVariant { dependency: "leaf", roots: &other_roots, codegen: &other_codegen },
++            DependencyArtifactVariant { dependency: "unselected", roots: &other_roots, codegen: &other_codegen },
++            DependencyArtifactVariant { dependency: "leaf", roots: &missing_roots, codegen: &missing_codegen },
++            DependencyArtifactVariant { dependency: "leaf", roots: &roots, codegen: &codegen },
++        ], &cas, &graph).unwrap();
 +        assert_eq!(roster.iter().map(|variant| variant.as_ref().map(|selected| selected.image.digest)).collect::<Vec<_>>(),
-+            vec![Some(other_digest), None, Some(digest)]);
++            vec![Some(twig_digest), None, Some(other_digest), None, None, Some(digest)]);
 +        let fixture_manifest = consumer.join("deps/leaf/wosy.toml");
 +        let unselected = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 +        std::fs::write(&fixture_manifest, dependency.replace(key, unselected)).unwrap();
@@ -3516,10 +3572,10 @@ index 0000000..5b66da3
 +}
 diff --git a/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
 new file mode 100644
-index 0000000..ea34efe
+index 0000000..6018836
 --- /dev/null
 +++ b/crates/wosy-cli/src/declared_artifact_delivery.rs
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,278 @@
 +//! The daemon's entire selected roster. An artifact index is not a binary
 +//! cache receipt: execution needs an independently verified variant result.
 +use std::{collections::BTreeMap, io};
@@ -3772,7 +3828,28 @@ index 0000000..ea34efe
 +        let mut trailing = bytes.clone();
 +        trailing.push(0);
 +        assert!(read(&mut trailing.as_slice(), root, "dev", 7, root, total).await.is_err());
-+        let duplicate = Header { variants: vec![("main".into(), variant()), ("main".into(), variant())], ..header };
++        let mut no_partition = variant();
++        no_partition.retained_partition = None;
++        let mut incomplete_comptime = variant();
++        incomplete_comptime.comptime_absent = false;
++        let mixed = Header {
++            variants: vec![("comptime".into(), incomplete_comptime), ("main".into(), variant()),
++                ("no-partition".into(), no_partition)],
++            ..header
++        };
++        let mut mixed_bytes = Vec::new();
++        send(&mut mixed_bytes, &mixed, BTreeMap::from([
++            ("comptime".into(), payload.clone()), ("main".into(), payload.clone()),
++            ("no-partition".into(), payload.clone()),
++        ])).await.unwrap();
++        let DeclaredArtifactDelivery::Selected(observed) =
++            read(&mut mixed_bytes.as_slice(), root, "dev", 7, root, payload.len() * 3).await.unwrap()
++        else { panic!("an intact roster can contain variants ineligible for signed reuse"); };
++        assert!(observed.observed_no_comptime_artifact_roots("main").is_some());
++        for missing in ["comptime", "no-partition", "undeclared"] {
++            assert!(observed.observed_no_comptime_artifact_roots(missing).is_none());
++        }
++        let duplicate = Header { variants: vec![("main".into(), variant()), ("main".into(), variant())], ..mixed };
 +        let duplicate = encode_session_frame(&duplicate).unwrap();
 +        assert!(read(&mut &duplicate[..], root, "dev", 7, root, total).await.is_err());
 +    }
@@ -15675,8 +15752,73 @@ index 7f7dada..0c17cae 100644
          Ok(generation_path)
      }
  }
+diff --git a/crates/wosy-project/src/packages/git_sync.rs b/crates/wosy-project/src/packages/git_sync.rs
+index 7c4d56e..b61b2bc 100644
+--- a/crates/wosy-project/src/packages/git_sync.rs
++++ b/crates/wosy-project/src/packages/git_sync.rs
+@@ -952,6 +952,39 @@ pub fn observe_locked_git_manifest(root: &Path, name: &str) -> Result<Option<(In
+     Ok(base.zip(manifest_bytes))
+ }
+
++/// Read every requested public-signer manifest against a single captured
++/// project lock and dependency map. No install, Git process, or fallback to
++/// an edited manifest. Unknown or non-Git dependencies have no authority.
++pub fn observe_locked_git_roster<'a>(
++    root: &Path, names: impl IntoIterator<Item = &'a str>,
++) -> Result<BTreeMap<&'a str, (InstalledGitBase, Vec<u8>)>, String> {
++    let names: BTreeSet<_> = names.into_iter().collect();
++    if names.is_empty() { return Ok(BTreeMap::new()); }
++    let snapshot = ProjectSnapshot::reader(root)?;
++    let git = snapshot.git_project()?;
++    let manifest = snapshot.manifest()?;
++    let dependencies = installed_base_dependencies(&snapshot, &manifest)?;
++    let mut selected = BTreeMap::new();
++    for name in names {
++        let mut bytes = None;
++        let base = observe_installed_git_base_in_snapshot(
++            &snapshot, &git, &dependencies, name, std::iter::empty(), true, &mut bytes)?;
++        if let Some(observed) = base.zip(bytes) { selected.insert(name, observed); }
++    }
++    snapshot.require_unchanged(&manifest)?;
++    Ok(selected)
++}
++
++fn installed_base_dependencies(
++    snapshot: &ProjectSnapshot, manifest: &str,
++) -> Result<BTreeMap<String, DependencyDeclaration>, String> {
++    let document = toml_edit::ImDocument::parse(manifest.to_owned()).map_err(|_| "invalid manifest for installed Git base observation")?;
++    let package = document.get("package").and_then(Item::as_table).ok_or("package is missing")?;
++    let package = scalar_string(package, "name")?;
++    project_dependencies(snapshot.root(), &package, &document)
++        .map_err(|_| "invalid dependencies for installed Git base observation".into())
++}
++
+ fn observe_installed_git_base_inner<'a>(
+     root: &Path, name: &str, expected: impl IntoIterator<Item = (&'a PackageRelativePath, &'a [u8; 32])>,
+     retain_manifest: bool, manifest_bytes: &mut Option<Vec<u8>>,
+@@ -960,11 +993,15 @@ fn observe_installed_git_base_inner<'a>(
+     let git = snapshot.git_project()?;
+     let manifest = git.directory.read_text(Path::new(super::snapshot::MANIFEST))?
+         .ok_or("installed Git base observation requires wosy.toml")?;
+-    let document = toml_edit::ImDocument::parse(manifest).map_err(|_| "invalid manifest for installed Git base observation")?;
+-    let package = document.get("package").and_then(Item::as_table).ok_or("package is missing")?;
+-    let package = scalar_string(package, "name")?;
+-    let dependencies = project_dependencies(snapshot.root(), &package, &document)
+-        .map_err(|_| "invalid dependencies for installed Git base observation")?;
++    let dependencies = installed_base_dependencies(&snapshot, &manifest)?;
++    observe_installed_git_base_in_snapshot(&snapshot, &git, &dependencies, name, expected, retain_manifest, manifest_bytes)
++}
++
++fn observe_installed_git_base_in_snapshot<'a>(
++    snapshot: &ProjectSnapshot, git: &GitProject, dependencies: &BTreeMap<String, DependencyDeclaration>,
++    name: &str, expected: impl IntoIterator<Item = (&'a PackageRelativePath, &'a [u8; 32])>,
++    retain_manifest: bool, manifest_bytes: &mut Option<Vec<u8>>,
++) -> Result<Option<InstalledGitBase>, String> {
+     let Some(DependencyDeclaration { source: DependencySource::Git(source), .. }) = dependencies.get(name) else {
+         return Ok(None);
+     };
 diff --git a/crates/wosy-project/src/packages.rs b/crates/wosy-project/src/packages.rs
-index 4dddf29..e4e85ba 100644
+index 4dddf29..665f491 100644
 --- a/crates/wosy-project/src/packages.rs
 +++ b/crates/wosy-project/src/packages.rs
 @@ -7,6 +7,13 @@ use toml_edit::{Item, Table};
@@ -15713,7 +15855,7 @@ index 4dddf29..e4e85ba 100644
  pub use lifecycle::{snapshot_dependencies, update_dependencies};
  pub use patches::PatchStackId;
 -pub use git_sync::sync_dependencies;
-+pub use git_sync::{match_installed_git_base_files, observe_installed_git_base, observe_locked_git_manifest, sync_dependencies, InstalledGitBase};
++pub use git_sync::{match_installed_git_base_files, observe_installed_git_base, observe_locked_git_manifest, observe_locked_git_roster, sync_dependencies, InstalledGitBase};
 
  const LOCKFILE: &str = "wosy.lock";
  const DEPS: &str = "deps";
