@@ -23,3 +23,10 @@ then run `../installed_main_flow_check.py <bin/wosy> <unpaired-incumbent>`.
 The ordinary command keeps the canonical prepared evaluator and report
 publisher in the original process. Only the selected graph/inputs and the
 producer-owned continuation cross the project-store custody channel.
+
+To run packaged parity automatically, invoke `run_packaged.sh DEV3_GIT_DIR
+SHARED_CARGO_TARGET STAGING_PARENT`. This builds its *own* unbound oracle from
+the exact same source pin. The staging parent must share a filesystem with
+the Cargo target so the small temporary installation can hardlink executables.
+Set `WOSY_BUILD_SLOT` to the shared build wrapper and `WOSY_B3SUM` to a
+BLAKE3 file-hashing program if `b3sum` is not installed.

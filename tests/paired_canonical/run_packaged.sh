@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Build exactly the Dev3 pin twice (incumbent then patched) against one Dev6
+# owner. Only the staged bin/wosy is bound to the owner. No project checkout
+# or game source is edited. Run with shared Cargo output on the same filesystem.
+set -euo pipefail
+if [[ $# != 3 ]]; then echo 'usage: run_packaged.sh DEV3_GIT_DIR SHARED_CARGO_TARGET STAGING_PARENT' >&2; exit 64; fi
+scripts=$(cd "$(dirname "$0")" && pwd)
+dev6=$(cd "$scripts/../.." && pwd)
+dev3=$(cd "$1" && pwd)
+export CARGO_TARGET_DIR=$(cd "$2" && pwd)
+parent=$(cd "$3" && pwd)
+stage=$(mktemp -d "$parent/wosy-canonical-release.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+mkdir -p "$stage"/{sources,bin,libexec}
+pin=$(git -C "$dev3" rev-parse '5caeb472^{commit}')
+git -C "$dev3" archive "$pin" | tar -x -C "$stage/sources"
+# Build commands and relinking execute within the caller's shared slot. The
+# standalone tests below never hold it. b3sum may be supplied via WOSY_B3SUM.
+slot=(); [[ -z ${WOSY_BUILD_SLOT:-} ]] || slot=("$WOSY_BUILD_SLOT")
+"${slot[@]}" bash -euc '
+  stage=$1; dev6=$2; scripts=$3
+  cd "$dev6"
+  cargo build --offline --locked --release -p wosy-cli --bin wosy-main-flow-owner
+  ln "$CARGO_TARGET_DIR/release/wosy-main-flow-owner" "$stage/libexec/wosy-main-flow-owner"
+  cd "$stage/sources"
+  unset WOSY_INSTALLED_MAIN_FLOW_OWNER_BLAKE3
+  cargo build --offline --locked -p wosy-cli --bin wosy
+  ln "$CARGO_TARGET_DIR/debug/wosy" "$stage/incumbent"
+  git apply --check "$scripts/dev3-installed-v2.patch"
+  git apply "$scripts/dev3-installed-v2.patch"
+  digest=$("${WOSY_B3SUM:-b3sum}" "$stage/libexec/wosy-main-flow-owner")
+  export WOSY_INSTALLED_MAIN_FLOW_OWNER_BLAKE3=${digest%% *}
+  [[ "$WOSY_INSTALLED_MAIN_FLOW_OWNER_BLAKE3" =~ ^[a-f0-9]{64}$ ]]
+  cargo build --offline --locked -p wosy-cli --bin wosy
+  ln "$CARGO_TARGET_DIR/debug/wosy" "$stage/bin/wosy"
+' bash "$stage" "$dev6" "$scripts"
+PYTHONDONTWRITEBYTECODE=1 python3 "$dev6/tests/installed_main_flow_check.py" "$stage/bin/wosy" "$stage/incumbent"
+printf 'Packaged MainFlow Check parity passed; Dev3 %s / Dev6 %s\n' "$pin" "$(git -C "$dev6" rev-parse HEAD)"
