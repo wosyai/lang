@@ -16079,6 +16079,12 @@ fn plan_closed_authored_roots(
             continue;
         }
         let symbolic_initialized = module < startup_count && !owner.may_enter_independently((module,item));
+        if allow_startup_scalars && closed_independent_boolean_root(body) {
+            // Keep the candidate in declaration order. Authenticated concrete
+            // startup may discharge it; otherwise traverse its full input domain.
+            callable_roots.push((module, item));
+            continue;
+        }
         if owns_independent_linked_read(project, body) {
             // Route planning certifies identity and shape only. Both output
             // policies still execute the same typed activation.
@@ -16371,6 +16377,13 @@ fn closed_exact_integer_self_history(calls: &ProjectCallSiteResults, body: &Func
                 || body.structure.checker_integer_call_locals.values().any(|local|local.call==site.ordinal))
             && body.structure.checker_direct_targets.get(&site.ordinal).is_some_and(|&(module,item)|
                 calls.function_body(module,item,None).is_some_and(|prepared|std::ptr::eq(prepared,body))))
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_independent_boolean_root(body: &FunctionCallSites) -> bool {
+    matches!(body.boundary.results.as_slice(), [output] if output.ty == ScalarType::Bool)
+        && body.call_occurrences.is_empty() && closed_startup_scalar_history(body)
+        && !body.structure.has_ordinary_contextual_places()
 }
 
 #[cfg(feature = "internal-checker")]
@@ -17884,7 +17897,14 @@ fn collect_unreached_authored_paths(
                 }
             }
         }
-        let result = if let Some(plan) = mixed_guard_plan(project, calls, (ordinal, item), body,
+        let result = if proof_free_ranks && closed_independent_boolean_root(body) {
+            // This declaration has no receiving call, but its return paths
+            // and obligations must still be traced from unrestricted arguments.
+            super::checker_flow::search_callable_history_frame(body, IntegerRequirementEntry::Arbitrary,
+                &work, None, false, super::checker_flow::HistoryFrameEffects::ClosedBooleanRoot, None,
+                |failure, steps| record((ordinal, item), failure, &[], steps))
+                .map(|(completion, _)| completion)
+        } else if let Some(plan) = mixed_guard_plan(project, calls, (ordinal, item), body,
             !independent_entry && expected == InitializationVisit::Completed)
         {
             super::checker_flow::search_mixed_float_guard_root(body, &plan, &work)

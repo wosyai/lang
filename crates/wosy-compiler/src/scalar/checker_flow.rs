@@ -369,7 +369,7 @@ impl CallableHistories<'_> {
 
 #[cfg(feature = "internal-checker")]
 #[derive(Clone, Copy)]
-pub(super) enum HistoryFrameEffects<'a> { None, Snapshot, LexicalContext, ClosedFloatRoot(&'a ClosedFloatPlan), MixedFloatGuards(&'a MixedGuardPlan) }
+pub(super) enum HistoryFrameEffects<'a> { None, ClosedBooleanRoot, Snapshot, LexicalContext, ClosedFloatRoot(&'a ClosedFloatPlan), MixedFloatGuards(&'a MixedGuardPlan) }
 
 #[cfg(feature = "internal-checker")]
 #[derive(Default)]
@@ -413,11 +413,12 @@ pub(super) struct ClosedFloatPlan {
 
 #[cfg(feature = "internal-checker")]
 #[derive(Clone, Copy)]
-struct TrackCallableHistory<'a>(&'a std::cell::RefCell<CallableHistories<'a>>, HistoryFrameEffects<'a>);
+struct TrackCallableHistory<'a, const ORDINARY_LOCALS: bool = false>(&'a std::cell::RefCell<CallableHistories<'a>>, HistoryFrameEffects<'a>);
 
 #[cfg(feature = "internal-checker")]
-impl<'a> ScopedAuthoredReturn<'a> for TrackCallableHistory<'a> {
+impl<'a, const ORDINARY_LOCALS: bool> ScopedAuthoredReturn<'a> for TrackCallableHistory<'a, ORDINARY_LOCALS> {
     const ENABLED: bool = false;
+    const ALLOW_ORDINARY_INTEGER_LOCALS: bool = ORDINARY_LOCALS;
     fn callable_history(self) -> Option<&'a std::cell::RefCell<CallableHistories<'a>>> { Some(self.0) }
     fn allows_snapshot_history(self) -> bool { matches!(self.1, HistoryFrameEffects::Snapshot) }
     fn discards_closed_float_output(self) -> bool { matches!(self.1, HistoryFrameEffects::ClosedFloatRoot(_)) }
@@ -4567,8 +4568,15 @@ pub(super) fn search_callable_history_frame(
         let returned = nested.as_deref_mut()?(caller, site, signature, argument, history)?;
         accept_callable_history_return(&histories, returned, expected)
     };
-    let result = collect_integer_requirement_failures_in_scope(calls, entry,
-        if allow_calls { Some(&mut call) } else { None }, allow_calls, false, &mut sink, TrackCallableHistory(&histories, frame_effects));
+    let result = if matches!(frame_effects, HistoryFrameEffects::ClosedBooleanRoot) {
+        if allow_calls || capture_unit || ordinary_tail_type(calls, true) != Some(&ScalarType::Bool) { return None; }
+        collect_integer_requirement_failures_in_scope(calls, entry, None, false, false,
+            &mut sink, TrackCallableHistory::<true>(&histories, frame_effects))
+    } else {
+        collect_integer_requirement_failures_in_scope(calls, entry,
+            if allow_calls { Some(&mut call) } else { None }, allow_calls, false,
+            &mut sink, TrackCallableHistory::<false>(&histories, frame_effects))
+    };
     if unsupported { return None; }
     if histories.borrow().stopped { return Some((CallableHistoryCompletion::LimitReached, Vec::new())); }
     let (active, _) = result?;
@@ -4640,7 +4648,7 @@ pub(super) fn test_first_complete_history_packet(
     let mut failures = collection.as_mut();
     let mut imports: &mut [Option<ImportedLocal<'_>>] = &mut [];
     let _ = walk_integer_block::<false, true, _>(calls, &mut roots, calls.structure.root, inputs, None,
-        None, &mut None, &mut failures, &mut imports, TrackCallableHistory(&tracker, HistoryFrameEffects::None));
+        None, &mut None, &mut failures, &mut imports, TrackCallableHistory::<false>(&tracker, HistoryFrameEffects::None));
     selected.then_some(())
 }
 
