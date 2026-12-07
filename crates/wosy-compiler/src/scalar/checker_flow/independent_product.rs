@@ -396,6 +396,19 @@ impl ProductComposition {
                     PartitionedProofGoal::EntryEquality(axis) => unequal_point(&domains, &output, values.get(axis)?)?,
                     PartitionedProofGoal::EntryAffineComparison {slot, transform, relation} => {
                         let wanted = transform_expression(values.get(slot)?, transform)?;
+                        let [declared] = provider.boundary.results.as_slice() else {return None;};
+                        let (lo,hi)=super::super::typecheck::integer_bounds(&declared.ty)?;
+                        match &wanted {
+                            IntegerPairPartitionOutput::Singleton(n) => {
+                                let n=n.singleton_value()?;
+                                if n < &lo || n > &hi {return None;}
+                            }
+                            IntegerPairPartitionOutput::InputAlias(axis) => {
+                                let (first,last)=domains.get(*axis)?.extremes()?;
+                                if first < &lo || last > &hi {return None;}
+                            }
+                            IntegerPairPartitionOutput::InputAffine(axis,t) => t.fits(domains.get(*axis)?,&lo,&hi)?,
+                        }
                         refuting_point(&domains, &output, relation, &wanted, work)?
                     }
                     PartitionedProofGoal::Literal(relation, bound) => {
