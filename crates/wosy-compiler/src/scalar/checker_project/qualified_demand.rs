@@ -916,10 +916,14 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                     supplied=plan.argument_images(&mapped,&signature.parameters,&mut self.qualified.work)
                         .ok_or(ProjectCheck::Unsupported)?;
                 }
-                shared_source |= correlated_arguments;
                 let actual=capture_imported_rectangle(
                     provider,provider_body,&owner.source,&result.ty,&supplied,repeated,runtime,&mut self.qualified.work,
                 )?;
+                // A product receipt keeps a distinct formal lane for each
+                // parameter, unlike the coincident unary cursor. For a
+                // repeated actual, refute only a reachable joint invocation.
+                correlated_arguments |= repeated && matches!(actual, ActualCallResult::Product(_));
+                shared_source |= correlated_arguments;
 
                 for claim in provider_cases.into_iter().flat_map(|(first,rest)|std::iter::once(first).chain(rest)) {
                     let Some(mut domain)=imported_proof_guard(&claim.guard,provider_body,&mut self.qualified.work)? else{continue;};
