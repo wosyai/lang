@@ -7827,7 +7827,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             ExactCallEffect::Scalar { binding: Some(_), ty: ScalarType::Bool, .. } =>
                                 Self::exact_boolean_narrow_body_has_supported_shape(completed.body)
                                     || closed_startup_bool_chain_frame(completed.body, completed.source),
-                            ExactCallEffect::Scalar { binding: Some(_), ty, .. } if is_integer_type(ty) =>
+                            ExactCallEffect::Scalar { binding: Some(_), ty, .. }
+                            | ExactCallEffect::TailInteger { ty, .. } if is_integer_type(ty) =>
                                 self.exact_integer_narrow_shape(completed.body, ty, collection.is_some()),
                             _ => false,
                         };
@@ -8606,6 +8607,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && ordered.startup_site.is_some()
                 && ((is_integer_type(expected) || (module_bool_initializer && *expected == ScalarType::Bool))
                     && closed_startup_scalar_history(body)
+                    || (is_integer_type(expected) && caller == &owner.source
+                        && closed_startup_integer_chain_frame(body, &owner.source))
                     || (is_integer_type(expected)
                         && closed_pure_integer_chain_frame(body, &owner.source))
                     || (module_bool_initializer && *expected == ScalarType::Bool && caller == &owner.source
@@ -16152,7 +16155,8 @@ fn plan_closed_authored_roots(
                     || closed_actual_unit_with_scalar_history_frame(body)
                     || closed_startup_bool_chain_frame(body, &source.source)
                     || (!owner.may_enter_independently((module, item))
-                        && closed_startup_scalar_history(body))
+                        && (closed_startup_scalar_history(body)
+                            || closed_startup_integer_chain_frame(body, &source.source)))
                     || observed_float_unit_graph(project, calls, (module,item)).is_some());
             if retain_for_actual_order {
                 // Retain exact Unit history roots in declared order even when
@@ -16449,7 +16453,20 @@ fn closed_startup_scalar_history(body: &FunctionCallSites) -> bool {
 /// resolved edge, concrete typed entry, visited path, and returned value.
 #[cfg(feature = "internal-checker")]
 fn closed_pure_integer_chain_frame(body: &FunctionCallSites, owner: &SourceIdentity) -> bool {
-    body.checker_pure_calling_frame() && body.contextual_formal().is_none()
+    body.checker_pure_calling_frame() && closed_integer_chain_arguments(body, owner, false)
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_startup_integer_chain_frame(body: &FunctionCallSites, owner: &SourceIdentity) -> bool {
+    body.checker_closed_calling_frame() && body.contextual_formal().is_none()
+        && body.structure.checker_ordinary_directive_calls.is_empty()
+        && witness_history_directives_mode(body, true, false)
+        && closed_integer_chain_arguments(body, owner, true)
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_integer_chain_arguments(body: &FunctionCallSites, owner: &SourceIdentity, same_source: bool) -> bool {
+    body.contextual_formal().is_none()
         && body.structure.module_storage_uses.is_empty() && body.callable_escapes.is_empty()
         && body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty))
         && matches!(body.boundary.results.as_slice(), [output] if is_integer_type(&output.ty))
@@ -16459,7 +16476,9 @@ fn closed_pure_integer_chain_frame(body: &FunctionCallSites, owner: &SourceIdent
                 && matches!(body.resolved_call_site(call.ordinal).map(|site| &site.target),
                     Some(ResolvedCallTarget::ModuleCallable {
                         source, concrete: ConcreteCallSelection::Declaration, ..
-                    }) if source.project == owner.project && source.package == owner.package))
+                    }) if if same_source { source == owner } else {
+                        source.project == owner.project && source.package == owner.package
+                    }))
 }
 
 /// This is a syntactic gate on a live typed edge, not a summary of
@@ -17213,7 +17232,9 @@ fn closed_local_startup_scalar_edge(
         // The exact cursor has already read the typed argument tuple and
         // selected this original same-source return edge. An ordinary pure
         // child may take a Bool atom alongside integer parameters.
-        return is_integer_type(ty) && pure_integer_parent() && pure_leaf();
+        return is_integer_type(ty)
+            && ((pure_integer_parent() && pure_leaf())
+                || (closed_startup_integer_chain_frame(parent, source) && closed_startup_scalar_history(child)));
     }
     let ExactCallEffect::Scalar { binding, ty, .. } = effect else { return false; };
     let reached_unit = plain_unit && closed_actual_unit_with_scalar_history_frame(parent);
