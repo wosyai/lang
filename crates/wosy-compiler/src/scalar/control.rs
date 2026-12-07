@@ -133,6 +133,7 @@ pub(crate) struct CallablePointFacts {
     pub(super) fixed_module_extent_arguments: HashSet<super::CfgPointId>,
     pub(super) ordinary_array_receivers: HashMap<super::ReferenceBindingId, OccurrenceOrdinal>,
     pub(super) fallible_aliases: HashMap<super::ReferenceBindingId, super::ReferenceBindingId>,
+    pub(super) fallible_projected_aliases: HashSet<super::ReferenceBindingId>,
     pub(super) fallible_alias_accesses: Vec<(OccurrenceOrdinal, super::ReferenceBindingId)>,
     pub(super) guarded_indexed_stores: HashSet<super::CfgPointId>,
     pub(super) guarded_scalar_field_stores: HashSet<super::CfgPointId>,

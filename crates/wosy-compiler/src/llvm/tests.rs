@@ -10061,6 +10061,63 @@ if (observed() != 258) { core.system_panic(); };
 }
 
 #[test]
+fn guarded_nested_scalar_write_does_not_invalidate_a_disjoint_field_loan() {
+    let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    let prefix = r#"%%start
+struct Point { i32 x; i32 y; }
+struct Record { Point point; i32 other; }
+i32() observed = fn {
+    Record held =? { .point = { .x = 9; .y = 15; }; .other = 32; };
+"#;
+    let suffix = r#"
+};
+if (observed() != 64) { core.system_panic(); };
+%%end"#;
+    let accepted = "if (&held == null) { 7 } else { *i32 sibling = &held.point.y; held.point.x = 17; *sibling + held.point.x + held.other }";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let derive = |body: &str| {
+            let parsed = parse_source(source.clone(), format!("{prefix}{body}{suffix}"), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            crate::derive_scalar_program_with_layout(&parsed.result, layout)
+        };
+        let unit = derive(accepted);
+        assert!(unit.diagnostics.is_empty(), "{:?}", unit.diagnostics);
+        let project = validate_scalar_project(ScalarProject::new(
+            vec![ScalarModule::from_program(unit.program.clone(), Vec::new())],
+            vec![source.clone()],
+        ));
+        assert!(project.diagnostics.is_empty(), "{:?}", project.diagnostics);
+        for (project_route, ir) in [
+            (false, emit_scalar_llvm(&unit).unwrap().to_text()),
+            (true, emit_scalar_project_llvm(&project).unwrap().to_text()),
+        ] {
+            let symbol = self_tail_test_symbol(&source, project_route, "observed");
+            let body = self_tail_test_body(&ir, "i32", &symbol);
+            assert_eq!(body.matches("call ptr @__wosy_core_alloc(").count(), 1, "{body}");
+            assert_eq!(body.matches("call void @__wosy_core_free(").count(), 1, "{body}");
+            assert!(body.contains("store i32 17"), "{body}");
+            assert!(!body.contains("deref_is_null"), "{body}");
+            if let Some(output_dir) = std::env::var_os("WOSY_GUARDED_NESTED_IR_DIR") {
+                let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let path = format!("{target}-{}-struct.ll", if project_route { "project" } else { "standalone" });
+                std::fs::write(std::path::PathBuf::from(output_dir).join(path), &ir).unwrap();
+            }
+        }
+        for (rejected, expected) in [
+            ("held.point.x = 17; if (&held == null) { 7 } else { held.point.x }",
+                "fallible allocation is not known to be available"),
+            ("if (&held == null) { 7 } else { *i32 same = &held.point.x; held.point.x = 17; *same }",
+                "read or move of unavailable place"),
+            ("if (&held == null) { 7 } else { Record moved = held; held.point.x = 17; moved.point.x }",
+                "fallible allocation is not known to be available"),
+        ] {
+            let invalid = derive(rejected);
+            assert!(invalid.diagnostics.iter().any(|d| d.message == expected), "{rejected}: {:?}", invalid.diagnostics);
+        }
+    }
+}
+
+#[test]
 fn guarded_fallible_struct_reads_named_fields_once_before_allocation() {
     let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
     let text = r#"%%start

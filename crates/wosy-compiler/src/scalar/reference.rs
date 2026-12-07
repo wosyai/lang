@@ -1211,6 +1211,37 @@ impl<'a> ReferenceFlowBuilder<'a> {
         Ok(BTreeSet::from([self.intern(fact)]))
     }
 
+    // Verify each nominal lane of an inline record path, from the scalar
+    // leaf back to the exact fallible owner. No dereference or index is a
+    // field receipt and no child owner is inspected or transferred here.
+    fn exact_guarded_field(
+        &self,
+        mut place: &ScalarPlace,
+        mut occurrence: OccurrenceOrdinal,
+        owner: &ReferenceBindingId,
+        site: &super::control::GuardedAllocationBinding,
+        leaf: &ScalarType,
+    ) -> bool {
+        if !matches!(place, ScalarPlace::Field { .. }) || !aggregate::ordinary_value(leaf) {
+            return false;
+        }
+        let types = &self.call_sites.structure.checked_types.places;
+        if types.get(&occurrence) != Some(leaf) { return false; }
+        while let ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. } = place {
+            let base_ordinal = self.place_ordinal(OccurrenceParent::Place(occurrence), OccurrenceEdge::PlaceBase);
+            if !matches!(types.get(&base_ordinal), Some(ScalarType::Struct(id)) if *id == field.structure)
+                || !self.structs.iter().find(|structure| structure.id == field.structure)
+                    .and_then(|structure| structure.fields.get(field.index))
+                    .is_some_and(|member| member.id == *field && types.get(&occurrence) == Some(&member.ty))
+            { return false; }
+            place = base;
+            occurrence = base_ordinal;
+        }
+        matches!(place, ScalarPlace::Name { .. }) && types.get(&occurrence) == Some(&site.ty)
+            && matches!(&self.call_sites.named_place_roots, NamedPlaceRootFacts::Prepared(roots)
+                if matches!(roots.get(&occurrence), Some(NamedPlaceRootIdentity::Lexical(root)) if root == owner))
+    }
+
     fn prepared_fallible_alias(
         &self,
         binding: &crate::ScalarBinding,
@@ -1247,13 +1278,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             ScalarPlace::Index { .. } if aggregate::ordinary_value(inner)
                 && self.exact_guarded_index(place, occurrence, owner, site) == Some(inner.as_ref()) =>
                 Some(owner.clone()),
-            ScalarPlace::Field { .. } if aggregate::ordinary_value(inner)
-                && self.call_sites.structure.checked_types.places.get(&root.ordinal) == Some(&site.ty)
-                && self.call_sites.structure.checked_types.places.get(&occurrence) == Some(inner.as_ref())
-                && matches!(self.proof_place(place, occurrence).as_ref(),
-                    ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. }
-                        if matches!(base.as_ref(), ScalarPlace::Name { .. })
-                            && matches!(&site.ty, ScalarType::Struct(id) if id == &field.structure)) =>
+            ScalarPlace::Field { .. } if self.exact_guarded_field(place, occurrence, owner, site, inner) =>
                 Some(owner.clone()),
             _ => None,
         }
@@ -1379,7 +1404,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 let alias = self.expression_ordinal(parent, address_edge);
                 if let Some(PlainNameIdentity::Lexical(alias)) = self.prepared_name_identity(alias, *span)? {
                     if let Some(owner) = self.proof_points.fallible_aliases.get(alias) {
-                        if fallible_bindings.get(owner).is_some_and(|site| !site.has_indexed_extent()) {
+                        if !self.proof_points.fallible_projected_aliases.contains(alias)
+                            && fallible_bindings.get(owner).is_some_and(|site| !site.has_indexed_extent())
+                        {
                             return Ok(Some((owner.clone(), present_on_then)));
                         }
                     }
@@ -7266,6 +7293,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
             });
         }
         if let Some(owner) = alias_owner {
+            if matches!(primary, ScalarExpression::CheckedAddress { place, .. }
+                if !matches!(place, ScalarPlace::Name { .. }))
+            {
+                self.proof_points.fallible_projected_aliases.insert(id.clone());
+            }
             self.proof_points.fallible_aliases.insert(id.clone(), owner);
         }
         if let Some(owner) = widened_receiver_source {
@@ -8311,6 +8343,13 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     {
                         self.proof_points.guarded_indexed_stores.insert(install);
                     }
+                    if *actual == rhs_point && self.proof_points.fallible_allocation_bindings.as_ref()
+                        .and_then(|sites| sites.get(&target.binding))
+                        .is_some_and(|site| self.exact_guarded_field(
+                            &target.place, slot.destination, &target.binding, site, &output_types[position]))
+                    {
+                        self.proof_points.guarded_scalar_field_stores.insert(install);
+                    }
                     if let (ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. },
                         [ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(projection))]) =
                         (&target.place, target.projections.as_slice())
@@ -8327,14 +8366,6 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                     self.aggregate_facts.receipt_scalar_field_writes.insert(
                                         install, (evaluation.expression, slot.destination),
                                     );
-                                    // This exact field write already uses the ordinary emitter.
-                                    // Authorize the guarded backing only on a proven-present edge.
-                                    if self.proof_points.fallible_allocation_bindings.as_ref()
-                                        .and_then(|sites| sites.get(&target.binding))
-                                        .is_some_and(|site| matches!(&site.ty, ScalarType::Struct(id) if *id == field.structure))
-                                    {
-                                        self.proof_points.guarded_scalar_field_stores.insert(install);
-                                    }
                                 }
                             }
                         }
