@@ -1205,8 +1205,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
             },
             _ => return Err(self.missing_context(span, ReferenceAnalysisErrorReason::MissingResolvedBinding)),
         };
-        let branch = self.point(CfgPointKind::Branch { condition: scrutinee.clone() },
-            span, scope, BTreeSet::new());
+        let branch = self.point(CfgPointKind::MatchDispatch {
+            scrutinee: scrutinee_point, borrowed: borrowed.is_some(),
+        }, span, scope, BTreeSet::new());
         let incoming_origins = self.origins.clone();
         let incoming_checked = self.checked.clone();
         let mut ends = Vec::with_capacity(arms.len());
@@ -4687,7 +4688,8 @@ fn transfer_reference_facts(
             CfgPointKind::MoveThrough { pointer_point, .. }
             | CfgPointKind::DeferredMoveThrough { pointer_point, .. } => std::slice::from_ref(pointer_point),
             CfgPointKind::Assign { rhs_point, .. } => std::slice::from_ref(rhs_point),
-            CfgPointKind::BorrowEnumPayload { scrutinee, .. } => std::slice::from_ref(scrutinee),
+            CfgPointKind::BorrowEnumPayload { scrutinee, .. } |
+            CfgPointKind::MatchDispatch { scrutinee, .. } => std::slice::from_ref(scrutinee),
             CfgPointKind::MatchOutput(points) => points,
             CfgPointKind::ReturnOutput { value_point, .. } => std::slice::from_ref(value_point),
             CfgPointKind::ConditionalOutput {
@@ -4914,6 +4916,7 @@ fn transfer_reference_facts(
                         let parent = match &origin {
                             ReferenceOrigin::Fresh { loan, .. } | ReferenceOrigin::ModuleStorage { loan }
                                 | ReferenceOrigin::BorrowedFrom { loan, .. } => loan,
+                            ReferenceOrigin::Null { .. } => continue,
                             _ => {
                                 errors.push(ReferenceAnalysisError::MissingContext {
                                     source_span: span.clone(),
@@ -5759,6 +5762,14 @@ fn transfer_reference_facts(
                 CfgPointKind::AssignThrough { .. } => state.value = checked_value,
                 _ => {}
             }
+            // The standard checked-address contract traps before dispatch.
+            // No arm runs for a definitely-null checked scrutinee.
+            let match_traps_before_dispatch = match &point.kind {
+                CfgPointKind::MatchDispatch { scrutinee, borrowed: true } =>
+                    state.point_values.get(*scrutinee).is_some_and(|origins| !origins.is_empty()
+                        && origins.iter().all(|origin| matches!(cfg.facts[origin.0], ReferenceOrigin::Null { .. }))),
+                _ => false,
+            };
             state
                 .point_values
                 .record(id, &point.possible_origins, &last_use);
@@ -5879,6 +5890,7 @@ fn transfer_reference_facts(
                     }
                 }
             };
+            if match_traps_before_dispatch { continue; }
             let mut state = Some(state);
             let mut successors = point.successors.iter().peekable();
             while let Some(successor) = successors.next() {

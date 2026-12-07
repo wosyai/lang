@@ -3040,11 +3040,11 @@ fn emit_match_value<'ctx, 'module>(
             let field = memory::byte_layout_field_pointer(context, state,
                 place.ok_or("match payload needs an addressable enum")?, *offset, "match.field")?;
             let slot = if borrowed {
-                let slot = entry_storage_alloca(context, state, ty, name)?;
+                let slot = entry_storage_alloca(context, state, ty, name).map_err(|err| format!("match payload {name}: {err}"))?;
                 state.builder.build_store(slot, field).map_err(builder_error)?;
                 slot
             } else {
-                let slot = entry_storage_alloca(context, state, ty, name)?;
+                let slot = entry_storage_alloca(context, state, ty, name).map_err(|err| format!("match payload {name}: {err}"))?;
                 let value = memory::load_place_value(context, state, field, ty)?;
                 store_value(context, state, slot, ty, value)?;
                 if matches!(ty, ScalarType::RuntimeArray { .. }) {
@@ -3056,7 +3056,7 @@ fn emit_match_value<'ctx, 'module>(
             };
             state.storage.insert(name.clone(), (slot, ty.clone()));
         }
-        let value = emit(state, &arm.body)?;
+        let value = emit(state, &arm.body).map_err(|err| format!("match arm {}: {err}", arm.variant))?;
         if !borrowed {
             ownership::release_scope_inline_array_owners(context, state, &arm.body, &storage)?;
             ownership::release_scope_runtime_array_owners(context, state, &outer_owners)?;

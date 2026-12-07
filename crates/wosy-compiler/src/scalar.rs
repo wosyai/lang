@@ -518,6 +518,7 @@ pub enum CfgPointKind {
     CaptureAssignmentPrevious {
         writes: Vec<CfgPointId>,
     },
+    MatchDispatch { scrutinee: CfgPointId, borrowed: bool },
     MatchOutput(Vec<CfgPointId>),
     BorrowEnumPayload {
         scrutinee: CfgPointId,

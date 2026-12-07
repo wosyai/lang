@@ -73,7 +73,8 @@ pub(super) fn basic_type<'ctx>(
         ScalarType::Struct(_) | ScalarType::Array { .. } => {
             Ok(context.ptr_type(AddressSpace::default()).into())
         }
-        _ => Err("unit is only valid as a function result".into()),
+        ScalarType::Unit => Err("unit is only valid as a function result".into()),
+        _ => Err(format!("type {ty:?} has no LLVM value representation")),
     }
 }
 
