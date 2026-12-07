@@ -2952,6 +2952,7 @@ fn typecheck_scalar_project_with_occurrences(
                         module,
                         &modules,
                         &mut diagnostics,
+                        &inference,
                         &overloads,
                     );
                     expect_module_type(

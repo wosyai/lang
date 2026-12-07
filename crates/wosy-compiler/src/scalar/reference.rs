@@ -1272,6 +1272,58 @@ impl<'a> ReferenceFlowBuilder<'a> {
         })
     }
 
+    fn ordinary_previous_assignment(
+        &mut self,
+        assignment: &ScalarAssignment,
+        scope: ReferenceScopeId,
+        parent: OccurrenceParent,
+    ) -> Result<ReferenceValue, ReferenceAnalysisError> {
+        let unsupported = || self.missing_context(assignment.span,
+            ReferenceAnalysisErrorReason::AssignmentValueOwnershipNotImplemented);
+        let scalar = |ty: &ScalarType| aggregate::ordinary_value(ty)
+            || matches!(ty, ScalarType::Enum(id) if self.enums.iter().find(|shape| &shape.id == id)
+                .is_some_and(|shape| shape.variants.iter().all(|variant|
+                    variant.payload.iter().all(aggregate::ordinary_value))));
+        let targets = assignment.targets.iter().map(|target| {
+            let ScalarPlace::Name { name, .. } = &target.place else { return Err(unsupported()); };
+            let id = self.names.get(name).cloned().ok_or_else(unsupported)?;
+            let ty = self.binding_types.get(&id).ok_or_else(unsupported)?;
+            if !scalar(ty) && !matches!(ty, ScalarType::Struct(type_id)
+                if self.structs.iter().find(|shape| &shape.id == type_id)
+                    .is_some_and(|shape| shape.fields.iter().all(|field| scalar(&field.ty))))
+            {
+                return Err(unsupported());
+            }
+            Ok((self.reference_place(&target.place, id, None), target.target_span))
+        }).collect::<Result<Vec<_>, _>>()?;
+        let mut replacements = Vec::with_capacity(assignment.targets.len());
+        for (position, rhs) in assignment.rhs().evaluations() {
+            let ordinal = self.expression_ordinal(parent, OccurrenceEdge::AssignmentExpressionRhs(position));
+            self.expression(rhs, scope, ordinal)?;
+            replacements.push(self.cursor.expect("evaluated assignment RHS"));
+            self.move_value(rhs, scope, ordinal)?;
+        }
+        for position in assignment.rhs().projected_outputs() {
+            let projection = self.project_call_output(replacements[0], position);
+            replacements.push(projection);
+        }
+        if targets.len() > replacements.len() {
+            return Err(unsupported());
+        }
+        for (target, span) in &targets {
+            self.point(CfgPointKind::Read { binding: target.binding.clone() }, *span, scope, BTreeSet::new());
+        }
+        for ((target, span), rhs_point) in targets.into_iter().zip(replacements) {
+            self.point(CfgPointKind::Assign {
+                target,
+                rhs_point,
+                previous_origins: BTreeSet::new(),
+                previous_loans: Vec::new(),
+            }, span, scope, BTreeSet::new());
+        }
+        Ok(ReferenceValue::Other)
+    }
+
     fn evaluate_expression(
         &mut self,
         expression: &ScalarExpression,
@@ -1295,38 +1347,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
                 Ok(ReferenceValue::Other)
             }
-            ScalarExpression::Assignment(assignment) => {
-                let unsupported = || self.missing_context(span,
-                    ReferenceAnalysisErrorReason::AssignmentValueOwnershipNotImplemented);
-                let ([target], [rhs]) = (assignment.targets.as_slice(), assignment.values.as_slice()) else {
-                    return Err(unsupported());
-                };
-                let ScalarPlace::Name { name, .. } = &target.place else {
-                    return Err(unsupported());
-                };
-                let id = self.names.get(name).cloned().ok_or_else(unsupported)?;
-                let ty = self.binding_types.get(&id).ok_or_else(unsupported)?;
-                let scalar = |ty: &ScalarType| aggregate::ordinary_value(ty) || matches!(ty, ScalarType::Enum(_));
-                if !scalar(ty) && !matches!(ty, ScalarType::Struct(type_id)
-                    if self.structs.iter().find(|shape| &shape.id == type_id)
-                        .is_some_and(|shape| shape.fields.iter().all(|field| scalar(&field.ty))))
-                {
-                    return Err(unsupported());
-                }
-                let rhs_ordinal = self.expression_ordinal(parent, OccurrenceEdge::AssignmentExpressionRhs(0));
-                self.expression(rhs, scope, rhs_ordinal)?;
-                let rhs_point = self.cursor.expect("assignment expression RHS");
-                self.move_value(rhs, scope, rhs_ordinal)?;
-                self.point(CfgPointKind::Read { binding: id.clone() }, target.span, scope, BTreeSet::new());
-                let target = self.reference_place(&target.place, id, None);
-                self.point(CfgPointKind::Assign {
-                    target,
-                    rhs_point,
-                    previous_origins: BTreeSet::new(),
-                    previous_loans: Vec::new(),
-                }, span, scope, BTreeSet::new());
-                Ok(ReferenceValue::Other)
-            }
+            ScalarExpression::Assignment(assignment) =>
+                self.ordinary_previous_assignment(assignment, scope, parent),
             ScalarExpression::If {
                 condition,
                 then_branch,

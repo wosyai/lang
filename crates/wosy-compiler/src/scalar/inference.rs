@@ -79,6 +79,7 @@ impl ScalarAssignmentTyping {
 // update fields in place. Keys are compared only and never dereferenced or published.
 pub(super) struct PreparationOccurrenceTyping {
     module_assignments: HashMap<*const ScalarAssignment, Vec<ScalarType>>,
+    assignment_results: HashMap<*const ScalarAssignment, ScalarOutputSequence>,
     calls: HashMap<*const ScalarExpression, CheckedCallSignature>,
     tail_conditional_outputs: HashMap<*const ScalarExpression, Vec<ScalarType>>,
     expressions: HashMap<*const ScalarExpression, CheckedExpressionType>,
@@ -447,6 +448,15 @@ impl<'a> ScalarInferenceBuilder<'a> {
     pub(super) fn set_validation_root(&mut self, item: &ScalarItem) {
         self.in_module_initialization =
             matches!(item, ScalarItem::Binding(_) | ScalarItem::Executable(_));
+    }
+
+    pub(super) fn record_assignment_result(&mut self, assignment: &ScalarAssignment, result: ScalarOutputSequence) {
+        self.occurrences.assignment_results.insert(std::ptr::from_ref(assignment), result);
+    }
+
+    pub(super) fn assignment_result(&self, expression: &ScalarExpression) -> Option<&ScalarOutputSequence> {
+        let ScalarExpression::Assignment(assignment) = expression else { return None; };
+        self.occurrences.assignment_results.get(&std::ptr::from_ref(assignment.as_ref()))
     }
 
     pub(super) fn record_assignment_outputs(

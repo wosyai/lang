@@ -428,10 +428,11 @@ pub(super) fn validate_output_receivers_in_module(
     module: &ScalarModuleTyping<'_>,
     modules: &[ScalarModuleTyping<'_>],
     diagnostics: &mut Vec<super::Diagnostic>,
+    inference: &ScalarInferenceBuilder,
     overloads: &ScalarTypingView<'_>,
 ) {
     let Some(outputs) =
-        call_output_sequence_in_module(expression, scope, module, modules, overloads)
+        inference.assignment_result(expression).cloned().or_else(|| call_output_sequence_in_module(expression, scope, module, modules, overloads))
     else {
         return;
     };
@@ -439,7 +440,11 @@ pub(super) fn validate_output_receivers_in_module(
         diagnostics.push(module_diagnostic(
             module,
             "B0004",
-            "call has fewer outputs than receivers",
+            if matches!(expression, ScalarExpression::Assignment(_)) {
+                "assignment has fewer previous values than receivers"
+            } else {
+                "call has fewer outputs than receivers"
+            },
             binding_span,
         ));
     }
@@ -455,16 +460,21 @@ fn validate_output_receivers(
     scope: &BTreeMap<String, ScalarType>,
     program: &ScalarProgramTyping<'_>,
     diagnostics: &mut Vec<super::Diagnostic>,
+    inference: &ScalarInferenceBuilder,
     overloads: &ScalarTypingView<'_>,
 ) {
-    let Some(outputs) = call_output_sequence(expression, scope, program, overloads) else {
+    let Some(outputs) = inference.assignment_result(expression).cloned().or_else(|| call_output_sequence(expression, scope, program, overloads)) else {
         return;
     };
     if receivers.len() > outputs.outputs.len() {
         diagnostics.push(diagnostic(
             program,
             "B0004",
-            "call has fewer outputs than receivers",
+            if matches!(expression, ScalarExpression::Assignment(_)) {
+                "assignment has fewer previous values than receivers"
+            } else {
+                "call has fewer outputs than receivers"
+            },
             binding_span,
         ));
     }
@@ -530,6 +540,7 @@ impl<'a> BlockLexicalScope<'a> {
                     unsafe_context,
                     overloads,
                     inference,
+                    false,
                 )
             }
             (
@@ -546,6 +557,7 @@ impl<'a> BlockLexicalScope<'a> {
                 unsafe_context,
                 overloads,
                 inference,
+                false,
             ),
             (ScalarBlockItem::LocalBinding(_), _) => typing.block_item_type(
                 item,
@@ -1270,6 +1282,7 @@ pub(super) fn block_item_type_in_module(
                 module,
                 modules,
                 diagnostics,
+                inference,
                 overloads,
             );
             expect_module_type(
@@ -1328,6 +1341,7 @@ pub(super) fn block_item_type_in_module(
             unsafe_context,
             overloads,
             inference,
+            false,
         ),
     }
 }
@@ -1343,6 +1357,7 @@ fn assignment_type_in_module(
     unsafe_context: bool,
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
+    capture_result: bool,
 ) -> ScalarType {
     let expected = assignment
         .targets
@@ -1359,6 +1374,18 @@ fn assignment_type_in_module(
             )
         })
         .collect::<Vec<_>>();
+    let previous = capture_result.then(|| {
+        let mut outputs = Vec::with_capacity(expected.len());
+        for (target, old) in assignment.targets.iter().zip(&expected) {
+            if let Some(ty) = old {
+                outputs.push(ScalarOutput { ty: ty.clone(), span: target.target_span });
+            } else {
+                diagnostics.push(module_diagnostic(module, "B0001",
+                    "assignment result requires existing destination storage", target.target_span));
+            }
+        }
+        ScalarOutputSequence { outputs, span: assignment.span }
+    });
     validate_assignment_target_distinctness_in_module(assignment, module, diagnostics);
     let outputs = assignment
         .values
@@ -1378,7 +1405,7 @@ fn assignment_type_in_module(
                 overloads,
                 inference,
             );
-            match call_output_sequence_in_module(value, scope, module, modules, overloads) {
+            match inference.assignment_result(value).cloned().or_else(|| call_output_sequence_in_module(value, scope, module, modules, overloads)) {
                 Some(outputs) => Some(outputs.outputs),
                 None if matches!(value, ScalarExpression::Call { .. })
                     && is_error_type(&actual) =>
@@ -1444,7 +1471,14 @@ fn assignment_type_in_module(
             }
         }
     }
-    ScalarType::Unit
+    match previous {
+        Some(previous) => {
+            let first = previous.outputs.first().map(|out| out.ty.clone()).unwrap_or(ScalarType::Error);
+            inference.record_assignment_result(assignment, previous);
+            first
+        }
+        None => ScalarType::Unit,
+    }
 }
 
 fn assignment_target_type_in_module(
@@ -3582,14 +3616,9 @@ fn check_expression_type_in_module(
             ScalarType::Enum(declaration.id.clone())
         }
         ScalarExpression::Assignment(assignment) => {
-            let previous = assignment.targets.first().and_then(|target| match &target.place {
-                ScalarPlace::Name { name, .. } => scope.get(name).cloned(),
-                _ => None,
-            });
             let mut effects_scope = scope.clone();
             assignment_type_in_module(assignment, &mut effects_scope, visible_names, folded_names,
-                module, modules, diagnostics, unsafe_context, overloads, inference);
-            previous.unwrap_or(ScalarType::Error)
+                module, modules, diagnostics, unsafe_context, overloads, inference, true)
         }
         ScalarExpression::ValueField { receiver, name, name_span, span } => {
             if !matches!(receiver.as_ref(), ScalarExpression::Call { .. }) {
@@ -7344,6 +7373,7 @@ pub(super) fn validate(
                     &declarations,
                     program,
                     &mut diagnostics,
+                    inference,
                     overloads,
                 );
                 expect_type(
@@ -8045,6 +8075,7 @@ fn block_item_type(
                 scope,
                 program,
                 diagnostics,
+                inference,
                 overloads,
             );
             expect_type(
@@ -8100,6 +8131,7 @@ fn block_item_type(
             unsafe_context,
             overloads,
             inference,
+            false,
         ),
     }
 }
@@ -8114,6 +8146,7 @@ fn assignment_type(
     unsafe_context: bool,
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
+    capture_result: bool,
 ) -> ScalarType {
     let expected = assignment
         .targets
@@ -8122,6 +8155,18 @@ fn assignment_type(
             assignment_target_type(target, scope, program, diagnostics, overloads, inference)
         })
         .collect::<Vec<_>>();
+    let previous = capture_result.then(|| {
+        let mut outputs = Vec::with_capacity(expected.len());
+        for (target, old) in assignment.targets.iter().zip(&expected) {
+            if let Some(ty) = old {
+                outputs.push(ScalarOutput { ty: ty.clone(), span: target.target_span });
+            } else {
+                diagnostics.push(diagnostic(program, "B0001",
+                    "assignment result requires existing destination storage", target.target_span));
+            }
+        }
+        ScalarOutputSequence { outputs, span: assignment.span }
+    });
     validate_assignment_target_distinctness(assignment, program, diagnostics);
     let outputs = assignment
         .values
@@ -8153,7 +8198,7 @@ fn assignment_type(
                     inference,
                 ),
             };
-            match call_output_sequence(value, scope, program, overloads) {
+            match inference.assignment_result(value).cloned().or_else(|| call_output_sequence(value, scope, program, overloads)) {
                 Some(outputs) => Some(outputs.outputs),
                 None if matches!(value, ScalarExpression::Call { .. })
                     && is_error_type(&actual) =>
@@ -8219,7 +8264,14 @@ fn assignment_type(
             }
         }
     }
-    ScalarType::Unit
+    match previous {
+        Some(previous) => {
+            let first = previous.outputs.first().map(|out| out.ty.clone()).unwrap_or(ScalarType::Error);
+            inference.record_assignment_result(assignment, previous);
+            first
+        }
+        None => ScalarType::Unit,
+    }
 }
 
 fn assignment_target_type(
@@ -8365,14 +8417,9 @@ fn check_expression_type(
             ScalarType::Enum(declaration.id.clone())
         }
         ScalarExpression::Assignment(assignment) => {
-            let previous = assignment.targets.first().and_then(|target| match &target.place {
-                ScalarPlace::Name { name, .. } => scope.get(name).cloned(),
-                _ => None,
-            });
             let mut effects_scope = scope.clone();
             assignment_type(assignment, &mut effects_scope, visible_names, folded_names,
-                program, diagnostics, unsafe_context, overloads, inference);
-            previous.unwrap_or(ScalarType::Error)
+                program, diagnostics, unsafe_context, overloads, inference, true)
         }
         ScalarExpression::ValueField { receiver, name, name_span, span } => {
             if !matches!(receiver.as_ref(), ScalarExpression::Call { .. }) {
