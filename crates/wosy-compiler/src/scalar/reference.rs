@@ -10360,9 +10360,26 @@ fn conflicting_loan<'a>(
                 && reference_places_overlap(&available_place_for_check(&loan.origin_place), place)
         }
         LoanAccess::WriteThrough(selected, projected) => {
-            !projected.is_some_and(|projected| projected.excludes(origin, loan))
-                && loan_borrows_place(loan, place, None)
-                && !loan_has_ancestor(&selected.loan, loan)
+            if projected.is_some_and(|projected| projected.excludes(origin, loan)) {
+                return None;
+            }
+            // A sibling still freezes its own path, but not a common ancestor
+            // through which the selected loan also has authority. Check each
+            // level separately: attributing a common ancestor's whole record
+            // to the sibling would reject writes to provably disjoint fields.
+            let mut current = Some(loan);
+            let mut conflict = false;
+            while let Some(part) = current {
+                if part == &selected.loan || loan_has_ancestor(&selected.loan, part) {
+                    break;
+                }
+                if reference_places_overlap(&available_place_for_check(&part.origin_place), place) {
+                    conflict = true;
+                    break;
+                }
+                current = part.parent.as_deref();
+            }
+            conflict
         }
         LoanAccess::Borrow(new) => {
             (new.mode == ScalarReferenceMutability::Mutable
