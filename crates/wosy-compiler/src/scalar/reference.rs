@@ -2978,8 +2978,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         }
                     }
                 }
-                if self.joined_local_reborrow && let Some(arguments) = paired_read_effect {
-                    self.proof_points.shared_scalar_read_calls.extend(arguments.map(|argument| (id, argument)));
+                if self.joined_local_reborrow {
+                    if let Some(arguments) = paired_read_effect {
+                        self.proof_points.shared_scalar_read_calls.extend(arguments.map(|argument| (id, argument)));
+                    }
                 }
                 if checked_call_output {
                     self.proof_points.resolved_checked_call_outputs.push(id);
@@ -12220,11 +12222,11 @@ fn joined_root_reborrow_binding<'a>(
                     continue;
                 }
                 if !writable && matches!(&deref.kind, CfgPointKind::Read { .. })
-                    && let [call] = deref.successors.as_slice()
-                    && read_calls.binary_search(&(*call, rest.id)).is_ok()
-                    && read_calls.binary_search(&(*call, deref.id)).is_ok()
-                    && matches!(&points.get(call.0)?.kind, CfgPointKind::Call { output: 0, argument_points, .. }
-                        if argument_points.as_slice() == [rest.id, deref.id])
+                    && matches!(deref.successors.as_slice(), [call]
+                        if read_calls.binary_search(&(*call, rest.id)).is_ok()
+                            && read_calls.binary_search(&(*call, deref.id)).is_ok()
+                            && matches!(&points.get(call.0)?.kind, CfgPointKind::Call { output: 0, argument_points, .. }
+                                if argument_points.as_slice() == [rest.id, deref.id]))
                 {
                     continue;
                 }
