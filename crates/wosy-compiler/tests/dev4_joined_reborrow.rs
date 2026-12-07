@@ -2336,6 +2336,15 @@ if (inspect(true) != 7 || inspect(false) != 10) { core.system_panic(); };
         "    first = 3;\n    u8 value = *echoed;");
     assert_ne!(live, valid);
     check(&live, Expected::LiveConflict);
+
+    let aliases = valid.replace("    !enabled,\n    if (enabled) { view } else { view }",
+        "    *u8 outer = view;\n    !enabled,\n    if (enabled) { *u8 path = outer; path } else { *u8 path = outer; *u8 copy = path; copy }");
+    assert_ne!(aliases, valid);
+    check_case(&aliases, Expected::Valid, Some("WOSY_JOINED_ALIAS_PROJECTED_IR_DIR"));
+    let live_alias = aliases.replace("    u8 value = *echoed;\n    first = 3;",
+        "    first = 3;\n    u8 value = *echoed;");
+    assert_ne!(live_alias, aliases);
+    check(&live_alias, Expected::LiveConflict);
 }
 
 #[test]

@@ -16562,6 +16562,45 @@ fn exact_ranked_scalar_reader_edge(
 // Prove one checked output refers to the same formal along every reached
 // arm. A branch condition is an independent typed computation, not a new
 // loan, and each arm is checked against its exact lowered occurrence.
+fn exact_shared_formal_alias_prefix(
+    block: &ScalarBlock,
+    ordinal: BlockOrdinal,
+    prefix: &[ScalarBlockItem],
+    structure: &OccurrenceStructure,
+    parameter: &ParameterSlot,
+    formal_name: &impl Fn(OccurrenceOrdinal, ByteSpan) -> bool,
+    lexical_name: &impl Fn(OccurrenceOrdinal, ByteSpan, ByteSpan) -> bool,
+    aliases: &mut Vec<(ByteSpan, ByteSpan)>,
+) -> Option<()> {
+    if block.unsafe_context || structure.blocks.get(ordinal.0)?.span != block.span
+        || !shared_scalar_formal_type(&parameter.ty)
+    {
+        return None;
+    }
+    for (item, row) in prefix.iter().enumerate() {
+        let ScalarBlockItem::LocalBinding(binding) = row else { return None };
+        let [receiver] = binding.receivers.as_slice() else { return None };
+        if binding.is_allocation || binding.fallible_assignment.is_some()
+            || binding.output_origin != ScalarBindingOutputOrigin::SingleExpression
+            || receiver.ty != parameter.ty
+            || !matches!(binding.value, ScalarExpression::Name { .. })
+        {
+            return None;
+        }
+        let OccurrenceNode::Expression(init) = *structure.edges.get(&(
+            OccurrenceParent::Block(ordinal), OccurrenceEdge::BindingRoot { item, output: 0 },
+        ))? else { return None };
+        if structure.checked_types.expressions.get(&init) != Some(&parameter.ty)
+            || (!formal_name(init, parameter.span)
+                && !aliases.iter().any(|(region, declaration)| lexical_name(init, *region, *declaration)))
+        {
+            return None;
+        }
+        aliases.push((block.span, receiver.name_span));
+    }
+    Some(())
+}
+
 fn exact_borrowed_formal_output(
     expression: &ScalarExpression,
     output: OccurrenceOrdinal,
@@ -16569,14 +16608,17 @@ fn exact_borrowed_formal_output(
     parameter: &ParameterSlot,
     ordinary_formals: &[&ParameterSlot],
     formal_name: &impl Fn(OccurrenceOrdinal, ByteSpan) -> bool,
+    lexical_name: &impl Fn(OccurrenceOrdinal, ByteSpan, ByteSpan) -> bool,
+    aliases: Vec<(ByteSpan, ByteSpan)>,
 ) -> Option<()> {
-    let mut pending = vec![(expression, output)];
-    while let Some((expression, output)) = pending.pop() {
+    let mut pending = vec![(expression, output, aliases)];
+    while let Some((expression, output, aliases)) = pending.pop() {
         if structure.checked_types.expressions.get(&output) != Some(&parameter.ty) {
             return None;
         }
         match expression {
-            ScalarExpression::Name { .. } if formal_name(output, parameter.span) => (),
+            ScalarExpression::Name { .. } if formal_name(output, parameter.span)
+                || aliases.iter().any(|(region, declaration)| lexical_name(output, *region, *declaration)) => (),
             ScalarExpression::If { condition, then_branch, else_branch, .. } => {
                 let parent = OccurrenceParent::Expression(output);
                 let OccurrenceNode::Expression(guard) = *structure.edges.get(&(parent, OccurrenceEdge::Condition))?
@@ -16588,15 +16630,17 @@ fn exact_borrowed_formal_output(
                     condition, guard, structure, &[], ordinary_formals, None, formal_name,
                 )?;
                 for (arm, edge) in [(then_branch, OccurrenceEdge::ThenBranch), (else_branch, OccurrenceEdge::ElseBranch)] {
-                    if arm.unsafe_context { return None; }
-                    let [ScalarBlockItem::Expression(result)] = arm.items.as_slice() else { return None };
+                    let (ScalarBlockItem::Expression(result), prefix) = arm.items.split_last()? else { return None };
                     let OccurrenceNode::Block(block) = *structure.edges.get(&(parent, edge))?
                         else { return None };
+                    let mut scoped_aliases = aliases.clone();
+                    exact_shared_formal_alias_prefix(arm, block, prefix, structure, parameter,
+                        formal_name, lexical_name, &mut scoped_aliases)?;
                     let OccurrenceNode::Expression(value) = *structure.edges.get(&(
                         OccurrenceParent::Block(block),
-                        OccurrenceEdge::FinalOutput { item: 0, output: 0 },
+                        OccurrenceEdge::FinalOutput { item: prefix.len(), output: 0 },
                     ))? else { return None };
-                    pending.push((result, value));
+                    pending.push((result, value, scoped_aliases));
                 }
             }
             _ => return None,
@@ -16630,7 +16674,6 @@ impl SharedScalarReadEffect {
                 slot != checked && !aggregate::ordinary_value(&result.ty))
                 || !calls.call_occurrences.is_empty()
                 || !structure.module_storage_uses.is_empty()
-                || function.body.items.len() != results.len()
             { return None; }
             let parameters = &calls.boundary.parameters;
             let parameter = parameters.iter().find(|param| shared_scalar_formal_type(&param.ty))?;
@@ -16640,12 +16683,17 @@ impl SharedScalarReadEffect {
             let ordinary_formals: Vec<_> = parameters.iter()
                 .filter(|formal| formal.ordinal != parameter.ordinal)
                 .collect();
+            let prefix_len = function.body.items.len().checked_sub(results.len())?;
+            let (prefix, outputs) = function.body.items.split_at(prefix_len);
+            let mut aliases = Vec::new();
+            exact_shared_formal_alias_prefix(&function.body, structure.root, prefix, structure,
+                parameter, &formal_name, &lexical_name, &mut aliases)?;
             for (position, result) in calls.boundary.results.iter().enumerate() {
                 let ScalarBlockItem::Expression(expression) =
-                    &function.body.items[position] else { return None };
+                    &outputs[position] else { return None };
                 let OccurrenceNode::Expression(output) = *structure.edges.get(&(
                     OccurrenceParent::Block(structure.root), OccurrenceEdge::FinalOutput {
-                        item: position, output: result.ordinal,
+                        item: prefix_len + position, output: result.ordinal,
                     },
                 ))? else { return None };
                 if structure.checked_types.expressions.get(&output) != Some(&result.ty) {
@@ -16654,6 +16702,7 @@ impl SharedScalarReadEffect {
                 if position == checked {
                     exact_borrowed_formal_output(
                         expression, output, structure, parameter, &ordinary_formals, &formal_name,
+                        &lexical_name, std::mem::take(&mut aliases),
                     )?;
                 } else {
                     // No loan-bearing input, unknown call, or write can be used
