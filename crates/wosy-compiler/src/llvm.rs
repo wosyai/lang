@@ -222,6 +222,7 @@ impl<'ctx> StorageBindings<'ctx> {
 
 struct EmitState<'ctx, 'module> {
     prepared_render: bool,
+    generic_substitutions: Option<&'module BTreeMap<String, ScalarType>>,
     aggregate: Option<aggregate_transfer::AggregateEmitter<'ctx, 'module>>,
     initializer_aggregate: Option<aggregate_transfer::InitializerEmitter<'ctx, 'module>>,
     initializer_nodes: Option<&'module InitializerCallNodes<'module>>,
@@ -805,6 +806,7 @@ fn emit_single_module_llvm<'a>(
         functions.insert(function.name.clone(), value);
         call_targets.insert(function.name.clone(), function.name.clone());
     }
+    let mut substitutions_by_symbol = BTreeMap::new();
     for (
         lookup,
         LlvmSpecialization {
@@ -813,6 +815,7 @@ fn emit_single_module_llvm<'a>(
             template,
             item_ordinal,
             arm_index,
+            substitutions,
         },
     ) in specializations.iter().chain(&overloads)
     {
@@ -827,6 +830,7 @@ fn emit_single_module_llvm<'a>(
                 argument.set_name(parameter);
             }
         }
+        substitutions_by_symbol.insert(name.clone(), substitutions.clone());
         call_targets.insert(lookup.clone(), name.clone());
         signatures.insert(name.clone(), function.signature.clone());
         functions.insert(name.clone(), value);
@@ -938,6 +942,7 @@ fn emit_single_module_llvm<'a>(
             &dynamic_owner_outputs,
             &globals,
             function.into(),
+            substitutions_by_symbol.get(name),
             cfg,
             nodes.as_ref(),
             None,
@@ -968,6 +973,7 @@ fn emit_single_module_llvm<'a>(
                     &dynamic_owner_outputs,
                     &globals,
                     child.occurrence.into(),
+                    substitutions_by_symbol.get(name),
                     child.cfg,
                     Some(&child.nodes),
                     Some(child.input),
@@ -997,7 +1003,7 @@ fn emit_single_module_llvm<'a>(
             emit_function(
                 prepared_render, None, &context, &builder, &functions, &call_targets,
                 &signatures, &runtime_array_results, &dynamic_owner_outputs, &globals,
-                child.occurrence.into(), child.cfg, Some(&child.nodes), Some(child.input),
+                child.occurrence.into(), None, child.cfg, Some(&child.nodes), Some(child.input),
                 Some(&child.entries),
                 uses_owned_capture_runtime.then_some((&prepared.promotions, source)),
                 &initializer_symbols, entry, &names, &module, &structs, &layouts, target_layout,
@@ -1394,6 +1400,7 @@ fn emit_project_llvm<'a>(
             }
         }
     }
+    let mut substitutions_by_symbol = BTreeMap::new();
     let mut project_specializations = Vec::new();
     for &(module_ordinal, source_module) in &ordered_modules {
         let specializations = prepared_specializations
@@ -1406,6 +1413,7 @@ fn emit_project_llvm<'a>(
                 template,
                 item_ordinal,
                 arm_index,
+                substitutions,
             } = specialization;
             let cfg = require_cfg(module_ordinal, item_ordinal, arm_index, template)?;
             let value = module.add_function(
@@ -1418,6 +1426,7 @@ fn emit_project_llvm<'a>(
                     argument.set_name(parameter);
                 }
             }
+            substitutions_by_symbol.insert(name.clone(), substitutions);
             call_targets.insert(lookup, name.clone());
             signatures.insert(name.clone(), function.signature.clone());
             functions.insert(name.clone(), value);
@@ -1440,6 +1449,7 @@ fn emit_project_llvm<'a>(
                 template,
                 item_ordinal,
                 arm_index,
+                substitutions,
             } = specialization;
             let cfg = require_cfg(module_ordinal, item_ordinal, arm_index, template)?;
             let value = module.add_function(
@@ -1452,6 +1462,7 @@ fn emit_project_llvm<'a>(
                     argument.set_name(parameter);
                 }
             }
+            substitutions_by_symbol.insert(name.clone(), substitutions);
             call_targets.insert(lookup, name.clone());
             signatures.insert(name.clone(), function.signature.clone());
             functions.insert(name.clone(), value);
@@ -1553,6 +1564,7 @@ fn emit_project_llvm<'a>(
             &runtime_array_results,
             &dynamic_owner_outputs,
             function.into(),
+            substitutions_by_symbol.get(name),
             cfg,
             nodes.as_ref(),
             None,
@@ -1586,6 +1598,7 @@ fn emit_project_llvm<'a>(
                     &runtime_array_results,
                     &dynamic_owner_outputs,
                     child.occurrence.into(),
+                    substitutions_by_symbol.get(name),
                     child.cfg,
                     Some(&child.nodes),
                     Some(child.input),
@@ -1630,7 +1643,7 @@ fn emit_project_llvm<'a>(
             emit_project_function(
                 prepared_render, None, &context, &builder, &functions, &call_targets,
                 &signatures, &runtime_array_results, &dynamic_owner_outputs,
-                child.occurrence.into(), child.cfg, Some(&child.nodes), Some(child.input),
+                child.occurrence.into(), None, child.cfg, Some(&child.nodes), Some(child.input),
                 Some(&child.entries),
                 uses_owned_capture_runtime.then_some((&startup_promotions, &source_module.source)),
                 &initializer_symbols, source_module, &modules, &globals, &names,
@@ -2964,6 +2977,7 @@ fn emit_function<'ctx, 'module>(
     dynamic_owner_outputs: &'ctx BTreeMap<String, ownership::CallableReturnOwners>,
     globals: &'module BTreeMap<String, GlobalStorage<'ctx>>,
     function: EmissionBody<'_>,
+    generic_substitutions: Option<&'module BTreeMap<String, ScalarType>>,
     reference_cfg: &ScalarReferenceCfg,
     body_call_nodes: Option<&'module CallableBodyCallNodes<'module>>,
     lexical_frame: Option<closure_cells::LexicalFrameInput<'ctx, 'module>>,
@@ -2993,6 +3007,7 @@ fn emit_function<'ctx, 'module>(
             context, module, plan, source, function.span, name,
         )).transpose()?;
     let mut state = EmitState {
+        generic_substitutions,
         prepared_render,
         aggregate: aggregate_transfer::AggregateEmitter::new(
             aggregate_plan,
@@ -3221,6 +3236,7 @@ fn emit_main<'ctx, 'module>(
         lifetimes.keep_exported_globals = keep_exported_globals;
     }
     let mut state = EmitState {
+        generic_substitutions: None,
         prepared_render,
         aggregate: None,
         initializer_aggregate: initializer_plan.map(aggregate_transfer::InitializerEmitter::new),
@@ -3347,6 +3363,7 @@ fn emit_project_function<'ctx, 'module>(
     runtime_array_results: &'ctx BTreeMap<String, RuntimeArrayResultProvenance>,
     dynamic_owner_outputs: &'ctx BTreeMap<String, ownership::CallableReturnOwners>,
     function: EmissionBody<'_>,
+    generic_substitutions: Option<&'module BTreeMap<String, ScalarType>>,
     reference_cfg: &ScalarReferenceCfg,
     body_call_nodes: Option<&'module CallableBodyCallNodes<'module>>,
     lexical_frame: Option<closure_cells::LexicalFrameInput<'ctx, 'module>>,
@@ -3380,6 +3397,7 @@ fn emit_project_function<'ctx, 'module>(
             context, module, plan, source, function.span, name,
         )).transpose()?;
     let mut state = EmitState {
+        generic_substitutions,
         prepared_render,
         aggregate: aggregate_transfer::AggregateEmitter::new(
             aggregate_plan,
@@ -3634,6 +3652,7 @@ fn emit_project_main<'ctx, 'module>(
         lifetimes.keep_exported_globals = keep_exported_globals;
     }
     let mut state = EmitState {
+        generic_substitutions: None,
         prepared_render,
         aggregate: None,
         initializer_aggregate: None,
@@ -6577,6 +6596,7 @@ struct LlvmSpecialization<'a> {
     template: &'a ScalarFunction,
     item_ordinal: usize,
     arm_index: Option<usize>,
+    substitutions: BTreeMap<String, ScalarType>,
 }
 
 enum EmissionPolicy {
@@ -6814,6 +6834,8 @@ fn insert_generic_specialization<'a>(
             template: function,
             item_ordinal,
             arm_index: None,
+            substitutions: function.generic_parameters.iter().zip(arguments)
+                .map(|(parameter, argument)| (parameter.name.clone(), argument.clone())).collect(),
         }
     });
     Ok(())
@@ -6885,6 +6907,7 @@ fn selected_overload_specializations(
                 template: arm,
                 item_ordinal,
                 arm_index: Some(selection.arm_index),
+                substitutions: selection.substitutions,
             });
     }
     specializations

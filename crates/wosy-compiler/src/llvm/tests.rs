@@ -11117,6 +11117,27 @@ u8() inspect = fn {
 }
 
 #[test]
+fn generic_indirect_call_uses_each_checked_concrete_signature() {
+    let text = "%%start
+generic T;
+T((T(T)), T) apply = fn(operation, value) { operation(value) };
+u32 wide = apply<u32>(fn(value) { value + 1 }, 40);
+u8 narrow = apply<u8>(fn(value) { value + 2 }, 15);
+if (wide != 41 || narrow != 17) { core.system_panic(); };
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{layout:?}: {:?}", build.diagnostics());
+        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = emitted.expect("substitute the exact checked indirect signature").to_text();
+            assert!(llvm.contains("call i32 %callable_code"), "{llvm}");
+            assert!(llvm.contains("call i8 %callable_code"), "{llvm}");
+        }
+    }
+}
+
+#[test]
 fn old_aggregate_field_and_scalar_sibling_are_saved_in_order() {
     let text = "%%start
 struct Cell { u8 value; }

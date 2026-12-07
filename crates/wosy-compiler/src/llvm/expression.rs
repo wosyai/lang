@@ -953,6 +953,10 @@ fn emit_prepared_call<'ctx, 'module>(
             (state.indirect_storage(context, call, receiver, name)?, call.signature())
         {
             let expected = ScalarType::Callable { parameters: parameters.to_vec(), outputs: outputs.clone() };
+            let expected = match state.generic_substitutions {
+                Some(substitutions) => crate::scalar::substitute_type(&expected, substitutions),
+                None => expected,
+            };
             if !crate::scalar::scalar_type_equal(&actual, &expected) {
                 return Err("indirect callable storage differs from the exact checked signature".into());
             }
