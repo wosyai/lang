@@ -53,6 +53,12 @@ pub(super) fn pointer_integer_type<'ctx>(
         .expect("supported pointer width")
 }
 
+/// First-class callable storage is a code pointer and a lexical environment.
+pub(super) fn callable_descriptor_type(context: &Context) -> inkwell::types::StructType<'_> {
+    let pointer = context.ptr_type(AddressSpace::default());
+    context.struct_type(&[pointer.into(), pointer.into()], false)
+}
+
 pub(super) fn basic_type<'ctx>(
     context: &'ctx Context,
     ty: &ScalarType,
@@ -69,6 +75,7 @@ pub(super) fn basic_type<'ctx>(
         ScalarType::RawPointer(_) | ScalarType::CheckedReference { .. } => {
             Ok(context.ptr_type(AddressSpace::default()).into())
         }
+        ScalarType::Callable { .. } => Ok(callable_descriptor_type(context).into()),
         ScalarType::RuntimeArray { .. } => Ok(super::runtime_array::descriptor_type(context).into()),
         ScalarType::Struct(_) | ScalarType::Array { .. } => {
             Ok(context.ptr_type(AddressSpace::default()).into())
@@ -155,6 +162,10 @@ fn storage_representation<'ctx>(
         ScalarType::RuntimeArray { .. } => {
             let layout = crate::scalar::runtime_array_descriptor_layout(target_layout);
             (super::runtime_array::descriptor_type(context).into(), Some(layout.alignment), native.then_some(layout.size))
+        }
+        ScalarType::Callable { .. } => {
+            let layout = crate::scalar::callable_descriptor_layout(target_layout);
+            (callable_descriptor_type(context).into(), Some(layout.alignment), native.then_some(layout.size))
         }
         // Unit has a place but no bytes. It is never a first-class LLVM
         // value; a zero-byte slot only preserves the place for borrowing.
@@ -243,13 +254,16 @@ fn allocation_leaf_layout(
             .and_then(|structure| structure.layout.as_ref())
             .map(|layout| (layout.size, layout.alignment))
             .ok_or_else(|| format!("runtime allocation has no layout for struct {}", id.index)),
+        ScalarType::Callable { .. } => {
+            let layout = crate::scalar::callable_descriptor_layout(target_layout);
+            Ok((layout.size, layout.alignment))
+        }
         ScalarType::Array { .. } => unreachable!("fixed arrays are peeled before leaf allocation"),
         ScalarType::Named { .. }
         | ScalarType::Qualified { .. }
         | ScalarType::RuntimeArray { .. }
         | ScalarType::Unit
-        | ScalarType::Error
-        | ScalarType::Callable { .. } => {
+        | ScalarType::Error => {
             Err("runtime allocation requires a sized element type".to_owned())
         }
     }
@@ -271,6 +285,7 @@ pub(super) fn value_type(ty: &ScalarType) -> Result<LlvmValueType, String> {
             Ok(LlvmValueType::Pointer)
         }
         ScalarType::Enum(_) => Ok(LlvmValueType::I32),
+        ScalarType::Callable { .. } => Ok(LlvmValueType::Aggregate(vec![LlvmValueType::Pointer, LlvmValueType::Pointer])),
         ScalarType::RuntimeArray { .. } => Ok(LlvmValueType::Aggregate(vec![LlvmValueType::Pointer, LlvmValueType::I64])),
         ScalarType::Struct(_) | ScalarType::Array { .. } => Ok(LlvmValueType::Pointer),
         _ => Err("unsupported LLVM scalar type".into()),

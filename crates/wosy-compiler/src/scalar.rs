@@ -3611,6 +3611,13 @@ pub(crate) fn runtime_array_descriptor_layout(target: ScalarTargetLayout) -> Sca
     ScalarLayout { size, alignment }
 }
 
+pub(crate) fn callable_descriptor_layout(target: ScalarTargetLayout) -> ScalarLayout {
+    ScalarLayout {
+        size: 2 * target.pointer_size,
+        alignment: target.pointer_alignment,
+    }
+}
+
 fn layout_for_type(
     ty: &ScalarType,
     target_layout: ScalarTargetLayout,
@@ -3650,6 +3657,7 @@ fn layout_for_type(
             size: target_layout.pointer_size,
             alignment: target_layout.pointer_alignment,
         },
+        ScalarType::Callable { .. } => callable_descriptor_layout(target_layout),
         ScalarType::RuntimeArray { .. } => runtime_array_descriptor_layout(target_layout),
         ScalarType::Array {
             element,

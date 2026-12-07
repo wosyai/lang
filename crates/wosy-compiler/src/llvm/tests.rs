@@ -43,6 +43,20 @@ fn prepare_initializer_test(
 }
 
 #[test]
+fn callable_storage_uses_two_target_pointers() {
+    let context = Context::create();
+    let descriptor = super::memory::callable_descriptor_type(&context);
+    let fields = descriptor.get_field_types();
+    assert_eq!(fields.len(), 2);
+    assert!(fields.iter().all(|field| field.is_pointer_type()));
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let declared = crate::scalar::callable_descriptor_layout(target);
+        let expected = if target == ScalarTargetLayout::NATIVE64 { (16, 8) } else { (8, 4) };
+        assert_eq!((declared.size, declared.alignment), expected);
+    }
+}
+
+#[test]
 fn reborrow_after_scalar_conditional_preserves_typed_parent() {
     let text = r#"%%start
 struct Row { f64[4] values; }
