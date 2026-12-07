@@ -11918,7 +11918,7 @@ impl<'a> SelectedSymbolicProof<'a, '_> {
                     if body.boundary.parameters.get(slot).is_some_and(|entry| entry.ty == output.ty)
                         && case.relation == IntegerRelation::from_operator(&BinaryOperator::Equal) =>
                     PartitionedProofGoal::EntryEquality(slot),
-                MainFlowProofBound::EntryAffine { slot, transform } if !mixed =>
+                MainFlowProofBound::EntryAffine { slot, transform, .. } if !mixed =>
                     PartitionedProofGoal::EntryAffineComparison { slot, transform, relation: case.relation()? },
                 _ => return Err(ProjectCheck::Unsupported),
             };
@@ -12084,7 +12084,7 @@ impl<'a> SelectedSymbolicProof<'a, '_> {
         }
         let (goal, summary) = match case.bound {
             MainFlowProofBound::Entry(0) => (PartitionedProofGoal::EntryEquality(0), VerifiedSymbolicResult::EntryAlias(0)),
-            MainFlowProofBound::EntryAffine { slot: 0, transform } =>
+            MainFlowProofBound::EntryAffine { slot: 0, transform, .. } =>
                 (PartitionedProofGoal::EntryAffineComparison { slot: 0, transform, relation: case.relation()? },
                  VerifiedSymbolicResult::EntryAffine { slot: 0, transform: Rc::clone(transform) }),
             _ => return Err(ProjectCheck::Unsupported),
@@ -12394,7 +12394,7 @@ impl SelectedSymbolicProof<'_, '_> {
                     let bound = match &proof.bound {
                         MainFlowProofBound::Entry(slot) if calls.boundary.parameters.get(*slot)?.ty == result.ty =>
                             RectangleBound::Entry(*slot, None),
-                        MainFlowProofBound::EntryAffine { slot, transform }
+                        MainFlowProofBound::EntryAffine { slot, transform, exact_recipe: true }
                             if calls.boundary.parameters.get(*slot)?.ty == result.ty =>
                             RectangleBound::Entry(*slot, Some(transform)),
                         other => RectangleBound::Literal(other.literal()?),
@@ -12923,7 +12923,7 @@ enum MainFlowProofBound<'a> {
     ResultPair(&'a super::checker_flow::ResultPairProof),
     Literal(&'a BigInt),
     Entry(usize),
-    EntryAffine { slot: usize, transform: &'a Rc<super::checker_flow::IntegerAffineTransform> },
+    EntryAffine { slot: usize, transform: &'a Rc<super::checker_flow::IntegerAffineTransform>, exact_recipe: bool },
 }
 
 #[cfg(feature = "internal-checker")]
@@ -12972,13 +12972,15 @@ impl<'a> MainFlowProofBound<'a> {
         match self {
             Self::Literal(value) => Some(Cow::Borrowed(value)),
             Self::Entry(slot) => arguments.get(*slot).map(|value| Cow::Borrowed(*value)),
-            Self::EntryAffine { slot: 0, transform } => {
-                // Only the enrolled unary, same-width proof can interpret an
-                // affine goal for a real call. Rectangular concrete goals
-                // (including authored shows) retain their prior refusal.
-                let ([parameter], [entry]) = (parameters, arguments) else { return None; };
+            Self::EntryAffine { slot, transform, exact_recipe }
+                if (*slot == 0 && matches!(parameters, [_])) || *exact_recipe =>
+            {
+                // A rectangular observation is valid only for a checked
+                // ordinary recipe with no authored step to bypass.
+                if arguments.len() != parameters.len() { return None; }
+                let parameter = parameters.get(*slot)?;
                 if !is_integer_type(parameter) { return None; }
-                let value = transform.apply_point(entry);
+                let value = transform.apply_point(arguments.get(*slot)?);
                 integer_literal_fits_type(&value, parameter).then_some(Cow::Owned(value))
             }
             Self::Quantified { .. } | Self::ResultPair(_) | Self::EntryAffine { .. } => None,
@@ -13248,7 +13250,11 @@ impl<'a> MainFlowProofCase<'a> {
             TypedProofGoal::EntryComparison { slot, relation } if plan.has_no_authored_steps() || rectangular =>
                 (relation, MainFlowProofBound::Entry(*slot)),
             TypedProofGoal::EntryAffine { slot, relation, transform } if plan.has_no_authored_steps() || rectangular =>
-                (relation, MainFlowProofBound::EntryAffine { slot: *slot, transform }),
+                (relation, MainFlowProofBound::EntryAffine {
+                    slot: *slot, transform,
+                    exact_recipe: plan.has_no_authored_steps()
+                        && super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(body, plan.typed.result_type),
+                }),
             _ => return Err(ProjectCheck::Unsupported),
         };
         if qualified_leaf && literal_leaf.is_none() && !(plan.has_no_authored_steps()
@@ -49717,10 +49723,10 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         // corresponding concrete rectangular evaluator in this gate.
         let transform = Rc::new(super::super::checker_flow::IntegerAffineTransform::unit(false, 1.into()));
         let point = BigInt::from(4);
-        let unary = MainFlowProofBound::EntryAffine { slot: 0, transform: &transform };
+        let unary = MainFlowProofBound::EntryAffine { slot: 0, transform: &transform, exact_recipe: false };
         assert_eq!(unary.for_actual(&[&point], &[ScalarType::U8]).as_deref(), Some(&5.into()));
         assert!(unary.for_actual(&[&point, &point], &[ScalarType::U8, ScalarType::U8]).is_none());
-        let second = MainFlowProofBound::EntryAffine { slot: 1, transform: &transform };
+        let second = MainFlowProofBound::EntryAffine { slot: 1, transform: &transform, exact_recipe: false };
         assert!(second.for_actual(&[&point, &point], &[ScalarType::U8, ScalarType::U8]).is_none());
         assert!(unary.for_actual(&[&255.into()], &[ScalarType::U8]).is_none());
     }

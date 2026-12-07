@@ -68,6 +68,17 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
         RectangleBound::Literal(bound) => (None, bound),
         RectangleBound::Entry(slot, transform) => (Some((slot, transform)), &zero),
     };
+    if let Some((slot, Some(transform))) = entry {
+        let axis = *dimension_at.get(slot)?;
+        let (low, high) = hulls.get(axis)?;
+        let ty = &parameters.get(slot)?.ty;
+        // Match the actual-call gate: an unrepresentable transformed
+        // entry is not a defined typed comparison. Both ends suffice
+        // for an order-preserving or reflecting unit transform.
+        if [low, high].into_iter().any(|end| !super::super::typecheck::integer_literal_fits_type(
+            &transform.apply_point(end), ty,
+        )) { return None; }
+    }
     let entry_dimension = match entry {
         Some((slot, transform)) => Some((*dimension_at.get(slot)?, transform)),
         None => None,
