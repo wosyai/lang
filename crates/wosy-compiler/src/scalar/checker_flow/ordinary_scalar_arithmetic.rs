@@ -4,6 +4,10 @@
 //! exact admitted tuple produces an actual disagreeing value.
 use super::*;
 
+pub(in crate::scalar) fn has_checked_recipe(body: &FunctionCallSites, expected: &ScalarType) -> bool {
+    ordered_recipe(body, expected).is_some()
+}
+
 pub(in crate::scalar) fn prove_rectangle<'a>(
     calls: &'a FunctionCallSites,
     expected: &'a ScalarType,
@@ -104,14 +108,17 @@ fn ordered_recipe<'a>(body: &'a FunctionCallSites, expected: &'a ScalarType) -> 
         let BlockItemKind::Binding(region) = &item.kind else { return None; };
         let ([recv], BindingInitialization::Outputs(outputs)) = (region.receivers(), &region.initialization)
             else { return None; };
-        let checked = st.checker_ordinary_scalar_locals.get(&(st.root, item.position))?;
-        if checked.source != outputs.primary || checked.binding.declaration_span != recv.span
-            || recv.position != 0 || recv.contextual_storage.is_some() || !outputs.secondary.is_empty()
-            || roots.lookup(&checked.binding).is_some() || !is_integer_type(&recv.ty)
+        let binding = st.projected_integer_locals.get(&(st.root, item.position))?;
+        if binding.declaration_span != recv.span || recv.position != 0
+            || recv.contextual_storage.is_some() || !outputs.secondary.is_empty()
+            || roots.lookup(binding).is_some() || !is_integer_type(&recv.ty)
+            || st.edges.get(&(OccurrenceParent::Block(st.root),
+                OccurrenceEdge::BindingRoot { item: item.position, output: 0 }))
+                != Some(&OccurrenceNode::Expression(outputs.primary))
         { return None; }
         let term = exact_integer_tree(body, &roots, outputs.primary, &recv.ty)?;
         if term.casts != 0 { return None; }
-        roots.add(&checked.binding, &recv.ty);
+        roots.add(binding, &recv.ty);
         terms.push(term);
     }
     let term = exact_integer_tree(body, &roots, slot.expression, expected)?;
