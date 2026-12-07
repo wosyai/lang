@@ -16591,19 +16591,31 @@ impl SharedScalarReadEffect {
             if parameter.ty != reference.ty || parameters.iter().any(|other|
                 other.ordinal != parameter.ordinal && !aggregate::ordinary_value(&other.ty))
             { return None; }
+            let ordinary_formals: Vec<_> = parameters.iter()
+                .filter(|formal| formal.ordinal != parameter.ordinal)
+                .collect();
             for (position, result) in calls.boundary.results.iter().enumerate() {
-                let ScalarBlockItem::Expression(ScalarExpression::Name { .. }) =
+                let ScalarBlockItem::Expression(expression) =
                     &function.body.items[position] else { return None };
                 let OccurrenceNode::Expression(output) = *structure.edges.get(&(
                     OccurrenceParent::Block(structure.root), OccurrenceEdge::FinalOutput {
                         item: position, output: result.ordinal,
                     },
                 ))? else { return None };
-                if structure.checked_types.expressions.get(&output) != Some(&result.ty)
-                    || !(if position == checked { formal_name(output, parameter.span) }
-                        else { parameters.iter().any(|param| param.ordinal != parameter.ordinal
-                            && param.ty == result.ty && formal_name(output, param.span)) })
-                { return None; }
+                if structure.checked_types.expressions.get(&output) != Some(&result.ty) {
+                    return None;
+                }
+                if position == checked {
+                    if !matches!(expression, ScalarExpression::Name { .. })
+                        || !formal_name(output, parameter.span)
+                    { return None; }
+                } else {
+                    // No loan-bearing input, unknown call, or write can be used
+                    // to compute an independent result under this certificate.
+                    exact_joined_scalar_reader(
+                        expression, output, structure, &[], &ordinary_formals, None, formal_name,
+                    )?;
+                }
             }
             return Some(Self { parameter: parameter.ordinal, descriptor: false, joined_only: true,
                 bool_prefix: false, returns_formal: true, staged_local_forward: false,
