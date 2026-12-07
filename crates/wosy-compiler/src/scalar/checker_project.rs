@@ -2265,7 +2265,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     let evaluate = || evaluate_startup_integer_expression(tape, storage, Some(reads));
                     let session = failures.as_ref().and_then(|effects| effects.incremental_queries.as_ref());
                     let value = if let Some(session) = session {
-                        session.evaluate(source, module.target_layout, &binding.name, receiver.span,
+                        session.evaluate(source, module.target_layout, &receiver.name, receiver.span,
                             &receiver.ty, tape, storage, reads, evaluate)
                     } else { evaluate() };
                     value.map(Cow::Owned)
@@ -17360,7 +17360,7 @@ fn checkpoint_work_counters(effects: &OrderedFailures) -> Option<(usize, usize, 
     let OrderedFailures { records, startup_search, payloads, has_authored_state,
         has_selected_code, startup_output_work, passive_literal_work, contextual_call_work,
         contextual_proofs, mixed_startup, mixed_proof_order, snapshot_records,
-        linked_checked_origins, entry_evidence } = effects;
+        linked_checked_origins, entry_evidence, incremental_queries: _ } = effects;
         if !records.is_empty() || startup_search.is_some() || !matches!(payloads, OrderedFailurePayloads::Empty)
             || *has_authored_state || *has_selected_code || !contextual_proofs.entries.is_empty()
             || !contextual_proofs.refutations.is_empty() || mixed_startup.is_some() || mixed_proof_order.is_some()
