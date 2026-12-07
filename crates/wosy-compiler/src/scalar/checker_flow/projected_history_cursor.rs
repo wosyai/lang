@@ -188,7 +188,8 @@ pub(in super::super) fn drive_finite_history<'p>(
                 { return None; }
                 let FiniteHistoryCall::Direct(provider) = resolve(target, body, site, signature)?
                     else { return None; };
-                resume_plain_result_group(body, body_of(provider)?, group, signature, roots, cursor, Some(&histories))?;
+                resume_plain_result_group(body, body_of(provider)?, group, signature, roots, cursor,
+                    Some((&histories, (provider.0 != root.0).then_some(provider.0))))?;
                 frame.pending = None;
                 continue;
             }
@@ -453,11 +454,11 @@ pub(super) fn resume_plain_result_group<'a>(
     caller: &FunctionCallSites, callee: &FunctionCallSites,
     group: &'a super::super::reference::CheckerIntegerCallGroup,
     signature: &CheckedCallSignature, roots: &mut IntegerRoots<'a>,
-    cursor: &mut IntegerBlockCursor, histories: Option<&RefCell<CallableHistories<'a>>>,
-) -> Option<()> {
+    cursor: &mut IntegerBlockCursor, histories: Option<(&RefCell<CallableHistories<'a>>, Option<usize>)>,
+) -> Option<Option<(super::super::ByteSpan, bool)>> {
     enum Atom { Literal(BigInt), Axis(usize) }
-    let slots = super::super::checker_project::plain_integer_result_group(callee)?;
-    if slots.len() != group.bindings.len() || group.arguments.as_slice().len() != signature.parameters.len()
+    let result = super::super::checker_project::plain_integer_result_group(callee)?;
+    if callee.boundary.results.len() != group.bindings.len() || group.arguments.as_slice().len() != signature.parameters.len()
         || group.bindings.iter().any(|(binding, _)| roots.lookup(binding).is_some())
     { return None; }
     let arguments = group.arguments.as_slice().iter().zip(&signature.parameters)
@@ -482,7 +483,7 @@ pub(super) fn resume_plain_result_group<'a>(
             }
             Some(Atom::Literal(value))
         }).collect::<Option<Vec<_>>>()?;
-    let outputs = slots.into_iter().zip(&group.bindings).map(|((source, actual), (_, ty))| {
+    let outputs_for = |slots: Vec<_>| slots.into_iter().zip(&group.bindings).map(|((source, actual), (_, ty))| {
         if actual != ty { return None; }
         use super::super::checker_project::PlainResultAtom;
         match source {
@@ -492,32 +493,62 @@ pub(super) fn resume_plain_result_group<'a>(
             },
             PlainResultAtom::Literal(value) => Some(Atom::Literal(value)),
         }
-    }).collect::<Option<Vec<_>>>()?;
+    }).collect::<Option<Vec<_>>>();
     let span = caller.occurrences.get(group.call.0)?.span;
-    let mut trace = histories.map(RefCell::borrow_mut);
-    let boundaries = trace.as_ref().map(|trace| (trace.boundary(span, false), trace.boundary(span, true)));
-    for row in &mut cursor.path.0 {
-        let cost = row.len().saturating_add(outputs.len()).saturating_add(2);
-        if let Some((trace, (entered, _))) = trace.as_mut().zip(boundaries.as_ref()) {
-            trace.charge(cost)?;
-            trace.append(row, entered.clone());
-        } else {
-            charge_call_work(roots.ordinary_local_work.get_or_insert(0), cost)?;
+    use super::super::checker_project::IntegerResultGroup;
+    let mut lanes = Vec::new();
+    match result {
+        IntegerResultGroup::Direct(outputs) => {
+            lanes.push((None, std::mem::take(&mut cursor.path), outputs_for(outputs)?));
         }
-        for output in &outputs {
-            match output {
-                Atom::Axis(axis) => row.append_alias(*axis, Rc::clone(row.get(*axis)?)),
-                Atom::Literal(value) => row.cells.push(Rc::new(IntegerSet::singleton(value))),
-            }
-        }
-        if let Some((trace, (_, returned))) = trace.as_mut().zip(boundaries.as_ref()) {
-            trace.append(row, returned.clone());
+        IntegerResultGroup::Branch { formal, operator, bound, condition, then_outputs, else_outputs } => {
+            let path = std::mem::take(&mut cursor.path);
+            let (passing, failing) = match arguments.get(formal)? {
+                Atom::Axis(axis) => path.split_axis(*axis, operator, bound)?,
+                Atom::Literal(value) => {
+                    let (yes, _) = IntegerSet::singleton(value).split(operator, bound)?;
+                    if yes.is_empty() { (IntegerInputs::default(), path) }
+                    else { (path, IntegerInputs::default()) }
+                }
+            };
+            if !passing.0.is_empty() { lanes.push((Some((condition,true)), passing, outputs_for(then_outputs)?)); }
+            if !failing.0.is_empty() { lanes.push((Some((condition,false)), failing, outputs_for(else_outputs)?)); }
         }
     }
+    let mut trace = histories.map(|(trace, _)| trace.borrow_mut());
+    let boundaries = trace.as_ref().map(|trace| (trace.boundary(span, false), trace.boundary(span, true)));
+    if histories.is_none() && lanes.len() > 1 { return None; }
+    let selected = lanes.first().and_then(|(branch, _, _)| *branch);
+    for (branch, mut rows, outputs) in lanes {
+        for row in &mut rows.0 {
+            let cost = row.len().saturating_add(outputs.len()).saturating_add(2 + usize::from(branch.is_some()));
+            if let Some((trace, (entered, _))) = trace.as_mut().zip(boundaries.as_ref()) {
+                trace.charge(cost)?;
+                trace.append(row, entered.clone());
+                if let Some((condition, taken)) = branch {
+                    let step = histories.and_then(|(_, owner)| owner)
+                        .map_or(CallableHistoryStep::Branch(condition,taken),
+                            |owner| CallableHistoryStep::ProviderBranch(owner,condition,taken));
+                    trace.append(row, step);
+                }
+            } else {
+                charge_call_work(roots.ordinary_local_work.get_or_insert(0), cost)?;
+            }
+            for output in &outputs {
+                match output {
+                    Atom::Axis(axis) => row.append_alias(*axis, Rc::clone(row.get(*axis)?)),
+                    Atom::Literal(value) => row.cells.push(Rc::new(IntegerSet::singleton(value))),
+                }
+            }
+            if let Some((trace, (_, returned))) = trace.as_mut().zip(boundaries.as_ref()) {
+                trace.append(row, returned.clone());
+            }
+        }
+        cursor.path.0.append(&mut rows.0);
+    }
     for (binding, ty) in &group.bindings { roots.add(binding, ty); }
-    // The grouped fields may immediately undergo a typed relation.
     roots.ordinary_comparison_work.get_or_insert(0);
-    Some(())
+    Some(selected)
 }
 
 fn resume_boolean_guard(

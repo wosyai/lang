@@ -7560,9 +7560,15 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                                 trace.borrow_mut().append(failure_search::PathStep::Call(site.source_span.clone()))
                                     .ok_or(ProjectCheck::Unsupported)?;
                             }
-                            frame.cursor.apply_plain_lexical_result_group(body, callee, group, signature)
+                            let branch = frame.cursor.apply_plain_lexical_result_group(body, callee, group, signature)
                                 .ok_or(ProjectCheck::Unsupported)?;
                             if let Some(trace) = &trace {
+                                if let Some((condition, accepted)) = branch {
+                                    trace.borrow_mut().append(failure_search::PathStep::Branch {
+                                        condition: wosy_syntax::SourceSpan::new(owner.source.clone(),condition),
+                                        accepted,
+                                    }).ok_or(ProjectCheck::Unsupported)?;
+                                }
                                 trace.borrow_mut().append(failure_search::PathStep::Return(site.source_span.clone()))
                                     .ok_or(ProjectCheck::Unsupported)?;
                             }
@@ -18029,23 +18035,37 @@ pub(super) enum PlainResultAtom {
 }
 
 #[cfg(feature = "internal-checker")]
-pub(super) fn plain_integer_result_group(body: &FunctionCallSites) -> Option<Vec<(PlainResultAtom, &ScalarType)>> {
+pub(super) enum IntegerResultGroup<'a> {
+    Direct(Vec<(PlainResultAtom, &'a ScalarType)>),
+    Branch {
+        formal: usize,
+        operator: &'a super::BinaryOperator,
+        bound: &'a BigInt,
+        condition: ByteSpan,
+        then_outputs: Vec<(PlainResultAtom, &'a ScalarType)>,
+        else_outputs: Vec<(PlainResultAtom, &'a ScalarType)>,
+    },
+}
+
+#[cfg(feature = "internal-checker")]
+pub(super) fn plain_integer_result_group(body: &FunctionCallSites) -> Option<IntegerResultGroup<'_>> {
     if !body.checker_pure_calling_frame() || !body.call_occurrences.is_empty() || !body.callable_escapes.is_empty()
         || body.contextual_formal().is_some() || !body.structure.module_storage_uses.is_empty()
         || body.boundary.results.len() < 2
     { return None; }
-    let [block] = body.structure.blocks.as_slice() else { return None; };
     let formals = body.boundary.checker_parameter_bindings.as_deref()?;
-    if body.structure.root.0 != 0 || block.unsafe_context || block.items.len() != body.boundary.results.len()
-        || body.boundary.root_outputs.len() != block.items.len() || formals.len() != body.boundary.parameters.len()
+    if body.boundary.root_outputs.len() != body.boundary.results.len() || formals.len() != body.boundary.parameters.len()
+        || !body.boundary.root_outputs.iter().zip(&body.boundary.results).enumerate().all(|(n,(root,declared))|
+            root.output == n && root.ty == declared.ty)
     { return None; }
-    block.items.iter().zip(&body.boundary.root_outputs).zip(&body.boundary.results)
-        .enumerate().map(|(index, ((item, root), declared))| {
+    let vector = |block: super::reference::BlockOrdinal| {
+        let block = body.structure.blocks.get(block.0)?;
+        if block.unsafe_context || block.items.len() != body.boundary.results.len() { return None; }
+        block.items.iter().zip(&body.boundary.results).enumerate().map(|(index, (item, declared))| {
             let BlockItemKind::FinalOutput(output) = item.kind else { return None; };
             let ty = &declared.ty;
             let site = output.expression;
-            if output.output != index || root.output != index || &root.ty != ty
-                || body.structure.checked_types.expressions.get(&site) != Some(ty)
+            if output.output != index || body.structure.checked_types.expressions.get(&site) != Some(ty)
                 || !(is_integer_type(ty) || *ty == ScalarType::Bool)
             { return None; }
             if let Some(super::reference::PlainNameIdentity::Lexical(binding)) = body.prepared_plain_name(site) {
@@ -18058,7 +18078,27 @@ pub(super) fn plain_integer_result_group(body: &FunctionCallSites) -> Option<Vec
             }
             let value = body.structure.checker_integer_literals.get(&site)?;
             integer_literal_fits_type(value, ty).then(|| (PlainResultAtom::Literal(value.clone()), ty))
-        }).collect()
+        }).collect::<Option<Vec<_>>>()
+    };
+    let root = body.structure.blocks.get(body.structure.root.0)?;
+    if body.structure.blocks.len() == 1 {
+        return Some(IntegerResultGroup::Direct(vector(body.structure.root)?));
+    }
+    let [item] = root.items.as_slice() else { return None; };
+    let BlockItemKind::FinalOutput(output) = item.kind else { return None; };
+    if output.output != 0 || root.unsafe_context { return None; }
+    let projected = body.structure.conditional_output_projections.get(&output.expression)?;
+    if !projected.types.iter().eq(body.boundary.results.iter().map(|declared| &declared.ty)) { return None; }
+    let ConditionalRegion::Value { condition, then_block, else_block, .. } =
+        body.conditionals.get(&output.expression)? else { return None; };
+    let CheckerPredicate::Integer(predicate) = body.structure.checker_branches.get(condition)? else { return None; };
+    let formal = formals.iter().position(|binding| binding == &predicate.binding)?;
+    if body.boundary.parameters.get(formal)?.ty != predicate.ty { return None; }
+    Some(IntegerResultGroup::Branch {
+        formal, operator: &predicate.operator, bound: &predicate.bound,
+        condition: body.occurrences.get(condition.0)?.span,
+        then_outputs: vector(*then_block)?, else_outputs: vector(*else_block)?,
+    })
 }
 
 #[cfg(feature = "internal-checker")]

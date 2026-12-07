@@ -13670,10 +13670,10 @@ impl<'a> ExactCallCursor<'a> {
     pub(super) fn apply_plain_lexical_result_group(
         &mut self, caller: &'a FunctionCallSites, callee: &FunctionCallSites,
         group: &'a super::reference::CheckerIntegerCallGroup, signature: &CheckedCallSignature,
-    ) -> Option<()> {
-        Some(projected_history_cursor::resume_plain_result_group(
+    ) -> Option<Option<(super::ByteSpan,bool)>> {
+        projected_history_cursor::resume_plain_result_group(
             caller, callee, group, signature, &mut self.roots, &mut self.block, None,
-        )?)
+        )
     }
 
     pub(super) fn resume(&mut self, effect: ExactCallEffect<'a>, caller_axis: Option<usize>, result: ActualCallResult) -> Option<()> {

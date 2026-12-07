@@ -38,6 +38,9 @@ cases = (
      "first == 7", "second <= 0", "second"),
     ("(i8, i8, i8)(i8) pair = fn(value) { value, 9, value };", "pair(input)",
      "first == third && second == 9", "first <= 0", "third"),
+    ("(i8, i8)(i8) pair = fn(value) { if (value > 0) { value, 1 } else { 0, value } };",
+     "pair(input)", "second <= first",
+     "first <= 0", "first"),
 )
 count = 0
 with tempfile.TemporaryDirectory(prefix="dev3-lexical-result-group-") as directory:
