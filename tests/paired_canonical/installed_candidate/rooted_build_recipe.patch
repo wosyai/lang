@@ -360,7 +360,7 @@ index 8d3e53e..018bd56 100644
          comparison: crate::local_build_daemon::ComparedOrdinaryLlvm, cut: Option<&OrdinaryCompilerCut>,
      ) -> Self {
 diff --git a/crates/wosy-cli/src/artifact_inputs.rs b/crates/wosy-cli/src/artifact_inputs.rs
-index dfe6ec2..44c0276 100644
+index dfe6ec2..856274d 100644
 --- a/crates/wosy-cli/src/artifact_inputs.rs
 +++ b/crates/wosy-cli/src/artifact_inputs.rs
 @@ -3,22 +3,69 @@ use std::{borrow::Cow, path::{Path, PathBuf}};
@@ -462,7 +462,20 @@ index dfe6ec2..44c0276 100644
  fn artifact_identity<'a>(
      configuration_identity: String,
      configuration: &'a ProjectConfiguration,
-@@ -265,3 +324,45 @@ pub fn compiler_identity() -> String {
+@@ -216,6 +275,12 @@ pub fn checked_typed_artifact_compiler_identity(
+     {
+         return Err("retained typed evaluator result roster is incomplete or inconsistent".into());
+     }
++    if observation.observed_evaluators.iter().any(|item| item.typed_result_shape.is_some())
++        && !wosy_protocol::ComptimeResultRoot::matches_decoded_typed_artifact(observation, target, profile)
++            .map_err(|error| error.to_string())?
++    {
++        return Err("retained typed evaluator values differ from their committed shapes or terminals".into());
++    }
+     let mut sites = std::collections::BTreeSet::new();
+     if std::iter::once(observation.site.as_str())
+         .chain(observation.additional_sites.iter().map(|site| site.site.as_str()))
+@@ -265,3 +330,45 @@ pub fn compiler_identity() -> String {
  pub fn llvm_identity() -> String {
      wosy_compiler::LLVM_ADAPTER_IDENTITY.to_owned()
  }
@@ -8725,7 +8738,7 @@ index 17d97ab..2426405 100644
      }
  }
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..90427f2 100644
+index df9c9fd..75e72cf 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
 @@ -1,4 +1,4 @@
@@ -9265,7 +9278,67 @@ index df9c9fd..90427f2 100644
  struct SelectedOrdinarySource {
      state: SqliteSourceState,
      acknowledged: AcknowledgedSourceGeneration,
-@@ -382,7 +767,7 @@ fn publish_generation(
+@@ -346,6 +731,8 @@ pub(super) fn try_selected_comptime(
+             let result = state.prepare_selected_typed_ordinary_inputs(&exact, target, profile, &store_path,
+                 &paths.output, budget()).map_err(|error| error.to_string())?
+                 .ok_or("selected project comptime did not produce a current builder input")?;
++            retain_typed_project_evidence(root, target, profile, &state, &result)
++                .map_err(|error| error.to_string())?;
+             (state, result)
+         }
+         Preparation::Finished(state, inputs) => (state, inputs),
+@@ -363,6 +750,50 @@ pub(super) fn try_selected_comptime(
+         false, Some(compiler_partition))
+ }
+
++/// The local compiler releases source-store custody before launching
++/// external tools. Reacquire only after their current result and emitted
++/// LLVM have been checked. No new tool invocation stands between the
++/// validated transaction and the existing artifact publication checks.
++fn retain_typed_project_evidence(
++    root: &Path, target: &str, profile: &str, state: &SqliteSourceState,
++    result: &wosy_cli::source_state::SelectedPairOrdinaryInputs,
++) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
++    let source = result.source();
++    let still_selected = || state.capture_acknowledged_source(target).map(|captured|
++        captured.is_some_and(|cut| cut.selection() == source.selection() && cut.generation() == source.generation()));
++    if !still_selected()? { return Err("typed project source changed before retaining completion".into()); }
++    let observation = result.inputs().manifest.comptime.as_ref().ok_or("typed project completion has no evidence")?;
++    let llvm = wosy_protocol::NodeId::parse_hex(&result.inputs().manifest.identity.llvm_input_identity)?;
++    if blake3::hash(result.partition()).as_bytes() != &llvm.0 {
++        return Err("typed project LLVM differs from its final compiler receipt".into());
++    }
++    // Linked image observation is an eligibility check for durable
++    // compiler derivations, never a permission to replay an evaluator.
++    let Some(image) = wosy_daemon::current_compiler_runtime_fingerprint() else { return Ok(()); };
++    let custody = SourceStoreCustody::try_acquire(root)?
++        .ok_or("typed project source store is busy before retaining completion")?;
++    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
++    runtime.block_on(async {
++        let store = Arc::new(custody.open_store()?);
++        let retained = async {
++            let one = NonZeroUsize::MIN;
++            let worker = wosy_daemon::SourceStorageWorker::new(store.clone(), tokio::runtime::Handle::current(), one, one, one)?;
++            let session = worker.open_process_comptime(source.selection().clone()).await?
++                .ok_or("typed project authored root is no longer retained")?;
++            if !still_selected()? || wosy_daemon::current_compiler_runtime_fingerprint() != Some(image) {
++                return Err("typed project source or compiler changed before retaining completion".into());
++            }
++            session.retain_typed_project_completion(target, profile, observation, image, llvm).await?
++                .ok_or("typed project completion lost its active source lease")?;
++            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
++        }.await;
++        Arc::into_inner(store).ok_or("typed completion still owns the source store")?.close().await?;
++        retained
++    })?;
++    if !still_selected()? { return Err("typed project source changed after retaining completion".into()); }
++    Ok(())
++}
++
+ fn publish_generation(
+     root: &Path, profile: &str, ordinary_paths: &BuilderInputPaths,
+     mut pending: PendingBuilderInputs, partition: Option<&[u8]>,
+@@ -382,7 +813,7 @@ fn publish_generation(
          return if warm && !selected_comptime { Ok(false) }
              else { Err("workspace changed before incremental build".into()) };
      }
@@ -9274,7 +9347,7 @@ index df9c9fd..90427f2 100644
          eprintln!("incremental build reused compiler LLVM for {}", selected.acknowledged.selection().root.hex());
      }
      let verified = if selected_comptime {
-@@ -399,7 +784,7 @@ fn publish_generation(
+@@ -399,7 +830,7 @@ fn publish_generation(
      {
          return Err("workspace changed during incremental build".into());
      }
@@ -9283,7 +9356,7 @@ index df9c9fd..90427f2 100644
          eprintln!("incremental build {} compiler LLVM after {} current comptime (LLVM {} us; evaluator tools {} us; final builder {} us)",
              if partition.reused() { "reused" } else { "compiled" },
              if partition.evaluator_reused() { "reusing" } else { "executing" }, partition.llvm_elapsed().as_micros(),
-@@ -456,9 +841,11 @@ fn selected_source(
+@@ -456,9 +887,11 @@ fn selected_source(
              store.close().await?;
              cut = observed?;
          }
@@ -10392,7 +10465,7 @@ index 08efbcc..e2e5843 100644
          current.delta.nodes.retain(|id, _| closure.nodes.contains(id));
          Ok(Self { current, files, usage: closure.usage(), limits })
 diff --git a/crates/wosy-cli/src/source_state/current_view.rs b/crates/wosy-cli/src/source_state/current_view.rs
-index dbdd1a0..4460bb1 100644
+index dbdd1a0..deee88e 100644
 --- a/crates/wosy-cli/src/source_state/current_view.rs
 +++ b/crates/wosy-cli/src/source_state/current_view.rs
 @@ -49,6 +49,24 @@ impl AcknowledgedSourceGeneration {
@@ -10465,7 +10538,7 @@ index dbdd1a0..4460bb1 100644
  }
 
  fn read_authored_entry(
-@@ -187,3 +205,68 @@ impl Write for BoundedJson {
+@@ -187,3 +205,119 @@ impl Write for BoundedJson {
 
      fn flush(&mut self) -> io::Result<()> { Ok(()) }
  }
@@ -10510,10 +10583,10 @@ index dbdd1a0..4460bb1 100644
 +        let mut client = SqliteSourceState::open(&scratch, ClientSourceLimits { nodes: 100_000, encoded_bytes: 8 << 20 }).unwrap();
 +        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
 +        let store = rt.block_on(async { wosy_daemon::SourceStore::open(&scratch.join("daemon-store"), 1 << 20) }).unwrap();
-+        let select = |name: &str, client: &mut SqliteSourceState| {
++        let select = |name: &str, client: &mut SqliteSourceState, store: &wosy_daemon::SourceStore| {
 +            let text = format!("%%start\nu32 value = comptime {name} {{\n7\n}};\n%%end\n");
 +            std::fs::write(scratch.join("src/main.w"), text).unwrap();
-+            let stage = client.stage_local_proposal_with_authored_reader("app", &store).unwrap();
++            let stage = client.stage_local_proposal_with_authored_reader("app", store).unwrap();
 +            let pending = stage.pending.expect("first observation of exact root");
 +            let replay = client.replay("app", super::super::ReplaySource::Pending).unwrap().unwrap();
 +            rt.block_on(store.publish(stage.root, &replay.source.delta)).unwrap();
@@ -10521,21 +10594,72 @@ index dbdd1a0..4460bb1 100644
 +            client.capture_acknowledged_source("app").unwrap().unwrap()
 +        };
 +        let budget = || CstExpansionBudget::new(8 << 20, 100_000, 512, 1 << 20);
-+        let old = select("first", &mut client);
++        let old = select("first", &mut client, &store);
 +        let (source, tree) = old.selected_entry_cst(&mut client, budget()).unwrap().unwrap();
 +        assert_eq!(source.path, "src/main.w");
 +        let sites = |tree: CstNode| tree.descendants().filter_map(|node|
 +            wosy_syntax::ComptimeCst::from_node(&node).map(|site| site.id.text().to_owned())
 +        ).collect::<Vec<_>>();
 +        assert_eq!(sites(tree), ["first"]);
-+        let new = select("second", &mut client);
++        // Supply an exact typed terminal receipt to the real retained
++        // owner. This proves receipt binding and deduplication, not that
++        // fixture terminal bytes came from an external WASI tool.
++        use wosy_protocol::{ComptimeInputs, ComptimeResultRoot};
++        let id = |byte| NodeId([byte; 32]);
++        let owner = std::sync::Arc::new(store);
++        let (cfg, manifest) = wosy_project::ProjectConfiguration::load_with_manifest(&scratch).unwrap();
++        let configuration = crate::source_preparation::source_configuration_inputs(manifest.raw(), &cfg.resolved_packages).unwrap();
++        let complete = |name: &str| {
++            let positive = ComptimeInputs {
++                fragment_ir: id(1), function: id(2), specialization: id(3), concrete_values: Vec::new(),
++                target: "app".into(), profile: name.to_owned(), compiler_image: id(4), builder: id(5),
++                runner: id(6), toolchain: id(7), params: id(8), permissions: id(9), watches: Vec::new(),
++            }.key().unwrap();
++            let typed = positive.identify_typed_stdout(id(66), id(67)).unwrap();
++            let root = old.selection().root;
++            let receipt = ComptimeResultRoot::identify(root, "app", name, [typed]).unwrap();
++            wosy_project::ArtifactComptimeObservation {
++                source_root: root.0, result_root: receipt.identity().0, configuration_inputs: configuration.0,
++                site: "first".into(), watches: Vec::new(), additional_sites: Vec::new(),
++                observed_evaluators: vec![wosy_project::ObservedArtifactEvaluator {
++                    key: positive.identity().0, result: typed.identity().0, fragment_ir: id(1).0, module: id(11).0,
++                    terminal: id(67).0, typed_result_shape: Some(id(66).0), typed_scalar: None,
++                }],
++            }
++        };
++        let store = rt.block_on(async {
++            let mut owner = owner;
++            for expected in [false, true] {
++                let one = std::num::NonZeroUsize::MIN;
++                let worker = wosy_daemon::SourceStorageWorker::new(owner.clone(), rt.handle().clone(), one, one, one).unwrap();
++                let lease = worker.open_process_comptime(old.selection().clone()).await.unwrap().unwrap();
++                let exact = complete("dev");
++                assert_eq!(lease.retain_typed_project_completion("app", "dev", &exact, id(4), id(12)).await.unwrap(), Some(expected));
++                let mut broken = exact;
++                broken.observed_evaluators[0].terminal = id(68).0;
++                assert!(lease.retain_typed_project_completion("app", "dev", &broken, id(4), id(12)).await.is_err());
++                let mut wrong_configuration = complete("dev");
++                wrong_configuration.configuration_inputs = id(99).0;
++                assert!(lease.retain_typed_project_completion("app", "dev", &wrong_configuration, id(4), id(12)).await.is_err());
++                let wrong_profile = complete("other");
++                assert!(lease.retain_typed_project_completion("app", "other", &wrong_profile, id(4), id(12)).await.is_err());
++                drop(lease);
++                drop(worker);
++                let store = std::sync::Arc::into_inner(owner).expect("fixture dropped all active owner handles");
++                if expected { return store; }
++                store.close().await.unwrap();
++                owner = std::sync::Arc::new(wosy_daemon::SourceStore::open(&scratch.join("daemon-store"), 1 << 20).unwrap());
++            }
++            unreachable!("test restarts the retained owner once")
++        });
++        let new = select("second", &mut client, &store);
 +        assert!(old.selected_entry_cst(&mut client, budget()).unwrap().is_none());
 +        assert_eq!(sites(new.selected_entry_cst(&mut client, budget()).unwrap().unwrap().1), ["second"]);
 +        rt.block_on(store.close()).unwrap();
 +    }
 +}
 diff --git a/crates/wosy-cli/src/source_state/diagnostic_report.rs b/crates/wosy-cli/src/source_state/diagnostic_report.rs
-index 07db628..ede7410 100644
+index 07db628..b94d631 100644
 --- a/crates/wosy-cli/src/source_state/diagnostic_report.rs
 +++ b/crates/wosy-cli/src/source_state/diagnostic_report.rs
 @@ -20,7 +20,7 @@ use wosy_protocol::{
@@ -10673,7 +10797,7 @@ index 07db628..ede7410 100644
          let mut observations = completed.iter().map(|terminal| terminal.observation.clone());
          let mut observation = observations.next().expect("one or more distinct typed sites");
          if observations.any(|other| {
-@@ -966,18 +992,22 @@ impl SqliteSourceState {
+@@ -966,18 +992,25 @@ impl SqliteSourceState {
              return Ok(None);
          }
          observation.result_root = result_root.identity().0;
@@ -10682,6 +10806,9 @@ index 07db628..ede7410 100644
 -        // not depend on wall time or a transient source-delivery sequence.
 -        // The result root already commits the running compiler image
 -        // through each evaluator key; don't hash that executable again.
++        if !wosy_protocol::ComptimeResultRoot::matches_decoded_typed_artifact(&observation, target, profile)? {
++            return Err("fresh typed comptime roster differs from its decoded results".into());
++        }
 +        // Fresh tools have already run. The compiler resumes from the
 +        // ordered decoded values and types, current source, backend/layout
 +        // and exports. Neither the executing tool identity nor a new Run
@@ -10704,19 +10831,19 @@ index 07db628..ede7410 100644
                  blake3::hash(runtime.as_bytes()).as_bytes(),
              )).ok()?;
              Some(hash.finalize())
-@@ -991,7 +1021,10 @@ impl SqliteSourceState {
+@@ -991,7 +1024,10 @@ impl SqliteSourceState {
                      return Ok(None);
                  }
                  let Some(prior) = previous.comptime.as_ref() else { return Ok(None); };
 -                if prior.semantic_observation() != observation.semantic_observation() {
-+                if !wosy_protocol::ComptimeResultRoot::matches_observed_artifact(prior, target, profile)?
++                if !wosy_protocol::ComptimeResultRoot::matches_decoded_typed_artifact(prior, target, profile)?
 +                    || prior.typed_codegen_members().as_ref() != Some(&typed_values)
 +                    || previous.source_observations != inputs.manifest.source_observations
 +                {
                      return Ok(None);
                  }
                  let Some(bytes) = selected.retained_compiler_partition(&key)? else { return Ok(None); };
-@@ -1240,6 +1273,125 @@ impl SqliteSourceState {
+@@ -1240,6 +1276,125 @@ impl SqliteSourceState {
              &selected.target, profile, artifact, config, observed.source, partition.to_owned(), output)?))
      }
 
@@ -10842,7 +10969,7 @@ index 07db628..ede7410 100644
      /// Reobserve exact ordinary inputs while the caller holds its artifact
      /// writer reservation. This does not exclude non-participating editors.
      pub fn revalidate_ordinary_build_inputs(
-@@ -1602,7 +1754,7 @@ main_artifact = "main"
+@@ -1602,7 +1757,7 @@ main_artifact = "main"
          fs::write(&inputs.manifest.executable, b"storage-only fixture bytes").unwrap();
          (AcknowledgedOrdinaryBuilderInputs {
              source: captured.source, project: observed.project, paths, inputs,
@@ -10998,6 +11125,32 @@ index 3e2d216..f9c43b3 100644
 +    assert_eq!(restored.locked(), base.locked());
 +    assert_eq!(restored_bytes, original);
 +}
+diff --git a/crates/wosy-cli/tests/fixtures/ordinary_typed_final.py b/crates/wosy-cli/tests/fixtures/ordinary_typed_final.py
+index da71c3e..dcba417 100644
+--- a/crates/wosy-cli/tests/fixtures/ordinary_typed_final.py
++++ b/crates/wosy-cli/tests/fixtures/ordinary_typed_final.py
+@@ -12,9 +12,10 @@ if action == "build":
+             log.write(b"build\n")
+     partition, output, pending, _runtime = map(Path, args)
+     record = json.loads(pending.read_text())
+-    assert record["comptime"]["site"] in {"solve", "first"}
+-    assert len(record["comptime"]["observed_evaluators"]) in {1, 2}
+-    assert any(record["comptime"]["observed_evaluators"][0]["terminal"])
++    # The compile command gets code-generation operands, not the full
++    # resolved evaluator/run observation retained for the published result.
++    assert "comptime" not in record
++    assert len(record["identity"]["llvm_input_identity"]) == 64
+     probe, = re.findall(r"^declare i32 @(wosy_extern__\w+)\(i32\)", partition.read_text(), re.M)
+     entry = output / "observer.ll"
+     entry.write_text(f"""target triple = "wasm32-wasi"
+@@ -42,4 +43,7 @@ else:
+     manifest, separator = args
+     assert action == "run" and separator == "--"
+     record = json.loads(Path(manifest).read_text())
++    assert record["comptime"]["site"] in {"solve", "first"}
++    assert len(record["comptime"]["observed_evaluators"]) in {1, 2}
++    assert any(record["comptime"]["observed_evaluators"][0]["terminal"])
+     subprocess.run(["wasmtime", "run", "-C", "cache=n", "--invoke", "observe_fixture", record["executable"]], check=True)
 diff --git a/crates/wosy-cli/tests/main_flow_input.rs b/crates/wosy-cli/tests/main_flow_input.rs
 index 31ce44b..26e89d3 100644
 --- a/crates/wosy-cli/tests/main_flow_input.rs
@@ -16699,10 +16852,10 @@ index 1f659ed..0fb5a46 100644
 
  struct BoundedDeclarationBytes<'a> {
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
-index df53c57..8f0164e 100644
+index df53c57..e23ea13 100644
 --- a/crates/wosy-daemon/src/build_session.rs
 +++ b/crates/wosy-daemon/src/build_session.rs
-@@ -751,10 +751,78 @@ impl BuildDiagnosticSession<'_> {
+@@ -751,10 +751,116 @@ impl BuildDiagnosticSession<'_> {
      pub async fn project_named_root_artifact(
          &self, profile: String, artifact: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
      ) -> Result<super::RootedNamedArtifactProjection> {
@@ -16720,6 +16873,44 @@ index df53c57..8f0164e 100644
 +            lease.finish_current(|| QueryCancellation::check(Some(&cancellation)))
 +                .ok_or(BuildRequestRejection::Expired)??;
 +            Ok(projection)
++        }).await?
++    }
++
++    /// Retain complete typed evidence against the exact live authored
++    /// source that was used by the in-process compiler/client adapter.
++    /// This published node is an immutable result receipt only; it
++    /// cannot select an artifact or authorize replay of an opaque tool.
++    #[doc(hidden)]
++    pub async fn retain_typed_project_completion(
++        &self, target: &str, profile: &str, observation: &wosy_project::ArtifactComptimeObservation,
++        compiler_image: NodeId, llvm: NodeId,
++    ) -> Result<Option<bool>> {
++        let grant = self.lease.grant();
++        if observation.source_root != grant.root.0
++            || !wosy_protocol::ComptimeResultRoot::matches_decoded_typed_artifact(observation, target, profile)?
++        {
++            return Err("typed completion differs from the selected authored root or its decoded results".into());
++        }
++        let data = serde_json::to_vec(&(
++            "typed-project-completion-v1", target, profile, compiler_image, llvm, observation,
++        ))?;
++        let configuration = NodeId(observation.configuration_inputs);
++        let (target, profile) = (target.to_owned(), profile.to_owned());
++        let slot = self.worker.try_slot()?;
++        let lease = self.lease.clone();
++        self.worker.spawn_reserved_query(slot, None, move |worker| async move {
++            let selected = worker.phase(None, move |store| {
++                let Some((tx, _read)) = store.begin_leased_source(grant, surrealkv::Mode::ReadOnly)? else {
++                    return Ok(false);
++                };
++                let config = super::source_reconciliation::checked_published_source_header(&tx, grant.root)?;
++                if config.target != target || !config.profiles.contains_key(&profile) || config.inputs != configuration {
++                    return Err("typed completion names a different authored target, profile or configuration".into());
++                }
++                Ok(true)
++            }).await?;
++            if !selected { return Ok(None); }
++            worker.store.retain_exact_typed_comptime(&lease, data).await
 +        }).await?
 +    }
 +
@@ -16782,7 +16973,7 @@ index df53c57..8f0164e 100644
          }).await?
      }
 
-@@ -798,6 +866,29 @@ impl BuildDiagnosticSession<'_> {
+@@ -798,6 +904,29 @@ impl BuildDiagnosticSession<'_> {
          }).await?
      }
 
@@ -16812,7 +17003,7 @@ index df53c57..8f0164e 100644
      pub(super) async fn dispatch_framed(&self, request: BuildDiagnosticRequest) -> Result<BuildDiagnosticResponse<Diagnostic>> {
          self.dispatch(request).await
      }
-@@ -1074,6 +1165,21 @@ mod tests {
+@@ -1074,6 +1203,21 @@ mod tests {
      }
  }
 
@@ -20120,7 +20311,7 @@ index 0000000..f455aa1
 +    }
 +}
 diff --git a/crates/wosy-protocol/src/comptime_result.rs b/crates/wosy-protocol/src/comptime_result.rs
-index a7c2a89..a37d159 100644
+index a7c2a89..479fb23 100644
 --- a/crates/wosy-protocol/src/comptime_result.rs
 +++ b/crates/wosy-protocol/src/comptime_result.rs
 @@ -57,6 +57,16 @@ fn identify(domain: &str, value: &impl Serialize) -> Result<NodeId, serde_json::
@@ -20148,7 +20339,7 @@ index a7c2a89..a37d159 100644
  }
 
  impl ComptimeResultRoot {
-@@ -143,15 +154,25 @@ impl ComptimeResultRoot {
+@@ -143,15 +154,45 @@ impl ComptimeResultRoot {
      pub fn matches_observed_artifact(
          observation: &wosy_project::ArtifactComptimeObservation, target: &str, profile: &str,
      ) -> Result<bool, ComptimeIdentityError> {
@@ -20174,13 +20365,56 @@ index a7c2a89..a37d159 100644
 +            &(NodeId(observation.source_root), target, profile, &members))?;
 +        if root.0 != observation.result_root { return Ok(None); }
 +        Ok(Some(identify("Wosy comptime result members v1", &(target, profile, members))?))
++    }
++
++    /// Confirm that aggregate receipt members actually commit the exact
++    /// freshly decoded shape and terminal identities used by the compiler.
++    /// Unlike the historical roster check, matching type and value fields
++    /// cannot be detached from one result key and attached to another.
++    pub fn matches_decoded_typed_artifact(
++        observation: &wosy_project::ArtifactComptimeObservation, target: &str, profile: &str,
++    ) -> Result<bool, ComptimeIdentityError> {
++        if observation.typed_codegen_members().is_none()
++            || !Self::matches_observed_artifact(observation, target, profile)?
++        { return Ok(false); }
++        for item in &observation.observed_evaluators {
++            let Some(shape) = item.typed_result_shape else { return Ok(false); };
++            if item.typed_scalar.is_some() { return Ok(false); }
++            let expected = identify("Wosy comptime typed stdout result v1",
++                &(NodeId(item.key), NodeId(shape), NodeId(item.terminal)))?;
++            if expected.0 != item.result { return Ok(false); }
++        }
++        Ok(true)
      }
 
      pub fn identity(self) -> NodeId { self.0 }
-@@ -220,6 +241,49 @@ mod tests {
+@@ -220,6 +261,72 @@ mod tests {
          }
      }
 
++    #[test]
++    fn typed_artifact_rejects_changed_decoded_shape_or_terminal_with_a_valid_roster() {
++        let key = inputs().key().unwrap();
++        let value = key.identify_typed_stdout(id(61), id(62)).unwrap();
++        let root = ComptimeResultRoot::identify(id(63), "app", "release", [value]).unwrap();
++        let mut observed = wosy_project::ArtifactComptimeObservation {
++            source_root: id(63).0, result_root: root.identity().0, configuration_inputs: id(64).0,
++            site: "solve".into(), watches: Vec::new(), additional_sites: Vec::new(),
++            observed_evaluators: vec![wosy_project::ObservedArtifactEvaluator {
++                key: key.identity().0, result: value.identity().0,
++                fragment_ir: id(65).0, module: id(66).0, terminal: id(62).0,
++                typed_result_shape: Some(id(61).0), typed_scalar: None,
++            }],
++        };
++        assert!(ComptimeResultRoot::matches_decoded_typed_artifact(&observed, "app", "release").unwrap());
++        observed.observed_evaluators[0].typed_result_shape = Some(id(70).0);
++        assert!(ComptimeResultRoot::matches_observed_artifact(&observed, "app", "release").unwrap());
++        assert!(!ComptimeResultRoot::matches_decoded_typed_artifact(&observed, "app", "release").unwrap());
++        observed.observed_evaluators[0].typed_result_shape = Some(id(61).0);
++        observed.observed_evaluators[0].terminal = id(71).0;
++        assert!(!ComptimeResultRoot::matches_decoded_typed_artifact(&observed, "app", "release").unwrap());
++    }
++
 +    #[test]
 +    fn one_watch_edit_changes_only_its_member_but_rebinds_the_selected_root() {
 +        let uid = |file: &str, rev: &str| wosy_syntax::SourceIdentity::new(
@@ -20227,7 +20461,7 @@ index a7c2a89..a37d159 100644
      #[test]
      fn exact_watch_and_tool_inputs_are_in_the_key() {
          let first = inputs().key().unwrap();
-@@ -246,7 +310,7 @@ mod tests {
+@@ -246,7 +353,7 @@ mod tests {
          let record = wosy_project::ObservedArtifactEvaluator {
              key: key.identity().0, result: result.identity().0, fragment_ir: id(1).0,
              module: id(19).0, terminal: id(20).0,
@@ -20236,7 +20470,7 @@ index a7c2a89..a37d159 100644
                  resolved_type: id(15).0, site: "select".into(), value: scalar.clone(),
              }),
          };
-@@ -291,3 +355,23 @@ mod tests {
+@@ -291,3 +398,23 @@ mod tests {
              Err(ComptimeIdentityError::ForeignTargetOrProfile)));
      }
  }
