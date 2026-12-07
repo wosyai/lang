@@ -7286,7 +7286,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 _ => false,
             };
             let pruned_bool = exact_bool && matches!(&result, Ok(ActualCallResult::EmptyScalar))
-                && Self::exact_boolean_narrow_body_has_supported_shape(body);
+                && (Self::exact_boolean_narrow_body_has_supported_shape(body)
+                    || closed_startup_bool_chain_frame(body, source));
             if exact_bool && result.is_ok() && !completed && !pruned_bool {
                 return Err(ProjectCheck::Unsupported);
             }
@@ -7825,7 +7826,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                         if local_scalar && matches!(effect, ExactCallEffect::Scalar {
                             binding: Some(_), ty: ScalarType::Bool, ..
                         }) && matches!(&result, ActualCallResult::EmptyScalar)
-                            && Self::exact_boolean_narrow_body_has_supported_shape(completed.body)
+                            && (Self::exact_boolean_narrow_body_has_supported_shape(completed.body)
+                                || closed_startup_bool_chain_frame(completed.body, completed.source))
                         {
                             // The verified Narrow cut the exact child row.
                             // No Boolean return, binding or following branch exists.
@@ -8602,6 +8604,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     && closed_startup_scalar_history(body)
                     || (is_integer_type(expected)
                         && closed_pure_integer_chain_frame(body, &owner.source))
+                    || (module_bool_initializer && *expected == ScalarType::Bool && caller == &owner.source
+                        && closed_startup_bool_chain_frame(body, &owner.source))
                     || (signature.parameters.len() == 1 && is_integer_type(expected) && plain_scalar_wrapper));
             let matches_wide_rank = pending == Some(&(target, Ranked))
                 && (caller == &owner.source || search.allows_qualified_scalar_proof(caller, call, target))
@@ -16451,6 +16455,28 @@ fn closed_pure_integer_chain_frame(body: &FunctionCallSites, owner: &SourceIdent
                     }) if source.project == owner.project && source.package == owner.package))
 }
 
+/// This is a syntactic gate on a live typed edge, not a summary of
+/// reachable calls. The exact cursor still selects and proves each edge.
+#[cfg(feature = "internal-checker")]
+fn closed_startup_bool_chain_frame(body: &FunctionCallSites, owner: &SourceIdentity) -> bool {
+    body.checker_pure_calling_frame() && body.contextual_formal().is_none()
+        && body.structure.module_storage_uses.is_empty() && body.callable_escapes.is_empty()
+        && body.boundary.parameters.iter().all(|parameter|
+            parameter.ty == ScalarType::Bool || is_integer_type(&parameter.ty))
+        && matches!(body.boundary.results.as_slice(), [output] if output.ty == ScalarType::Bool)
+        && !body.call_occurrences.is_empty()
+        && body.structure.checker_direct_targets.len() == body.call_occurrences.len()
+        && body.call_occurrences.iter().all(|call|
+            body.structure.checker_direct_targets.contains_key(&call.ordinal)
+                && has_bound_startup_bool_return(body, call.ordinal)
+                && matches!(body.resolved_call_site(call.ordinal).map(|site| &site.target),
+                    Some(ResolvedCallTarget::ModuleCallable {
+                        source, concrete: ConcreteCallSelection::Declaration, ..
+                    }) if source == owner)
+                && body.checked_call_signatures.get(&call.ordinal).is_some_and(|sig|
+                    matches!(sig.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Bool)))
+}
+
 #[cfg(feature = "internal-checker")]
 fn closed_startup_qualified_scalar_wrapper(body: &FunctionCallSites, caller: &SourceIdentity) -> bool {
     body.checker_pure_calling_frame() && body.contextual_formal().is_none()
@@ -17180,10 +17206,10 @@ fn closed_local_startup_scalar_edge(
         binding.is_some() && (reached_unit || closed_pure_integer_chain_frame(parent, source))
             && closed_pure_integer_chain_frame(child, source)
     } else {
-        *ty == ScalarType::Bool && reached_unit
+        *ty == ScalarType::Bool && (reached_unit || closed_startup_bool_chain_frame(parent, source))
             && (if binding.is_some() { has_bound_startup_bool_return(parent, effect.occurrence()) }
-                else { is_authored_unit_guard_call(parent, effect.occurrence()) })
-            && closed_startup_scalar_history(child)
+                else { reached_unit && is_authored_unit_guard_call(parent, effect.occurrence()) })
+            && (closed_startup_scalar_history(child) || closed_startup_bool_chain_frame(child, source))
     }
 }
 
