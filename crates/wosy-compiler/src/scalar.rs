@@ -2774,6 +2774,18 @@ fn typecheck_scalar_project_with_occurrences(
                 validate_module_type(&module.source, &field.ty, field.name_span, &mut diagnostics);
             }
         }
+        for declaration in module.enums {
+            let mut names = BTreeSet::new();
+            for variant in &declaration.variants {
+                if !names.insert(&variant.name) {
+                    diagnostics.push(module_diagnostic(module, "B0002", "duplicate enum variant declaration", variant.name_span));
+                    continue;
+                }
+                for ty in &variant.payload {
+                    validate_module_type(module.source, ty, variant.name_span, &mut diagnostics);
+                }
+            }
+        }
         let mut declarations = BTreeMap::new();
         let mut declaration_names = BTreeSet::new();
         let mut folded_declarations = BTreeMap::new();
