@@ -1373,12 +1373,22 @@ fn is_error_type(ty: &ScalarType) -> bool {
 }
 
 fn scalar_type_equal(left: &ScalarType, right: &ScalarType) -> bool {
+    scalar_type_equal_with_array_widening(left, right, true)
+}
+
+// Widening applies to array values at an array context. It does not silently
+// widen the input or output type of a stored callable value: those are its ABI.
+fn scalar_type_equal_with_array_widening(
+    left: &ScalarType,
+    right: &ScalarType,
+    allow_array_widening: bool,
+) -> bool {
     if is_error_type(left) || is_error_type(right) {
         return false;
     }
     match (left, right) {
         (ScalarType::RawPointer(left), ScalarType::RawPointer(right)) => {
-            scalar_type_equal(left, right)
+            scalar_type_equal_with_array_widening(left, right, allow_array_widening)
         }
         (
             ScalarType::CheckedReference {
@@ -1389,7 +1399,7 @@ fn scalar_type_equal(left: &ScalarType, right: &ScalarType) -> bool {
                 mutability: right_mutability,
                 inner: right_inner,
             },
-        ) => left_mutability == right_mutability && scalar_type_equal(left_inner, right_inner),
+        ) => left_mutability == right_mutability && scalar_type_equal_with_array_widening(left_inner, right_inner, allow_array_widening),
         (
             ScalarType::Array {
                 element: left_element,
@@ -1401,11 +1411,11 @@ fn scalar_type_equal(left: &ScalarType, right: &ScalarType) -> bool {
                 length: right_length,
                 ..
             },
-        ) => left_length == right_length && scalar_type_equal(left_element, right_element),
+        ) => left_length == right_length && scalar_type_equal_with_array_widening(left_element, right_element, allow_array_widening),
         (
             ScalarType::RuntimeArray { element: left, .. },
             ScalarType::RuntimeArray { element: right, .. },
-        ) => scalar_type_equal(left, right),
+        ) => scalar_type_equal_with_array_widening(left, right, allow_array_widening),
         (
             ScalarType::RuntimeArray { element: left, .. },
             ScalarType::Array { element: right, .. },
@@ -1413,7 +1423,8 @@ fn scalar_type_equal(left: &ScalarType, right: &ScalarType) -> bool {
         | (
             ScalarType::Array { element: left, .. },
             ScalarType::RuntimeArray { element: right, .. },
-        ) => scalar_type_equal(left, right),
+        ) => allow_array_widening
+            && scalar_type_equal_with_array_widening(left, right, allow_array_widening),
         (ScalarType::Named { name: left, .. }, ScalarType::Named { name: right, .. }) => {
             left == right
         }
@@ -1432,12 +1443,12 @@ fn scalar_type_equal(left: &ScalarType, right: &ScalarType) -> bool {
                     .outputs
                     .iter()
                     .zip(&right_outputs.outputs)
-                    .all(|(left, right)| scalar_type_equal(&left.ty, &right.ty))
+                    .all(|(left, right)| scalar_type_equal_with_array_widening(&left.ty, &right.ty, false))
                 && left_parameters.len() == right_parameters.len()
                 && left_parameters
                     .iter()
                     .zip(right_parameters)
-                    .all(|(left, right)| scalar_type_equal(left, right))
+                    .all(|(left, right)| scalar_type_equal_with_array_widening(left, right, false))
         }
         (ScalarType::RawPointer(_), _) | (_, ScalarType::RawPointer(_)) => false,
         (ScalarType::CheckedReference { .. }, _) | (_, ScalarType::CheckedReference { .. }) => {

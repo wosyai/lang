@@ -11260,3 +11260,30 @@ if (small != 9 || wide != 1.25) { core.system_panic(); };
         assert!(prepared.is_ok(), "{:?}", prepared.err());
     }
 }
+
+#[test]
+fn array_value_widening_does_not_change_callable_abi() {
+    let token = ByteSpan::new(0, 0);
+    let fixed = ScalarType::Array {
+        element: Box::new(ScalarType::U8),
+        length: 2,
+        length_span: token,
+        span: token,
+    };
+    let dynamic = ScalarType::RuntimeArray {
+        element: Box::new(ScalarType::U8),
+        span: token,
+    };
+    let callable = |parameter, output| ScalarType::Callable {
+        outputs: ScalarOutputSequence {
+            outputs: vec![ScalarOutput { ty: output, span: token }],
+            span: token,
+        },
+        parameters: vec![parameter],
+    };
+    assert!(scalar_type_equal(&fixed, &dynamic));
+    let exact = callable(fixed.clone(), fixed.clone());
+    assert!(scalar_type_equal(&exact, &exact));
+    assert!(!scalar_type_equal(&exact, &callable(dynamic.clone(), fixed.clone())));
+    assert!(!scalar_type_equal(&exact, &callable(fixed, dynamic)));
+}
