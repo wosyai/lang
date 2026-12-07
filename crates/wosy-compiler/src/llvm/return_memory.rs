@@ -305,9 +305,7 @@ fn capture_inline_return<'ctx, 'module>(
         BasicValueEnum::PointerValue(address) => {
             let value = state.builder.build_load(bytes, address, "inline_return_value")
                 .map_err(builder_error)?;
-            if matches!(output.ty, ScalarType::Enum(_)) {
-                runtime_array::clear_inline_owners(context, state, address, &output.ty)?;
-            }
+            runtime_array::clear_inline_owners(context, state, address, &output.ty)?;
             Ok(EmitValue::Basic(value))
         }
         _ => Err("fixed copy return has no value storage".into()),

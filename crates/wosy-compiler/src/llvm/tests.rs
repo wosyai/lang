@@ -10232,3 +10232,32 @@ u8() inspect = fn {
         }
     }
 }
+
+#[test]
+fn returned_owned_array_record_keeps_descriptor_bytes_across_sequential_calls() {
+    let text = "%%start
+struct Packet { u8[] bytes; i64 start; }
+Packet(u8) make = fn(value) {
+    u64 length = 1;
+    u8[length] storage;
+    storage[0] = value;
+    Packet packet = { .bytes = storage; .start = 0; };
+    packet
+};
+u8() inspect = fn {
+    Packet first = make(3);
+    Packet second = make(8);
+    first.bytes[0] + second.bytes[0]
+};
+%%end";
+    for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = emitted.expect("record return preserves the caller's descriptor").to_text();
+            assert!(llvm.contains("inline_return_value"), "{llvm}");
+            assert!(!llvm.contains("ret ptr %packet"), "{llvm}");
+        }
+    }
+}
