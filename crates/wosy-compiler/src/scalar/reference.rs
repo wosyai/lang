@@ -1495,9 +1495,12 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let parent = OccurrenceParent::Expression(ordinal);
         let calls = self.call_sites;
         match expression {
-            ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } =>
-                self.match_result(scrutinee, arms, scrutinee_type.as_deref(), span, scope, parent, None)
-                    .map(|result| result.scalar.unwrap_or(ReferenceValue::Other)),
+            ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } => {
+                let output = calls.structure.checked_types.expressions.get(&ordinal);
+                self.match_result(scrutinee, arms, scrutinee_type.as_deref(), span, scope, parent,
+                    output.map(std::slice::from_ref))
+                    .map(|result| result.scalar.unwrap_or(ReferenceValue::Other))
+            }
             ScalarExpression::EnumConstructor { arguments, .. } => {
                 for (index, argument) in arguments.iter().enumerate() {
                     let child = self.expression_ordinal(parent, OccurrenceEdge::AggregateElement(index));
