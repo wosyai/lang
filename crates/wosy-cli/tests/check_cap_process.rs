@@ -7876,3 +7876,35 @@ fn direct_and_nonfinal_imported_selections_preserve_the_authored_return() {
         }
     }
 }
+
+#[test]
+fn composed_imports_preserve_a_signed_literal_selected_against_an_independent_formal() {
+    let provider=r#"%%start
+        i16(i16,bool,i16) select = fn(a,enabled,b) {
+            if (enabled && a > b) { a } else { -9 }
+        };
+    %%end"#;
+    let caller=r#"%%start
+        lib = namespace dep "main.w";
+        i16(i16,bool,i16,i16) choose = fn(x,gate,y,z) {
+            i16 first = lib.select(x,gate,y);
+            i16 second = lib.select(first,gate,z);
+            second
+        };
+        proof imported_literal for choose(x,gate,y,z) -> (out)
+            where (gate && x <= -9) ensures (out >= core.old(x)) {}
+    %%end"#;
+    for layout in ["native","wasm-wasip1"] {
+        let p=Fixture::new();
+        p.package("dep",layout,"dev","",provider);
+        for flags in [&["--declared-package"][..], &["--declared-package", "--all-errors"]] {
+            p.package("",layout,"dev","[dependencies.dep]\npath=\"dep\"",caller);
+            assert_terminal(&p.run(flags),0,b"",b"");
+            p.package("",layout,"dev","[dependencies.dep]\npath=\"dep\"",&caller.replace("out >=", "out >"));
+            let result=p.run(flags);
+            let message=String::from_utf8_lossy(&result.stderr);
+            assert_eq!(result.status.code(),Some(1),"{result:?}");
+            assert!(message.contains("imported_literal") && message.contains("proof obligation failed"),"{message}");
+        }
+    }
+}
