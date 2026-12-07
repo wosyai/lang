@@ -1,12 +1,12 @@
 //! Exact finite feasibility for integer differences within one typed box.
 use super::{charge_call_work, BigInt};
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Arc {
     pub(super) left: usize,
     pub(super) right: usize,
     // x[left] - x[right] <= limit; strict integer order uses -1.
-    pub(super) limit: i8,
+    pub(super) limit: BigInt,
 }
 
 pub(super) struct DifferenceBounds {
@@ -32,8 +32,7 @@ impl DifferenceBounds {
         for arc in constraints {
             if arc.left >= constant || arc.right >= constant { return None; }
             let slot = greatest.get_mut(arc.left)?.get_mut(arc.right)?;
-            let limit = BigInt::from(arc.limit);
-            if limit < *slot { *slot = limit; }
+            if arc.limit < *slot { slot.clone_from(&arc.limit); }
         }
         for via in 0..count {
             for from in 0..count {

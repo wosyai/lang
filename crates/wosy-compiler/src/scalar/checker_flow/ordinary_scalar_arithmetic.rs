@@ -33,7 +33,7 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
     expected: &'a ScalarType,
     domains: &[IntegerSet],
     classes: &[usize],
-    orders: &[(usize, IntegerRelation, usize)],
+    orders: &[(usize, IntegerRelation, usize, BigInt)],
     relation: IntegerRelation,
     bound: RectangleBound<'_>,
 ) -> Option<(bool, Option<SymbolicLiteralFailure<'a>>)> {
@@ -168,7 +168,7 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
                 let middle: Vec<_> = hulls.iter().map(|(lo, hi)| lo + ((hi - lo) >> 1u8)).collect();
                 let coordinates = middle.iter().collect::<Vec<_>>();
                 let evaluated = arcs.iter().all(|arc|
-                    coordinates[arc.left] - coordinates[arc.right] <= BigInt::from(arc.limit))
+                    coordinates[arc.left] - coordinates[arc.right] <= arc.limit)
                     && if let Some((value, row)) = witness(&coordinates) {
                         if violates(&value, &coordinates) {
                             return Some((true, Some(rejected(value, row))));
@@ -198,7 +198,7 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
 }
 
 fn expand_orders(
-    orders: &[(usize, IntegerRelation, usize)], dimensions: &[usize], work: &mut usize,
+    orders: &[(usize, IntegerRelation, usize, BigInt)], dimensions: &[usize], work: &mut usize,
 ) -> Option<Vec<Vec<OrderArc>>> {
     let mut result = vec![Vec::new()];
     let less = IntegerRelation::from_operator(&BinaryOperator::Less)?;
@@ -206,26 +206,34 @@ fn expand_orders(
     let greater = IntegerRelation::from_operator(&BinaryOperator::Greater)?;
     let greater_equal = IntegerRelation::from_operator(&BinaryOperator::GreaterEqual)?;
     let distinct = IntegerRelation::from_operator(&BinaryOperator::NotEqual)?;
-    for &(left, relation, right) in orders {
-        let left = *dimensions.get(left)?;
-        let right = *dimensions.get(right)?;
-        let forward = OrderArc { left, right, limit: -1 };
-        let reverse = OrderArc { left: right, right: left, limit: -1 };
+    let equal = IntegerRelation::from_operator(&BinaryOperator::Equal)?;
+    for (left, relation, right, offset) in orders {
+        let left = *dimensions.get(*left)?;
+        let right = *dimensions.get(*right)?;
+        let upper = |limit| OrderArc { left, right, limit };
+        let lower = |limit| OrderArc { left: right, right: left, limit };
         charge_call_work(work, result.len())?;
-        if relation == distinct {
+        if *relation == distinct {
+            let forward = upper(offset - 1u8);
+            let reverse = lower(-offset - 1u8);
             result = result.into_iter().flat_map(|mut forward_state| {
                 let mut reverse_state = forward_state.clone();
-                forward_state.push(forward);
-                reverse_state.push(reverse);
+                forward_state.push(forward.clone());
+                reverse_state.push(reverse.clone());
                 [forward_state, reverse_state]
             }).collect();
+        } else if *relation == equal {
+            for state in &mut result {
+                state.push(upper(offset.clone()));
+                state.push(lower(-offset));
+            }
         } else {
-            let arc = if relation == less { forward }
-                else if relation == less_equal { OrderArc { limit: 0, ..forward } }
-                else if relation == greater { reverse }
-                else if relation == greater_equal { OrderArc { limit: 0, ..reverse } }
+            let arc = if *relation == less { upper(offset - 1u8) }
+                else if *relation == less_equal { upper(offset.clone()) }
+                else if *relation == greater { lower(-offset - 1u8) }
+                else if *relation == greater_equal { lower(-offset) }
                 else { return None; };
-            for state in &mut result { state.push(arc); }
+            for state in &mut result { state.push(arc.clone()); }
         }
     }
     Some(result)

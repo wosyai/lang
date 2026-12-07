@@ -27,7 +27,7 @@ pub(super) enum CheckerPredicate {
     #[cfg_attr(not(feature = "internal-checker"), allow(dead_code))]
     ProofReflexiveBranch(bool),
     #[cfg_attr(not(feature = "internal-checker"), allow(dead_code))]
-    ProofEntryRelation { left: ReferenceBindingId, right: ReferenceBindingId, ty: ScalarType, relation: IntegerRelation },
+    ProofEntryRelation { left: ReferenceBindingId, right: ReferenceBindingId, ty: ScalarType, relation: IntegerRelation, offset: BigInt },
     Integer(IntegerPredicate),
     EntryDomain { binding: ReferenceBindingId, values: IntegerSet },
     DirectiveDisjunction {
