@@ -14626,6 +14626,7 @@ fn exact_integer_entry_row(exact: &[&BigInt]) -> IntegerRow {
 }
 
 #[cfg(feature = "internal-checker")]
+#[derive(Clone)]
 enum ParallelScalarSource {
     Copy(usize),
     Literal(Rc<IntegerSet>),
@@ -14635,48 +14636,84 @@ enum ParallelScalarSource {
 fn ordinary_parallel_assignment(
     calls: &FunctionCallSites, roots: &mut IntegerRoots<'_>, position: BlockPosition, state: IntegerInputs,
 ) -> Option<IntegerInputs> {
-    let group = calls.assignments.get(&(position.block, position.item))?;
-    let count = group.destinations().len();
-    if count < 2 || group.rhs_evaluations().len() != count
-        || group.projected_outputs().len() != 0 || roots.projected_entry_axis.is_some()
-    {
+    let authored = exact_lexical_scalar_assignment_members(calls, position)?;
+    if authored.len() < 2 || roots.projected_entry_axis.is_some() { return None; }
+
+    let width = roots.axes.len();
+    let mut destinations = vec![false; width];
+    let mut members = Vec::with_capacity(authored.len());
+    charge_call_work(roots.ordinary_local_work.get_or_insert(0),
+        width.saturating_add(authored.len().saturating_mul(8)))?;
+    for (binding, expected, rhs, _) in authored {
+        let (axis, ty) = roots.lookup(binding)?;
+        if axis < roots.parameters || ty != expected || std::mem::replace(destinations.get_mut(axis)?, true) {
+            return None;
+        }
+        members.push((axis, ty, rhs));
+    }
+
+    // Keep each lane in its old storage coordinates until the complete group
+    // is evaluated. A later RHS can therefore still read any old destination
+    // and correlated choices refine the same old row, not a new value.
+    let mut lanes = vec![(state, Vec::<ParallelScalarSource>::new())];
+    for &(_, ty, rhs) in &members {
+        if !matches!(calls.conditionals.get(&rhs), Some(ConditionalRegion::Value { .. })) {
+            let value = lexical_parallel_operand(calls, roots, ty, rhs)?;
+            for (_, sources) in &mut lanes {
+                charge_call_work(roots.ordinary_local_work.get_or_insert(0), 1)?;
+                sources.push(value.clone());
+            }
+            continue;
+        }
+        let mut selected = Vec::new();
+        for (path, sources) in lanes {
+            let ConditionalRegion::Value { condition, .. } = calls.conditionals.get(&rhs)? else { return None; };
+            for (branch, (mut lane, arm)) in ordinary_scalar_conditional_lanes(calls, roots, path, rhs, false)?.into_iter().enumerate() {
+                if lane.is_unreachable() { continue; }
+                // Execute a pure typed leaf only. A block containing
+                // observable statements needs the ordinary block cursor.
+                if let Some(history) = roots.callable_history {
+                    let at = calls.occurrences.get(condition.0)?.span;
+                    history.borrow_mut().append_rows(&mut lane, at, branch == 0)?;
+                }
+                let leaf = checked_conditional_scalar_leaf(&calls.structure, arm)?;
+                let value = lexical_parallel_operand(calls, roots, ty, leaf)?;
+                charge_call_work(roots.ordinary_local_work.get_or_insert(0), sources.len().saturating_add(1))?;
+                let mut extended = sources.clone();
+                extended.push(value);
+                selected.push((lane, extended));
+            }
+        }
+        lanes = selected;
+    }
+
+    let mut joined = IntegerInputs::default();
+    let work = roots.ordinary_local_work.get_or_insert(0);
+    for (path, sources) in lanes {
+        charge_call_work(work, width.saturating_add(sources.len()))?;
+        let mut changes = vec![None; width];
+        for ((axis, _, _), source) in members.iter().zip(sources) { changes[*axis] = Some(source); }
+        let mut updated = path.parallel_overwrite(&changes, work)?;
+        charge_call_work(work, updated.0.len())?;
+        joined.0.append(&mut updated.0);
+    }
+    Some(joined)
+}
+
+#[cfg(feature = "internal-checker")]
+fn lexical_parallel_operand(
+    calls: &FunctionCallSites, roots: &IntegerRoots<'_>, ty: &ScalarType, expr: OccurrenceOrdinal,
+) -> Option<ParallelScalarSource> {
+    let structure = &calls.structure;
+    if structure.checked_types.expressions.get(&expr)? != ty || structure.checker_contextual_occurrences.contains(&expr) {
         return None;
     }
-    let structure = &calls.structure;
-    let width = roots.axes.len();
-    let mut work = roots.ordinary_local_work.take().unwrap_or_default();
-    charge_call_work(&mut work, width.saturating_add(count.saturating_mul(8)))?;
-    let mut changes = (0..width).map(|_| None).collect::<Vec<_>>();
-    for (index, (destination, rhs)) in group.destinations().zip(group.rhs_evaluations()).enumerate() {
-        if destination.position != index || rhs.position != index
-            || structure.checker_contextual_occurrences.contains(&destination.destination)
-            || structure.checker_contextual_occurrences.contains(&rhs.expression)
-        {
-            return None;
-        }
-        let DirectDestinationIdentity::Existing(binding) = calls.prepared_direct_destination(destination.destination)?
-            else { return None; };
-        let (axis, ty) = roots.lookup(binding)?;
-        if axis < roots.parameters || changes[axis].is_some()
-            || (!is_integer_type(ty) && *ty != ScalarType::Bool)
-            || !matches!(&destination.replacement, AssignmentReplacement::Resolved(resolved) if resolved == ty)
-            || structure.checked_types.expressions.get(&rhs.expression)? != ty
-        {
-            return None;
-        }
-        let operand = if let Some(value) = scalar_call_literal(structure, rhs.expression, ty, true) {
-            ParallelScalarSource::Literal(Rc::new(IntegerSet::singleton(value)))
-        } else {
-            let PlainNameIdentity::Lexical(source) = calls.prepared_plain_name(rhs.expression)? else { return None; };
-            let (source, source_ty) = roots.lookup(source)?;
-            if source_ty != ty { return None; }
-            ParallelScalarSource::Copy(source)
-        };
-        changes[axis] = Some(operand);
+    if let Some(value) = scalar_call_literal(structure, expr, ty, true) {
+        return Some(ParallelScalarSource::Literal(Rc::new(IntegerSet::singleton(value))));
     }
-    let state = state.parallel_overwrite(&changes, &mut work)?;
-    roots.ordinary_local_work = Some(work);
-    Some(state)
+    let PlainNameIdentity::Lexical(binding) = calls.prepared_plain_name(expr)? else { return None; };
+    let (axis, source_ty) = roots.lookup(binding)?;
+    (source_ty == ty).then_some(ParallelScalarSource::Copy(axis))
 }
 
 #[cfg(feature = "internal-checker")]

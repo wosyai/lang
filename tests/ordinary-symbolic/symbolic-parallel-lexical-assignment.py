@@ -1,0 +1,91 @@
+"""Independent symbolic roots preserve paths and pre-state across scalar writes."""
+from pathlib import Path
+import subprocess, sys, tempfile
+
+cli=Path(sys.argv[1]).resolve()
+manifest = '''
+[package]
+name = "app"
+default_target = "app"
+source_root = "src"
+[comments]
+categories = []
+[builders]
+[runners]
+[targets.app]
+root = "src/main.w"
+[targets.app.artifacts.main]
+artifact = "RuntimeStdio"
+[targets.app.artifacts.main.profiles.dev]
+backend = "llvm"
+output = "{output}"
+builder = "never"
+run_runner = "never"
+[targets.app.profiles.dev]
+main_artifact = "main"
+'''
+def report(code,label,selection=None):
+    files = '[]' if selection is None else '[{ .path = "' + selection[0] + '"; .state = '+selection[1]+'; }]'
+    return '{ .stdout = ""; .stderr = "'+label+'"; .code = '+str(code)+'; .files = '+files+'; }'
+def interval(minimum,maximum):
+    return f'{{"type":{{"kind":"i8"}},"value":{{"kind":"range","minimum":{minimum},"maximum":{maximum}}}}}\n'.encode()
+positive_partial = f"""%%start
+    unit(i8) audit = fn(input) {{
+        i8 current = 2;
+        i8 sibling = 4;
+        current, sibling = if (input > 0) {{ input }} else {{ 5 }},
+                           if (input > 0) {{ current }} else {{ input }};
+        if (input > 0) {{
+            core.require(sibling == 2, {report(190,"DESTINATION-WRITTEN-EARLY")});
+            core.require(current <= 0, {report(191,"POSITIVE",("state.json","current"))});
+        }} else {{
+            core.require(current == 5, {report(192,"WRONG-ARM")});
+            core.require(sibling > 0, {report(193,"NEGATIVE",("branch.json","sibling"))});
+        }};
+    }};
+%%end"""
+plain = positive_partial.replace(
+    """current, sibling = if (input > 0) { input } else { 5 },
+                           if (input > 0) { current } else { input };""",
+    "current, sibling = input, current;",
+).replace("current == 5", "sibling == 2").replace("sibling > 0", "current > 0")
+plain = plain.replace('.path = "branch.json"; .state = sibling', '.path = "branch.json"; .state = current')
+two_paths = f"""%%start
+    unit(i8) audit = fn(input) {{
+        i8 selected = 2;
+        i8 preceding = 4;
+        selected, preceding = if (input > 0) {{ 5 }} else {{ 5 }}, selected;
+        core.require(preceding == 2, {report(190,"BAD-PRESTATE")});
+        core.require(selected != 5, {report(194,"BOTH")});
+    }};
+%%end"""
+cases = (
+    ("plain-symbolic-writes", plain, 191, b"POSITIVE", b"NEGATIVE",
+        {"state.json": interval(1,127)}, {"branch.json": interval(-128,0)}),
+    ("correlated-symbolic-writes", positive_partial, 191, b"POSITIVE", b"NEGATIVE",
+        {"state.json": interval(1,127)}, {"branch.json": interval(-128,0)}),
+    ("equal-values-retain-structural-branches", two_paths, 194, b"BOTH", b"BOTH", {}, {}),
+)
+
+count=0
+with tempfile.TemporaryDirectory(prefix="dev3-projected-narrow-") as path:
+    root=Path(path)
+    (root/"src").mkdir()
+    for target in ("native","wasm-wasip1"):
+        (root/"wosy.toml").write_text(manifest.format(output=target))
+        for name,text,code,stderr,later,files,other in cases:
+            (root/"src/main.w").write_text(text)
+            for scope in ((),("--main-flow-only",),("--declared-package",)):
+                for quota in ((),("--all-errors",)):
+                    run=subprocess.run([cli,"check",*scope,*quota],cwd=root,capture_output=True,timeout=20)
+                    output=root/".wosy/outputs/check"
+                    observed={p.name:p.read_bytes() for p in output.glob("*.json")}
+                    print(target,name,scope,quota,run.returncode,run.stderr,observed,flush=True)
+                    if scope == ("--main-flow-only",):
+                        assert (run.returncode,run.stdout,run.stderr,observed) == (0,b"",b"",{}),run
+                    else:
+                        assert (run.returncode,run.stdout,run.stderr) == (code,b"",stderr+(later if quota else b"")),run
+                        assert observed == (files|other if quota else files),observed
+                    for p in output.glob("*.json"): p.unlink()
+                    count+=1
+print(f"{count} symbolic parallel lexical assignment checks passed")

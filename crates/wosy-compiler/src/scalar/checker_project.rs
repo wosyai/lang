@@ -17556,16 +17556,26 @@ fn closed_scoped_contextual_integer_counter(body: &FunctionCallSites) -> bool {
 fn closed_conditional_scalar_unit(body: &FunctionCallSites) -> bool {
     use super::reference::CheckerOrdinaryScalarLocalKind as LocalKind;
     let structure = &body.structure;
+    let symbolic_writes = !body.assignments.is_empty() && body.assignments.keys().all(|&(block, item)| {
+        super::checker_flow::exact_lexical_scalar_assignment_members(
+            body, super::control::BlockPosition { block, item },
+        ).is_some_and(|members| members.len() > 1 && members.into_iter().all(|(_, ty, expr, _)| {
+            matches!(body.prepared_plain_name(expr), Some(super::reference::PlainNameIdentity::Lexical(_)))
+                || (is_integer_type(ty) && structure.checker_integer_literals.contains_key(&expr))
+                || (*ty == ScalarType::Bool && structure.checker_ordinary_literal_atoms.contains_key(&expr))
+                || matches!(body.conditionals.get(&expr), Some(ConditionalRegion::Value { .. }))
+        }))
+    });
     body.checker_returns_unit() && body.contextual_formal().is_none()
         && body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty))
         && body.call_occurrences.is_empty() && structure.checker_direct_targets.is_empty()
         && body.callable_escapes.is_empty() && body.arms.is_empty() && body.allocation_length_calls.is_empty()
-        && body.assignments.is_empty()
+        && (body.assignments.is_empty() || symbolic_writes)
         && structure.module_storage_uses.is_empty() && structure.checker_selected_snapshots.is_empty()
         && !structure.has_ordinary_contextual_places()
         && !structure.checker_has_bool_contextual_declaration && structure.checker_ordinary_directive_calls.is_empty()
         && structure.blocks.iter().all(|block| !block.unsafe_context)
-        && structure.checker_ordinary_scalar_locals.values().any(|local| matches!(local.kind, LocalKind::Conditional))
+        && (symbolic_writes || structure.checker_ordinary_scalar_locals.values().any(|local| matches!(local.kind, LocalKind::Conditional)))
         && structure.checker_ordinary_scalar_locals.values().all(|local|
             matches!(local.kind, LocalKind::Conditional | LocalKind::Copy | LocalKind::BoolLiteral(_) | LocalKind::BoolComparison(_)))
         && witness_history_directives_mode(body, true, false, true)
