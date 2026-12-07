@@ -12374,7 +12374,8 @@ impl SelectedSymbolicProof<'_, '_> {
                 closed_symbolic_arithmetic_forwarder(runtime.project, runtime.calls, target, calls, &result.ty)
                     .filter(|(chain, ..)| chain.iter().all(|callee| {
                         runtime.visits.is_none_or(|visits| visits.get(callee.0) == Some(&InitializationVisit::Completed))
-                            && self.watched.first.0 != *callee && !self.watched.other.contains_key(callee)
+                            && ((self.watched.first.0 != *callee && !self.watched.other.contains_key(callee))
+                                || self.watched.dormant_arithmetic_peers.contains(&(target, *callee)))
                     }))
                     .map(|(_, provider, output)| (provider, Some(output)))
             } else { None };
@@ -13666,6 +13667,7 @@ struct MainFlowProofObserver<'a> {
     pure_affine_target: Option<PreparedCallable>,
     character_initializers: bool,
     nested_scalar_routes: HashSet<PreparedCallable>,
+    dormant_arithmetic_peers: HashSet<(PreparedCallable, PreparedCallable)>,
     named_exact_work: usize,
     qualified_catalog: bool,
     active: bool,
@@ -13679,7 +13681,8 @@ impl<'a> MainFlowProofObserver<'a> {
         Self {
             character_initializers: first.0.literal_leaf == Some(ProofLiteralType::Character),
             first: (target, MainFlowProofTarget::new(first)), other: HashMap::new(),
-            pure_affine_target: None, nested_scalar_routes: HashSet::new(), named_exact_work: 0, qualified_catalog: false,
+            pure_affine_target: None, nested_scalar_routes: HashSet::new(),
+            dormant_arithmetic_peers: HashSet::new(), named_exact_work: 0, qualified_catalog: false,
             active: false, incomplete: false, diagnostics: Vec::new(),
         }
     }
@@ -19452,6 +19455,8 @@ fn run_private_named_after_startup(
     let mut forwarding_bare = Vec::new();
     let named_targets: HashSet<_> = plans.iter().chain(ranked.iter()).map(|plan| plan.target).collect();
     let mut dependent_rectangle_roster = false;
+    let mut dormant_arithmetic_peers = HashSet::new();
+    let mut symbolic_forwarders = Vec::new();
     let mut initialized_arithmetic_providers = Vec::new();
     let mut targets = HashMap::with_capacity(plans.len());
     let mut shared_bare_targets = HashSet::new();
@@ -19488,6 +19493,24 @@ fn run_private_named_after_startup(
         let exact_forwarding = rectangular_bound && dependent_forwarder.as_ref().is_some_and(|(chain, ..)|
             chain.iter().all(|callee| !named_targets.contains(callee)));
         if exact_forwarding { forwarding_bare.push(plan.target); }
+        // An independently selected provider is not a premise of
+        // the caller's proof. Permit an exact ordinary lexical edge
+        // only when both proof roots will remain independently dormant.
+        if rectangular_bound && !has_dormant && scope != ScalarCheckerScope::MainFlowOnly {
+            if let Some(([peer], peer_body, _)) = dependent_forwarder.as_ref()
+                .map(|(chain, body, output)| (chain.as_slice(), body, output))
+            {
+                let selected = plans.iter().filter(|candidate| candidate.target == *peer).collect::<Vec<_>>();
+                if !selected.is_empty() && selected.iter().all(|p| p.has_no_authored_steps()
+                    && matches!(&p.typed.goal, TypedProofGoal::Literal { .. })
+                    && super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(peer_body, p.typed.result_type))
+                {
+                    let (_, _, origin, _) = ranked_scalar_return_origin(body).ok_or(ProjectCheck::Unsupported)?;
+                    dormant_arithmetic_peers.insert((plan.target, *peer));
+                    symbolic_forwarders.push((plan.proof_source, plan.target.1, origin.call));
+                }
+            }
+        }
         if let Some((chain, ..)) = dependent_forwarder.filter(|_| rectangular_bound && !has_dormant) {
             for provider in chain {
                 let source = &project.modules.get(provider.0).ok_or(ProjectCheck::MissingRoot)?.source;
@@ -19578,8 +19601,15 @@ fn run_private_named_after_startup(
             .chain(forwarder.iter().map(|(_, span, _)| (root, *span))),
         ranked.as_ref().map(|plan| (plan.proof_source, plan.target.1, plan.function.name_span)),
         forwarder.map(|(wrapper, _, site)| (wrapper.1, site)), &dormant_sources,
-        expected.is_none() && ranked.is_none(), &qualified_imports)
+        expected.is_none() && ranked.is_none(), &qualified_imports, &symbolic_forwarders)
         .ok_or(ProjectCheck::Unsupported)?;
+    for plan in &plans {
+        if dormant_arithmetic_peers.iter().any(|(caller, peer)| *caller == plan.target || *peer == plan.target)
+            && !incoming.get(&(plan.proof_source, plan.function.name_span)).is_some_and(Vec::is_empty)
+        {
+            return Err(ProjectCheck::Unsupported);
+        }
+    }
     for plan in plans.iter().filter(|plan| dormant_targets.contains(&plan.target)) {
         if !incoming.get(&(plan.proof_source, plan.function.name_span)).is_some_and(Vec::is_empty) {
             return Err(ProjectCheck::Unsupported);
@@ -19728,6 +19758,7 @@ fn run_private_named_after_startup(
     if !observed_targets.is_subset(&invoked) { return Err(ProjectCheck::Unsupported); }
     let replayed = if selected_qualified_prefix { &observed_targets } else { &invoked };
     if let Some(observer) = &mut observer {
+        observer.dormant_arithmetic_peers = dormant_arithmetic_peers;
         if !shared_bare_targets.is_empty() {
             let mut costs = HashMap::with_capacity(shared_bare_targets.len());
             for &target in shared_bare_targets.intersection(replayed) {

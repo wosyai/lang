@@ -7473,7 +7473,7 @@ impl ProjectCallSiteResults {
         rank_self: Option<(&'a SourceIdentity, usize, ByteSpan)>,
         forwarder: Option<(usize, OccurrenceOrdinal)>,
     ) -> Option<HashMap<(&'a SourceIdentity, ByteSpan), Vec<OccurrenceOrdinal>>> {
-        Some(self.owned_startup_callable_uses_by_source(caller, sources, declarations, rank_self, forwarder, &[], false, &[])?
+        Some(self.owned_startup_callable_uses_by_source(caller, sources, declarations, rank_self, forwarder, &[], false, &[], &[])?
             .into_iter().map(|(target, sites)| (target, sites.into_iter().map(|(_, site)| site).collect())).collect())
     }
 
@@ -7484,6 +7484,7 @@ impl ProjectCallSiteResults {
         rank_self: Option<(&'a SourceIdentity, usize, ByteSpan)>,
         forwarder: Option<(usize, OccurrenceOrdinal)>,
         dormant: &[&SourceIdentity], allow_initialized_callers: bool, qualified_imports: &[&SourceIdentity],
+        symbolic_forwarders: &[(&SourceIdentity, usize, OccurrenceOrdinal)],
     ) -> Option<HashMap<(&'a SourceIdentity, ByteSpan), Vec<(&'a SourceIdentity, OccurrenceOrdinal)>>> {
         if forwarder.is_some() && (sources.len() != 2 || rank_self.is_none()) { return None; }
         if sources.is_empty() || self.modules.len() != sources.len().checked_add(dormant.len())?
@@ -7573,6 +7574,15 @@ impl ProjectCallSiteResults {
                                 } if source == &module.initialization.source)
                             {
                                 omitted_dormant_lexical_edge = true;
+                                return false;
+                            }
+                            // These exact ordinary edges are pre-validated from the
+                            // typed calling frame. Their callers and providers are
+                            // separately checked to have no startup activation.
+                            if std::ptr::eq(body, function) && symbolic_forwarders.iter().any(|(owner, caller, call)|
+                                *owner == &module.initialization.source && *caller == item
+                                    && body.resolved_call_site(*call).is_some_and(|expected| std::ptr::eq(expected, site)))
+                            {
                                 return false;
                             }
                             let (ResolvedCallTarget::ModuleCallable {
