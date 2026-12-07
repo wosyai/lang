@@ -1324,10 +1324,53 @@ index 4627236..c952df7 100644
      if let Some(previous) = confirmed.get(&key) {
          if *previous != node {
 diff --git a/crates/wosy-cli/src/canonical_loader.rs b/crates/wosy-cli/src/canonical_loader.rs
-index 648189b..7f8f14c 100644
+index 648189b..c8daee8 100644
 --- a/crates/wosy-cli/src/canonical_loader.rs
 +++ b/crates/wosy-cli/src/canonical_loader.rs
-@@ -104,6 +104,16 @@ pub(crate) fn parse_canonical_ordinary_source(
+@@ -33,12 +33,16 @@ pub(crate) enum CanonicalLoadPurpose {
+     LocalProofs,
+     #[cfg(feature = "internal-checker")]
+     PackageProofs(HashSet<PackageRelativePath>, Option<wosy_project::packages::GitDirectory>),
++    #[cfg(feature = "internal-checker")]
++    ObserveCheck(Option<HashSet<PackageRelativePath>>, Option<wosy_project::packages::GitDirectory>),
+ }
+
+ enum CanonicalSourceDeclarations {
+     Ordinary(wosy_compiler::ScalarSourceDeclarations),
+     #[cfg(feature = "internal-checker")]
+     Proof(wosy_compiler::ScalarProofDeclarations),
++    #[cfg(feature = "internal-checker")]
++    Authored(SourceIdentity, Vec<wosy_protocol::Import>),
+ }
+
+ impl CanonicalSourceDeclarations {
+@@ -47,8 +51,25 @@ impl CanonicalSourceDeclarations {
+             Self::Ordinary(declarations) => declarations,
+             #[cfg(feature = "internal-checker")]
+             Self::Proof(proof) => proof.declarations(),
++            #[cfg(feature = "internal-checker")]
++            Self::Authored(..) => unreachable!("authored observation has no compiler declarations"),
+         }
+     }
++
++    fn source(&self) -> &SourceIdentity {
++        #[cfg(feature = "internal-checker")]
++        if let Self::Authored(source, _) = self { return source; }
++        self.declarations().source()
++    }
++
++    fn imports(&self) -> Result<Vec<wosy_protocol::Import>, String> {
++        #[cfg(feature = "internal-checker")]
++        if let Self::Authored(_, imports) = self { return Ok(imports.clone()); }
++        self.declarations().namespaces().map(|ns| wosy_protocol::Import::from_tokens(
++            &ns.package, &ns.path, &ns.binding, ns.span.start, ns.span.end,
++        )).collect()
++    }
++
+ }
+
+ #[derive(Debug)]
+@@ -104,6 +125,16 @@ pub(crate) fn parse_canonical_ordinary_source(
      build_typing: bool,
      #[cfg(feature = "internal-checker")] check_typing: bool,
      persist_in: Option<(&std::path::Path, PersistCst)>,
@@ -1344,7 +1387,7 @@ index 648189b..7f8f14c 100644
  ) -> Result<(String, wosy_compiler::ScalarSourceDeclarations), CanonicalLoadFailure> {
      let (fresh, diagnostics) = parse_source_with_snapshot(source, text, comment_categories);
      if !diagnostics.is_empty() {
-@@ -114,6 +124,7 @@ pub(crate) fn parse_canonical_ordinary_source(
+@@ -114,6 +145,7 @@ pub(crate) fn parse_canonical_ordinary_source(
      if let Some((root, persist_cst)) = persist_in {
          persist_cst(root, &fresh)?;
      }
@@ -1352,7 +1395,7 @@ index 648189b..7f8f14c 100644
      let result = fresh.into_result();
      let declarations = if build_typing {
          wosy_compiler::derive_scalar_build_declarations_from_cst(result.canonical_cst())
-@@ -174,6 +185,8 @@ pub(crate) fn load_explicit_dormant_proof_sources(
+@@ -174,6 +206,8 @@ pub(crate) fn load_explicit_dormant_proof_sources(
      root: &std::path::Path, project: &ProjectContext, configuration: &ProjectConfiguration,
      paths: Vec<PackageRelativePath>, texts: &mut BTreeMap<ProjectSourceIdentity, String>,
      checkout: Option<&wosy_project::packages::GitDirectory>,
@@ -1361,7 +1404,7 @@ index 648189b..7f8f14c 100644
  ) -> Result<Vec<wosy_compiler::ScalarProofDeclarations>, CanonicalLoadFailure> {
      if paths.is_empty() {
          return Ok(Vec::new());
-@@ -211,8 +224,19 @@ pub(crate) fn load_explicit_dormant_proof_sources(
+@@ -211,8 +245,19 @@ pub(crate) fn load_explicit_dormant_proof_sources(
              )?
          };
          let source = canonical_source_identity(identity.project.clone(), &identity.package, &identity.path, &text);
@@ -1383,7 +1426,7 @@ index 648189b..7f8f14c 100644
          texts.insert(identity, text);
          Ok(proof)
      }).collect()
-@@ -302,11 +326,35 @@ pub(crate) fn declared_package_proof_paths(
+@@ -302,11 +347,35 @@ pub(crate) fn declared_package_proof_paths(
  }
 
  pub(crate) fn load_canonical_project_inputs(
@@ -1419,8 +1462,59 @@ index 648189b..7f8f14c 100644
  ) -> Result<CanonicalProjectInputs, CanonicalLoadFailure> {
      let root_path = PackageRelativePath::new(project.source_root.clone())?;
      let root_project = root.to_string_lossy().into_owned();
-@@ -402,20 +450,55 @@ pub(crate) fn load_canonical_project_inputs(
+@@ -321,7 +390,7 @@ pub(crate) fn load_canonical_project_inputs(
+     )]);
+     #[cfg(feature = "internal-checker")]
+     let own_checkout = match &purpose {
+-        CanonicalLoadPurpose::PackageProofs(_, checkout) => checkout.as_ref(),
++        CanonicalLoadPurpose::PackageProofs(_, checkout) | CanonicalLoadPurpose::ObserveCheck(_, checkout) => checkout.as_ref(),
+         _ => None,
+     };
+     #[cfg(not(feature = "internal-checker"))]
+@@ -332,7 +401,7 @@ pub(crate) fn load_canonical_project_inputs(
+     let mut pending = VecDeque::from([(project.package.as_str(), root_path, root_file)]);
+     #[cfg(feature = "internal-checker")]
+     let dormant_roots = match &purpose {
+-        CanonicalLoadPurpose::PackageProofs(sources, _) => {
++        CanonicalLoadPurpose::PackageProofs(sources, _) | CanonicalLoadPurpose::ObserveCheck(Some(sources), _) => {
+             let mut paths: Vec<_> = sources.iter().cloned().collect();
+             paths.sort_unstable();
+             let mut roots = Vec::with_capacity(paths.len());
+@@ -371,7 +440,8 @@ pub(crate) fn load_canonical_project_inputs(
+         };
+         let source_path = package_root.join(path.as_path());
+         #[cfg(feature = "internal-checker")]
+-        if let CanonicalLoadPurpose::PackageProofs(sources, checkout) = &purpose {
++        if let CanonicalLoadPurpose::PackageProofs(sources, checkout)
++            | CanonicalLoadPurpose::ObserveCheck(Some(sources), checkout) = &purpose {
+             if package == project.package
+                 && (!sources.contains(&path)
+                     || if checkout.is_some() { checked_git_source.is_none() }
+@@ -400,22 +470,78 @@ pub(crate) fn load_canonical_project_inputs(
+             _ => false,
+         };
          let (text, declarations) = match &purpose {
++            #[cfg(feature = "internal-checker")]
++            CanonicalLoadPurpose::ObserveCheck(..) => {
++                let identity = ProjectSourceIdentity::new(project_identity.to_owned(), package.to_owned(), path.clone());
++                let (text, cst) = if let Some(cst) = retained(&identity, &source)? {
++                    if cst.source != source { return Err("restored Check CST belongs to a different source".to_owned().into()); }
++                    (text, cst)
++                } else {
++                    let (fresh, diagnostics) = parse_source_with_snapshot(source.clone(), text, &project.comment_categories);
++                    if !diagnostics.is_empty() {
++                        return Err(canonical_syntax_failure(wosy_compiler::ParseOutput {
++                            result: fresh.into_result(), diagnostics,
++                        }));
++                    }
++                    observe(&identity, &fresh)?;
++                    let result = fresh.into_result();
++                    let cst = result.canonical_cst().clone();
++                    (result.text, cst)
++                };
++                let imports = wosy_protocol::imports_from_cst(&cst.root)?;
++                (text, CanonicalSourceDeclarations::Authored(source, imports))
++            }
              #[cfg(feature = "internal-checker")]
              _ if parse_proofs => {
 -                let parse = if matches!(&purpose, CanonicalLoadPurpose::LocalProofs | CanonicalLoadPurpose::PackageProofs(..)) {
@@ -1485,9 +1579,12 @@ index 648189b..7f8f14c 100644
                      source, text, &project.comment_categories,
                      matches!(&purpose, CanonicalLoadPurpose::Build(_)),
                      #[cfg(feature = "internal-checker")]
-@@ -426,7 +509,8 @@ pub(crate) fn load_canonical_project_inputs(
+@@ -424,21 +550,19 @@ pub(crate) fn load_canonical_project_inputs(
+                         CanonicalLoadPurpose::Build(persist) => persist.map(|persist| (root, persist)),
+                         #[cfg(feature = "internal-checker")]
                          CanonicalLoadPurpose::Check | CanonicalLoadPurpose::Proof(_) | CanonicalLoadPurpose::LocalProofs
-                             | CanonicalLoadPurpose::PackageProofs(..) => None,
+-                            | CanonicalLoadPurpose::PackageProofs(..) => None,
++                            | CanonicalLoadPurpose::PackageProofs(..) | CanonicalLoadPurpose::ObserveCheck(..) => None,
                      },
 -                )?;
 +                    |fresh| if build || check { observe(&identity, fresh) } else { Ok(()) },
@@ -1495,7 +1592,36 @@ index 648189b..7f8f14c 100644
                  (text, CanonicalSourceDeclarations::Ordinary(declarations))
              }
          };
-@@ -490,7 +574,7 @@ pub(crate) fn load_canonical_project_inputs(
+         on_extraction();
+-        let source = declarations.declarations().source();
++        let source = declarations.source();
+         let mut namespace_edges = Vec::new();
+-        for namespace in declarations.declarations().namespaces() {
+-            let module_path = serde_json::from_str::<String>(&namespace.path)
+-                .map_err(|error| format!("invalid namespace path: {error}"))?;
+-            let module_path = PackageRelativePath::new(module_path.into())?;
+-            let module = packages.resolve(&namespace.package, &module_path)
+-                .ok_or_else(|| format!("dependency package {} is missing", namespace.package))?;
++        for namespace in declarations.imports()? {
++            let module = packages.resolve(&namespace.origin, &namespace.path)
++                .ok_or_else(|| format!("dependency package {} is missing", namespace.origin))?;
+             let target_package = module.package;
+             let already_discovered = discovered
+                 .get(target_package)
+@@ -462,9 +586,9 @@ pub(crate) fn load_canonical_project_inputs(
+                 }
+             }
+             namespace_edges.push(NamespaceEdgeInput {
+-                origin: namespace.package.clone(),
+-                path: module_path,
+-                binding: namespace.binding.clone(),
++                origin: namespace.origin,
++                path: namespace.path,
++                binding: namespace.binding,
+                 span: ProjectSourceSpan {
+                     source: ProjectSourceIdentity::new(
+                         source.project.clone(),
+@@ -490,7 +614,7 @@ pub(crate) fn load_canonical_project_inputs(
          } else {
              nodes.push(node);
          }
@@ -1504,14 +1630,38 @@ index 648189b..7f8f14c 100644
          texts.insert(graph_source, text);
      }
      drop((discovered, pending));
-@@ -504,6 +588,18 @@ pub(crate) fn load_canonical_project_inputs(
+@@ -504,6 +628,42 @@ pub(crate) fn load_canonical_project_inputs(
          Ok(graph) => graph,
          Err(error) => return Err(CanonicalLoadFailure::Graph { error, texts }),
      };
++    #[cfg(feature = "internal-checker")]
++    if matches!(purpose, CanonicalLoadPurpose::ObserveCheck(..)) {
++        return Ok(CanonicalProjectInputs {
++            declarations: Vec::new(), proofs: BTreeMap::new(), reached_dependency_proofs: Vec::new(),
++            initialization_order: Vec::new(), graph, texts,
++        });
++    }
 +    assemble_canonical_project_inputs(&project.package, graph, texts, |node| {
 +        declarations_by_path.remove(&node.source)
 +            .ok_or_else(|| format!("missing canonical CST for {}", node.source.path.as_path().display()))
 +    })
++}
++
++/// Client-side observation computes only authored identities, CST, and
++/// namespace routes. It does not derive declarations, types, CFG or proofs.
++#[cfg(feature = "internal-checker")]
++pub(crate) fn observe_check_graph(
++    root: &std::path::Path,
++    project: &ProjectContext,
++    configuration: &ProjectConfiguration,
++    sources: Option<HashSet<PackageRelativePath>>,
++    checkout: Option<wosy_project::packages::GitDirectory>,
++    retained: impl FnMut(&ProjectSourceIdentity, &SourceIdentity) -> Result<Option<wosy_syntax::CanonicalCstRoot>, String>,
++    observe: impl FnMut(&ProjectSourceIdentity, &wosy_syntax::FreshParseResult) -> Result<(), String>,
++) -> Result<wosy_project::SourceGraph, CanonicalLoadFailure> {
++    let selected = load_canonical_project_inputs_with_authored_retention(root, project, configuration,
++        CanonicalLoadPurpose::ObserveCheck(sources, checkout), || {}, retained, observe)?;
++    Ok(selected.graph)
 +}
 +
 +fn assemble_canonical_project_inputs(
@@ -1523,7 +1673,7 @@ index 648189b..7f8f14c 100644
      let source_identities: Vec<_> = graph.nodes.iter()
          .map(|node| compiler_source_identity(&node.source, &node.content_revision))
          .collect();
-@@ -514,14 +610,7 @@ pub(crate) fn load_canonical_project_inputs(
+@@ -514,14 +674,7 @@ pub(crate) fn load_canonical_project_inputs(
      let mut reached_dependency_proofs = Vec::new();
      let mut derivation_diagnostics = Vec::new();
      for node in &graph.nodes {
@@ -1539,7 +1689,7 @@ index 648189b..7f8f14c 100644
          derivation_diagnostics.extend_from_slice(declarations.declarations().diagnostics());
          let namespace_bindings = node
              .namespace_edges
-@@ -536,7 +625,7 @@ pub(crate) fn load_canonical_project_inputs(
+@@ -536,12 +689,14 @@ pub(crate) fn load_canonical_project_inputs(
              CanonicalSourceDeclarations::Ordinary(declarations) => project_declarations.push((declarations, namespace_bindings)),
              #[cfg(feature = "internal-checker")]
              CanonicalSourceDeclarations::Proof(declarations) => {
@@ -1548,7 +1698,14 @@ index 648189b..7f8f14c 100644
                      proofs.insert(node.source.path.clone(), (declarations, namespace_bindings));
                  } else {
                      reached_dependency_proofs.push((declarations, namespace_bindings));
-@@ -564,6 +653,76 @@ pub(crate) fn load_canonical_project_inputs(
+                 }
+             }
++            #[cfg(feature = "internal-checker")]
++            CanonicalSourceDeclarations::Authored(..) => return Err("authored selection is not a compiler result".to_owned().into()),
+         }
+     }
+     if !derivation_diagnostics.is_empty() {
+@@ -564,6 +719,76 @@ pub(crate) fn load_canonical_project_inputs(
      })
  }
 
@@ -1625,7 +1782,7 @@ index 648189b..7f8f14c 100644
  pub(crate) fn compiler_source_identity(
      source: &ProjectSourceIdentity,
      revision: &ContentRevision,
-@@ -575,3 +734,74 @@ pub(crate) fn compiler_source_identity(
+@@ -575,3 +800,74 @@ pub(crate) fn compiler_source_identity(
          revision.0.clone(),
      )
  }
@@ -1701,7 +1858,7 @@ index 648189b..7f8f14c 100644
 +}
 +
 diff --git a/crates/wosy-cli/src/configured_check.rs b/crates/wosy-cli/src/configured_check.rs
-index dcd5e49..efe4011 100644
+index dcd5e49..9a2cee7 100644
 --- a/crates/wosy-cli/src/configured_check.rs
 +++ b/crates/wosy-cli/src/configured_check.rs
 @@ -9,7 +9,7 @@ use wosy_compiler::{
@@ -1931,7 +2088,7 @@ index dcd5e49..efe4011 100644
  }
 
  #[derive(Debug, PartialEq)]
-@@ -550,6 +610,85 @@ mod tests {
+@@ -550,6 +610,99 @@ mod tests {
          }
      }
 
@@ -1978,6 +2135,7 @@ index dcd5e49..efe4011 100644
 +main_artifact = "main"
 +"#)).unwrap();
 +            let text = r#"%%start
++math = namespace app "src/math.w";
 +i32 value = 5 + 7;
 +core.require(value == 12, { .stdout = "wrong"; .stderr = ""; .code = 1; .files = []; });
 +%%end
@@ -1988,6 +2146,7 @@ index dcd5e49..efe4011 100644
 +            let scope = ScalarCheckerScope::MainFlowOnly;
 +            for (source, expected_reports) in [(text.to_owned(), 0), (text.replace("== 12", "== 11"), 1)] {
 +                std::fs::write(root.join("src/main.w"), source).unwrap();
++                std::fs::write(root.join("src/math.w"), "%%start\ni32() value = fn { 7 };\n%%end\n").unwrap();
 +                let mut files = BTreeMap::new();
 +                let live = prepare_target_from_manifest_with_cst(&root, &configuration, &manifest,
 +                    Some("app"), "dev", scope, Some(Vec::new()), |_, _| Ok(None), |id, fresh| {
@@ -1996,9 +2155,21 @@ index dcd5e49..efe4011 100644
 +                    }).unwrap_or_else(|_| panic!("cannot capture Check fixture"));
 +                let graph = live.graph.clone();
 +                assert_eq!(files.len(), graph.nodes.len());
++                assert_eq!(graph.nodes.len(), 2);
++                // Installed client observes only actual authored CST and
++                // namespace edges. No scalar/Check preparation on this leg.
++                let mut observed = Vec::new();
++                let authored = crate::canonical_loader::observe_check_graph(&root, &project, &configuration,
++                    None, None, |_, _| Ok(None), |id, _| {
++                        observed.push(id.clone());
++                        Ok(())
++                    }).unwrap();
++                assert_eq!(authored, graph);
++                assert_eq!(observed.len(), 2);
 +                let live = live.run().outcome.unwrap();
 +                assert_eq!(live.directives.len(), expected_reports);
 +                std::fs::remove_file(root.join("src/main.w")).unwrap();
++                std::fs::remove_file(root.join("src/math.w")).unwrap();
 +                assert!(load_captured_configured_check(&project, &configuration, graph.clone(),
 +                    BTreeMap::new(), false, &[]).is_err());
 +                let mut forged = graph.clone();
@@ -2017,7 +2188,7 @@ index dcd5e49..efe4011 100644
      #[cfg(windows)]
      #[test]
      fn planned_output_paths_reject_drive_prefixes_in_interior_components() {
-@@ -558,3 +697,4 @@ mod tests {
+@@ -558,3 +711,4 @@ mod tests {
          }
      }
  }
