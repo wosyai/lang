@@ -173,12 +173,30 @@ mod tests {
         let b = query(3, vec![]);
         let c = query(4, vec![]);
         let store = SourceStore::open(&root, 32 * 1024 * 1024)?;
-        let a_id = store.publish_canonical_check_query(&a, b"a").await?;
+        let (a1, a2) = tokio::join!(
+            store.publish_canonical_check_query(&a, b"a"),
+            store.publish_canonical_check_query(&a, b"a"),
+        );
+        let a_id = a1?;
+        assert_eq!(a_id, a2?, "concurrent identical publications must intern once");
         let b_id = store.publish_canonical_check_query(&b, b"b").await?;
         let c_id = store.publish_canonical_check_query(&c, b"c").await?;
         let d = query(5, vec![a_id, b_id]);
         let d_id = store.publish_canonical_check_query(&d, b"d").await?;
         assert!(store.publish_canonical_check_query(&d, b"different").await.is_err());
+        let conflict = query(8, vec![a_id, d_id]);
+        let (left, right) = tokio::join!(
+            store.publish_canonical_check_query(&conflict, b"left"),
+            store.publish_canonical_check_query(&conflict, b"right"),
+        );
+        let (node, proof) = match (left, right) {
+            (Ok(node), Err(_)) => (node, b"left".as_slice()),
+            (Err(_), Ok(node)) => (node, b"right".as_slice()),
+            outcomes => panic!("expected exactly one accepted publication: {outcomes:?}"),
+        };
+        let committed = store.canonical_check_query(&conflict)?.unwrap();
+        assert_eq!(committed.node, node);
+        assert_eq!(committed.proof, proof);
         assert!(store.publish_canonical_check_query(&query(6, vec![NodeId([9; 32])]), b"orphan").await.is_err());
         store.close().await?;
 
