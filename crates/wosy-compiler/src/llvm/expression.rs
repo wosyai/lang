@@ -100,7 +100,13 @@ pub(super) fn emit_expression<'ctx, 'module>(
         ScalarExpression::EnumConstructor { resolved, arguments, .. } =>
             memory::emit_enum_constructor(context, state,
                 resolved.as_ref().ok_or("missing checked enum constructor selection")?, arguments,
-                |state, argument, ty| emit_typed_expression(context, state, argument, ty)),
+                |state, argument, ty| {
+                    let value = emit_typed_expression(context, state, argument, ty)?;
+                    if matches!(ty, ScalarType::RuntimeArray { .. }) {
+                        ownership::transfer_runtime_array_argument(context, state, argument, None)?;
+                    }
+                    Ok(value)
+                }),
         ScalarExpression::Assignment(assignment) => super::emit_assignment(context, state, assignment, true),
         ScalarExpression::Name { name, .. } => {
             if name == "null" {
@@ -421,7 +427,13 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
         ScalarExpression::EnumConstructor { resolved, arguments, .. } =>
             memory::emit_enum_constructor(context, state,
                 resolved.as_ref().ok_or("missing checked enum constructor selection")?, arguments,
-                |state, argument, ty| emit_project_typed_expression(context, state, argument, ty, module, modules)),
+                |state, argument, ty| {
+                    let value = emit_project_typed_expression(context, state, argument, ty, module, modules)?;
+                    if matches!(ty, ScalarType::RuntimeArray { .. }) {
+                        ownership::transfer_runtime_array_argument(context, state, argument, Some(ProjectCallScope { module, modules }))?;
+                    }
+                    Ok(value)
+                }),
         ScalarExpression::Assignment(assignment) => super::emit_project_assignment(context, state, assignment, module, modules, true),
         ScalarExpression::Member {
             receiver,
@@ -2972,6 +2984,8 @@ fn emit_match_value<'ctx, 'module>(
         state.return_owner_flags = owners.clone();
         state.builder.position_at_end(basic_block);
         let storage = state.storage.enter_scope();
+        let outer_owners = state.runtime_array_owners.clone();
+        let outer_allocation = state.runtime_array_allocations.clone();
         let offsets = layout.variant_fields.get(arm.tag.ok_or("match arm tag is absent")? as usize)
             .ok_or("match arm is outside its enum layout")?;
         if arm.bindings.len() != offsets.len() || arm.payload_types.len() != offsets.len() {
@@ -2985,12 +2999,26 @@ fn emit_match_value<'ctx, 'module>(
                 state.builder.build_store(slot, field).map_err(builder_error)?;
                 slot
             } else {
-                field
+                let slot = entry_storage_alloca(context, state, ty, name)?;
+                let value = memory::load_place_value(context, state, field, ty)?;
+                store_value(context, state, slot, ty, value)?;
+                if matches!(ty, ScalarType::RuntimeArray { .. }) {
+                    runtime_array::clear_inline_owners(context, state, field, ty)?;
+                    state.runtime_array_owners.insert(name.clone(), true);
+                    state.runtime_array_allocations.insert(name.clone(), false);
+                }
+                slot
             };
             state.storage.insert(name.clone(), (slot, ty.clone()));
         }
         let value = emit(state, &arm.body)?;
+        if !borrowed {
+            ownership::release_scope_inline_array_owners(context, state, &arm.body, &storage)?;
+            ownership::release_scope_runtime_array_owners(context, state, &outer_owners)?;
+        }
         state.storage.leave_scope(storage);
+        state.runtime_array_owners = outer_owners;
+        state.runtime_array_allocations = outer_allocation;
         let end = state.builder.get_insert_block().ok_or("match arm has no exit")?;
         state.builder.build_unconditional_branch(merge).map_err(builder_error)?;
         values.push((value, end, state.return_owner_flags.clone()));

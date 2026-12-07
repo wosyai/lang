@@ -296,8 +296,8 @@ fn capture_inline_return<'ctx>(
         return Err("invalid fixed copy return arity".into());
     };
     let expected = storage_type(context, &output.ty, state.layouts, state.target_layout)?;
-    if !matches!(output.ty, ScalarType::Struct(_)) || expected != BasicTypeEnum::ArrayType(bytes) {
-        return Err("inline return value does not match its declared struct layout".into());
+    if !matches!(output.ty, ScalarType::Struct(_) | ScalarType::Enum(_)) || expected != BasicTypeEnum::ArrayType(bytes) {
+        return Err("inline return value does not match its declared aggregate layout".into());
     }
     match take_basic(value)? {
         value @ BasicValueEnum::ArrayValue(array) if array.get_type() == bytes =>
@@ -305,6 +305,9 @@ fn capture_inline_return<'ctx>(
         BasicValueEnum::PointerValue(address) => {
             let value = state.builder.build_load(bytes, address, "inline_return_value")
                 .map_err(builder_error)?;
+            if matches!(output.ty, ScalarType::Enum(_)) {
+                runtime_array::clear_inline_owners(context, state, address, &output.ty)?;
+            }
             Ok(EmitValue::Basic(value))
         }
         _ => Err("fixed copy return has no value storage".into()),

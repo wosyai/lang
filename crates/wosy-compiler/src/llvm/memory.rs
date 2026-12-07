@@ -1088,7 +1088,9 @@ pub(super) fn build_aggregate<'ctx, 'module>(
         } else if matches!(output.ty, ScalarType::Enum(_)) && uses_address_value(&output.ty, state.layouts) {
             let slot = take_basic(value)?.into_pointer_value();
             let layout = storage_type(context, &output.ty, state.layouts, state.target_layout)?;
-            state.builder.build_load(layout, slot, "inline_enum_output").map_err(builder_error)?
+            let bytes = state.builder.build_load(layout, slot, "inline_enum_output").map_err(builder_error)?;
+            runtime_array::clear_inline_owners(context, state, slot, &output.ty)?;
+            bytes
         } else {
             take_basic(value)?
         };

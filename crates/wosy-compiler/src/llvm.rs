@@ -4874,7 +4874,7 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
             }
             let temporary = entry_storage_alloca(context, state, &ty, "assignment_value")?;
             store_value(context, state, temporary, &ty, value)?;
-            let value = if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. }) {
+            let value = if memory::uses_address_value(&ty, state.layouts) {
                 EmitValue::Basic(temporary.into())
             } else {
                 EmitValue::Basic(

@@ -10163,3 +10163,36 @@ u8() inspect = fn {
         }
     }
 }
+
+#[test]
+fn tagged_enum_moves_across_authored_function_inputs_and_returns() {
+    let text = "%%start
+enum Data { one(u8); two(u8, u8); }
+Data(u8) make = fn(value) { Data::one(value) };
+u8(Data) read = fn(data) {
+    match (data) {
+        one(value) { value }
+        two(first, second) { first + second }
+    }
+};
+u8() inspect = fn { read(make(7)) };
+%%end";
+    let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let parsed = parse_source(source.clone(), text.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        declarations.clear_enum_development_gate_for_internal_test();
+        let prepared = prepare_scalar_project(vec![(declarations, Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout })
+            .unwrap_or_else(|error| panic!("{target_layout:?}: {:?}", error.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = emitted.expect("return tagged enum by value and call by storage pointer").to_text();
+            assert!(llvm.contains("inline_return_value"));
+            assert!(llvm.contains("inline_result_storage"));
+            assert!(llvm.contains("switch i32"));
+        }
+    }
+}
