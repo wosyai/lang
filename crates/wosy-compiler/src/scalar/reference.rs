@@ -16029,9 +16029,10 @@ struct SharedScalarReadEffect {
     staged_local_forward: bool,
 }
 
-// A small, total structural pass for one typed conditional-reader body.
-// Ordinary unary readers retain their existing, narrower legacy certificate.
-fn exact_joined_conditional_reader(
+// A total typed walk of a pure scalar reader. Ordinary unary readers
+// retain the narrower generic-reference certificate; this walk authorizes
+// only the joined-loan path and never opaque callees.
+fn exact_joined_scalar_reader(
     expression: &ScalarExpression,
     ordinal: OccurrenceOrdinal,
     structure: &OccurrenceStructure,
@@ -16163,7 +16164,7 @@ fn exact_ranked_scalar_reader_edge(
     {
         return None;
     }
-    exact_joined_conditional_reader(base, branch_output(OccurrenceEdge::ElseBranch)?,
+    exact_joined_scalar_reader(base, branch_output(OccurrenceEdge::ElseBranch)?,
         structure, parameter, None, inner, formal_name)?;
     Some(*declaration_span)
 }
@@ -16220,11 +16221,20 @@ impl SharedScalarReadEffect {
                 return None;
             }
         }
-        if scalar.is_none_or(|formal| formal.ty == ScalarType::Bool)
-            && !descriptor && matches!(expression, ScalarExpression::If { .. })
-            && calls.call_occurrences.is_empty()
+        let composed_reader = match expression {
+            ScalarExpression::If { .. } => scalar.is_none_or(|formal| formal.ty == ScalarType::Bool),
+            ScalarExpression::Binary { left, right, .. } if scalar.is_none() => {
+                // Preserve the preexisting receipt for a single read with a
+                // literal. A compound expression needs the whole body checked.
+                !matches!((left.as_ref(), right.as_ref()),
+                    (ScalarExpression::Dereference { .. }, ScalarExpression::Integer { .. })
+                    | (ScalarExpression::Integer { .. }, ScalarExpression::Dereference { .. }))
+            }
+            _ => false,
+        };
+        if !descriptor && composed_reader && calls.call_occurrences.is_empty()
         {
-            exact_joined_conditional_reader(expression, output, structure, parameter, scalar,
+            exact_joined_scalar_reader(expression, output, structure, parameter, scalar,
                 inner, &formal_name)?;
             return Some(Self { parameter: parameter.ordinal, descriptor: false,
                 joined_only: true, bool_prefix: scalar.is_some(), returns_formal: false, staged_local_forward: false });

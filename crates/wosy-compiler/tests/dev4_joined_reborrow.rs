@@ -1189,10 +1189,29 @@ fn joined_child_stays_live_until_checked_scalar_arithmetic_reads_it() {
 }
 
 #[test]
+fn joined_child_is_read_more_than_once_by_one_exact_scalar_reader() {
+    for behavior in ["*value + *value", "1 + (*value + *value) - 1"] {
+        let program = joined_with_pointer_read(
+            "u8 through_call = pointer(child); first = 3;", behavior,
+        );
+        let program = program.replace(
+            "    seen\n",
+            "    if (through_call == seen + seen) { seen } else { 0 }\n",
+        );
+        check(&program, Expected::Valid);
+
+        let conflict = joined_with_pointer_read(
+            "first = 3; u8 through_call = pointer(child); through_call;", behavior,
+        );
+        check(&conflict, Expected::LiveConflict);
+    }
+}
+
+#[test]
 fn joined_child_declines_a_callee_without_a_prepared_read_effect() {
     let program = joined_with_pointer_read(
-        "u8 through_call = pointer(child); through_call;", "*value + *value",
-    );
+        "u8 through_call = pointer(child); through_call;", "read_alt(value) + read_alt(value)",
+    ).replace("%%start", "%%start\nu8(*u8) read_alt = fn(value) { *value };");
     check(&program, Expected::NullParent);
 }
 
