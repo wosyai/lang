@@ -105,6 +105,10 @@ if [[ -n ${WOSY_BUILD_SLOT:-} ]]; then slot=("$WOSY_BUILD_SLOT"); shared_slot=ye
   ! cmp -s "$stage/bin/wosy" "$stage/observed/bin/wosy"
 
 ' bash "$stage" "$dev6" "$scripts" "$shared_slot"
-PYTHONDONTWRITEBYTECODE=1 python3 "$dev6/tests/installed_main_flow_check.py" "$stage/bin/wosy" "$stage/incumbent" --observe-reuse-bin "$stage/observed/bin/wosy"
+# Keep the instrumented image only while measuring query receipts. Neither
+# ordinary Build nor the uninstrumented Check comparison uses it afterwards.
+PYTHONDONTWRITEBYTECODE=1 python3 -u "$dev6/tests/installed_main_flow_check.py" "$stage/bin/wosy" "$stage/incumbent" --observe-reuse-bin "$stage/observed/bin/wosy" --observations-only
+rm -- "$stage/observed/bin/wosy"
+PYTHONDONTWRITEBYTECODE=1 python3 -u "$dev6/tests/installed_main_flow_check.py" "$stage/bin/wosy" "$stage/incumbent" --include-lifecycle
 verify_dev6_pin
 printf 'Packaged MainFlow Check parity passed; Dev3 %s / Dev6 %s\n' "$pin" "$dev6_commit"

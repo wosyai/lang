@@ -414,22 +414,28 @@ def reject_modified_install(path):
         assert not (project / ".wosy").exists(), "failed package admission created project state"
 
 
+def observe_queries(binary, incumbent):
+    proof_reuse(binary, incumbent)
+    proof_reuse(binary, incumbent, boolean=True)
+    proof_reuse(binary, incumbent, boolean=True, floating=True)
+    reached_boolean_atoms(binary, incumbent)
+
+
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2])
-    reject_modified_install(sys.argv[1])
-    proof_parity(sys.argv[1], sys.argv[2])
-    if "--observe-reuse-bin" in sys.argv[3:]:
-        observed = sys.argv[sys.argv.index("--observe-reuse-bin") + 1]
-        proof_reuse(observed, sys.argv[2])
-        proof_reuse(observed, sys.argv[2], boolean=True)
-        proof_reuse(observed, sys.argv[2], boolean=True, floating=True)
-        reached_boolean_atoms(observed, sys.argv[2])
-        standard_command_lifecycle(sys.argv[1], sys.argv[2])
-    elif "--observe-reuse" in sys.argv[3:]:
-        proof_reuse(sys.argv[1], sys.argv[2])
-        proof_reuse(sys.argv[1], sys.argv[2], boolean=True)
-        proof_reuse(sys.argv[1], sys.argv[2], boolean=True, floating=True)
-        reached_boolean_atoms(sys.argv[1], sys.argv[2])
-    malformed_parity(sys.argv[1], sys.argv[2])
-    standard_command_parity(sys.argv[1], sys.argv[2])
-    print("installed Check custody, diagnostic parity and requested public lifecycle tests passed")
+    binary, incumbent = sys.argv[1:3]
+    options = sys.argv[3:]
+    observed = options[options.index("--observe-reuse-bin") + 1] if "--observe-reuse-bin" in options else None
+    if "--observations-only" in options:
+        assert observed, "an instrumented image is required for observations-only"
+        observe_queries(observed, incumbent)
+    else:
+        main(binary, incumbent)
+        reject_modified_install(binary)
+        proof_parity(binary, incumbent)
+        if observed or "--observe-reuse" in options:
+            observe_queries(observed or binary, incumbent)
+        if observed or "--include-lifecycle" in options:
+            standard_command_lifecycle(binary, incumbent)
+        malformed_parity(binary, incumbent)
+        standard_command_parity(binary, incumbent)
+        print("installed Check custody, diagnostic parity and requested public lifecycle tests passed")
