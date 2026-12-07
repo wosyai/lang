@@ -3436,10 +3436,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..fd2e009
+index 0000000..086a0e7
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1055 @@
+@@ -0,0 +1,1087 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -4427,11 +4427,33 @@ index 0000000..fd2e009
 +
 +            use std::os::unix::fs::PermissionsExt;
 +            let builder = root.join("fixture-builder");
-+            fs::write(&builder, "#!/bin/sh\nset -eu\ntest -s \"$1\"\ntest -s \"$3\"\nprintf '#!/bin/sh\\nexit 0\\n' > \"$2/main\"\nchmod 700 \"$2/main\"\n").unwrap();
++            // With an explicit fixture build slot, materialize actual native
++            // and WASI executables. The default unit witness stays hermetic
++            // and tests the publication protocol with a literal builder.
++            let real_slot = std::env::var_os("WOSY_TEST_ROSTER_REAL_BUILD_SLOT");
++            let builder_source = match (real_slot.is_some(), output) {
++                (true, "native") => r#"#!/bin/sh
++set -eu
++exec clang -x ir "$1" "$4" -o "$2/main"
++"#,
++                (true, "wasm-wasip1") => r#"#!/bin/sh
++set -eu
++trap 'rm -f -- "$2/partition-fixture.o" "$2/runtime-fixture.o"' EXIT
++clang --target=wasm32-wasi -c -x ir "$1" -o "$2/partition-fixture.o"
++clang --target=wasm32-wasi -c -x ir "$4" -o "$2/runtime-fixture.o"
++wasm-ld --no-entry --allow-undefined --export=_start "$2/partition-fixture.o" "$2/runtime-fixture.o" -o "$2/main"
++chmod 700 "$2/main"
++"#,
++                _ => "#!/bin/sh\nset -eu\ntest -s \"$1\"\ntest -s \"$3\"\nprintf '#!/bin/sh\\nexit 0\\n' > \"$2/main\"\nchmod 700 \"$2/main\"\n",
++            };
++            fs::write(&builder, builder_source).unwrap();
 +            fs::set_permissions(&builder, fs::Permissions::from_mode(0o700)).unwrap();
++            let mut command = Vec::new();
++            if let Some(slot) = &real_slot { command.push(slot.to_str().expect("UTF-8 fixture slot")); }
++            command.push(builder.to_str().unwrap());
 +            let manifest_path = root.join("wosy.toml");
 +            let fixture_manifest = fs::read_to_string(&manifest_path).unwrap()
-+                .replacen("command = [\"never\"]", &format!("command = [\"{}\"]", builder.display()), 1);
++                .replacen("command = [\"never\"]", &format!("command = {}", serde_json::to_string(&command).unwrap()), 1);
 +            fs::write(&manifest_path, &fixture_manifest).unwrap();
 +            let selection = publish_build_source(&root, &edited, &mut state, &reopened);
 +            let store = root.join("named-roster-qualification");
@@ -4460,6 +4482,16 @@ index 0000000..fd2e009
 +                assert_eq!(committed_root, selection.root.0);
 +                assert!(member.manifest_path().starts_with(directory.join(name)));
 +                member.verify_committed_builder_output().unwrap();
++                if real_slot.is_some() {
++                    let _lease = member.hold_for_run().unwrap();
++                    let executable = &member.manifest().executable;
++                    let actual = if output == "native" {
++                        std::process::Command::new(executable).output().unwrap()
++                    } else {
++                        std::process::Command::new("wasmtime").arg("run").arg(executable).output().unwrap()
++                    };
++                    assert!(actual.status.success(), "selected {name} {output} did not execute: {actual:?}");
++                }
 +            }
 +            let before = fs::read(store.join("current-artifact-roster.json")).unwrap();
 +            // Restarting a reader must not silently accept a partial roster.
