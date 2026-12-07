@@ -2821,7 +2821,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             shared_reads.push(point);
                         }
                     }
-                    (shared_reads.len() >= 2).then_some(shared_reads)
+                    (!shared_reads.is_empty()).then_some(shared_reads)
                 })();
                 let read_effect_argument = if !calls.declared_unsafe_calls.contains(&ordinal.0)
                 {
@@ -16215,17 +16215,64 @@ fn shared_scalar_formal_type(ty: &ScalarType) -> bool {
 // A total typed walk of a pure scalar reader. Ordinary unary readers
 // retain the narrower generic-reference certificate; this walk authorizes
 // only the joined-loan path and never opaque callees.
-fn exact_joined_scalar_reader(
-    expression: &ScalarExpression,
-    ordinal: OccurrenceOrdinal,
-    structure: &OccurrenceStructure,
+enum ReaderTree<'a> {
+    Expression(&'a ScalarExpression, OccurrenceOrdinal),
+    Block(&'a ScalarBlock, BlockOrdinal, &'a ScalarType),
+}
+
+fn exact_joined_reader_tree<'a>(
+    root: ReaderTree<'a>,
+    structure: &'a OccurrenceStructure,
     parameters: &[&ParameterSlot],
     ordinary_formals: &[&ParameterSlot],
     legacy_inner: Option<&ScalarType>,
     formal_name: &impl Fn(OccurrenceOrdinal, ByteSpan) -> bool,
-) -> Option<()> {
-    let mut pending = vec![(expression, ordinal)];
-    while let Some((expression, ordinal)) = pending.pop() {
+    lexical_name: &impl Fn(OccurrenceOrdinal, ByteSpan, ByteSpan) -> bool,
+) -> Option<bool> {
+    struct LocalScalar<'a> {
+        region: ByteSpan,
+        declaration: ByteSpan,
+        ty: &'a ScalarType,
+        outer: Option<usize>,
+    }
+    let mut pending = vec![(root, None)];
+    let mut locals = Vec::<LocalScalar<'a>>::new();
+    while let Some((task, mut scope)) = pending.pop() {
+        let (expression, ordinal) = match task {
+            ReaderTree::Expression(expression, ordinal) => (expression, ordinal),
+            ReaderTree::Block(block, ordinal, expected) => {
+                let region = structure.blocks.get(ordinal.0)?;
+                let (ScalarBlockItem::Expression(output), prefix) = block.items.split_last()? else { return None };
+                if block.unsafe_context || region.span != block.span { return None; }
+                for (item, row) in prefix.iter().enumerate() {
+                    let ScalarBlockItem::LocalBinding(binding) = row else { return None };
+                    let [receiver] = binding.receivers.as_slice() else { return None };
+                    if binding.is_allocation || binding.fallible_assignment.is_some()
+                        || binding.output_origin != ScalarBindingOutputOrigin::SingleExpression
+                        || !aggregate::ordinary_value(&receiver.ty)
+                    { return None; }
+                    let OccurrenceNode::Expression(init) = *structure.edges.get(&(
+                        OccurrenceParent::Block(ordinal), OccurrenceEdge::BindingRoot { item, output: 0 },
+                    ))? else { return None };
+                    if structure.checked_types.expressions.get(&init) != Some(&receiver.ty) {
+                        return None;
+                    }
+                    // The initializer gets only the earlier declarations. Even
+                    // if its validation runs later on the worklist, it cannot
+                    // use its own receiver or a later declaration.
+                    pending.push((ReaderTree::Expression(&binding.value, init), scope));
+                    let next = locals.len();
+                    locals.push(LocalScalar { region: region.span, declaration: receiver.name_span,
+                        ty: &receiver.ty, outer: scope });
+                    scope = Some(next);
+                }
+                let OccurrenceNode::Expression(output_node) = *structure.edges.get(&(
+                    OccurrenceParent::Block(ordinal), OccurrenceEdge::FinalOutput { item: prefix.len(), output: 0 },
+                ))? else { return None };
+                if structure.checked_types.expressions.get(&output_node) != Some(expected) { return None; }
+                (output, output_node)
+            },
+        };
         let ty = structure.checked_types.expressions.get(&ordinal)?;
         if legacy_inner.map_or(!aggregate::ordinary_value(ty),
             |inner| ty != inner && *ty != ScalarType::Bool)
@@ -16241,8 +16288,18 @@ fn exact_joined_scalar_reader(
             ScalarExpression::Float { .. } if legacy_inner.is_none() && matches!(ty, ScalarType::F32 | ScalarType::F64) => {},
             ScalarExpression::Char { .. } if legacy_inner.is_none() && *ty == ScalarType::Char => {},
             ScalarExpression::Boolean { .. } if *ty == ScalarType::Bool => {},
-            ScalarExpression::Name { .. } if (legacy_inner.is_none() || *ty == ScalarType::Bool)
-                && ordinary_formals.iter().any(|formal| formal.ty == *ty && formal_name(ordinal, formal.span)) => {},
+            ScalarExpression::Name { .. } => {
+                let is_formal = (legacy_inner.is_none() || *ty == ScalarType::Bool)
+                    && ordinary_formals.iter().any(|formal| formal.ty == *ty && formal_name(ordinal, formal.span));
+                let mut live = scope;
+                let is_local = loop {
+                    let Some(index) = live else { break false };
+                    let local = locals.get(index)?;
+                    if local.ty == ty && lexical_name(ordinal, local.region, local.declaration) { break true; }
+                    live = local.outer;
+                };
+                if !is_formal && !is_local { return None; }
+            },
             ScalarExpression::Dereference { place: ScalarPlace::Dereference { pointer, .. }, .. }
                 if legacy_inner.is_none_or(|inner| ty == inner) && matches!(pointer.as_ref(), ScalarExpression::Name { .. }) =>
             {
@@ -16265,8 +16322,8 @@ fn exact_joined_scalar_reader(
                     | BinaryOperator::LessEqual | BinaryOperator::Greater | BinaryOperator::GreaterEqual,
                 left, right, ..
             } => {
-                pending.push((right.as_ref(), child(OccurrenceEdge::BinaryRight)?));
-                pending.push((left.as_ref(), child(OccurrenceEdge::BinaryLeft)?));
+                pending.push((ReaderTree::Expression(right.as_ref(), child(OccurrenceEdge::BinaryRight)?), scope));
+                pending.push((ReaderTree::Expression(left.as_ref(), child(OccurrenceEdge::BinaryLeft)?), scope));
             }
             ScalarExpression::If { condition, then_branch, else_branch, .. } => {
                 let condition_node = child(OccurrenceEdge::Condition)?;
@@ -16274,20 +16331,29 @@ fn exact_joined_scalar_reader(
                     return None;
                 }
                 for (branch, edge) in [(else_branch, OccurrenceEdge::ElseBranch), (then_branch, OccurrenceEdge::ThenBranch)] {
-                    let [ScalarBlockItem::Expression(result)] = branch.items.as_slice() else { return None };
                     let OccurrenceNode::Block(block) = *structure.edges.get(&(parent, edge))? else { return None };
-                    let OccurrenceNode::Expression(output) = *structure.edges.get(&(
-                        OccurrenceParent::Block(block), OccurrenceEdge::FinalOutput { item: 0, output: 0 },
-                    ))? else { return None };
-                    if structure.checked_types.expressions.get(&output) != Some(ty) { return None; }
-                    pending.push((result, output));
+                    pending.push((ReaderTree::Block(branch, block, ty), scope));
                 }
-                pending.push((condition.as_ref(), condition_node));
+                pending.push((ReaderTree::Expression(condition.as_ref(), condition_node), scope));
             }
             _ => return None,
         }
     }
-    Some(())
+    Some(!locals.is_empty())
+}
+
+fn exact_joined_scalar_reader(
+    expression: &ScalarExpression,
+    ordinal: OccurrenceOrdinal,
+    structure: &OccurrenceStructure,
+    parameters: &[&ParameterSlot],
+    ordinary_formals: &[&ParameterSlot],
+    legacy_inner: Option<&ScalarType>,
+    formal_name: &impl Fn(OccurrenceOrdinal, ByteSpan) -> bool,
+) -> Option<()> {
+    // Existing certificates do not authorize a lexical scalar.
+    (!exact_joined_reader_tree(ReaderTree::Expression(expression, ordinal), structure,
+        parameters, ordinary_formals, legacy_inner, formal_name, &|_, _, _| false)?).then_some(())
 }
 
 // Record a local rank edge separately from its certified false-entry read.
@@ -16369,21 +16435,39 @@ impl SharedScalarReadEffect {
             return None;
         }
         let [result] = calls.boundary.results.as_slice() else { return None };
+        let structure = &calls.structure;
+        let lexical_name = |occurrence, block_span, span| {
+            matches!(calls.prepared_plain_name(occurrence), Some(PlainNameIdentity::Lexical(binding))
+                if binding.source == *source && binding.function_span == function.span
+                    && binding.block_span == block_span && binding.declaration_span == span
+                    && binding.kind == ReferenceBindingKind::Declared)
+        };
+        let formal_name = |occurrence, span| lexical_name(occurrence, function.body.span, span);
+        let parameters = calls.boundary.parameters.as_slice();
+        if aggregate::ordinary_value(&result.ty) && calls.call_occurrences.is_empty()
+            && parameters.iter().all(|slot| shared_scalar_formal_type(&slot.ty) || aggregate::ordinary_value(&slot.ty))
+        {
+            let (borrowed, values): (Vec<_>, Vec<_>) =
+                parameters.iter().partition(|slot| shared_scalar_formal_type(&slot.ty));
+            if !borrowed.is_empty() && exact_joined_reader_tree(
+                ReaderTree::Block(&function.body, structure.root, &result.ty), structure,
+                &borrowed, &values, None, &formal_name, &lexical_name,
+            ) == Some(true) {
+                let narrow_receipt = matches!(parameters, [formal]
+                    if matches!(&formal.ty, ScalarType::CheckedReference { inner, .. }
+                        if inner.as_ref() == &result.ty));
+                return Some(Self { parameter: parameters.last()?.ordinal, descriptor: false,
+                    joined_only: true, bool_prefix: false, returns_formal: false,
+                    staged_local_forward: false, complete_shared_inputs: !narrow_receipt });
+            }
+        }
         let [ScalarBlockItem::Expression(expression)] = function.body.items.as_slice() else {
             return None;
         };
-        let structure = &calls.structure;
         let OccurrenceNode::Expression(output) = *structure.edges.get(&(
             OccurrenceParent::Block(structure.root),
             OccurrenceEdge::FinalOutput { item: 0, output: result.ordinal },
         ))? else { return None };
-        let formal_name = |occurrence, span| {
-            matches!(calls.prepared_plain_name(occurrence), Some(PlainNameIdentity::Lexical(binding))
-                if binding.source == *source && binding.function_span == function.span
-                    && binding.block_span == function.body.span && binding.declaration_span == span
-                    && binding.kind == ReferenceBindingKind::Declared)
-        };
-        let parameters = calls.boundary.parameters.as_slice();
         if parameters.len() >= 2
             && parameters.iter().all(|slot| shared_scalar_formal_type(&slot.ty) || aggregate::ordinary_value(&slot.ty))
         {

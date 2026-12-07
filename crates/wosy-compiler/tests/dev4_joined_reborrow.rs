@@ -1146,7 +1146,7 @@ fn joined_child_crosses_grounded_forward_reader_chain() {
     assert_ne!(composed, program);
     check(&composed, Expected::Valid);
 
-    let ungrounded = program.replace("{ *value };", "{ u8 local = *value; local };");
+    let ungrounded = program.replace("{ *value };", "{ u8 local = *value; local = local + 1; local };");
     assert_ne!(ungrounded, program);
     check(&ungrounded, Expected::NullParent);
 
@@ -1166,7 +1166,7 @@ fn joined_child_is_read_by_pure_conditional_callee() {
         "first = 3; u8 observed = pointer(child);");
     assert_ne!(live, program);
     check(&live, Expected::LiveConflict);
-    let opaque = program.replace("{ *value + 2 }", "{ u8 local = *value; local + 2 }");
+    let opaque = program.replace("{ *value + 2 }", "{ u8 local = *value; local = local + 1; local + 1 }");
     assert_ne!(opaque, program);
     check(&opaque, Expected::NullParent);
     // The larger expression preserves the value and all typed read effects.
@@ -1192,7 +1192,7 @@ fn selected_loan_reader_uses_exact_independent_boolean_formal() {
         "first = 3; u8 high = pointer(false, child);");
     assert_ne!(live, program);
     check(&live, Expected::LiveConflict);
-    let uncertified = program.replace("{ *value + 2 }", "{ u8 local = *value; local + 2 }");
+    let uncertified = program.replace("{ *value + 2 }", "{ u8 local = *value; local = local + 1; local + 1 }");
     assert_ne!(uncertified, program);
     check(&uncertified, Expected::NullParent);
 }
@@ -1290,7 +1290,7 @@ fn joined_child_uses_only_the_certified_imported_reader() {
     let imported = SourceIdentity::new("project".into(), "package".into(), "src/reader.w".into(), "r1".into());
     let decoy = SourceIdentity::new("project".into(), "package".into(), "src/decoy.w".into(), "r1".into());
     let certified = "%%start\nu8(*u8) read = fn(view) { *view };\n%%end";
-    let uncertified = certified.replace("{ *view }", "{ u8 observed = *view; observed }");
+    let uncertified = certified.replace("{ *view }", "{ u8 observed = *view; observed = observed + 1; observed }");
     let program = joined("parent = &!second;", true, "",
         "u8 observed = reader.read(child); first = 3;")
         .replace("%%start", "%%start\nreader = namespace package \"src/reader.w\";")
@@ -1345,7 +1345,7 @@ fn joined_reader_wrapper_is_grounded_across_exact_module_declarations() {
     let terminal = source("src/terminal.w");
     let decoy = source("src/decoy.w");
     let certified = "%%start\nu8(*u8) read = fn(view) { *view };\n%%end";
-    let uncertified = certified.replace("{ *view }", "{ u8 local = *view; local }");
+    let uncertified = certified.replace("{ *view }", "{ u8 local = *view; local = local + 1; local }");
     let wrapper = "%%start\nend_reader = namespace package \"src/terminal.w\";\n\
         u8(*u8) read = fn(view) { end_reader.read(view) };\n%%end";
     let program = joined("parent = &!second;", true, "",
@@ -1989,4 +1989,41 @@ if (observe(2, true, false) != 7 || observe(2, false, true) != 9) { core.system_
         .replace("    observed\n", "    u8 observed = read_selected(child);\n    observed\n");
     assert_ne!(program, too_early);
     check(&too_early, Expected::Declined);
+}
+
+
+#[test]
+fn joined_reader_uses_exact_lexical_scalar_bindings_in_distinct_scopes() {
+    let program = r#"%%start
+u8(bool,*u8,u8) read_selected = fn(adjust, value, offset) {
+    u8 first = *value + offset;
+    u8 second = first + 1;
+    if (adjust) {
+        u8 selected = second + 2;
+        selected
+    } else {
+        u8 selected = *value + 3;
+        selected
+    }
+};
+u8(bool) inspect = fn(choose) {
+    u8 first = 7;
+    u8 second = 9;
+    *!u8 owner = null;
+    if (choose) { owner = &!first; } else { owner = &!second; };
+    *u8 child = &(*owner);
+    u8 observed = read_selected(choose, child, 4);
+    first = 22;
+    if (first == 22) { observed } else { 0 }
+};
+if (inspect(true) != 14 || inspect(false) != 12) { core.system_panic(); };
+%%end
+"#;
+    check_case(program, Expected::Valid, Some("WOSY_JOINED_EXACT_READER_LOCAL_SCALARS_IR_DIR"));
+    let early_write = program.replace(
+        "    u8 observed = read_selected(choose, child, 4);\n    first = 22;",
+        "    first = 22;\n    u8 observed = read_selected(choose, child, 4);",
+    );
+    assert_ne!(program, early_write);
+    check(&early_write, Expected::Declined);
 }
