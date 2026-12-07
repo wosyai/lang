@@ -11178,7 +11178,7 @@ struct copy Wrapper { Allowed tag; }
 #[test]
 fn real_enum_typing_rejects_incomplete_matches_and_wrong_constructor_arity() {
     for (text, expected) in [
-        ("%%start\nenum Data { a(u8); b; }\nu8(Data) read = fn(data) { match (data) { a(value) { value } } };\n%%end",
+        ("%%start\nenum Data { a(u8); b; }\nu8(Data) read = fn(sample) { match (sample) { a(value) { value } } };\n%%end",
          "match must cover every enum variant"),
         ("%%start\nenum Data { a(u8,u8); }\nData() make = fn { Data::a(1) };\n%%end",
          "enum constructor argument count does not match the variant payload"),

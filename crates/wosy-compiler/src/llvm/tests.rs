@@ -10133,8 +10133,8 @@ fn enum_match_pipeline_switches_on_tag_and_borrows_the_actual_payload() {
     let text = "%%start
 enum Data { one(u8); two(u8, u8); }
 u8() inspect = fn {
-    Data data = Data::one(7);
-    match (&data) {
+    Data sample = Data::one(7);
+    match (&sample) {
         one(value) { *value }
         two(first, second) { *first + *second }
     }
@@ -10169,8 +10169,8 @@ fn tagged_enum_moves_across_authored_function_inputs_and_returns() {
     let text = "%%start
 enum Data { one(u8); two(u8, u8); }
 Data(u8) make = fn(value) { Data::one(value) };
-u8(Data) read = fn(data) {
-    match (data) {
+u8(Data) read = fn(sample) {
+    match (sample) {
         one(value) { value }
         two(first, second) { first + second }
     }
@@ -10202,12 +10202,12 @@ fn borrowed_match_mutates_only_the_selected_enum_payload() {
     let text = "%%start
 enum Data { one(u8); two(u8, u8); }
 u8() inspect = fn {
-    Data data = Data::two(3, 8);
-    match (&!data) {
+    Data sample = Data::two(3, 8);
+    match (&!sample) {
         one(value) { *value = 5; }
         two(first, second) { *first = 4; *second = 9; }
     };
-    match (&data) {
+    match (&sample) {
         one(value) { *value }
         two(first, second) { *first + 2 * *second }
     }
@@ -10266,8 +10266,8 @@ u8() inspect = fn {
 fn match_returns_the_complete_ordered_output_sequence_from_each_arm() {
     let text = "%%start
 enum Data { one(u8); two(u8, u8); }
-(u8,f64)(Data) read = fn(data) {
-    match (data) {
+(u8,f64)(Data) read = fn(sample) {
+    match (sample) {
         one(value) { value, 1.25 }
         two(first, second) { first + second, 2.5 }
     }
@@ -10301,8 +10301,8 @@ Data(u8) make = fn(value) {
     storage[0] = value;
     Data::bytes(storage)
 };
-u8(Data) read = fn(data) {
-    match (data) {
+u8(Data) read = fn(sample) {
+    match (sample) {
         empty { 0 }
         bytes(payload) { payload[0] }
     }
@@ -10343,7 +10343,7 @@ fn match_reports_missing_cases_and_distinct_output_positions() {
             "function output arity does not match its final output list",
         ),
     ] {
-        let text = format!("%%start\nenum Data {{ one(u8); two(u8,u8); }}\n(u8,f64)(Data) read = fn(data) {{ match (data) {{ {match_body} }} }};\n%%end");
+        let text = format!("%%start\nenum Data {{ one(u8); two(u8,u8); }}\n(u8,f64)(Data) read = fn(sample) {{ match (sample) {{ {match_body} }} }};\n%%end");
         let parsed = parse_source(source.clone(), text.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
