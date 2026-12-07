@@ -272,13 +272,18 @@ fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
     )? {
         return Ok(());
     }
-    let (llvm, source_observations) = compile_project(
-        &root,
-        &project,
-        &configuration,
-        target_layout,
-        artifact_profile.exports.as_ref(),
-    )?;
+    let (llvm, source_observations) = {
+        #[cfg(target_os = "linux")]
+        if ordinary_incremental::enabled() {
+            ordinary_incremental::compile_with_selected_cst(
+                &root, &target_name, &project, &configuration, target_layout, artifact_profile.exports.as_ref(),
+            )?
+        } else {
+            compile_project(&root, &project, &configuration, target_layout, artifact_profile.exports.as_ref())?
+        }
+        #[cfg(not(target_os = "linux"))]
+        compile_project(&root, &project, &configuration, target_layout, artifact_profile.exports.as_ref())?
+    };
     #[cfg(target_os = "linux")]
     if ordinary_incremental::enabled() && ordinary_incremental::build(
         &root, &target_name, profile, &paths, &configuration, &configuration_identity, artifact,
@@ -494,6 +499,19 @@ fn compile_project(
     target_layout: ScalarTargetLayout,
     root_exports: Option<&BTreeMap<String, String>>,
 ) -> Result<(LlvmPartition, Vec<SourceObservation>), String> {
+    compile_project_with_cst(root, project, configuration, target_layout, root_exports, |_, _| Ok(None))
+}
+
+fn compile_project_with_cst(
+    root: &std::path::Path,
+    project: &ProjectContext,
+    configuration: &ProjectConfiguration,
+    target_layout: ScalarTargetLayout,
+    root_exports: Option<&BTreeMap<String, String>>,
+    mut retained: impl FnMut(
+        &wosy_project::SourceIdentity, &SourceIdentity,
+    ) -> Result<Option<wosy_syntax::CanonicalCstRoot>, String>,
+) -> Result<(LlvmPartition, Vec<SourceObservation>), String> {
     let mut declarations_by_path = BTreeMap::new();
     let mut texts = BTreeMap::new();
     let graph = wosy_cli::project_sources::load(
@@ -502,20 +520,25 @@ fn compile_project(
         configuration,
         |source, revision, text| {
             let identity = compiler_source_identity(source, revision);
-            let (fresh, diagnostics) =
-                parse_source_with_snapshot(identity, text, &project.comment_categories);
-            let result = fresh.result();
-            render_diagnostics(&result.text, &diagnostics, &result.source);
-            if !diagnostics.is_empty() {
-                return Err("build rejected by syntax diagnostics".to_owned());
-            }
-            persist_cst(root, &result.source.revision, &fresh.snapshot_json_serializable())?;
+            let (declarations, text) = if let Some(cst) = retained(source, &identity)? {
+                persist_cst(root, &identity.revision, &cst.snapshot_json_serializable())?;
+                (derive_scalar_declarations_from_cst(&cst), text)
+            } else {
+                let (fresh, diagnostics) =
+                    parse_source_with_snapshot(identity, text, &project.comment_categories);
+                let result = fresh.result();
+                render_diagnostics(&result.text, &diagnostics, &result.source);
+                if !diagnostics.is_empty() {
+                    return Err("build rejected by syntax diagnostics".to_owned());
+                }
+                persist_cst(root, &result.source.revision, &fresh.snapshot_json_serializable())?;
+                (derive_scalar_declarations_from_cst(result.canonical_cst()), fresh.into_result().text)
+            };
             #[cfg(test)]
             routing_observations::record(|counts| counts.extractions += 1);
-            let declarations = derive_scalar_declarations_from_cst(result.canonical_cst());
             let imports = wosy_cli::project_sources::imports(&declarations)?;
             declarations_by_path.insert((source.package.clone(), source.path.clone()), declarations);
-            texts.insert(source.clone(), fresh.into_result().text);
+            texts.insert(source.clone(), text);
             Ok(imports)
         },
     )

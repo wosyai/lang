@@ -92,6 +92,9 @@ main_artifact = "main"
         if case == "change":
             changed = selected_source()
             assert changed[1] > initial[1] and changed[0] != initial[0]
+            # The changed imported bytes force new IR, but the canonical
+            # compiler should not parse the same admitted authored CST again.
+            assert "incremental Build reused acknowledged authored CST" in message, message
         assert ("reused compiler LLVM" in message) == (case in ("warm", "warm-new-builder", "recover-warm")), message
         assert not invoke("run", True)
         current = json.loads((output / "artifact-manifest.json").read_text())

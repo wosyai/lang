@@ -1032,17 +1032,30 @@ impl SourceView {
         &self, target: &str, source: &SourceIdentity, policy: &ParserPolicy,
     ) -> Result<Option<AuthoredFile>> {
         let config = self.source_config()?;
+        if !self.files.contains_key(&config.entry) {
+            return Err("selected source has no entry".into());
+        }
+        self.authored_parse_file(target, &config.entry, source, policy)
+    }
+
+    /// Restore the exact authored CST only after matching a fresh live file
+    /// identity and the configured parser policy. An absent or changed file
+    /// is a new parse, never a substitute using historical bytes.
+    pub fn authored_parse_file(
+        &self, target: &str, key: &FileKey, source: &SourceIdentity, policy: &ParserPolicy,
+    ) -> Result<Option<AuthoredFile>> {
+        let config = self.source_config()?;
         if config.target != target || config.parser.id() != policy.id() {
             return Ok(None);
         }
-        let file = self.files.get(&config.entry).ok_or("selected source has no entry")?;
+        let Some(file) = self.files.get(key) else { return Ok(None); };
         if &file_source(file)? != source {
             return Ok(None);
         }
         if file.metadata.policy != policy.id() {
-            return Err("selected entry has an inconsistent parser policy".into());
+            return Err("selected file has an inconsistent parser policy".into());
         }
-        self.authored(&config.entry).map(Some)
+        self.authored(key).map(Some)
     }
 
     /// Reconstitute the real Rowan tree from the selected root without reparsing.

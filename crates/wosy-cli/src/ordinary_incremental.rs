@@ -1,6 +1,6 @@
 //! Opt-in ordinary Build→Run through selected source and retained generations.
 use super::*;
-use std::{num::NonZeroUsize, os::unix::fs::{DirBuilderExt, PermissionsExt}, path::Path, sync::Arc, time::{Duration, Instant}};
+use std::{num::NonZeroUsize, os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt}, path::Path, sync::Arc, time::{Duration, Instant}};
 use wosy_cli::{
     artifact_inputs::{ExecutedOrdinaryGeneration, OrdinaryCompilerCut, VerifiedCompilerPartition},
     local_build_daemon::{compare_owned_child, establish_local_build_source, stage_local_build_source, SourceStoreCustody},
@@ -35,11 +35,11 @@ fn sibling_store(artifact: &Path) -> std::path::PathBuf {
     artifact.join("incremental")
 }
 
-pub(super) fn select_for_parse(
-    root: &Path, target: &str, source: &SourceIdentity, categories: &[String],
-) -> Result<Option<wosy_daemon::AuthoredFile>, String> {
-    if !enabled() { return Ok(None); }
-    let read = || -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+fn with_acknowledged_source<T>(
+    root: &Path, target: &str,
+    read: impl FnOnce(Option<&wosy_daemon::SourceView>) -> Result<T, String>,
+) -> Result<T, String> {
+    let lookup = (|| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
         for path in [".wosy/client.sqlite", ".wosy/cst/nodes.sqlite", ".wosy/incremental-daemon"] {
             match fs::symlink_metadata(root.join(path)) {
                 Ok(_) => {}
@@ -51,23 +51,69 @@ pub(super) fn select_for_parse(
         let state = SqliteSourceState::open(root, ClientSourceLimits {
             nodes: usize::MAX, encoded_bytes: usize::MAX,
         })?;
-        let Some(selection) = state.capture_acknowledged_source(target)? else { return Ok(None); };
-        let policy = wosy_protocol::ParserPolicy {
-            schema: wosy_protocol::NodeId(*wosy_syntax::base_cst_schema()),
-            categories: categories.to_vec(),
-        };
-        tokio::runtime::Builder::new_current_thread().enable_time().build()?.block_on(async {
-            let store = custody.open_store()?;
-            let outcome = (|| {
-                let rooted = store.snapshot(selection.selection().root)?
-                    .ok_or("acknowledged Parse source root is missing")?;
-                rooted.authored_parse_entry(target, source, &policy)
-            })();
-            store.close().await?;
-            outcome
-        })
-    };
-    read().map_err(|error| format!("cannot read acknowledged Parse source: {error}"))
+        Ok(state.capture_acknowledged_source(target)?.map(|selected| (selected, custody)))
+    })().map_err(|error| format!("cannot open acknowledged authored CST: {error}"))?;
+    let Some((selected, custody)) = lookup else { return read(None); };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().map_err(|error| error.to_string())?;
+    runtime.block_on(async {
+        let store = custody.open_store().map_err(|error| error.to_string())?;
+        let result = (|| {
+            let view = store.snapshot(selected.selection().root).map_err(|error| error.to_string())?;
+            read(view.as_ref())
+        })();
+        store.close().await.map_err(|error| error.to_string())?;
+        result
+    })
+}
+
+fn authored_policy(categories: &[String]) -> wosy_protocol::ParserPolicy {
+    wosy_protocol::ParserPolicy {
+        schema: wosy_protocol::NodeId(*wosy_syntax::base_cst_schema()),
+        categories: categories.to_vec(),
+    }
+}
+
+pub(super) fn select_for_parse(
+    root: &Path, target: &str, source: &SourceIdentity, categories: &[String],
+) -> Result<Option<wosy_daemon::AuthoredFile>, String> {
+    if !enabled() { return Ok(None); }
+    let policy = authored_policy(categories);
+    with_acknowledged_source(root, target, |view| match view {
+        Some(view) => view.authored_parse_entry(target, source, &policy).map_err(|e| e.to_string()),
+        None => Ok(None),
+    })
+}
+
+pub(super) fn compile_with_selected_cst(
+    root: &Path, target: &str, project: &ProjectContext, configuration: &ProjectConfiguration,
+    layout: ScalarTargetLayout, exports: Option<&BTreeMap<String, String>>,
+) -> Result<(LlvmPartition, Vec<SourceObservation>), String> {
+    // The existing ordinary command does not grant a linked read when this
+    // destination cannot securely own a source store. Do not open the
+    // incremental database in that case; the baseline compiler path remains
+    // the same one used before this CST reuse step.
+    let owner = root.join(".wosy");
+    if fs::symlink_metadata(&owner).is_ok_and(|meta| {
+        !meta.is_dir() || meta.uid() != rustix::process::geteuid().as_raw()
+            || meta.permissions().mode() & 0o022 != 0
+    }) {
+        return compile_project(root, project, configuration, layout, exports);
+    }
+    let policy = authored_policy(&project.comment_categories);
+    with_acknowledged_source(root, target, |view| {
+        let mut restored = 0_usize;
+        let partition = compile_project_with_cst(root, project, configuration, layout, exports, |file, identity| {
+            let Some(view) = view else { return Ok(None); };
+            let found = view.authored_parse_file(target, &wosy_protocol::FileKey::from(file), identity, &policy)
+                .map_err(|error| error.to_string())?.map(|file| file.cst);
+            restored += usize::from(found.is_some());
+            Ok(found)
+        })?;
+        if restored != 0 {
+            eprintln!("incremental Build reused acknowledged authored CST for {restored} files in {target}");
+        }
+        Ok(partition)
+    })
 }
 
 pub(super) fn select_for_run(manifest: &Path) -> Result<Option<SelectedArtifactGeneration>, String> {
