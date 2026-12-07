@@ -345,7 +345,9 @@ pub(in super::super) fn drive_finite_history<'p>(
                 let boolean = cursor.tail == Some(&ScalarType::Bool);
                 let independent = cursor.discards_symbolic_integer_return();
                 let progress = if independent {
-                    cursor.advance::<true>(body, Some(&mut apply), false, true, false, true, &mut sink)
+                    // The shared history already suspends unresolved bound
+                    // calls. A ready receipt must not re-enter exact suspension.
+                    cursor.advance::<true>(body, Some(&mut apply), false, false, false, true, &mut sink)
                 } else if boolean {
                     cursor.advance::<true>(body, None, false, false, false, true, &mut sink)
                 } else {
