@@ -32,7 +32,7 @@ python3 "$scripts/compose_source.py" "$recipe" "$dev3" "$dev6" "$source_dir"
 "$WOSY_BUILD_SLOT" bash -euc '
   stage=$1; source_dir=$2; scripts=$3; profile=$4
   cd "$source_dir"
-  args=()
+  args=(--features installed-cache-fixture)
   if [[ $profile == release ]]; then args+=(--release); fi
   # The restored private source has no prior Cargo outputs of its own.
   # Validating the receipts prevents a cache path from standing in for it.
@@ -76,3 +76,4 @@ python3 "$scripts/compose_source.py" "$recipe" "$dev3" "$dev6" "$source_dir"
 env -u WOSY_INCREMENTAL WOSY_TEST_ALL_ERRORS=1 \
   python3 -u "$scripts/independent_cst_witness.py" "$stage/bin/wosy"
 env -u WOSY_INCREMENTAL python3 -u "$scripts/parse_check_seed.py" "$stage/bin/wosy"
+env -u WOSY_INCREMENTAL python3 -u "$scripts/annotation_query_reuse.py" "$stage/bin/wosy"

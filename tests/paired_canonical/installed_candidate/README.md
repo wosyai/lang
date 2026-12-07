@@ -88,3 +88,11 @@ authored file frontier. The installed witness starts with Parse alone,
 then checks that the first default Check reuses its entry but not the unseen
 import. Subsequent Check restores both. Neither command selects a Build
 artifact or changes the existing public Parse view.
+
+The disposable qualification enables `installed-cache-fixture` to observe
+the canonical parser and evaluator acknowledgements. A normal package build
+does not enable it; its request path contains no receipt-file observer. The
+annotation witness changes an authored payload without changing executable
+statements, observes the changed file's CST being regenerated, and checks
+whether equal query identities are actually restored rather than just
+returning equal diagnostics.

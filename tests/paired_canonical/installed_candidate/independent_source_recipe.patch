@@ -41,14 +41,15 @@ index 28b84a1..bd0b06e 100644
  name = "wosy-syntax"
  version = "0.1.0"
 diff --git a/crates/wosy-cli/Cargo.toml b/crates/wosy-cli/Cargo.toml
-index 6a1a461..576d11c 100644
+index 6a1a461..b8d4e31 100644
 --- a/crates/wosy-cli/Cargo.toml
 +++ b/crates/wosy-cli/Cargo.toml
-@@ -5,12 +5,19 @@ edition.workspace = true
+@@ -5,12 +5,20 @@ edition.workspace = true
  license.workspace = true
 
  [features]
 +default = ["internal-checker"]
++installed-cache-fixture = []
 +internal-checker = ["wosy-compiler/internal-checker", "wosy-project/internal-checker", "dep:toml_edit"]
  native-diagnostics = ["wosy-protocol/native-diagnostics", "wosy-daemon/native-diagnostics"]
 
@@ -64,7 +65,7 @@ index 6a1a461..576d11c 100644
  [dependencies]
  wosy-daemon = { path = "../wosy-daemon" }
  rowan.workspace = true
-@@ -22,17 +29,20 @@ codespan-reporting.workspace = true
+@@ -22,17 +30,20 @@ codespan-reporting.workspace = true
  serde.workspace = true
  serde_json.workspace = true
  tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
@@ -821,7 +822,7 @@ index ae9c58c..e5f0ee8 100644
  The two-pin integration patch and reproduction instructions live in
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
-index 48eb93e..87cc231 100644
+index 48eb93e..75baf81 100644
 --- a/crates/wosy-cli/src/installed_main_flow.rs
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
 @@ -6,18 +6,29 @@ const PACKAGED_OWNER_BLAKE3: Option<&str> = option_env!("WOSY_INSTALLED_MAIN_FLO
@@ -876,7 +877,7 @@ index 48eb93e..87cc231 100644
          .map_err(|e| error(&e.to_string()))?;
      payload.push(b'\n');
      let (mut channel, peer) = UnixStream::pair().map_err(|e| error(&e.to_string()))?;
-@@ -66,13 +78,223 @@ fn run_installed(digest: &str, target: Option<&str>, profile: &str) -> Result<u8
+@@ -66,13 +78,247 @@ fn run_installed(digest: &str, target: Option<&str>, profile: &str) -> Result<u8
          .arg("main-flow-owner").env_clear().stdin(Stdio::from(OwnedFd::from(peer)))
          .stdout(Stdio::inherit()).stderr(Stdio::inherit())
          .spawn().map_err(|e| error(&e.to_string()))?;
@@ -954,6 +955,7 @@ index 48eb93e..87cc231 100644
 +                send(wire.0, &AuthoredQuery { target: &name, policy: policy.clone(), file, source })?;
 +                let reply: AuthoredReply = read(wire.1)?;
 +                // Temporary isolated image qualification only.
++                #[cfg(feature = "installed-cache-fixture")]
 +                if let Some(path) = std::env::var_os("WOSY_TEST_AUTHORED_CST_RECEIPTS") {
 +                    let mut stream = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| e.to_string())?;
 +                    send(&mut stream, &(&source.path, reply.cst.is_some()))?;
@@ -1038,11 +1040,25 @@ index 48eb93e..87cc231 100644
 +            reply
 +        }
 +
-+        fn expect_recorded(&self, request: Request<'_>) {
-+            if let Ok(reply) = self.exchange(request) {
-+                if !matches!(reply, Reply::Recorded) {
++        fn expect_recorded(&self, request: Request<'_>) -> bool {
++            match self.exchange(request) {
++                Ok(Reply::Recorded) => true,
++                Ok(_) => {
 +                    self.first_error.replace(Some("invalid Check query acknowledgement".into()));
++                    false
 +                }
++                Err(_) => false,
++            }
++        }
++
++        #[cfg(feature = "installed-cache-fixture")]
++        fn observe_query(&self, action: &str, id: [u8; 32]) {
++            let Some(path) = std::env::var_os("WOSY_TEST_RECEIPT_PATH") else { return; };
++            let observed = std::fs::OpenOptions::new().create(true).append(true).open(path)
++                .map_err(|error| error.to_string())
++                .and_then(|mut trace| send(&mut trace, &(std::process::id(), action, id)));
++            if let Err(error) = observed {
++                self.first_error.replace(Some(error));
 +            }
 +        }
 +    }
@@ -1063,10 +1079,16 @@ index 48eb93e..87cc231 100644
 +        }
 +
 +        fn restored(&self, id: [u8; 32], dependencies: &[[u8; 32]]) {
-+            self.expect_recorded(Request::Restore { query: Query::legacy(id, dependencies) });
++            if self.expect_recorded(Request::Restore { query: Query::legacy(id, dependencies) }) {
++                #[cfg(feature = "installed-cache-fixture")]
++                self.observe_query("restored", id);
++            }
 +        }
 +
-+        fn evaluated(&self, _id: [u8; 32], _dependencies: &[[u8; 32]]) {}
++        fn evaluated(&self, _id: [u8; 32], _dependencies: &[[u8; 32]]) {
++            #[cfg(feature = "installed-cache-fixture")]
++            self.observe_query("evaluated", _id);
++        }
 +        fn accepts_typed_scalar_inputs(&self) -> bool { true }
 +        fn load_typed(&self, id: [u8; 32], dependencies: &[wosy_compiler::CheckMemoDependency]) -> Option<Vec<u8>> {
 +            match self.exchange(Request::Load { query: Query::new(id, dependencies) }) {
@@ -1082,7 +1104,10 @@ index 48eb93e..87cc231 100644
 +            self.expect_recorded(Request::Save { query: Query::new(id, dependencies), proof, scalar_fact: Some(scalar) });
 +        }
 +        fn restored_typed(&self, id: [u8; 32], dependencies: &[wosy_compiler::CheckMemoDependency]) {
-+            self.expect_recorded(Request::Restore { query: Query::new(id, dependencies) });
++            if self.expect_recorded(Request::Restore { query: Query::new(id, dependencies) }) {
++                #[cfg(feature = "installed-cache-fixture")]
++                self.observe_query("restored", id);
++            }
 +        }
 +        fn evaluated_typed(&self, id: [u8; 32], dependencies: &[wosy_compiler::CheckMemoDependency]) {
 +            self.evaluated(id, &dependencies.iter().map(|dep| dep.producer).collect::<Vec<_>>());
