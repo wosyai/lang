@@ -1170,7 +1170,6 @@ pub(super) mod tests {
         let span = ByteSpan::new(0, 100);
         FunctionCallSites {
             boundary: CallableBoundary { parameters: vec![], results: vec![], root_outputs: vec![], generics: vec![] },
-            checked_retirement: None,
             sites: vec![], arms: vec![], occurrences: vec![], call_occurrences: vec![],
             imported_shared_readers: HashMap::new(),
             local_shared_call_families: HashMap::new(),
@@ -1483,7 +1482,7 @@ pub(super) mod tests {
         builder.seal_local_borrow();
         builder.cfg.initial_points = builder.cfg.points.clone();
         FunctionReferenceResult {
-            cfg: builder.cfg, proof_points: builder.proof_points, inline_checked_origins: vec![],
+            cfg: builder.cfg, retirement: None, proof_points: builder.proof_points, inline_checked_origins: vec![],
             checked_contract_returns: vec![], whole_generic_formal: None, aggregate: aggregate::AggregateFlowResult::default(), arms: vec![],
         }
     }
@@ -2493,7 +2492,7 @@ unit(bool, bool) examine = fn(a, b) {
                 return None;
             }
             let mut result = FunctionReferenceResult {
-                cfg: builder.cfg, proof_points: builder.proof_points, inline_checked_origins: vec![],
+                cfg: builder.cfg, retirement: None, proof_points: builder.proof_points, inline_checked_origins: vec![],
                 checked_contract_returns: vec![], whole_generic_formal: None, aggregate: aggregate::AggregateFlowResult::default(), arms: vec![],
             };
             Some(definitive(&mut result))
