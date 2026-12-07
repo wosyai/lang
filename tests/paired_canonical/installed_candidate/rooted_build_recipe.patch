@@ -510,7 +510,7 @@ index dfe6ec2..44c0276 100644
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/objects.rs b/crates/wosy-cli/src/artifact_reuse/objects.rs
 new file mode 100644
-index 0000000..67f123d
+index 0000000..e174764
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/objects.rs
 @@ -0,0 +1,201 @@
@@ -570,7 +570,7 @@ index 0000000..67f123d
 +            offset += amount as u64;
 +        }
 +        if observed.finalize() != self.digest || self.file.metadata()?.len() != self.length {
-+            return Err(io::Error::other("selected artifact no longer matches its verified content"));
++            return Err(io::Error::new(io::ErrorKind::InvalidData, "selected artifact no longer matches its verified content"));
 +        }
 +        selected.set_permissions(Permissions::from_mode(0o500))?;
 +        fcntl_add_seals(&selected, SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL)?;
@@ -613,14 +613,14 @@ index 0000000..67f123d
 +        if !current.is_file() || current.uid() != owner || current.len() != length || current.nlink() != 1
 +            || current.permissions().mode() & 0o222 != 0
 +        {
-+            return Err(io::Error::other("artifact CAS object does not match its committed custody"));
++            return Err(io::Error::new(io::ErrorKind::InvalidData, "artifact CAS object does not match its committed custody"));
 +        }
 +        let mut data = (&mut input).take(length);
 +        let observed = blake3::Hasher::new().update_reader(&mut data)?.finalize();
 +        if data.limit() != 0 || observed != digest || input.metadata()?.ctime_nsec() != current.ctime_nsec()
 +            || input.metadata()?.ctime() != current.ctime()
 +        {
-+            return Err(io::Error::other("artifact CAS object differs from its selected binary digest"));
++            return Err(io::Error::new(io::ErrorKind::InvalidData, "artifact CAS object differs from its selected binary digest"));
 +        }
 +        use std::io::Seek;
 +        input.rewind()?;
@@ -832,10 +832,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..a70e45b
+index 0000000..3677702
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,916 @@
+@@ -0,0 +1,941 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -1023,9 +1023,17 @@ index 0000000..a70e45b
 +        for (name, offers) in catalogued {
 +            let (_, authority, roots, codegen) = &self.slots[&name];
 +            for offer in offers {
-+                if let Some(candidate) = select_retained_offer_under_authority(authority, roots, codegen, &offer, &self.cas)? {
-+                    result.insert(name, candidate);
-+                    break;
++                match select_retained_offer_under_authority(authority, roots, codegen, &offer, &self.cas) {
++                    Ok(Some(candidate)) => { result.insert(name, candidate); break; }
++                    Ok(None) => (),
++                    // Cache bytes are optional. Incomplete or corrupt
++                    // custody cannot authorize reuse or deny the needed
++                    // compiler body for this otherwise valid Build.
++                    Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|io|
++                        matches!(io.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
++                            | std::io::ErrorKind::NotFound)
++                    ) => (),
++                    Err(error) => return Err(error),
 +                }
 +            }
 +        }
@@ -1702,6 +1710,23 @@ index 0000000..a70e45b
 +        assert!(!staged_namespace.join("artifact-manifest.json").exists(), "admission alone must not select Run");
 +        drop(stage);
 +
++        // Write an intentionally invalid optional object in a fresh CAS,
++        // without modifying the valid catalogue's owned artifact bytes.
++        let corrupt_path = consumer.join("incomplete-artifact-cas");
++        std::fs::create_dir(&corrupt_path).unwrap();
++        std::fs::set_permissions(&corrupt_path, std::fs::Permissions::from_mode(0o700)).unwrap();
++        let corrupt = corrupt_path.join(digest.to_hex().as_str());
++        std::fs::write(&corrupt, b"present but incomplete").unwrap();
++        std::fs::set_permissions(&corrupt, std::fs::Permissions::from_mode(0o400)).unwrap();
++        let current = PreparedSignedCatalogue {
++            slots: BTreeMap::from([("main".into(), (wosy_protocol::LockedArtifactCatalogueRequest {
++                namespace: "leaf".into(), locked: locks["leaf"].0.locked().clone(), artifact_key: offer.artifact_key,
++                locked_revision: offer.locked_revision.clone(), signing_keys: vec![offer.signing_key.clone()],
++            }, LockedArtifactAuthority::read(&consumer, "leaf").unwrap().unwrap(), inputs().0, inputs().1))]),
++            cas: super::super::objects::ArtifactObjects::open(&corrupt_path).unwrap(),
++        };
++        assert!(current.select(vec![("main".into(), vec![offer.clone()])]).unwrap().is_empty(),
++            "optional corrupt bytes must leave this source variant for its ordinary builder");
 +        let wrong_scope = wosy_protocol::BuildSourceSelection {
 +            target: "not-selected".into(), ..selected.clone()
 +        };
