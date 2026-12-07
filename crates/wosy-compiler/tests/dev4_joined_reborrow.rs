@@ -880,7 +880,12 @@ fn joined_exclusive_descendant_transfers_scalar_write_until_last_use() {
     let second = program.replace("*child = seen + 4; u8 changed = *child;",
         "*!u8 again = &!(*child); *again = seen + 4; u8 changed = *again;");
     assert_ne!(second, program);
-    check(&second, Expected::Declined);
+    check(&second, Expected::Valid);
+
+    let overlapping = second.replace("u8 during = *nested; *!u8 again = &!(*child);",
+        "*!u8 again = &!(*child); u8 during = *nested;");
+    assert_ne!(overlapping, second);
+    check(&overlapping, Expected::Declined);
 }
 
 fn joined_exclusive_write_program() -> String {
@@ -1098,7 +1103,12 @@ fn joined_child_crosses_grounded_forward_reader_chain() {
     assert_ne!(live, program);
     check(&live, Expected::LiveConflict);
 
-    let ungrounded = program.replace("{ *value };", "{ *value + *value };");
+    let composed = program.replace("{ *value };", "{ *value + *value };")
+        .replace("observed == seen && first", "observed == seen + seen && first");
+    assert_ne!(composed, program);
+    check(&composed, Expected::Valid);
+
+    let ungrounded = program.replace("{ *value };", "{ u8 local = *value; local };");
     assert_ne!(ungrounded, program);
     check(&ungrounded, Expected::NullParent);
 
@@ -1297,7 +1307,7 @@ fn joined_reader_wrapper_is_grounded_across_exact_module_declarations() {
     let terminal = source("src/terminal.w");
     let decoy = source("src/decoy.w");
     let certified = "%%start\nu8(*u8) read = fn(view) { *view };\n%%end";
-    let uncertified = certified.replace("{ *view }", "{ *view + *view }");
+    let uncertified = certified.replace("{ *view }", "{ u8 local = *view; local }");
     let wrapper = "%%start\nend_reader = namespace package \"src/terminal.w\";\n\
         u8(*u8) read = fn(view) { end_reader.read(view) };\n%%end";
     let program = joined("parent = &!second;", true, "",
