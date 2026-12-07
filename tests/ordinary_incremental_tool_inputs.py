@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -13,6 +14,8 @@ COMPILER = Path(sys.argv[1]).resolve()
 WASM_START = Path(__file__).parent / "fixtures/build/shared_stdlib_local_dependency/project/scripts/start.ll"
 DEFAULT_ENV = {k: v for k, v in os.environ.items() if k != "WOSY_INCREMENTAL"}
 OPT_IN_ENV = {**DEFAULT_ENV, "WOSY_INCREMENTAL": "1"}
+BUILD_SLOT = os.environ.get("WOSY_BUILD_SLOT")
+CAPACITY_REJECTION = re.compile(r"Shared build needs [0-9]+ MiB free; found [0-9]+ MiB\.\n")
 
 BUILD_RECIPE = '''import json
 import os
@@ -119,8 +122,18 @@ def read_ledger(root, name):
 
 def invoke(root, command, profile="dev", opt_in=True, status=0):
     started = time.perf_counter_ns()
-    proc = subprocess.run([COMPILER, command, "app", "--profile", profile], cwd=root,
-        env=OPT_IN_ENV if opt_in else DEFAULT_ENV, capture_output=True, text=True, timeout=45)
+    argv = [COMPILER, command, "app", "--profile", profile]
+    reserved_build = command == "build" and BUILD_SLOT is not None
+    if reserved_build:
+        argv.insert(0, BUILD_SLOT)
+    for attempt in range(8):
+        proc = subprocess.run(argv, cwd=root, env=OPT_IN_ENV if opt_in else DEFAULT_ENV,
+            capture_output=True, text=True, timeout=240 if reserved_build else 45)
+        if not (reserved_build and proc.returncode == 73 and not proc.stdout
+                and CAPACITY_REJECTION.fullmatch(proc.stderr) and attempt < 7):
+            break
+        # A rejected reservation never started or changed the project.
+        time.sleep(2)
     assert proc.returncode == status, (command, profile, proc.returncode, proc.stderr)
     return proc.stderr, (time.perf_counter_ns() - started) / 1e6
 
