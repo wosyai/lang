@@ -11,7 +11,7 @@ env = {name: value for name, value in os.environ.items() if name != "WOSY_INCREM
 
 
 def check(root, *extra, **fields):
-    result = subprocess.run([cli, "check", "app", "--profile", "dev", "--all-errors", *extra],
+    result = subprocess.run([cli, "check", "app", "--profile", "dev", "--all-errors", "--main-flow-only", *extra],
                             cwd=root, env={**env, **fields}, capture_output=True, timeout=45)
     return result.returncode, result.stdout, result.stderr
 
