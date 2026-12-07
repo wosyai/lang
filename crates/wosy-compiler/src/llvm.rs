@@ -123,7 +123,8 @@ type StorageBinding<'ctx> = (PointerValue<'ctx>, ScalarType);
 #[derive(Default)]
 struct StorageBindings<'ctx> {
     entries: BTreeMap<String, StorageBinding<'ctx>>,
-    undo: Vec<(String, Option<StorageBinding<'ctx>>)>,
+    authored_tokens: BTreeMap<String, wosy_syntax::ByteSpan>,
+    undo: Vec<(String, Option<StorageBinding<'ctx>>, Option<wosy_syntax::ByteSpan>)>,
     scoped: bool,
 }
 
@@ -138,13 +139,39 @@ impl<'ctx> StorageBindings<'ctx> {
     }
 
     fn insert(&mut self, name: String, binding: StorageBinding<'ctx>) {
+        self.insert_with_token(name, binding, None);
+    }
+
+    fn insert_with_token(
+        &mut self,
+        name: String,
+        binding: StorageBinding<'ctx>,
+        token: Option<wosy_syntax::ByteSpan>,
+    ) {
+        let token = token.filter(|_| matches!(
+            binding.1,
+            ScalarType::Callable { .. } | ScalarType::Struct(_) | ScalarType::CheckedReference { .. },
+        ));
+        let previous_token = match token {
+            Some(token) => self.authored_tokens.insert(name.clone(), token),
+            None => self.authored_tokens.remove(&name),
+        };
         if self.scoped {
             let undo_name = name.clone();
             let previous = self.entries.insert(name, binding);
-            self.undo.push((undo_name, previous));
+            self.undo.push((undo_name, previous, previous_token));
         } else {
             self.entries.insert(name, binding);
         }
+    }
+
+    fn checked_get(&self, name: &str, token: wosy_syntax::ByteSpan)
+        -> Option<&StorageBinding<'ctx>>
+    {
+        if self.authored_tokens.get(name).copied() != Some(token) {
+            return None;
+        }
+        self.get(name)
     }
 
     fn enter_scope(&mut self) -> StorageScope {
@@ -156,7 +183,7 @@ impl<'ctx> StorageBindings<'ctx> {
 
     fn introduced_in(&self, scope: &StorageScope) -> Vec<(String, StorageBinding<'ctx>)> {
         let mut names = BTreeSet::new();
-        self.undo[scope.undo_start..].iter().rev().filter_map(|(name, _)| {
+        self.undo[scope.undo_start..].iter().rev().filter_map(|(name, _, _)| {
             if names.insert(name.clone()) {
                 self.entries.get(name).cloned().map(|binding| (name.clone(), binding))
             } else {
@@ -167,7 +194,11 @@ impl<'ctx> StorageBindings<'ctx> {
 
     fn leave_scope(&mut self, scope: StorageScope) {
         while self.undo.len() > scope.undo_start {
-            let (name, previous) = self.undo.pop().expect("pending storage change");
+            let (name, previous, previous_token) = self.undo.pop().expect("pending storage change");
+            match previous_token {
+                Some(token) => { self.authored_tokens.insert(name.clone(), token); }
+                None => { self.authored_tokens.remove(&name); }
+            }
             if let Some(binding) = previous {
                 self.entries.insert(name, binding);
             } else {
@@ -2151,7 +2182,10 @@ fn store_binding_outputs<'ctx, 'module>(
         }
         let slot = entry_storage_alloca(context, state, ty, name)?;
         store_value(context, state, slot, ty, value)?;
-        state.storage.insert(name.clone(), (slot, ty.clone()));
+        state.storage.insert_with_token(
+            name.clone(), (slot, ty.clone()),
+            binding.receivers.get(position).map(|receiver| receiver.name_span),
+        );
         transition_runtime_array_binding_initialization(state, name, ty, &binding.value, position)?;
         transition_automatic_return_result_binding_initialization(
             state,
@@ -2613,9 +2647,10 @@ fn emit_function<'ctx, 'module>(
                 parameter,
                 EmitValue::Basic(argument),
             )?;
-            state.storage.insert(
+            state.storage.insert_with_token(
                 function.parameters[index].clone(),
                 (slot, parameter.clone()),
+                function.parameter_spans.get(index).copied(),
             );
             if matches!(parameter, ScalarType::RuntimeArray { .. }) {
                 state
@@ -2939,9 +2974,10 @@ fn emit_project_function<'ctx, 'module>(
                 parameter,
                 EmitValue::Basic(argument),
             )?;
-            state.storage.insert(
+            state.storage.insert_with_token(
                 function.parameters[index].clone(),
                 (slot, parameter.clone()),
+                function.parameter_spans.get(index).copied(),
             );
             if matches!(parameter, ScalarType::RuntimeArray { .. }) {
                 state
@@ -4340,7 +4376,11 @@ fn install_assignment_destination<'ctx>(
         }
         AssignmentDestination::Existing(pointer) => Some(pointer),
         AssignmentDestination::NewStorage { name, slot } => {
-            state.storage.insert(name, (slot, ty.clone()));
+            let token = match &target.place {
+                crate::ScalarPlace::Name { span, .. } => Some(*span),
+                _ => None,
+            };
+            state.storage.insert_with_token(name, (slot, ty.clone()), token);
             Some(slot)
         }
     }

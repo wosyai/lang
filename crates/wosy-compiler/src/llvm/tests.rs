@@ -162,6 +162,35 @@ fn storage_scope_undo_restores_shadowed_bindings_and_removes_locals() {
 }
 
 #[test]
+fn callable_lexical_storage_rejects_the_previous_binding_when_a_name_is_shadowed() {
+    let context = Context::create();
+    let module = context.create_module("checked_binding_scope");
+    let outer = module.add_global(context.i32_type(), None, "first").as_pointer_value();
+    let inner = module.add_global(context.i32_type(), None, "second").as_pointer_value();
+    let mut bindings = super::StorageBindings::default();
+    let callable = ScalarType::Callable {
+        outputs: ScalarOutputSequence { outputs: Vec::new(), span: ByteSpan::new(0, 0) },
+        parameters: Vec::new(),
+    };
+    let earlier = ByteSpan::new(10, 15);
+    let later = ByteSpan::new(30, 35);
+    bindings.insert_with_token("operation".into(), (outer, callable.clone()), Some(earlier));
+    assert_eq!(bindings.checked_get("operation", earlier), Some(&(outer, callable.clone())));
+    let scope = bindings.enter_scope();
+    bindings.insert_with_token("operation".into(), (inner, callable.clone()), Some(later));
+    assert!(bindings.checked_get("operation", earlier).is_none());
+    assert_eq!(bindings.checked_get("operation", later), Some(&(inner, callable.clone())));
+    let shadow = bindings.enter_scope();
+    bindings.insert("operation".into(), (inner, ScalarType::I32));
+    assert!(bindings.checked_get("operation", later).is_none());
+    bindings.leave_scope(shadow);
+    assert_eq!(bindings.checked_get("operation", later), Some(&(inner, callable.clone())));
+    bindings.leave_scope(scope);
+    assert_eq!(bindings.checked_get("operation", earlier), Some(&(outer, callable)));
+    assert!(bindings.checked_get("operation", later).is_none());
+}
+
+#[test]
 fn consuming_llvm_text_preserves_exact_header_formatting() {
     for (raw, expected) in [
         ("source_filename = \"x\"\n", "source_filename = \"x\"\n"),

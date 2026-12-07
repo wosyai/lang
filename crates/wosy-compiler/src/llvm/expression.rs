@@ -3103,7 +3103,7 @@ fn emit_match_value<'ctx, 'module>(
         if arm.bindings.len() != offsets.len() || arm.payload_types.len() != offsets.len() {
             return Err("match arm payload does not match its enum layout".into());
         }
-        for (((name, _), ty), offset) in arm.bindings.iter().zip(&arm.payload_types).zip(offsets) {
+        for (((name, token), ty), offset) in arm.bindings.iter().zip(&arm.payload_types).zip(offsets) {
             let slot = entry_storage_alloca(context, state, ty, name)
                 .map_err(|err| format!("match payload {name}: {err}"))?;
             if let Some(place) = place {
@@ -3122,7 +3122,7 @@ fn emit_match_value<'ctx, 'module>(
             }
             // A by-value tag-only enum has no payload bytes. Its zero-sized
             // field still binds a correctly typed local place.
-            state.storage.insert(name.clone(), (slot, ty.clone()));
+            state.storage.insert_with_token(name.clone(), (slot, ty.clone()), Some(*token));
         }
         let value = emit(state, &arm.body).map_err(|err| format!("match arm {}: {err}", arm.variant))?;
         if !borrowed {
