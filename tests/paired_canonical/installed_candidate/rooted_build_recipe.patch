@@ -4070,10 +4070,10 @@ index 0000000..5b66da3
 +}
 diff --git a/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
 new file mode 100644
-index 0000000..5b2c71c
+index 0000000..71c3219
 --- /dev/null
 +++ b/crates/wosy-cli/src/declared_artifact_delivery.rs
-@@ -0,0 +1,460 @@
+@@ -0,0 +1,633 @@
 +//! The daemon's entire selected roster. An artifact index is not a binary
 +//! cache receipt: execution needs an independently verified variant result.
 +use std::{collections::BTreeMap, io};
@@ -4144,15 +4144,19 @@ index 0000000..5b2c71c
 +    /// verification. No result is returned for an unobserved comptime cut.
 +    pub fn observed_no_comptime_artifact_roots(&self, name: &str) -> Option<crate::artifact_reuse::ArtifactRoots> {
 +        let variant = &self.variants.get(name)?.variant;
-+        if !variant.comptime_absent { return None; }
-+        Some(crate::artifact_reuse::ArtifactRoots {
-+            package_source: variant.package_sources.hex(),
-+            patch_stacks: variant.locked_inputs_and_patches.hex(),
-+            dependencies: variant.dependency_routes.hex(),
-+            partitioned_ir: variant.retained_partition?.hex(),
-+            comptime_results: None,
-+        })
++        observed_roots(variant)
 +    }
++}
++
++fn observed_roots(variant: &Variant) -> Option<crate::artifact_reuse::ArtifactRoots> {
++    if !variant.comptime_absent { return None; }
++    Some(crate::artifact_reuse::ArtifactRoots {
++        package_source: variant.package_sources.hex(),
++        patch_stacks: variant.locked_inputs_and_patches.hex(),
++        dependencies: variant.dependency_routes.hex(),
++        partitioned_ir: variant.retained_partition?.hex(),
++        comptime_results: None,
++    })
 +}
 +
 +/// The independently selected, no-comptime portion of a named artifact
@@ -4211,54 +4215,62 @@ index 0000000..5b2c71c
 +        &self, name: &str, source: &crate::source_state::AcknowledgedSourceGeneration,
 +        configuration: &wosy_project::ProjectConfiguration, pending: &crate::artifact_inputs::PendingBuilderInputs,
 +    ) -> Result<Option<ObservedNamedArtifactInputs>> {
-+        let Some(roots) = self.observed_no_comptime_artifact_roots(name) else { return Ok(None); };
-+        if self.root != source.selection().root {
-+            return Err("named compiler result differs from the acknowledged source".into());
-+        }
-+        let target = &source.selection().target;
-+        let Some(artifact) = configuration.targets.get(target).and_then(|selected| selected.artifacts.get(name))
-+            else { return Err("missing declared artifact for selected compiler result".into()); };
-+        let selected = artifact.profiles.get(&self.profile).ok_or("missing selected artifact profile")?;
-+        let builder = configuration.builders.get(&selected.builder).ok_or("missing selected builder")?;
-+        let variant = &self.variants[name].variant;
-+        let selected_codegen = wosy_daemon::selected_named_codegen_identity(
-+            target, &self.profile, name, &artifact.artifact, selected)?;
-+        let identity = &pending.manifest.identity;
-+        if pending.manifest.comptime.is_some() || pending.manifest.committed_builder_output.is_some()
-+            || &pending.builder != builder
-+            || identity.builder_identity != serde_json::to_string(builder)?
-+            || identity.builder_toolchain_identity != builder.toolchain_identity
-+            || identity.artifact_identity != format!("{target}:{}:{}", self.profile, artifact.artifact)
-+            || identity.backend != selected.backend || identity.output != selected.output
-+            || identity.compiler_identity != crate::artifact_inputs::compiler_identity()
-+            || identity.llvm_identity != crate::artifact_inputs::llvm_identity()
-+            || identity.llvm_input_identity != variant.llvm_digest.hex()
-+            || variant.artifact != artifact.artifact || variant.output != selected.output
-+            || variant.selected_codegen != selected_codegen
-+        {
-+            return Err("named builder inputs differ from the observed compiler variant".into());
-+        }
-+        let runtime = wosy_compiler::core_runtime(&selected.backend, &variant.output)?;
-+        Ok(Some(ObservedNamedArtifactInputs {
-+            roots,
-+            compiler_image: variant.compiler_image,
-+            compiler: identity.compiler_identity.clone(),
-+            llvm: identity.llvm_identity.clone(),
-+            runtime_ir: blake3::hash(runtime.as_bytes()),
-+            emitted_llvm: variant.llvm_digest,
-+            target: target.to_owned(),
-+            artifact: artifact.artifact.clone(),
-+            profile: self.profile.clone(),
-+            roster_name: name.to_owned(),
-+            selected_codegen,
-+            backend: selected.backend.clone(),
-+            output: variant.output.clone(),
-+            builder_name: selected.builder.clone(),
-+            builder: builder.clone(),
-+            direct_builder: crate::artifact_inputs::ObservedDirectBuilder::observe(
-+                std::path::Path::new(&source.selection().project), builder),
-+        }))
++        let Some(input) = self.variants.get(name) else { return Ok(None); };
++        observe_named(self.root, &self.profile, name, &input.variant, source, configuration, pending)
 +    }
++}
++
++fn observe_named(
++    root: NodeId, profile: &str, name: &str, variant: &Variant,
++    source: &crate::source_state::AcknowledgedSourceGeneration,
++    configuration: &wosy_project::ProjectConfiguration, pending: &crate::artifact_inputs::PendingBuilderInputs,
++) -> Result<Option<ObservedNamedArtifactInputs>> {
++    let Some(roots) = observed_roots(variant) else { return Ok(None); };
++    if root != source.selection().root {
++        return Err("named compiler result differs from the acknowledged source".into());
++    }
++    let target = &source.selection().target;
++    let Some(artifact) = configuration.targets.get(target).and_then(|selected| selected.artifacts.get(name))
++        else { return Err("missing declared artifact for selected compiler result".into()); };
++    let selected = artifact.profiles.get(profile).ok_or("missing selected artifact profile")?;
++    let builder = configuration.builders.get(&selected.builder).ok_or("missing selected builder")?;
++    let selected_codegen = wosy_daemon::selected_named_codegen_identity(
++        target, &profile, name, &artifact.artifact, selected)?;
++    let identity = &pending.manifest.identity;
++    if pending.manifest.comptime.is_some() || pending.manifest.committed_builder_output.is_some()
++        || &pending.builder != builder
++        || identity.builder_identity != serde_json::to_string(builder)?
++        || identity.builder_toolchain_identity != builder.toolchain_identity
++        || identity.artifact_identity != format!("{target}:{}:{}", profile, artifact.artifact)
++        || identity.backend != selected.backend || identity.output != selected.output
++        || identity.compiler_identity != crate::artifact_inputs::compiler_identity()
++        || identity.llvm_identity != crate::artifact_inputs::llvm_identity()
++        || identity.llvm_input_identity != variant.llvm_digest.hex()
++        || variant.artifact != artifact.artifact || variant.output != selected.output
++        || variant.selected_codegen != selected_codegen
++    {
++        return Err("named builder inputs differ from the observed compiler variant".into());
++    }
++    let runtime = wosy_compiler::core_runtime(&selected.backend, &variant.output)?;
++    Ok(Some(ObservedNamedArtifactInputs {
++        roots,
++        compiler_image: variant.compiler_image,
++        compiler: identity.compiler_identity.clone(),
++        llvm: identity.llvm_identity.clone(),
++        runtime_ir: blake3::hash(runtime.as_bytes()),
++        emitted_llvm: variant.llvm_digest,
++        target: target.to_owned(),
++        artifact: artifact.artifact.clone(),
++        profile: profile.to_owned(),
++        roster_name: name.to_owned(),
++        selected_codegen,
++        backend: selected.backend.clone(),
++        output: variant.output.clone(),
++        builder_name: selected.builder.clone(),
++        builder: builder.clone(),
++        direct_builder: crate::artifact_inputs::ObservedDirectBuilder::observe(
++            std::path::Path::new(&source.selection().project), builder),
++    }))
 +}
 +
 +/// Validate completeness against the authoritative manifest loaded for this
@@ -4295,20 +4307,36 @@ index 0000000..5b2c71c
 +    target_name: &str,
 +    target: &wosy_project::TargetConfig,
 +) -> Result<()> {
-+    let profile = &received.profile;
-+    check_selected_variants(&received.variants, target, profile)?;
-+    for (key, input) in &received.variants {
-+        let declared = target.artifacts.get(key).ok_or("selected artifact is not declared")?;
-+        let profile_config = declared.profiles.get(profile).ok_or("selected artifact profile is not declared")?;
-+        let expected = wosy_daemon::selected_named_codegen_identity(
-+            target_name, profile, key, &declared.artifact, profile_config)?;
-+        if input.variant.selected_codegen != expected {
++    check_roster_configuration(&received.profile, received.variants.iter().map(|(name, input)|
++        (name.as_str(), &input.variant)), target_name, target)
++}
++
++fn check_roster_configuration<'a>(
++    profile: &str, variants: impl Iterator<Item = (&'a str, &'a Variant)> + Clone,
++    target_name: &str, target: &wosy_project::TargetConfig,
++) -> Result<()> {
++    let main = &target.profiles.get(profile).ok_or("unknown artifact roster profile")?.main_artifact;
++    let expected = target.artifacts.iter().filter_map(|(key, config)| {
++        config.profiles.get(profile).map(|selected|
++            (key.as_str(), config.artifact.as_str(), selected.output.as_str()))
++    });
++    if !variants.clone().any(|(name, _)| name == main)
++        || !expected.eq(variants.clone().map(|(name, item)| (name, item.artifact.as_str(), item.output.as_str())))
++    {
++        return Err("selected artifact roster differs from the declared profile".into());
++    }
++    for (key, variant) in variants {
++        let declared = &target.artifacts[key];
++        let profile_config = &declared.profiles[profile];
++        let expected = wosy_daemon::selected_named_codegen_identity(target_name, profile, key, &declared.artifact, profile_config)?;
++        if variant.selected_codegen != expected {
 +            return Err(format!("selected artifact {key:?} differs from its declared code-generation coordinates").into());
 +        }
 +    }
 +    Ok(())
 +}
 +
++#[cfg(test)]
 +pub async fn send(
 +    wire: &mut (impl AsyncWrite + Unpin),
 +    header: &Header,
@@ -4332,6 +4360,7 @@ index 0000000..5b2c71c
 +    Ok(())
 +}
 +
++#[cfg(test)]
 +pub async fn read(
 +    wire: &mut (impl AsyncRead + Unpin),
 +    root: NodeId,
@@ -4340,18 +4369,26 @@ index 0000000..5b2c71c
 +    expected_image: NodeId,
 +    max_bytes: usize,
 +) -> Result<DeclaredArtifactDelivery> {
++    let header = read_header(wire, root, profile, sequence, expected_image, max_bytes).await?;
++    if header.replay_required {
++        require_end(wire).await?;
++        return Ok(DeclaredArtifactDelivery::ReplayRequired);
++    }
++    Ok(DeclaredArtifactDelivery::Selected(read_body(wire, header).await?))
++}
++
++async fn read_header(
++    wire: &mut (impl AsyncRead + Unpin), root: NodeId, profile: &str, sequence: u64,
++    expected_image: NodeId, max_bytes: usize,
++) -> Result<Header> {
 +    let Some(header) = SessionFrameReader::default().read::<_, Header>(wire).await? else {
 +        return Err("artifact roster has no selected header".into());
 +    };
 +    if header.root != root || header.profile != profile || header.sequence != sequence {
 +        return Err("artifact roster does not belong to the selected activation".into());
 +    }
-+    let mut remaining_bytes = [0];
-+    if header.replay_required {
-+        if !header.variants.is_empty() || wire.read(&mut remaining_bytes).await? != 0 {
-+            return Err("artifact replay request contains output".into());
-+        }
-+        return Ok(DeclaredArtifactDelivery::ReplayRequired);
++    if header.replay_required && !header.variants.is_empty() {
++        return Err("artifact replay request contains a roster".into());
 +    }
 +    let mut prior: Option<&str> = None;
 +    let mut remaining = max_bytes;
@@ -4366,6 +4403,19 @@ index 0000000..5b2c71c
 +        remaining = remaining.checked_sub(variant.llvm_length)
 +            .ok_or("artifact roster exceeds the aggregate LLVM byte budget")?;
 +    }
++    Ok(header)
++}
++
++async fn require_end(wire: &mut (impl AsyncRead + Unpin)) -> Result<()> {
++    if wire.read_u8().await.err().is_none_or(|e| e.kind() != io::ErrorKind::UnexpectedEof) {
++        return Err("artifact roster did not terminate at the selected payload".into());
++    }
++    Ok(())
++}
++
++async fn read_body(wire: &mut (impl AsyncRead + Unpin), header: Header) -> Result<VerifiedDeclaredArtifacts> {
++    let root = header.root;
++    let profile = header.profile;
 +    let mut accepted = BTreeMap::new();
 +    for (key, variant) in header.variants {
 +        let mut llvm = Vec::new();
@@ -4376,10 +4426,101 @@ index 0000000..5b2c71c
 +        }
 +        accepted.insert(key, ArtifactInput { variant, llvm });
 +    }
-+    if wire.read_u8().await.err().is_none_or(|e| e.kind() != io::ErrorKind::UnexpectedEof) {
-+        return Err("artifact roster did not terminate at the selected payload".into());
++    require_end(wire).await?;
++    Ok(VerifiedDeclaredArtifacts { root, profile, variants: accepted })
++}
++
++/// A complete descriptor-only view of one authenticated owner response.
++/// This is never a builder plan or proof that artifact bytes are usable.
++pub struct DeclaredArtifactSummary {
++    header: Header,
++}
++
++impl DeclaredArtifactSummary {
++    pub fn selected_variants(&self) -> impl Iterator<Item = (&str, &Variant)> + Clone {
++        self.header.variants.iter().map(|(name, variant)| (name.as_str(), variant))
 +    }
-+    Ok(DeclaredArtifactDelivery::Selected(VerifiedDeclaredArtifacts { root, profile: profile.to_owned(), variants: accepted }))
++    pub fn root(&self) -> NodeId { self.header.root }
++    pub fn profile(&self) -> &str { &self.header.profile }
++
++    pub fn check_configuration(&self, name: &str, target: &wosy_project::TargetConfig) -> Result<()> {
++        check_roster_configuration(self.profile(), self.selected_variants(), name, target)
++    }
++
++    pub fn observed_no_comptime_named_inputs(
++        &self, name: &str, source: &crate::source_state::AcknowledgedSourceGeneration,
++        config: &wosy_project::ProjectConfiguration, pending: &crate::artifact_inputs::PendingBuilderInputs,
++    ) -> Result<Option<ObservedNamedArtifactInputs>> {
++        let Some((_, variant)) = self.selected_variants().find(|(key, _)| *key == name)
++        else { return Ok(None); };
++        observe_named(self.root(), self.profile(), name, variant, source, config, pending)
++    }
++}
++
++pub enum DemandedArtifactDelivery {
++    ReplayRequired,
++    Selected(VerifiedDeclaredArtifacts),
++    /// The consumer independently verified its full current local roster.
++    /// No LLVM body was received or treated as though it had been read.
++    NoBodiesRequested,
++}
++
++#[derive(Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++struct BodyDemand { root: NodeId, sequence: u64, send_bodies: bool }
++
++pub async fn send_with_body_demand(
++    wire: &mut (impl AsyncRead + AsyncWrite + Unpin),
++    header: &Header, bodies: BTreeMap<String, Vec<u8>>,
++) -> Result<()> {
++    if bodies.len() != header.variants.len() || (header.replay_required && !bodies.is_empty()) {
++        return Err("artifact payload differs from its selected roster".into());
++    }
++    let fmt = encode_session_frame(header)?;
++    if !write_encoded_session_frame(wire, &fmt, || true).await? {
++        return Err("artifact descriptor delivery interrupted".into());
++    }
++    if !header.replay_required {
++        let demand = SessionFrameReader::default().read::<_, BodyDemand>(wire).await?
++            .ok_or("artifact body demand was not received")?;
++        if (demand.root, demand.sequence) != (header.root, header.sequence) {
++            return Err("artifact body demand differs from its activation".into());
++        }
++        if demand.send_bodies {
++            for (key, variant) in &header.variants {
++                let llvm = bodies.get(key).ok_or("selected artifact has no LLVM payload")?;
++                if llvm.len() != variant.llvm_length || blake3::hash(llvm).as_bytes() != &variant.llvm_digest.0 {
++                    return Err("artifact LLVM differs from its selected receipt".into());
++                }
++                wire.write_all(llvm).await?;
++            }
++        }
++    }
++    wire.shutdown().await?;
++    Ok(())
++}
++
++pub async fn read_with_body_demand(
++    wire: &mut (impl AsyncRead + AsyncWrite + Unpin),
++    root: NodeId, profile: &str, sequence: u64, expected_image: NodeId, max_bytes: usize,
++    require_bodies: impl FnOnce(&DeclaredArtifactSummary) -> Result<bool>,
++) -> Result<DemandedArtifactDelivery> {
++    let header = read_header(wire, root, profile, sequence, expected_image, max_bytes).await?;
++    if header.replay_required {
++        require_end(wire).await?;
++        return Ok(DemandedArtifactDelivery::ReplayRequired);
++    }
++    let summary = DeclaredArtifactSummary { header };
++    let send_bodies = require_bodies(&summary)?;
++    let fmt = encode_session_frame(&BodyDemand { root, sequence, send_bodies })?;
++    if !write_encoded_session_frame(wire, &fmt, || true).await? {
++        return Err("artifact body demand delivery interrupted".into());
++    }
++    if send_bodies {
++        return Ok(DemandedArtifactDelivery::Selected(read_body(wire, summary.header).await?));
++    }
++    require_end(wire).await?;
++    Ok(DemandedArtifactDelivery::NoBodiesRequested)
 +}
 +
 +#[cfg(test)]
@@ -4475,6 +4616,38 @@ index 0000000..5b2c71c
 +        assert!(check_selected_variants(&received, &target, "dev").is_err());
 +        received.remove("main");
 +        assert!(check_selected_variants(&received, &target, "dev").is_err());
++    }
++
++    #[tokio::test]
++    async fn a_verified_hot_roster_terminates_without_any_llvm_body() {
++        let root = NodeId([17; 32]);
++        let payload = b"only-on-a-miss".to_vec();
++        let variant = Variant {
++            artifact: "Main".into(), output: "native".into(),
++            package_sources: root, dependency_routes: root, locked_inputs_and_patches: root,
++            selected_codegen: root, compiler_image: root, retained_partition: Some(root),
++            comptime_absent: true, llvm_digest: NodeId(*blake3::hash(&payload).as_bytes()),
++            llvm_length: payload.len(),
++        };
++        let header = Header { root, profile: "dev".into(), sequence: 9, replay_required: false,
++            variants: vec![("main".into(), variant)] };
++        for demand in [true, false] {
++            let (mut requester, mut owner) = tokio::io::duplex(64);
++            let (served, received) = tokio::join!(
++                send_with_body_demand(&mut owner, &header, BTreeMap::from([("main".into(), payload.clone())])),
++                read_with_body_demand(&mut requester, root, "dev", 9, root, payload.len(), |summary| {
++                    assert_eq!(summary.root(), root);
++                    assert_eq!(summary.selected_variants().count(), 1);
++                    Ok(demand)
++                })
++            );
++            served.unwrap();
++            match received.unwrap() {
++                DemandedArtifactDelivery::Selected(data) if demand => assert_eq!(data.variants()["main"].llvm, payload),
++                DemandedArtifactDelivery::NoBodiesRequested if !demand => {}
++                _ => panic!("wrong artifact delivery for requested body selection"),
++            }
++        }
 +    }
 +
 +    #[tokio::test]
@@ -4581,10 +4754,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..7369db6
+index 0000000..ac807a5
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1428 @@
+@@ -0,0 +1,1469 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -5108,6 +5281,20 @@ index 0000000..7369db6
 +        worker: &Arc<SourceStorageWorker>,
 +    ) -> Result<super::declared_artifact_delivery::DeclaredArtifactDelivery,
 +        Box<dyn std::error::Error + Send + Sync>> {
++        use super::declared_artifact_delivery::{DeclaredArtifactDelivery, DemandedArtifactDelivery};
++        match named_artifact_demand_exchange(root, selection, budget, worker, |_| Ok(true))? {
++            DemandedArtifactDelivery::ReplayRequired => Ok(DeclaredArtifactDelivery::ReplayRequired),
++            DemandedArtifactDelivery::Selected(roster) => Ok(DeclaredArtifactDelivery::Selected(roster)),
++            DemandedArtifactDelivery::NoBodiesRequested => Err("requested LLVM body was omitted".into()),
++        }
++    }
++
++    fn named_artifact_demand_exchange(
++        root: &Path, selection: wosy_protocol::NodeId, budget: usize, worker: &Arc<SourceStorageWorker>,
++        demand: impl FnOnce(&super::declared_artifact_delivery::DeclaredArtifactSummary)
++            -> Result<bool, Box<dyn std::error::Error + Send + Sync>>,
++    ) -> Result<super::declared_artifact_delivery::DemandedArtifactDelivery,
++        Box<dyn std::error::Error + Send + Sync>> {
 +        use wosy_daemon::BaseCstAdmissionLimits;
 +        let runtime = tokio::runtime::Handle::current();
 +        runtime.block_on(async {
@@ -5125,11 +5312,13 @@ index 0000000..7369db6
 +                ).await
 +            };
 +            let image = wosy_protocol::compiler_image_digest(std::fs::File::open("/proc/self/exe")?)?;
-+            let client = super::declared_artifact_delivery::read(&mut reader, selection, "dev", 7, image, budget);
++            let client = super::declared_artifact_delivery::read_with_body_demand(
++                &mut reader, selection, "dev", 7, image, budget, demand,
++            );
 +            let (owner, received) = tokio::join!(owner, client);
 +            owner?;
 +            let received = received?;
-+            if let super::declared_artifact_delivery::DeclaredArtifactDelivery::Selected(roster) = &received {
++            if let super::declared_artifact_delivery::DemandedArtifactDelivery::Selected(roster) = &received {
 +                let (config, _) = wosy_project::ProjectConfiguration::load_with_manifest(root)?;
 +                super::declared_artifact_delivery::check_selected_build_roster(roster, "app", &config.targets["app"])?;
 +            }
@@ -5781,17 +5970,41 @@ index 0000000..7369db6
 +            let selection = publish_build_source(&root, &edited, &mut state, &reopened);
 +            let store = root.join("named-roster-qualification");
 +            fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
++            let hot_omissions = std::cell::Cell::new(0_u32);
 +            let qualify = |state: &mut SqliteSourceState, root_id: wosy_protocol::NodeId| {
 +                let roster = wosy_project::StagedArtifactRoster::create(&store).unwrap();
 +                let directory = roster.output_dir();
 +                let source = state.capture_acknowledged_source("app").unwrap().unwrap();
 +                assert_eq!(source.selection().root, root_id);
-+                let compiler = named_artifacts(&root, root_id, 16 << 20, &worker).unwrap();
-+                let digests = compiler.variants().iter().map(|(key, input)| (key.clone(), input.variant.llvm_digest)).collect();
-+                let builders = state.prepare_retained_named_inputs(&source, "dev", &digests, &directory, timeout)
-+                    .unwrap().unwrap();
-+                let plan = super::retained_builder_client::DeclaredBuildPlan { source, compiler, builders };
-+                let result = crate::ordinary_incremental::complete_declared_plan(&root, state, "dev", roster, plan);
++                let mut planned = None;
++                use super::declared_artifact_delivery::DemandedArtifactDelivery;
++                let compiler = named_artifact_demand_exchange(&root, root_id, 16 << 20, &worker, |summary| {
++                    let configuration = wosy_project::ProjectConfiguration::load(&root)?;
++                    summary.check_configuration("app", &configuration.targets["app"])?;
++                    let digests = summary.selected_variants()
++                        .map(|(key, variant)| (key.to_owned(), variant.llvm_digest)).collect();
++                    let builders = state.prepare_retained_named_inputs(&source, "dev", &digests, &directory, timeout)?
++                        .ok_or("fixture lost its current Build inputs")?;
++                    let same = crate::ordinary_incremental::hold_unchanged_declared_roster(
++                        &root, state, "dev", &directory, &source, &builders, &digests,
++                        |name, configuration, pending| summary.observed_no_comptime_named_inputs(
++                            name, &source, configuration, pending),
++                    )?;
++                    planned = Some(builders);
++                    Ok(!same)
++                }).unwrap();
++                let result = match compiler {
++                    DemandedArtifactDelivery::Selected(compiler) => {
++                        let plan = super::retained_builder_client::DeclaredBuildPlan { source, compiler, builders: planned.unwrap() };
++                        crate::ordinary_incremental::complete_declared_plan(&root, state, "dev", roster, plan)
++                    }
++                    DemandedArtifactDelivery::NoBodiesRequested => {
++                        hot_omissions.set(hot_omissions.get() + 1);
++                        drop(roster);
++                        Ok(())
++                    }
++                    DemandedArtifactDelivery::ReplayRequired => panic!("published test selection unexpectedly requires replay"),
++                };
 +                (result, directory)
 +            };
 +            let names = std::collections::BTreeSet::from(["main".into(), "secondary".into()]);
@@ -5852,6 +6065,7 @@ index 0000000..7369db6
 +                assert_eq!(fs::read(&invocation_log).unwrap(), b"main\nsecondary\n");
 +                let (repeated, unused_directory) = qualify(&mut state, selection.root);
 +                repeated.unwrap();
++                assert_eq!(hot_omissions.get(), 1, "the full exact hit needs no LLVM body at all");
 +                assert_eq!(fs::read(&invocation_log).unwrap(), b"main\nsecondary\n",
 +                    "a verified repeat must not invoke either builder again");
 +                assert_eq!(fs::read(pointer).unwrap(), old);
@@ -7624,7 +7838,7 @@ index 17d97ab..2426405 100644
      }
  }
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..5382871 100644
+index df9c9fd..5c9f84a 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
 @@ -1,4 +1,4 @@
@@ -7891,7 +8105,10 @@ index df9c9fd..5382871 100644
 +    let plan = session.block_on(crate::installed_main_flow::retained_builder_client::plan_declared(
 +        &mut state, root, target, profile, &output, usize::MAX,
 +    )).map_err(|e| e.to_string())?;
-+    complete_declared_plan(root, &mut state, profile, roster, plan)
++    match plan {
++        Some(plan) => complete_declared_plan(root, &mut state, profile, roster, plan),
++        None => Ok(()), // The verified current roster was kept without receiving LLVM bytes.
++    }
 +}
 +
 +#[cfg(all(feature = "internal-checker", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
@@ -7900,9 +8117,8 @@ index df9c9fd..5382871 100644
 +    roster: wosy_project::StagedArtifactRoster,
 +    plan: crate::installed_main_flow::retained_builder_client::DeclaredBuildPlan,
 +) -> Result<(), String> {
-+    if hold_unchanged_declared_roster(root, state, profile, &roster, &plan)? {
-+        return Ok(());
-+    }
++    // The authenticated summary already classified this roster as
++    // requiring a publication, so do not re-run the full-roster hot check.
 +    let completed = execute_declared_plan(root, state, profile, &roster.output_dir(), plan)?;
 +    if !state.publish_retained_declared_generation(&completed.source, profile, &completed.digests,
 +        &completed.builders, roster, completed.outputs, Duration::from_secs(120))
@@ -7919,19 +8135,20 @@ index df9c9fd..5382871 100644
 +/// same compiler and builder key. Fresh Runtime metadata will require a
 +/// separate publication path when the source selection itself changes.
 +#[cfg(all(feature = "internal-checker", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
-+fn hold_unchanged_declared_roster(
-+    root: &Path, state: &mut SqliteSourceState, profile: &str,
-+    stage: &wosy_project::StagedArtifactRoster,
-+    plan: &crate::installed_main_flow::retained_builder_client::DeclaredBuildPlan,
++pub(crate) fn hold_unchanged_declared_roster(
++    root: &Path, state: &mut SqliteSourceState, profile: &str, output: &Path,
++    source: &AcknowledgedSourceGeneration, builders: &BTreeMap<String, PendingBuilderInputs>,
++    digests: &BTreeMap<String, wosy_protocol::NodeId>,
++    observe: impl Fn(&str, &ProjectConfiguration, &PendingBuilderInputs)
++        -> Result<Option<wosy_cli::declared_artifact_delivery::ObservedNamedArtifactInputs>, Box<dyn std::error::Error + Send + Sync>>,
 +) -> Result<bool, String> {
-+    let selected = plan.source.selection();
-+    let output = stage.output_dir();
++    let selected = source.selection();
 +    let namespace = output.parent().ok_or("staged artifact roster has no parent")?;
-+    let names = plan.builders.keys().cloned().collect();
++    let names = builders.keys().cloned().collect();
 +    let configuration = ProjectConfiguration::load(root).map_err(|error| error.to_string())?;
 +    let mut candidates = Vec::new();
 +    let mut generation = None;
-+    for (name, pending) in &plan.builders {
++    for (name, pending) in builders {
 +        let Some((published_source, candidate)) = wosy_project::StagedArtifactRoster::open_variant(
 +            namespace, &selected.target, profile, name, &names,
 +        ).map_err(|error| error.to_string())? else { return Ok(false); };
@@ -7942,9 +8159,7 @@ index df9c9fd..5382871 100644
 +        generation = Some(generation_id);
 +
 +        let mut expected = pending.manifest.identity.clone();
-+        let Some(observed) = plan.compiler.observed_no_comptime_named_inputs(
-+            name, &plan.source, &configuration, pending,
-+        ).map_err(|error| error.to_string())? else { return Ok(false); };
++        let Some(observed) = observe(name, &configuration, pending).map_err(|error| error.to_string())? else { return Ok(false); };
 +        let Some(codegen) = observed.codegen_with_observed_entry() else { return Ok(false); };
 +        let entry = observed.direct_builder.map(|observed| *observed.bytes.as_bytes());
 +        let manifest = candidate.manifest();
@@ -7969,12 +8184,11 @@ index df9c9fd..5382871 100644
 +    // These selections need to remain current after all members have been
 +    // opened. Holding old bytes by itself does not make them the current
 +    // roster, nor does staging a fresh plan prove that sources stayed put.
-+    let digests = plan.compiler.variants().iter().map(|(name, input)| (name.clone(), input.variant.llvm_digest)).collect();
 +    if !state.revalidate_retained_named_inputs(
-+        &plan.source, profile, &digests, &plan.builders, &stage.output_dir(), Duration::from_secs(120),
++        source, profile, digests, builders, output, Duration::from_secs(120),
 +    ).map_err(|error| error.to_string())? { return Ok(false); }
 +    for (name, _, _, entry) in &candidates {
-+        if wosy_cli::artifact_inputs::ObservedDirectBuilder::observe(root, &plan.builders[*name].builder) != *entry {
++        if wosy_cli::artifact_inputs::ObservedDirectBuilder::observe(root, &builders[*name].builder) != *entry {
 +            return Ok(false);
 +        }
 +    }
@@ -8305,7 +8519,7 @@ index 0000000..0c55802
 +}
 diff --git a/crates/wosy-cli/src/retained_build_exchange.rs b/crates/wosy-cli/src/retained_build_exchange.rs
 new file mode 100644
-index 0000000..e53da1e
+index 0000000..f30225e
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_build_exchange.rs
 @@ -0,0 +1,216 @@
@@ -8427,7 +8641,7 @@ index 0000000..e53da1e
 +    tokio::time::timeout_at(deadline, async {
 +        let session = match storage.open_recoverable_build_diagnostics(selection, None, limits, activating.deadline_budget).await? {
 +            BuildSourceOpening::Opened { session, .. } => session,
-+            BuildSourceOpening::ReplayRequired { root } => return delivery::send(stream,
++            BuildSourceOpening::ReplayRequired { root } => return delivery::send_with_body_demand(stream,
 +                &Header { root, profile: profile.to_owned(), sequence: activating.operation_sequence,
 +                    replay_required: true, variants: Vec::new() },
 +                std::collections::BTreeMap::new()).await,
@@ -8460,7 +8674,7 @@ index 0000000..e53da1e
 +            }));
 +            bodies.insert(key, partition.bytes);
 +        }
-+        delivery::send(stream, &Header { root, profile, sequence: activating.operation_sequence,
++        delivery::send_with_body_demand(stream, &Header { root, profile, sequence: activating.operation_sequence,
 +            replay_required: false, variants: index }, bodies).await
 +    }).await?
 +}
@@ -8527,10 +8741,10 @@ index 0000000..e53da1e
 +}
 diff --git a/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
-index 0000000..1a0fd0b
+index 0000000..cd71e31
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_builder_client.rs
-@@ -0,0 +1,307 @@
+@@ -0,0 +1,315 @@
 +use std::{fs::File, future::Future, path::PathBuf, time::Duration};
 +use tokio::io::{AsyncRead, AsyncWrite};
 +use wosy_cli::source_state::{
@@ -8780,24 +8994,21 @@ index 0000000..1a0fd0b
 +    mut owner: File,
 +    selected: BuildSourceSelection,
 +    profile: &str,
-+    target_config: &wosy_project::TargetConfig,
 +    lifetime: Duration,
 +    sequence: u64,
 +    max_bytes: usize,
-+) -> Result<super::declared_artifact_delivery::DeclaredArtifactDelivery> {
++    require_bodies: impl FnOnce(&super::declared_artifact_delivery::DeclaredArtifactSummary) -> Result<bool>,
++) -> Result<super::declared_artifact_delivery::DemandedArtifactDelivery> {
 +    tokio::time::timeout(lifetime, async {
 +        use std::io::{Seek, SeekFrom};
 +        owner.seek(SeekFrom::Start(0))?;
 +        let image = wosy_protocol::compiler_image_digest(&mut owner)?;
 +        owner.seek(SeekFrom::Start(0))?;
 +        let root = selected.root;
-+        let target_name = selected.target.clone();
 +        let mut stream = activate(owner, selected, profile, lifetime, sequence, BuildCommand::DeclaredInputs { max_bytes }).await?;
-+        let inputs = super::declared_artifact_delivery::read(&mut stream, root, profile, sequence, image, max_bytes).await?;
-+        if let super::declared_artifact_delivery::DeclaredArtifactDelivery::Selected(roster) = &inputs {
-+            super::declared_artifact_delivery::check_selected_build_roster(roster, &target_name, target_config)?;
-+        }
-+        Ok(inputs)
++        super::declared_artifact_delivery::read_with_body_demand(
++            &mut stream, root, profile, sequence, image, max_bytes, require_bodies,
++        ).await
 +    }).await?
 +}
 +
@@ -8812,31 +9023,42 @@ index 0000000..1a0fd0b
 +pub(crate) async fn plan_declared(
 +    state: &mut SqliteSourceState, root: &std::path::Path, target: &str, profile: &str,
 +    output: &std::path::Path, max_bytes: usize,
-+) -> Result<DeclaredBuildPlan> {
++) -> Result<Option<DeclaredBuildPlan>> {
 +    let lifetime = Duration::from_secs(120);
-+    use super::declared_artifact_delivery::DeclaredArtifactDelivery;
++    use super::declared_artifact_delivery::DemandedArtifactDelivery;
 +    let (owner, source, mut sequence) = prepare_source(state, root, target, profile, lifetime).await?;
 +    let (config, _) = wosy_project::ProjectConfiguration::load_with_manifest(root)?;
 +    let (target_config, _, _, _) = config.artifact_profile(target, profile)?;
 +    let mut restored = false;
++    let mut planned_builders = None;
 +    let compiler = loop {
 +        sequence += 1;
-+        match select_declared_inputs(owner.try_clone()?, source.selection().clone(), profile, target_config,
-+            lifetime, sequence, max_bytes).await? {
-+            DeclaredArtifactDelivery::Selected(roster) => break roster,
-+            DeclaredArtifactDelivery::ReplayRequired if !restored => {
++        match select_declared_inputs(owner.try_clone()?, source.selection().clone(), profile,
++            lifetime, sequence, max_bytes, |summary| {
++                summary.check_configuration(target, target_config)?;
++                let digests = summary.selected_variants().map(|(key, variant)| (key.to_owned(), variant.llvm_digest)).collect();
++                let builders = state.prepare_retained_named_inputs(&source, profile, &digests, output, lifetime)?
++                    .ok_or("live workspace changed during declared artifact selection")?;
++                let unchanged = crate::ordinary_incremental::hold_unchanged_declared_roster(
++                    root, state, profile, output, &source, &builders, &digests,
++                    |name, configuration, pending| summary.observed_no_comptime_named_inputs(name, &source, configuration, pending),
++                )?;
++                planned_builders = Some(builders);
++                Ok(!unchanged)
++            }).await? {
++            DemandedArtifactDelivery::Selected(roster) => break roster,
++            DemandedArtifactDelivery::NoBodiesRequested => return Ok(None),
++            DemandedArtifactDelivery::ReplayRequired if !restored => {
 +                restored = true;
 +                let replay = state.replay_captured_source(&source)?.ok_or("selected roster source changed before replay")?;
 +                sequence += 1;
 +                send_replay(owner.try_clone()?, source.selection().clone(), replay, profile, lifetime, sequence).await?;
 +            }
-+            DeclaredArtifactDelivery::ReplayRequired => return Err("owner could not restore the original roster root".into()),
++            DemandedArtifactDelivery::ReplayRequired => return Err("owner could not restore the original roster root".into()),
 +        }
 +    };
-+    let digests = compiler.variants().iter().map(|(key, input)| (key.clone(), input.variant.llvm_digest)).collect();
-+    let builders = state.prepare_retained_named_inputs(&source, profile, &digests, output, lifetime)?
-+        .ok_or("live workspace changed during declared artifact selection")?;
-+    Ok(DeclaredBuildPlan { source, compiler, builders })
++    let builders = planned_builders.ok_or("compiler returned an artifact body without a selected plan")?;
++    Ok(Some(DeclaredBuildPlan { source, compiler, builders }))
 +}
 diff --git a/crates/wosy-cli/src/retained_daemon_client.rs b/crates/wosy-cli/src/retained_daemon_client.rs
 new file mode 100644
