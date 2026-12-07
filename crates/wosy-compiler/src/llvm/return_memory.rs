@@ -283,9 +283,9 @@ pub(super) fn inline_return_storage<'ctx>(
     }
 }
 
-fn capture_inline_return<'ctx>(
+fn capture_inline_return<'ctx, 'module>(
     context: &'ctx Context,
-    state: &EmitState<'ctx, '_>,
+    state: &mut EmitState<'ctx, 'module>,
     value: EmitValue<'ctx>,
     outputs: &crate::ScalarOutputSequence,
 ) -> Result<EmitValue<'ctx>, String> {
