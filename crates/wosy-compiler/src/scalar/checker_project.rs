@@ -8644,6 +8644,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 .is_some_and(|module| is_linked_access_source(&module.source)) && has_prepared_fixed_read_contract(body);
             let matches_plain_snapshot = snapshot_candidate
                 && closed_snapshot_history(body, linked_fixed_snapshot);
+            let scoped_context = search.proof_free_scalar_initializers && caller == &owner.source
+                && Observer::EXACT_CONTEXTUAL_BOOLEAN_UNIT && closed_scoped_contextual_boolean_frame(body);
             let plain_unit_tree = search.proof_free_scalar_initializers && *expected == ScalarType::Unit
                 && (!body.call_occurrences.is_empty() || !body.structure.checker_ordinary_directive_calls.is_empty()
                     || closed_startup_lexical_literal_writes(body)
@@ -8661,7 +8663,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && caller == &owner.source && *expected == ScalarType::Unit
                 && signature.parameters.iter().any(|ty| *ty == ScalarType::Bool)
                 && signature.parameters.iter().all(|ty| is_integer_type(ty) || *ty == ScalarType::Bool)
-                && body.checker_named_route_frame();
+                && (body.checker_named_route_frame() || scoped_context);
             let cross_proof = matches_aggregate || matches_ranked
                 || (matches_named && search.allows_qualified_scalar_proof(caller, call, target)
                     && qualified_integer_proof_leaf(body, expected));
@@ -8678,7 +8680,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 || !ordered.startup_site.is_some_and(|site|
                     std::ptr::eq(&site.topology.structure, structure) && site.occurrence == call)
                 || (!matches_plain_scalar && !matches_plain_snapshot && !matches_context_entry && !matches_pointee_entry
-                    && !plain_unit_tree && !closed_array_extent_history(body) && !body.checker_named_route_frame()) || (!matches_ranked && !matches_cited && !matches_context_entry && !matches_pointee_entry && !matches_plain_scalar && !plain_scalar_wrapper && !plain_unit_tree && (!body.call_occurrences.is_empty()
+                    && !plain_unit_tree && !scoped_context && !closed_array_extent_history(body) && !body.checker_named_route_frame()) || (!matches_ranked && !matches_cited && !matches_context_entry && !matches_pointee_entry && !matches_plain_scalar && !plain_scalar_wrapper && !plain_unit_tree && (!body.call_occurrences.is_empty()
                     || !body.structure.checker_direct_targets.is_empty()))
                 || (!matches_plain_snapshot && !body.structure.checker_selected_snapshots.is_empty())
                 || !body.structure.module_storage_uses.is_empty()
@@ -16154,6 +16156,7 @@ fn plan_closed_authored_roots(
                 && (pure_exact_unit_graph(project,calls,(module,item)).is_some()
                     || closed_actual_unit_with_scalar_history_frame(body)
                     || closed_startup_bool_chain_frame(body, &source.source)
+                    || closed_scoped_contextual_boolean_frame(body)
                     || (!owner.may_enter_independently((module, item))
                         && (closed_startup_scalar_history(body)
                             || closed_startup_integer_chain_frame(body, &source.source)))
@@ -17070,6 +17073,40 @@ fn closed_startup_lexical_literal_writes(body: &FunctionCallSites) -> bool {
 /// An exact reached frame can declare typed contextual scalars from
 /// existing lexical values. It cannot mutate a caller place or delegate it:
 /// the exact cursor copies the active row into the lexical declaration.
+/// This shape only admits the existing typed cursor. It does not bind a
+/// contextual place until its actual declaration is reached.
+#[cfg(feature = "internal-checker")]
+fn closed_scoped_contextual_boolean_frame(body: &FunctionCallSites) -> bool {
+    use super::checker_directive::{CheckerStateSelection, CheckerStateType};
+    use super::reference::PlainNameIdentity;
+    let structure = &body.structure;
+    let value = |site| structure.checked_types.expressions.get(&site) == Some(&ScalarType::Bool)
+        && (structure.checker_ordinary_literal_atoms.contains_key(&site)
+            || matches!(body.prepared_plain_name(site), Some(PlainNameIdentity::Lexical(_))));
+    body.checker_returns_unit() && body.contextual_formal().is_none()
+        && structure.checker_has_bool_contextual_declaration
+        && structure.checker_contextual_declarations.is_empty()
+        && body.boundary.parameters.iter().all(|parameter| parameter.ty == ScalarType::Bool)
+        && body.call_occurrences.is_empty() && body.callable_escapes.is_empty()
+        && body.arms.is_empty() && body.allocation_length_calls.is_empty()
+        && structure.module_storage_uses.is_empty()
+        && structure.checker_selected_snapshots.is_empty()
+        && structure.checker_ordinary_directive_calls.is_empty()
+        && structure.blocks.iter().all(|block| !block.unsafe_context)
+        && body.assignments.keys().all(|&(block, item)|
+            super::checker_flow::checked_scalar_assignment(body, super::control::BlockPosition { block, item })
+                .is_some_and(|(_, ty, rhs, destination)| *ty == ScalarType::Bool
+                    && structure.checker_contextual_occurrences.contains(&destination) && value(rhs)))
+        && structure.checker_directives.iter().all(|(site, directive)|
+            directive.operation == CheckerOperation::Require
+                && (super::checker_flow::exact_startup_ordinary_atom(structure, *site)
+                    || matches!(directive.predicate, Some(CheckerPredicate::Boolean(_))))
+                && matches!(directive.output.code_value, CheckerCode::Literal(_))
+                && !directive.output.has_module_values
+                && directive.output.state_files.iter().all(|file| matches!((&file.selection, &file.ty),
+                    (CheckerStateSelection::Binding(_), CheckerStateType::Scalar(ScalarType::Bool)))))
+}
+
 #[cfg(feature = "internal-checker")]
 fn closed_startup_contextual_locals(body: &FunctionCallSites) -> bool {
     use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent, PlainNameIdentity};
