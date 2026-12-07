@@ -24239,6 +24239,26 @@ if (inspect(true) != 7 || inspect(false) != 9) { core.system_panic(); };
                 std::fs::write(std::path::PathBuf::from(dir).join(format!("{target}-{route}.ll")), ir).unwrap();
             }
         }
+        // Both field stores occur while the conditional loan remains
+        // live. Neither may invalidate the selected scalar leaf, even
+        // though the stores use the same nested nominal type and roots.
+        let disjoint = text.replace("    i32 seen = read_position(child);",
+            "    first.position.y = 21;
+    second.position.y = 23;
+    i32 seen = read_position(child);");
+        assert_ne!(disjoint, text);
+        let disjoint_program = prepare_initializer_test(&disjoint, layout);
+        let accepted = analyze_scalar_build(&disjoint_program);
+        assert!(accepted.diagnostics().is_empty(), "{layout:?}: {:?}", accepted.diagnostics());
+        for module in [
+            emit_scalar_build_single_module_llvm(&accepted).unwrap(),
+            emit_scalar_build_project_llvm(&accepted).unwrap(),
+        ] {
+            let ir = module.to_text();
+            let context = Context::create();
+            context.create_module_from_ir(inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(
+                ir.as_bytes(), "joined nested disjoint checked loan")).unwrap().verify().unwrap();
+        }
         let invalid = text.replace("i32 seen = read_position(child);
     first.position.x = 11;",
             "first.position.x = 11;
