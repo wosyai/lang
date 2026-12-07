@@ -6821,8 +6821,8 @@ pub(super) struct OccurrenceStructure {
 
 impl OccurrenceStructure {
     fn new(span: ByteSpan) -> Self {
-            callable_providers: HashMap::new(),
         Self {
+            callable_providers: HashMap::new(),
             root: BlockOrdinal(0),
             blocks: vec![BlockRegion::new(span, Vec::new())],
             edges: HashMap::new(),
