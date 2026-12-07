@@ -512,6 +512,16 @@ impl<'a> ScalarBuildValidation<'a> {
             .reference_cfg(module_ordinal, item_ordinal, arm_index)
     }
 
+    pub(crate) fn all_body_reference_cfgs(
+        &self, module: usize, item: usize, arm: Option<usize>,
+    ) -> Vec<&ScalarReferenceCfg> {
+        self.results.all_body_reference_cfgs(module, item, arm)
+    }
+
+    pub(crate) fn startup_lexical_reference_cfgs(&self, module: usize) -> Vec<&ScalarReferenceCfg> {
+        self.results.startup_lexical_reference_cfgs(module)
+    }
+
     #[allow(dead_code)]
     pub(crate) fn callable_point_facts(
         &self,

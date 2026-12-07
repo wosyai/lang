@@ -9762,6 +9762,17 @@ impl ProjectReferenceResults {
         lexical_flow_at(&result.lexical, path)
     }
 
+    pub(super) fn all_body_reference_cfgs(
+        &self, module: usize, item: usize, arm: Option<usize>,
+    ) -> Vec<&ScalarReferenceCfg> {
+        let Some(body) = self.function_result(module, item, arm) else { return Vec::new() };
+        std::iter::once(&body.cfg).chain(lexical_reference_cfgs(&body.lexical)).collect()
+    }
+
+    pub(super) fn startup_lexical_reference_cfgs(&self, module: usize) -> Vec<&ScalarReferenceCfg> {
+        self.startup_lexical.get(&module).map_or_else(Vec::new, |bodies| lexical_reference_cfgs(bodies))
+    }
+
     pub(super) fn callable_point_facts(
         &self,
         module: usize,
@@ -10560,6 +10571,16 @@ impl PreparedLexicalFlow {
     fn uses_owned_capture_runtime(&self) -> bool {
         !self.view_confined || self.children.iter().any(Self::uses_owned_capture_runtime)
     }
+}
+
+fn lexical_reference_cfgs(bodies: &[PreparedLexicalFlow]) -> Vec<&ScalarReferenceCfg> {
+    let mut pending = bodies.iter().rev().collect::<Vec<_>>();
+    let mut cfgs = Vec::new();
+    while let Some(body) = pending.pop() {
+        cfgs.push(&body.cfg);
+        pending.extend(body.children.iter().rev());
+    }
+    cfgs
 }
 
 fn lexical_flow_at<'a>(mut roots: &'a [PreparedLexicalFlow], path: &[ByteSpan]) -> Option<&'a PreparedLexicalFlow> {

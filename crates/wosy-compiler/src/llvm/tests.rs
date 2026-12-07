@@ -11167,6 +11167,41 @@ if (wide(2) != 1027 || narrow(2) != 29) { core.system_panic(); };
 }
 
 #[test]
+fn generic_call_reservation_closes_checked_instances_across_lexical_bodies() {
+    let text = "%%start
+generic T;
+T(T) identity = fn(value) { value };
+generic T;
+T(T, u32) repeat = fn(value, steps) {
+    if (steps == 0) { identity<T>(value) } else { repeat<T>(value, steps - 1) }
+};
+generic T;
+T(T)(T) factory = fn(saved) {
+    T(T) select = fn(ignored) {
+        ignored;
+        repeat<T>(saved, 2)
+    };
+    select
+};
+u32(u32) wide = factory<u32>(1027);
+u8(u8) narrow = factory<u8>(29);
+if (wide(2) != 1027 || narrow(2) != 29) { core.system_panic(); };
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{layout:?}: {:?}", build.diagnostics());
+        for result in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = result.expect("emit finite checked generic call closure").to_text();
+            for width in ["i8", "i32"] {
+                assert_eq!(llvm.lines().filter(|line| line.starts_with("define ") &&
+                    line.contains(&format!("{width} @wosy_generic"))).count(), 2, "{llvm}");
+            }
+        }
+    }
+}
+
+#[test]
 fn old_aggregate_field_and_scalar_sibling_are_saved_in_order() {
     let text = "%%start
 struct Cell { u8 value; }

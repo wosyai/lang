@@ -748,13 +748,11 @@ fn emit_single_module_llvm<'a>(
         definitions.push((function, cfg, function.name.as_str(), item_ordinal, None));
     }
     let ordinary_count = definitions.len();
-    let specializations = generic_specializations(
+    let mut ordinary_reservations = generic_specializations(
         std::iter::once((0, source, items, initialization_region)),
         |_, name| name.to_owned(),
         prepared_render,
-    )?
-    .remove(&0)
-    .expect("single module has a specialization set");
+    )?;
     let mut prepared_overloads = prepared_initializer_overloads(
         initializer_nodes
             .iter()
@@ -770,11 +768,18 @@ fn emit_single_module_llvm<'a>(
         &initializer_symbols,
         &mut prepared_overloads,
     )?;
-    let overloads = selected_overload_specializations(
+    let mut overload_reservations = BTreeMap::from([(0, selected_overload_specializations(
         items,
         str::to_owned,
         prepared_overloads.remove(source).into_iter().flatten(),
-    );
+    ))]);
+    if let GenericInitializerInput::PreparedRows(_, build) = generic_input {
+        reserve_checked_body_generics(
+            build, &[(0, source, items)], &mut ordinary_reservations, &overload_reservations, |_, name| name.to_owned(),
+        )?;
+    }
+    let specializations = ordinary_reservations.remove(&0).expect("single module has a specialization set");
+    let overloads = overload_reservations.remove(&0).expect("single module has an overload set");
     let mut reservations = crate::scalar::AggregateReservations::default();
     reservations.modules.push(0);
     for &(_, _, _, item, arm) in &definitions {
@@ -1312,9 +1317,6 @@ fn emit_project_llvm<'a>(
         project_function_name,
         prepared_render,
     )?;
-    if let Some(build) = project_build {
-        reserve_checked_body_generics(build, &ordered_modules, &mut prepared_specializations)?;
-    }
     let mut project_overloads = Vec::new();
     let mut prepared_overloads = prepared_initializer_overloads(
         initializer_nodes
@@ -1343,6 +1345,13 @@ fn emit_project_llvm<'a>(
                 .into_iter()
                 .flatten(),
         ));
+    }
+    if let Some(build) = project_build {
+        let generic_modules = ordered_modules.iter().map(|(ordinal, module)|
+            (*ordinal, &module.source, module.items.as_slice())).collect::<Vec<_>>();
+        reserve_checked_body_generics(
+            build, &generic_modules, &mut prepared_specializations, &overload_reservations, project_function_name,
+        )?;
     }
     let mut reservations = crate::scalar::AggregateReservations::default();
     reservations.modules.extend(ordered_modules.iter().map(|&(ordinal, _)| ordinal));
@@ -6779,53 +6788,8 @@ fn generic_specializations<'a>(
     }
     Ok(specializations)
 }
-// Ordinary prepared Build reserves from actual validated body calls, not a
-// raw declaration spelling, and never treats symbolic template arguments as
-// concrete rows.
-fn reserve_checked_body_generics<'a>(
-    build: &crate::scalar::ScalarBuildValidation<'_>,
-    modules: &[(usize, &'a ScalarModule)],
-    specializations: &mut BTreeMap<usize, BTreeMap<String, LlvmSpecialization<'a>>>,
-) -> Result<(), String> {
-    let mut declarations = HashMap::new();
-    for &(module, row) in modules {
-        for (item, candidate) in row.items.iter().enumerate() {
-            if let ScalarItem::Function(fun) = candidate {
-                if !fun.generic_parameters.is_empty() && fun.overload_arms.is_empty() {
-                    declarations.insert((&row.source, fun.name_span), (module, item, fun));
-                }
-            }
-        }
-    }
-    for &(module, row) in modules {
-        for (item, candidate) in row.items.iter().enumerate() {
-            let ScalarItem::Function(fun) = candidate else { continue; };
-            for (arm, body) in std::iter::once((None, fun))
-                .chain(fun.overload_arms.iter().enumerate().map(|(i, arm)| (Some(i), arm)))
-            {
-                if !body.generic_parameters.is_empty() || !body.overload_arms.is_empty() { continue; }
-                let Some(cfg) = build.reference_cfg(module, item, arm) else { continue; };
-                for call in &cfg.initial_points {
-                    let CfgPointKind::Call {
-                        output: 0, expression: ScalarExpression::Call { type_arguments, .. },
-                        target: ResolvedCallTarget::ModuleCallable {
-                            source, declaration_span, concrete: crate::scalar::ConcreteCallSelection::Declaration,
-                        }, ..
-                    } = &call.kind else { continue; };
-                    if type_arguments.is_empty() { continue; }
-                    let &(target_module, target_item, template) = declarations.get(&(source, *declaration_span))
-                        .ok_or("validated generic body call does not resolve to a reserved template")?;
-                    let arguments = type_arguments.iter().map(|row| row.ty.clone()).collect::<Vec<_>>();
-                    insert_generic_specialization(
-                        specializations.get_mut(&target_module).ok_or("missing generic body reservation module")?,
-                        template, target_item, &arguments, &project_function_name(source, &template.name),
-                    )?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
+mod generic_reservation;
+use generic_reservation::reserve_checked_body_generics;
 
 fn insert_generic_specialization<'a>(
     specializations: &mut BTreeMap<String, LlvmSpecialization<'a>>,

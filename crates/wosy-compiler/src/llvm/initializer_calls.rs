@@ -360,7 +360,14 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
                         let (_, base) = self.symbols().function_entry(&declaration)?;
                         let symbol = match concrete {
                             ConcreteCallSelection::Declaration if !type_arguments.is_empty() => {
-                                let lookup = specialization_lookup_key(base, type_arguments);
+                                let lookup = match self.generic_substitutions {
+                                    Some(substitutions) => generic_specialization_key(
+                                        base, &type_arguments.iter().map(|row|
+                                            crate::scalar::substitute_type(&row.ty, substitutions)
+                                        ).collect::<Vec<_>>(),
+                                    ),
+                                    None => specialization_lookup_key(base, type_arguments),
+                                };
                                 self.call_targets
                                     .get(&lookup)
                                     .map(|symbol| Cow::Borrowed(symbol.as_str()))
