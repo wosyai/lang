@@ -1,0 +1,71 @@
+[[steps]]
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../body-call.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../body-call.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../body-call.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../instantiated-body-call.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../instantiated-body-call.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../instantiated-body-call.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../instantiated-lexical-call.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../instantiated-lexical-call.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../instantiated-lexical-call.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../recursive-same-instance.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../recursive-same-instance.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[assert]]
+source = "../recursive-same-instance.w"
+command = ["wosy", "run", "app"]
+exit = 0
