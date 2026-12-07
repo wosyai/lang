@@ -11751,3 +11751,40 @@ if (first != 3 || second != 5 || third != 8 || fourth != 13) {
         }
     }
 }
+
+#[test]
+fn indirect_call_reads_current_descriptor_before_writing_slot_in_argument() {
+    let text = r#"%%start
+u8(u8) first = fn(input) { input + 1 };
+u8(u8) second = fn(input) { input + 2 };
+u8() exercise = fn {
+    u8(u8) slot = first;
+    u8 captured = slot(if (true) { slot = second; 10 } else { 10 });
+    u8 next = slot(20);
+    if (next != 22) { core.system_panic(); };
+    captured
+};
+if (exercise() != 11) { core.system_panic(); };
+%%end"#;
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target_layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+        for result in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let ir = result.expect("lower indirect calls that replace the callable slot in an operand").to_text();
+            let mut loads = Vec::new();
+            let mut writes = Vec::new();
+            let mut invocations = Vec::new();
+            for (index, line) in ir.lines().enumerate() {
+                if line.contains("load { ptr, ptr }, ptr %slot") { loads.push(index); }
+                if line.contains("store { ptr, ptr }") && line.contains("ptr %slot") { writes.push(index); }
+                if line.contains("call i8 %callable_code") { invocations.push(index); }
+            }
+            assert_eq!(loads.len(), 2, "{ir}");
+            assert_eq!(writes.len(), 2, "{ir}");
+            assert_eq!(invocations.len(), 2, "{ir}");
+            assert!(writes[0] < loads[0] && loads[0] < writes[1] && writes[1] < invocations[0]
+                && invocations[0] < loads[1] && loads[1] < invocations[1], "{ir}");
+        }
+    }
+}
