@@ -8691,6 +8691,9 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 // Both exact proof routes still consume the canonical typed site
                 // below; no ordinary observer capability is granted.
                 completed_namespace_owner(caller, &owner.source, target.0, ordered.visits)
+                    || (qualified_rectangle && self.completed_namespace_call(
+                        caller, owner, target.0, body, signature, expected, ordered.visits,
+                    ))
             } else {
                 ordinary_qualified && self.completed_namespace_call(caller, owner, target.0, body, signature, expected, ordered.visits)
             };
@@ -19319,13 +19322,20 @@ fn run_private_named_after_startup(
     } else { None };
     let sources = project.initialization_order.iter().collect::<Vec<_>>();
     let dormant_sources=dormant.iter().map(|module|&module.source).collect::<Vec<_>>();
+    // Only the selected, resolved foreign proof leaf may contribute a
+    // startup observation. Other foreign sources keep the original
+    // census restriction, as do named ranks, arrays and dormant catalogs.
+    let qualified_imports = plans.iter().filter(|plan|
+        !has_dormant && scope == ScalarCheckerScope::CurrentPackage
+            && binary_bare.contains(&plan.target) && owner.reached_foreign_catalog(plan.proof_source))
+        .map(|plan| plan.proof_source).collect::<Vec<_>>();
     let incoming = calls.owned_startup_callable_uses_by_source(root, &sources,
         plans.iter().chain(ranked.iter())
             .map(|plan| (plan.proof_source, plan.function.name_span))
             .chain(forwarder.iter().map(|(_, span, _)| (root, *span))),
         ranked.as_ref().map(|plan| (plan.proof_source, plan.target.1, plan.function.name_span)),
         forwarder.map(|(wrapper, _, site)| (wrapper.1, site)), &dormant_sources,
-        expected.is_none() && ranked.is_none())
+        expected.is_none() && ranked.is_none(), &qualified_imports)
         .ok_or(ProjectCheck::Unsupported)?;
     for plan in plans.iter().filter(|plan| dormant_targets.contains(&plan.target)) {
         if !incoming.get(&(plan.proof_source, plan.function.name_span)).is_some_and(Vec::is_empty) {

@@ -7473,7 +7473,7 @@ impl ProjectCallSiteResults {
         rank_self: Option<(&'a SourceIdentity, usize, ByteSpan)>,
         forwarder: Option<(usize, OccurrenceOrdinal)>,
     ) -> Option<HashMap<(&'a SourceIdentity, ByteSpan), Vec<OccurrenceOrdinal>>> {
-        Some(self.owned_startup_callable_uses_by_source(caller, sources, declarations, rank_self, forwarder, &[], false)?
+        Some(self.owned_startup_callable_uses_by_source(caller, sources, declarations, rank_self, forwarder, &[], false, &[])?
             .into_iter().map(|(target, sites)| (target, sites.into_iter().map(|(_, site)| site).collect())).collect())
     }
 
@@ -7483,7 +7483,7 @@ impl ProjectCallSiteResults {
         declarations: impl IntoIterator<Item = (&'a SourceIdentity, ByteSpan)>,
         rank_self: Option<(&'a SourceIdentity, usize, ByteSpan)>,
         forwarder: Option<(usize, OccurrenceOrdinal)>,
-        dormant: &[&SourceIdentity], allow_initialized_callers: bool,
+        dormant: &[&SourceIdentity], allow_initialized_callers: bool, qualified_imports: &[&SourceIdentity],
     ) -> Option<HashMap<(&'a SourceIdentity, ByteSpan), Vec<(&'a SourceIdentity, OccurrenceOrdinal)>>> {
         if forwarder.is_some() && (sources.len() != 2 || rank_self.is_none()) { return None; }
         if sources.is_empty() || self.modules.len() != sources.len().checked_add(dormant.len())?
@@ -7492,13 +7492,17 @@ impl ProjectCallSiteResults {
             || dormant.iter().any(|source| sources.contains(source)
                 || (source.package == caller.package && source.project != caller.project))
             || (dormant.is_empty() && sources.iter().any(|source|
-                source.project != caller.project || source.package != caller.package))
+                (source.project != caller.project || source.package != caller.package)
+                    && !qualified_imports.contains(source)))
         { return None; }
         let source_set = sources.iter().copied().collect::<HashSet<_>>();
         if source_set.len() != sources.len() { return None; }
         let mut startup_uses = declarations.into_iter().map(|(owner, span)| ((owner, span), Vec::new()))
             .collect::<HashMap<_, _>>();
-        if startup_uses.keys().any(|(owner, _)| owner.project != caller.project || owner.package != caller.package) {
+        if startup_uses.keys().any(|(owner, _)|
+            (owner.project != caller.project || owner.package != caller.package)
+                && !qualified_imports.contains(owner))
+        {
             return None;
         }
         if rank_self.is_some_and(|(owner, _, span)| !source_set.contains(owner) || !startup_uses.contains_key(&(owner, span))) {
