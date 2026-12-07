@@ -66,6 +66,10 @@ nested_paths = two_paths.replace(
     "core.require(selected != 5,",
     f"core.require(selected == 5, {report(196,'IMPOSSIBLE-ARM')});\n        core.require(selected != 5,",
 )
+compound_paths = two_paths.replace(
+    "if (input > 0)",
+    "if (input > 0 && input <= 6)",
+)
 cases = (
     ("plain-symbolic-writes", plain, 191, b"POSITIVE", b"NEGATIVE",
         {"state.json": interval(1,127)}, {"branch.json": interval(-128,0)}),
@@ -73,6 +77,7 @@ cases = (
         {"state.json": interval(1,127)}, {"branch.json": interval(-128,0)}),
     ("equal-values-retain-structural-branches", two_paths, 194, b"BOTH", b"BOTH", {}, {}),
     ("nested-conditional-keeps-only-real-branches", nested_paths, 194, b"BOTH", b"BOTH", {}, {}),
+    ("short-circuit-retains-three-histories", compound_paths, 194, b"BOTH", b"BOTH", {}, {}),
 )
 
 count=0
@@ -92,7 +97,10 @@ with tempfile.TemporaryDirectory(prefix="dev3-projected-narrow-") as path:
                     if scope == ("--main-flow-only",):
                         assert (run.returncode,run.stdout,run.stderr,observed) == (0,b"",b"",{}),run
                     else:
-                        assert (run.returncode,run.stdout,run.stderr) == (code,b"",stderr+(later if quota else b"")),run
+                        expected = stderr + (later if quota else b"")
+                        if name == "short-circuit-retains-three-histories" and quota == ("--all-errors",):
+                            expected += later
+                        assert (run.returncode,run.stdout,run.stderr) == (code,b"",expected),run
                         assert observed == (files|other if quota else files),observed
                     for p in output.glob("*.json"): p.unlink()
                     count+=1

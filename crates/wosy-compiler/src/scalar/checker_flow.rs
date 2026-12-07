@@ -14679,8 +14679,26 @@ fn ordinary_parallel_assignment(
                         history.borrow_mut().append_rows(&mut lane, at, accepted)?;
                     }
                 }
-                if let Some(ConditionalRegion::Value { condition, .. }) = calls.conditionals.get(&expression) {
-                    let branches = ordinary_scalar_conditional_lanes(calls, roots, lane, expression, false)?;
+                if let Some(ConditionalRegion::Value { condition, then_block, else_block, resume, .. }) =
+                    calls.conditionals.get(&expression)
+                {
+                    let structure = &calls.structure;
+                    if *resume != expression || structure.checked_types.expressions.get(&expression) != Some(ty)
+                        || structure.checked_types.expressions.get(condition) != Some(&ScalarType::Bool)
+                        || structure.checker_contextual_occurrences.contains(condition)
+                    {
+                        return None;
+                    }
+                    let ordinary = if let Some(compound) = lane.callable_compound_branch(calls, *condition, roots, [true, true])? {
+                        Some(compound)
+                    } else {
+                        lane.ordinary_predicate_at(&calls.structure, *condition, roots, [true, true])?
+                    };
+                    let branches = if let Some([no, yes]) = ordinary {
+                        [(yes, *then_block), (no, *else_block)]
+                    } else {
+                        ordinary_scalar_conditional_lanes(calls, roots, lane, expression, false)?
+                    };
                     for (branch, (child, arm)) in branches.into_iter().enumerate().rev() {
                         if child.is_unreachable() { continue; }
                         // Blocks with statements require the ordinary
