@@ -24307,8 +24307,11 @@ if (inspect(true) != 7 || inspect(false) != 9) { core.system_panic(); };
     i32 seen = read_position(child);",
         "    *!i32 left = &!(*group).x;
     *!i32 right = &!(*group).y;
-    i32 seen = *left + *right;")
-        .replace("inspect(true) != 7 || inspect(false) != 9", "inspect(true) != 8 || inspect(false) != 11");
+    *left = 15;
+    i32 seen = *left + *right;
+    *right = 8;
+    seen = seen + *right;")
+        .replace("inspect(true) != 7 || inspect(false) != 9", "inspect(true) != 24 || inspect(false) != 25");
     assert_ne!(siblings, source);
     let overlaps = siblings.replace("&!(*group).y", "&!(*group).x");
     assert_ne!(overlaps, siblings);
