@@ -3453,6 +3453,9 @@ fn check_match_arm_sequences<'a>(
         let mut names = names.clone();
         let mut used_names = BTreeSet::new();
         for ((name, name_span), ty) in arm.bindings.iter().zip(&variant.payload) {
+            if name == "_" {
+                diagnostics.push(diagnostic("underscore is reserved as a local binding name", *name_span));
+            }
             if !used_names.insert(name.as_str()) {
                 diagnostics.push(diagnostic("duplicate binding in match pattern", *name_span));
             }
