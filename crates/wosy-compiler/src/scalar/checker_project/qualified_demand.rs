@@ -646,6 +646,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                 capture_imported_rectangle(callee,callee_body,&module.source,&output.ty,&images,repeated,runtime,&mut self.qualified.work)?
             } else {
                 if !active.insert(callee) {return Err(ProjectCheck::Unsupported);}
+                let base=plan.slot_count().ok_or(ProjectCheck::Unsupported)?;
                 let slots=plan.bind_arguments(&args).ok_or(ProjectCheck::Unsupported)?;
                 stack.push(frame(callee,callee_body,slots,base).ok_or(ProjectCheck::Unsupported)?);
                 continue;
