@@ -204,7 +204,7 @@ arm_local_copy_write = f"""%%start
         }} else {{ 5 }}, selected;
         core.require(previous == 2, {report(191,"BAD-PRESTATE")});
         if (input > 0) {{
-            core.require(selected <= 0, {report(195,"LOST-POSITIVE")});
+            core.require(selected > 0, {report(195,"LOST-POSITIVE")});
             core.require(selected <= 3, {report(196,"LOCAL-COPY",("branch.json","selected"))});
         }};
     }};
