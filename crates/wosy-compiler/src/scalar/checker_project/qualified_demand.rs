@@ -760,12 +760,24 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
             return Ok(None);
         }
         // A qualified edge can cross a source boundary without leaving the
-        // package. Boolean literal claims use the same typed result product in
-        // either case; do not dispatch same-module local calls down this route.
+        // package. Both have canonical module and invocation identities, but
+        // keep genuinely local calls in their existing analysis route. The
+        // same-package integer route is limited to multi-axis calls with a
+        // closed, typed return shape; other known paths keep their evaluator.
         let boolean_result = body.boundary.results[0].ty == ScalarType::Bool;
+        let closed_product = formals.len() > 1 && origins.iter().all(|(callee, ..)| {
+            runtime.calls.function_body(callee.0, callee.1, None).is_some_and(|provider| {
+                let Some(root) = provider.structure.blocks.get(provider.structure.root.0) else { return false; };
+                matches!(root.items.as_slice(), [BlockItem { kind: BlockItemKind::FinalOutput(tail), .. }]
+                    if provider.conditionals.contains_key(&tail.expression)
+                        && super::super::checker_flow::ProductComposition::supports_output(provider, *tail))
+                    && provider.call_occurrences.is_empty()
+                    && provider.checker_pure_calling_frame()
+            })
+        });
         if !origins.iter().any(|(callee, ..)| runtime.project.modules.get(callee.0)
             .is_some_and(|owner| owner.source.project != source.project || owner.source.package != source.package
-                || (boolean_result && callee.0 != target.0)))
+                || ((boolean_result || closed_product) && callee.0 != target.0)))
         { return Ok(None); }
         let mut leaves = Vec::with_capacity(origins.len());
         for &(provider, position, origin, occurrence) in &origins {
@@ -1828,6 +1840,55 @@ mod tests {
             }
             let dormant = run(&wrong, ScalarCheckerScope::MainFlowOnly).unwrap();
             assert!(!dormant.active && dormant.directives.is_empty() && dormant.symbolic_diagnostic.is_none());
+        }
+    }
+
+    #[test]
+    fn qualified_symbolic_integer_selection_preserves_correlated_entry_axes() {
+        let app = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "main".into());
+        let owner = SourceIdentity::new("project".into(), "package".into(), "src/rank.w".into(), "rank".into());
+        let main = r#"%%start
+            provider = namespace package "src/rank.w";
+            u128(u128,u128) minimum = fn(left, right) {
+                u128 selected = provider.least(left, right);
+                selected
+            };
+            proof below_left for minimum(left, right) -> (out) ensures (out <= core.old(left)) {}
+            proof below_right for minimum(left, right) -> (out) ensures (out <= core.old(right)) {}
+            proof separated for minimum(left, right) -> (out)
+                where (left >= 128 && right == 127) ensures (out == core.old(right)) {}
+        %%end"#;
+        let library = r#"%%start
+            u128(u128,u128) least = fn(left, right) {
+                if (left < right) { left } else { right }
+            };
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let run = |text: &str| {
+                let parse = |source: &SourceIdentity, text: &str| {
+                    crate::parse_proof_source(source.clone(), text.to_owned(), &[]).ok().unwrap().1
+                };
+                let edge = ScalarNamespaceBinding {
+                    binding: "provider".into(), target: owner.clone(), span: ByteSpan::new(0, 0),
+                };
+                check_loaded_scalar_ordered_local_proof_contexts(Vec::new(), [
+                    (parse(&app, text), vec![edge]), (parse(&owner, library), Vec::new()),
+                ], vec![app.clone(), owner.clone()], ScalarPreparationInputs { target_layout },
+                    ScalarCheckerScope::CurrentPackage, Vec::new())
+            };
+            let verified = run(main).unwrap();
+            assert!(verified.active && verified.directives.is_empty() && verified.symbolic_diagnostic.is_none());
+            let wrong = main.replace("right == 127) ensures (out == core.old(right))",
+                "right == 127) ensures (out == core.old(left))");
+            let rejected = run(&wrong).unwrap();
+            assert!(rejected.directives.is_empty() && rejected.additional_symbolic_diagnostics.is_empty());
+            let failure = rejected.symbolic_diagnostic.unwrap();
+            assert_eq!(failure.proof.source, app);
+            assert_eq!(failure.returned, BigInt::from(127));
+            let lower = BigInt::from(128);
+            let right = BigInt::from(127);
+            assert!(failure.witness.intervals_at(0, 0).unwrap().all(|(min, _)| min >= &lower));
+            assert!(failure.witness.intervals_at(0, 1).unwrap().eq([(&right, &right)]));
         }
     }
 
