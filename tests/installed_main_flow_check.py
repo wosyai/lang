@@ -115,7 +115,10 @@ def main(path, incumbent_path):
             c = check(binary, warm, profile)
             fresh = check(binary, cold, profile)
             before = check(incumbent, cold, profile)
-            assert c == fresh == before and c[0] == 19 and b"changed" in c[1], (profile, mode, nested, c, fresh, before)
+            assert c == fresh == before and c == (19, b"changed", b""), (profile, mode, nested, c, fresh, before)
+            # Reopening a *failing* startup must still publish exactly once.
+            # A retained decision is not a second publisher or authority to suppress output.
+            assert check(binary, warm, profile) == c
 
 
 def proof_parity(binary, incumbent):
