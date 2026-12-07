@@ -288,9 +288,28 @@ fn nominal_release_sites(
     }).collect()
 }
 
-// A precise cross-formal contract for a straight-line consumer: a shared
-// peer can alias the released allocation only if its entire authored use is
-// an ordinary read before that exact release. No other call may hide a use.
+fn peer_control_choices(
+    root: BlockOrdinal,
+    id: OccurrenceOrdinal,
+    parents: &HashMap<OccurrenceParent, Option<(OccurrenceParent, OccurrenceEdge)>>,
+) -> Option<HashMap<OccurrenceOrdinal, bool>> {
+    let mut result = HashMap::new();
+    let mut visited = HashSet::new();
+    let mut node = OccurrenceParent::Expression(id);
+    while node != OccurrenceParent::Block(root) {
+        if !visited.insert(node) { return None; }
+        let (parent, via) = parents.get(&node)?.as_ref().copied()?;
+        if let (OccurrenceParent::Expression(choice), OccurrenceEdge::ThenBranch | OccurrenceEdge::ElseBranch) = (parent, via) {
+            if result.insert(choice, via == OccurrenceEdge::ThenBranch).is_some() { return None; }
+        }
+        node = parent;
+    }
+    Some(result)
+}
+
+// A closed cross-formal contract: a shared peer's ordinary read must be
+// before the exact release or on an authored edge exclusive with it. No
+// other call may hide a use, and no symbolic branch equivalence is assumed.
 fn consumed_shared_peers(
     function: &ScalarFunction,
     calls: &FunctionCallSites,
@@ -302,34 +321,48 @@ fn consumed_shared_peers(
     let is_shared_scalar = |ty: &ScalarType| matches!(ty,
         ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner }
             if aggregate::ordinary_value(inner));
-    if calls.call_occurrences.len() != 1 || !calls.conditionals.is_empty()
-        || !calls.structure.blocks.get(calls.structure.root.0).is_some_and(|root| root.span == function.body.span
-            && root.items.iter().any(|item| matches!(item.kind, BlockItemKind::Evaluation { expression } if expression == release)))
+    if calls.call_occurrences.len() != 1 || !calls.assignments.is_empty()
+        || !calls.structure.blocks.get(calls.structure.root.0).is_some_and(|root| root.span == function.body.span)
+        || !calls.structure.blocks.iter().any(|block| block.items.iter().any(|item| matches!(item.kind,
+            BlockItemKind::Evaluation { expression } if expression == release)))
         || !calls.boundary.parameters.get(releasing).is_some_and(|slot| is_shared_scalar(&slot.ty))
     {
         return BTreeSet::new();
     }
     let Some(release_site) = calls.occurrences.get(release.0) else { return BTreeSet::new(); };
     let PlainNameFacts::Prepared(names) = &calls.plain_names else { return BTreeSet::new(); };
-    let parents: HashMap<_, _> = calls.structure.edges.iter().filter_map(|(&(parent, edge), node)| match node {
-        OccurrenceNode::Expression(id) => Some((*id, (parent, edge))),
-        _ => None,
-    }).collect();
-    let value_sources: HashMap<_, _> = calls.structure.edges.iter().filter_map(|(&(parent, edge), node)| match (parent, edge, node) {
-        (OccurrenceParent::Expression(expression), OccurrenceEdge::ExpressionPlace, OccurrenceNode::Place(place)) =>
-            Some((*place, expression)),
-        _ => None,
-    }).collect();
+    let mut parents = HashMap::new();
+    for (&(parent, edge), node) in &calls.structure.edges {
+        let node = match node {
+            OccurrenceNode::Expression(id) => OccurrenceParent::Expression(*id),
+            OccurrenceNode::Place(id) => OccurrenceParent::Place(*id),
+            OccurrenceNode::Block(id) => OccurrenceParent::Block(*id),
+        };
+        if parents.insert(node, Some((parent, edge))).is_some() {
+            parents.insert(node, None);
+        }
+    }
+    let release_choices = peer_control_choices(calls.structure.root, release, &parents);
     calls.boundary.parameters.iter().filter_map(|peer| {
         if peer.ordinal == releasing || !is_shared_scalar(&peer.ty) { return None; }
         let ScalarType::CheckedReference { inner, .. } = &peer.ty else { return None; };
         let exact_uses = names.iter().filter(|(_, identity)| matches!(identity, PlainNameIdentity::Lexical(binding)
             if binding.declaration_span == peer.span && binding.block_span == function.body.span)).all(|(read, _)| {
-            let Some((OccurrenceParent::Place(place), OccurrenceEdge::DereferencePointer)) = parents.get(read) else { return false; };
-            let Some(result) = value_sources.get(place) else { return false; };
+            let Some(Some((OccurrenceParent::Place(place), OccurrenceEdge::DereferencePointer))) =
+                parents.get(&OccurrenceParent::Expression(*read))
+                else { return false; };
+            let Some(Some((OccurrenceParent::Expression(result), OccurrenceEdge::ExpressionPlace))) =
+                parents.get(&OccurrenceParent::Place(*place))
+                else { return false; };
+            let before_release = calls.occurrences.get(result.0).is_some_and(|site| site.span.end <= release_site.span.start);
+            let exclusive = !before_release && release_choices.as_ref().is_some_and(|releases| {
+                peer_control_choices(calls.structure.root, *result, &parents).is_some_and(|reads| {
+                    releases.iter().any(|(condition, path)| reads.get(condition).is_some_and(|other| other != path))
+                })
+            });
             calls.structure.checked_types.expressions.get(result) == Some(inner.as_ref())
                 && calls.structure.checked_types.places.get(place) == Some(inner.as_ref())
-                && calls.occurrences.get(result.0).is_some_and(|site| site.span.end <= release_site.span.start)
+                && (before_release || exclusive)
         });
         exact_uses.then_some((releasing, peer.ordinal))
     }).collect()

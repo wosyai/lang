@@ -2588,6 +2588,28 @@ u8(u64) prepare_value = fn(count) {
 };
 if (prepare_value(2) != 7) { core.system_panic(); };
 %%end"#;
+    let branch = r#"%%start
+u8(*u8, *u8, bool) read_or_release = fn(releaser, reader, choose) {
+    if (choose) {
+        core.free(releaser);
+        19
+    } else {
+        *reader
+    }
+};
+u8(u64, bool) prepare_value = fn(count, choose) {
+    u8[count] bytes;
+    bytes[0] = 7;
+    *u8 view = &bytes[0];
+    read_or_release(view, view, choose)
+};
+if (prepare_value(2,true) != 19 || prepare_value(2,false) != 7) { core.system_panic(); };
+%%end"#;
+    let wrong_branch = branch.replace("        19
+    } else {", "        *reader
+    } else {")
+        .replace("prepare_value(2,true) != 19", "prepare_value(2,true) != 7");
+    assert_ne!(wrong_branch, branch);
     let late = valid.replace(
         "    u8 seen = *reader;\n    core.free(releaser);",
         "    core.free(releaser);\n    u8 seen = *reader;",
@@ -2612,9 +2634,77 @@ if (prepare_value(2) != 7) { core.system_panic(); };
                 std::fs::write(std::path::PathBuf::from(&out).join(format!("{target}-{route}.ll")), ir).unwrap();
             }
         }
+        let disjoint = prepare(branch);
+        let result = analyze_scalar_build(&disjoint);
+        assert!(result.diagnostics().is_empty(), "{target}: {:?}", result.diagnostics());
+        let single = emit_scalar_build_single_module_llvm(&result).expect("exclusive peer standalone").to_text();
+        let project = emit_scalar_build_project_llvm(&result).expect("exclusive peer project").to_text();
+        if let Some(out) = std::env::var_os("WOSY_CHECKED_PEER_BRANCH_RELEASE_IR_DIR") {
+            for (route, ir) in [("standalone", single), ("project", project)] {
+                std::fs::write(std::path::PathBuf::from(&out).join(format!("{target}-{route}.ll")), ir).unwrap();
+            }
+        }
+        let same = prepare(&wrong_branch);
+        let rejected = analyze_scalar_build(&same);
+        assert!(rejected.diagnostics().iter().any(|d| d.code == "B0003"),
+            "{target}: {:?}", rejected.diagnostics());
         let late = prepare(&late);
         let rejected = analyze_scalar_build(&late);
         assert!(rejected.diagnostics().iter().any(|d| d.code == "B0003"),
             "{target}: {:?}", rejected.diagnostics());
+    }
+}
+
+#[test]
+fn imported_release_contract_cannot_cross_into_a_same_named_module_decoy() {
+    let app = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    let chosen = SourceIdentity::new("project".into(), "package".into(), "src/dispose.w".into(), "r1".into());
+    let decoy = SourceIdentity::new("project".into(), "package".into(), "src/decoy.w".into(), "r1".into());
+    let release = "%%start\nunit(*u8) dispose = fn(view) { core.free(view); };\n%%end";
+    let reader = "%%start\nunit(*u8) dispose = fn(view) { *view; };\n%%end";
+    let program = r#"%%start
+alias = namespace package "src/dispose.w";
+u8(u64) prepare_value = fn(count) {
+    u8[count] bytes;
+    bytes[0] = 7;
+    *u8 view = &bytes[0];
+    u8 previous = *view;
+    alias.dispose(view);
+    previous
+};
+if (prepare_value(2) != 7) { core.system_panic(); };
+%%end"#;
+    let later = program.replace("    previous\n};", "    previous + bytes[0] - 7\n};");
+    assert_ne!(program, later);
+    let declarations = |source: &SourceIdentity, text: &str| {
+        let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
+    };
+    for (target, target_layout) in [("native64", ScalarTargetLayout::NATIVE64), ("wasm32", ScalarTargetLayout::WASM32)] {
+        let prepare = |main: &str, implementation: &str, other: &str| {
+            let root = declarations(&app, main);
+            let namespace = root.namespaces().next().unwrap();
+            let bindings = vec![ScalarNamespaceBinding {
+                binding: namespace.binding.clone(), target: chosen.clone(), span: namespace.span,
+            }];
+            prepare_scalar_project(vec![(root, bindings),
+                (declarations(&chosen, implementation), vec![]), (declarations(&decoy, other), vec![])],
+                vec![chosen.clone(), decoy.clone(), app.clone()], ScalarPreparationInputs { target_layout }).unwrap()
+        };
+        let valid = prepare(program, release, reader);
+        let build = analyze_scalar_build(&valid);
+        assert!(build.diagnostics().is_empty(), "{target}: {:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).expect("resolved imported owner transport").to_text();
+        if let Some(out) = std::env::var_os("WOSY_CHECKED_IMPORTED_RELEASE_IR_DIR") {
+            std::fs::write(std::path::PathBuf::from(out).join(format!("{target}-project.ll")), ir).unwrap();
+        }
+        let valid_with_reader = prepare(&later, reader, release);
+        let build = analyze_scalar_build(&valid_with_reader);
+        assert!(build.diagnostics().is_empty(), "{target}: {:?}", build.diagnostics());
+        emit_scalar_build_project_llvm(&build).expect("a same-named unselected release cannot consume the owner");
+        let invalid = prepare(&later, release, reader);
+        let build = analyze_scalar_build(&invalid);
+        assert!(build.diagnostics().iter().any(|d| d.code == "B0003"), "{target}: {:?}", build.diagnostics());
     }
 }
