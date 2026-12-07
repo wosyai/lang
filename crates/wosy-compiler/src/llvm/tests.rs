@@ -961,6 +961,10 @@ fn prepared_initializer_rejects_a_changed_module_callable_alias_in_both_emitters
         let prepared = prepare_initializer_test(text, layout);
         let build = analyze_scalar_build(&prepared);
         assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let region = prepared.initialization_region(0).unwrap();
+        for baseline in emit_initializer_test_input(&build, prepared.project(), region) {
+            assert!(baseline.is_ok(), "{layout:?}: {:?}", baseline.err());
+        }
         let mut project = prepared.project().clone();
         let module = &mut project.modules[0];
         let ScalarItem::Binding(binding) = &mut module.items[1] else {
@@ -975,7 +979,7 @@ fn prepared_initializer_rejects_a_changed_module_callable_alias_in_both_emitters
         let [single, project] = emit_initializer_test_input(
             &build,
             &project,
-            prepared.initialization_region(0).unwrap(),
+            region,
         );
         // This source is legal before the artificial mutation. The prepared
         // alias still identifies `direct`, but the supplied initializer now
