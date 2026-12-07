@@ -478,10 +478,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..4c43dd0
+index 0000000..888c19f
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,215 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -668,10 +668,15 @@ index 0000000..4c43dd0
 +        let mut changed = codegen();
 +        changed.builder.args.push("changed".into());
 +        assert!(authenticate_provenance(&authority, candidate(), &roots(), &changed, &digest, &provider).unwrap().is_none());
-+        let directory = tempfile::tempdir().unwrap();
-+        use std::os::unix::fs::PermissionsExt;
-+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-+        let cas = super::super::objects::ArtifactObjects::open(directory.path()).unwrap();
++        use std::os::unix::fs::DirBuilderExt;
++        let directory = std::env::temp_dir().join(format!("wosy-signed-artifact-{}", std::process::id()));
++        std::fs::DirBuilder::new().mode(0o700).create(&directory).unwrap();
++        struct Clean(std::path::PathBuf);
++        impl Drop for Clean {
++            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
++        }
++        let _clean = Clean(directory.clone());
++        let cas = super::super::objects::ArtifactObjects::open(&directory).unwrap();
 +        let bytes = b"selected executable";
 +        let length = bytes.len() as u64;
 +        assert!(select_retained_under_authority(&authority, &roots(), &codegen(), candidate(), digest, length, &cas)
