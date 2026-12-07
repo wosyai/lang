@@ -407,26 +407,30 @@ def sibling_field_cases():
 
 
 def check(cli, target, name, body, expected, declarations=""):
+    source = f"%%start\n{TYPES}{declarations}\nu8(bool) inspect = fn(flag) {{\nflag;\n{body}\n}};\n"
+    if expected is None:
+        source += "inspect(true);\n"
+    else:
+        first, second = expected
+        source += f"if (inspect(true) != {first} || inspect(false) != {second}) {{ core.system_panic(); }};\n"
+    return check_source(cli, target, name, source + "%%end\n", expected is None)
+
+
+def check_source(cli, target, name, source, reject=False):
     with tempfile.TemporaryDirectory(prefix="wosy-local-ownership-") as tmp:
         project = Path(tmp)
         shutil.copyfile(PROJECT / "wosy.toml", project / "wosy.toml")
         shutil.copytree(PROJECT / "scripts", project / "scripts")
-        if expected is None:
+        if reject:
             # A negative case must stop before the native or WASI builder runs.
             for builder in ("build-native", "build-wasm"):
                 (project / "scripts" / builder).write_text(
                     'raise SystemExit("unexpected artifact builder invocation")\n'
                 )
         (project / "src").mkdir()
-        source = f"%%start\n{TYPES}{declarations}\nu8(bool) inspect = fn(flag) {{\nflag;\n{body}\n}};\n"
-        if expected is None:
-            source += "inspect(true);\n"
-        else:
-            first, second = expected
-            source += f"if (inspect(true) != {first} || inspect(false) != {second}) {{ core.system_panic(); }};\n"
-        (project / "src/main.w").write_text(source.replace(" # conflict", "") + "%%end\n")
+        (project / "src/main.w").write_text(source.replace(" # conflict", ""))
         build = subprocess.run([cli, "build", target], cwd=project, text=True, capture_output=True)
-        if expected is None:
+        if reject:
             ok = (build.returncode == 1 and "B0003" in build.stderr
                   and "origin of conflicting place or loan" in build.stderr
                   and "unexpected artifact builder invocation" not in build.stderr
@@ -695,5 +699,8 @@ if __name__ == "__main__":
         """, None, pair_declaration),
     ])
     results = [check(cli, target, *case) for target in ("host", "wasi") for case in cases]
+    retirement = (PROJECT.parents[1] / "conditional-owner-retirement.w").read_text()
+    results.extend(check_source(cli, target, "shared owner retires exactly once in the selected arm", retirement)
+                   for target in ("host", "wasi"))
     print(f"{sum(results)}/{len(results)} passed")
     sys.exit(0 if all(results) else 1)
