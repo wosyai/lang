@@ -158,10 +158,10 @@ index 0000000..035cfc9
 +    }
 +}
 diff --git a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
-index 8d3e53e..04cf432 100644
+index 8d3e53e..6227da4 100644
 --- a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
 +++ b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
-@@ -12,15 +12,24 @@ pub struct ExecutedOrdinaryGeneration {
+@@ -12,15 +12,25 @@ pub struct ExecutedOrdinaryGeneration {
      inputs: PendingBuilderInputs,
      prepared: PreparedArtifactGeneration,
      builder_elapsed: Duration,
@@ -176,19 +176,20 @@ index 8d3e53e..04cf432 100644
          verified: &VerifiedCompilerPartition,
      ) -> Result<Self, String> {
 -        if inputs.manifest.committed_builder_output.is_some() {
-+        Self::execute_observing_entry(project, stage, inputs, partition, profile, source, verified, None)
++        Self::execute_observing_entry(project, stage, inputs, partition, profile, source, verified, None, None)
 +    }
 +
 +    fn execute_observing_entry(
 +        project: &Path, mut stage: StagedArtifactGeneration, mut inputs: PendingBuilderInputs,
 +        partition: Option<&[u8]>, profile: &str, source: AcknowledgedSourceGeneration,
 +        verified: &VerifiedCompilerPartition, direct_builder_entry: Option<super::ObservedDirectBuilder>,
++        local_cache_key: Option<blake3::Hash>,
 +    ) -> Result<Self, String> {
 +        if inputs.manifest.committed_builder_output.is_some() || inputs.manifest.direct_builder_entry.is_some() {
              return Err("ordinary builder observation must come from this execution".into());
          }
          if Path::new(&source.selection().project) != project {
-@@ -50,7 +59,7 @@ impl ExecutedOrdinaryGeneration {
+@@ -50,7 +60,7 @@ impl ExecutedOrdinaryGeneration {
              return Err("ordinary builder output does not match its reservation".into());
          }
          let runtime = wosy_compiler::core_runtime(&identity.backend, &identity.output)?;
@@ -197,10 +198,13 @@ index 8d3e53e..04cf432 100644
          stage.materialize_owned_builder_inputs(partition, runtime.as_bytes(), &pending).map_err(|error| error.to_string())?;
          let started = Instant::now();
          invoke_configured_builder(project, &paths, &inputs)?;
-@@ -67,8 +76,40 @@ impl ExecutedOrdinaryGeneration {
+@@ -67,8 +77,44 @@ impl ExecutedOrdinaryGeneration {
                  return Err("verified compiler partition did not match the staged bytes".into());
              }
          }
++        if let Some(key) = local_cache_key {
++            stage.record_captured_cache_receipt(&key, &output).map_err(|error| error.to_string())?;
++        }
 +        inputs.manifest.direct_builder_entry = direct_builder_entry.map(|entry| *entry.bytes.as_bytes());
 +        inputs.manifest.identity.builder_identity = super::bound_artifact_builder_identity(
 +            &inputs.manifest.identity.builder_identity, inputs.manifest.direct_builder_entry);
@@ -218,6 +222,7 @@ index 8d3e53e..04cf432 100644
 +        profile: &str, source: AcknowledgedSourceGeneration, name: &str,
 +        roster: &crate::declared_artifact_delivery::VerifiedDeclaredArtifacts,
 +        direct_builder_entry: Option<super::ObservedDirectBuilder>,
++        local_cache_key: Option<blake3::Hash>,
 +    ) -> Result<Self, String> {
 +        let input = roster.variants().get(name).ok_or("declared compiler variant is absent")?;
 +        let identity = &inputs.manifest.identity;
@@ -231,7 +236,7 @@ index 8d3e53e..04cf432 100644
 +        {
 +            return Err(format!("builder entry changed before executing declared variant {name:?}"));
 +        }
-+        Self::execute_observing_entry(project, stage, inputs, Some(&input.llvm), profile, source, &verified, direct_builder_entry)
++        Self::execute_observing_entry(project, stage, inputs, Some(&input.llvm), profile, source, &verified, direct_builder_entry, local_cache_key)
 +    }
 +
 +    pub(crate) fn direct_builder_entry(&self) -> Option<&super::ObservedDirectBuilder> {
@@ -239,7 +244,7 @@ index 8d3e53e..04cf432 100644
      }
 
      pub fn builder_elapsed(&self) -> Duration { self.builder_elapsed }
-@@ -151,6 +192,22 @@ impl VerifiedCompilerPartition {
+@@ -151,6 +197,22 @@ impl VerifiedCompilerPartition {
          Self { source, profile: profile.to_owned(), digest, key, retained: None }
      }
 
@@ -728,7 +733,7 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..1d592b7
+index 0000000..e5fbc8b
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
 @@ -0,0 +1,668 @@
@@ -1115,7 +1120,7 @@ index 0000000..1d592b7
 +        let roots = || ArtifactRoots { package_source: "tree".into(), patch_stacks: "patches".into(), dependencies: "resolved".into(),
 +            partitioned_ir: "partition".into(), comptime_results: None };
 +        let codegen = || ArtifactCodegen {
-+            target: "app".into(), artifact: "main".into(), named_codegen: None, profile: "debug".into(), backend: "llvm".into(),
++            target: "app".into(), artifact: "main".into(), named_codegen: None, emitted_llvm: None, profile: "debug".into(), backend: "llvm".into(),
 +            output: "native".into(), compiler: "compiler".into(), compiler_image: "image".into(), llvm: "LLVM".into(),
 +            builder_name: "fixture".into(), builder: BuilderConfig {
 +                command: vec!["build".into()], args: Vec::new(), toolchain_identity: "verified".into(),
@@ -1290,7 +1295,7 @@ index 0000000..1d592b7
 +        // choose them; the test signs exactly those inputs with the RFC key.
 +        let inputs = || (ArtifactRoots { package_source: "locked-source".into(), patch_stacks: "none".into(),
 +            dependencies: "resolved".into(), partitioned_ir: "fixture-partition".into(), comptime_results: None },
-+            ArtifactCodegen { target: "app".into(), artifact: "dependency".into(), named_codegen: None, profile: "release".into(),
++            ArtifactCodegen { target: "app".into(), artifact: "dependency".into(), named_codegen: None, emitted_llvm: None, profile: "release".into(),
 +                backend: "llvm".into(), output: "native".into(), compiler: "compiler".into(),
 +                compiler_image: "image".into(), llvm: "llvm".into(), builder_name: "fixture".into(),
 +                builder: BuilderConfig { command: vec!["fixture".into()], args: Vec::new(), toolchain_identity: "fixture".into() },
@@ -1401,10 +1406,10 @@ index 0000000..1d592b7
 +
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse.rs b/crates/wosy-cli/src/artifact_reuse.rs
-index a4d17d6..b00d0d9 100644
+index a4d17d6..8c3bdf3 100644
 --- a/crates/wosy-cli/src/artifact_reuse.rs
 +++ b/crates/wosy-cli/src/artifact_reuse.rs
-@@ -22,6 +22,10 @@ pub struct ArtifactRoots {
+@@ -22,6 +22,12 @@ pub struct ArtifactRoots {
  pub struct ArtifactCodegen {
      pub target: String,
      pub artifact: String,
@@ -1412,10 +1417,12 @@ index a4d17d6..b00d0d9 100644
 +    /// unsigned, unnamed keys retain their canonical representation.
 +    #[serde(default, skip_serializing_if = "Option::is_none")]
 +    pub named_codegen: Option<String>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub emitted_llvm: Option<String>,
      pub profile: String,
      pub backend: String,
      pub output: String,
-@@ -53,11 +57,17 @@ impl ArtifactKey {
+@@ -53,11 +59,17 @@ impl ArtifactKey {
 
  /// Canonical claim signed by an artifact producer. This wire object does not
  /// prove that its inputs were observed, its signature was authorized, or the
@@ -1434,7 +1441,7 @@ index a4d17d6..b00d0d9 100644
      roots: ArtifactRoots,
      codegen: ArtifactCodegen,
      binary_blake3: String,
-@@ -65,6 +75,7 @@ pub struct ArtifactProvenanceClaim {
+@@ -65,6 +77,7 @@ pub struct ArtifactProvenanceClaim {
 
  impl ArtifactProvenanceClaim {
      pub fn from_build(
@@ -1442,7 +1449,7 @@ index a4d17d6..b00d0d9 100644
          roots: ArtifactRoots,
          codegen: ArtifactCodegen,
          binary: &blake3::Hash,
-@@ -72,6 +83,7 @@ impl ArtifactProvenanceClaim {
+@@ -72,6 +85,7 @@ impl ArtifactProvenanceClaim {
          let key = ArtifactKey::from_selected_inputs(&roots, &codegen)?;
          Ok(Self {
              key: key.digest().to_hex().to_string(),
@@ -1450,7 +1457,7 @@ index a4d17d6..b00d0d9 100644
              roots,
              codegen,
              binary_blake3: binary.to_hex().to_string(),
-@@ -89,12 +101,14 @@ impl ArtifactProvenanceClaim {
+@@ -89,12 +103,14 @@ impl ArtifactProvenanceClaim {
      /// keys read from the exact locked dependency revision is a separate gate.
      pub fn matches_selected(
          bytes: &[u8],
@@ -1466,15 +1473,16 @@ index a4d17d6..b00d0d9 100644
              return Ok(false);
          }
          let expected = ArtifactKey::from_selected_inputs(roots, codegen)?;
-@@ -122,6 +136,7 @@ mod tests {
+@@ -122,6 +138,8 @@ mod tests {
          ArtifactCodegen {
              target: "application".into(),
              artifact: "display".into(),
 +            named_codegen: None,
++            emitted_llvm: None,
              profile: "release".into(),
              backend: "llvm".into(),
              output: "wasm-wasip1".into(),
-@@ -145,12 +160,15 @@ mod tests {
+@@ -145,12 +163,15 @@ mod tests {
          let roots = roots();
          let mut codegen = codegen();
          let exact_binary = blake3::hash(b"held and observed wasm");
@@ -1492,7 +1500,7 @@ index a4d17d6..b00d0d9 100644
          assert!(!matches(&encoded, &codegen, &blake3::hash(b"modified executable")));
          assert!(!matches(&[encoded.as_slice(), b"\n"].concat(), &codegen, &exact_binary));
 
-@@ -164,7 +182,7 @@ mod tests {
+@@ -164,7 +185,7 @@ mod tests {
          assert!(!matches(&claim.canonical_bytes().unwrap(), &codegen, &exact_binary));
 
          let extra = [b"{\"unexpected\":1,".as_slice(), &encoded[1..]].concat();
@@ -1501,7 +1509,7 @@ index a4d17d6..b00d0d9 100644
      }
 
      #[test]
-@@ -176,3 +194,12 @@ mod tests {
+@@ -176,3 +197,12 @@ mod tests {
          assert_eq!(ArtifactKey::from_selected_inputs(&roots, &codegen).unwrap().digest(), &old);
      }
  }
@@ -4003,10 +4011,10 @@ index 0000000..5b66da3
 +}
 diff --git a/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
 new file mode 100644
-index 0000000..a6b73e9
+index 0000000..5b2c71c
 --- /dev/null
 +++ b/crates/wosy-cli/src/declared_artifact_delivery.rs
-@@ -0,0 +1,454 @@
+@@ -0,0 +1,460 @@
 +//! The daemon's entire selected roster. An artifact index is not a binary
 +//! cache receipt: execution needs an independently verified variant result.
 +use std::{collections::BTreeMap, io};
@@ -4098,6 +4106,7 @@ index 0000000..a6b73e9
 +    pub compiler: String,
 +    pub llvm: String,
 +    pub runtime_ir: blake3::Hash,
++    pub emitted_llvm: NodeId,
 +    pub target: String,
 +    pub artifact: String,
 +    pub profile: String,
@@ -4122,6 +4131,7 @@ index 0000000..a6b73e9
 +            target: self.target.clone(),
 +            artifact: self.artifact.clone(),
 +            named_codegen: Some(self.selected_codegen.hex()),
++            emitted_llvm: Some(self.emitted_llvm.hex()),
 +            profile: self.profile.clone(),
 +            backend: self.backend.clone(),
 +            output: self.output.clone(),
@@ -4176,6 +4186,7 @@ index 0000000..a6b73e9
 +            compiler: identity.compiler_identity.clone(),
 +            llvm: identity.llvm_identity.clone(),
 +            runtime_ir: blake3::hash(runtime.as_bytes()),
++            emitted_llvm: variant.llvm_digest,
 +            target: target.to_owned(),
 +            artifact: artifact.artifact.clone(),
 +            profile: self.profile.clone(),
@@ -4326,7 +4337,7 @@ index 0000000..a6b73e9
 +                comptime_results: None,
 +            },
 +            compiler_image: NodeId([1; 32]), compiler: "compiler".into(), llvm: "llvm".into(),
-+            runtime_ir: blake3::hash(b"runtime"), target: "app".into(), artifact: "Main".into(),
++            runtime_ir: blake3::hash(b"runtime"), emitted_llvm: NodeId([4; 32]), target: "app".into(), artifact: "Main".into(),
 +            profile: "dev".into(), roster_name: "main".into(), selected_codegen: NodeId([2; 32]),
 +            backend: "llvm".into(), output: "native".into(), builder_name: "builder".into(),
 +            builder: wosy_project::BuilderConfig {
@@ -4343,6 +4354,9 @@ index 0000000..a6b73e9
 +        assert_ne!(main, key(&selected), "a second declaration cannot claim the first output");
 +        selected.selected_codegen = NodeId([2; 32]);
 +        assert_eq!(main, key(&selected));
++        selected.emitted_llvm = NodeId([5; 32]);
++        assert_ne!(main, key(&selected), "exact emitted LLVM belongs to the executable key");
++        selected.emitted_llvm = NodeId([4; 32]);
 +        selected.builder.toolchain_identity = "updated installed tools".into();
 +        assert_ne!(main, key(&selected), "D-0018 changes are code-generation inputs");
 +        selected.builder.toolchain_identity = "declared".into();
@@ -7353,7 +7367,7 @@ index 17d97ab..2426405 100644
      }
  }
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..ddeb663 100644
+index df9c9fd..8f8d6ac 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
 @@ -1,4 +1,4 @@
@@ -7566,7 +7580,7 @@ index df9c9fd..ddeb663 100644
              eprintln!("incremental Build reused acknowledged authored CST for {restored} files in {target}");
          }
          Ok(partition)
-@@ -157,6 +222,170 @@ pub(super) fn build(
+@@ -157,6 +222,176 @@ pub(super) fn build(
      Ok(())
  }
 
@@ -7709,11 +7723,16 @@ index df9c9fd..ddeb663 100644
 +    for (name, issued) in &plan.builders {
 +        let selected = plan.compiler.observed_no_comptime_named_inputs(name, &plan.source, &config, issued)
 +            .map_err(|error| format!("named builder {name:?} differs from its compiler selection: {error}"))?;
-+        let entry = match selected {
-+            Some(input) => input.direct_builder,
-+            None => wosy_cli::artifact_inputs::ObservedDirectBuilder::observe(root, &issued.builder),
++        let (entry, local_cache_key) = match selected {
++            Some(input) => {
++                let key = input.codegen_with_observed_entry().map(|codegen|
++                    wosy_cli::artifact_reuse::ArtifactKey::from_selected_inputs(&input.roots, &codegen))
++                    .transpose().map_err(|error| error.to_string())?;
++                (input.direct_builder, key.map(|key| *key.digest()))
++            }
++            None => (wosy_cli::artifact_inputs::ObservedDirectBuilder::observe(root, &issued.builder), None),
 +        };
-+        entries.insert(name.as_str(), entry);
++        entries.insert(name.as_str(), (entry, local_cache_key));
 +    }
 +    let mut outputs = BTreeMap::new();
 +    for (name, issued) in &plan.builders {
@@ -7726,8 +7745,9 @@ index df9c9fd..ddeb663 100644
 +        private_directory(&destination)?;
 +        let stage = StagedArtifactGeneration::create(&destination).map_err(|e| e.to_string())?;
 +        builder.manifest.executable = stage.output_dir().join("main");
++        let (entry, local_cache_key) = entries[name.as_str()];
 +        let executed = ExecutedOrdinaryGeneration::execute_declared_variant(
-+            root, stage, builder, profile, plan.source.clone(), name, &plan.compiler, entries[name.as_str()],
++            root, stage, builder, profile, plan.source.clone(), name, &plan.compiler, entry, local_cache_key,
 +        )?;
 +        outputs.insert(name.clone(), executed);
 +    }
@@ -7737,7 +7757,7 @@ index df9c9fd..ddeb663 100644
  struct SelectedOrdinarySource {
      state: SqliteSourceState,
      acknowledged: AcknowledgedSourceGeneration,
-@@ -382,7 +611,7 @@ fn publish_generation(
+@@ -382,7 +617,7 @@ fn publish_generation(
          return if warm && !selected_comptime { Ok(false) }
              else { Err("workspace changed before incremental build".into()) };
      }
@@ -7746,7 +7766,7 @@ index df9c9fd..ddeb663 100644
          eprintln!("incremental build reused compiler LLVM for {}", selected.acknowledged.selection().root.hex());
      }
      let verified = if selected_comptime {
-@@ -399,7 +628,7 @@ fn publish_generation(
+@@ -399,7 +634,7 @@ fn publish_generation(
      {
          return Err("workspace changed during incremental build".into());
      }
@@ -7755,7 +7775,7 @@ index df9c9fd..ddeb663 100644
          eprintln!("incremental build {} compiler LLVM after {} current comptime (LLVM {} us; evaluator tools {} us; final builder {} us)",
              if partition.reused() { "reused" } else { "compiled" },
              if partition.evaluator_reused() { "reusing" } else { "executing" }, partition.llvm_elapsed().as_micros(),
-@@ -456,9 +685,11 @@ fn selected_source(
+@@ -456,9 +691,11 @@ fn selected_source(
              store.close().await?;
              cut = observed?;
          }
@@ -16340,7 +16360,7 @@ index 1f77394..941b642 100644
          openat2(libc::AT_FDCWD, path, FILE_FLAGS | libc::O_DIRECTORY, NO_LINKS)
      }
 diff --git a/crates/wosy-project/src/packages/artifact_generation.rs b/crates/wosy-project/src/packages/artifact_generation.rs
-index 7f7dada..b5e754b 100644
+index 7f7dada..d7387dc 100644
 --- a/crates/wosy-project/src/packages/artifact_generation.rs
 +++ b/crates/wosy-project/src/packages/artifact_generation.rs
 @@ -44,6 +44,225 @@ pub struct StagedArtifactGeneration {
@@ -16569,7 +16589,32 @@ index 7f7dada..b5e754b 100644
  /// A materialized manifest and pointer candidate, not yet visible as current.
  #[doc(hidden)]
  pub struct PreparedArtifactGeneration(StagedArtifactGeneration, StagedOutput);
-@@ -551,7 +770,11 @@ impl PreparedArtifactGeneration {
+@@ -453,6 +672,24 @@ impl StagedArtifactGeneration {
+         Ok(())
+     }
+
++    /// Bind a freshly captured, already measured output without reading its
++    /// complete contents again. The caller holds the generation writer;
++    /// both this receipt and the subsequent manifest verify the same inode.
++    #[doc(hidden)]
++    pub fn record_captured_cache_receipt(
++        &mut self, key: &blake3::Hash, output: &StagedOutput,
++    ) -> io::Result<()> {
++        output.verify_at(&self.dir, Path::new(OUTPUT))?;
++        let observation = output.observation.as_ref()
++            .ok_or_else(|| io::Error::other("artifact output must be measured before recording its cache receipt"))?;
++        let mut bytes = [0; 64];
++        bytes[..32].copy_from_slice(key.as_bytes());
++        bytes[32..].copy_from_slice(&observation.digest);
++        write_new(&self.descriptor.join(CACHE_RECEIPT), &bytes)?;
++        self.recorded_cache_receipt = true;
++        Ok(())
++    }
++
+     pub fn capture_output(&self) -> io::Result<StagedOutput> {
+         let file = self.dir.source(Path::new(OUTPUT)).map_err(io::Error::other)?
+             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "artifact generation has no executable"))?;
+@@ -551,7 +788,11 @@ impl PreparedArtifactGeneration {
      /// The caller holds its final selected source/configuration reservation
      /// around this short cut. Return the specific generation manifest, not
      /// the mutable current path. Atomic replacement, not crash durability.
@@ -16582,7 +16627,7 @@ index 7f7dada..b5e754b 100644
          let mut stage = self.0;
          let current_parent = GitDirectory::new(GitDirectory::open_absolute(&stage.parent_path)?)
              .map_err(io::Error::other)?;
-@@ -569,10 +792,22 @@ impl PreparedArtifactGeneration {
+@@ -569,10 +810,22 @@ impl PreparedArtifactGeneration {
          publication.pointer.verify_at(&stage.parent, &stage.name.with_extension("manifest"))
              .map_err(|error| io::Error::other(format!("prepared generation pointer changed: {error}")))?;
          self.1.verify_at(&stage.dir, Path::new(OUTPUT))?;
@@ -16606,7 +16651,7 @@ index 7f7dada..b5e754b 100644
          Ok(generation_path)
      }
  }
-@@ -704,6 +939,7 @@ mod tests {
+@@ -704,6 +957,7 @@ mod tests {
              source_observations: Vec::new(),
              comptime: None,
              committed_builder_output: None,
