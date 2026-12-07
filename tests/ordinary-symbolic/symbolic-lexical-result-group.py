@@ -203,3 +203,33 @@ unit(i8) audit = fn(input) {{
                 p.unlink()
             count += 1
 print(f"{count} exact affine input grouped receipts")
+
+# A directive inside the provider is interpreted by the normal checker.
+# Require reports but returns its whole row; Narrow rejects its failed row.
+with tempfile.TemporaryDirectory(prefix="dev3-group-active-obligations-") as directory:
+    root = Path(directory)
+    (root / "src").mkdir()
+    for target, directive, assigned in product(("native","wasm-wasip1"),
+                                              ("require","narrow"), (False,True)):
+        (root/"wosy.toml").write_text(manifest.format(output=target),encoding="utf-8")
+        receiver = ("i8 first = 0; i8 second = 0; first, second = " if assigned
+                    else "i8 first, i8 second = ")
+        (root/"src/main.w").write_text(f"""%%start
+(i8, i8)(i8) pair = fn(value) {{
+    core.{directive}(value > 0, {report(190,"INNER")});
+    value, value
+}};
+unit(i8) audit = fn(input) {{
+    {receiver}pair(input);
+    core.require(first == second, {report(194,"MIXED")});
+    core.require(second > 0, {report(195,"RETURNED-NEGATIVE")});
+}};
+%%end""",encoding="utf-8")
+        for scope,quota in product(((),("--main-flow-only",),("--declared-package",)),
+                                    ((),("--max-errors","2"),("--all-errors",))):
+            proc=subprocess.run([cli,"check",*scope,*quota],cwd=root,
+                                capture_output=True,timeout=20)
+            expected = ((0,b"",b"") if scope == ("--main-flow-only",) else
+                (190,b"",b"INNER" if not quota or directive=="narrow" else b"INNERRETURNED-NEGATIVE"))
+            assert (proc.returncode,proc.stdout,proc.stderr) == expected, (target,directive,assigned,scope,quota,proc)
+print("72 exact symbolic grouped callee obligation checks passed")

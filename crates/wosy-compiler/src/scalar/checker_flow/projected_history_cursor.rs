@@ -188,8 +188,36 @@ pub(in super::super) fn drive_finite_history<'p>(
                 { return None; }
                 let FiniteHistoryCall::Direct(provider) = resolve(target, body, site, signature)?
                     else { return None; };
-                resume_plain_result_group(body, body_of(provider)?, group, signature, roots, cursor,
-                    Some((&histories, (provider.0 != root.0).then_some(provider.0))))?;
+                let callee = body_of(provider)?;
+                let owner = (provider.0 != root.0).then_some(provider.0);
+                if super::super::checker_project::closed_direct_grouped_requirements(callee) {
+                    let mut valid = true;
+                    let mut check = |mut failure: IntegerCheckFailure<'_>| {
+                        let mut tracker = histories.borrow_mut();
+                        let pass = (|| {
+                            let node = failure.state.0.first()?.callable_history;
+                            tracker.charge(failure.state.0.len().saturating_add(failure.axes.len()))?;
+                            for row in &mut failure.state.0 {
+                                if row.callable_history != node { return None; }
+                                row.callable_history = 0;
+                            }
+                            record(provider, failure, tracker.steps(node)?)
+                        })();
+                        match pass {
+                            Some(true) => tracker.stopped = true,
+                            Some(false) => {},
+                            None => { valid = false; tracker.stopped = true; }
+                        }
+                    };
+                    let progress = resume_grouped_requirements(body,callee,group,signature,roots,cursor,
+                        &histories,owner,&mut check);
+                    if !valid { return None; }
+                    if histories.borrow().stopped { return Some(CallableHistoryCompletion::LimitReached); }
+                    let active = progress?;
+                    observed.set(observed.get() || active);
+                } else {
+                    resume_plain_result_group(body,callee,group,signature,roots,cursor,Some((&histories,owner)))?;
+                }
                 frame.pending = None;
                 continue;
             }
@@ -445,6 +473,123 @@ pub(in super::super) fn drive_finite_history<'p>(
     }
 }
 
+
+/// Use the normal checker block cursor for a directive-bearing provider,
+/// retaining the exact invocation lineage for all reached child obligations.
+fn resume_grouped_requirements<'a>(
+    caller: &'a FunctionCallSites, callee: &'a FunctionCallSites,
+    group: &'a super::super::reference::CheckerIntegerCallGroup,
+    signature: &CheckedCallSignature, roots: &mut IntegerRoots<'a>, cursor: &mut IntegerBlockCursor,
+    history: &'a RefCell<CallableHistories<'a>>, owner: Option<usize>,
+    sink: &mut dyn FnMut(IntegerCheckFailure<'a>),
+) -> Option<bool> {
+    let [formal] = callee.boundary.parameters.as_slice() else { return None; };
+    let [identity] = callee.boundary.checker_parameter_bindings.as_deref()? else { return None; };
+    let [param] = signature.parameters.as_slice() else { return None; };
+    let [(argument, origin)] = group.arguments.as_slice() else { return None; };
+    if &formal.ty != param || caller.structure.checked_types.expressions.get(argument)? != param
+        || group.bindings.len() > callee.boundary.results.len()
+        || group.bindings.iter().zip(&callee.boundary.results).any(|((_, ty), output)| ty != &output.ty)
+    { return None; }
+    let (argument_axis, literal) = match origin {
+        CheckerIntegerCallArgument::PlainName => {
+            let PlainNameIdentity::Lexical(binding) = caller.prepared_plain_name(*argument)? else { return None; };
+            let (axis, kind) = roots.lookup(binding)?;
+            if kind != param { return None; }
+            (Some(axis),None)
+        }
+        CheckerIntegerCallArgument::Literal(value) if super::super::typecheck::integer_literal_fits_type(value,param) =>
+            (None,Some(Rc::new(IntegerSet::singleton(value)))),
+        _ => return None,
+    };
+    let destinations = if group.assignment {
+        let mut used = HashSet::new();
+        Some(group.bindings.iter().map(|(binding, ty)| {
+            let (axis, actual) = roots.lookup(binding)?;
+            (axis >= roots.parameters && actual==ty && used.insert(axis)).then_some(axis)
+        }).collect::<Option<Vec<_>>>()?)
+    } else {
+        if group.bindings.iter().any(|(binding,_)| roots.lookup(binding).is_some()) { return None; }
+        None
+    };
+    let at = caller.occurrences.get(group.call.0)?.span;
+    let (entered, returned, caller_owner) = {
+        let history = history.borrow();
+        (history.boundary(at,false),history.boundary(at,true),history.step_owner)
+    };
+    let mut active = false;
+    for mut row in std::mem::take(&mut cursor.path.0) {
+        history.borrow_mut().append(&mut row,entered.clone());
+        let argument_values = match argument_axis {
+            Some(axis) => Rc::clone(row.get(axis)?),
+            None => Rc::clone(literal.as_ref()?),
+        };
+        let child = IntegerRow { callable_history: row.callable_history, ..IntegerRow::new(vec![argument_values]) };
+        let mut child_roots = IntegerRoots {
+            callable_history: Some(history), ordinary_comparison_work: Some(0),
+            ordinary_local_work: Some(0), ..IntegerRoots::default()
+        };
+        child_roots.add(identity,&formal.ty);
+        child_roots.parameters=1;
+        let mut child_cursor = IntegerBlockCursor::new(callee.structure.root,1,IntegerInputs(vec![child]));
+        let retained = RefCell::new(Vec::new());
+        let mut failures = IntegerFailureCollection { continuation: IntegerRequirementContinuation::Empty,
+            projected: None, allow_projected_calls: true, allow_contextual_local_transfers: false,sink };
+        history.borrow_mut().step_owner = owner;
+        let progress = drive_integer_block::<false,true,_,false>(callee,&mut child_roots,&mut child_cursor,
+            None,None,&mut None,&mut Some(&mut failures),&mut &mut [][..], CaptureGroupedReturn(&retained),false,None,None,None);
+        history.borrow_mut().step_owner = caller_owner;
+        if history.borrow().stopped { return Some(true); }
+        match progress? {
+            IntegerControl::Returned => {},
+            IntegerControl::Continue(path) if path.is_unreachable() => {},
+            _ => return None,
+        }
+        active |= child_roots.reached_obligation;
+        for GroupedReturnLane { entry,values,history: ending } in retained.into_inner() {
+            let [input] = entry.as_slice() else { return None; };
+            let mut continuation = row.clone();
+            if let Some(axis) = argument_axis { continuation.replace_domain(axis,Rc::clone(input)); }
+            continuation.callable_history = ending;
+            let work=roots.ordinary_local_work.get_or_insert(0);
+            let mut changes=destinations.as_ref().map(|_| vec![None;roots.axes.len()]);
+            for (slot,value) in values.into_iter().take(group.bindings.len()).enumerate() {
+                let source = match value {
+                    GroupResultOrigin::Literal(value) => ParallelScalarSource::Literal(Rc::new(IntegerSet::singleton(&value))),
+                    GroupResultOrigin::Parameter(0) => if let Some(axis)=argument_axis {
+                        ParallelScalarSource::Copy(axis)
+                    } else { ParallelScalarSource::Literal(Rc::clone(input)) },
+                    GroupResultOrigin::AffineParameter(0,transform) => if let Some(axis)=argument_axis {
+                        ParallelScalarSource::Affine(axis,transform)
+                    } else { ParallelScalarSource::Literal(Rc::new(transform.apply(input,false))) },
+                    _ => return None,
+                };
+                if let Some(changes)=changes.as_mut() {
+                    changes[*destinations.as_ref()?.get(slot)?]=Some(source);
+                } else {
+                    match source {
+                        ParallelScalarSource::Copy(axis) => continuation.append_alias(axis,Rc::clone(continuation.get(axis)?)),
+                        ParallelScalarSource::Literal(value) => continuation.cells.push(value),
+                        ParallelScalarSource::Affine(axis,transform) => {
+                            let plan=continuation.prepare_affine(axis,continuation.get(axis)?,&transform,work)?;
+                            continuation.append_affine(plan);
+                        }
+                    }
+                }
+            }
+            history.borrow_mut().append(&mut continuation,returned.clone());
+            let mut transferred=IntegerInputs(vec![continuation]);
+            if let Some(changes)=changes { transferred=transferred.parallel_overwrite(&changes,work)?; }
+            cursor.path.0.append(&mut transferred.0);
+        }
+    }
+    if destinations.is_none() {
+        for (binding,ty) in &group.bindings { roots.add(binding,ty); }
+    }
+    roots.ordinary_comparison_work.get_or_insert(0);
+    if cursor.path.0.iter().any(|row| row.affine.is_some()) { roots.affine_work.get_or_insert(0); }
+    Some(active)
+}
 
 /// A pure direct tuple of checked formals and literals has no callee
 /// effects to replay. Keep each caller row intact, sample its arguments once,

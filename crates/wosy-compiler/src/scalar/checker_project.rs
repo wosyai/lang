@@ -18144,6 +18144,23 @@ pub(super) fn plain_integer_result_group(body: &FunctionCallSites) -> Option<
 }
 
 #[cfg(feature = "internal-checker")]
+pub(super) fn closed_direct_grouped_requirements(body: &FunctionCallSites) -> bool {
+    body.checker_closed_calling_frame() && !body.structure.checker_directives.is_empty()
+        && body.contextual_formal().is_none() && body.call_occurrences.is_empty()
+        && body.callable_escapes.is_empty() && body.structure.module_storage_uses.is_empty()
+        && body.conditionals.is_empty()
+        && matches!(body.boundary.parameters.as_slice(), [formal] if is_integer_type(&formal.ty))
+        && body.boundary.results.iter().all(|slot| is_integer_type(&slot.ty))
+        && witness_history_directives(body, true)
+        && super::checker_flow::direct_result_vector(body, body.structure.root).is_some()
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_lexical_group_provider(body: &FunctionCallSites) -> bool {
+    plain_integer_result_group(body).is_some() || closed_direct_grouped_requirements(body)
+}
+
+#[cfg(feature = "internal-checker")]
 fn history_has_result_group(body: &FunctionCallSites, site: OccurrenceOrdinal) -> bool {
     body.structure.checker_integer_call_groups.values().any(|group| group.call == site)
 }
@@ -18156,7 +18173,7 @@ fn symbolic_history_call_target(
     let (owner, item) = *body.structure.checker_direct_targets.get(&site)?;
     if history_has_result_group(body, site) {
         if (owner, item) == (module, caller)
-            || plain_integer_result_group(calls.function_body(owner, item, None)?).is_none()
+            || !closed_lexical_group_provider(calls.function_body(owner,item,None)?)
         { return None; }
         return authenticate_prepared_direct_edge(project, calls, module, body, site, signature);
     }
@@ -18316,7 +18333,7 @@ fn projected_history_children(
 ) -> Option<Vec<PreparedCallable>> {
     let body = calls.function_body(target.0, target.1, None)?;
     if !body.checker_returns_unit() {
-        if plain_integer_result_group(body).is_some() {
+        if closed_lexical_group_provider(body) {
             super::checker_flow::charge_call_work(work, body.occurrences.len())?;
             return Some(Vec::new());
         }

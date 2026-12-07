@@ -7627,27 +7627,104 @@ pub(super) fn is_result_pair_atom(ty: &ScalarType) -> bool {
     is_integer_type(ty) || matches!(ty, ScalarType::Bool | ScalarType::Char)
 }
 
-// The resolved block contains two separate, positional terminal expressions.
-// A single expression that projects two results does not have this shape.
+// The lowerer has one original terminal expression for each declared
+// result. Extract the ordered complete group before interpreting any slot.
+// A single expression projecting additional outputs is a different edge.
+#[cfg(feature = "internal-checker")]
+pub(super) fn direct_result_vector(
+    calls: &FunctionCallSites, block: BlockOrdinal,
+) -> Option<Vec<(&FinalOutputSlot, &ScalarType)>> {
+    let structure = &calls.structure;
+    let declared = &calls.boundary.results;
+    let root_types = &calls.boundary.root_outputs;
+    if declared.len() < 2 || declared.len() != root_types.len() { return None; }
+    let items = &structure.blocks.get(block.0)?.items;
+    let terminals = items.get(items.len().checked_sub(declared.len())? ..)?;
+    terminals.iter().zip(root_types).zip(declared).enumerate()
+        .map(|(index, ((item, root), result))| {
+            let BlockItemKind::FinalOutput(slot) = &item.kind else { return None; };
+            let ty = &result.ty;
+            (root.output == index && slot.output == index && &root.ty == ty
+                && is_result_pair_atom(ty)
+                && structure.checked_types.expressions.get(&slot.expression) == Some(ty)
+                && !calls.conditionals.contains_key(&slot.expression)
+                && !structure.checker_direct_targets.contains_key(&slot.expression))
+                .then_some((slot,ty))
+        }).collect()
+}
+
 #[cfg(feature = "internal-checker")]
 pub(super) fn direct_result_pair(calls: &FunctionCallSites) -> Option<[(&FinalOutputSlot, &ScalarType); 2]> {
-    let structure = &calls.structure;
-    let [first, second] = calls.boundary.results.as_slice() else { return None; };
-    let [first_type, second_type] = calls.boundary.root_outputs.as_slice() else { return None; };
-    let [.., first_item, second_item] = structure.blocks.get(structure.root.0)?.items.as_slice() else { return None; };
-    let (BlockItemKind::FinalOutput(left), BlockItemKind::FinalOutput(right)) = (&first_item.kind, &second_item.kind)
-        else { return None; };
-    let pairs = [(left, &first.ty), (right, &second.ty)];
-    if [first_type, second_type].into_iter().zip(pairs).enumerate().all(|(index, (root, (slot, ty)))|
-        root.output == index && slot.output == index && &root.ty == ty
-            && is_result_pair_atom(ty)
-            && structure.checked_types.expressions.get(&slot.expression) == Some(ty)
-            && !calls.conditionals.contains_key(&slot.expression)
-            && !structure.checker_direct_targets.contains_key(&slot.expression))
-    {
-        Some(pairs)
-    } else {
-        None
+    if calls.boundary.results.len() != 2 { return None; }
+    direct_result_vector(calls,calls.structure.root)?.try_into().ok()
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(Clone)]
+enum GroupResultOrigin {
+    Literal(BigInt),
+    Parameter(usize),
+    AffineParameter(usize,Rc<IntegerAffineTransform>),
+}
+
+#[cfg(feature = "internal-checker")]
+struct GroupedReturnLane {
+    entry: Vec<Rc<IntegerSet>>,
+    values: Vec<GroupResultOrigin>,
+    history: usize,
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Copy)]
+struct CaptureGroupedReturn<'run>(&'run std::cell::RefCell<Vec<GroupedReturnLane>>);
+
+#[cfg(feature = "internal-checker")]
+impl<'a> ScopedAuthoredReturn<'a> for CaptureGroupedReturn<'_> {
+    const ENABLED: bool = false;
+    const ALLOW_ORDINARY_INTEGER_LOCALS: bool = true;
+    const OBSERVE_RESULT_PAIR: bool = true;
+    const REQUIRE_TOTAL_RETURN: bool = true;
+
+    fn allows_extended_scalar_locals(self) -> bool { true }
+
+    fn at(self, _: &FunctionCallSites, _: BlockOrdinal, _: FinalOutputSlot, _: &ScalarType,
+        _: &IntegerRoots<'_>, _: &IntegerInputs) -> Option<&'a BigInt> { None }
+
+    fn observe_result_pair(self,calls: &'a FunctionCallSites,block: BlockOrdinal,
+        terminal: FinalOutputSlot,roots: &IntegerRoots<'a>,path: &IntegerInputs) -> Option<()> {
+        if block != calls.structure.root { return None; }
+        let terminals = direct_result_vector(calls,block)?;
+        if *terminals.first()?.0 != terminal { return None; }
+        let typed = terminals.iter().map(|(slot,ty)| plain_typed_return(calls,slot,ty,roots))
+            .collect::<Option<Vec<_>>>()?;
+        let mut receipts = self.0.borrow_mut();
+        for row in &path.0 {
+            let outputs = typed.iter().map(|atom| match atom {
+                IntegerReturn::Const(value) => Some(GroupResultOrigin::Literal((*value).clone())),
+                IntegerReturn::Alias(binding) => {
+                    let (axis,_) = roots.lookup(binding)?;
+                    let canonical = row.canonical_axis(axis);
+                    // Reuse the original formal's domain, never a local
+                    // marginal detached from that formal.
+                    if canonical < roots.parameters {
+                        Some(GroupResultOrigin::Parameter(canonical))
+                    } else if let Some(value) = row.get(axis)?.singleton_value() {
+                        Some(GroupResultOrigin::Literal(value.clone()))
+                    } else {
+                        let relation = row.affine.as_deref()?;
+                        let mapping = relation.member(canonical)?;
+                        (relation.anchor < roots.parameters)
+                            .then_some(GroupResultOrigin::AffineParameter(relation.anchor,Rc::clone(mapping)))
+                    }
+                }
+            }).collect::<Option<Vec<_>>>()?;
+            receipts.push(GroupedReturnLane {
+                entry: row.cells.get(..roots.parameters)?.to_vec(),
+                values: outputs,
+                history: row.callable_history,
+            });
+        }
+        Some(())
     }
 }
 
