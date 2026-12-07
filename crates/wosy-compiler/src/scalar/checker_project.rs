@@ -11068,6 +11068,7 @@ fn scalar_return_origins(
             {
                 continue;
             }
+            if super::checker_flow::ProductComposition::typed_output_literal(calls,expression).is_some() { continue; }
             let ConditionalRegion::Value { condition, then_block, else_block, .. } =
                 calls.conditionals.get(&expression)? else { return None; };
             let valid_condition = if let Some(predicate) = structure.checker_ordinary_booleans.get(condition) {

@@ -624,11 +624,26 @@ impl ProductComposition {
         Some(None)
     }
 
+    pub(in super::super) fn typed_output_literal(caller: &FunctionCallSites, expression: OccurrenceOrdinal) -> Option<BigInt> {
+        let ty=caller.structure.checked_types.expressions.get(&expression)?;
+        if *ty == ScalarType::Bool {
+            if let super::super::reference::CheckerOrdinaryBoolean::Constant(value) =
+                caller.structure.checker_ordinary_booleans.get(&expression)?
+            {
+                return Some(BigInt::from(u8::from(*value)));
+            }
+            return None;
+        }
+        let literal=caller.structure.checker_integer_literals.get(&expression)?;
+        super::super::typecheck::integer_literal_fits_type(literal,ty).then(||literal.clone())
+    }
+
     pub(in super::super) fn supports_output(caller: &FunctionCallSites, root: FinalOutputSlot) -> bool {
         use super::super::{control::BlockItem, reference::CheckerOrdinaryBoolean as Bool};
         let mut branches = vec![root.expression];
         while let Some(expression) = branches.pop() {
-            if matches!(caller.prepared_plain_name(expression), Some(PlainNameIdentity::Lexical(_))) { continue; }
+            if matches!(caller.prepared_plain_name(expression), Some(PlainNameIdentity::Lexical(_)))
+                || Self::typed_output_literal(caller,expression).is_some() { continue; }
             let Some(ConditionalRegion::Value { condition,then_block,else_block,.. })=caller.conditionals.get(&expression)
                 else{return false;};
             if let Some(root) = caller.structure.checker_ordinary_booleans.get(condition) {
@@ -766,8 +781,11 @@ impl ProductComposition {
         let mut stack=std::mem::take(&mut self.lanes).into_iter()
             .map(|(cells,values,cuts)|((cells,cuts),Rc::new(values),root)).collect::<Vec<_>>();
         while let Some((domain,binding,tail))=stack.pop() {
-            if let Some(PlainNameIdentity::Lexical(id))=caller.prepared_plain_name(tail.expression) {
-                let output=binding.get(*slots.get(id)?)?.clone();
+            let direct = if let Some(PlainNameIdentity::Lexical(id))=caller.prepared_plain_name(tail.expression) {
+                Some(binding.get(*slots.get(id)?)?.clone())
+            } else { Self::typed_output_literal(caller,tail.expression)
+                .map(|literal|IntegerPairPartitionOutput::Singleton(Rc::new(IntegerSet::singleton(&literal)))) };
+            if let Some(output)=direct {
                 let mut values=Rc::unwrap_or_clone(binding);
                 values.push(output);
                 lanes.push((domain.0,values,domain.1,tail.span));
