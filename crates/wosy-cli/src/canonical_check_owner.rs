@@ -1,7 +1,8 @@
 //! Version 3 of the packaged private exchange. Custody is acquired before the
 //! compiler loads the project. The same prepared compiler then evaluates and
 //! renders its own result; the companion never parses or evaluates the program.
-use std::{io::{BufRead,Write},path::Path};
+use std::{io::{BufRead,Write},num::NonZeroUsize,path::Path,sync::Arc};
+use wosy_daemon::SourceStorageWorker;
 use serde::{Deserialize,Serialize};
 use wosy_cli::local_build_daemon::SourceStoreCustody;
 use wosy_protocol::{canonical_check_snapshot::canonical_check_modules, NodeId};
@@ -22,7 +23,9 @@ struct Selected {
 pub(super) async fn run(root:&Path,target:Option<&str>,profile:&str,image:[u8;32],
                         r:&mut impl BufRead,w:&mut impl Write)->Result<()> {
     let custody=SourceStoreCustody::try_acquire(root)?.ok_or("Check store is already reserved")?;
-    let store=custody.open_store()?;
+    let store=Arc::new(custody.open_store()?);
+    let one=NonZeroUsize::MIN;
+    let storage=SourceStorageWorker::new(Arc::clone(&store),tokio::runtime::Handle::current(),one,one,one)?;
     let result=async {
         send(w,&"ready")?;
         // The canonical frontend may reject the source before it has any
@@ -48,12 +51,13 @@ pub(super) async fn run(root:&Path,target:Option<&str>,profile:&str,image:[u8;32
             &selected.layout,&selected.categories,selected.opaque_artifact,&selected.exports))?;
         let epoch=NodeId(*digest.finalize().as_bytes());
         send(w,&"selected")?;
-        super::canonical_check_queries::exchange(&store,epoch,r,w).await?;
+        super::canonical_check_queries::exchange(&storage,epoch,r,w).await?;
         // Keep the normal project custody through the compiler's own publication.
         let published:String=read(r)?;
         if !matches!(published.as_str(),"published"|"publication_failed"){return Err("canonical Check publication not acknowledged".into())}
         Ok(())
     }.await;
-    store.close().await?;
+    drop(storage);
+    Arc::try_unwrap(store).map_err(|_| "canonical Check storage worker still owns the store")?.close().await?;
     result
 }

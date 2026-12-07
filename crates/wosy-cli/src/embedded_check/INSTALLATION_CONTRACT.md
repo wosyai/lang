@@ -19,7 +19,7 @@ package binding has no mutual binary hash cycle. PATH, working directory,
 and repository data are not executable selectors. The companion fixes the
 semantic policy, result schema, and codec IDs; the verified running image
 is part of the compatibility epoch. Dev6 owns the
-SurrealKV record and resumes only exact authored input. Dev3 owns checker
+SurrealKV immutable query records. Dev3 owns checker
 semantics. An invalid/unavailable provider is an error, not a second
 dispatch to an uncached checker.
 
@@ -29,9 +29,9 @@ From a clean install and an unrelated current directory, exercise the
 public CLI using ordinary project files:
 
 1. A: cold Check succeeds; B: a fresh PID with the same storage produces
-   identical output and loads the post-startup receipt without walking startup.
+   identical output and accepts retained typed queries instead of re-evaluating them.
 2. C: edit only an imported startup file. In another fresh PID, Check
-   invalidates the previous receipt, returns the authored status/output,
+   re-evaluates only the affected covered queries, returns the authored status/output,
    and equals Check against a separate clean project containing C.
 3. Repeat for Native64 and WASM32 profiles. Here WASM32 describes the
    checked target layout; the installed CLI is native.
@@ -60,20 +60,22 @@ for actual custody/skip evidence pair it with the release integration's
 origin assertion. The pin mismatch is exercised separately at the real
 provider seam by `official_provider_rejects_wrong_image_pin`.
 
-## Canonical Check protocol v2
+## Canonical Check protocol v3
+
 The public CLI loads its ordinary configured Check inputs once under the
 project custody lock. It sends the selected graph, texts, manifest identity
-and effective target/profile settings. Dev6 verifies source revisions and
-binds the exact graph and evaluator image to an opaque continuation. Dev3
-runs its already prepared evaluator once, then uses the original report/effect
-publisher. Dev6 never converts a stored continuation into a verdict. Only one
-current continuation is retained per target/profile in the project store.
+and effective target/profile settings. Dev6 checks the selected graph and
+scopes immutable query results to this compiler image and target/profile
+configuration, not to the whole source revision. The evaluator supplies
+its own typed query identities and direct dependency receipts. Dev6 offers
+unchanged results; only an evaluator-confirmed decode counts as reuse.
+The ordinary Dev3 publisher still owns all diagnostics and authored effects.
 
 The two-pin integration patch and reproduction instructions live in
-`tests/paired_canonical/`. The staged normal CLI and independent Check
-have byte-identical diagnostics. A separate test build observes the real
-evaluator receipt for proof-free and named-proof continuations, including
-consumption across fresh processes and a cache miss after a leaf-only edit.
-The uninstrumented binary is used for the ordinary command lifecycle.
-This path does not yet prove that Parse, Build, Check, and Run share one
-canonical incremental preparation graph.
+`tests/paired_canonical/`. A release build tests ordinary Check behavior;
+a separately linked observer tests evaluator decisions in fresh processes.
+Editing one provider must re-evaluate it and its downstream query while
+restoring independent providers, with exactly the cold diagnostics. This
+is observed for the existing typed integer queries, not for every
+preparation step, named proof, or Check mode. Parse, Build, Check, and Run
+do not yet share one fully incremental preparation graph.

@@ -1,6 +1,8 @@
 //! Immutable results of evaluator-owned typed Check queries. This layer does
 //! not generate semantic inputs, decode proofs or publish Check diagnostics.
-use crate::{key, read_verified_node_with, Kind, Node, NodeId, Result, SourceStore};
+use crate::{key, read_verified_node_with, Kind, Node, NodeId, Result, SourceStorageWorker, SourceStore};
+use crate::storage_worker::QueryPhases;
+use std::sync::Arc;
 use surrealkv::{Durability, Mode, Transaction};
 
 const CHECK_QUERY_BY_INPUT: u8 = 28;
@@ -78,19 +80,58 @@ impl SourceStore {
     /// A different proof for identical inputs cannot overwrite an existing
     /// result. Publication of a command snapshot is a separate operation.
     pub async fn publish_canonical_check_query(&self, query: &CanonicalCheckQuery, proof: &[u8]) -> Result<NodeId> {
-        if proof.is_empty() {
-            return Err("empty canonical Check query proof".into());
-        }
-        let index = query.index();
-        let node = query.node(proof);
-        let id = Node::id(&node.encode());
-        loop {
-            let mut tx = self.tree.begin()?;
+        publish(QueryPhases::direct(self), query.clone(), proof.to_vec()).await
+    }
+}
+
+impl SourceStorageWorker {
+    /// Copy neither the store nor a proof payload back onto the protocol
+    /// worker while the immutable record is being fetched and validated.
+    pub async fn load_canonical_check_query(
+        &self, query: CanonicalCheckQuery,
+    ) -> Result<Option<CanonicalCheckQueryResult>> {
+        let slot = self.try_slot()?;
+        self.spawn_reserved(slot, move |store| store.canonical_check_query(&query)).await?
+    }
+
+    /// Stage validation, index updates and both edge directions off the
+    /// protocol worker. The existing asynchronous SurrealKV commit owns
+    /// its transaction and keeps the same storage permit until completion.
+    pub async fn save_canonical_check_query(
+        &self, query: CanonicalCheckQuery, proof: Vec<u8>,
+    ) -> Result<NodeId> {
+        let slot = self.try_slot()?;
+        self.spawn_reserved_query(slot, None, move |worker| async move {
+            publish(QueryPhases::new(&worker.store, Some(&worker), None), query, proof).await
+        }).await?
+    }
+}
+
+enum Publication {
+    Existing(NodeId),
+    Staged(NodeId, Transaction),
+}
+
+async fn publish(
+    phases: QueryPhases<'_>, query: CanonicalCheckQuery, proof: Vec<u8>,
+) -> Result<NodeId> {
+    if proof.is_empty() {
+        return Err("empty canonical Check query proof".into());
+    }
+    let query = Arc::new(query);
+    let proof = Arc::new(proof);
+    loop {
+        let (query, proof) = (Arc::clone(&query), Arc::clone(&proof));
+        let staged = phases.run(move |store| {
+            let index = query.index();
+            let node = query.node(&proof);
+            let id = Node::id(&node.encode());
+            let mut tx = store.tree.begin()?;
             tx.set_durability(Durability::Eventual);
             if tx.get_for_update(&index)?.is_some() {
                 let old = query.lookup(&tx)?.ok_or("missing indexed Check query result")?;
                 return if old.node == id {
-                    Ok(id)
+                    Ok(Publication::Existing(id))
                 } else {
                     Err("two distinct Check query results for identical evaluator inputs".into())
                 };
@@ -98,11 +139,15 @@ impl SourceStore {
             query.dependencies_exist(&tx)?;
             super::semantic_snapshot::intern(&mut tx, id, &node)?;
             tx.set(&index, &id.0)?;
-            match tx.commit().await {
+            Ok(Publication::Staged(id, tx))
+        }).await?;
+        match staged {
+            Publication::Existing(id) => return Ok(id),
+            Publication::Staged(id, mut tx) => match tx.commit().await {
                 Ok(()) => return Ok(id),
                 Err(surrealkv::Error::TransactionWriteConflict) => {}
                 Err(error) => return Err(error.into()),
-            }
+            },
         }
     }
 }

@@ -2,7 +2,7 @@
 //! verifies the exchange and interns the exact immutable dependency graph.
 use std::{collections::BTreeMap, io::{BufRead, Write}};
 use serde::{Deserialize, Serialize};
-use wosy_daemon::{CanonicalCheckQuery, SourceStore};
+use wosy_daemon::{CanonicalCheckQuery, SourceStorageWorker};
 use wosy_protocol::NodeId;
 use super::canonical_check_owner::{read, send, Result};
 
@@ -31,7 +31,7 @@ enum Reply {
 }
 
 pub(super) async fn exchange(
-    store: &SourceStore, epoch: NodeId, r: &mut impl BufRead, w: &mut impl Write,
+    storage: &SourceStorageWorker, epoch: NodeId, r: &mut impl BufRead, w: &mut impl Write,
 ) -> Result<()> {
     // An offered proof is not evidence of reuse. Only the provider's
     // Restore after decoding it makes its result available to dependents.
@@ -47,7 +47,7 @@ pub(super) async fn exchange(
         };
         match request {
             Request::Load { query } => {
-                let result = store.canonical_check_query(&canonical_query(&query)?)?;
+                let result = storage.load_canonical_check_query(canonical_query(&query)?).await?;
                 let proof = match result {
                     Some(result) => {
                         offered.insert(query, result.node);
@@ -64,7 +64,7 @@ pub(super) async fn exchange(
                 send(w, &Reply::Recorded)?;
             }
             Request::Save { query, proof } => {
-                let node = store.publish_canonical_check_query(&canonical_query(&query)?, &proof).await?;
+                let node = storage.save_canonical_check_query(canonical_query(&query)?, proof).await?;
                 offered.remove(&query);
                 confirm(&mut confirmed, query.id, node)?;
                 send(w, &Reply::Recorded)?;
