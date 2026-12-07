@@ -478,10 +478,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..888c19f
+index 0000000..bd6f00f
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,255 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -619,6 +619,32 @@ index 0000000..888c19f
 +    seal_selected_object(roots, codegen, authenticated.content, object).map(Some)
 +}
 +
++/// Bind a warm catalogue hit to the exact locally observed key and Git
++/// selection. Offer metadata is still untrusted even though it came from
++/// a persistent index; neither this envelope nor an existing blob grants
++/// authority to run a binary.
++pub(super) fn select_retained_catalogue_offer(
++    project: &Path, dependency: &str, roots: &ArtifactRoots, codegen: &ArtifactCodegen,
++    offer: &wosy_protocol::ArtifactCatalogueOffer, cas: &super::objects::ArtifactObjects,
++) -> Result<Option<SelectedLockedArtifact>> {
++    let Some(authority) = LockedArtifactAuthority::read(project, dependency)? else { return Ok(None); };
++    select_retained_offer_under_authority(&authority, roots, codegen, offer, cas)
++}
++
++fn select_retained_offer_under_authority(
++    authority: &LockedArtifactAuthority, roots: &ArtifactRoots, codegen: &ArtifactCodegen,
++    offer: &wosy_protocol::ArtifactCatalogueOffer, cas: &super::objects::ArtifactObjects,
++) -> Result<Option<SelectedLockedArtifact>> {
++    let expected = super::ArtifactKey::from_selected_inputs(roots, codegen)?;
++    if expected.digest().as_bytes() != &offer.artifact_key.0 || authority.revision != offer.locked_revision {
++        return Ok(None);
++    }
++    let signature = offer.signature.as_slice().try_into().map_err(|_| "invalid Ed25519 signature envelope length")?;
++    let candidate = SignedClaim { key: &offer.signing_key, manifest: &offer.canonical_manifest, signature };
++    select_retained_under_authority(authority, roots, codegen, candidate,
++        blake3::Hash::from_bytes(offer.binary_digest.0), offer.binary_length, cas)
++}
++
 +fn seal_selected_object(
 +    roots: &ArtifactRoots, codegen: &ArtifactCodegen, digest: blake3::Hash,
 +    object: super::objects::ArtifactObject,
@@ -691,6 +717,20 @@ index 0000000..888c19f
 +            .unwrap().is_none(), "a locally present blob cannot outlive signer authorization");
 +        assert!(select_retained_under_authority(&authority, &roots(), &changed, candidate(), digest, length, &cas)
 +            .unwrap().is_none(), "a locally present blob cannot replace another exact builder");
++        let mut offer = wosy_protocol::ArtifactCatalogueOffer {
++            artifact_key: wosy_protocol::NodeId(*retained.variant.digest().as_bytes()),
++            locked_revision: authority.revision.clone(), signing_key: "fixture".into(),
++            canonical_manifest: manifest.clone(), signature: signature.to_vec(),
++            binary_digest: wosy_protocol::NodeId(*digest.as_bytes()), binary_length: length,
++        };
++        let encoded = serde_json::to_vec(&offer).unwrap();
++        assert_eq!(serde_json::from_slice::<wosy_protocol::ArtifactCatalogueOffer>(&encoded).unwrap(), offer);
++        assert!(select_retained_offer_under_authority(&authority, &roots(), &codegen(), &offer, &cas).unwrap().is_some());
++        offer.locked_revision = "different lock".into();
++        assert!(select_retained_offer_under_authority(&authority, &roots(), &codegen(), &offer, &cas).unwrap().is_none());
++        offer.locked_revision.clone_from(&authority.revision);
++        offer.artifact_key = wosy_protocol::NodeId([0; 32]);
++        assert!(select_retained_offer_under_authority(&authority, &roots(), &codegen(), &offer, &cas).unwrap().is_none());
 +        let mut signature = signature;
 +        signature[0] ^= 1;
 +        let invalid = SignedClaim { key: "fixture", manifest: &manifest, signature: &signature };
@@ -15501,7 +15541,7 @@ index a7c2a89..85a5681 100644
 +    }
 +}
 diff --git a/crates/wosy-protocol/src/lib.rs b/crates/wosy-protocol/src/lib.rs
-index acc34ef..88f01c5 100644
+index acc34ef..3b85fec 100644
 --- a/crates/wosy-protocol/src/lib.rs
 +++ b/crates/wosy-protocol/src/lib.rs
 @@ -7,7 +7,8 @@ use wosy_project::{ArtifactProfile, ByteSpan, PackageRelativePath, SourceIdentit
@@ -15523,7 +15563,30 @@ index acc34ef..88f01c5 100644
  };
  #[cfg(all(target_os = "linux", feature = "native-diagnostics"))]
  pub mod native_diagnostics;
-@@ -108,6 +109,11 @@ pub enum Kind {
+@@ -79,6 +80,22 @@ impl NodeId {
+     }
+ }
+
++/// Indexable candidate metadata from an artifact catalogue. This is not
++/// signer authorization, proof that a blob exists, or a Run instruction.
++/// The client independently observes its ArtifactKey and locked revision,
++/// authenticates the canonical manifest, and verifies the retained bytes.
++#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
++#[serde(deny_unknown_fields)]
++pub struct ArtifactCatalogueOffer {
++    pub artifact_key: NodeId,
++    pub locked_revision: String,
++    pub signing_key: String,
++    pub canonical_manifest: Vec<u8>,
++    pub signature: Vec<u8>,
++    pub binary_digest: NodeId,
++    pub binary_length: u64,
++}
++
+ #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+ #[repr(u8)]
+ pub enum Kind {
+@@ -108,6 +125,11 @@ pub enum Kind {
      SemanticCheckQuery,
      SemanticCheckScalarFact,
      SemanticCheckQueryWithFact,
@@ -15535,7 +15598,7 @@ index acc34ef..88f01c5 100644
  }
 
  impl Kind {
-@@ -119,6 +125,7 @@ impl Kind {
+@@ -119,6 +141,7 @@ impl Kind {
              BaseDeclarations, ModuleDeclarations, BuildDiagnosticReceipt, SavedBuildDiagnostic,
              SemanticSnapshot, SemanticComptime, SemanticBuild, SemanticCheck, SemanticCheckPartial, SemanticCheckModulePartial,
              SemanticCheckQuery, SemanticCheckScalarFact, SemanticCheckQueryWithFact,
