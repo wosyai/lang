@@ -2236,7 +2236,7 @@ if (inspect(true) != 7 || inspect(false) != 10) { core.system_panic(); };
                 (declarations(&relay, chosen), vec![]), (declarations(&decoy, unchosen), vec![])],
                 vec![app.clone(), relay.clone(), decoy.clone()], ScalarPreparationInputs { target_layout }).unwrap()
         };
-        let prepared = prepare(program, certified, uncertified);
+        let prepared = prepare(program, certified, &uncertified);
         let build = analyze_scalar_build(&prepared);
         assert!(build.diagnostics().is_empty(), "{target}: {:?}", build.diagnostics());
         let ir = emit_scalar_build_project_llvm(&build).expect("imported projected reference LLVM").to_text();
