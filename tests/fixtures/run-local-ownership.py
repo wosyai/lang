@@ -37,6 +37,14 @@ VALID = {
         first = { .value = 7; };
         next.value + first.value
     """, 9, 9),
+    "guarded nominal move can be borrowed through its installed owner": ("""
+        Cell initialized =? { .value = 7; };
+        if (&initialized == null) { 0 } else {
+            Cell moved = initialized;
+            *Cell read = &moved;
+            (*read).value
+        }
+    """, 7, 7),
     "reassign moved field before whole shared borrow": ("""
         Holder item = { .cell = { .value = 2; }; .other = 5; };
         Cell saved = item.cell;

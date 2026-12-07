@@ -3718,7 +3718,17 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 if self.proof_points.fallible_allocation_bindings.as_ref().and_then(|sites| sites.get(binding))
                                     .is_some_and(|site| site.has_runtime_extent())
                                     || self.proof_points.guarded_runtime_receivers.contains(binding)));
-                if !guarded_length && !matches!(read_mode, ExpressionReadMode::FallibleAliasInitializer
+                // A nominal destination installed by a checked guarded move
+                // has the original backing and is already known present.
+                // A direct shared borrow of that new owner uses the ordinary
+                // CFG loan rules; the old fallible binding is not exempt.
+                let borrowed_installed_record = *mutability == ScalarReferenceMutability::Shared
+                    && matches!(place, ScalarPlace::Name { span, .. }
+                        if matches!(self.prepared_place_root(root.ordinal, *span)?,
+                            Some(PreparedPlaceRoot::Lexical(binding))
+                                if self.proof_points.guarded_runtime_receivers.contains(binding)
+                                    && matches!(self.binding_types.get(binding), Some(ScalarType::Struct(_)))));
+                if !guarded_length && !borrowed_installed_record && !matches!(read_mode, ExpressionReadMode::FallibleAliasInitializer
                     | ExpressionReadMode::GuardedWholeReleaseArgument) {
                     self.reject_fallible_address(place, place_ordinal, span)?;
                 }
