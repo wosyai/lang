@@ -10749,3 +10749,26 @@ u8() inspect = fn {
         assert!(llvm.contains("ret { i8, i8 }"));
     }
 }
+
+#[test]
+fn old_aggregate_field_and_scalar_sibling_are_saved_in_order() {
+    let text = "%%start
+struct Cell { u8 value; }
+struct Holder { Cell cell; u8 counter; }
+u8() inspect = fn {
+    Holder slot = { .cell = { .value = 3; }; .counter = 8; };
+    Cell next = { .value = 4; };
+    Cell old_cell, u8 old_counter = (slot.cell, slot.counter = next, 7);
+    old_cell.value + old_counter + slot.cell.value + slot.counter
+};
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{layout:?}: {:?}", build.diagnostics());
+        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = emitted.expect("capture the full old field through its retained location").to_text();
+            assert!(llvm.contains("insertvalue { [1 x i8], i8 }"));
+        }
+    }
+}
