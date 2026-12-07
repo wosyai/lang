@@ -127,19 +127,34 @@ fn qualified_requirement_suffix(
     let mut blocks = HashSet::new();
     let mut obligations = HashSet::new();
     let mut prepared_comparisons = false;
+    let typed_comparison = |expression| {
+        if let Some(tree) = body.checker_ordinary_booleans.get(&expression) {
+            qualified_boolean_condition::<false>(tree, &origin_binding)?;
+            Some(true)
+        } else if let Some(comparison) = body.checker_ordinary_integer_comparisons.get(&expression) {
+            (!comparison.contextual && comparison.operands.iter().all(|operand|
+                origin_binding(operand, &comparison.ty))).then_some(true)
+        } else {
+            Some(false)
+        }
+    };
     while let Some(items) = remaining.last_mut() {
         let Some(item) = items.next() else { remaining.pop(); continue; };
         let BlockItemKind::Evaluation { expression } = item.kind else { return None; };
         if let Some(directive) = body.checker_directives.get(&expression) {
-            let (binding, ty) = match directive.predicate.as_ref()? {
-                CheckerPredicate::Integer(predicate) => (&predicate.binding, &predicate.ty),
-                CheckerPredicate::DirectiveDisjunction { binding, ty, .. } => (binding, ty),
+            // A metered ordinary guard may also be used for directives.
+            // Validate that prepared view even when a simpler predicate is
+            // available: another site can enable the ordinary walker.
+            let ordinary = typed_comparison(expression)?;
+            match directive.predicate.as_ref() {
+                Some(CheckerPredicate::Integer(predicate))
+                    if origin_binding(&predicate.binding, &predicate.ty) => {}
+                Some(CheckerPredicate::DirectiveDisjunction { binding, ty, .. })
+                    if origin_binding(binding, ty) => {}
+                _ if ordinary => prepared_comparisons = true,
                 _ => return None,
-            };
-            if !origin_binding(binding, ty) || !obligations.insert(expression)
-            {
-                return None;
             }
+            if !obligations.insert(expression) { return None; }
             continue;
         }
         let (condition, then_block, else_block) = match calls.conditionals.get(&expression)? {
@@ -151,17 +166,7 @@ fn qualified_requirement_suffix(
         };
         // Validate the same prepared predicate the metered walker selects,
         // including when another condition has enabled ordinary comparisons.
-        let ordinary = if let Some(compound) = body.checker_ordinary_booleans.get(&condition) {
-            qualified_boolean_condition::<false>(compound, &origin_binding)?;
-            true
-        } else if let Some(comparison) = body.checker_ordinary_integer_comparisons.get(&condition) {
-            if comparison.contextual || !comparison.operands.iter().all(|operand| origin_binding(operand, &comparison.ty)) {
-                return None;
-            }
-            true
-        } else {
-            false
-        };
+        let ordinary = typed_comparison(condition)?;
         match body.checker_branches.get(&condition) {
             Some(CheckerPredicate::Integer(predicate))
                 if origin_binding(&predicate.binding, &predicate.ty) => {}
@@ -1541,6 +1546,23 @@ mod tests {
             let result = run(&wide_bad, &wide_wrapper, increment, &wide_provider, package).unwrap();
             let [failure] = result.directives.as_slice() else { panic!("one wide symbolic failure"); };
             assert_eq!(failure.code(), &BigInt::from(83));
+            for axis in [1, 3] {
+                assert!(failure.witness.intervals_at(0, axis).unwrap().eq([(&at_boundary, &at_boundary)]));
+            }
+            // A single authored directive can refer to distinct inputs
+            // and imported results through short-circuiting Boolean structure.
+            let both = pair.replace(
+                "core.require(lower <= 127,",
+                "core.require(lower <= 127 && second_value >= 128,")
+                .replace("core.require(second_value >= 128,", "core.require(upper >= 128,");
+            let result = run(&both, pass_through, increment, exact_alias, package).unwrap();
+            assert!(result.active && result.directives.is_empty() && result.symbolic_diagnostic.is_none());
+            let bad_both = both.replace("second_value >= 128", "second_value >= 129");
+            let result = run(&bad_both, pass_through, increment, exact_alias, package).unwrap();
+            let [failure] = result.directives.as_slice() else { panic!("only the joint requirement is refuted"); };
+            assert_eq!(failure.code(), &BigInt::from(82));
+            assert_eq!(&bad_both[failure.condition.start as usize..failure.condition.end as usize],
+                "lower <= 127 && second_value >= 129");
             for axis in [1, 3] {
                 assert!(failure.witness.intervals_at(0, axis).unwrap().eq([(&at_boundary, &at_boundary)]));
             }
