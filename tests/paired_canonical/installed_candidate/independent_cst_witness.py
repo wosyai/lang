@@ -9,8 +9,9 @@ from shared_cst_witness import cli, configure, invoke_generation, same_as_cold
 
 env = {k: v for k, v in os.environ.items() if k != "WOSY_INCREMENTAL"}
 
-def public(root, phase):
-    return subprocess.run([cli, phase, "app", "--profile", "dev"], cwd=root,
+def public_parse(root):
+    # Parse selects a target only. Build, Check, and Run select a profile.
+    return subprocess.run([cli, "parse", "app"], cwd=root,
                           capture_output=True, timeout=45, env=env)
 
 with tempfile.TemporaryDirectory(prefix="wosy-independent-cst-") as tmp:
@@ -40,7 +41,8 @@ with tempfile.TemporaryDirectory(prefix="wosy-independent-cst-") as tmp:
         for project in (warm, cold):
             (project/"src/child.w").write_text("%%start\ni32 number = 5 + 7;\n%%end\n")
         assert same_as_cold(warm, cold, "dev", trace)[0] == (0,b"",b"")
-        parsed = public(warm, "parse")
+        print(layout, "independent Check cold/reopen/import outcomes passed", flush=True)
+        parsed = public_parse(warm)
         assert parsed.returncode == 0, parsed
         invoke_generation(warm, "build")
         invoke_generation(warm, "run")
