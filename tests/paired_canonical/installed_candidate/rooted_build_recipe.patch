@@ -6864,7 +6864,7 @@ index 3e2d216..f9c43b3 100644
 +    assert_eq!(restored_bytes, original);
 +}
 diff --git a/crates/wosy-cli/tests/main_flow_input.rs b/crates/wosy-cli/tests/main_flow_input.rs
-index 31ce44b..9d3cef4 100644
+index 31ce44b..4b5b242 100644
 --- a/crates/wosy-cli/tests/main_flow_input.rs
 +++ b/crates/wosy-cli/tests/main_flow_input.rs
 @@ -1483,7 +1483,7 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
@@ -6876,7 +6876,7 @@ index 31ce44b..9d3cef4 100644
      let scratch = project();
      let root = &scratch.0;
      fs::write(root.join("main.w"), "%%start\nu32() draw = fn { 7 };\n%%end\n").unwrap();
-@@ -1513,9 +1513,15 @@ panel_draw = "draw"
+@@ -1513,12 +1513,27 @@ panel_draw = "draw"
              let worker = Arc::clone(&worker);
              async move {
                  let session = worker.open_build_diagnostics(selected, Duration::from_secs(10)).await.unwrap().unwrap();
@@ -6894,6 +6894,18 @@ index 31ce44b..9d3cef4 100644
                  assert_eq!((&*main.manifest_key, &*main.artifact_identity, &*main.output), ("main", "Main", "native"));
                  assert_eq!((&*panel.manifest_key, &*panel.artifact_identity, &*panel.output), ("panel", "Panel", "wasm-wasip1"));
                  assert_eq!(main.partition.source_root, panel.partition.source_root);
++                let total = main.partition.bytes.len() + panel.partition.bytes.len();
++                let RootedDeclaredArtifacts::Selected { root: exact_root, variants: exact, .. } =
++                    session.project_declared_root_artifacts("dev".into(), limits, total).await.unwrap()
++                    else { panic!("exact joint byte allowance"); };
++                assert_eq!(exact_root, root);
++                assert_eq!(exact.len(), 2);
++                let short = session.project_declared_root_artifacts("dev".into(), limits, total - 1)
++                    .await.expect_err("a joint budget one byte short must fail");
++                assert!(short.to_string().contains("budget"), "{short}");
+                 assert_eq!((main.partition.origin, panel.partition.origin), origin);
+                 let bytes = std::str::from_utf8(&panel.partition.bytes).unwrap();
+                 assert!(bytes.contains(&format!("@{alias}(")), "{bytes}");
 diff --git a/crates/wosy-compiler/Cargo.toml b/crates/wosy-compiler/Cargo.toml
 index 88ad9c6..b4661d6 100644
 --- a/crates/wosy-compiler/Cargo.toml
@@ -12696,7 +12708,7 @@ index 5c3b482..e42312a 100644
              image, PROTECTED, limit, &mut marks)?;
          walk(&mut reader, candidates.iter().map(|&root| (root, WalkOrigin::Published)),
 diff --git a/crates/wosy-daemon/src/rooted_llvm.rs b/crates/wosy-daemon/src/rooted_llvm.rs
-index 2f4e297..44434c8 100644
+index 2f4e297..87cd228 100644
 --- a/crates/wosy-daemon/src/rooted_llvm.rs
 +++ b/crates/wosy-daemon/src/rooted_llvm.rs
 @@ -29,7 +29,7 @@ pub enum RootedLlvmIdentity {
@@ -12809,7 +12821,7 @@ index 2f4e297..44434c8 100644
      fn finish_ll(
          &self, lease: &SourceLease, result: &RootedLlvmProjection, evidence: ProjectionEvidence,
      ) -> Result<Option<Arc<ExecutableLlvmReceipt>>> {
-@@ -395,6 +468,36 @@ impl SourceStore {
+@@ -395,6 +468,41 @@ impl SourceStore {
          Ok(admitted.and_then(|(receipt, retired)| { drop(retired); receipt }))
      }
 
@@ -12835,8 +12847,13 @@ index 2f4e297..44434c8 100644
 +        drop(tx);
 +        drop(_permit);
 +        let mut emitted = BTreeMap::new();
++        let mut remaining = output_bytes;
 +        for key in roster {
-+            let projection = self.project_named_ll_for_lease(lease, profile.clone(), key.clone(), limits, output_bytes)?;
++            let projection = self.project_named_ll_for_lease(lease, profile.clone(), key.clone(), limits, remaining)?;
++            if let RootedNamedArtifactProjection::Emitted(artifact) = &projection {
++                remaining = remaining.checked_sub(artifact.partition.bytes.len())
++                    .ok_or_else(partition_budget_error)?;
++            }
 +            emitted.insert(key, projection);
 +        }
 +        lease.finish_current(|| RootedDeclaredArtifacts::Selected { root, profile, variants: emitted })
@@ -12846,7 +12863,7 @@ index 2f4e297..44434c8 100644
      pub(super) fn project_named_ll_for_lease(
          &self, lease: &SourceLease, profile: String, requested: String,
          limits: BaseCstAdmissionLimits, output_bytes: usize,
-@@ -508,7 +611,7 @@ impl SourceStore {
+@@ -508,7 +616,7 @@ impl SourceStore {
          let layout = ScalarTargetLayout { pointer_size: layout.pointer_size, pointer_alignment: layout.pointer_alignment };
          Ok(ScalarPlanning::Ready(ScalarPlan {
              named_artifact, root, profile, exports: artifact.exports, backend: artifact.backend, output: artifact.output, layout,
@@ -12855,7 +12872,7 @@ index 2f4e297..44434c8 100644
          }))
      }
 
-@@ -519,7 +622,9 @@ impl SourceStore {
+@@ -519,7 +627,9 @@ impl SourceStore {
          use RootedLlvmProjection as Projection;
          let exports = plan.exports.take();
          let identity = plan.identity;
@@ -12866,7 +12883,7 @@ index 2f4e297..44434c8 100644
              else { RootedLlvmOrigin::LiveExecutableReceipt };
          let receipt_key = plan.receipt_key;
          let ordinary = self.observe_planned_scalar(tx, plan, limits,
-@@ -532,7 +637,10 @@ impl SourceStore {
+@@ -532,7 +642,10 @@ impl SourceStore {
                          Ok(partition) => partition,
                          Err(error) => return Ok(Err(error)),
                      };
@@ -12878,7 +12895,7 @@ index 2f4e297..44434c8 100644
                  })?;
          let project = |bytes, digest, origin| Projection::Emitted(RootedLlvmPartition {
              source_root: ordinary.root, profile: ordinary.profile, compiler_image: ordinary.image, identity, origin, bytes, digest,
-@@ -566,7 +674,7 @@ impl SourceStore {
+@@ -566,7 +679,7 @@ impl SourceStore {
          use RootedLlvmRejection as Rejection;
          use RootedLlvmUnsupported as Unsupported;
 
@@ -12887,7 +12904,7 @@ index 2f4e297..44434c8 100644
          let policy = parser.id();
          let module_count = order.modules.len();
          let mut grammar_verification = Duration::ZERO;
-@@ -600,7 +708,11 @@ impl SourceStore {
+@@ -600,7 +713,11 @@ impl SourceStore {
          let mut authored_sources = HashMap::new();
          let mut original_owners = original_owners.into_iter();
          for (ordinal, module) in order.modules.into_iter().enumerate() {
@@ -12900,7 +12917,7 @@ index 2f4e297..44434c8 100644
              let trees = match (cache_hit, grammar_known) {
                  (true, true) => FileTree::None,
                  (true, false) => FileTree::Authored,
-@@ -619,6 +731,9 @@ impl SourceStore {
+@@ -619,6 +736,9 @@ impl SourceStore {
                  };
                  grammar_verification += verification.elapsed();
                  grammar_reparsed_files += 1;
