@@ -11195,6 +11195,7 @@ fn closed_symbolic_arithmetic_forwarder<'a>(
     let owner = project.modules.get(callee.0)?;
     let same_package = owner.source.project == caller.source.project && owner.source.package == caller.source.package;
     if callee == target || (!same_package && !caller.namespace_bindings.iter().any(|binding| binding.target == owner.source))
+        || caller.target_layout != owner.target_layout
         || !project.initialization_order.contains(&owner.source)
         || !body.assignments.is_empty() || !body.allocation_length_calls.is_empty()
         || !body.structure.module_storage_uses.is_empty()
@@ -12267,6 +12268,8 @@ impl SelectedSymbolicProof<'_, '_> {
                 Some((calls, None))
             } else if let [result] = calls.boundary.results.as_slice() {
                 closed_symbolic_arithmetic_forwarder(runtime.project, runtime.calls, target, calls, &result.ty)
+                    .filter(|(callee, ..)| runtime.visits.is_none_or(|visits|
+                        visits.get(callee.0) == Some(&InitializationVisit::Completed)))
                     .filter(|(callee, ..)| self.watched.first.0 != *callee && !self.watched.other.contains_key(callee))
                     .map(|(_, provider, output)| (provider, Some(output)))
             } else { None };
