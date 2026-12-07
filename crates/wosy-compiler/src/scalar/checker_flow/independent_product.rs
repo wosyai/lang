@@ -69,9 +69,6 @@ impl ProductReceipt {
         }
         Some(Self { pieces, entry })
     }
-    pub(in super::super) fn has_unconstrained_pieces(&self) -> bool {
-        self.pieces.iter().all(|p|p.cuts.is_empty())
-    }
     pub(in super::super) fn covers(&self, inputs: &[Rc<IntegerSet>], work: &mut usize) -> Option<bool> {
         if self.pieces.iter().any(|p| !p.cuts.is_empty()) { return None; }
         charge_call_work(work, inputs.len().saturating_mul(self.pieces.len()))?;
@@ -257,19 +254,64 @@ impl ProductComposition {
     pub(in super::super) fn new(entry: Vec<Rc<IntegerSet>>) -> Self {
         Self { lanes: vec![(entry.clone(),(0..entry.len()).map(IntegerPairPartitionOutput::InputAlias).collect())],entry }
     }
+    pub(in super::super) fn bind_arguments(&mut self,args:&[ArgumentSource<'_>]) -> Option<Vec<usize>> {
+        let start=self.lanes.first()?.1.len();
+        for (_,slots) in &mut self.lanes {
+            if slots.len()!=start {return None;}
+            let bindings=args.iter().map(|arg|argument_expression(arg,slots)).collect::<Option<Vec<_>>>()?;
+            slots.extend(bindings);
+        }
+        Some((start..start+args.len()).collect())
+    }
+    pub(in super::super) fn last_slot(&self) -> Option<usize> {
+        self.lanes.first()?.1.len().checked_sub(1)
+    }
+    pub(in super::super) fn verify_bound_result<'a>(
+        &self, provider:&'a FunctionCallSites, arguments:&[usize], result:usize,
+        span:super::super::ByteSpan, guard:&[IntegerSet], goal:PartitionedProofGoal<'_>, work:&mut usize,
+    ) -> Option<Option<SymbolicLiteralFailure<'a>>> {
+        let params=&provider.boundary.parameters;
+        let bindings=provider.boundary.checker_parameter_bindings.as_deref()?;
+        if arguments.len()!=guard.len() || arguments.len()!=params.len() || arguments.len()!=bindings.len() {
+            return None;
+        }
+        'lanes: for (entry,slots) in &self.lanes {
+            let mut domains=entry.clone();
+            for (&slot,actual) in arguments.iter().zip(guard) {
+                if !restrict_argument(&mut domains,slots.get(slot)?.clone(),actual,work)? {continue 'lanes;}
+            }
+            let output=slots.get(result)?;
+            let (relation,expected)=match goal {
+                PartitionedProofGoal::Literal(r,v)=>(r,IntegerPairPartitionOutput::Singleton(Rc::new(IntegerSet::singleton(v)))),
+                PartitionedProofGoal::EntryEquality(i)=>(
+                    IntegerRelation::from_operator(&BinaryOperator::Equal)?,slots.get(*arguments.get(i)?)?.clone()),
+                PartitionedProofGoal::EntryAffineComparison {slot,transform,relation}=>(
+                    relation,transform_expression(slots.get(*arguments.get(slot)?)?,transform)?),
+            };
+            let [declared]=provider.boundary.results.as_slice()else{return None;};
+            ensure_expression_type(&expected,&domains,&declared.ty)?;
+            let Some(point)=constrained_point(domains,&[],output,relation.complement(),&expected,work)?
+                else{continue;};
+            let cells=arguments.iter().map(|i|Some(Rc::new(IntegerSet::singleton(&evaluate_at(slots.get(*i)?,&point)?))))
+                .collect::<Option<Vec<_>>>()?;
+            return Some(Some(SymbolicLiteralFailure{
+                output:span,returned:evaluate_at(output,&point)?,witness_outside_domain:false,
+                state:IntegerInputs::from_cells(vec![cells]),
+                axes:bindings.iter().zip(params).map(|(binding,p)|(binding,&p.ty)).collect(),
+            }));
+        }
+        Some(None)
+    }
     fn argument_boxes(
         &self, args: &[ArgumentSource<'_>], parameters: &[ScalarType], work: &mut usize,
-    ) -> Option<(Vec<Vec<Rc<IntegerSet>>>, bool)> {
+    ) -> Option<Vec<Vec<Rc<IntegerSet>>>> {
         if args.len()!=parameters.len() {return None;}
-        let mut independent=true;
         let mut boxes=Vec::with_capacity(self.lanes.len());
         for (inputs,binding) in &self.lanes {
-            let mut axes=HashSet::new();
             let mut row=Vec::with_capacity(args.len());
             for (arg,parameter) in args.iter().zip(parameters) {
                 let (lo,hi)=super::super::typecheck::integer_bounds(parameter)?;
                 let expression=argument_expression(arg,binding)?;
-                let axis=expression_axis(&expression);
                 let image=match expression {
                     IntegerPairPartitionOutput::Singleton(value)=>value,
                     IntegerPairPartitionOutput::InputAlias(axis)=>inputs.get(axis)?.clone(),
@@ -279,13 +321,12 @@ impl ProductComposition {
                         Rc::new(t.apply(input,false))
                     }
                 };
-                if image.singleton_value().is_none() && !axes.insert(axis?) { independent=false; }
                 charge_call_work(work,image.interval_count().saturating_add(1))?;
                 row.push(image);
             }
             boxes.push(row);
         }
-        Some((boxes,independent))
+        Some(boxes)
     }
     fn projected_images(boxes:&[Vec<Rc<IntegerSet>>], arity:usize) -> Vec<Rc<IntegerSet>> {
         (0..arity).map(|i| Rc::new(IntegerSet::union(boxes.iter().map(|row|row[i].as_ref())))).collect()
@@ -293,16 +334,8 @@ impl ProductComposition {
     pub(in super::super) fn argument_images(
         &self, args: &[ArgumentSource<'_>], parameters: &[ScalarType], work: &mut usize,
     ) -> Option<Vec<Rc<IntegerSet>>> {
-        let (boxes,_)=self.argument_boxes(args,parameters,work)?;
+        let boxes=self.argument_boxes(args,parameters,work)?;
         Some(Self::projected_images(&boxes,args.len()))
-    }
-    pub(in super::super) fn argument_product(
-        &self, args: &[ArgumentSource<'_>], parameters: &[ScalarType], work: &mut usize,
-    ) -> Option<(Vec<Rc<IntegerSet>>, bool)> {
-        let (boxes,independent)=self.argument_boxes(args,parameters,work)?;
-        let images=Self::projected_images(&boxes,args.len());
-        let complete=independent && covers_independent_integer_product(&images,&boxes,work)?;
-        Some((images,complete))
     }
     pub(in super::super) fn invoke(&mut self, call: &ActualCallResult, args: &[ArgumentSource<'_>], work: &mut usize) -> Option<()> {
         let mut next=Vec::new();
@@ -397,18 +430,7 @@ impl ProductComposition {
                     PartitionedProofGoal::EntryAffineComparison {slot, transform, relation} => {
                         let wanted = transform_expression(values.get(slot)?, transform)?;
                         let [declared] = provider.boundary.results.as_slice() else {return None;};
-                        let (lo,hi)=super::super::typecheck::integer_bounds(&declared.ty)?;
-                        match &wanted {
-                            IntegerPairPartitionOutput::Singleton(n) => {
-                                let n=n.singleton_value()?;
-                                if n < &lo || n > &hi {return None;}
-                            }
-                            IntegerPairPartitionOutput::InputAlias(axis) => {
-                                let (first,last)=domains.get(*axis)?.extremes()?;
-                                if first < &lo || last > &hi {return None;}
-                            }
-                            IntegerPairPartitionOutput::InputAffine(axis,t) => t.fits(domains.get(*axis)?,&lo,&hi)?,
-                        }
+                        ensure_expression_type(&wanted,&domains,&declared.ty)?;
                         refuting_point(&domains, &output, relation, &wanted, work)?
                     }
                     PartitionedProofGoal::Literal(relation, bound) => {
@@ -878,4 +900,22 @@ fn constrained_point(
             },
     }
     Some(None)
+}
+
+
+fn ensure_expression_type(
+    expression:&IntegerPairPartitionOutput, domains:&[Rc<IntegerSet>], ty:&ScalarType,
+) -> Option<()> {
+    let (lo,hi)=super::super::typecheck::integer_bounds(ty)?;
+    match expression {
+        IntegerPairPartitionOutput::Singleton(n) => {
+            let n=n.singleton_value()?;
+            (n>=&lo && n<=&hi).then_some(())
+        }
+        IntegerPairPartitionOutput::InputAlias(axis) => {
+            let (first,last)=domains.get(*axis)?.extremes()?;
+            (first>=&lo && last<=&hi).then_some(())
+        }
+        IntegerPairPartitionOutput::InputAffine(axis,t)=>t.fits(domains.get(*axis)?,&lo,&hi),
+    }
 }

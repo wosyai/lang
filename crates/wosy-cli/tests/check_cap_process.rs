@@ -7578,6 +7578,15 @@ fn independent_derived_import_arguments_keep_the_sources_of_both_derived_values(
                     assert!(diagnostic.contains("select_claim") && diagnostic.contains("proof obligation failed"),"{diagnostic}");
                 }
             }
+            let nested_shared = nested_provider.replacen("out == core.old(c)","out == core.old(b) + 2",1);
+            fs::write(project.0.join("dep/src/main.w"),&nested_shared).unwrap();
+            fs::write(project.0.join("src/main.w"),&correlated).unwrap();
+            assert_terminal(&project.run(flags),0,b"",b"");
+            fs::write(project.0.join("dep/src/main.w"),nested_shared.replace("core.old(b) + 2","core.old(b) + 1")).unwrap();
+            let result=project.run(flags);
+            assert_eq!(result.status.code(),Some(1),"{result:?}");
+            let diag=String::from_utf8_lossy(&result.stderr);
+            assert!(diag.contains("inner_claim") && diag.contains("proof obligation failed"),"{diag}");
             let conditional = correlated.replace("            selected",
                 "            if (first < 6 && selected > second) { selected } else { first }");
             fs::write(project.0.join("src/main.w"),&conditional).unwrap();
