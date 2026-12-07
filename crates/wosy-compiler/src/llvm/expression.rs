@@ -3001,6 +3001,10 @@ fn emit_match_value<'ctx, 'module>(
     let raw = take_basic(value)?;
     let place = (borrowed || layout.layout.size != 4 || layout.layout.alignment != 4)
         .then(|| raw.into_pointer_value());
+    if borrowed {
+        let address = place.ok_or("borrowed match has no addressable enum")?;
+        emit_checked_access_call(state, CHECKED_NON_NULL, &[address.into()], &[address.get_type().into()])?;
+    }
     let tag = match place {
         Some(place) => state.builder.build_load(context.i32_type(), place, "match.tag")
             .map_err(builder_error)?.into_int_value(),

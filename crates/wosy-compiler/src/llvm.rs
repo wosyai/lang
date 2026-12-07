@@ -3407,7 +3407,7 @@ fn emit_final_outputs<'ctx, 'module>(
     emission: BlockEmission<'_>,
 ) -> Result<EmitValue<'ctx>, String> {
     if let (Some(expression), Some(outputs)) = (block.tail_match(), emission.ordered_outputs()) {
-        return expression::emit_ordered_match(context, state, expression, outputs, ExpressionPath::Single);
+        return expression::emit_ordered_match(context, state, expression, outputs, expression::ExpressionPath::Single);
     }
     let inline = emission.return_outputs().is_some() && return_memory::inline_return_storage(state).is_some();
     if let Some(tail) = canonical_tail_if(block, emission, inline) {
@@ -3530,7 +3530,7 @@ fn emit_project_final_outputs<'ctx, 'module>(
     emission: BlockEmission<'_>,
 ) -> Result<EmitValue<'ctx>, String> {
     if let (Some(expression), Some(outputs)) = (block.tail_match(), emission.ordered_outputs()) {
-        return expression::emit_ordered_match(context, state, expression, outputs, ExpressionPath::Project { module, modules });
+        return expression::emit_ordered_match(context, state, expression, outputs, expression::ExpressionPath::Project { module, modules });
     }
     let inline = emission.return_outputs().is_some() && return_memory::inline_return_storage(state).is_some();
     if let Some(tail) = canonical_tail_if(block, emission, inline) {
