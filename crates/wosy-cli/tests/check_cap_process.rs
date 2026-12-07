@@ -7500,6 +7500,15 @@ fn independent_derived_import_arguments_keep_the_sources_of_both_derived_values(
             let result=project.run(flags);
             assert_eq!(result.status.code(),Some(1),"{result:?}");
             assert!(String::from_utf8_lossy(&result.stderr).contains("consumer_claim"));
+            let without_local_contract=with_local.lines().filter(|line|
+                !line.contains("proof local_claim") && !line.contains("where (x <= 8) ensures"))
+                .collect::<Vec<_>>().join("\n");
+            fs::write(project.0.join("src/main.w"),&without_local_contract).unwrap();
+            assert_terminal(&project.run(flags),0,b"",b"");
+            fs::write(project.0.join("src/main.w"),without_local_contract.replace("y >= 2","y >= 1")).unwrap();
+            let result=project.run(flags);
+            assert_eq!(result.status.code(),Some(1),"{result:?}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("consumer_claim"));
             let inline = source.lines().filter(|line| !line.contains("i16 first") && !line.contains("i16 second"))
                 .collect::<Vec<_>>().join("\n")
                 .replace("depmod.choose(first,second,z)", "depmod.choose(x+1,y-1,z)");

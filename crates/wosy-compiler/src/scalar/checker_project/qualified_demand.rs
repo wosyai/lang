@@ -542,11 +542,20 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
         let mut leaves = Vec::with_capacity(origins.len());
         for &(provider, position, origin, occurrence) in &origins {
             let owner = runtime.project.modules.get(provider.0).ok_or(ProjectCheck::MissingRoot)?;
-            let Some(provider_group) = group(provider) else { return Ok(None); };
-            let issuer = provider_group.qualified_issuer.as_ref().ok_or(ProjectCheck::Unsupported)?;
-            let provider_body = issuer.body;
+            let provider_group = group(provider);
+            let provider_body = runtime.calls.function_body(provider.0, provider.1, None).ok_or(ProjectCheck::Unsupported)?;
+            let resolved = &body.sites.get(occurrence.site).ok_or(ProjectCheck::MissingRootOccurrences)?.target;
+            let issuer=if let Some(watched)=provider_group {
+                let issuer=watched.qualified_issuer.as_ref().ok_or(ProjectCheck::Unsupported)?;
+                if !std::ptr::eq(issuer.body, provider_body) {return Err(ProjectCheck::Unsupported);}
+                issuer.canonical_target
+            } else {
+                // A proof-free function contributes its original typed body,
+                // not a guessed postcondition or declaration-name shortcut.
+                resolved
+            };
             checked_edge(target, caller, body, (provider, position, origin, occurrence),
-                issuer.canonical_target, provider_body, runtime)?;
+                issuer, provider_body, runtime)?;
             if !provider_body.checker_pure_calling_frame() || !provider_body.call_occurrences.is_empty()
                 || !provider_body.structure.checker_directives.is_empty() || !provider_body.structure.module_storage_uses.is_empty()
                 || !provider_body.callable_escapes.is_empty() || provider_body.contextual_formal().is_some()
@@ -556,11 +565,13 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
             let ScalarItem::Function(provider_fn) = owner.items.get(provider.1).ok_or(ProjectCheck::MissingRoot)? else {
                 return Err(ProjectCheck::Unsupported);
             };
-            let MainFlowProofCases::Bare { first: provider_first, rest: provider_rest } = &provider_group.cases else {
-                return Err(ProjectCheck::Unsupported);
+            let provider_cases = match provider_group.map(|g| &g.cases) {
+                Some(MainFlowProofCases::Bare {first,rest}) => Some((first,rest)),
+                Some(_) => return Err(ProjectCheck::Unsupported),
+                None => None,
             };
             let [result] = provider_body.boundary.results.as_slice() else { return Err(ProjectCheck::Unsupported); };
-            leaves.push((provider, position, origin, owner, provider_body, provider_fn, provider_first, provider_rest, result));
+            leaves.push((provider, position, origin, owner, provider_body, provider_fn, provider_cases, result));
         }
         let MainFlowProofCases::Bare { first, rest } = &consumer.cases else { return Err(ProjectCheck::Unsupported); };
         let identity = IntegerAffineTransform::unit(false, BigInt::default());
@@ -609,7 +620,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                     let PlainNameIdentity::Lexical(binding) = body.prepared_plain_name(site)? else { return None; };
                     Some(binding)
                 }).collect();
-            for &(provider, position, origin, owner, provider_body, provider_fn, provider_first, provider_rest, result) in &leaves {
+            for &(provider, position, origin, owner, provider_body, provider_fn, provider_cases, result) in &leaves {
                 let arguments = origin.arguments.as_slice();
                 let repeated = if let [(first, CheckerIntegerCallArgument::PlainName), rest @ ..] = arguments {
                     !rest.is_empty() && rest.iter().all(|(expression, argument)|
@@ -671,7 +682,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                     provider, provider_body, &owner.source, &result.ty, &supplied, repeated, runtime, &mut self.qualified.work,
                 )?;
 
-                for claim in std::iter::once(provider_first).chain(provider_rest) {
+                for claim in provider_cases.into_iter().flat_map(|(first,rest)|std::iter::once(first).chain(rest)) {
                     let mut domain = claim.guard.integer_rectangle(provider_body, &mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
                     if domain.len() != supplied.len() { return Err(ProjectCheck::Unsupported); }
                     for (restricted, passed) in domain.iter_mut().zip(&supplied) {
