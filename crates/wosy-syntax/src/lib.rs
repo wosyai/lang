@@ -105,6 +105,10 @@ pub enum SyntaxKind {
     IgnoredCallableParameter,
     GeneratedArrayLiteral,
     IndexedCall,
+    BitFieldDecl,
+    BitFieldMember,
+    BitFieldPadding,
+    BitFieldWidth,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -209,6 +213,10 @@ impl Language for WosyLanguage {
             92 => SyntaxKind::IgnoredCallableParameter,
             93 => SyntaxKind::GeneratedArrayLiteral,
             94 => SyntaxKind::IndexedCall,
+            95 => SyntaxKind::BitFieldDecl,
+            96 => SyntaxKind::BitFieldMember,
+            97 => SyntaxKind::BitFieldPadding,
+            98 => SyntaxKind::BitFieldWidth,
             _ => panic!("invalid syntax kind: {}", raw.0),
         }
     }
@@ -951,6 +959,10 @@ fn kind(rule: Rule) -> SyntaxKind {
         Rule::compound_operator => SyntaxKind::CompoundAssignmentOperator,
         Rule::compound_value => SyntaxKind::OutputList,
         Rule::top_level_item => SyntaxKind::TopLevelItem,
+        Rule::bit_field_decl => SyntaxKind::BitFieldDecl,
+        Rule::bit_field_member => SyntaxKind::BitFieldMember,
+        Rule::bit_field_padding => SyntaxKind::BitFieldPadding,
+        Rule::bit_field_width => SyntaxKind::BitFieldWidth,
         Rule::struct_decl => SyntaxKind::StructDecl,
         Rule::enum_decl => SyntaxKind::EnumDecl,
         Rule::copy_modifier => SyntaxKind::CopyModifier,

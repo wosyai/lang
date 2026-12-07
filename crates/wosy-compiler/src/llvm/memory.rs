@@ -720,6 +720,9 @@ pub(super) fn emit_place_value_in_project<'ctx, 'module>(
         return load_place_value(context, state, pointer, &ty);
     }
     let pointer = place_pointer(context, state, place, project)?;
+    if let Some(field) = super::packed_bits::PackedField::of_place(state, place) {
+        return field.load(context, state, pointer);
+    }
     let ty = match place {
         crate::ScalarPlace::Field { field, .. } => {
             let ScalarFieldReference::Resolved(field) = field else {
@@ -866,6 +869,10 @@ pub(super) fn emit_struct_literal<'ctx, 'module>(
         storage_type_and_alignment(context, expected, state.layouts, state.target_layout)?;
     let destination = entry_alloca(state, storage, "struct_literal")?;
     align_storage_alloca(destination, alignment)?;
+    if let Some(backing) = &structure.bit_backing {
+        let zero = integer_type(context, backing)?.const_zero();
+        state.builder.build_store(destination, zero).map_err(builder_error)?;
+    }
     let mut values = BTreeMap::new();
     for field in &structure.fields {
         values.entry(field.name.as_str()).or_insert((&field.ty, None));
@@ -899,6 +906,10 @@ pub(super) fn emit_struct_literal<'ctx, 'module>(
             .get_mut(field.name.as_str())
             .and_then(|(_, value)| value.take())
             .ok_or_else(|| format!("missing LLVM struct literal field {}", field.name))?;
+        if let Some(packed) = super::packed_bits::PackedField::of(state, &field.id) {
+            packed.store(context, state, destination, value)?;
+            continue;
+        }
         let offset = state
             .layouts
             .field(&field.id)

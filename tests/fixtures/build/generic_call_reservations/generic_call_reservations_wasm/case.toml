@@ -618,3 +618,77 @@ source = "../core-layout-arity-reject.w"
 command = ["wosy", "build", "app"]
 exit = 1
 stderr_contains = ["requires one type argument and no value arguments"]
+
+[[steps]]
+source = "../bit-field-roundtrip.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../bit-field-roundtrip.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../bit-field-roundtrip.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../bit-field-array-borrow.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../bit-field-array-borrow.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../bit-field-array-borrow.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../bit-field-invalid-width.w"
+command = ["wosy", "build", "app"]
+exit = 1
+
+[[assert]]
+source = "../bit-field-invalid-width.w"
+command = ["wosy", "build", "app"]
+exit = 1
+stderr_contains = ["bit-field width does not fit its integer or bool type"]
+
+[[steps]]
+source = "../bit-field-address-reject.w"
+command = ["wosy", "build", "app"]
+exit = 1
+
+[[assert]]
+source = "../bit-field-address-reject.w"
+command = ["wosy", "build", "app"]
+exit = 1
+stderr_contains = ["a packed field has no independent address"]
+
+[[steps]]
+source = "../bit-field-backing-reject.w"
+command = ["wosy", "build", "app"]
+exit = 1
+
+[[assert]]
+source = "../bit-field-backing-reject.w"
+command = ["wosy", "build", "app"]
+exit = 1
+stderr_contains = ["bit-field backing must be an unsigned integer type"]
+
+[[steps]]
+source = "../bit-field-cast-reject.w"
+command = ["wosy", "build", "app"]
+exit = 1
+
+[[assert]]
+source = "../bit-field-cast-reject.w"
+command = ["wosy", "build", "app"]
+exit = 1
+stderr_contains = ["a packed bit cast requires the exact unsigned backing type"]

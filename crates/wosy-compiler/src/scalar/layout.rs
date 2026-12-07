@@ -457,6 +457,21 @@ fn compute_struct_layout(
     let mut offset = 0;
     let mut alignment = 1;
     let mut result = absent_layout(structure, target_layout);
+    if let Some(backing) = &structure.bit_backing {
+        let layout = match layout_for_type_in_results(backing, results, tagged, target_layout) {
+            Ok(layout) => layout,
+            Err(error) => {
+                layout_error_source(source, error, diagnostics);
+                return result;
+            }
+        };
+        for observation in &mut result.fields {
+            observation.offset = Some(0);
+            observation.layout = Some(layout.clone());
+        }
+        result.layout = Some(layout);
+        return result;
+    }
     for (field, observation) in structure.fields.iter().zip(&mut result.fields) {
         let layout = match layout_for_type_in_results(&field.ty, results, tagged, target_layout) {
             Ok(layout) => layout,
@@ -746,6 +761,7 @@ impl Clone for ScalarStruct {
             name: self.name.clone(),
             name_span: self.name_span,
             fields: self.fields.clone(),
+            bit_backing: self.bit_backing.clone(),
             copy_policy: self.copy_policy,
             copy_modifier_span: self.copy_modifier_span,
             span: self.span,

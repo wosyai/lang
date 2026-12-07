@@ -51,6 +51,9 @@ fn emit_initializer_member<'ctx>(
                     .or_else(|| state.storage.get(receiver_name).map(|(slot, _)| *slot)),
             }
             .ok_or_else(|| format!("unknown LLVM place {receiver_name}"))?;
+            if let Some(packed) = packed_bits::PackedField::of(state, field) {
+                return packed.load(context, state, base);
+            }
             let pointer = resolved_field_pointer(context, state, base, field)?;
             load_place_value(context, state, pointer, member.ty)
         }
@@ -386,9 +389,12 @@ pub(super) fn emit_expression<'ctx, 'module>(
         } => emit_unit_if(context, state, condition, then_branch),
         ScalarExpression::Block(block) => emit_block(context, state, block),
         ScalarExpression::RawAddress { place, .. }
-        | ScalarExpression::CheckedAddress { place, .. } => Ok(EmitValue::Basic(
-            place_pointer(context, state, place, None)?.into(),
-        )),
+        | ScalarExpression::CheckedAddress { place, .. } => {
+            if packed_bits::PackedField::of_place(state, place).is_some() {
+                return Err("a packed field has no independent address; borrow the backing value instead".into());
+            }
+            Ok(EmitValue::Basic(place_pointer(context, state, place, None)?.into()))
+        }
         ScalarExpression::StructLiteral { .. } => {
             return Err("struct literal requires an expected struct type".to_owned())
         }
@@ -928,9 +934,12 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             emit_project_block(context, state, block, module, modules)
         }
         ScalarExpression::RawAddress { place, .. }
-        | ScalarExpression::CheckedAddress { place, .. } => Ok(EmitValue::Basic(
-            place_pointer(context, state, place, Some(ProjectCallScope { module, modules }))?.into(),
-        )),
+        | ScalarExpression::CheckedAddress { place, .. } => {
+            if packed_bits::PackedField::of_place(state, place).is_some() {
+                return Err("a packed field has no independent address; borrow the backing value instead".into());
+            }
+            Ok(EmitValue::Basic(place_pointer(context, state, place, Some(ProjectCallScope { module, modules }))?.into()))
+        }
         ScalarExpression::StructLiteral { .. } => {
             return Err("struct literal requires an expected struct type".to_owned())
         }
@@ -1651,6 +1660,41 @@ fn is_bitcast_scalar_type(ty: &ScalarType) -> bool {
         )
 }
 
+fn llvm_packed_bitcast_backing<'a>(state: &EmitState<'_, 'a>, ty: &ScalarType) -> Option<&'a ScalarType> {
+    let ScalarType::Struct(id) = ty else { return None };
+    state.structs.iter().copied().find(|entry| entry.id == *id)?.bit_backing.as_ref()
+}
+
+fn emit_bitcast_value<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    value: BasicValueEnum<'ctx>,
+    source: &ScalarType,
+    destination: &ScalarType,
+) -> Result<EmitValue<'ctx>, String> {
+    if let Some(backing) = llvm_packed_bitcast_backing(state, source) {
+        if !crate::scalar::scalar_type_equal(backing, destination) {
+            return Err("packed bit cast destination does not match its backing integer".into());
+        }
+        let raw = state.builder.build_load(
+            integer_type(context, backing)?, value.into_pointer_value(), "packed_bitcast_read",
+        ).map_err(builder_error)?;
+        return Ok(EmitValue::Basic(raw));
+    }
+    if let Some(backing) = llvm_packed_bitcast_backing(state, destination) {
+        if !crate::scalar::scalar_type_equal(backing, source) {
+            return Err("packed bit cast source does not match its backing integer".into());
+        }
+        let slot = entry_storage_alloca(context, state, destination, "packed_bitcast_storage")?;
+        state.builder.build_store(slot, value).map_err(builder_error)?;
+        return Ok(EmitValue::Basic(slot.into()));
+    }
+    let converted = state.builder.build_bit_cast(
+        value, basic_type(context, destination, state.target_layout)?, "bitcast",
+    ).map_err(builder_error)?;
+    Ok(EmitValue::Basic(converted))
+}
+
 fn bitcast_source_type(
     state: &EmitState<'_, '_>,
     expression: &ScalarExpression,
@@ -1743,7 +1787,7 @@ fn bitcast_source_type(
         }
         _ => None,
     };
-    ty.filter(|ty| is_bitcast_scalar_type(ty))
+    ty.filter(|ty| is_bitcast_scalar_type(ty) || llvm_packed_bitcast_backing(state, ty).is_some())
         .ok_or_else(|| "core bitcast has an unknown source type".to_owned())
 }
 
@@ -1763,15 +1807,7 @@ fn emit_bitcast<'ctx, 'module>(
     let source = bitcast_source_type(state, value, None)?;
     let destination = &type_argument.ty;
     let value = take_basic(emit_typed_expression(context, state, value, &source)?)?;
-    let converted = state
-        .builder
-        .build_bit_cast(
-            value,
-            basic_type(context, destination, state.target_layout)?,
-            "bitcast",
-        )
-        .map_err(builder_error)?;
-    Ok(EmitValue::Basic(converted))
+    emit_bitcast_value(context, state, value, &source, destination)
 }
 fn emit_int_conversion_project<'ctx, 'module>(
     context: &'ctx Context,
@@ -1831,15 +1867,7 @@ fn emit_bitcast_project<'ctx, 'module>(
     let value = take_basic(emit_project_typed_expression(
         context, state, value, &source, module, modules,
     )?)?;
-    let converted = state
-        .builder
-        .build_bit_cast(
-            value,
-            basic_type(context, destination, state.target_layout)?,
-            "bitcast",
-        )
-        .map_err(builder_error)?;
-    Ok(EmitValue::Basic(converted))
+    emit_bitcast_value(context, state, value, &source, destination)
 }
 fn emit_core_pointer_cast<'ctx, 'module>(
     context: &'ctx Context,
@@ -2193,10 +2221,16 @@ fn emit_value_field<'ctx, 'module>(
             .ok_or_else(|| "missing checked initializer field projection".to_owned())?
     };
     let base = aggregate_transfer::emit_value_field_receiver(context, state, receiver, &field.structure, project)?;
-    let mut pointer = resolved_field_pointer(context, state, base, field)?;
     let ScalarExpression::ValueField { indices, .. } = expression else {
         unreachable!("checked value projection belongs to its receiver");
     };
+    if let Some(packed) = packed_bits::PackedField::of(state, field) {
+        if !indices.is_empty() {
+            return Err("a packed integer field is not an array".into());
+        }
+        return packed.load(context, state, base);
+    }
+    let mut pointer = resolved_field_pointer(context, state, base, field)?;
     if !indices.is_empty() {
         let structure = structure(state.structs, field.structure.clone())?;
         let mut array = &structure.fields.get(field.index)

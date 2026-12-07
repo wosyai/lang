@@ -1341,6 +1341,14 @@ pub struct ScalarStructField {
     pub name_span: ByteSpan,
     pub ty: ScalarType,
     pub declaration_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packed_bits: Option<ScalarPackedBits>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ScalarPackedBits {
+    pub offset: u32,
+    pub width: u32,
 }
 
 #[cfg_attr(not(test), derive(Clone))]
@@ -1350,6 +1358,8 @@ pub struct ScalarStruct {
     pub name: String,
     pub name_span: ByteSpan,
     pub fields: Vec<ScalarStructField>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_backing: Option<ScalarType>,
     pub copy_policy: CopyPolicy,
     pub copy_modifier_span: Option<ByteSpan>,
     pub span: ByteSpan,
@@ -2526,10 +2536,10 @@ pub fn derive_scalar_declarations_from_cst(
     let mut enum_prefix = Vec::new();
     let mut struct_descendants = Vec::new();
     let mut enum_descendants = Vec::new();
-    let (diagnostics, invalid_projection) = collect_scalar_diagnostics(canonical, |node| {
+    let (mut diagnostics, invalid_projection) = collect_scalar_diagnostics(canonical, |node| {
         let Some(root) = source_root.as_ref() else { return };
         let (prefix, descendants) = match node.kind() {
-            SyntaxKind::StructDecl => (&mut struct_prefix, &mut struct_descendants),
+            SyntaxKind::StructDecl | SyntaxKind::BitFieldDecl => (&mut struct_prefix, &mut struct_descendants),
             SyntaxKind::EnumDecl => (&mut enum_prefix, &mut enum_descendants),
             _ => unreachable!("aggregate declaration"),
         };
@@ -2552,7 +2562,14 @@ pub fn derive_scalar_declarations_from_cst(
     }
     let source_root = source_root.expect("source root");
     let structs = struct_prefix.into_iter().chain(struct_descendants).enumerate()
-        .map(|(index, node)| derive_struct(node, ScalarStructId { source: canonical.source.clone(), index }))
+        .map(|(index, node)| {
+            let id = ScalarStructId { source: canonical.source.clone(), index };
+            if node.kind() == SyntaxKind::BitFieldDecl {
+                derive_bit_field(node, id, &mut diagnostics)
+            } else {
+                derive_struct(node, id)
+            }
+        })
         .collect();
     let enums = enum_prefix.into_iter().chain(enum_descendants).enumerate()
         .map(|(index, node)| derive_enum(node, ScalarEnumId { source: canonical.source.clone(), index }))
@@ -2794,7 +2811,7 @@ fn collect_scalar_diagnostics(
                 });
             }
             NodeOrToken::Node(node)
-                if matches!(node.kind(), SyntaxKind::StructDecl | SyntaxKind::EnumDecl) =>
+                if matches!(node.kind(), SyntaxKind::StructDecl | SyntaxKind::BitFieldDecl | SyntaxKind::EnumDecl) =>
                 record_declaration(node),
             _ => {}
         }
@@ -3670,6 +3687,7 @@ fn derive_struct(node: CstNode, id: ScalarStructId) -> ScalarStruct {
                 name_span: token_span(&field_name),
                 ty,
                 declaration_index: index,
+                packed_bits: None,
             }
         })
         .collect::<Vec<_>>();
@@ -3678,9 +3696,79 @@ fn derive_struct(node: CstNode, id: ScalarStructId) -> ScalarStruct {
         name: name.text().to_owned(),
         name_span: token_span(&name),
         fields,
+        bit_backing: None,
         copy_policy: CopyPolicy::Move,
         copy_modifier_span,
         span: wosy_syntax::byte_span(&node),
+    }
+}
+
+fn derive_bit_field(node: CstNode, id: ScalarStructId, diagnostics: &mut Vec<Diagnostic>) -> ScalarStruct {
+    let name = direct_token(&node, SyntaxKind::Identifier).expect("bit-field name");
+    let backing_node = node.children().find(|child| child.kind() == SyntaxKind::TypeSpec)
+        .expect("bit-field backing type syntax");
+    let backing = derive_type(&backing_node);
+    let report = |diagnostics: &mut Vec<Diagnostic>, span, message: &'static str| {
+        diagnostics.push(Diagnostic {
+            code: "B0003".into(), severity: DiagnosticSeverity::Error, message: message.into(),
+            labels: vec![DiagnosticLabel {
+                kind: DiagnosticLabelKind::Primary, span: SourceSpan::new(id.source.clone(), span),
+                message: message.into(),
+            }],
+            notes: Vec::new(),
+        });
+    };
+    let backing_width = match backing {
+        ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 | ScalarType::U128 =>
+            typecheck::integer_width(&backing).expect("unsigned backing width"),
+        _ => {
+            report(diagnostics, wosy_syntax::byte_span(&backing_node), "bit-field backing must be an unsigned integer type");
+            0
+        }
+    };
+    let mut offset = 0u32;
+    let mut fields = Vec::new();
+    for slot in node.children().filter(|child| matches!(child.kind(),
+        SyntaxKind::BitFieldMember | SyntaxKind::BitFieldPadding))
+    {
+        let width_node = slot.children().find(|child| child.kind() == SyntaxKind::BitFieldWidth)
+            .expect("bit-field width syntax");
+        let digits = direct_token(&width_node, SyntaxKind::Integer).expect("bit-field integer");
+        let width = parse_integer(digits.text()).and_then(|width| u32::try_from(width).ok()).unwrap_or(u32::MAX);
+        if width == 0 || width > backing_width {
+            report(diagnostics, token_span(&digits), "bit-field width must be positive and fit its backing storage");
+        }
+        if slot.kind() == SyntaxKind::BitFieldMember {
+            let member_type = slot.children().find(|child| child.kind() == SyntaxKind::TypeSpec)
+                .expect("bit-field member type syntax");
+            let member_type = derive_type(&member_type);
+            let maximum = match member_type {
+                ScalarType::Bool => 1,
+                _ => typecheck::integer_width(&member_type).unwrap_or(0),
+            };
+            if maximum == 0 || width > maximum {
+                report(diagnostics, token_span(&digits), "bit-field width does not fit its integer or bool type");
+            }
+            let field_name = direct_token(&slot, SyntaxKind::Identifier).expect("bit-field name");
+            let index = fields.len();
+            fields.push(ScalarStructField {
+                id: ScalarStructFieldId { structure: id.clone(), index },
+                name: field_name.text().into(), name_span: token_span(&field_name),
+                ty: member_type, declaration_index: index,
+                packed_bits: Some(ScalarPackedBits { offset, width }),
+            });
+        }
+        offset = offset.saturating_add(width);
+    }
+    if let Some(width) = typecheck::integer_width(&backing) {
+        if offset != width {
+            report(diagnostics, wosy_syntax::byte_span(&node), "bit-field members and padding must fill the backing type");
+        }
+    }
+    ScalarStruct {
+        id, name: name.text().into(), name_span: token_span(&name),
+        fields, bit_backing: Some(backing), copy_policy: CopyPolicy::Move,
+        copy_modifier_span: None, span: wosy_syntax::byte_span(&node),
     }
 }
 

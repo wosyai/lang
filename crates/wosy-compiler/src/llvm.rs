@@ -2213,6 +2213,7 @@ mod closure_cells;
 mod closure_capture_layout;
 mod closure_runtime;
 mod closure_lifetimes;
+mod packed_bits;
 mod memory;
 mod runtime_array;
 use memory::{
@@ -5181,7 +5182,9 @@ fn capture_previous_assignment_outputs<'ctx>(
             let value = match destination {
                 AssignmentDestination::Unit => EmitValue::Unit,
                 AssignmentDestination::Existing(pointer) => {
-                    if memory::uses_address_value(&staged.ty, state.layouts) {
+                    if let Some(field) = packed_bits::PackedField::of_place(state, &target.place) {
+                        field.load(context, state, *pointer)?
+                    } else if memory::uses_address_value(&staged.ty, state.layouts) {
                         let snapshot = entry_storage_alloca(context, state, &staged.ty, "assignment_previous")?;
                         // A previous-value observation is a read. The old
                         // destination is still intact until every snapshot is saved.
@@ -5230,10 +5233,19 @@ fn emit_compound_assignment<'ctx, 'module>(
     // Use the same RHS-before-destination order as an ordinary assignment.
     // Hold the selected address across the old-value load and the store.
     let address = place_pointer(context, state, &target.place, project)?;
-    let old = memory::take_basic(memory::load_place_value(context, state, address, &ty)?)?;
+    let packed = packed_bits::PackedField::of_place(state, &target.place);
+    let previous = match &packed {
+        Some(field) => field.load(context, state, address)?,
+        None => memory::load_place_value(context, state, address, &ty)?,
+    };
+    let old = memory::take_basic(previous)?;
     let unsigned = matches!(ty, ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 | ScalarType::U128);
     let new = expression::emit_binary_values(state, operator, EmitValue::Basic(old), right, unsigned)?;
-    store_value(context, state, address, &ty, new)?;
+    if let Some(field) = packed {
+        field.store(context, state, address, new)?;
+    } else {
+        store_value(context, state, address, &ty, new)?;
+    }
     if previous_count == 0 { Ok(EmitValue::Unit) } else { Ok(EmitValue::Basic(old)) }
 }
 
@@ -5511,7 +5523,11 @@ fn emit_assignment<'ctx, 'module>(
                 context, builder: state.builder, runtime: &lifetime.runtime,
             }.release(destination, footprint)?;
         }
-        store_value(context, state, destination, &ty, value)?;
+        if let Some(field) = packed_bits::PackedField::of_place(state, &target.place) {
+            field.store(context, state, destination, value)?;
+        } else {
+            store_value(context, state, destination, &ty, value)?;
+        }
         changed_capture_edges |= commit_capture_assignment(context, state, destination, &ty, capture)?;
         aggregate_transfer::enroll_scalar_descriptor(state, target, expression, position, &ty, call_flag)?;
     }
@@ -5711,7 +5727,11 @@ fn emit_project_assignment<'ctx, 'module>(
                 context, builder: state.builder, runtime: &lifetime.runtime,
             }.release(destination, footprint)?;
         }
-        store_value(context, state, destination, &ty, value)?;
+        if let Some(field) = packed_bits::PackedField::of_place(state, &target.place) {
+            field.store(context, state, destination, value)?;
+        } else {
+            store_value(context, state, destination, &ty, value)?;
+        }
         changed_capture_edges |= commit_capture_assignment(context, state, destination, &ty, capture)?;
         aggregate_transfer::enroll_scalar_descriptor(state, target, expression, position, &ty, call_flag)?;
     }

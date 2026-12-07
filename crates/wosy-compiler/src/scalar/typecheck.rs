@@ -2665,6 +2665,14 @@ fn is_bitcast_scalar(ty: &ScalarType) -> bool {
         )
 }
 
+fn packed_bitcast_backing<'a>(
+    ty: &ScalarType,
+    mut structures: impl Iterator<Item = &'a ScalarStruct>,
+) -> Option<&'a ScalarType> {
+    let ScalarType::Struct(id) = ty else { return None };
+    structures.find(|entry| entry.id == *id)?.bit_backing.as_ref()
+}
+
 fn type_core_bitcast_in_module(
     expression: &ScalarExpression,
     operation: &str,
@@ -2691,7 +2699,8 @@ fn type_core_bitcast_in_module(
         return ScalarType::Error;
     }
     let destination = &type_arguments[0].ty;
-    if !is_bitcast_scalar(destination) {
+    let packed_destination = packed_bitcast_backing(destination, modules.iter().flat_map(|entry| entry.structs.iter()));
+    if !is_bitcast_scalar(destination) && packed_destination.is_none() {
         diagnostics.push(module_diagnostic(
             module,
             "B0003",
@@ -2725,6 +2734,20 @@ fn type_core_bitcast_in_module(
     );
     if is_error_type(&actual) {
         return ScalarType::Error;
+    }
+    let packed_source = packed_bitcast_backing(&actual, modules.iter().flat_map(|entry| entry.structs.iter()));
+    if packed_source.is_some() || packed_destination.is_some() {
+        if !packed_source.is_some_and(|backing| scalar_type_equal(backing, destination))
+            && !packed_destination.is_some_and(|backing| scalar_type_equal(backing, &actual))
+        {
+            diagnostics.push(module_diagnostic(module, "B0003",
+                "a packed bit cast requires the exact unsigned backing type", type_arguments[0].span));
+            return ScalarType::Error;
+        }
+        if diagnostics.len() == diagnostics_before_call {
+            inference.record_core_call_signature(expression, vec![actual], destination, span);
+        }
+        return destination.clone();
     }
     if !is_bitcast_scalar(&actual) {
         diagnostics.push(module_diagnostic(
@@ -3205,7 +3228,8 @@ fn type_core_bitcast(
         return ScalarType::Error;
     }
     let destination = &type_arguments[0].ty;
-    if !is_bitcast_scalar(destination) {
+    let packed_destination = packed_bitcast_backing(destination, program.structs.iter());
+    if !is_bitcast_scalar(destination) && packed_destination.is_none() {
         diagnostics.push(diagnostic(
             program,
             "B0003",
@@ -3237,6 +3261,20 @@ fn type_core_bitcast(
     );
     if is_error_type(&actual) {
         return ScalarType::Error;
+    }
+    let packed_source = packed_bitcast_backing(&actual, program.structs.iter());
+    if packed_source.is_some() || packed_destination.is_some() {
+        if !packed_source.is_some_and(|backing| scalar_type_equal(backing, destination))
+            && !packed_destination.is_some_and(|backing| scalar_type_equal(backing, &actual))
+        {
+            diagnostics.push(diagnostic(program, "B0003",
+                "a packed bit cast requires the exact unsigned backing type", type_arguments[0].span));
+            return ScalarType::Error;
+        }
+        if diagnostics.len() == diagnostics_before_call {
+            inference.record_core_call_signature(expression, vec![actual], destination, span);
+        }
+        return destination.clone();
     }
     if !is_bitcast_scalar(&actual) {
         diagnostics.push(diagnostic(
@@ -4397,6 +4435,10 @@ fn check_expression_type_in_module(
             ScalarType::Error
         }
         ScalarExpression::RawAddress { place, span } => {
+            if is_independently_unaddressable_packed_field(place, modules.iter().flat_map(|entry| entry.structs.iter())) {
+                diagnostics.push(module_diagnostic(module, "B0003", "a packed field has no independent address; borrow the backing value instead", *span));
+                return ScalarType::Error;
+            }
             if !unsafe_context {
                 diagnostics.push(module_diagnostic(
                     module,
@@ -6230,6 +6272,19 @@ fn member_field_in_module<'a>(
     Some(field)
 }
 
+fn is_independently_unaddressable_packed_field<'a>(
+    place: &ScalarPlace,
+    mut structures: impl Iterator<Item = &'a ScalarStruct>,
+) -> bool {
+    let ScalarPlace::Field { field: ScalarFieldReference::Resolved(field), .. } = place else {
+        return false;
+    };
+    structures.find(|candidate| candidate.id == field.structure)
+        .and_then(|candidate| candidate.fields.get(field.index))
+        .filter(|candidate| candidate.id == *field)
+        .is_some_and(|candidate| candidate.packed_bits.is_some())
+}
+
 fn is_supported_checked_address_place(place: &ScalarPlace) -> bool {
     match place {
         ScalarPlace::Name { .. } => true,
@@ -6256,6 +6311,10 @@ fn checked_address_type(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
+    if is_independently_unaddressable_packed_field(place, program.structs.iter()) {
+        diagnostics.push(diagnostic(program, "B0003", "a packed field has no independent address; borrow the backing value instead", span));
+        return ScalarType::Error;
+    }
     if !is_supported_checked_address_place(place) {
         diagnostics.push(diagnostic(
             program,
@@ -6336,6 +6395,10 @@ fn checked_address_type_in_module(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
+    if is_independently_unaddressable_packed_field(place, modules.iter().flat_map(|entry| entry.structs.iter())) {
+        diagnostics.push(module_diagnostic(module, "B0003", "a packed field has no independent address; borrow the backing value instead", span));
+        return ScalarType::Error;
+    }
     if !is_supported_checked_address_place(place) {
         diagnostics.push(module_diagnostic(
             module,
@@ -7578,7 +7641,7 @@ fn is_float_type(ty: &ScalarType) -> bool {
     matches!(ty, ScalarType::F32 | ScalarType::F64)
 }
 
-fn integer_width(ty: &ScalarType) -> Option<u32> {
+pub(super) fn integer_width(ty: &ScalarType) -> Option<u32> {
     match ty {
         ScalarType::I8 | ScalarType::U8 => Some(8),
         ScalarType::I16 | ScalarType::U16 => Some(16),
@@ -9469,6 +9532,10 @@ fn check_expression_type(
             }
         }
         ScalarExpression::RawAddress { place, span } => {
+            if is_independently_unaddressable_packed_field(place, program.structs.iter()) {
+                diagnostics.push(diagnostic(program, "B0003", "a packed field has no independent address; borrow the backing value instead", *span));
+                return ScalarType::Error;
+            }
             if !unsafe_context {
                 diagnostics.push(diagnostic(
                     program,
