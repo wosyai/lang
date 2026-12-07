@@ -269,6 +269,13 @@ affine_bound_call = f"""%%start
         }};
     }};
 %%end"""
+narrow_direct_call = ordinary_call_rhs.replace(
+    "fn(argument) { argument }",
+    f"fn(argument) {{ core.narrow(argument >= 0, {report(194,'CALL-NARROW',('callee.json','argument'))}); argument }}",
+).replace(
+    "i8 forwarded = forward(input);\n        first, second = forwarded, first;",
+    "first, second = forward(input), first;",
+)
 cases = (
     ("reached-direct-call-in-simultaneous-rhs", ordinary_call_rhs.replace(
         "i8 forwarded = forward(input);\n        first, second = forwarded, first;",
@@ -284,6 +291,11 @@ cases = (
     ).replace("second == 2", "first == 4").replace("first <= 0", "second <= 0")
         .replace(".state = first", ".state = second"),
         196, b"CALL-RHS", b"", {"branch.json": interval(1,127)}, {}),
+    ("direct-call-narrow-prunes-only-part-of-the-set", narrow_direct_call,
+        196, b"CALL-RHS", b"", {"branch.json": interval(1,127)}, {}),
+    ("reached-direct-call-narrow-prunes-whole-set",
+        narrow_direct_call.replace("%%end", "audit(-1);\n%%end"),
+        194, b"CALL-NARROW", b"", {"callee.json": b'{"type":{"kind":"i8"},"value":-1}\n'}, {}),
     ("direct-affine-call-in-simultaneous-rhs", affine_bound_call.replace(
         "i8 forwarded = advance(input);\n        first, second = forwarded, input;",
         "first, second = advance(input), input;"),
@@ -360,7 +372,7 @@ with tempfile.TemporaryDirectory(prefix="dev3-projected-narrow-") as path:
                     output=root/".wosy/outputs/check"
                     observed={p.name:p.read_bytes() for p in output.glob("*.json")}
                     print(target,name,scope,quota,run.returncode,run.stderr,observed,flush=True)
-                    if scope == ("--main-flow-only",) and name != "reached-direct-call-in-simultaneous-rhs":
+                    if scope == ("--main-flow-only",) and not name.startswith("reached-direct-call-"):
                         assert (run.returncode,run.stdout,run.stderr,observed) == (0,b"",b"",{}),run
                     else:
                         expected = stderr + (later if quota else b"")
