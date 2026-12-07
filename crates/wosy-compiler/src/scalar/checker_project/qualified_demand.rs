@@ -280,6 +280,55 @@ fn checked_edge(
     Ok(())
 }
 
+/// Capture and qualify the exact return of one closed imported activation.
+/// Keeping this separate from contract scheduling lets multiple client paths
+/// rely on the same checked evaluator rather than duplicating its semantics.
+fn capture_imported_rectangle<'a>(
+    provider: PreparedCallable, body: &'a FunctionCallSites, source: &'a SourceIdentity,
+    result: &ScalarType, supplied: &[Rc<IntegerSet>], repeated: bool,
+    runtime: SymbolicProofRuntime<'a>, work: &mut usize,
+) -> Result<ActualCallResult, ProjectCheck> {
+    use super::super::checker_flow::{covers_all_named_pair_inputs, covers_all_partitioned_call_inputs};
+    let (cursor,pair) = match supplied {
+        [first, ..] if repeated => {
+            let mut cursor=ExactCallCursor::projected_coincident(body,Rc::clone(first),result)
+                .ok_or(ProjectCheck::Unsupported)?;
+            cursor.observe_named_affine_partitions(true).ok_or(ProjectCheck::Unsupported)?;
+            (cursor,None)
+        }
+        [domain] => {
+            let mut cursor=ExactCallCursor::projected(body,Rc::clone(domain),result)
+                .ok_or(ProjectCheck::Unsupported)?;
+            cursor.observe_named_affine_partitions(true).ok_or(ProjectCheck::Unsupported)?;
+            (cursor,None)
+        }
+        [first,second] => {
+            let domain=[first.as_ref().clone(),second.as_ref().clone()];
+            let cursor=ExactCallCursor::named_pair_root(body,result,domain.clone(),None)
+                .ok_or(ProjectCheck::Unsupported)?;
+            (cursor,Some(domain))
+        }
+        [_,_,_,..] => (ExactCallCursor::independent_product(body,supplied,result)
+            .ok_or(ProjectCheck::Unsupported)?,None),
+        [] => return Err(ProjectCheck::Unsupported),
+    };
+    let mut isolated=OrderedFailures::default();
+    let (actual,active,dependencies)=run_named_partition_cursor::<true>(
+        provider,body,source,cursor,&mut isolated,runtime,true,pair.is_some(),false,
+    )?;
+    let complete=if let ActualCallResult::Product(receipt)=&actual {
+        receipt.covers(supplied,work)
+    } else if let Some(pair)=pair {
+        covers_all_named_pair_inputs(&actual,&pair,work)
+    } else {
+        covers_all_partitioned_call_inputs(&actual,&supplied[0],work)
+    };
+    if active || !dependencies.is_empty() || !isolated.records.is_empty() || complete != Some(true) {
+        return Err(ProjectCheck::Unsupported);
+    }
+    Ok(actual)
+}
+
 impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
     fn qualify_edge(
         &self, caller_target: PreparedCallable, caller: &ScalarModule, body: &FunctionCallSites, origin: RankedScalarOrigin<'_>,
@@ -456,7 +505,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
         source: &SourceIdentity, effects: &OrderedFailures, runtime: SymbolicProofRuntime<'_>,
     ) -> Result<Option<bool>, ProjectCheck> {
         use super::super::checker_flow::{
-            covers_all_named_pair_inputs, covers_all_partitioned_call_inputs, exact_unary_result_image,
+            exact_unary_result_image,
             verify_coincident_call_return, verify_named_pair_return, verify_partitioned_call_return, ImportedVerifiedReturn, IntegerAffineTransform, PartitionedProofGoal,
         };
         use super::super::reference::{CheckerIntegerCallArgument, PlainNameIdentity};
@@ -598,41 +647,9 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                     supplied.push(domain);
                 }
                 shared_source |= correlated_arguments;
-                let (cursor, pair) = match supplied.as_slice() {
-                    [first, ..] if repeated => {
-                        let mut cursor = ExactCallCursor::projected_coincident(provider_body, Rc::clone(first), &result.ty)
-                            .ok_or(ProjectCheck::Unsupported)?;
-                        cursor.observe_named_affine_partitions(true).ok_or(ProjectCheck::Unsupported)?;
-                        (cursor, None)
-                    }
-                    [domain] => {
-                        let mut cursor = ExactCallCursor::projected(provider_body, Rc::clone(domain), &result.ty)
-                            .ok_or(ProjectCheck::Unsupported)?;
-                        cursor.observe_named_affine_partitions(true).ok_or(ProjectCheck::Unsupported)?;
-                        (cursor, None)
-                    }
-                    [first, second] => {
-                        let pair = [first.as_ref().clone(), second.as_ref().clone()];
-                        let cursor = ExactCallCursor::named_pair_root(provider_body, &result.ty, pair.clone(), None)
-                            .ok_or(ProjectCheck::Unsupported)?;
-                        (cursor, Some(pair))
-                    }
-                    [_, _, _, ..] => (ExactCallCursor::independent_product(provider_body,&supplied,&result.ty).ok_or(ProjectCheck::Unsupported)?,None),
-                    [] => return Err(ProjectCheck::Unsupported),
-                };
-                let mut isolated = OrderedFailures::default();
-                let (actual, active, dependencies) = run_named_partition_cursor::<true>(
-                    provider, provider_body, &owner.source, cursor, &mut isolated, runtime, true, pair.is_some(), false,
+                let actual = capture_imported_rectangle(
+                    provider, provider_body, &owner.source, &result.ty, &supplied, repeated, runtime, &mut self.qualified.work,
                 )?;
-                let complete = if let ActualCallResult::Product(receipt) = &actual {
-                    receipt.covers(&supplied,&mut self.qualified.work)
-                } else if let Some(pair) = &pair {
-                    covers_all_named_pair_inputs(&actual, pair, &mut self.qualified.work)
-                } else {
-                    covers_all_partitioned_call_inputs(&actual, &supplied[0], &mut self.qualified.work)
-                };
-                if active || !dependencies.is_empty() || !isolated.records.is_empty() || complete != Some(true)
-                { return Err(ProjectCheck::Unsupported); }
 
                 for claim in std::iter::once(provider_first).chain(provider_rest) {
                     let mut domain = claim.guard.integer_rectangle(provider_body, &mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
