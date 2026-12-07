@@ -24,6 +24,7 @@ enum Expected {
     LiveIndexedProjectionConflict,
     LiveSiblingIndexConflict,
     LiveAcrossIndependentJoinedFamilies,
+    LiveAcrossSecondJoinedFamily,
     LiveSelectedIndexConflict,
     LiveDescendantConflict,
     LiveFamilyConflict,
@@ -76,10 +77,15 @@ fn check_case(text: &str, expected: Expected, witness_dir: Option<&str>) {
                             && diagnostic.labels.first().is_some_and(|label| label.span.range.start == start)
                     }), "{target}/{route}: {diagnostics:?}");
                 }
-                Expected::LiveAcrossIndependentJoinedFamilies => {
-                    let mutation = text.find("first_left = 17;").unwrap() as u32;
-                    let current = text.find("&(*first)").unwrap() as u32;
-                    let predecessor = text.find("&!first_left").unwrap() as u32;
+                Expected::LiveAcrossIndependentJoinedFamilies | Expected::LiveAcrossSecondJoinedFamily => {
+                    let (write, borrow, source) = if matches!(expected, Expected::LiveAcrossIndependentJoinedFamilies) {
+                        ("first_left = 17;", "&(*first)", "&!first_left")
+                    } else {
+                        ("second_left = 19;", "&(*second)", "&!second_left")
+                    };
+                    let mutation = text.find(write).unwrap() as u32;
+                    let current = text.find(borrow).unwrap() as u32;
+                    let predecessor = text.find(source).unwrap() as u32;
                     assert!(diagnostics.iter().any(|d| d.code == "B0003"
                         && d.labels.first().is_some_and(|label| label.span.range.start == mutation)
                         && d.labels.iter().skip(1).any(|label|
@@ -1470,4 +1476,41 @@ if (selected(2, true) != 137 || selected(2, false) != 119) { core.system_panic()
     );
     assert_ne!(program, live);
     check(&live, Expected::Declined);
+}
+
+
+#[test]
+fn checked_scalar_call_observes_each_independent_joined_family() {
+    let program = r#"%%start
+i32(*i32,*i32) combine = fn(lhs, rhs) { *lhs + 10 * *rhs };
+i32(bool) inspect = fn(choose) {
+    i32 first_left = 7;
+    i32 first_right = 9;
+    i32 second_left = 11;
+    i32 second_right = 13;
+    *!i32 first = null;
+    *!i32 second = null;
+    if (choose) { first = &!first_left; } else { first = &!first_right; };
+    if (choose) { second = &!second_right; } else { second = &!second_left; };
+    *i32 child = &(*first);
+    *i32 distinct = &(*second);
+    i32 seen = combine(child, distinct);
+    first_left = 17;
+    second_left = 19;
+    seen
+};
+if (inspect(true) != 137 || inspect(false) != 119) { core.system_panic(); };
+%%end"#;
+    check_case(program, Expected::Valid, Some("WOSY_JOINED_PAIRED_READER_IR_DIR"));
+    for (write, expected) in [
+        ("first_left = 17;", Expected::LiveAcrossIndependentJoinedFamilies),
+        ("second_left = 19;", Expected::LiveAcrossSecondJoinedFamily),
+    ] {
+        let overlap = program.replace(&format!("    {write}\n"), "").replace(
+            "    i32 seen = combine(child, distinct);",
+            &format!("    {write}\n    i32 seen = combine(child, distinct);"),
+        );
+        assert_ne!(program, overlap);
+        check(&overlap, expected);
+    }
 }
