@@ -8940,9 +8940,15 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         {
             return Err(ProjectCheck::Unsupported);
         }
+        #[cfg(feature = "internal-checker")]
+        let ordinary_result_pair = ACTUAL_STARTUP && pair_receivers.is_some()
+            && named_literal.is_none() && self.permits_authored_startup_scalars()
+            && pure_result_pair_proof(body) && body.structure.module_storage_uses.is_empty()
+            && body.callable_escapes.is_empty() && body.contextual_formal().is_none()
+            && collection.is_some_and(|(caller, _)| caller == &owner.source);
         if let Some(receivers) = pair_receivers {
             #[cfg(feature = "internal-checker")]
-            if ACTUAL_STARTUP && named_literal.is_some_and(|watch| watch.result_pair)
+            if ACTUAL_STARTUP && (ordinary_result_pair || named_literal.is_some_and(|watch| watch.result_pair))
                 && matches!((receivers, signature.outputs.outputs.as_slice(), body.boundary.results.as_slice()),
                     ([first, second], [output0, output1], [result0, result1])
                         if first.ty == output0.ty && second.ty == output1.ty
@@ -9056,6 +9062,33 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             }
             _ => return Err(ProjectCheck::Unsupported),
         };
+        #[cfg(feature = "internal-checker")]
+        if ordinary_result_pair {
+            // The tuple belongs to one exact typed activation. Run the same
+            // paired return walker used by a named proof, with no claimed
+            // obligations for this declaration, and publish both slots together.
+            let mut work = 0;
+            let (_, pair) = super::checker_flow::collect_result_pair_proofs(body,
+                super::checker_flow::ResultPairEntry::Exact(exact), &mut [], &mut work)
+                .ok_or(ProjectCheck::Unsupported)?;
+            let pair = pair.ok_or(ProjectCheck::Unsupported)?;
+            if let Some(ordered) = collection {
+                let mut effects = ordered.failures.borrow_mut();
+                if let Some(trace) = &mut effects.startup_search {
+                    let trace = trace.get_mut();
+                    trace.charge_proof_frame(body).ok_or(ProjectCheck::Unsupported)?;
+                    let caller = ordered.startup_site_source.ok_or(ProjectCheck::Unsupported)?;
+                    let authored = ordered.startup_site.filter(|site| site.occurrence == call
+                        && std::ptr::eq(&site.topology.structure, structure)).ok_or(ProjectCheck::Unsupported)?;
+                    let span = authored.topology.occurrences.get(call.0).ok_or(ProjectCheck::Unsupported)?.span;
+                    let site = wosy_syntax::SourceSpan::new(caller.clone(), span);
+                    trace.append(failure_search::PathStep::Call(site.clone())).ok_or(ProjectCheck::Unsupported)?;
+                    trace.append(failure_search::PathStep::Return(site)).ok_or(ProjectCheck::Unsupported)?;
+                }
+            }
+            self.note_reached(target);
+            return Ok(ActualCallResult::ResultPair(pair));
+        }
         if self.legacy_native_depth >= MAX_ACTUAL_CALL_DEPTH {
             return Err(ProjectCheck::Unsupported);
         }
