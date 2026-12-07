@@ -3865,6 +3865,11 @@ with tempfile.TemporaryDirectory(prefix="affine-calls-") as path:
                     assert full_state.read_bytes() == authored_files[name]["state.json"]
                     full_state.unlink()
                     expected_stderr = b"BOOL-CALLEE"
+                elif name in ("exact-startup-nullary-int-return", "exact-startup-nullary-int-local"):
+                    full = subprocess.run([cli,"check",scope,"--all-errors"], cwd=root,
+                                          capture_output=True, timeout=20)
+                    assert (full.returncode, full.stdout, full.stderr) == (code,b"",expected_stderr), full
+                    expected_stderr = b"NULLARY-CALLEE"
                 res=subprocess.run([cli,"check",scope],cwd=root,capture_output=True,timeout=20)
                 print(target,scope,name,res.returncode,res.stdout,res.stderr,flush=True)
                 assert res.returncode==code,res

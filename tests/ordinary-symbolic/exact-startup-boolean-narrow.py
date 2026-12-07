@@ -101,3 +101,28 @@ with tempfile.TemporaryDirectory(prefix="dev3-bool-narrow-") as work:
         for folder in generated.parents:
          if folder == r: break
          folder.rmdir()
+
+# Retaining callable frames for a reached initializer cannot turn a genuinely
+# dormant application declaration into a proved one.
+dormant = f"""%%start
+ bool(bool) leaf = fn(flag) {{ core.require(flag, {report(211,'DORMANT-OBLIGATION')}); flag }};
+ bool(bool) forward = fn(flag) {{ bool selected = leaf(flag); selected }};
+ %%end"""
+with tempfile.TemporaryDirectory(prefix="dev3-dormant-chain-") as work:
+    root = Path(work)
+    (root / "src").mkdir()
+    (root / "src" / "main.w").write_text(dormant)
+    for target in ("native", "wasm-wasip1"):
+        (root / "wosy.toml").write_text(manifest.format(output=target))
+        for scope in ("--main-flow-only", "--declared-package"):
+            for quota in ((), ("--all-errors",)):
+                actual = subprocess.run([cli, "check", scope, *quota], cwd=root,
+                                        capture_output=True, timeout=15)
+                expected = (0, b"") if scope == "--main-flow-only" else (
+                    211, b"DORMANT-OBLIGATION" * (2 if quota else 1),
+                )
+                print(target, "dormant", scope, quota, actual.returncode, flush=True)
+                assert (actual.returncode, actual.stderr) == expected and not actual.stdout, actual
+                assert {str(path.relative_to(root)) for path in root.rglob("*")} == {
+                    "src", "src/main.w", "wosy.toml",
+                }
