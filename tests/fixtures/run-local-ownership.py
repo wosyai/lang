@@ -820,6 +820,26 @@ if __name__ == "__main__":
     """, (19, 19), """
         u8(*Cell) observe_cell = fn(item) { (*item).value };
     """))
+    guarded_observer = "u8(*Cell) observe_cell = fn(item) { (*item).value };"
+    cases.extend([
+        ("ordinary observing call leaves another whole shared loan live", """
+            Cell available =? { .value = 7; };
+            if (&available == null) { 0 } else {
+                *Cell still_live = &available;
+                u8 observed = observe_cell(&available);
+                core.free(&available);
+                observed + (*still_live).value
+            }
+        """, None, guarded_observer),
+        ("direct observing call cannot use a moved guarded original", """
+            Cell available =? { .value = 7; };
+            if (&available == null) { 0 } else {
+                Cell moved = available;
+                u8 before = moved.value;
+                before + observe_cell(&available)
+            }
+        """, None, guarded_observer),
+    ])
     results = [check(cli, target, *case) for target in ("host", "wasi") for case in cases]
     retirement = (PROJECT.parents[1] / "conditional-owner-retirement.w").read_text()
     results.extend(check_source(cli, target, "shared owner retires exactly once in the selected arm", retirement)
