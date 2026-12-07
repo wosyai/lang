@@ -1657,7 +1657,7 @@ fn type_core_memory_in_module(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
     let diagnostics_before_call = diagnostics.len();
-    if matches!(operation, "alloc" | "free" | "invalidate" | "rebind") && !unsafe_context {
+    if matches!(operation, "alloc" | "invalidate" | "rebind") && !unsafe_context {
         diagnostics.push(module_diagnostic(
             module,
             "B0012",
@@ -1724,6 +1724,16 @@ fn type_core_memory_in_module(
                 overloads,
                 inference,
             );
+            // Only the raw overload requires the caller's unsafe promise.
+            // The checked overload still generates its normal ownership event.
+            if !unsafe_context && matches!(actual, ScalarType::RawPointer(_)) {
+                diagnostics.push(module_diagnostic(
+                    module,
+                    "B0012",
+                    "core.free requires an unsafe block",
+                    span,
+                ));
+            }
             if !matches!(
                 actual,
                 ScalarType::RawPointer(_) | ScalarType::CheckedReference { .. }
@@ -1890,7 +1900,7 @@ fn type_core_memory(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
     let diagnostics_before_call = diagnostics.len();
-    if matches!(operation, "alloc" | "free" | "invalidate" | "rebind") && !unsafe_context {
+    if matches!(operation, "alloc" | "invalidate" | "rebind") && !unsafe_context {
         diagnostics.push(diagnostic(
             program,
             "B0012",
@@ -1955,6 +1965,16 @@ fn type_core_memory(
                 overloads,
                 inference,
             );
+            // Only the raw overload requires the caller's unsafe promise.
+            // The checked overload still generates its normal ownership event.
+            if !unsafe_context && matches!(actual, ScalarType::RawPointer(_)) {
+                diagnostics.push(diagnostic(
+                    program,
+                    "B0012",
+                    "core.free requires an unsafe block",
+                    span,
+                ));
+            }
             if !matches!(
                 actual,
                 ScalarType::RawPointer(_) | ScalarType::CheckedReference { .. }

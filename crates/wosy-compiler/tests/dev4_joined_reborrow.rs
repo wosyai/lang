@@ -2337,3 +2337,26 @@ if (inspect(true) != 7 || inspect(false) != 10) { core.system_panic(); };
     assert_ne!(live, valid);
     check(&live, Expected::LiveConflict);
 }
+
+#[test]
+fn explicit_checked_release_does_not_require_a_raw_memory_context() {
+    let valid = r#"%%start
+u8(u64, bool) observe = fn(count, choose) {
+    u8[count] first;
+    u8[count] second;
+    first[0] = 7;
+    second[0] = 9;
+    *!u8 selected = null;
+    if (choose) { selected = &!first[0]; } else { selected = &!second[0]; };
+    u8 observed = *selected;
+    core.free(selected);
+    observed
+};
+if (observe(2, true) != 7 || observe(2, false) != 9) { core.system_panic(); };
+%%end"#;
+    check_case(valid, Expected::Valid, Some("WOSY_SAFE_CHECKED_RELEASE_IR_DIR"));
+    let invalid = valid.replace("    u8 observed = *selected;\n    core.free(selected);",
+        "    core.free(selected);\n    u8 observed = *selected;");
+    assert_ne!(invalid, valid);
+    check(&invalid, Expected::Declined);
+}

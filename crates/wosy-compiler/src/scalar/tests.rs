@@ -3278,12 +3278,16 @@ fn joined_checked_release_preserves_correlated_untouched_alias() {
 }
 
 #[test]
-fn checked_core_free_validates_unsafe_arity_types_and_owner_reuse_in_both_validators() {
+fn core_free_distinguishes_raw_safety_arity_types_and_checked_owner_reuse() {
+    let checked = "%%start\nunit(u64) release = fn(count) { u8[count] bytes; core.free(&bytes); };\n%%end";
+    let (single, project) = both_reference_functions(checked);
+    assert!(single.diagnostics.is_empty(), "{:?}", single.diagnostics);
+    assert!(project.diagnostics.is_empty(), "{:?}", project.diagnostics);
     for (text, code, marker) in [
             (
-                "%%start\nunit(u64) release = fn(count) { u8[count] bytes; core.free(&bytes); };\n%%end",
+                "%%start\nunit(*?u8) release = fn(storage) { core.free(storage); };\n%%end",
                 "B0012",
-                "core.free(&bytes)",
+                "core.free(storage)",
             ),
             (
                 "%%start\nunit(u64) release = fn(count) { u8[count] bytes; unsafe { core.free(); }; };\n%%end",
