@@ -6239,6 +6239,7 @@ pub(super) struct CheckerIntegerCallOrigin {
 #[cfg(feature = "internal-checker")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct CheckerIntegerCallGroup {
+    pub(super) assignment: bool,
     pub(super) bindings: Vec<(ReferenceBindingId, ScalarType)>,
     pub(super) call: OccurrenceOrdinal,
     pub(super) arguments: CheckerIntegerCallArguments,
@@ -11141,7 +11142,7 @@ impl StructuralWalker<'_, '_> {
                             (lexical.reference_id(resolver.source, resolver.function_span), receiver.ty.clone())
                         }).collect();
                         self.structure.checker_integer_call_groups.insert((position.block, position.item),
-                            CheckerIntegerCallGroup { call: outputs.primary, bindings, arguments });
+                            CheckerIntegerCallGroup { assignment: false, call: outputs.primary, bindings, arguments });
                     }
                 }
             }
@@ -11725,7 +11726,7 @@ impl StructuralWalker<'_, '_> {
                         expression,
                     });
                 }
-                let projections = assignment
+                let projections: Vec<AssignmentProjection> = assignment
                     .rhs()
                     .projected_outputs()
                     .map(|output| AssignmentProjection {
@@ -11801,6 +11802,37 @@ impl StructuralWalker<'_, '_> {
                                 let _ = binding;
                             }
                         }
+                    }
+                }
+                #[cfg(feature = "internal-checker")]
+                if self.occurrence_typing.checker_directives_enabled() {
+                    let grouped = (|| {
+                        let WalkMode::Callable(callable) = &self.mode else { return None; };
+                        let [ScalarExpression::Call { arguments, .. }] = assignment.values.as_slice()
+                            else { return None; };
+                        let [evaluation] = evaluations.as_slice() else { return None; };
+                        let call = evaluation.expression;
+                        let signature = self.checked_call_signatures.get(&call)?;
+                        if !self.structure.checker_direct_targets.contains_key(&call)
+                            || slots.len() <= 1 || signature.outputs.outputs.len() != slots.len()
+                            || !projections.iter().enumerate().all(|(i, slot): (_, &AssignmentProjection)|
+                                slot.output == i + 1 && slot.producer == *evaluation)
+                        { return None; }
+                        let resolver = callable.target_resolver;
+                        let bindings = assignment.targets.iter().zip(&slots)
+                            .zip(&signature.outputs.outputs).map(|((target, slot), output)| {
+                                let AssignmentReplacement::Resolved(ty) = &slot.replacement else { return None; };
+                                let ScalarPlace::Name { name, .. } = &target.place else { return None; };
+                                if &output.ty != ty || !(is_integer_type(ty) || *ty == ScalarType::Bool) {
+                                    return None;
+                                }
+                                Some((names.get(name)?.reference_id(resolver.source, resolver.function_span), ty.clone()))
+                            }).collect::<Option<Vec<_>>>()?;
+                        let arguments = self.checker_integer_call_argument_sites(arguments,call,signature)?;
+                        Some(CheckerIntegerCallGroup { assignment: true, call, bindings, arguments })
+                    })();
+                    if let Some(group) = grouped {
+                        self.structure.checker_integer_call_groups.insert((ordinal, item_index), group);
                     }
                 }
                 if let DirectDestinationFacts::Prepared(rows) = &mut self.direct_destinations {

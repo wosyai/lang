@@ -11484,6 +11484,20 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
             }
             BlockItemKind::Assignment { group } => {
                 #[cfg(feature = "internal-checker")]
+                if let Some(group) = structure.checker_integer_call_groups.get(&(group.block, group.item))
+                    .filter(|group| group.assignment)
+                {
+                    let (first, ty) = group.bindings.first()?;
+                    if !roots.park_history_call(group.call)
+                        && !(SUSPEND_CALL && suspend_integer && roots.allow_ordinary_integer_locals)
+                    { return None; }
+                    *cursor = IntegerBlockCursor { block, next, depth, path, branches, terminal,
+                        guard, assignment_call: None };
+                    return Some(IntegerControl::PendingCall(ExactCallEffect::Scalar {
+                        call: group.call, binding: Some(first), ty,
+                    }));
+                }
+                #[cfg(feature = "internal-checker")]
                 if roots.callable_history.is_some() {
                     if let Some((binding, at)) = observed_local_float_write(calls, group) {
                         for row in &mut path.0 {

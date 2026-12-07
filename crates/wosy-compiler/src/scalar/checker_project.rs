@@ -17825,8 +17825,17 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
         && body.structure.checker_ordinary_directive_calls.is_empty()
         && body.arms.is_empty() && body.allocation_length_calls.is_empty()
         && body.structure.blocks.iter().all(|block| !block.unsafe_context);
+    let grouped_writes = !body.assignments.is_empty()
+        && body.assignments.keys().all(|key| body.structure.checker_integer_call_groups
+            .get(key).is_some_and(|group| group.assignment))
+        && !body.structure.has_ordinary_contextual_places()
+        && !body.structure.checker_has_bool_contextual_declaration
+        && body.structure.checker_selected_snapshots.is_empty()
+        && body.structure.checker_ordinary_directive_calls.is_empty()
+        && body.arms.is_empty() && body.allocation_length_calls.is_empty()
+        && body.structure.blocks.iter().all(|block| !block.unsafe_context);
     body.checker_returns_unit() && forwarded_float_history_frame(body)
-        && (body.checker_named_route_frame() || scoped_context || symbolic_writes || (actual
+        && (body.checker_named_route_frame() || scoped_context || symbolic_writes || grouped_writes || (actual
             && (closed_startup_lexical_literal_writes(body) || closed_startup_contextual_locals(body)
                 || (body.checker_closed_calling_frame()
                 && !body.structure.checker_ordinary_directive_calls.is_empty()))))

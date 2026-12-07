@@ -459,8 +459,18 @@ pub(super) fn resume_plain_result_group<'a>(
     enum Atom { Literal(BigInt), Axis(usize) }
     let result = super::super::checker_project::plain_integer_result_group(callee)?;
     if callee.boundary.results.len() != group.bindings.len() || group.arguments.as_slice().len() != signature.parameters.len()
-        || group.bindings.iter().any(|(binding, _)| roots.lookup(binding).is_some())
     { return None; }
+    let destinations = if group.assignment {
+        let mut used = std::collections::HashSet::new();
+        let axes = group.bindings.iter().map(|(binding, ty)| {
+            let (axis, actual) = roots.lookup(binding)?;
+            (axis >= roots.parameters && actual == ty && used.insert(axis)).then_some(axis)
+        }).collect::<Option<Vec<_>>>()?;
+        Some(axes)
+    } else {
+        if group.bindings.iter().any(|(binding, _)| roots.lookup(binding).is_some()) { return None; }
+        None
+    };
     let arguments = group.arguments.as_slice().iter().zip(&signature.parameters)
         .map(|((site, origin), ty)| {
             if caller.structure.checked_types.expressions.get(site)? != ty { return None; }
@@ -534,7 +544,7 @@ pub(super) fn resume_plain_result_group<'a>(
             } else {
                 charge_call_work(roots.ordinary_local_work.get_or_insert(0), cost)?;
             }
-            for output in &outputs {
+            for output in outputs.iter().filter(|_| destinations.is_none()) {
                 match output {
                     Atom::Axis(axis) => row.append_alias(*axis, Rc::clone(row.get(*axis)?)),
                     Atom::Literal(value) => row.cells.push(Rc::new(IntegerSet::singleton(value))),
@@ -544,9 +554,21 @@ pub(super) fn resume_plain_result_group<'a>(
                 trace.append(row, returned.clone());
             }
         }
+        if let Some(destinations) = &destinations {
+            let mut changes = vec![None; roots.axes.len()];
+            for (&axis, output) in destinations.iter().zip(&outputs) {
+                changes[axis] = Some(match output {
+                    Atom::Axis(old) => ParallelScalarSource::Copy(*old),
+                    Atom::Literal(value) => ParallelScalarSource::Literal(Rc::new(IntegerSet::singleton(value))),
+                });
+            }
+            rows = rows.parallel_overwrite(&changes, roots.ordinary_local_work.get_or_insert(0))?;
+        }
         cursor.path.0.append(&mut rows.0);
     }
-    for (binding, ty) in &group.bindings { roots.add(binding, ty); }
+    if destinations.is_none() {
+        for (binding, ty) in &group.bindings { roots.add(binding, ty); }
+    }
     roots.ordinary_comparison_work.get_or_insert(0);
     Some(selected)
 }

@@ -1,4 +1,5 @@
 """Expose joint output aliases of a direct typed call in a symbolic lexical scope."""
+from itertools import product
 from pathlib import Path
 import subprocess
 import sys
@@ -58,8 +59,19 @@ unit(i8) audit = fn(input) {{
     core.require({tested}, {report(195, "GROUP", witness)});
 }};
 %%end"""
-            for reached in (None, 3, 0):
-                checked_source = source if reached is None else source.replace("%%end", f"audit({reached});\n%%end")
+            sources = [source]
+            if receivers == "i8 first, i8 second":
+                # The first write would change `first` before the second
+                # returned slot if the call read a mutable destination after
+                # publishing its outputs. It must see the entire old frame.
+                via_assignment = source.replace(f"{receivers} = {call};", f"""
+    i8 first = input;
+    i8 second = 0;
+    first, second = {call.replace('input', 'first')};
+""")
+                sources.append(via_assignment)
+            for flow, reached in product(sources, (None, 3, 0)):
+                checked_source = flow if reached is None else flow.replace("%%end", f"audit({reached});\n%%end")
                 (root / "src/main.w").write_text(checked_source, encoding="utf-8")
                 for scope in ((), ("--declared-package",), ("--main-flow-only",)):
                     for quota in ((), ("--max-errors", "2"), ("--all-errors",)):
