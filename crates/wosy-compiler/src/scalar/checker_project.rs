@@ -17713,14 +17713,17 @@ fn closed_local_startup_scalar_edge(
     // Both callers have authenticated the exact same-source activation.
     // Continue only when the cursor independently confines the writes to
     // typed frame-local bindings, not to formals or shared places.
-    let local_write_leaf = || exact_local_writes && closed_startup_integer_local_write_frame(child);
+    let local_integer_continuation = || exact_local_writes
+        && closed_startup_integer_chain_frame(parent, source)
+        && closed_startup_integer_local_write_frame(child);
     if let ExactCallEffect::TailInteger { ty, .. } = effect {
-        // The exact cursor has already read the typed argument tuple and
-        // selected this original same-source return edge. An ordinary pure
-        // child may take a Bool atom alongside integer parameters.
+        // A direct tail result and a bound result use the same original
+        // typed child frame. Neither form can skip the child's lexical writes
+        // or authored requirements.
         return is_integer_type(ty)
             && ((pure_integer_parent() && pure_leaf())
-                || (closed_startup_integer_chain_frame(parent, source) && closed_startup_scalar_history(child)));
+                || (closed_startup_integer_chain_frame(parent, source) && closed_startup_scalar_history(child))
+                || local_integer_continuation());
     }
     let ExactCallEffect::Scalar { binding, ty, .. } = effect else { return false; };
     let reached_unit = plain_unit && closed_actual_unit_with_scalar_history_frame(parent);
@@ -17728,7 +17731,7 @@ fn closed_local_startup_scalar_edge(
         binding.is_some()
             && ((reached_unit && closed_startup_scalar_history(child))
                 || (pure_integer_parent() && pure_leaf())
-                || (closed_startup_integer_chain_frame(parent, source) && local_write_leaf())
+                || local_integer_continuation()
                 || ((reached_unit || pure_integer_parent()) && closed_pure_integer_chain_frame(child, source)))
     } else {
         *ty == ScalarType::Bool && (reached_unit || closed_startup_bool_chain_frame(parent, source))

@@ -69,6 +69,7 @@ nested = f"""%%start
     i8 saved = forward(7);
     core.require(saved != 7, {report(189,"AFTER-WRITE")});
 %%end"""
+tail_forward = nested.replace("i8 received = revise(entry);\n        received", "revise(entry)")
 nested_files = {
     "previous.json": b'{"type":{"kind":"i8"},"value":2}\n',
     "current.json": b'{"type":{"kind":"i8"},"value":7}\n',
@@ -79,6 +80,8 @@ cases = (
         (196, b"PRIOR", {}), (196, b"PRIORUNCHANGED-OLDRETURNED-SELECTED",
             {"state.json":b'{"type":{"kind":"i8"},"value":2}\n'})),
     ("reached-unsupported-effect", invalid, (2,None,{}), (2,None,{})),
+    ("tail-local-write", tail_forward,
+        (188, b"REVISED", nested_files), (188, b"REVISEDAFTER-WRITE", nested_files)),
     ("nested-local-write", nested,
         (188, b"REVISED", nested_files), (188, b"REVISEDAFTER-WRITE", nested_files)),
     ("boolean-chooses-return", boolean, (199,b"RETURNED-ELSE",{}), (199,b"RETURNED-ELSE",{})),
