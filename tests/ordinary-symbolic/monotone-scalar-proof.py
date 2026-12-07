@@ -72,9 +72,10 @@ for layout in ("native", "wasm-wasip1"):
                 else:
                     source(app, provider("local_range", 100 if mismatch == "local" else 101))
                 pair = []
+                scope = "--dependencies" if dependencies else "--declared-package"
                 for quota in ((), ("--all-errors",)):
                     result = subprocess.run(
-                        [cli, "check", "--declared-package", *quota], cwd=root,
+                        [cli, "check", scope, *quota], cwd=root,
                         capture_output=True, timeout=15,
                     )
                     record = (result.returncode, result.stdout, result.stderr)
@@ -88,5 +89,14 @@ for layout in ("native", "wasm-wasip1"):
                         assert b"symbolic call entry: a = 100" in result.stderr, record
                     assert not list(root.rglob(".wosy/artifacts")), "Check must not build"
                     checks += 1
+                    if dependencies and mismatch == "provider":
+                        # A separate dependency theorem is not enrolled in
+                        # the current-package scope; the caller still checks.
+                        local = subprocess.run(
+                            [cli, "check", "--declared-package", *quota],
+                            cwd=root, capture_output=True, timeout=15,
+                        )
+                        assert (local.returncode, local.stdout, local.stderr) == (0,b"",b""), local
+                        checks += 1
                 assert pair[0] == pair[1], (layout, boundary, mismatch, pair)
 print(f"PASS {checks} positive scalar contracts and precise mismatch diagnostics")
