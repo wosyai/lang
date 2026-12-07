@@ -290,3 +290,44 @@ unit(i8,i8) audit = fn(left,right) {{
             for p in out.glob("*.json"): p.unlink()
             count+=1
 print(f"{count} exact grouped obligation checks preserve multiple original coordinates")
+
+# Check branch-local obligations before the grouped return, not at all sites
+# with the same argument names. A Negative condition skips the narrowed arm.
+with tempfile.TemporaryDirectory(prefix="dev3-grouped-branch-obligations-") as directory:
+    root=Path(directory)
+    (root/"src").mkdir()
+    out=root/".wosy/outputs/check"
+    count=0
+    for target,reached in product(("native","wasm-wasip1"), (None,-2,1,2)):
+        (root/"wosy.toml").write_text(manifest.format(output=target),encoding="utf-8")
+        reached_source="" if reached is None else f"audit({reached});"
+        (root/"src/main.w").write_text(f"""%%start
+(i8,i8)(i8) pair = fn(a) {{
+    if (a > 0) {{
+        core.narrow(a > 1, {report(190,"ARM-PRUNED")});
+    }};
+    a, a
+}};
+unit(i8) audit = fn(input) {{
+    i8 first,i8 second = pair(input);
+    core.require(first == second, {report(194,"MIXED-ARMS")});
+    core.require(first <= 0, {report(195,"RETURNED","first")});
+}};
+{reached_source}
+%%end""",encoding="utf-8")
+        for scope,quota in product(((),("--main-flow-only",),("--declared-package",)),
+                                   ((),("--max-errors","2"),("--all-errors",))):
+            proc=subprocess.run([cli,"check",*scope,*quota],cwd=root,capture_output=True,timeout=20)
+            files={p.name:p.read_bytes() for p in out.glob("*.json")}
+            if reached==-2 or (reached is None and scope==("--main-flow-only",)):
+                expected=(0,b"",b"",{})
+            elif reached==1:
+                expected=(190,b"",b"ARM-PRUNED",{})
+            else:
+                sample=(b'{"type":{"kind":"i8"},"value":{"kind":"range","minimum":2,"maximum":127}}\n'
+                        if reached is None else b'{"type":{"kind":"i8"},"value":2}\n')
+                expected=(195,b"",b"RETURNED",{"sample.json":sample})
+            assert (proc.returncode,proc.stdout,proc.stderr,files)==expected,(target,reached,scope,quota,proc,files)
+            for p in out.glob("*.json"): p.unlink()
+            count+=1
+print(f"{count} exact grouped branch obligation checks passed")

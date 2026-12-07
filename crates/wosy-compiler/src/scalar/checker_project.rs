@@ -18284,7 +18284,18 @@ pub(super) fn closed_direct_grouped_requirements(body: &FunctionCallSites) -> bo
     body.checker_closed_calling_frame() && !body.structure.checker_directives.is_empty()
         && body.contextual_formal().is_none() && body.call_occurrences.is_empty()
         && body.callable_escapes.is_empty() && body.structure.module_storage_uses.is_empty()
-        && body.conditionals.is_empty()
+        && body.conditionals.iter().all(|(site,region)| {
+            let condition=match region {
+                ConditionalRegion::Unit {condition,..}=>condition,
+                ConditionalRegion::Value {condition,..}
+                    if body.structure.checked_types.expressions.get(site)==Some(&ScalarType::Unit)=>condition,
+                _=>return false,
+            };
+            matches!(body.structure.checker_branches.get(condition),
+                Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))
+                || (body.boundary.parameters.len()==1 && body.structure.checker_ordinary_booleans.get(condition)
+                    .is_some_and(super::checker_flow::call_free_history_boolean))
+        })
         && !body.boundary.parameters.is_empty()
         && body.boundary.parameters.iter().all(|formal| is_integer_type(&formal.ty))
         // Until a receipt includes newly established inter-formal relations,
