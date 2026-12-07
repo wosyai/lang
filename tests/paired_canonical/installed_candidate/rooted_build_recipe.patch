@@ -4291,10 +4291,10 @@ index 0000000..5b66da3
 +}
 diff --git a/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
 new file mode 100644
-index 0000000..11d75ad
+index 0000000..9977a59
 --- /dev/null
 +++ b/crates/wosy-cli/src/declared_artifact_delivery.rs
-@@ -0,0 +1,704 @@
+@@ -0,0 +1,846 @@
 +//! The daemon's entire selected roster. An artifact index is not a binary
 +//! cache receipt: execution needs an independently verified variant result.
 +use std::{collections::BTreeMap, io};
@@ -4718,6 +4718,34 @@ index 0000000..11d75ad
 +#[serde(deny_unknown_fields)]
 +struct BodyDemand { root: NodeId, sequence: u64, request: ArtifactBodyRequest }
 +
++use wosy_protocol::{ArtifactCatalogueOffer, LockedArtifactCatalogueRequest};
++
++#[derive(Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++struct CatalogueDemand {
++    root: NodeId,
++    sequence: u64,
++    catalogue: Vec<(String, LockedArtifactCatalogueRequest)>,
++}
++
++#[derive(Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++struct CatalogueReply {
++    root: NodeId,
++    sequence: u64,
++    catalogue: Vec<(String, Vec<ArtifactCatalogueOffer>)>,
++}
++
++#[derive(Deserialize)]
++#[serde(untagged)]
++enum DeclaredControl { Body(BodyDemand), Catalogue(CatalogueDemand) }
++
++fn validate_catalogue(header: &Header, requests: &[(String, LockedArtifactCatalogueRequest)]) -> Result<()> {
++    if requests.is_empty() { return Err("empty signed catalogue demand".into()); }
++    validate_requested_variants(header, &requests.iter().map(|(slot, _)| slot.clone()).collect::<Vec<_>>())?;
++    Ok(())
++}
++
 +fn validate_requested_variants(header: &Header, keys: &[String]) -> Result<()> {
 +    let mut roster = header.variants.iter().map(|(name, _)| name);
 +    for key in keys {
@@ -4754,13 +4782,51 @@ index 0000000..11d75ad
 +    Load: FnOnce(Vec<String>) -> Loading,
 +    Loading: std::future::Future<Output = Result<BTreeMap<String, Vec<u8>>>>,
 +{
++    send_with_catalogue_and_body_loader(wire, header, |_requests| async {
++        Err("this Build adapter does not own a signed catalogue".into())
++    }, load).await
++}
++
++/// Ask the same leased owner which variants have candidate envelopes
++/// before the client decides which LLVM bodies must be transferred.
++/// Neither an envelope nor no body request authorizes binary execution.
++pub async fn send_with_catalogue_and_body_loader<Lookup, Looking, Load, Loading>(
++    wire: &mut (impl AsyncRead + AsyncWrite + Unpin),
++    header: &Header, lookup: Lookup, load: Load,
++) -> Result<()>
++where
++    Lookup: FnOnce(Vec<LockedArtifactCatalogueRequest>) -> Looking,
++    Looking: std::future::Future<Output = Result<Vec<Vec<ArtifactCatalogueOffer>>>>,
++    Load: FnOnce(Vec<String>) -> Loading,
++    Loading: std::future::Future<Output = Result<BTreeMap<String, Vec<u8>>>>,
++{
 +    let fmt = encode_session_frame(header)?;
 +    if !write_encoded_session_frame(wire, &fmt, || true).await? {
 +        return Err("artifact descriptor delivery interrupted".into());
 +    }
 +    if !header.replay_required {
-+        let demand = SessionFrameReader::default().read::<_, BodyDemand>(wire).await?
-+            .ok_or("artifact body demand was not received")?;
++        let mut frame = SessionFrameReader::default();
++        let demand = match frame.read::<_, DeclaredControl>(wire).await?
++            .ok_or("artifact body demand was not received")?
++        {
++            DeclaredControl::Body(demand) => demand,
++            DeclaredControl::Catalogue(query) => {
++                if (query.root, query.sequence) != (header.root, header.sequence) {
++                    return Err("signed catalogue demand differs from its activation".into());
++                }
++                validate_catalogue(header, &query.catalogue)?;
++                let (names, requests): (Vec<_>, Vec<_>) = query.catalogue.into_iter().unzip();
++                let offers = lookup(requests).await?;
++                if offers.len() != names.len() { return Err("signed catalogue returned a different variant roster".into()); }
++                let reply = CatalogueReply { root: query.root, sequence: query.sequence,
++                    catalogue: names.into_iter().zip(offers).collect() };
++                let fmt = encode_session_frame(&reply)?;
++                if !write_encoded_session_frame(wire, &fmt, || true).await? {
++                    return Err("signed catalogue reply was interrupted".into());
++                }
++                frame.read::<_, BodyDemand>(wire).await?.ok_or("catalogue selection lacked a final body demand")?
++            }
++        };
 +        if (demand.root, demand.sequence) != (header.root, header.sequence) {
 +            return Err("artifact body demand differs from its activation".into());
 +        }
@@ -4793,13 +4859,45 @@ index 0000000..11d75ad
 +    root: NodeId, profile: &str, sequence: u64, expected_image: NodeId, max_bytes: usize,
 +    demand: impl FnOnce(&DeclaredArtifactSummary) -> Result<ArtifactBodyRequest>,
 +) -> Result<DemandedArtifactDelivery> {
++    read_with_catalogue_and_body_demand(wire, root, profile, sequence, expected_image, max_bytes,
++        |_| Ok(Vec::new()), |summary, _| demand(summary)).await
++}
++
++pub async fn read_with_catalogue_and_body_demand(
++    wire: &mut (impl AsyncRead + AsyncWrite + Unpin),
++    root: NodeId, profile: &str, sequence: u64, expected_image: NodeId, max_bytes: usize,
++    queries: impl FnOnce(&DeclaredArtifactSummary) -> Result<Vec<(String, LockedArtifactCatalogueRequest)>>,
++    demand: impl FnOnce(&DeclaredArtifactSummary, Vec<(String, Vec<ArtifactCatalogueOffer>)>) -> Result<ArtifactBodyRequest>,
++) -> Result<DemandedArtifactDelivery> {
 +    let header = read_header(wire, root, profile, sequence, expected_image, max_bytes).await?;
 +    if header.replay_required {
 +        require_end(wire).await?;
 +        return Ok(DemandedArtifactDelivery::ReplayRequired);
 +    }
 +    let summary = DeclaredArtifactSummary { header };
-+    let request = demand(&summary)?;
++    let catalogue = queries(&summary)?;
++    let reply = if catalogue.is_empty() { Vec::new() } else {
++        validate_catalogue(&summary.header, &catalogue)?;
++        let query = CatalogueDemand { root, sequence, catalogue };
++        let fmt = encode_session_frame(&query)?;
++        if !write_encoded_session_frame(wire, &fmt, || true).await? {
++            return Err("signed catalogue demand was interrupted".into());
++        }
++        let reply = SessionFrameReader::default().read::<_, CatalogueReply>(wire).await?
++            .ok_or("signed catalogue reply was not received")?;
++        if (reply.root, reply.sequence) != (root, sequence)
++            || reply.catalogue.len() != query.catalogue.len()
++            || reply.catalogue.iter().zip(&query.catalogue).any(|((slot, offers), (expected, request))| {
++                slot != expected || offers.iter().any(|offer| offer.artifact_key != request.artifact_key
++                    || offer.locked_revision != request.locked_revision
++                    || !request.signing_keys.contains(&offer.signing_key))
++            })
++        {
++            return Err("signed catalogue reply differs from its exact request".into());
++        }
++        reply.catalogue
++    };
++    let request = demand(&summary, reply)?;
 +    if let ArtifactBodyRequest::Build(keys) = &request {
 +        validate_requested_variants(&summary.header, keys)?;
 +    }
@@ -4818,6 +4916,50 @@ index 0000000..11d75ad
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++
++    #[tokio::test]
++    async fn signed_metadata_is_observed_before_only_the_needed_llvm_is_requested() {
++        let (root, image, key) = (NodeId([1; 32]), NodeId([2; 32]), NodeId([3; 32]));
++        let variant = |name: &str, content: &[u8]| Variant {
++            artifact: name.into(), output: "native".into(), package_sources: key, dependency_routes: key,
++            locked_inputs_and_patches: key, selected_codegen: key, compiler_image: image,
++            retained_partition: Some(key), comptime_absent: true,
++            llvm_digest: NodeId(*blake3::hash(content).as_bytes()), llvm_length: content.len(),
++        };
++        let header = Header { root, profile: "dev".into(), sequence: 19, replay_required: false,
++            variants: vec![("main".into(), variant("Main", b"not transferred")),
++                ("secondary".into(), variant("Secondary", b"required"))] };
++        let request = LockedArtifactCatalogueRequest {
++            namespace: "leaf".into(), locked: serde_json::from_value(serde_json::json!(vec![4u8; 32])).unwrap(),
++            artifact_key: key, locked_revision: "revision".into(), signing_keys: vec!["release".into()],
++        };
++        let candidate = ArtifactCatalogueOffer {
++            artifact_key: key, locked_revision: request.locked_revision.clone(),
++            signing_key: "release".into(), canonical_manifest: b"opaque signed hint".to_vec(),
++            signature: vec![1; 64], binary_digest: key, binary_length: 19,
++        };
++        let (mut service, mut client) = tokio::io::duplex(1);
++        let serve = send_with_catalogue_and_body_loader(&mut service, &header, |queries| {
++            assert_eq!(queries, vec![request.clone()]);
++            let offer = candidate.clone();
++            async move { Ok(vec![vec![offer]]) }
++        }, |keys| async move {
++            assert_eq!(keys, vec![String::from("secondary")]);
++            Ok(BTreeMap::from([("secondary".into(), b"required".to_vec())]))
++        });
++        let receive = read_with_catalogue_and_body_demand(&mut client, root, "dev", 19, image, 1024,
++            |_| Ok(vec![("main".into(), request.clone())]),
++            |summary, offers| {
++                assert_eq!(summary.selected_variants().count(), 2);
++                assert_eq!(offers, vec![("main".into(), vec![candidate.clone()])]);
++                Ok(ArtifactBodyRequest::Build(vec!["secondary".into()]))
++            });
++        let (server, client) = tokio::join!(serve, receive);
++        server.unwrap();
++        let DemandedArtifactDelivery::Selected(result) = client.unwrap() else { panic!("required LLVM was not delivered"); };
++        assert!(result.variants()["main"].llvm.is_none());
++        assert_eq!(result.variants()["secondary"].llvm.as_deref(), Some(b"required".as_slice()));
++    }
 +
 +    #[test]
 +    fn named_builder_key_requires_observed_entry_and_declared_variant() {
@@ -8967,10 +9109,10 @@ index 0000000..0c55802
 +}
 diff --git a/crates/wosy-cli/src/retained_build_exchange.rs b/crates/wosy-cli/src/retained_build_exchange.rs
 new file mode 100644
-index 0000000..730ea2a
+index 0000000..04e59e7
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_build_exchange.rs
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,280 @@
 +//! Drive the existing rooted Build protocols on the one daemon graph.
 +//! This transport never calls an external builder or publishes a client file.
 +use std::{path::Path, time::{Duration, Instant}};
@@ -9094,6 +9236,10 @@ index 0000000..730ea2a
 +                    replay_required: true, variants: Vec::new() },
 +                std::collections::BTreeMap::new()).await,
 +        };
++        let owner = &session;
++        let lookup = |requests| async move {
++            owner.signed_artifact_candidates(requests, wosy_protocol::MAX_SESSION_FRAME_BYTES).await
++        };
 +        if let Some(retained) = session.inspect_retained_declared_artifacts(
 +            profile.into(), limits, max_bytes,
 +        ).await? {
@@ -9128,14 +9274,14 @@ index 0000000..730ea2a
 +                root: retained.root, profile: retained.profile, sequence: activating.operation_sequence,
 +                replay_required: false, variants: index.into_iter().collect(),
 +            };
-+            return delivery::send_with_body_loader(stream, &header, |keys| async move {
++            return delivery::send_with_catalogue_and_body_loader(stream, &header, lookup, |keys| async move {
 +                let mut bodies = std::collections::BTreeMap::new();
 +                for key in keys {
 +                    let body = match fresh.remove(&key) {
 +                        Some(body) => body,
 +                        None => {
 +                            let selected = inspected.remove(&key).ok_or("retained artifact was not inspected")?;
-+                            session.load_inspected_declared_artifact(selected).await?
++                            owner.load_inspected_declared_artifact(selected).await?
 +                        }
 +                    };
 +                    bodies.insert(key, body);
@@ -9153,8 +9299,14 @@ index 0000000..730ea2a
 +            index.push((key.clone(), variant));
 +            bodies.insert(key, body);
 +        }
-+        delivery::send_with_body_demand(stream, &Header { root, profile, sequence: activating.operation_sequence,
-+            replay_required: false, variants: index }, bodies).await
++        let header = Header { root, profile, sequence: activating.operation_sequence,
++            replay_required: false, variants: index };
++        delivery::send_with_catalogue_and_body_loader(stream, &header, lookup, |keys| async move {
++            keys.into_iter().map(|name| {
++                let body = bodies.remove(&name).ok_or("selected artifact has no fresh LLVM payload")?;
++                Ok((name, body))
++            }).collect()
++        }).await
 +    }).await?
 +}
 +
