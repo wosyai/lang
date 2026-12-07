@@ -1055,6 +1055,9 @@ impl TailConditionalTyping<'_> {
     ) {
         debug_assert_eq!(names.len(), spans.len());
         for (index, name) in names.iter().enumerate() {
+            if ignored_callable_parameter(name) {
+                continue;
+            }
             let span = spans[index];
             match self {
                 Self::Program(program) => {
@@ -7342,6 +7345,12 @@ pub(super) fn validate_identifier_style(
     span: ByteSpan,
     diagnostics: &mut Vec<super::Diagnostic>,
 ) {
+    if name == "_" {
+        diagnostics.push(source_diagnostic(
+            source, "B0003", "underscore is reserved outside ignored formal parameters", span,
+        ));
+        return;
+    }
     if !is_declared_identifier_style(name) {
         diagnostics.push(source_diagnostic(
             source,
@@ -7358,6 +7367,12 @@ fn validate_program_identifier_style(
     span: ByteSpan,
     diagnostics: &mut Vec<super::Diagnostic>,
 ) {
+    if name == "_" {
+        diagnostics.push(diagnostic(
+            program, "B0003", "underscore is reserved outside ignored formal parameters", span,
+        ));
+        return;
+    }
     if !is_declared_identifier_style(name) {
         diagnostics.push(diagnostic(
             program,
@@ -7369,9 +7384,6 @@ fn validate_program_identifier_style(
 }
 
 fn is_declared_identifier_style(name: &str) -> bool {
-    if name == "_" {
-        return true;
-    }
     let bytes = name.as_bytes();
     let snake_case = bytes
         .iter()
@@ -8101,6 +8113,9 @@ impl<'tree> StaticUseAnalyzer<'tree> {
             used_spans: HashSet::new(),
         };
         for (index, name) in function.parameters.iter().enumerate() {
+            if ignored_callable_parameter(name) {
+                continue;
+            }
             if let Some(span) = function.parameter_spans.get(index) {
                 analyzer.visible.insert(name.as_str(), *span);
                 analyzer.declarations.push(*span);
@@ -8132,7 +8147,7 @@ impl<'tree> StaticUseAnalyzer<'tree> {
     ) {
         let mut previous = Vec::new();
         for (name, span) in parameters.iter().zip(spans) {
-            if name != "_" {
+            if !ignored_callable_parameter(name) {
                 previous.push((name.as_str(), self.visible.insert(name, *span)));
                 self.declarations.push(*span);
             }

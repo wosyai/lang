@@ -3758,16 +3758,33 @@ fn layout_error_source(
     });
 }
 
+/// Ignored formals still need a distinct local storage identity for the
+/// reference and LLVM lowering passes. It is never a source-level name.
+fn ignored_callable_parameter(name: &str) -> bool {
+    name.starts_with("$ignored.")
+}
+
+fn derive_callable_parameters(children: &[CstNode]) -> (Vec<String>, Vec<ByteSpan>) {
+    children.iter()
+        .find(|child| child.kind() == SyntaxKind::Parameters)
+        .into_iter()
+        .flat_map(|parameters| parameters.children_with_tokens())
+        .filter_map(|element| element.into_token())
+        .filter_map(|token| {
+            let span = token_span(&token);
+            let name = match token.kind() {
+                SyntaxKind::Identifier => token.text().to_owned(),
+                SyntaxKind::IgnoredCallableParameter => format!("$ignored.{}", span.start),
+                _ => return None,
+            };
+            Some((name, span))
+        })
+        .unzip()
+}
+
 fn derive_callable_literal(node: &CstNode) -> ScalarCallableLiteral {
     let children = direct_nodes(node);
-    let (parameters, parameter_spans) = children.iter()
-        .find(|child| child.kind() == SyntaxKind::Parameters)
-        .into_iter().flat_map(|parameters| parameters.children_with_tokens())
-        .filter_map(|element| match element {
-            NodeOrToken::Token(token) if token.kind() == SyntaxKind::Identifier =>
-                Some((token.text().to_owned(), token_span(&token))),
-            _ => None,
-        }).unzip();
+    let (parameters, parameter_spans) = derive_callable_parameters(&children);
     let body = children.iter().find(|child| child.kind() == SyntaxKind::Block)
         .map(derive_block).expect("literal callable body");
     ScalarCallableLiteral { parameters, parameter_spans, body, span: wosy_syntax::byte_span(node) }
@@ -3782,34 +3799,7 @@ fn derive_function(node: &CstNode) -> ScalarFunction {
             .expect("function signature"),
     );
     let name = direct_token(node, SyntaxKind::Identifier).expect("function name");
-    let parameters = children
-        .iter()
-        .find(|child| child.kind() == SyntaxKind::Parameters)
-        .map_or_else(Vec::new, |parameters| {
-            parameters
-                .children_with_tokens()
-                .filter_map(|element| match element {
-                    NodeOrToken::Token(token) if token.kind() == SyntaxKind::Identifier => {
-                        Some(token.text().to_owned())
-                    }
-                    _ => None,
-                })
-                .collect()
-        });
-    let parameter_spans = children
-        .iter()
-        .find(|child| child.kind() == SyntaxKind::Parameters)
-        .map_or_else(Vec::new, |parameters| {
-            parameters
-                .children_with_tokens()
-                .filter_map(|element| match element {
-                    NodeOrToken::Token(token) if token.kind() == SyntaxKind::Identifier => {
-                        Some(token_span(&token))
-                    }
-                    _ => None,
-                })
-                .collect()
-        });
+    let (parameters, parameter_spans) = derive_callable_parameters(&children);
     let mut body = children
         .iter()
         .find(|child| child.kind() == SyntaxKind::Block)
@@ -3881,34 +3871,7 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
                     .find(|child| child.kind() == SyntaxKind::CallableType)
                     .expect("overload arm signature"),
             );
-            let parameters = children
-                .iter()
-                .find(|child| child.kind() == SyntaxKind::Parameters)
-                .map_or_else(Vec::new, |parameters| {
-                    parameters
-                        .children_with_tokens()
-                        .filter_map(|element| match element {
-                            NodeOrToken::Token(token) if token.kind() == SyntaxKind::Identifier => {
-                                Some(token.text().to_owned())
-                            }
-                            _ => None,
-                        })
-                        .collect()
-                });
-            let parameter_spans = children
-                .iter()
-                .find(|child| child.kind() == SyntaxKind::Parameters)
-                .map_or_else(Vec::new, |parameters| {
-                    parameters
-                        .children_with_tokens()
-                        .filter_map(|element| match element {
-                            NodeOrToken::Token(token) if token.kind() == SyntaxKind::Identifier => {
-                                Some(token_span(&token))
-                            }
-                            _ => None,
-                        })
-                        .collect()
-                });
+            let (parameters, parameter_spans) = derive_callable_parameters(&children);
             let mut body = derive_block(
                 children
                     .iter()

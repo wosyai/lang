@@ -7972,6 +7972,44 @@ fn reports_ascii_case_collision_in_project_namespace_scope() {
 }
 
 #[test]
+fn ignored_callable_parameters_keep_exact_positions_without_creating_bindings() {
+    let text = "%%start
+u64(u64, u64, u64) pick = fn(_, chosen, _) { chosen };
+                u64(u64, u64) literal = (fn(_, _) { 9 });
+                u64 result = pick(1, 3, 5) + literal(7, 11);
+%%end";
+    let result = validate_text(text);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let ScalarItem::Function(function) = &result.program.items[0] else {
+        panic!("expected named callable");
+    };
+    assert_eq!(function.parameters.len(), 3);
+    assert!(ignored_callable_parameter(&function.parameters[0]));
+    assert!(ignored_callable_parameter(&function.parameters[2]));
+    assert_ne!(function.parameters[0], function.parameters[2]);
+    assert_eq!(function.parameters[1], "chosen");
+    for ordinal in [0, 2] {
+        let span = function.parameter_spans[ordinal];
+        assert_eq!(&text[span.start as usize..span.end as usize], "_");
+    }
+
+    for text in [
+        "%%start
+u64(u64) read = fn(_) { _ };
+%%end",
+        "%%start
+u64 _ = 3;
+%%end",
+        "%%start
+struct Invalid { u64 _; }
+%%end",
+    ] {
+        let result = validate_text(text);
+        assert!(!result.diagnostics.is_empty(), "unexpectedly accepted: {text}");
+    }
+}
+
+#[test]
 fn reports_unused_local_and_parameter_at_declaration_spans() {
     let text = "%%start\nunit(i32) f = fn(unused_parameter) { i32 unused_local = 1; };\n%%end";
     let result = validate_text(text);

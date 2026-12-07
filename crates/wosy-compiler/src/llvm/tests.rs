@@ -9948,6 +9948,34 @@ unit(*!Buffer, *Buffer, u64, u64) partial = fn(a,b,i,n) {
 }
 
 #[test]
+fn ignored_runtime_array_parameter_keeps_ownership_until_ordinary_exit() {
+    let text = "%%start
+unit(u8[], u64) discard = fn(_, _) {};
+unit() use_discard = fn { u8[] values = [1, 2]; discard(values, 7); };
+%%end";
+    for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
+        let prepared = prepare_initializer_test(text, layout);
+        let source = &prepared.project().modules[0].source;
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for (llvm, discard, caller) in [
+            (emit_scalar_build_single_module_llvm(&build), "discard".into(), "use_discard".into()),
+            (emit_scalar_build_project_llvm(&build), project_function_name(source, "discard"), project_function_name(source, "use_discard")),
+        ] {
+            let llvm = llvm.expect("positional ignored ABI arguments").to_text();
+            for (symbol, expected) in [(discard, 1), (caller, 0)] {
+                let signature = format!("@{symbol}(");
+                let definition = llvm.lines().find(|line| line.starts_with("define ") && line.contains(&signature))
+                    .expect("authored callable body");
+                let body = llvm.split_once(definition).unwrap().1.split_once("
+}").unwrap().0;
+                assert_eq!(body.matches("call void @__wosy_core_free").count(), expected, "{symbol}: {body}");
+            }
+        }
+    }
+}
+
+#[test]
 fn returns_literal_initialized_runtime_array_as_one_owner() {
     let text = "%%start
 u8[]() make = fn { u8[] values = [7, 8]; values };

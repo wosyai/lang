@@ -102,6 +102,7 @@ pub enum SyntaxKind {
     CompoundAssignmentOperator,
     CallableTypeSuffix,
     CallableLiteral,
+    IgnoredCallableParameter,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -203,6 +204,7 @@ impl Language for WosyLanguage {
             89 => SyntaxKind::CompoundAssignmentOperator,
             90 => SyntaxKind::CallableTypeSuffix,
             91 => SyntaxKind::CallableLiteral,
+            92 => SyntaxKind::IgnoredCallableParameter,
             _ => panic!("invalid syntax kind: {}", raw.0),
         }
     }
@@ -924,7 +926,8 @@ fn kind(rule: Rule) -> SyntaxKind {
         Rule::parenthesized_type => SyntaxKind::ParenthesizedType,
         Rule::unsafe_marker => SyntaxKind::Unsafe,
         Rule::identifier => SyntaxKind::Identifier,
-        Rule::parameters => SyntaxKind::Parameters,
+        Rule::parameters | Rule::match_bindings => SyntaxKind::Parameters,
+        Rule::ignored_callable_parameter => SyntaxKind::IgnoredCallableParameter,
         Rule::block => SyntaxKind::Block,
         Rule::block_item => SyntaxKind::BlockItem,
         Rule::unsafe_block_item => SyntaxKind::Expression,
@@ -2759,6 +2762,19 @@ mod tests {
         assert_eq!(literal.text().to_string(), "fn(other) { add(other) }");
         let span = byte_span(&literal);
         assert_eq!(&text[span.start as usize..span.end as usize], literal.text().to_string());
+    }
+
+    #[test]
+    fn ignored_callable_parameters_are_lossless_and_positional() {
+        let text = "%%start\nu64(u64, u64, u64) pick = fn(_, _value, _) { _value };\n%%end";
+        let parsed = parse(identity(), text.into(), &[]);
+        assert!(parsed.is_valid(), "{:?}", parsed.errors);
+        assert_eq!(parsed.reconstruct(), text);
+        let observed = parsed.root.descendants_with_tokens()
+            .filter(|element| element.kind() == SyntaxKind::IgnoredCallableParameter)
+            .collect::<Vec<_>>();
+        assert_eq!(observed.len(), 2);
+        assert!(observed.iter().all(|item| item.to_string() == "_"));
     }
 
     #[test]
