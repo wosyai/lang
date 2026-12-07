@@ -2940,19 +2940,9 @@ fn typecheck_scalar_project_with_occurrences(
                         }
                         continue;
                     }
-                    let actual = expression_type_in_module_expected(
-                        &binding.value,
-                        Some(&binding.declared_type),
-                        &declarations,
-                        &BTreeSet::new(),
-                        &BTreeMap::new(),
-                        module,
-                        &modules,
-                        &mut diagnostics,
-                        false,
-                        &overloads,
-                        &mut inference,
-                    );
+                    let actual = TailConditionalTyping::Module { module, modules: &modules }
+                        .binding_primary_type(binding, &declarations, &BTreeSet::new(), &BTreeMap::new(),
+                            &mut diagnostics, false, &overloads, &mut inference);
                     validate_output_receivers_in_module(
                         &binding.value,
                         &binding.receivers,

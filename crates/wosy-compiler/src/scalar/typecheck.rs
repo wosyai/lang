@@ -665,6 +665,29 @@ pub(super) enum TailConditionalTyping<'a> {
 }
 
 impl TailConditionalTyping<'_> {
+    pub(super) fn binding_primary_type(
+        self,
+        binding: &ScalarBinding,
+        scope: &BTreeMap<String, ScalarType>,
+        visible_names: &BTreeSet<String>,
+        folded_names: &BTreeMap<String, (String, ByteSpan)>,
+        diagnostics: &mut Vec<Diagnostic>,
+        unsafe_context: bool,
+        overloads: &ScalarTypingView<'_>,
+        inference: &mut ScalarInferenceBuilder<'_>,
+    ) -> ScalarType {
+        if binding.output_origin == ScalarBindingOutputOrigin::SingleExpression
+            && binding.receivers.len() > 1
+            && matches!(binding.value, ScalarExpression::Match { .. })
+        {
+            return tail_match_types(&binding.value, &binding.output_sequence.outputs, scope,
+                visible_names, folded_names, self, diagnostics, unsafe_context, overloads,
+                inference).remove(0);
+        }
+        self.expression_type(&binding.value, Some(&binding.declared_type), scope, visible_names,
+            folded_names, diagnostics, unsafe_context, overloads, inference)
+    }
+
     pub(super) fn validate_sole_final_call(
         self,
         expression: &ScalarExpression,
@@ -1265,27 +1288,10 @@ pub(super) fn block_item_type_in_module(
                 }
                 return ScalarType::Unit;
             }
-            let actual = if binding.output_origin == ScalarBindingOutputOrigin::SingleExpression
-                && binding.receivers.len() > 1 && matches!(binding.value, ScalarExpression::Match { .. })
-            {
-                tail_match_types(&binding.value, &binding.output_sequence.outputs, scope,
-                    visible_names, folded_names, TailConditionalTyping::Module { module, modules }, diagnostics,
-                    unsafe_context, overloads, inference).remove(0)
-            } else {
-                expression_type_in_module_expected(
-                &binding.value,
-                Some(&binding.declared_type),
-                scope,
-                visible_names,
-                folded_names,
-                module,
-                modules,
-                diagnostics,
-                unsafe_context,
-                overloads,
-                inference,
-            )
-            };
+            let actual = TailConditionalTyping::Module { module, modules }.binding_primary_type(
+                binding, scope, visible_names, folded_names, diagnostics, unsafe_context,
+                overloads, inference,
+            );
             validate_output_receivers_in_module(
                 &binding.value,
                 &binding.receivers,
@@ -7380,17 +7386,9 @@ pub(super) fn validate(
                     }
                     continue;
                 }
-                let actual = expression_type_expected(
-                    &binding.value,
-                    &binding.declared_type,
-                    &declarations,
-                    &BTreeSet::new(),
-                    &BTreeMap::new(),
-                    program,
-                    &mut diagnostics,
-                    false,
-                    overloads,
-                    inference,
+                let actual = TailConditionalTyping::Program(program).binding_primary_type(
+                    binding, &declarations, &BTreeSet::new(), &BTreeMap::new(),
+                    &mut diagnostics, false, overloads, inference,
                 );
                 validate_output_receivers(
                     &binding.value,
@@ -8086,26 +8084,10 @@ fn block_item_type(
                 }
                 return ScalarType::Unit;
             }
-            let actual = if binding.output_origin == ScalarBindingOutputOrigin::SingleExpression
-                && binding.receivers.len() > 1 && matches!(binding.value, ScalarExpression::Match { .. })
-            {
-                tail_match_types(&binding.value, &binding.output_sequence.outputs, scope,
-                    visible_names, folded_names, TailConditionalTyping::Program(program), diagnostics,
-                    unsafe_context, overloads, inference).remove(0)
-            } else {
-                expression_type_expected(
-                &binding.value,
-                &binding.declared_type,
-                scope,
-                visible_names,
-                folded_names,
-                program,
-                diagnostics,
-                unsafe_context,
-                overloads,
-                inference,
-            )
-            };
+            let actual = TailConditionalTyping::Program(program).binding_primary_type(
+                binding, scope, visible_names, folded_names, diagnostics, unsafe_context,
+                overloads, inference,
+            );
             validate_output_receivers(
                 &binding.value,
                 &binding.receivers,
