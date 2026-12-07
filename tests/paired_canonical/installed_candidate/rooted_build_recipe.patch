@@ -14704,7 +14704,7 @@ index 40c15b3..f02898d 100644
          self.root.join(&self.source_root)
      }
 diff --git a/crates/wosy-project/src/packages/anchored.rs b/crates/wosy-project/src/packages/anchored.rs
-index 1f77394..d83194a 100644
+index 1f77394..941b642 100644
 --- a/crates/wosy-project/src/packages/anchored.rs
 +++ b/crates/wosy-project/src/packages/anchored.rs
 @@ -20,6 +20,11 @@ impl PartialEq for GitDirectory {
@@ -14719,7 +14719,18 @@ index 1f77394..d83194a 100644
      #[cfg(all(test, target_os = "linux"))]
      pub(super) fn project(root: &Path) -> Result<(PathBuf, Self), String> {
          let canonical = root
-@@ -227,7 +232,6 @@ mod platform {
+@@ -140,6 +145,10 @@ impl GitDirectory {
+         platform::mkdir(&self.file, name, 0o700)
+     }
+
++    pub(super) fn sync(&self) -> io::Result<()> {
++        self.file.sync_all()
++    }
++
+     pub(super) fn remove_empty_directory(&self, name: &Path) -> io::Result<()> {
+         one_component(name)?;
+         platform::remove_directory(&self.file, name)
+@@ -227,7 +236,6 @@ mod platform {
          }
      }
 
@@ -14728,10 +14739,10 @@ index 1f77394..d83194a 100644
          openat2(libc::AT_FDCWD, path, FILE_FLAGS | libc::O_DIRECTORY, NO_LINKS)
      }
 diff --git a/crates/wosy-project/src/packages/artifact_generation.rs b/crates/wosy-project/src/packages/artifact_generation.rs
-index 7f7dada..05c99b8 100644
+index 7f7dada..06be555 100644
 --- a/crates/wosy-project/src/packages/artifact_generation.rs
 +++ b/crates/wosy-project/src/packages/artifact_generation.rs
-@@ -44,6 +44,180 @@ pub struct StagedArtifactGeneration {
+@@ -44,6 +44,188 @@ pub struct StagedArtifactGeneration {
      builder_inputs: Option<HeldBuilderInputs>,
  }
 
@@ -14823,7 +14834,10 @@ index 7f7dada..05c99b8 100644
 +            {
 +                return Err(io::Error::other("artifact member is outside the held roster"));
 +            }
-+            let manifest = item.publish()?;
++            let manifest = item.publish_durable()?;
++            let member = self.generation.directory(Path::new(&name)).map_err(io::Error::other)?
++                .ok_or_else(|| io::Error::other("published artifact member disappeared"))?;
++            member.sync()?;
 +            let relative = manifest.strip_prefix(&directory).map_err(io::Error::other)?;
 +            members.insert(name, relative.to_owned());
 +        }
@@ -14837,12 +14851,17 @@ index 7f7dada..05c99b8 100644
 +        let pending_path = self.parent.descriptor_path()?.join(&pending);
 +        let result = (|| {
 +            let file = open_new(&pending_path)?;
-+            fill_held(file, &bytes)?;
++            fill_held(file, &bytes)?.file.sync_all()?;
++            self.generation.sync()?;
++            self.parent.sync()?;
 +            self.parent.rename(&pending, &self.parent, Path::new(ROSTER_POINTER))
 +        })();
 +        if result.is_err() { let _ = fs::remove_file(pending_path); }
 +        result?;
++        // Once selected, never let cleanup remove this roster, even if a
++        // post-rename I/O error prevents a durable success acknowledgement.
 +        self.committed = true;
++        self.parent.sync()?;
 +        Ok(())
 +    }
 +
@@ -14912,6 +14931,43 @@ index 7f7dada..05c99b8 100644
  /// A materialized manifest and pointer candidate, not yet visible as current.
  #[doc(hidden)]
  pub struct PreparedArtifactGeneration(StagedArtifactGeneration, StagedOutput);
+@@ -551,7 +733,11 @@ impl PreparedArtifactGeneration {
+     /// The caller holds its final selected source/configuration reservation
+     /// around this short cut. Return the specific generation manifest, not
+     /// the mutable current path. Atomic replacement, not crash durability.
+-    pub fn publish(self) -> io::Result<PathBuf> {
++    pub fn publish(self) -> io::Result<PathBuf> { self.publish_with_durability(false) }
++
++    fn publish_durable(self) -> io::Result<PathBuf> { self.publish_with_durability(true) }
++
++    fn publish_with_durability(self, durable: bool) -> io::Result<PathBuf> {
+         let mut stage = self.0;
+         let current_parent = GitDirectory::new(GitDirectory::open_absolute(&stage.parent_path)?)
+             .map_err(io::Error::other)?;
+@@ -569,10 +755,22 @@ impl PreparedArtifactGeneration {
+         publication.pointer.verify_at(&stage.parent, &stage.name.with_extension("manifest"))
+             .map_err(|error| io::Error::other(format!("prepared generation pointer changed: {error}")))?;
+         self.1.verify_at(&stage.dir, Path::new(OUTPUT))?;
++        if durable {
++            self.1.file.sync_all()?;
++            publication.manifest.file.sync_all()?;
++            publication.pointer.file.sync_all()?;
++            for name in STAGE_FILES {
++                if let Some(file) = stage.dir.source(Path::new(name)).map_err(io::Error::other)? {
++                    file.sync_all()?;
++                }
++            }
++            stage.dir.sync()?;
++        }
+         let _ = stage.archive_current_compiler_pointer();
+         fs::rename(pointer, stage.parent_descriptor.join(MANIFEST))?;
+-        // No operations that can fail after visibility.
++        // The roster remains invisible while its members are synced.
+         stage.published = true;
++        if durable { stage.parent.sync()?; }
+         Ok(generation_path)
+     }
+ }
 diff --git a/crates/wosy-project/src/packages.rs b/crates/wosy-project/src/packages.rs
 index 4dddf29..00cd2f5 100644
 --- a/crates/wosy-project/src/packages.rs
