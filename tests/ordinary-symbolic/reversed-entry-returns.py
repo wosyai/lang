@@ -38,15 +38,19 @@ tests = (
     ("a+(b-b)", f"a != b && {domain}", "out != core.old(b) + 0", None, (4,5), 4),
 )
 direct_controls = (
-    ("a+(b-b)", f"a <= b && {domain}", "out <= core.old(b)", None, (-3,8), -3),
-    ("a+(b-b)", f"a <= b && {domain}", "out < core.old(b)", 4, (4,4), 4),
+    ("a+(b-b)", f"a <= b && {domain}", "out <= core.old(b)", None, (-3, 8), -3),
+    # A singleton isolates the expected counterexample.
+    ("a+(b-b)", "a==4 && b==4", "out < core.old(b)", 4, (4, 4), 4),
 )
+
+
 def reverse_goal(goal):
     output, relation, rhs = goal.split(" ", 2)
-    return f"{rhs} { {'<':'>','<=':'>=','>':'<','>=':'<=','==':'==','!=':'!='}[relation] } {output}"
+    reversed_relation = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!="}
+    return f"{rhs} {reversed_relation[relation]} {output}"
 
-# The negative direct control pins the witness with an exact singleton.
-direct_controls = (direct_controls[0], ("a+(b-b)", "a==4 && b==4", "out < core.old(b)", 4, (4,4), 4))
+
+
 tests = tuple((recipe, guard, reverse_goal(goal), expected, args, returned)
               for recipe, guard, goal, expected, args, returned in (*tests, *direct_controls))
 count = 0
