@@ -142,6 +142,21 @@ source = "../ordered-overload-if-call-segment.w"
 command = ["wosy", "run", "app"]
 exit = 0
 
+[[steps]]
+source = "../ordered-overload-match-call-segment.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-overload-match-call-segment.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-overload-match-call-segment.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
 [[assert]]
 source = "../body-overload-nongeneric.w"
 command = ["wosy", "run", "app"]
