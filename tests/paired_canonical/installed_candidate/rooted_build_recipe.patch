@@ -1072,10 +1072,10 @@ index 0000000..941de0e
 +
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse.rs b/crates/wosy-cli/src/artifact_reuse.rs
-index a4d17d6..8d7d173 100644
+index a4d17d6..1036548 100644
 --- a/crates/wosy-cli/src/artifact_reuse.rs
 +++ b/crates/wosy-cli/src/artifact_reuse.rs
-@@ -53,11 +53,15 @@ impl ArtifactKey {
+@@ -53,11 +53,17 @@ impl ArtifactKey {
 
  /// Canonical claim signed by an artifact producer. This wire object does not
  /// prove that its inputs were observed, its signature was authorized, or the
@@ -1088,11 +1088,13 @@ index a4d17d6..8d7d173 100644
  #[serde(deny_unknown_fields)]
  pub struct ArtifactProvenanceClaim {
      key: String,
++    // Older retained claims without this attestation are ordinary misses.
++    #[serde(default)]
 +    locked_revision: String,
      roots: ArtifactRoots,
      codegen: ArtifactCodegen,
      binary_blake3: String,
-@@ -65,6 +69,7 @@ pub struct ArtifactProvenanceClaim {
+@@ -65,6 +71,7 @@ pub struct ArtifactProvenanceClaim {
 
  impl ArtifactProvenanceClaim {
      pub fn from_build(
@@ -1100,7 +1102,7 @@ index a4d17d6..8d7d173 100644
          roots: ArtifactRoots,
          codegen: ArtifactCodegen,
          binary: &blake3::Hash,
-@@ -72,6 +77,7 @@ impl ArtifactProvenanceClaim {
+@@ -72,6 +79,7 @@ impl ArtifactProvenanceClaim {
          let key = ArtifactKey::from_selected_inputs(&roots, &codegen)?;
          Ok(Self {
              key: key.digest().to_hex().to_string(),
@@ -1108,7 +1110,7 @@ index a4d17d6..8d7d173 100644
              roots,
              codegen,
              binary_blake3: binary.to_hex().to_string(),
-@@ -89,12 +95,13 @@ impl ArtifactProvenanceClaim {
+@@ -89,12 +97,14 @@ impl ArtifactProvenanceClaim {
      /// keys read from the exact locked dependency revision is a separate gate.
      pub fn matches_selected(
          bytes: &[u8],
@@ -1119,11 +1121,12 @@ index a4d17d6..8d7d173 100644
      ) -> Result<bool, serde_json::Error> {
          let claim: Self = serde_json::from_slice(bytes)?;
 -        if &claim.roots != roots || &claim.codegen != codegen {
-+        if claim.locked_revision != locked_revision || &claim.roots != roots || &claim.codegen != codegen {
++        if claim.locked_revision.is_empty() || claim.locked_revision != locked_revision
++            || &claim.roots != roots || &claim.codegen != codegen {
              return Ok(false);
          }
          let expected = ArtifactKey::from_selected_inputs(roots, codegen)?;
-@@ -145,12 +152,13 @@ mod tests {
+@@ -145,12 +155,15 @@ mod tests {
          let roots = roots();
          let mut codegen = codegen();
          let exact_binary = blake3::hash(b"held and observed wasm");
@@ -1136,10 +1139,12 @@ index a4d17d6..8d7d173 100644
          };
          assert!(matches(&encoded, &codegen, &exact_binary));
 +        assert!(!ArtifactProvenanceClaim::matches_selected(&encoded, "other-revision", &roots, &codegen, &exact_binary).unwrap());
++        let legacy = String::from_utf8(encoded.clone()).unwrap().replace("\"locked_revision\":\"selected-revision\",", "");
++        assert!(!matches(legacy.as_bytes(), &codegen, &exact_binary));
          assert!(!matches(&encoded, &codegen, &blake3::hash(b"modified executable")));
          assert!(!matches(&[encoded.as_slice(), b"\n"].concat(), &codegen, &exact_binary));
 
-@@ -164,7 +172,7 @@ mod tests {
+@@ -164,7 +177,7 @@ mod tests {
          assert!(!matches(&claim.canonical_bytes().unwrap(), &codegen, &exact_binary));
 
          let extra = [b"{\"unexpected\":1,".as_slice(), &encoded[1..]].concat();
@@ -1148,7 +1153,7 @@ index a4d17d6..8d7d173 100644
      }
 
      #[test]
-@@ -176,3 +184,12 @@ mod tests {
+@@ -176,3 +189,12 @@ mod tests {
          assert_eq!(ArtifactKey::from_selected_inputs(&roots, &codegen).unwrap().digest(), &old);
      }
  }
