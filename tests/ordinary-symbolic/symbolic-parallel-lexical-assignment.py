@@ -192,7 +192,26 @@ arm_affine_return = f"""%%start
         }};
     }};
 %%end"""
+arm_local_copy_write = f"""%%start
+    unit(i8) audit = fn(input) {{
+        i8 selected = 2;
+        i8 previous = 4;
+        selected, previous = if (input > 0) {{
+            i8 local = 6;
+            core.require(local == 6, {report(190,"BAD-BINDING")});
+            local = input;
+            local
+        }} else {{ 5 }}, selected;
+        core.require(previous == 2, {report(191,"BAD-PRESTATE")});
+        if (input > 0) {{
+            core.require(selected <= 0, {report(195,"LOST-POSITIVE")});
+            core.require(selected <= 3, {report(196,"LOCAL-COPY",("branch.json","selected"))});
+        }};
+    }};
+%%end"""
 cases = (
+    ("private-symbolic-copy-written-in-value-arm", arm_local_copy_write, 196, b"LOCAL-COPY", b"",
+        {"branch.json": interval(4,127)}, {}),
     ("affine-reflected-origin", affine_reflect, 196, b"REFLECTED", b"",
         {"branch.json": b'{"type":{"kind":"i8"},"value":3}\n'}, {}),
     ("affine-overwrite-retains-sibling", affine_forget, 196, b"FAITHFUL", b"",

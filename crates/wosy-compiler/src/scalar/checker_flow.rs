@@ -11610,7 +11610,10 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     }
                 }
                 #[cfg(feature = "internal-checker")]
-                if roots.projected_scalar_local_write {
+                if roots.projected_scalar_local_write
+                    || (COLLECT && !USE_IMPORTED_BOUND && roots.allow_extended_scalar_locals
+                        && private_scalar_value_arm_assignment(calls, group))
+                {
                     if let Some(write) = projected_scalar_local_write(calls, group) {
                         path = apply_projected_scalar_local_write(calls, roots, path, write)?;
                         continue;
@@ -14834,7 +14837,7 @@ fn ordinary_parallel_leaf(
 /// A reached RHS may update storage introduced inside its own arm, but
 /// never an enclosing source coordinate while the group is evaluating.
 #[cfg(feature = "internal-checker")]
-pub(super) fn private_literal_value_arm_assignment(calls: &FunctionCallSites, position: BlockPosition) -> bool {
+pub(super) fn private_scalar_value_arm_assignment(calls: &FunctionCallSites, position: BlockPosition) -> bool {
     if !calls.conditionals.values().any(|conditional| matches!(conditional,
         ConditionalRegion::Value { then_block, else_block, .. }
             if *then_block == position.block || *else_block == position.block))
@@ -14845,8 +14848,11 @@ pub(super) fn private_literal_value_arm_assignment(calls: &FunctionCallSites, po
         return false;
     };
     let structure = &calls.structure;
-    if !is_integer_type(ty) || !structure.checker_integer_literals.contains_key(&rhs)
+    if !is_integer_type(ty) || structure.checked_types.expressions.get(&rhs) != Some(ty)
         || structure.checker_contextual_occurrences.contains(&destination)
+        || structure.checker_contextual_occurrences.contains(&rhs)
+        || !(structure.checker_integer_literals.contains_key(&rhs)
+            || matches!(calls.prepared_plain_name(rhs), Some(PlainNameIdentity::Lexical(_))))
     {
         return false;
     }
@@ -14873,7 +14879,7 @@ fn ordinary_parallel_scalar_arm<'a>(
         })) != Some(&OccurrenceNode::Expression(slot.expression))
         || !prefix.iter().all(|item| match &item.kind {
             BlockItemKind::Evaluation { expression } => structure.checker_directives.contains_key(expression),
-            BlockItemKind::Assignment { group } => private_literal_value_arm_assignment(calls, *group),
+            BlockItemKind::Assignment { group } => private_scalar_value_arm_assignment(calls, *group),
             BlockItemKind::Binding(binding) => match (binding.receivers(), &binding.initialization) {
                 ([receiver], BindingInitialization::Outputs(outputs))
                     if receiver.contextual_storage.is_none() && outputs.secondary.is_empty()
