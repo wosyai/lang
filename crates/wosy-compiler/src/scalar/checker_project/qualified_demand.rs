@@ -322,7 +322,7 @@ fn capture_imported_rectangle<'a>(
 ) -> Result<ActualCallResult, ProjectCheck> {
     use super::super::checker_flow::{covers_all_named_pair_inputs, covers_all_partitioned_call_inputs};
     let (cursor,pair) = match supplied {
-        [_,..] if body.boundary.parameters.iter().any(|p|p.ty==ScalarType::Bool) =>
+        [_,..] if *result==ScalarType::Bool || body.boundary.parameters.iter().any(|p|p.ty==ScalarType::Bool) =>
             (ExactCallCursor::independent_product(body,supplied,result).ok_or(ProjectCheck::Unsupported)?,None),
         [first, ..] if repeated => {
             let mut cursor=ExactCallCursor::projected_coincident(body,Rc::clone(first),result)
@@ -691,6 +691,9 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
         };
         use super::super::reference::{CheckerIntegerCallArgument, PlainNameIdentity};
         let group = |id| if self.watched.first.0 == id { Some(&self.watched.first.1) } else { self.watched.other.get(&id) };
+        if !body.boundary.results.first().is_some_and(|result|is_integer_type(&result.ty)) {
+            return Ok(None);
+        }
         let Some(consumer) = group(target) else { return Ok(None); };
         let Some((origins, conditional)) = scalar_return_origins(body, true) else { return Ok(None); };
         let caller = runtime.project.modules.get(target.0).ok_or(ProjectCheck::MissingRoot)?;

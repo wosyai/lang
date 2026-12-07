@@ -10988,6 +10988,31 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     return Some(IntegerControl::Returned);
                 }
                 #[cfg(feature = "internal-checker")]
+                if COLLECT && SUSPEND_CALL && roots.independent_product.is_some()
+                    && tail==Some(&ScalarType::Bool) && ty==&ScalarType::Bool
+                    && plain_typed_return(calls,&slot,ty,roots).is_none()
+                {
+                    static FALSE:std::sync::LazyLock<BigInt>=std::sync::LazyLock::new(||0.into());
+                    static TRUE:std::sync::LazyLock<BigInt>=std::sync::LazyLock::new(||1.into());
+                    let (no,yes)=if let Some(predicate)=structure.checker_simple_bool_outputs.get(&slot.expression) {
+                        let (yes,no,_)=std::mem::take(&mut path).split(roots,predicate)?;
+                        (no,yes)
+                    }else{
+                        let [no,yes]=path.ordinary_predicate_at(structure,slot.expression,roots,[true,true])??;
+                        (no,yes)
+                    };
+                    let records=returns.as_deref_mut()?;
+                    for (state,value) in [(no,&*FALSE),(yes,&*TRUE)] {
+                        if state.is_unreachable(){continue;}
+                        let work=return_capture_work.as_deref_mut()?;
+                        charge_partition_capture(work,&state,roots.axes.len())?;
+                        records.push(IntegerReturningPath{span:slot.span,value:IntegerReturn::Const(value),ty,state,
+                            axes:roots.axes.iter().map(|(binding,_)|*binding).collect()});
+                    }
+                    path=IntegerInputs::default();
+                    continue;
+                }
+                #[cfg(feature = "internal-checker")]
                 let exact_boolean = if COLLECT && SUSPEND_CALL && tail == Some(&ScalarType::Bool)
                     && ty == &ScalarType::Bool && path.0.len() == 1
                     && (structure.checker_ordinary_booleans.contains_key(&slot.expression)
@@ -12719,7 +12744,7 @@ impl<'a> ExactCallCursor<'a> {
     pub(super) fn independent_product(calls: &'a FunctionCallSites, inputs: &[Rc<IntegerSet>], expected: &ScalarType) -> Option<Self> {
         let mut cursor = Self::with_row(calls, expected, IntegerRow::new(inputs.to_vec()), None)?;
         cursor.roots.independent_product = Some(inputs.to_vec());
-        if calls.boundary.parameters.iter().any(|p|p.ty==ScalarType::Bool) {
+        if *expected==ScalarType::Bool || calls.boundary.parameters.iter().any(|p|p.ty==ScalarType::Bool) {
             cursor.roots.ordinary_comparison_work=Some(0);
         }
         cursor.named_pure_projection_leaf = true;

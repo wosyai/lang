@@ -7725,6 +7725,20 @@ fn imported_integer_products_preserve_boolean_arguments_at_their_actual_position
                     assert!(diagnostic.contains(blame) && diagnostic.contains("proof obligation failed"),"{diagnostic}");
                 }else{assert_terminal(&result,0,b"",b"");}
             }
+            let derived=caller.replace("i16(bool,i16,i16,i16,bool) wrap = fn(ready,x,y,z,allowed)",
+                    "i16(i16,i16,i16,bool) wrap = fn(x,y,z,allowed)")
+                .replace("            i16 selected","            bool computed = depmod.positive(x);\n            i16 selected")
+                .replace("obtain(x,ready,y,allowed,z)","obtain(x,computed,y,allowed,z)")
+                .replace("for wrap(ready,x,y,z,allowed)","for wrap(x,y,z,allowed)")
+                .replace("where (ready && ","where (");
+            let derived_provider=provider.replace("%%end","        bool(i16) positive = fn(n) { n > 0 };\n    %%end");
+            fs::write(project.0.join("src/main.w"),&derived).unwrap();
+            fs::write(project.0.join("dep/src/main.w"),&derived_provider).unwrap();
+            assert_terminal(&project.run(flags),0,b"",b"");
+            fs::write(project.0.join("dep/src/main.w"),derived_provider.replace("n > 0","n > 1")).unwrap();
+            let result=project.run(flags);
+            assert_eq!(result.status.code(),Some(1),"{result:?}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("caller_gate"));
         }
     }
 }

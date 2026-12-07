@@ -10803,7 +10803,8 @@ impl StructuralWalker<'_, '_> {
         let [output] = signature.outputs.outputs.as_slice() else {
             return None;
         };
-        if !is_integer_type(&output.ty) || output.ty != binding.declared_type {
+        if (!is_integer_type(&output.ty) && !(cfg!(feature="internal-checker") && output.ty==ScalarType::Bool))
+            || output.ty != binding.declared_type {
             return None;
         }
         let describe = |slot, expression: &ScalarExpression, parameter: &ScalarType| {
