@@ -16257,7 +16257,7 @@ fn exact_ranked_scalar_reader_edge(
         return None;
     }
     exact_joined_scalar_reader(base, branch_output(OccurrenceEdge::ElseBranch)?,
-        structure, parameter, None, inner, formal_name)?;
+        structure, &[parameter], None, inner, formal_name)?;
     Some(*declaration_span)
 }
 
