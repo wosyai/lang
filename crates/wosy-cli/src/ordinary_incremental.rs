@@ -120,7 +120,9 @@ pub(super) fn compile_with_selected_cst(
     })
 }
 
-pub(super) fn select_for_run(manifest: &Path) -> Result<Option<SelectedArtifactGeneration>, String> {
+fn select_artifact(
+    manifest: &Path, open: impl FnOnce(&Path) -> std::io::Result<Option<SelectedArtifactGeneration>>,
+) -> Result<Option<SelectedArtifactGeneration>, String> {
     if !enabled() { return Ok(None); }
     let store = sibling_store(manifest.parent().ok_or("artifact manifest has no directory")?);
     match fs::symlink_metadata(&store) {
@@ -128,9 +130,13 @@ pub(super) fn select_for_run(manifest: &Path) -> Result<Option<SelectedArtifactG
         Err(error) => Err(error.to_string()),
         Ok(_) => {
             require_private_directory(&store)?;
-            SelectedArtifactGeneration::open(&store).map_err(|e| e.to_string())
+            open(&store).map_err(|e| e.to_string())
         }
     }
+}
+
+pub(super) fn select_for_run(manifest: &Path) -> Result<Option<SelectedArtifactGeneration>, String> {
+    select_artifact(manifest, SelectedArtifactGeneration::open)
 }
 
 pub(super) fn build(
@@ -161,7 +167,7 @@ pub(super) fn try_retained_partition(
     artifact_profile: &ArtifactProfile,
 ) -> Result<bool, String> {
     let manifest_path = paths.output.join("artifact-manifest.json");
-    let Some(previous) = select_for_run(&manifest_path)
+    let Some(previous) = select_artifact(&manifest_path, SelectedArtifactGeneration::open_for_build)
         .map_err(|error| format!("cannot read retained compiler generation: {error}"))?
     else { return Ok(false); };
     let previous_manifest = previous.manifest();

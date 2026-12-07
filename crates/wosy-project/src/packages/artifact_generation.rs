@@ -138,16 +138,22 @@ impl SelectedArtifactGeneration {
     /// pointer update, then pass this generation's path to a controlled runner.
     /// The caller still validates source, configuration and runner identity.
     pub fn open(parent_path: &Path) -> io::Result<Option<Self>> {
-        Self::open_pointer(parent_path, Path::new(MANIFEST)).map(|item| item.map(|(selected, _)| selected))
+        Self::open_pointer(parent_path, Path::new(MANIFEST), false).map(|item| item.map(|(selected, _)| selected))
+    }
+
+    /// A missing recomputable generation is a cold Build, not authority
+    /// to execute an older artifact or to accept an unverified pointer.
+    pub fn open_for_build(parent_path: &Path) -> io::Result<Option<Self>> {
+        Self::open_pointer(parent_path, Path::new(MANIFEST), true).map(|item| item.map(|(selected, _)| selected))
     }
 
     /// A historical pointer is only a compiler-input candidate. Run must
     /// continue to use the current generation and its normal validation.
     pub fn open_compiler_history(parent_path: &Path, key: &blake3::Hash) -> io::Result<Option<Self>> {
-        Self::open_pointer(parent_path, &compiler_history_name(key)).map(|item| item.map(|(selected, _)| selected))
+        Self::open_pointer(parent_path, &compiler_history_name(key), false).map(|item| item.map(|(selected, _)| selected))
     }
 
-    fn open_pointer(parent_path: &Path, name: &Path) -> io::Result<Option<(Self, Vec<u8>)>> {
+    fn open_pointer(parent_path: &Path, name: &Path, allow_missing_generation: bool) -> io::Result<Option<(Self, Vec<u8>)>> {
         let file = open_parent(parent_path)?;
         let parent = GitDirectory::new(file).map_err(io::Error::other)?;
         let Some(pointer) = parent.source(name).map_err(io::Error::other)? else {
@@ -170,9 +176,12 @@ impl SelectedArtifactGeneration {
         if name != std::ffi::OsStr::new(&format!("build-{id}")) {
             return Err(io::Error::other("current artifact pointer has a noncanonical generation name"));
         }
-        let directory = parent.directory(Path::new(name)).map_err(io::Error::other)?
-            .ok_or_else(|| io::Error::other("current artifact generation is missing"))?;
+        let Some(directory) = parent.directory(Path::new(name)).map_err(io::Error::other)? else {
+            if allow_missing_generation { return Ok(None); }
+            return Err(io::Error::other("current artifact generation is missing"));
+        };
         let Some(mut generation) = directory.source(Path::new(MANIFEST)).map_err(io::Error::other)? else {
+            if allow_missing_generation { return Ok(None); }
             return Err(io::Error::other("current artifact generation manifest is missing"));
         };
         require_manifest_file(&generation, ManifestLink::Retained)?;
@@ -519,7 +528,7 @@ impl StagedArtifactGeneration {
     // current pointer. Only generations witnessed as current enter history.
     // Cache failure is a miss, not a reason to deny a fresh publication.
     fn archive_current_compiler_pointer(&self) -> io::Result<()> {
-        let Some((current, bytes)) = SelectedArtifactGeneration::open_pointer(&self.parent_path, Path::new(MANIFEST))?
+        let Some((current, bytes)) = SelectedArtifactGeneration::open_pointer(&self.parent_path, Path::new(MANIFEST), true)?
             else { return Ok(()); };
         let Some(key) = current.compiler_partition_key()? else { return Ok(()); };
         // The successor itself will serve the same key on the hot path.
