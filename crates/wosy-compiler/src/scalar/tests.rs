@@ -7484,6 +7484,34 @@ fn infers_integer_literal_overloads_only_from_unique_parameter_or_output_context
 }
 
 #[test]
+fn adjacent_declarations_report_shadowed_formal_not_the_function() {
+    let text = "%%start\ni32 slot = 0;\nunit(i32) register = fn(slot) {};\nunit(i32) unaffected = fn(other) {};\n%%end";
+    let shadow = (text.find("fn(slot)").unwrap() + "fn(".len()) as u32;
+    let root = source();
+    let parsed = parse_source(root.clone(), text.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let cst = parsed.result.canonical_cst();
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let single = derive_scalar_program_from_cst_with_layout(cst, target_layout);
+        let Err(project) = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(cst), Vec::new())],
+            vec![root.clone()],
+            ScalarPreparationInputs { target_layout },
+        ) else {
+            panic!("{target_layout:?}: project accepted the shadowing parameter");
+        };
+        for diagnostics in [single.diagnostics, project.into_inspection().diagnostics] {
+            let [diagnostic] = diagnostics.as_slice() else {
+                panic!("wanted only the shadowing diagnostic: {diagnostics:?}");
+            };
+            assert_eq!(diagnostic.code, "B0002");
+            let [label] = diagnostic.labels.as_slice() else { panic!("{diagnostic:?}") };
+            assert_eq!(label.span, SourceSpan::new(root.clone(), ByteSpan::new(shadow, shadow + 4)));
+        }
+    }
+}
+
+#[test]
 fn overload_arm_parameter_cannot_shadow_visible_module_binding_on_both_targets() {
     let text = "%%start\nidentity = overload { generic T; T(T) => fn(value) { value }; };\ni64 value = identity(1);\n%%end";
     let root = source();
@@ -7491,7 +7519,7 @@ fn overload_arm_parameter_cannot_shadow_visible_module_binding_on_both_targets()
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let cst = parsed.result.canonical_cst();
     let expected = [
-        ("B0002", "duplicate declaration", ByteSpan::new(30, 69)),
+        ("B0002", "duplicate declaration", ByteSpan::new(52, 57)),
         (
             "B0003",
             "expression type does not match expected type",

@@ -878,7 +878,7 @@ impl TailConditionalTyping<'_> {
                 Self::Program(program) => declare_program_name(
                     program,
                     name,
-                    function.span,
+                    span,
                     visible_names,
                     folded_names,
                     diagnostics,
@@ -886,7 +886,7 @@ impl TailConditionalTyping<'_> {
                 Self::Module { module, .. } => declare_module_name(
                     module,
                     name,
-                    function.span,
+                    span,
                     visible_names,
                     folded_names,
                     diagnostics,
