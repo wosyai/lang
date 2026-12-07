@@ -11545,3 +11545,29 @@ if (output[0] != 11 || read_values(fixed) != 22) {
         }
     }
 }
+
+#[test]
+fn indirect_runtime_array_widens_fixed_field_in_both_emitters() {
+    let text = r#"%%start
+struct Packet { u8[2] bytes; }
+u8(u8[]) second = fn(items) { items[1] };
+u8(u8[]) read_values = second;
+Packet packet = { .bytes=[11,12]; };
+if (read_values(packet.bytes) != 12 || packet.bytes[0] != 11) {
+    core.system_panic();
+};
+%%end"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for emitted in [
+            emit_scalar_build_single_module_llvm(&build),
+            emit_scalar_build_project_llvm(&build),
+        ] {
+            let ir = emitted.expect("fixed member must widen before the call").to_text();
+            assert!(ir.lines().any(|line| line.contains("call i8 %callable_code")
+                && line.contains("{ ptr, i64 }")), "{ir}");
+        }
+    }
+}

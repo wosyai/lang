@@ -946,16 +946,15 @@ pub(super) fn named_fixed_array_type(
         .cloned()
 }
 
-pub(super) fn emit_named_fixed_array_widening<'ctx, 'module>(
+pub(super) fn emit_fixed_array_widening<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
-    expression: &ScalarExpression,
+    source: PointerValue<'ctx>,
     fixed_type: &ScalarType,
 ) -> Result<EmitValue<'ctx>, String> {
     let ScalarType::Array { element, length, .. } = fixed_type else {
         return Err("runtime array widening requires a fixed source type".into());
     };
-    let source = take_basic(emit_expression(context, state, expression)?)?.into_pointer_value();
     let extent = context.i64_type().const_int(*length, false);
     let data = emit_runtime_array_allocation(context, state, element, extent)?;
     // Fixed contents follow element copy/move policy; source-level move validation
@@ -978,13 +977,9 @@ pub(super) fn emit_typed_expression<'ctx, 'module>(
         }
         (ScalarExpression::Match { .. }, _) => super::expression::emit_contextual_match(
             context, state, expression, expected, ExpressionPath::Single),
-        (ScalarExpression::Name { name, .. }, ScalarType::RuntimeArray { .. }) => {
-            match named_fixed_array_type(state, name) {
-                Some(fixed_type) => emit_named_fixed_array_widening(context, state, expression, &fixed_type),
-                None => emit_expression(context, state, expression),
-            }
-        }
-        (ScalarExpression::If { .. } | ScalarExpression::Block(_), ty @ (ScalarType::Struct(_) | ScalarType::RuntimeArray { .. })) => {
+        (_, ScalarType::RuntimeArray { .. }) => super::expression::emit_contextual_runtime_array(
+            context, state, expression, expected, ExpressionPath::Single),
+        (ScalarExpression::If { .. } | ScalarExpression::Block(_), ty @ ScalarType::Struct(_)) => {
             emit_contextual_aggregate(context, state, expression, ty, ExpressionPath::Single)
         }
 
@@ -994,7 +989,7 @@ pub(super) fn emit_typed_expression<'ctx, 'module>(
         (ScalarExpression::StructLiteral { fields, .. }, ScalarType::Struct(_)) => {
             emit_struct_literal(context, state, expected, fields)
         }
-        (ScalarExpression::ArrayLiteral { elements, .. }, ScalarType::Array { .. } | ScalarType::RuntimeArray { .. }) => {
+        (ScalarExpression::ArrayLiteral { elements, .. }, ScalarType::Array { .. }) => {
             emit_array_literal(context, state, expected, elements)
         }
         (

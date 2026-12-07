@@ -367,6 +367,54 @@ pub(super) fn emit_contextual_aggregate<'ctx, 'module>(
     }
 }
 
+/// Widen exact fixed-array storage once, whether named or projected. Branches
+/// select and widen their own reached output, not an untyped merged pointer.
+pub(super) fn emit_contextual_runtime_array<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    expression: &ScalarExpression,
+    expected: &ScalarType,
+    path: ExpressionPath<'_>,
+) -> Result<EmitValue<'ctx>, String> {
+    let project = match path {
+        ExpressionPath::Single => None,
+        ExpressionPath::Project { module, modules } => Some(ProjectCallScope { module, modules }),
+    };
+    let declared = match expression {
+        ScalarExpression::If { .. } | ScalarExpression::Block(_) =>
+            return emit_contextual_aggregate(context, state, expression, expected, path),
+        ScalarExpression::ArrayLiteral { elements, .. } =>
+            return memory::emit_array_literal(context, state, expected, elements),
+        ScalarExpression::Name { name, .. } => memory::named_fixed_array_type(state, name),
+        ScalarExpression::Member { receiver, name, enum_tag: None, .. } => {
+            if let Some(member) = prepared_initializer_member(state, expression)? {
+                Some(member.ty.clone())
+            } else if let Some(place) = struct_member_place(state, receiver, name)? {
+                memory::qualified_projected_place_type(state, &place, project)?
+            } else if let Some(project) = project {
+                let names = state.project_names.ok_or("missing LLVM project names")?;
+                let module = project_namespace_target(names, project.module, receiver)?;
+                Some(project_member_global(module, name)?.1.clone())
+            } else {
+                None
+            }
+        }
+        ScalarExpression::IndexedRead { place, .. } | ScalarExpression::Dereference { place, .. } =>
+            memory::qualified_projected_place_type(state, place, project)?,
+        ScalarExpression::ValueField { .. } => state.body_call_nodes
+            .and_then(|nodes| nodes.checked_expression_type(expression)).cloned(),
+        _ => None,
+    };
+    let value = path.emit(context, state, expression)?;
+    if let Some(ty @ ScalarType::Array { .. }) = declared {
+        let BasicValueEnum::PointerValue(source) = take_basic(value)? else {
+            return Err("fixed-array widening has no source address".into());
+        };
+        return memory::emit_fixed_array_widening(context, state, source, &ty);
+    }
+    Ok(value)
+}
+
 pub(super) fn emit_project_typed_expression<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -382,16 +430,11 @@ pub(super) fn emit_project_typed_expression<'ctx, 'module>(
         }
         ScalarExpression::Match { .. } => emit_contextual_match(context, state, expression, expected,
             ExpressionPath::Project { module, modules }),
-        ScalarExpression::Name { name, .. }
-            if matches!(expected, ScalarType::RuntimeArray { .. }) =>
-        {
-            match memory::named_fixed_array_type(state, name) {
-                Some(fixed_type) => memory::emit_named_fixed_array_widening(context, state, expression, &fixed_type),
-                None => emit_project_expression(context, state, expression, module, modules),
-            }
-        }
+        _ if matches!(expected, ScalarType::RuntimeArray { .. }) =>
+            emit_contextual_runtime_array(context, state, expression, expected,
+                ExpressionPath::Project { module, modules }),
         ScalarExpression::If { .. } | ScalarExpression::Block(_)
-            if matches!(expected, ScalarType::Struct(_) | ScalarType::RuntimeArray { .. }) =>
+            if matches!(expected, ScalarType::Struct(_)) =>
         {
             emit_contextual_aggregate(context, state, expression, expected, ExpressionPath::Project { module, modules })
         }
