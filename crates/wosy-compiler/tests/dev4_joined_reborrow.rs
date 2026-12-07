@@ -3040,5 +3040,26 @@ unit(u64, bool) prepare_value = fn(count, choose) {
 prepare_value(2, true);
 prepare_value(2, false);
 %%end"#;
-    check_case(program, Expected::Valid, Some("WOSY_EXCLUSIVE_FORMAL_PAIR_IR_DIR"));
+    for (target, target_layout) in [
+        ("native64", ScalarTargetLayout::NATIVE64),
+        ("wasm32", ScalarTargetLayout::WASM32),
+    ] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), program.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{target}: {:?}", parsed.diagnostics);
+        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        let typed = prepare_scalar_project(vec![(declarations, vec![])], vec![source],
+            ScalarPreparationInputs { target_layout }).expect("typed program");
+        let result = analyze_scalar_build(&typed);
+        assert!(result.diagnostics().is_empty(), "{target}: {:?}", result.diagnostics());
+        let standalone = wosy_compiler::emit_scalar_build_single_module_llvm(&result)
+            .expect("standalone retirement emission").to_text();
+        let project = emit_scalar_build_project_llvm(&result)
+            .expect("project retirement emission").to_text();
+        if let Some(out) = std::env::var_os("WOSY_EXCLUSIVE_FORMAL_PAIR_IR_DIR") {
+            for (route, ir) in [("standalone", standalone), ("project", project)] {
+                std::fs::write(std::path::PathBuf::from(&out).join(format!("{target}-{route}.ll")), ir).unwrap();
+            }
+        }
+    }
 }
