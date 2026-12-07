@@ -24276,3 +24276,60 @@ if (inspect(true) != 7 || inspect(false) != 9) { core.system_panic(); };
             "{layout:?}: {:?}", rejected.diagnostics());
     }
 }
+
+
+#[test]
+fn joined_deep_scalar_loan_keeps_each_inline_projection() {
+    let source = r#"%%start
+struct copy Coordinates { i32 x; i32 y; }
+struct copy Panel { Coordinates position; i32 kind; }
+struct Record { Panel panel; i32 tag; }
+i32(*i32) read_position = fn(pointer) { *pointer };
+i32(bool) inspect = fn(choose) {
+    Coordinates first_point = { .x = 7; .y = 1; };
+    Panel first_panel = { .position = first_point; .kind = 10; };
+    Record first = { .panel = first_panel; .tag = 3; };
+    Coordinates second_point = { .x = 9; .y = 2; };
+    Panel second_panel = { .position = second_point; .kind = 11; };
+    Record second = { .panel = second_panel; .tag = 4; };
+    *!Record parent = null;
+    if (choose) { parent = &!first; } else { parent = &!second; };
+    *!Panel panel = &!(*parent).panel;
+    *!Coordinates group = &!(*panel).position;
+    *i32 child = &(*group).x;
+    i32 seen = read_position(child);
+    first.panel.position.x = 11;
+    seen
+};
+if (inspect(true) != 7 || inspect(false) != 9) { core.system_panic(); };
+%%end"#;
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let program = prepare_initializer_test(source, layout);
+        let checked = analyze_scalar_build(&program);
+        assert!(checked.diagnostics().is_empty(), "{layout:?}: {:?}", checked.diagnostics());
+        for (route, module) in [
+            ("standalone", emit_scalar_build_single_module_llvm(&checked).unwrap()),
+            ("project", emit_scalar_build_project_llvm(&checked).unwrap()),
+        ] {
+            let ir = module.to_text();
+            let context = Context::create();
+            context.create_module_from_ir(inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(
+                ir.as_bytes(), "joined deep inline checked loan")).unwrap().verify().unwrap();
+            if let Some(dir) = std::env::var_os("WOSY_JOINED_NESTED_CHILD_IR_DIR") {
+                let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                std::fs::write(std::path::PathBuf::from(dir).join(format!("{target}-{route}-deep.ll")), ir).unwrap();
+            }
+        }
+        let invalid = source.replace("i32 seen = read_position(child);
+    first.panel.position.x = 11;",
+            "first.panel.position.x = 11;
+    i32 seen = read_position(child);");
+        assert_ne!(invalid, source);
+        let program = prepare_initializer_test(&invalid, layout);
+        let rejected = analyze_scalar_build(&program);
+        let issued = invalid.find("&(*group).x").unwrap() as u32;
+        assert!(rejected.diagnostics().iter().any(|d| d.code == "B0003"
+            && d.labels.iter().skip(1).any(|label| label.span.range.start == issued)),
+            "{layout:?}: {:?}", rejected.diagnostics());
+    }
+}

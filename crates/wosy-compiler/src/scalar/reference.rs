@@ -463,8 +463,8 @@ pub(super) struct ReferenceFlowBuilder<'a> {
     deferred_reborrow_roots: Vec<(ReferenceBindingId, super::control::DeferredReborrowRoot, CfgPointId, ReferenceOriginId)>,
     deferred_local_reborrow: bool,
     joined_local_reborrow: bool,
-    has_joined_root_reborrow: bool,
-    joined_mutable_child: Option<ReferenceBindingId>,
+    joined_root_reborrow: Option<CfgPointId>,
+    joined_mutable_children: HashSet<ReferenceBindingId>,
     joined_reborrow_call_admission: Option<bool>,
     pub(super) source: SourceIdentity,
     pub(super) function_span: ByteSpan,
@@ -635,8 +635,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
             deferred_reborrow_roots: Vec::new(),
             deferred_local_reborrow: local_reborrow && call_sites.call_occurrences.is_empty(),
             joined_local_reborrow: local_reborrow,
-            has_joined_root_reborrow: false,
-            joined_mutable_child: None,
+            joined_root_reborrow: None,
+            joined_mutable_children: HashSet::new(),
             joined_reborrow_call_admission: None,
             source: source.clone(),
             function_span: function.span,
@@ -3743,7 +3743,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                     }
                                 }
                             }
-                            let joined_mode = if !self.has_joined_root_reborrow || self.joined_mutable_child.as_ref() == Some(&binding) {
+                            let joined_mode = if self.joined_root_reborrow.is_none() || self.joined_mutable_children.contains(&binding) {
                                 ScalarReferenceMutability::Mutable
                             } else {
                                 ScalarReferenceMutability::Shared
@@ -3758,11 +3758,14 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 let row = |ty: &ScalarType| matches!(ty, ScalarType::Struct(_))
                                     && aggregate::ordinary_inline_row(ty, &|id| self.structs.iter().find(|row| row.id == *id));
                                 let Some(field_type) = checked_types.places.get(&place_ordinal) else { return false; };
-                                if self.has_joined_root_reborrow {
-                                    // Accept one direct scalar projection of the proved
-                                    // selected inline record, never an indexed descendant.
-                                    if self.joined_mutable_child.as_ref() != Some(&binding) || !row(inner)
-                                        || !aggregate::ordinary_value(field_type) || direct_checked_field_base(place).is_none()
+                                if self.joined_root_reborrow.is_some() {
+                                    // Follow each resolved inline field from an authored
+                                    // holder in the joined family. Do not infer authority
+                                    // for indexed descendants, even for a literal index.
+                                    let child_is_typed = aggregate::ordinary_value(field_type)
+                                        || (*mutability == ScalarReferenceMutability::Mutable && row(field_type));
+                                    if !self.joined_mutable_children.contains(&binding) || !row(inner)
+                                        || !child_is_typed || direct_checked_field_base(place).is_none()
                                     { return false; }
                                 } else if !(aggregate::ordinary_value(field_type)
                                     || (*mutability == ScalarReferenceMutability::Mutable && row(field_type)
@@ -3795,8 +3798,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                         Some(ScalarType::CheckedReference { mutability: output_mode, inner })
                                             if output_mode == mutability && inner.as_ref() == field_type)
                             });
-                            if (*mutability == ScalarReferenceMutability::Shared || !self.has_joined_root_reborrow
-                                || self.joined_mutable_child.as_ref() == Some(&binding))
+                            if (*mutability == ScalarReferenceMutability::Shared || self.joined_root_reborrow.is_none()
+                                || self.joined_mutable_children.contains(&binding))
                                 && joined_source && self.joined_local_reborrow
                                 && matches!(binding.kind, ReferenceBindingKind::Declared)
                                 && *self.joined_reborrow_call_admission.get_or_insert_with(|| {
@@ -3811,10 +3814,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                     CfgPointKind::ReborrowThrough { mode: *mutability, place: proof_place.clone().into_owned(), pointer_point },
                                     span, scope, None,
                                 );
-                                if self.has_joined_root_reborrow {
+                                if self.joined_root_reborrow.is_some() {
                                     self.proof_points.joined_reborrow_descendants.push(point);
                                 } else {
-                                    self.has_joined_root_reborrow = true;
+                                    self.joined_root_reborrow = Some(point);
                                 }
                                 self.aggregate_facts.receipt_loan_sinks.insert(point, vec![pointer_point]);
                                 return Ok(ReferenceValue::Uncomputed);
@@ -6396,8 +6399,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             {
                                 self.proof_points.checked_shared_copy_installs.push(bind);
                             }
-                            if self.has_joined_root_reborrow && receiver == 0
-                                && self.joined_mutable_child.is_none()
+                            if receiver == 0
+                                && (self.joined_root_reborrow == Some(value)
+                                    || self.proof_points.joined_reborrow_descendants.last() == Some(&value))
                                 && matches!(ty, ScalarType::CheckedReference {
                                     mutability: ScalarReferenceMutability::Mutable, inner,
                                 } if aggregate::ordinary_value(inner)
@@ -6408,9 +6412,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 && self.cfg.points[value.0].successors.as_slice() == [bind]
                                 && self.cfg.points[value.0].scope == self.cfg.points[bind.0].scope
                             {
-                                self.joined_mutable_child = Some(binding.clone());
+                                self.joined_mutable_children.insert(binding.clone());
                             }
-                            if self.has_joined_root_reborrow && receiver == 0
+                            if self.joined_root_reborrow.is_some() && receiver == 0
                                 && matches!(ty, ScalarType::CheckedReference {
                                     mutability: ScalarReferenceMutability::Shared, inner,
                                 } if aggregate::ordinary_value(inner))
@@ -8182,7 +8186,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         }
                     }
                     if capture.is_none()
-                        && (self.proof_points.pending_named_reborrow.is_some() || self.has_projected_child || self.has_joined_root_reborrow)
+                        && (self.proof_points.pending_named_reborrow.is_some() || self.has_projected_child || self.joined_root_reborrow.is_some())
                         && matches!(&self.cfg.points[pointer_point.0].kind,
                             CfgPointKind::Read { binding } if matches!(self.binding_types.get(binding),
                                 Some(ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Mutable, inner })
@@ -8190,7 +8194,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                         ScalarPlace::Dereference { pointer, .. } => matches!(pointer.as_ref(),
                                             ScalarExpression::Name { .. })
                                             && aggregate::ordinary_value(inner) && **inner == output_types[position],
-                                        place @ ScalarPlace::Index { .. } => self.has_joined_root_reborrow
+                                        place @ ScalarPlace::Index { .. } => self.joined_root_reborrow.is_some()
                                             && self.exact_indexed_store_type(place, slot.destination, inner, &output_types[position]),
                                         place => self.has_projected_child && aggregate::ordinary_value(&output_types[position])
                                             && matches!(direct_checked_field_base(place),
@@ -12022,7 +12026,7 @@ fn joined_root_reborrow_binding<'a>(
     let mut holders = HashMap::from([(child_binding, point.id)]);
     let mut descendants = BTreeMap::new();
     let mut returned_aliases = BTreeMap::new();
-    let mut exclusive_descendant = false;
+    let mut exclusive_descendants = BTreeSet::new();
     let nested = point.scope != ReferenceScopeId(0);
     let mut nested_exit = None;
     let mut next_pointee = &pointee_reads[pointee_reads.partition_point(|id| *id <= child.id)..];
@@ -12056,16 +12060,19 @@ fn joined_root_reborrow_binding<'a>(
                     let pointer = match place {
                         ScalarPlace::Dereference { pointer, .. } => pointer.as_ref(),
                         place => match direct_checked_field_base(place) {
-                            Some((pointer, ScalarFieldReference::Resolved(_))) if writable && birth == point.id => pointer,
+                            Some((pointer, ScalarFieldReference::Resolved(_))) if writable => pointer,
                             _ => return None,
                         },
                     };
                     if *mode == ScalarReferenceMutability::Mutable {
-                        if !mutable || birth != point.id || exclusive_descendant {
+                        // A single exclusive successor per issuance preserves the
+                        // selected chain. Other shapes still need separate proof.
+                        if !mutable || !writable || !exclusive_descendants.insert(birth) {
                             return None;
                         }
-                        exclusive_descendant = true;
-                    } else if writable && birth != point.id {
+                    } else if writable && birth != point.id
+                        && direct_checked_field_base(place).is_none()
+                    {
                         return None;
                     }
                     if descendant_sites.binary_search(&deref.id).is_err()
@@ -22490,7 +22497,7 @@ fn build_function_reference_cfg(
     }
     let mut provisional_origin_index = (has_flow
         && (builder.proof_points.pending_named_reborrow.is_some()
-            || builder.has_joined_root_reborrow)).then_some(builder.origin_index);
+            || builder.joined_root_reborrow.is_some())).then_some(builder.origin_index);
     let mut aggregate = std::mem::take(&mut builder.aggregate_result);
     if let ScalarDescriptorCandidates::One(_, marker) = &builder.proof_points.backing_descriptor_install {
         aggregate.passive_descriptor_read = passive_descriptor_read(
@@ -22727,7 +22734,7 @@ fn build_function_reference_cfg(
                 }
             }
         }
-        if builder.has_joined_root_reborrow {
+        if builder.joined_root_reborrow.is_some() {
             errors.extend(provisional.iter().cloned());
         } else {
             errors.extend(provisional.iter().filter(|error| matches!(error,
@@ -22746,7 +22753,7 @@ fn build_function_reference_cfg(
                 }
             )).cloned());
         }
-        if !builder.has_joined_root_reborrow && !provisional.is_empty() {
+        if !builder.joined_root_reborrow.is_some() && !provisional.is_empty() {
             // Guarded holders are subject to the ordinary loan rules. Retain
             // the exact conflicting projected loan rather than misdiagnosing
             // the authored null guard when its backing is already present.
