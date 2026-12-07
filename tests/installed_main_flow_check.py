@@ -7,6 +7,7 @@ import subprocess
 from itertools import product
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -315,6 +316,36 @@ def ordinary_command(tool, arguments):
     return command
 
 
+def run_ordinary(tool, arguments, *, cwd, env=None):
+    """Wait for shared capacity without restaging verified package images.
+
+    An ordinary Build is never run outside the coordinator, and a refusal is
+    never counted as matching CLI behavior. Only the coordinator's precise
+    pre-execution disk-floor message is retryable; the command's own outcome,
+    including a real failure, always reaches the existing parity assertions.
+    """
+    command = ordinary_command(tool, arguments)
+    if len(command) == len(arguments) + 1:
+        return subprocess.run(command, cwd=cwd, env=env, capture_output=True, timeout=240)
+    capacity = b"Shared build needs 1600 MiB free; found "
+    cutoff = time.monotonic() + 180
+    warned = False
+    while True:
+        result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, timeout=240)
+        if result.returncode != 73 or result.stdout or not result.stderr.startswith(capacity):
+            return result
+        suffix = result.stderr[len(capacity):]
+        free, separator, unit = suffix.partition(b" ")
+        if not separator or not free.isdigit() or unit != b"MiB.\n":
+            return result
+        if not warned:
+            print(f"waiting for ordinary Build capacity: {tool} (first refusal: {free.decode()} MiB)", flush=True)
+            warned = True
+        if time.monotonic() >= cutoff:
+            raise AssertionError(("shared capacity stayed below the Build floor", arguments, result.stderr))
+        time.sleep(5)
+
+
 def standard_command_parity(binary, incumbent):
     binary, incumbent = (Path(path).absolute() for path in (binary, incumbent))
     cases = (
@@ -332,7 +363,7 @@ def standard_command_parity(binary, incumbent):
         fixture(project, "true", single=True)
 
         def run(tool, argv):
-            done = subprocess.run(ordinary_command(tool, argv), cwd=project, capture_output=True, timeout=240)
+            done = run_ordinary(tool, argv, cwd=project)
             return done.returncode, done.stdout, done.stderr
 
         for argv in cases:
@@ -361,7 +392,7 @@ def standard_command_lifecycle(binary, incumbent):
 
             def run(*argv):
                 env = dict(os.environ, WOSY_TEST_RECEIPT_PATH=str(trace))
-                done = subprocess.run(ordinary_command(tool, argv), cwd=project, env=env, capture_output=True, timeout=240)
+                done = run_ordinary(tool, argv, cwd=project, env=env)
                 return done.returncode, done.stdout, done.stderr
 
             # Build and Run succeed before any Check. Warm Check can neither
@@ -384,6 +415,7 @@ def standard_command_lifecycle(binary, incumbent):
             assert run("run", "app")[0] == 0
             if prefix == "paired":
                 assert (project / ".wosy/incremental-daemon").is_dir()
+            print(f"{prefix}: Parse, Build and Run before Check; two Checks preserved executable; Run after Check", flush=True)
 
 
 def reject_modified_install(path):
