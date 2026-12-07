@@ -10666,3 +10666,34 @@ u8() inspect = fn {
     assert!(diagnostics.iter().any(|entry| entry.message == "array elements cannot be moved individually"),
         "{diagnostics:?}");
 }
+
+#[test]
+fn captured_previous_checked_results_keep_their_real_heap_owners() {
+    let text = "%%start
+struct Cell { u8 value; }
+*Cell(u8) make = fn(input) {
+    Cell item = { .value = input; };
+    &item
+};
+u8() inspect = fn {
+    *Cell left = make(3);
+    *Cell right = make(8);
+    *Cell first, *Cell second = (left, right = make(4), make(7));
+    u8 first_seen = (*first).value;
+    u8 second_seen = (*second).value;
+    u8 left_seen = (*left).value;
+    u8 right_seen = (*right).value;
+    first_seen + 2 * second_seen + 4 * left_seen + right_seen
+};
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{layout:?}: {:?}", build.diagnostics());
+        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = emitted.expect("retain physical ownership of both old automatic results").to_text();
+            assert!(llvm.contains("assignment_previous"));
+            assert!(llvm.contains("return_result_release"));
+        }
+    }
+}
