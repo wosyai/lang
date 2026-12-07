@@ -10148,11 +10148,8 @@ u8() inspect = fn {
         // The feature remains gated in the public compiler until the complete
         // pass, including ABI and ownership-bearing values, is qualified.
         // Exercise the real preparation and emitter under that development gate.
-        assert_eq!(declarations.diagnostics.len(), 4);
-        declarations.diagnostics.retain(|entry| !matches!(entry.message.as_str(),
-            "enum payload layout and construction are not implemented" |
-            "enum construction is not implemented" |
-            "value match is not implemented"));
+        assert_eq!(declarations.diagnostics().len(), 4);
+        declarations.clear_enum_development_gate_for_internal_test();
         let prepared = prepare_scalar_project(vec![(declarations, Vec::new())],
             vec![source.clone()], ScalarPreparationInputs { target_layout })
             .unwrap_or_else(|error| panic!("{target_layout:?}: {:?}", error.diagnostics));

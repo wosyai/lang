@@ -2320,6 +2320,14 @@ pub struct ScalarSourceDeclarations {
 }
 
 impl ScalarSourceDeclarations {
+    #[cfg(test)]
+    pub(crate) fn clear_enum_development_gate_for_internal_test(&mut self) {
+        self.diagnostics.retain(|entry| !matches!(entry.message.as_str(),
+            "enum payload layout and construction are not implemented" |
+            "enum construction is not implemented" |
+            "value match is not implemented"));
+    }
+
     pub fn source(&self) -> &SourceIdentity {
         &self.source
     }
