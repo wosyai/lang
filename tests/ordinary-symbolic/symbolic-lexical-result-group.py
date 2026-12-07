@@ -156,12 +156,13 @@ with tempfile.TemporaryDirectory(prefix="dev3-affine-group-") as directory:
     ):
         (root / "wosy.toml").write_text(manifest.format(output=target), encoding="utf-8")
         argument = "input + 2" if offset == 1 else "2 - input"
+        guard = "input < 120" if offset == 1 else "input > -120"
         receiver = ("i8 first = 0; i8 second = 0; first, second = " if assigned
                     else "i8 first, i8 second = ")
         sample.write_text(f"""%%start
 (i8, i8)(i8) pair = fn(value) {{ if (value > 0) {{ value, 1 }} else {{ 0, value }} }};
 unit(i8) audit = fn(input) {{
-    if (input > -120 && input < 120) {{
+    if ({guard}) {{
         {receiver}pair({argument});
         core.require(second <= first, {report(194, "MIXED-SHIFT")});
         core.require(first <= 0, {report(195, "SHIFTED", "first")});
