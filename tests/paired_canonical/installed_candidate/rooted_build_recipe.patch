@@ -632,10 +632,10 @@ index 0000000..eb0b069
 +}
 diff --git a/crates/wosy-cli/src/canonical_check_owner.rs b/crates/wosy-cli/src/canonical_check_owner.rs
 new file mode 100644
-index 0000000..69afdf3
+index 0000000..dbb477d
 --- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_owner.rs
-@@ -0,0 +1,286 @@
+@@ -0,0 +1,320 @@
 +//! Version 7 of the packaged private exchange. Custody is acquired before the
 +//! compiler loads the project. The same prepared compiler then evaluates and
 +//! renders its own result; the companion never parses or evaluates the program.
@@ -717,6 +717,27 @@ index 0000000..69afdf3
 +type AdmittedFiles = std::collections::BTreeMap<
 +    wosy_project::SourceIdentity, (NodeId, NodeId, wosy_syntax::CanonicalCstRoot),
 +>;
++
++
++/// The client supplies the already observed authored roster, but cannot
++/// choose a different compiler target or stale configuration for the owner.
++fn verify_primary_configuration(
++    expected_target: &str, profile: &str, categories: &[String],
++    configuration: &wosy_project::ProjectConfiguration,
++    manifest_digest: [u8; 32], actual: &Selected,
++) -> Result<()> {
++    let (_, _, artifact, _) = configuration.artifact_profile(expected_target, profile)?;
++    if actual.manifest_digest != manifest_digest
++        || actual.target != expected_target
++        || actual.categories != categories
++        || actual.layout != artifact.target_layout()?
++        || actual.opaque_artifact != configuration.builders.contains_key(&artifact.builder)
++        || actual.exports != artifact.exports
++    {
++        return Err("Check selection differs from its resolved configuration owner".into());
++    }
++    Ok(())
++}
 +
 +fn authenticated_owner_selection(
 +    root: &Path, demand: &CheckDemand, image: [u8; 32], selected: Selected, mut admitted: AdmittedFiles,
@@ -890,9 +911,15 @@ index 0000000..69afdf3
 +                _ => return Err("invalid dependency owner roster disposition".into()),
 +            }
 +            // Reuse project resolution; no compiler or source parsing here.
-+            let (_, _, dependencies) = wosy_project::ProjectConfiguration::load_with_dependency_check_targets(root)?;
++            let (configuration, manifest, dependencies) = wosy_project::ProjectConfiguration::load_with_dependency_check_targets(root)?;
 +            let mut owners = Vec::with_capacity(1 + dependencies.len());
-+            let Some((selection, files)) = prepare_owner(root, target, profile, demand, image, store, shares_build_client, r, w, |_| Ok(())).await? else {
++            let Some((selection, files)) = prepare_owner(root, target, profile, demand, image, store, shares_build_client, r, w,
++                |actual| {
++                    let expected_target = configuration.resolve_target(target)?;
++                    let project = wosy_project::ProjectContext::from_manifest(root, &expected_target, manifest.as_table())?;
++                    verify_primary_configuration(&expected_target, profile, &project.comment_categories,
++                        &configuration, *blake3::hash(manifest.raw().as_bytes()).as_bytes(), actual)
++                }).await? else {
 +                return Ok(());
 +            };
 +            owners.push(super::canonical_check_queries::OwnerQueries::new(selection, files));
@@ -913,7 +940,14 @@ index 0000000..69afdf3
 +            }
 +            super::canonical_check_queries::exchange_roster(storage, owners, r, w).await?;
 +        } else {
-+            let Some((selection, files)) = prepare_owner(root, target, profile, demand, image, store, shares_build_client, r, w, |_| Ok(())).await?
++            let (configuration, manifest) = wosy_project::ProjectConfiguration::load_with_manifest(root)?;
++            let Some((selection, files)) = prepare_owner(root, target, profile, demand, image, store, shares_build_client, r, w,
++                |actual| {
++                    let expected_target = configuration.resolve_target(target)?;
++                    let project = wosy_project::ProjectContext::from_manifest(root, &expected_target, manifest.as_table())?;
++                    verify_primary_configuration(&expected_target, profile, &project.comment_categories,
++                        &configuration, *blake3::hash(manifest.raw().as_bytes()).as_bytes(), actual)
++                }).await?
 +                else { return Ok(()); };
 +            super::canonical_check_queries::exchange(storage, selection, files, r, w).await?;
 +        }
@@ -923,7 +957,7 @@ index 0000000..69afdf3
 +        Ok(())
 +}
 diff --git a/crates/wosy-cli/src/canonical_check_queries.rs b/crates/wosy-cli/src/canonical_check_queries.rs
-index 4627236..ac80b4d 100644
+index 4627236..c952df7 100644
 --- a/crates/wosy-cli/src/canonical_check_queries.rs
 +++ b/crates/wosy-cli/src/canonical_check_queries.rs
 @@ -2,7 +2,7 @@
@@ -935,7 +969,7 @@ index 4627236..ac80b4d 100644
  use wosy_protocol::{NodeId, canonical_check_value::ScalarFact};
  use super::canonical_check_owner::{read, send, Result};
 
-@@ -62,51 +62,224 @@ enum Reply {
+@@ -62,51 +62,226 @@ enum Reply {
      Committed,
  }
 
@@ -1074,6 +1108,7 @@ index 4627236..ac80b4d 100644
 +// The installed owner can call the compiler's synchronous memo seam while
 +// the same graph owner performs async transactions. Requests remain inside
 +// the daemon; the command socket protocol and its ownership do not change.
++#[cfg(feature = "internal-checker")]
 +mod direct {
 +    use super::*;
 +    use std::rc::Rc;
@@ -1189,6 +1224,7 @@ index 4627236..ac80b4d 100644
 +    }
  }
 
++#[cfg(feature = "internal-checker")]
 +pub(super) use direct::evaluate as evaluate_canonical_locally;
 +
  fn confirm(confirmed: &mut BTreeMap<[u8; 32], ConfirmedQuery>, key: [u8; 32], node: ConfirmedQuery) -> Result<()> {
