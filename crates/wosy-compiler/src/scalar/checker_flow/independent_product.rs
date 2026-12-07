@@ -364,6 +364,104 @@ impl ProductComposition {
         Some(None)
     }
 
+    pub(in super::super) fn finish_output(
+        self, caller: &FunctionCallSites, root: FinalOutputSlot,
+        slots: &HashMap<&ReferenceBindingId, usize>, work: &mut usize,
+    ) -> Option<ProductReceipt> {
+        use super::super::{control::BlockItem, reference::{CheckerOrdinaryBoolean as Bool, PlainNameIdentity}};
+        fn split(
+            predicate: &Bool, inputs: Vec<Rc<IntegerSet>>, bindings: &[IntegerPairPartitionOutput],
+            slots: &HashMap<&ReferenceBindingId, usize>, work: &mut usize,
+        ) -> Option<(Vec<Vec<Rc<IntegerSet>>>, Vec<Vec<Rc<IntegerSet>>>)> {
+            match predicate {
+                Bool::Constant(v) => return Some(if *v {(vec![inputs],vec![])}else{(vec![],vec![inputs])}),
+                Bool::Not(inner) => {
+                    let (yes,no)=split(inner,inputs,bindings,slots,work)?;
+                    return Some((no,yes));
+                }
+                Bool::And(pair) | Bool::Or(pair) => {
+                    let (mut yes,mut no)=split(&pair[0],inputs,bindings,slots,work)?;
+                    let and=matches!(predicate,Bool::And(_));
+                    let open=if and {std::mem::take(&mut yes)}else{std::mem::take(&mut no)};
+                    for input in open {
+                        let (y,n)=split(&pair[1],input,bindings,slots,work)?;
+                        yes.extend(y); no.extend(n);
+                    }
+                    return Some((yes,no));
+                }
+                _ => (),
+            }
+            let (left,right,relation) = match predicate {
+                Bool::Integer(p) => (bindings.get(*slots.get(&p.binding)?)?.clone(),
+                    IntegerPairPartitionOutput::Singleton(Rc::new(IntegerSet::singleton(&p.bound))),IntegerRelation::from_operator(&p.operator)?),
+                Bool::Lexical(p) if !p.contextual => (
+                    bindings.get(*slots.get(&p.operands[0])?)?.clone(),
+                    bindings.get(*slots.get(&p.operands[1])?)?.clone(),p.relation),
+                _ => return None,
+            };
+            let select = |mut cells: Vec<Rc<IntegerSet>>, wanted: IntegerRelation, work: &mut usize| {
+                match (expression_axis(&left), expression_axis(&right)) {
+                    (None,None) => {
+                        let yes = wanted.accepts(evaluate_at(&left,&[])?.cmp(&evaluate_at(&right,&[])?));
+                        return Some(if yes {vec![cells]}else{vec![]});
+                    }
+                    (Some(a), Some(b)) if a != b => {
+                        // The Cartesian carrier represents this predicate exactly
+                        // only if one side has a single possible value.
+                        let l = if let Some(v)=cells[a].singleton_value() {Some(evaluate_one(&left,v)?)} else {None};
+                        let r = if let Some(v)=cells[b].singleton_value() {Some(evaluate_one(&right,v)?)} else {None};
+                        if let Some(value)=l {
+                            return select_literal(cells,&right,wanted.reversed(),&value,work);
+                        }
+                        if let Some(value)=r {
+                            return select_literal(cells,&left,wanted,&value,work);
+                        }
+                        return None;
+                    }
+                    (Some(a), Some(_)) => {
+                        let id = IntegerAffineTransform::unit(false,BigInt::default());
+                        let affine = match &right { IntegerPairPartitionOutput::InputAffine(_,t)=>t.as_ref(),_=>&id };
+                        let actual = match &left { IntegerPairPartitionOutput::InputAffine(_,t)=>AxisProofValue::Affine(t),_=>AxisProofValue::Identity };
+                        let Some((values,_))=rejected_entry_relation(cells.get(a)?,actual,wanted.complement(),affine,work)?
+                            else{return Some(vec![])};
+                        cells[a]=values; return Some(vec![cells]);
+                    }
+                    (Some(_),None) => return select_literal(cells,&left,wanted,&evaluate_at(&right,&[])?,work),
+                    (None,Some(_)) => select_literal(cells,&right,wanted.reversed(),&evaluate_at(&left,&[])?,work),
+                }
+            };
+            let yes=select(inputs.clone(),relation,work)?;
+            let no=select(inputs,relation.complement(),work)?;
+            Some((yes,no))
+        }
+        let mut pieces=Vec::new();
+        let mut stack=self.lanes.into_iter().map(|(cells, values)|(cells,Rc::new(values),root)).collect::<Vec<_>>();
+        while let Some((domains,binding,tail))=stack.pop() {
+            if let Some(PlainNameIdentity::Lexical(id))=caller.prepared_plain_name(tail.expression) {
+                pieces.push(ProductPiece { inputs:domains, span:tail.span, output:binding.get(*slots.get(id)?)?.clone() });
+                continue;
+            }
+            let ConditionalRegion::Value{condition,then_block,else_block,..}=caller.conditionals.get(&tail.expression)?
+                else {return None;};
+            let predicates=&caller.structure;
+            let fallback;
+            let predicate=if let Some(predicate)=predicates.checker_ordinary_booleans.get(condition) {predicate}
+                else {
+                    fallback=if let Some(c)=predicates.checker_ordinary_integer_comparisons.get(condition) {Bool::Lexical(c.clone())}
+                        else if let Some(CheckerPredicate::Integer(c))=predicates.checker_branches.get(condition) {Bool::Integer(c.clone())}
+                        else {return None;};
+                    &fallback
+                };
+            let (yes,no)=split(predicate,domains,&binding,slots,work)?;
+            for (boxen,block) in [(no,else_block),(yes,then_block)] {
+                let [BlockItem{kind:BlockItemKind::FinalOutput(slot),..}]=caller.structure.blocks.get(block.0)?.items.as_slice()
+                    else {return None;};
+                stack.extend(boxen.into_iter().map(|cells|(cells,Rc::clone(&binding),*slot)));
+            }
+        }
+        let receipt=ProductReceipt {entry:self.entry,pieces};
+        receipt.covers(&receipt.entry,work)?.then_some(receipt)
+    }
     pub(in super::super) fn finish(self, span: super::super::ByteSpan, work: &mut usize)->Option<ProductReceipt> {
         let product=ProductReceipt {entry:self.entry, pieces:self.lanes.into_iter().map(|(inputs,mut outputs)| {
             Some(ProductPiece{span,inputs,output:outputs.pop()?})
@@ -508,4 +606,31 @@ pub(super) fn transform_expression(expr: &IntegerPairPartitionOutput, transform:
             else { IntegerPairPartitionOutput::InputAffine(*axis, Rc::new(combined)) }
         }
     })
+}
+
+
+fn evaluate_one(expr: &IntegerPairPartitionOutput, value: &BigInt) -> Option<BigInt> {
+    Some(match expr {
+        IntegerPairPartitionOutput::InputAlias(_) => value.clone(),
+        IntegerPairPartitionOutput::InputAffine(_, t) => t.apply_point(value),
+        IntegerPairPartitionOutput::Singleton(v) => v.singleton_value()?.clone(),
+    })
+}
+
+fn select_literal(
+    mut cells: Vec<Rc<IntegerSet>>, expr: &IntegerPairPartitionOutput,
+    wanted: IntegerRelation, value: &BigInt, work: &mut usize,
+) -> Option<Vec<Vec<Rc<IntegerSet>>>> {
+    let (axis, relation, cut) = match expr {
+        IntegerPairPartitionOutput::InputAlias(axis) => (*axis, wanted, value.clone()),
+        IntegerPairPartitionOutput::InputAffine(axis,t) => {
+            let (relation,cut) = t.pull_back_cut(wanted,value);
+            (*axis,relation,cut)
+        }
+        _ => return None,
+    };
+    let domain=cells.get_mut(axis)?;
+    charge_call_work(work,domain.interval_count().saturating_add(1))?;
+    let kept=domain.keep_relation(relation,&cut);
+    if kept.is_empty() {Some(vec![])} else {*domain=Rc::new(kept);Some(vec![cells])}
 }

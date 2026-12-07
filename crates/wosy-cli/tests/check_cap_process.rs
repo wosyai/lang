@@ -7538,6 +7538,15 @@ fn independent_derived_import_arguments_keep_the_sources_of_both_derived_values(
                     assert!(diagnostic.contains("select_claim") && diagnostic.contains("proof obligation failed"),"{diagnostic}");
                 }
             }
+            let conditional = correlated.replace("            selected",
+                "            if (first < 6 && selected > second) { selected } else { first }");
+            fs::write(project.0.join("src/main.w"),&conditional).unwrap();
+            fs::write(project.0.join("dep/src/main.w"),provider).unwrap();
+            assert_terminal(&project.run(flags),0,b"",b"");
+            fs::write(project.0.join("src/main.w"),conditional.replace("else { first }","else { second }")).unwrap();
+            let result=project.run(flags);
+            assert_eq!(result.status.code(),Some(1),"{result:?}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("consumer_claim"));
             let repeated_app = correlated.replace("            selected",
                 "            i16 same = depmod.coincident(selected,selected,selected);\n            same")
                 .replace("out == core.old(x) + 1", "out >= 4");
