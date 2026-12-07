@@ -181,15 +181,12 @@ fn resolve_expression_types(
             for argument in arguments { resolve_expression_types(argument, names, generics); }
         }
         ScalarExpression::Call {
-            receiver,
             type_arguments,
             arguments,
             ..
         } => {
-            if receiver.as_deref() != Some("core") {
-                for argument in type_arguments {
-                    argument.ty = resolve_scoped_type(&argument.ty, names, generics);
-                }
+            for argument in type_arguments {
+                argument.ty = resolve_scoped_type(&argument.ty, names, generics);
             }
             for argument in arguments {
                 resolve_expression_types(argument, names, generics);
@@ -1185,20 +1182,14 @@ fn resolve_expression_types_project(
             for argument in arguments { resolve_expression_types_project(argument, declarations, current_module, generics); }
         }
         ScalarExpression::Call {
-            receiver,
             type_arguments,
             arguments,
             ..
         } => {
-            if receiver.as_deref() != Some("core") {
-                for argument in type_arguments {
-                    argument.ty = resolve_scoped_type_in_project(
-                        &argument.ty,
-                        declarations,
-                        current_module,
-                        generics,
-                    );
-                }
+            for argument in type_arguments {
+                argument.ty = resolve_scoped_type_in_project(
+                    &argument.ty, declarations, current_module, generics,
+                );
             }
             for argument in arguments {
                 resolve_expression_types_project(argument, declarations, current_module, generics);

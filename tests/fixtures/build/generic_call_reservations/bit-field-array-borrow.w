@@ -10,7 +10,7 @@ i8(*!Packet, i8) change_level = fn(target, next) {
 };
 Packet[2] packets = [
     { .on = false, .level = -3, .port = 15 },
-    { .on = true, .level = 5, .port = 14 },
+    { .on = true, .level = 5, .port = 14 }
 ];
 u64 index = 1;
 i8 previous = change_level(&!packets[index], -4);
