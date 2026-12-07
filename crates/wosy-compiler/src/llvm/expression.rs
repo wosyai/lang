@@ -119,6 +119,9 @@ pub(super) fn emit_expression<'ctx, 'module>(
                 ));
             }
             if let Some((slot, ty)) = state.storage.get(name).cloned() {
+                if ty == ScalarType::Unit {
+                    return Ok(EmitValue::Unit);
+                }
                 if memory::uses_address_value(&ty, state.layouts) {
                     return Ok(EmitValue::Basic(slot.into()));
                 }
@@ -134,6 +137,9 @@ pub(super) fn emit_expression<'ctx, 'module>(
                 ));
             }
             if let Some((global, ty)) = state.globals.get(name) {
+                if *ty == ScalarType::Unit {
+                    return Ok(EmitValue::Unit);
+                }
                 if memory::uses_address_value(&ty, state.layouts) {
                     return Ok(EmitValue::Basic(global.as_pointer_value().into()));
                 }

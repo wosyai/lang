@@ -156,6 +156,9 @@ fn storage_representation<'ctx>(
             let layout = crate::scalar::runtime_array_descriptor_layout(target_layout);
             (super::runtime_array::descriptor_type(context).into(), Some(layout.alignment), native.then_some(layout.size))
         }
+        // Unit has a place but no bytes. It is never a first-class LLVM
+        // value; a zero-byte slot only preserves the place for borrowing.
+        ScalarType::Unit => (context.i8_type().array_type(0).into(), None, native.then_some(0)),
         _ => {
             let storage = basic_type(context, leaf, target_layout)?;
             let bytes = if !native {
@@ -675,6 +678,9 @@ pub(super) fn load_place_value<'ctx>(
     pointer: PointerValue<'ctx>,
     ty: &ScalarType,
 ) -> Result<EmitValue<'ctx>, String> {
+    if *ty == ScalarType::Unit {
+        return Ok(EmitValue::Unit);
+    }
     if uses_address_value(ty, state.layouts) {
         return Ok(EmitValue::Basic(pointer.into()));
     }
@@ -1057,6 +1063,13 @@ pub(super) fn store_value<'ctx, 'module>(
     ty: &ScalarType,
     value: EmitValue<'ctx>,
 ) -> Result<(), String> {
+    if *ty == ScalarType::Unit {
+        return if matches!(value, EmitValue::Unit) {
+            Ok(())
+        } else {
+            Err("expected unit for zero-byte storage".into())
+        };
+    }
     if uses_address_value(ty, state.layouts) {
         let source = take_basic(value)?.into_pointer_value();
         copy_fixed_aggregate(context, state, destination, source, ty)?;

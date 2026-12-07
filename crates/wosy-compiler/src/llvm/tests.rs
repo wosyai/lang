@@ -10388,11 +10388,16 @@ if (a != 3 || b != 9 || count != 9 || choose(Choice::two) != 9 || record(Choice:
 fn tag_only_enum_evaluates_and_binds_zero_width_payloads() {
     let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
     let text = "%%start
-enum copy EmptyValue { none; value(u8[0]); }
+enum copy EmptyValue { none; value(unit,u8[0]); }
+enum copy SizedValue { none; value(unit,u8); }
+unit(*!u8) witness = fn(counter) { *counter = *counter + 1; };
 u8[0] nothing = [];
-EmptyValue tag = EmptyValue::value(nothing);
-u8 answer = match (tag) { none { 8 } value(empty) { 9 } };
-if (answer != 9) { core.system_panic(); };
+u8 count = 0;
+EmptyValue tag = EmptyValue::value(witness(&!count),nothing);
+u8 answer = match (tag) { none { 8 } value(empty,array) { empty; array; 9 } };
+SizedValue sized = SizedValue::value(witness(&!count),41);
+u8 number = match (sized) { none { 0 } value(empty,selected) { empty; selected } };
+if (answer != 9 || number != 41 || count != 2) { core.system_panic(); };
 %%end";
     let parsed = crate::parse_source(source.clone(), text.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
