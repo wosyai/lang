@@ -280,6 +280,25 @@ fn checked_edge(
     Ok(())
 }
 
+fn map_import_argument<'arg>(
+    body: &FunctionCallSites, slots: &HashMap<&ReferenceBindingId, usize>,
+    (site,argument): &'arg (OccurrenceOrdinal, super::super::reference::CheckerIntegerCallArgument),
+) -> Option<super::super::checker_flow::ArgumentSource<'arg>> {
+    use super::super::checker_flow::{ArgumentSource,IntegerAffineTransform};
+    use super::super::reference::{CheckerIntegerCallArgument, PlainNameIdentity};
+    let slot=|source| {
+        let PlainNameIdentity::Lexical(id)=body.prepared_plain_name(source)? else {return None;};
+        slots.get(id).copied()
+    };
+    Some(match argument {
+        CheckerIntegerCallArgument::Literal(v)=>ArgumentSource::Literal(v),
+        CheckerIntegerCallArgument::PlainName=>ArgumentSource::Slot(slot(*site)?),
+        CheckerIntegerCallArgument::AffineLexical {source,reflected,offset} =>
+            ArgumentSource::Affine(slot(*source)?,IntegerAffineTransform::unit(*reflected,offset.clone())),
+        _=>return None,
+    })
+}
+
 /// Capture and qualify the exact return of one closed imported activation.
 /// Keeping this separate from contract scheduling lets multiple client paths
 /// rely on the same checked evaluator rather than duplicating its semantics.
@@ -567,18 +586,8 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                 let mut plan=ProductComposition::new(entry.clone());
                 let mut slots: HashMap<_,_>=formals.iter().enumerate().map(|(i,id)|(id,i)).collect();
                 for (i,((_,actual,_),(_,_,origin,..))) in returns.iter().zip(&leaves).enumerate() {
-                    let mut args=origin.arguments.as_slice().iter().map(|(site,arg)|match arg {
-                        CheckerIntegerCallArgument::Literal(v)=>Some(ArgumentSource::Literal(v)),
-                        CheckerIntegerCallArgument::PlainName=> {
-                            let PlainNameIdentity::Lexical(id)=body.prepared_plain_name(*site)? else {return None;};
-                            Some(ArgumentSource::Slot(*slots.get(id)?))
-                        }
-                        CheckerIntegerCallArgument::AffineLexical { source, reflected, offset } => {
-                            let PlainNameIdentity::Lexical(id)=body.prepared_plain_name(*source)? else {return None;};
-                            Some(ArgumentSource::Affine(*slots.get(id)?, IntegerAffineTransform::unit(*reflected,offset.clone())))
-                        }
-                        _=>None,
-                    }).collect::<Option<Vec<_>>>()?;
+                    let mut args=origin.arguments.as_slice().iter().map(|arg|map_import_argument(body,&slots,arg))
+                        .collect::<Option<Vec<_>>>()?;
                     if matches!(actual,ActualCallResult::PartitionedInteger(_)) && args.len()>1 {
                         if !args.windows(2).all(|a| matches!((&a[0],&a[1]),(ArgumentSource::Slot(x),ArgumentSource::Slot(y)) if x==y)) {
                             return None;
@@ -696,18 +705,8 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                         let failure = if correlated_arguments {
                             let (plan, slots, _) = compose(&returns, &mut self.qualified.work)
                                 .ok_or(ProjectCheck::Unsupported)?;
-                            let args = arguments.iter().map(|(site, arg)| match arg {
-                                CheckerIntegerCallArgument::Literal(v) => Some(ArgumentSource::Literal(v)),
-                                CheckerIntegerCallArgument::PlainName => {
-                                    let PlainNameIdentity::Lexical(id) = body.prepared_plain_name(*site)? else { return None; };
-                                    Some(ArgumentSource::Slot(*slots.get(id)?))
-                                }
-                                CheckerIntegerCallArgument::AffineLexical { source, reflected, offset } => {
-                                    let PlainNameIdentity::Lexical(id)=body.prepared_plain_name(*source)? else {return None;};
-                                    Some(ArgumentSource::Affine(*slots.get(id)?, IntegerAffineTransform::unit(*reflected,offset.clone())))
-                                }
-                                _ => None,
-                            }).collect::<Option<Vec<_>>>().ok_or(ProjectCheck::Unsupported)?;
+                            let args = arguments.iter().map(|arg|map_import_argument(body,&slots,arg))
+                                .collect::<Option<Vec<_>>>().ok_or(ProjectCheck::Unsupported)?;
                             let guards = if repeated { Cow::Owned(vec![domain[0].clone(); args.len()]) }
                                 else { Cow::Borrowed(domain.as_slice()) };
                             let Some(reached_failure) = plan.verify_reached(&actual, &args, provider_body, &guards, goal, &mut self.qualified.work)
