@@ -260,6 +260,36 @@ impl<'proof, 'run, 'case> Job<'proof, 'run, 'case> {
     }
 }
 
+// Share the narrow local-source admission predicate between the bounded
+// command and its exact proof runner. The call itself is still checked against
+// the resolved owner, layout, and signature where the evidence is used.
+pub(super) fn same_package_product_edge(
+    caller: PreparedCallable, body: &FunctionCallSites,
+    origins: &[RankedScalarOrigin<'_>], calls: &ProjectCallSiteResults,
+) -> bool {
+    if !origins.iter().any(|(callee, ..)| callee.0 != caller.0) {
+        return false;
+    }
+    match body.boundary.results.as_slice() {
+        [result] if result.ty == ScalarType::Bool => true,
+        [result] if is_integer_type(&result.ty) && body.boundary.parameters.len() > 1 => {
+            origins.iter().all(|(callee, ..)| {
+                calls.function_body(callee.0, callee.1, None).is_some_and(|provider| {
+                    let Some(root) = provider.structure.blocks.get(provider.structure.root.0) else {
+                        return false;
+                    };
+                    matches!(root.items.as_slice(), [BlockItem { kind: BlockItemKind::FinalOutput(tail), .. }]
+                        if provider.conditionals.contains_key(&tail.expression)
+                            && super::super::checker_flow::ProductComposition::supports_output(provider, *tail))
+                        && provider.call_occurrences.is_empty()
+                        && provider.checker_pure_calling_frame()
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
 fn checked_edge(
     caller_target: PreparedCallable, caller: &ScalarModule, body: &FunctionCallSites,
     (target, _, origin, occurrence): RankedScalarOrigin<'_>,
@@ -759,25 +789,9 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
         if formals.is_empty() || formals.iter().zip(&body.boundary.parameters).any(|(_, input)| !is_integer_type(&input.ty) && input.ty != ScalarType::Bool) {
             return Ok(None);
         }
-        // A qualified edge can cross a source boundary without leaving the
-        // package. Both have canonical module and invocation identities, but
-        // keep genuinely local calls in their existing analysis route. The
-        // same-package integer route is limited to multi-axis calls with a
-        // closed, typed return shape; other known paths keep their evaluator.
-        let boolean_result = body.boundary.results[0].ty == ScalarType::Bool;
-        let closed_product = formals.len() > 1 && origins.iter().all(|(callee, ..)| {
-            runtime.calls.function_body(callee.0, callee.1, None).is_some_and(|provider| {
-                let Some(root) = provider.structure.blocks.get(provider.structure.root.0) else { return false; };
-                matches!(root.items.as_slice(), [BlockItem { kind: BlockItemKind::FinalOutput(tail), .. }]
-                    if provider.conditionals.contains_key(&tail.expression)
-                        && super::super::checker_flow::ProductComposition::supports_output(provider, *tail))
-                    && provider.call_occurrences.is_empty()
-                    && provider.checker_pure_calling_frame()
-            })
-        });
         if !origins.iter().any(|(callee, ..)| runtime.project.modules.get(callee.0)
-            .is_some_and(|owner| owner.source.project != source.project || owner.source.package != source.package
-                || ((boolean_result || closed_product) && callee.0 != target.0)))
+            .is_some_and(|owner| owner.source.project != source.project || owner.source.package != source.package))
+            && !same_package_product_edge(target, body, &origins, runtime.calls)
         { return Ok(None); }
         let mut leaves = Vec::with_capacity(origins.len());
         for &(provider, position, origin, occurrence) in &origins {
