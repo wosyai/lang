@@ -3796,6 +3796,30 @@ fn is_integer_literal_operand(expression: &ScalarExpression) -> bool {
     }
 }
 
+fn check_integer_mode_operands(
+    left: &ScalarExpression,
+    right: &ScalarExpression,
+    expected: Option<&ScalarType>,
+    mut check: impl FnMut(&ScalarExpression, Option<&ScalarType>) -> ScalarType,
+) -> (ScalarType, ScalarType) {
+    if let Some(expected) = expected.filter(|ty| is_integer_type(ty)) {
+        (check(left, Some(expected)), check(right, Some(expected)))
+    } else {
+        infer_integer_operands(left, right, check)
+    }
+}
+
+fn integer_mode_result(left: ScalarType, right: ScalarType, mismatch: impl FnOnce()) -> ScalarType {
+    if left == right && is_integer_type(&left) {
+        left
+    } else {
+        if !is_error_type(&left) && !is_error_type(&right) {
+            mismatch();
+        }
+        ScalarType::Error
+    }
+}
+
 fn infer_integer_operands(
     left: &ScalarExpression,
     right: &ScalarExpression,
@@ -4543,6 +4567,12 @@ fn check_expression_type_in_module(
             right,
             span,
         } => {
+            if matches!(operator, BinaryOperator::IntegerMode(..)) {
+                return check_expression_type_in_module_expected(
+                    expression, None, scope, visible_names, folded_names, module, modules,
+                    diagnostics, unsafe_context, overloads, inference,
+                );
+            }
             if is_homogeneous_bitwise(operator) {
                 return check_expression_type_in_module_expected(
                     expression, None, scope, visible_names, folded_names, module, modules,
@@ -5753,6 +5783,17 @@ fn check_expression_type_in_module_expected(
         span,
     } = expression
     {
+        if matches!(operator, BinaryOperator::IntegerMode(..)) {
+            let (left_type, right_type) = check_integer_mode_operands(left, right, expected, |operand, expected| {
+                expression_type_in_module_expected(
+                    operand, expected, scope, visible_names, folded_names, module, modules,
+                    diagnostics, unsafe_context, overloads, inference,
+                )
+            });
+            return integer_mode_result(left_type, right_type, || diagnostics.push(module_diagnostic(
+                module, "B0003", "arithmetic mode requires two operands of the same integer type", *span,
+            )));
+        }
         let comparison = matches!(
             operator,
             BinaryOperator::Equal
@@ -7880,6 +7921,16 @@ fn validate_unit_if_position_in_place(
 
 pub(super) fn operator(value: &str) -> BinaryOperator {
     match value {
+        "+@" => BinaryOperator::IntegerMode(super::IntegerArithmeticKind::Add, super::IntegerArithmeticMode::Wrapping),
+        "+|" => BinaryOperator::IntegerMode(super::IntegerArithmeticKind::Add, super::IntegerArithmeticMode::Saturating),
+        "-@" => BinaryOperator::IntegerMode(super::IntegerArithmeticKind::Subtract, super::IntegerArithmeticMode::Wrapping),
+        "-|" => BinaryOperator::IntegerMode(super::IntegerArithmeticKind::Subtract, super::IntegerArithmeticMode::Saturating),
+        "*@" => BinaryOperator::IntegerMode(super::IntegerArithmeticKind::Multiply, super::IntegerArithmeticMode::Wrapping),
+        "*|" => BinaryOperator::IntegerMode(super::IntegerArithmeticKind::Multiply, super::IntegerArithmeticMode::Saturating),
+        "/@" => BinaryOperator::IntegerMode(super::IntegerArithmeticKind::Divide, super::IntegerArithmeticMode::Wrapping),
+        "/|" => BinaryOperator::IntegerMode(super::IntegerArithmeticKind::Divide, super::IntegerArithmeticMode::Saturating),
+        "%@" => BinaryOperator::IntegerMode(super::IntegerArithmeticKind::Remainder, super::IntegerArithmeticMode::Wrapping),
+        "%|" => BinaryOperator::IntegerMode(super::IntegerArithmeticKind::Remainder, super::IntegerArithmeticMode::Saturating),
         "+" => BinaryOperator::Add,
         "-" => BinaryOperator::Subtract,
         "*" => BinaryOperator::Multiply,
@@ -9541,6 +9592,20 @@ fn check_expression_type(
             right,
             span,
         } => {
+            if matches!(operator, BinaryOperator::IntegerMode(..)) {
+                let (left_type, right_type) = check_integer_mode_operands(left, right, None, |operand, expected| {
+                    if let Some(expected) = expected {
+                        expression_type_expected(operand, expected, scope, visible_names, folded_names, program,
+                            diagnostics, unsafe_context, overloads, inference)
+                    } else {
+                        expression_type(operand, scope, visible_names, folded_names, program,
+                            diagnostics, unsafe_context, overloads, inference)
+                    }
+                });
+                return integer_mode_result(left_type, right_type, || diagnostics.push(diagnostic(
+                    program, "B0003", "arithmetic mode requires two operands of the same integer type", *span,
+                )));
+            }
             let literal_operands = float_literal_arithmetic_operands(operator, left, right, inference);
             if let Some(inferred) = infer_float_literal_arithmetic(literal_operands, left, right, |operand, expected| {
                 if let Some(expected) = expected {
@@ -10790,6 +10855,20 @@ fn check_expression_type_expected(
             span,
         } = expression
         {
+            if matches!(operator, BinaryOperator::IntegerMode(..)) {
+                let (left_type, right_type) = check_integer_mode_operands(left, right, Some(expected), |operand, expected| {
+                    if let Some(expected) = expected {
+                        expression_type_expected(operand, expected, scope, visible_names, folded_names, program,
+                            diagnostics, unsafe_context, overloads, inference)
+                    } else {
+                        expression_type(operand, scope, visible_names, folded_names, program,
+                            diagnostics, unsafe_context, overloads, inference)
+                    }
+                });
+                return integer_mode_result(left_type, right_type, || diagnostics.push(diagnostic(
+                    program, "B0003", "arithmetic mode requires two operands of the same integer type", *span,
+                )));
+            }
             let comparison = matches!(
                 operator,
                 BinaryOperator::Equal

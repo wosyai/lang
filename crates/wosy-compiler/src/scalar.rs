@@ -1858,7 +1858,14 @@ pub enum BinaryOperator {
     BitXor,
     ShiftLeft,
     ShiftRight,
+    IntegerMode(IntegerArithmeticKind, IntegerArithmeticMode),
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum IntegerArithmeticKind { Add, Subtract, Multiply, Divide, Remainder }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum IntegerArithmeticMode { Wrapping, Saturating }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum UnaryOperator {

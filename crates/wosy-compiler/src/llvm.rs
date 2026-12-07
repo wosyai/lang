@@ -22,7 +22,7 @@ use crate::scalar::control::{
 };
 use crate::scalar::layout::ScalarTargetLayouts;
 use crate::scalar::{
-    CfgPointKind, CoreOperationId, InvalidationCandidate, InvalidationInputs, ReferenceBindingKind,
+    CfgPointKind, CoreOperationId, IntegerArithmeticKind, IntegerArithmeticMode, InvalidationCandidate, InvalidationInputs, ReferenceBindingKind,
     ReferenceOrigin, ReleaseTarget, ResolvedCallTarget, ScalarAllocationIdentity,
     ScalarAutomaticReturnResult, ScalarAutomaticReturnResultState, ScalarBindingOutput,
     ScalarBindingOutputOrigin, ScalarFieldReference, ScalarOverloadSelection, ScalarReferenceCfg,
@@ -1049,6 +1049,7 @@ fn emit_single_module_llvm<'a>(
         emit_wasm_root_export_wrappers(&context, &module, &functions, exports)?;
     }
     link_checked_access_stdlib(&context, &module, target_layout)?;
+    integer_modes::link(&context, &module, target_layout)?;
     if prepared_render {
         exclusive_alias::annotate(&context, &module, &functions, &signatures)?;
     }
@@ -1697,6 +1698,7 @@ fn emit_project_llvm<'a>(
         emit_wasm_root_export_wrappers(&context, &module, &functions, exports)?;
     }
     link_checked_access_stdlib(&context, &module, target_layout)?;
+    integer_modes::link(&context, &module, target_layout)?;
     if prepared_render {
         exclusive_alias::annotate(&context, &module, &functions, &signatures)?;
     }
@@ -6559,6 +6561,7 @@ fn emit_project_block_item<'ctx, 'module>(
     }
 }
 
+mod integer_modes;
 mod expression;
 mod self_tail;
 use expression::{

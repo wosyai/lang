@@ -498,3 +498,40 @@ source = "../ordered-overload-if-invalid-arity.w"
 command = ["wosy", "build", "app"]
 exit = 1
 stderr_contains = ["B0003", "conditional branches must return the same sequence of types"]
+
+[[steps]]
+source = "../integer-modes.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../integer-modes.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../integer-modes.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../integer-mode-float-reject.w"
+command = ["wosy", "build", "app"]
+exit = 1
+
+[[assert]]
+source = "../integer-mode-float-reject.w"
+command = ["wosy", "build", "app"]
+exit = 1
+stderr_contains = ["B0003", "arithmetic mode requires two operands of the same integer type"]
+
+[[steps]]
+source = "../integer-mode-width-reject.w"
+command = ["wosy", "build", "app"]
+exit = 1
+
+[[assert]]
+source = "../integer-mode-width-reject.w"
+command = ["wosy", "build", "app"]
+exit = 1
+stderr_contains = ["B0003", "arithmetic mode requires two operands of the same integer type"]

@@ -267,7 +267,12 @@ pub(super) fn emit_expression<'ctx, 'module>(
             left,
             right,
             ..
-        } => emit_binary(context, state, operator, left, right),
+        } => {
+            if let BinaryOperator::IntegerMode(kind, mode) = operator {
+                return emit_checked_integer_mode(context, state, expression, (*kind, *mode), [left, right], ExpressionPath::Single);
+            }
+            emit_binary(context, state, operator, left, right)
+        },
         ScalarExpression::Call {
             receiver,
             name,
@@ -876,14 +881,11 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             right,
             ..
         } => {
-            emit_binary_expression(
-                context,
-                state,
-                operator,
-                left,
-                right,
-                ExpressionPath::Project { module, modules },
-            )
+            let path = ExpressionPath::Project { module, modules };
+            if let BinaryOperator::IntegerMode(kind, mode) = operator {
+                return emit_checked_integer_mode(context, state, expression, (*kind, *mode), [left, right], path);
+            }
+            emit_binary_expression(context, state, operator, left, right, path)
         }
         ScalarExpression::If {
             condition,
@@ -2770,6 +2772,48 @@ fn checked_float_type<'a>(
         })
 }
 
+fn emit_checked_integer_mode<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    expression: &ScalarExpression,
+    mode: (IntegerArithmeticKind, IntegerArithmeticMode),
+    operands: [&ScalarExpression; 2],
+    path: ExpressionPath<'_>,
+) -> Result<EmitValue<'ctx>, String> {
+    let ty = state.body_call_nodes
+        .and_then(|nodes| nodes.checked_expression_type(expression))
+        .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.checked_integer_mode_type(expression)))
+        .cloned()
+        .ok_or_else(|| "arithmetic mode is missing its checked operand type".to_owned())?;
+    emit_integer_mode(context, state, &ty, mode, operands, path)
+}
+
+fn emit_integer_mode<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    ty: &ScalarType,
+    (kind, mode): (IntegerArithmeticKind, IntegerArithmeticMode),
+    [left, right]: [&ScalarExpression; 2],
+    path: ExpressionPath<'_>,
+) -> Result<EmitValue<'ctx>, String> {
+    let left = take_basic(emit_contextual_numeric(context, state, left, ty, path)?)?;
+    let right = take_basic(emit_contextual_numeric(context, state, right, ty, path)?)?;
+    let spec = integer_modes::ModeHelper::new(ty, kind, mode)?;
+    let symbol = spec.symbol();
+    let ty = integer_type(context, ty)?;
+    let signature = ty.fn_type(&[ty.into(), ty.into()], false);
+    let function = state.module.get_function(&symbol)
+        .unwrap_or_else(|| state.module.add_function(&symbol, signature, None));
+    if function.get_type() != signature || function.count_basic_blocks() != 0 {
+        return Err(format!("reserved arithmetic mode helper collision: {symbol}"));
+    }
+    let call = state.builder.build_call(function, &[left.into(), right.into()], "std_mode")
+        .map_err(builder_error)?;
+    call.try_as_basic_value().basic()
+        .map(EmitValue::Basic)
+        .ok_or_else(|| format!("arithmetic mode helper has no result: {symbol}"))
+}
+
 pub(super) fn emit_contextual_numeric<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -2792,6 +2836,11 @@ pub(super) fn emit_contextual_numeric<'ctx, 'module>(
         {
             let operand = take_basic(emit_contextual_numeric(context, state, operand, expected, path)?)?;
             emit_unary_value(state, operator, operand)
+        }
+        ScalarExpression::Binary { operator: BinaryOperator::IntegerMode(kind, mode), left, right, .. }
+            if integer =>
+        {
+            emit_integer_mode(context, state, expected, (*kind, *mode), [left, right], path)
         }
         ScalarExpression::Binary { operator, left, right, .. }
             if (float || integer) && matches!(operator, BinaryOperator::Add | BinaryOperator::Subtract
@@ -3016,6 +3065,9 @@ pub(super) fn emit_binary_values<'ctx, 'module>(
                 .builder
                 .build_float_div(left, right, "div")
                 .map(|value| EmitValue::Basic(value.into())),
+            BinaryOperator::IntegerMode(..) => {
+                return Err("integer arithmetic mode used with floating-point values".into());
+            }
             BinaryOperator::Remainder => state
                 .builder
                 .build_float_rem(left, right, "rem")
@@ -3090,6 +3142,9 @@ pub(super) fn emit_binary_values<'ctx, 'module>(
         }
         .map_err(builder_error)?
         .into(),
+        BinaryOperator::IntegerMode(..) => {
+            return Err("integer arithmetic mode was not lowered through std".into());
+        }
         BinaryOperator::Remainder => if unsigned {
             state.builder.build_int_unsigned_rem(left, right, "rem")
         } else {

@@ -23,6 +23,7 @@ pub(crate) struct InitializerCallNodes<'a> {
     names: HashMap<*const ScalarExpression, &'a InitializationName>,
     generated_array_types: HashMap<*const ScalarExpression, &'a ScalarType>,
     float_types: HashMap<*const ScalarExpression, &'a ScalarType>,
+    integer_mode_types: HashMap<*const ScalarExpression, &'a ScalarType>,
     value_projections: HashMap<*const ScalarExpression, (&'a ScalarStructFieldId, &'a ScalarType)>,
     branch_outputs: HashMap<*const ScalarExpression, &'a [ScalarType]>,
     integer_conversion_sources: HashMap<*const ScalarExpression, &'a ScalarType>,
@@ -93,6 +94,7 @@ impl<'a> InitializerCallNodes<'a> {
             call_signatures: HashMap::new(),
             names: HashMap::new(),
             float_types: HashMap::new(),
+            integer_mode_types: HashMap::new(),
             value_projections: HashMap::new(),
             generated_array_types: HashMap::new(),
             branch_outputs: HashMap::new(),
@@ -173,6 +175,11 @@ impl<'a> InitializerCallNodes<'a> {
                 }
             }
             if let ScalarExpression::Binary { operator, left, .. } = expression {
+                if matches!(operator, BinaryOperator::IntegerMode(..)) {
+                    if let Some(ty) = topology.structure.checked_types.expressions.get(&ordinal) {
+                        nodes.integer_mode_types.insert(std::ptr::from_ref(expression), ty);
+                    }
+                }
                 if matches!(operator, BinaryOperator::Less | BinaryOperator::LessEqual
                     | BinaryOperator::Greater | BinaryOperator::GreaterEqual)
                 {
@@ -238,6 +245,10 @@ impl<'a> InitializerCallNodes<'a> {
 
     pub(crate) fn checked_generated_array_type(&self, expression: &ScalarExpression) -> Option<&'a ScalarType> {
         self.generated_array_types.get(&std::ptr::from_ref(expression)).copied()
+    }
+
+    pub(crate) fn checked_integer_mode_type(&self, expression: &ScalarExpression) -> Option<&'a ScalarType> {
+        self.integer_mode_types.get(&std::ptr::from_ref(expression)).copied()
     }
 
     pub(crate) fn checked_float_type(&self, expression: &ScalarExpression) -> Option<&'a ScalarType> {
