@@ -215,7 +215,17 @@ core.require(d == 21 && b.value == 6 && c.value == 13, {
             _, without_cache, independently_cold = run(cold)
             assert [op for op, _, _ in without_cache] == ["evaluated"] * 4, without_cache
             assert updated == independently_cold
-            print(f"{profile}: typed queries A/D re-evaluated, B/C restored, diagnostics match wholly cold Check")
+
+            # Loss of this disposable recomputable cache must never retain
+            # a prior directive or require dropping any authored source.
+            shutil.rmtree(warm / ".wosy" / "incremental-daemon")
+            lost_pid, recovered, outcome = run(warm)
+            assert lost_pid != changed_pid and outcome == updated
+            assert recovered == [("evaluated", key, deps) for _, key, deps in changed], recovered
+            reopened_pid, recovered_warm, same_outcome = run(warm)
+            assert reopened_pid != lost_pid and same_outcome == outcome
+            assert recovered_warm == [("restored", key, deps) for _, key, deps in changed], recovered_warm
+            print(f"{profile}: A/D re-evaluated, B/C restored; cold parity and cache-loss reopen verified")
 
 
 def malformed_parity(binary,incumbent):
