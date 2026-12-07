@@ -12,12 +12,14 @@ pub(super) struct ReturnBranch {
 pub(super) type ReturnBranches = BTreeMap<(u32, u32), ReturnBranch>;
 
 pub(super) fn fresh_return_outputs(
-    function: &ScalarFunction,
+    signature: &ScalarType,
+    body: &ScalarBlock,
+    span: wosy_syntax::ByteSpan,
     reference_cfg: &ScalarReferenceCfg,
 ) -> Result<(BTreeSet<usize>, ReturnBranches), String> {
-    let projected = matches!(&function.signature, ScalarType::Callable { outputs, .. }
+    let projected = matches!(signature, ScalarType::Callable { outputs, .. }
         if outputs.outputs.len() > 1)
-        && projected_return_arms(&function.body).is_some();
+        && projected_return_arms(body).is_some();
     let mut result = BTreeSet::new();
     let mut external_outputs = BTreeSet::new();
     let mut projected_returns = BTreeMap::new();
@@ -39,7 +41,7 @@ pub(super) fn fresh_return_outputs(
         for origin in origins {
             match &reference_cfg.facts[origin.0] {
                 ReferenceOrigin::Fresh { allocation, .. }
-                    if allocation.function_span == function.span
+                    if allocation.function_span == span
                         && allocation.source == point.source_span.source =>
                 {
                     local = true
@@ -75,9 +77,9 @@ pub(super) fn fresh_return_outputs(
         if projected {
             let &(return_point, value_point) = &projected_returns[output];
             record_projected_return_branches(
-                function,
+                span,
                 reference_cfg,
-                &function.body,
+                body,
                 return_point,
                 value_point,
                 *output,
@@ -86,13 +88,13 @@ pub(super) fn fresh_return_outputs(
             )?;
             continue;
         }
-        let final_output = function
-            .body
+        let final_output = body
             .final_output_values
             .get(*output)
             .ok_or_else(|| format!("missing return output {output}"))?;
         record_return_branches(
-            function,
+            span,
+            body,
             reference_cfg,
             &final_output.value,
             *output,
@@ -124,7 +126,7 @@ fn return_if_arms(expression: &ScalarExpression) -> Option<[&ScalarBlock; 2]> {
 }
 
 fn record_projected_return_branches(
-    function: &ScalarFunction,
+    function_span: wosy_syntax::ByteSpan,
     reference_cfg: &ScalarReferenceCfg,
     block: &ScalarBlock,
     consumer: CfgPointId,
@@ -164,7 +166,7 @@ fn record_projected_return_branches(
         }
         for (arm, arm_point) in arms.into_iter().zip([then_point, else_point]) {
             record_projected_return_branches(
-                function,
+                function_span,
                 reference_cfg,
                 arm,
                 value_point,
@@ -185,7 +187,7 @@ fn record_projected_return_branches(
     let (expression, metadata) =
         final_expression.ok_or_else(|| format!("return branch has no output {output}"))?;
     record_return_branch_owner(
-        function,
+        function_span,
         reference_cfg,
         block,
         expression,
@@ -248,10 +250,10 @@ pub(super) struct CallableReturnOwners {
 }
 
 pub(super) fn callable_return_owners(
-    function: &ScalarFunction,
+    span: wosy_syntax::ByteSpan,
     cfg: &ScalarReferenceCfg,
 ) -> CallableReturnOwners {
-    let dynamic = dynamic_return_outputs(function.span, cfg);
+    let dynamic = dynamic_return_outputs(span, cfg);
     let mut proven = BTreeMap::<usize, (bool, bool, bool)>::new();
     for point in &cfg.points {
         let CfgPointKind::ReturnOutput { output, checked: true, .. } = point.kind
@@ -288,11 +290,11 @@ pub(super) fn callable_return_owners(
 }
 
 pub(super) fn joined_return_binding_types(
-    function: &ScalarFunction,
+    signature: &ScalarType,
     branches: &ReturnBranches,
 ) -> Result<BTreeMap<String, ScalarType>, String> {
     let mut bindings = BTreeMap::new();
-    let ScalarType::Callable { outputs, .. } = &function.signature else {
+    let ScalarType::Callable { outputs, .. } = signature else {
         return Err("function has no callable signature".to_owned());
     };
     for branch in branches.values() {
@@ -375,7 +377,8 @@ pub(super) fn initialize_joined_return_bindings<'ctx>(
 }
 
 fn record_return_branches(
-    function: &ScalarFunction,
+    function_span: wosy_syntax::ByteSpan,
+    function_body: &ScalarBlock,
     reference_cfg: &ScalarReferenceCfg,
     expression: &ScalarExpression,
     output: usize,
@@ -401,18 +404,18 @@ fn record_return_branches(
                 .as_ref()
                 .ok_or_else(|| format!("missing checked return origins for output {output}"))?;
             let local = origins.iter().any(|id| matches!(&reference_cfg.facts[id.0],
-                ReferenceOrigin::Fresh { allocation, .. } if allocation.function_span == function.span && allocation.source == point.source_span.source));
+                ReferenceOrigin::Fresh { allocation, .. } if allocation.function_span == function_span && allocation.source == point.source_span.source));
             let external = origins.iter().any(|id| match &reference_cfg.facts[id.0] {
                 ReferenceOrigin::ModuleStorage { .. } | ReferenceOrigin::BorrowedFrom { .. } => true,
                 ReferenceOrigin::Fresh { allocation, .. } => {
-                    allocation.function_span != function.span
+                    allocation.function_span != function_span
                         || allocation.source != point.source_span.source
                 }
                 ReferenceOrigin::Null { .. } | ReferenceOrigin::Invalid { .. } => false,
             });
             if local && external {
                 let selected = branches
-                    .entry((function.body.span.start, function.body.span.end))
+                    .entry((function_body.span.start, function_body.span.end))
                     .or_default();
                 selected.covered.insert(output);
                 selected.joined.insert(output, name.clone());
@@ -428,7 +431,7 @@ fn record_return_branches(
             return Err(format!("return branch has no unique output {output}"));
         };
         if matches!(value.value, ScalarExpression::If { .. }) {
-            record_return_branches(function, reference_cfg, &value.value, output, branches)?;
+            record_return_branches(function_span, function_body, reference_cfg, &value.value, output, branches)?;
             continue;
         }
         let points = reference_cfg
@@ -465,7 +468,7 @@ fn record_return_branches(
             ));
         };
         record_return_branch_owner(
-            function,
+            function_span,
             reference_cfg,
             branch,
             &value.value,
@@ -480,7 +483,7 @@ fn record_return_branches(
 }
 
 fn record_return_branch_owner(
-    function: &ScalarFunction,
+    function_span: wosy_syntax::ByteSpan,
     reference_cfg: &ScalarReferenceCfg,
     branch: &ScalarBlock,
     expression: &ScalarExpression,
@@ -498,12 +501,12 @@ fn record_return_branch_owner(
     let local = origins.iter().any(|id| matches!(
         &reference_cfg.facts[id.0],
         ReferenceOrigin::Fresh { allocation, .. }
-            if allocation.function_span == function.span && allocation.source == point.source_span.source
+            if allocation.function_span == function_span && allocation.source == point.source_span.source
     ));
     let external = origins.iter().any(|id| match &reference_cfg.facts[id.0] {
         ReferenceOrigin::ModuleStorage { .. } | ReferenceOrigin::BorrowedFrom { .. } => true,
         ReferenceOrigin::Fresh { allocation, .. } => {
-            allocation.function_span != function.span
+            allocation.function_span != function_span
                 || allocation.source != point.source_span.source
         }
         ReferenceOrigin::Null { .. } | ReferenceOrigin::Invalid { .. } => false,
@@ -815,7 +818,14 @@ pub(super) fn release_scope_runtime_array_owners<'ctx, 'module>(
         .cloned()
         .collect::<Vec<_>>();
     for name in owners {
-        release_runtime_array_owner(context, state, &name)?;
+        let owned_by_capture_cell = state.storage.get(&name).is_some_and(|(pointer, _)| {
+            state.capture_lifetimes.as_ref().is_some_and(|lifetime| lifetime.names_managed_slot(*pointer)
+                || (lifetime.keep_exported_globals && state.all_globals.values()
+                    .any(|(global, _)| global.as_pointer_value() == *pointer)))
+        });
+        if !owned_by_capture_cell {
+            release_runtime_array_owner(context, state, &name)?;
+        }
     }
     Ok(())
 }
@@ -841,7 +851,9 @@ pub(super) fn release_scope_inline_array_owners<'ctx, 'module>(
         }
     }
     for (name, (pointer, ty)) in state.storage.introduced_in(scope) {
-        if memory::uses_address_value(&ty, state.layouts) && !escaped.contains(&name) {
+        let owned_by_capture_cell = state.capture_lifetimes.as_ref()
+            .is_some_and(|lifetime| lifetime.names_managed_slot(pointer));
+        if memory::uses_address_value(&ty, state.layouts) && !escaped.contains(&name) && !owned_by_capture_cell {
             runtime_array::drop_inline_owners(context, state, pointer, &ty)?;
         }
     }
@@ -955,6 +967,7 @@ pub(super) fn return_bindings(block: &ScalarBlock) -> BTreeMap<String, ScalarExp
     let mut bindings = BTreeMap::new();
     for item in &block.items {
         match item {
+            ScalarBlockItem::LocalFunction(_) => {}
             ScalarBlockItem::LocalBinding(binding) => {
                 let receivers = binding_receivers(binding);
                 if receivers.len() == 1 {
@@ -997,6 +1010,7 @@ fn extend_return_bindings_from_expression(
     expression: &ScalarExpression,
 ) {
     match expression {
+        ScalarExpression::CallableLiteral(_) => {}
         ScalarExpression::Match { arms, .. } => {
             for arm in arms { bindings.extend(return_bindings(&arm.body)); }
         }
@@ -1048,6 +1062,7 @@ fn escaped_runtime_array_owners(
     visited: &mut BTreeSet<String>,
 ) -> BTreeSet<String> {
     match expression {
+        ScalarExpression::CallableLiteral(_) => BTreeSet::new(),
         ScalarExpression::Match { arms, .. } => arms.iter()
             .flat_map(|arm| escaped_runtime_array_owners_in_block(&arm.body, bindings, visited)).collect(),
         ScalarExpression::EnumConstructor { arguments, .. } => arguments.iter()

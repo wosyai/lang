@@ -822,6 +822,9 @@ pub(super) fn emit_enum_constructor<'ctx, 'module>(
     state.builder.build_store(destination, tag).map_err(builder_error)?;
     for ((argument, payload), offset) in arguments.iter().zip(&resolved.payload).zip(offsets) {
         let value = emit(state, argument, payload)?;
+        if !super::expression_delivers_capture_root(argument) {
+            super::capture_transport_value(context, state, value.clone(), payload, super::CaptureTransport::Hold)?;
+        }
         let pointer = byte_layout_field_pointer(context, state, destination, offset, "enum_field")?;
         store_value(context, state, pointer, payload, value)?;
     }
@@ -850,7 +853,11 @@ pub(super) fn emit_struct_literal<'ctx, 'module>(
         let (ty, value) = values
             .get_mut(field.name.as_str())
             .expect("validated struct field");
-        *value = Some(emit_typed_expression(context, state, &field.value, ty)?);
+        let member = emit_typed_expression(context, state, &field.value, ty)?;
+        if !super::expression_delivers_capture_root(&field.value) {
+            super::capture_transport_value(context, state, member.clone(), ty, super::CaptureTransport::Hold)?;
+        }
+        *value = Some(member);
         // Moving an erased allocation into a record transfers the backing
         // allocation, not just the descriptor's two words.
         if matches!(ty, ScalarType::RuntimeArray { .. }) {
@@ -900,6 +907,9 @@ pub(super) fn emit_array_literal<'ctx, 'module>(
                 )
             }.map_err(builder_error)?;
             let value = emit_typed_expression(context, state, expression, element)?;
+        if !super::expression_delivers_capture_root(expression) {
+            super::capture_transport_value(context, state, value.clone(), element, super::CaptureTransport::Hold)?;
+        }
             store_value(context, state, place, element, value)?;
         }
         return Ok(EmitValue::Basic(super::runtime_array::descriptor(context, state.builder, data, extent)?.into()));
@@ -931,6 +941,9 @@ pub(super) fn emit_array_literal<'ctx, 'module>(
         }
         .map_err(builder_error)?;
         let value = emit_typed_expression(context, state, expression, element)?;
+        if !super::expression_delivers_capture_root(expression) {
+            super::capture_transport_value(context, state, value.clone(), element, super::CaptureTransport::Hold)?;
+        }
         store_value(context, state, pointer, element, value)?;
     }
     Ok(EmitValue::Basic(destination.into()))
@@ -979,7 +992,7 @@ pub(super) fn emit_typed_expression<'ctx, 'module>(
             context, state, expression, expected, ExpressionPath::Single),
         (_, ScalarType::RuntimeArray { .. }) => super::expression::emit_contextual_runtime_array(
             context, state, expression, expected, ExpressionPath::Single),
-        (ScalarExpression::If { .. } | ScalarExpression::Block(_), ty @ ScalarType::Struct(_)) => {
+        (ScalarExpression::If { .. } | ScalarExpression::Block(_), ty @ (ScalarType::Struct(_) | ScalarType::Callable { .. })) => {
             emit_contextual_aggregate(context, state, expression, ty, ExpressionPath::Single)
         }
 

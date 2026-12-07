@@ -256,6 +256,35 @@ impl<'a> InitializerCallNodes<'a> {
 use crate::scalar::reference::self_tail::checked::CheckedForwardingProof;
 use crate::scalar::{CfgPointId, ScalarReferenceCfg};
 
+#[derive(Clone, Copy)]
+pub(crate) enum AuthoredLexicalOccurrence<'a> {
+    Declaration(&'a crate::ScalarFunction),
+    Literal(&'a crate::scalar::ScalarCallableLiteral, &'a ScalarType),
+}
+
+impl<'a> AuthoredLexicalOccurrence<'a> {
+    pub(crate) fn body(self) -> &'a ScalarBlock {
+        match self {
+            Self::Declaration(function) => &function.body,
+            Self::Literal(literal, _) => &literal.body,
+        }
+    }
+
+    pub(crate) fn span(self) -> wosy_syntax::ByteSpan {
+        match self {
+            Self::Declaration(function) => function.span,
+            Self::Literal(literal, _) => literal.span,
+        }
+    }
+
+    pub(crate) fn signature(self) -> &'a ScalarType {
+        match self {
+            Self::Declaration(function) => &function.signature,
+            Self::Literal(_, signature) => signature,
+        }
+    }
+}
+
 pub(crate) struct CallableBodyCallNodes<'a> {
     source: &'a SourceIdentity,
     targets: HashMap<*const ScalarExpression, &'a ResolvedCallTarget>,
@@ -277,6 +306,7 @@ struct CallableProofNodes<'a> {
     bindings: HashMap<*const ScalarBinding, BlockPosition>,
     blocks: HashMap<*const ScalarBlock, BlockOrdinal>,
     final_outputs: HashMap<*const ScalarExpression, usize>,
+    lexical_constructions: Vec<AuthoredLexicalOccurrence<'a>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -907,6 +937,10 @@ impl<'a> CallableBodyCallNodes<'a> {
             .chain(self.checked_self_tail.map(|(node, _)| node))
     }
 
+    pub(crate) fn lexical_constructions(&self) -> &[AuthoredLexicalOccurrence<'a>] {
+        &self.proof_nodes.lexical_constructions
+    }
+
     pub(crate) fn expression_type(&self, expression: &ScalarExpression) -> Option<&'a ScalarType> {
         self.expression_types
             .get(&std::ptr::from_ref(expression))
@@ -1161,6 +1195,23 @@ impl<'a> Binder<'a, '_> {
         }
         let parent = Parent::Expression(ordinal);
         match expression {
+            // The child body has its own occurrence inventory. This walker is
+            // inspecting the parent's descriptor construction occurrence.
+            ScalarExpression::CallableLiteral(literal) => {
+                if let Some(nodes) = &mut self.proof_nodes {
+                    if let Some(calls) = nodes.calls {
+                        let signature = self.structure.checked_types.expressions.get(&ordinal)
+                            .filter(|ty| matches!(ty, ScalarType::Callable { .. }))
+                            .ok_or_else(|| "missing checked lexical literal signature".to_owned())?;
+                        let child = calls.lexical_descendant(&[literal.span])
+                            .and_then(|calls| calls.lexical_capture_cells(&literal.body));
+                        if child.is_none() {
+                            return Err("literal differs from its checked lexical body receipt".into());
+                        }
+                        nodes.lexical_constructions.push(AuthoredLexicalOccurrence::Literal(literal, signature));
+                    }
+                }
+            }
             ScalarExpression::Match { scrutinee, arms, .. } => {
                 self.expression(parent, Edge::MatchScrutinee, scrutinee)?;
                 for (index, arm) in arms.iter().enumerate() {
@@ -1335,6 +1386,30 @@ impl<'a> Binder<'a, '_> {
         role: ScalarBlockItemRole<'_>,
     ) -> Result<(), String> {
         match statement {
+            ScalarBlockItem::LocalFunction(function) => {
+                if let Some(nodes) = &mut self.proof_nodes {
+                    if let Some(calls) = nodes.calls {
+                        let Parent::Block(ordinal) = parent else {
+                            return Err("lexical declaration does not belong to a block".into());
+                        };
+                        let row = self.structure.blocks.get(ordinal.0)
+                            .and_then(|region| region.items.get(item));
+                        if !matches!(row, Some(row)
+                            if row.position == item && matches!(&row.kind,
+                                BlockItemKind::ClosureConstruction { span } if *span == function.span))
+                        {
+                            return Err("lexical declaration differs from its checked block occurrence".into());
+                        }
+                        let child = calls.lexical_descendant(&[function.span])
+                            .and_then(|calls| calls.lexical_capture_cells(&function.body));
+                        if child.is_none() {
+                            return Err("declaration differs from its checked lexical body receipt".into());
+                        }
+                        nodes.lexical_constructions.push(AuthoredLexicalOccurrence::Declaration(function));
+                    }
+                }
+                Ok(())
+            }
             ScalarBlockItem::LocalBinding(binding) => self.binding(parent, item, binding),
             ScalarBlockItem::Expression(expression) => {
                 let edge = match role {

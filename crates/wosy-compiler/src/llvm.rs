@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::mem::ManuallyDrop;
 use std::num::NonZeroU32;
@@ -124,6 +124,7 @@ type StorageBinding<'ctx> = (PointerValue<'ctx>, ScalarType);
 struct StorageBindings<'ctx> {
     entries: BTreeMap<String, StorageBinding<'ctx>>,
     authored_tokens: BTreeMap<String, wosy_syntax::ByteSpan>,
+    capture_tokens: HashSet<wosy_syntax::ByteSpan>,
     undo: Vec<(String, Option<StorageBinding<'ctx>>, Option<wosy_syntax::ByteSpan>)>,
     scoped: bool,
 }
@@ -148,7 +149,7 @@ impl<'ctx> StorageBindings<'ctx> {
         binding: StorageBinding<'ctx>,
         token: Option<wosy_syntax::ByteSpan>,
     ) {
-        let token = token.filter(|_| matches!(
+        let token = token.filter(|token| self.capture_tokens.contains(token) || matches!(
             binding.1,
             ScalarType::Callable { .. } | ScalarType::Struct(_) | ScalarType::CheckedReference { .. },
         ));
@@ -163,6 +164,16 @@ impl<'ctx> StorageBindings<'ctx> {
         } else {
             self.entries.insert(name, binding);
         }
+    }
+
+    // Each function instantiates its own checked body and one StorageBindings.
+    // Track only declarations that the authenticated capture plan requests,
+    // avoiding metadata for unrelated scalar names.
+    fn track_capture_declarations(
+        &mut self,
+        declares: impl IntoIterator<Item = wosy_syntax::ByteSpan>,
+    ) {
+        self.capture_tokens.extend(declares);
     }
 
     fn checked_get(&self, name: &str, token: wosy_syntax::ByteSpan)
@@ -215,6 +226,9 @@ struct EmitState<'ctx, 'module> {
     initializer_aggregate: Option<aggregate_transfer::InitializerEmitter<'ctx, 'module>>,
     initializer_nodes: Option<&'module InitializerCallNodes<'module>>,
     body_call_nodes: Option<&'module CallableBodyCallNodes<'module>>,
+    lexical_entries: Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>,
+    capture_lifetimes: Option<closure_lifetimes::CaptureLifetimes<'ctx, 'module>>,
+
     initializer_symbols: Option<&'module InitializerSymbols>,
     builder: &'ctx Builder<'ctx>,
     module: &'module Module<'ctx>,
@@ -615,7 +629,7 @@ fn emit_scalar_build_single_module_with_metadata(
         &module.structs,
         &module.layouts,
         module.target_layout,
-        GenericInitializerInput::PreparedRows(prepared),
+        GenericInitializerInput::PreparedRows(prepared, validation),
         &|reservations| validation.aggregate(reservations),
         &|item, arm, _| validation.reference_cfg(0, item, arm),
         metadata,
@@ -656,6 +670,8 @@ fn emit_single_module_llvm<'a>(
     exports: &[WasmRootExport<'_>],
 ) -> Result<LlvmPartition, String> {
     let prepared_render = generic_input.prepared_render();
+    let uses_owned_capture_runtime = generic_input.uses_owned_capture_runtime();
+    let no_local_promotions = closure_cells::CapturePromotionIndex::default();
     let initializer_nodes = Some(initialization_region.bind_call_nodes(items)?);
     let require_cfg = |item_ordinal, arm_index, function: &'a ScalarFunction| {
         reference_cfg(item_ordinal, arm_index, function).ok_or_else(|| {
@@ -904,6 +920,12 @@ fn emit_single_module_llvm<'a>(
     };
     for (function, cfg, name, item, arm) in definitions {
         let nodes = generic_input.bind_body(0, item, arm, &function.body)?;
+        let lexical = nodes.as_ref().filter(|nodes| !nodes.lexical_constructions().is_empty())
+            .map(|nodes| closure_cells::LexicalReservation {
+                context: &context, llvm: &module, source, generic_input: &generic_input,
+                module: 0, item, arm, structs: &structs, layouts: &layouts, target: target_layout,
+            }.reserve(name, nodes))
+            .transpose()?;
         emit_function(
             prepared_render,
             aggregates.body(0, item, arm),
@@ -915,9 +937,14 @@ fn emit_single_module_llvm<'a>(
             &runtime_array_results,
             &dynamic_owner_outputs,
             &globals,
-            function,
+            function.into(),
             cfg,
             nodes.as_ref(),
+            None,
+            lexical.as_ref().map(|prepared| &prepared.entries),
+            uses_owned_capture_runtime.then(|| (
+                lexical.as_ref().map_or(&no_local_promotions, |prepared| &prepared.promotions), source,
+            )),
             &initializer_symbols,
             name,
             &names,
@@ -926,9 +953,41 @@ fn emit_single_module_llvm<'a>(
             &layouts,
             target_layout,
         )?;
+        if let Some(prepared) = lexical {
+            for child in &prepared.bodies {
+                let child_name = child.input.entry.get_name().to_str().map_err(|error| error.to_string())?;
+                emit_function(
+                    prepared_render,
+                    None,
+                    &context,
+                    &builder,
+                    &functions,
+                    &call_targets,
+                    &signatures,
+                    &runtime_array_results,
+                    &dynamic_owner_outputs,
+                    &globals,
+                    child.occurrence.into(),
+                    child.cfg,
+                    Some(&child.nodes),
+                    Some(child.input),
+                    Some(&child.entries),
+                    uses_owned_capture_runtime.then_some((&prepared.promotions, source)),
+                    &initializer_symbols,
+                    child_name,
+                    &names,
+                    &module,
+                    &structs,
+                    &layouts,
+                    target_layout,
+                )?;
+            }
+        }
     }
     emit_main(
         prepared_render,
+        !exports.is_empty(),
+        uses_owned_capture_runtime.then_some((&no_local_promotions, source)),
         aggregates.initializer(source),
         &context,
         &builder,
@@ -1024,8 +1083,8 @@ fn emit_scalar_build_project_with_policy(
         prepared.project(),
         &|module| prepared.initialization_region(module),
         match policy {
-            EmissionPolicy::RawCompatibility => GenericInitializerInput::RawProject(prepared),
-            EmissionPolicy::Prepared => GenericInitializerInput::PreparedRows(prepared),
+            EmissionPolicy::RawCompatibility => GenericInitializerInput::RawProject(prepared, validation),
+            EmissionPolicy::Prepared => GenericInitializerInput::PreparedRows(prepared, validation),
         },
         &|reservations| validation.aggregate(reservations),
         &|module, item, arm, _| validation.reference_cfg(module, item, arm),
@@ -1083,6 +1142,8 @@ fn emit_project_llvm<'a>(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let prepared_render = generic_input.prepared_render();
+    let uses_owned_capture_runtime = generic_input.uses_owned_capture_runtime();
+    let no_local_promotions = closure_cells::CapturePromotionIndex::default();
     let initializer_nodes = Some(
         modules
             .iter()
@@ -1452,6 +1513,12 @@ fn emit_project_llvm<'a>(
             }
             _ => generic_input.bind_body(ordinal, item, arm, &function.body)?,
         };
+        let lexical = nodes.as_ref().filter(|nodes| !nodes.lexical_constructions().is_empty())
+            .map(|nodes| closure_cells::LexicalReservation {
+                context: &context, llvm: &module, source: &source_module.source, generic_input: &generic_input,
+                module: ordinal, item, arm, structs: &all_structs, layouts: &layouts, target: target_layout,
+            }.reserve(name, nodes))
+            .transpose()?;
         emit_project_function(
             prepared_render,
             aggregates.body(ordinal, item, arm),
@@ -1462,9 +1529,14 @@ fn emit_project_llvm<'a>(
             &signatures,
             &runtime_array_results,
             &dynamic_owner_outputs,
-            function,
+            function.into(),
             cfg,
             nodes.as_ref(),
+            None,
+            lexical.as_ref().map(|prepared| &prepared.entries),
+            uses_owned_capture_runtime.then(|| (
+                lexical.as_ref().map_or(&no_local_promotions, |prepared| &prepared.promotions), &source_module.source,
+            )),
             &initializer_symbols,
             source_module,
             &modules,
@@ -1477,9 +1549,44 @@ fn emit_project_llvm<'a>(
             &layouts,
             target_layout,
         )?;
+        if let Some(prepared) = lexical {
+            for child in &prepared.bodies {
+                let child_name = child.input.entry.get_name().to_str().map_err(|error| error.to_string())?;
+                emit_project_function(
+                    prepared_render,
+                    None,
+                    &context,
+                    &builder,
+                    &functions,
+                    &call_targets,
+                    &signatures,
+                    &runtime_array_results,
+                    &dynamic_owner_outputs,
+                    child.occurrence.into(),
+                    child.cfg,
+                    Some(&child.nodes),
+                    Some(child.input),
+                    Some(&child.entries),
+                    uses_owned_capture_runtime.then_some((&prepared.promotions, &source_module.source)),
+                    &initializer_symbols,
+                    source_module,
+                    &modules,
+                    &globals,
+                    &names,
+                    &names.scopes[ordered_positions[ordinal]],
+                    child_name,
+                    &module,
+                    &all_structs,
+                    &layouts,
+                    target_layout,
+                )?;
+            }
+        }
     }
     emit_project_main(
         prepared_render,
+        !exports.is_empty(),
+        uses_owned_capture_runtime.then(|| (&no_local_promotions, &modules[0].source)),
         &aggregates,
         &context,
         &builder,
@@ -1862,7 +1969,8 @@ impl<'a> InlineResultShapes<'a> {
         move_records: bool,
     ) -> bool {
         match ty {
-            ScalarType::Bool | ScalarType::Char | ScalarType::Enum(_) | ScalarType::F32 | ScalarType::F64 | ScalarType::RawPointer(_) => true,
+            ScalarType::Bool | ScalarType::Char | ScalarType::Enum(_) | ScalarType::F32 | ScalarType::F64
+            | ScalarType::RawPointer(_) | ScalarType::Callable { .. } => true,
             ty if integer_width(ty).is_some() => true,
             ScalarType::Array { element, .. } => self.fixed_inline(element, memo, move_records),
             ScalarType::Struct(id) => {
@@ -2012,6 +2120,10 @@ fn authored_function_type<'ctx>(
 mod exclusive_alias;
 mod aggregate_transfer;
 mod callable_value;
+mod closure_cells;
+mod closure_capture_layout;
+mod closure_runtime;
+mod closure_lifetimes;
 mod memory;
 mod runtime_array;
 use memory::{
@@ -2077,16 +2189,22 @@ fn install_local_runtime_array<'ctx, 'module>(
 ) -> Result<(), String> {
     let data = emit_runtime_array_allocation(context, state, element, length)?;
     aggregate_transfer::record_allocation(state, binding, &receiver.name, data)?;
-    let slot = entry_storage_alloca(context, state, &receiver.ty, &receiver.name)?;
+    let token = Some(receiver.name_span);
+    let promoted = reserve_declared_capture(context, state, token, &receiver.ty)?;
+    let slot = match promoted {
+        Some(node) => node.payload,
+        None => entry_storage_alloca(context, state, &receiver.ty, &receiver.name)?,
+    };
     let value = runtime_array::descriptor(context, state.builder, data, length)?;
     state.builder.build_store(slot, value).map_err(builder_error)?;
+    publish_declared_capture(context, state, promoted, &receiver.ty)?;
     let live = entry_alloca(state, context.bool_type().into(), &format!("{}_live", receiver.name))?;
     state.builder.build_store(live, context.bool_type().const_int(1, false)).map_err(builder_error)?;
     if state.mutable_runtime_allocations.contains(&(receiver.name_span.start, receiver.name_span.end)) {
         aggregate_transfer::record_failure_allocation(state, binding, &receiver.name, data, live)?;
     }
     state.runtime_array_live.insert(receiver.name.clone(), live);
-    state.storage.insert(receiver.name.clone(), (slot, receiver.ty.clone()));
+    state.storage.insert_with_token(receiver.name.clone(), (slot, receiver.ty.clone()), token);
     state.runtime_array_owners.insert(receiver.name.clone(), true);
     state.runtime_array_allocations.insert(receiver.name.clone(), false);
     Ok(())
@@ -2101,6 +2219,7 @@ fn release_discarded_assignment_output<'ctx>(
     value: EmitValue<'ctx>,
 ) -> Result<(), String> {
     let ScalarExpression::Assignment(assignment) = expression else { return Ok(()); };
+    capture_transport_value(context, state, value.clone(), ty, CaptureTransport::Release)?;
     if matches!(ty, ScalarType::RuntimeArray { .. }) {
         let key = (assignment.span.start, assignment.span.end, position);
         let owns = *state.assignment_array_receipts.get(&key)
@@ -2144,6 +2263,180 @@ fn evaluate_scalar_assignment_output<'ctx>(
     extract_output(state, &value, 0)
 }
 
+#[derive(Clone, Copy)]
+enum CaptureTransport {
+    Hold,
+    Release,
+}
+
+fn capture_transport_value<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    value: EmitValue<'ctx>,
+    ty: &ScalarType,
+    action: CaptureTransport,
+) -> Result<(), String> {
+    let Some(_) = &state.capture_lifetimes else { return Ok(()) };
+    let shape = closure_capture_layout::FootprintResolver {
+        structs: state.structs, layouts: state.layouts, target: state.target_layout,
+    }.describe(ty)?;
+    if shape == closure_capture_layout::DescriptorFootprint::None {
+        return Ok(());
+    }
+    let basic = take_basic(value)?;
+    let slot = match basic {
+        BasicValueEnum::PointerValue(slot) if memory::uses_address_value(ty, state.layouts) => slot,
+        // A by-value descriptor or inline return has no backing address.
+        // Spill its bits for traversal without transferring their owners.
+        bits => {
+            let slot = entry_storage_alloca(context, state, ty, "capture_transport")?;
+            state.builder.build_store(slot, bits).map_err(builder_error)?;
+            slot
+        }
+    };
+    let lifetime = state.capture_lifetimes.as_ref().expect("active capture transport context");
+    let roots = closure_capture_layout::CaptureRootTransaction {
+        context, builder: state.builder, runtime: &lifetime.runtime,
+    };
+    match action {
+        CaptureTransport::Hold => roots.acquire(slot, &shape),
+        CaptureTransport::Release => roots.release(slot, &shape),
+    }
+}
+
+fn expression_delivers_capture_root(expression: &ScalarExpression) -> bool {
+    matches!(expression,
+        ScalarExpression::Call { .. } | ScalarExpression::CallableLiteral(_) | ScalarExpression::Assignment(_)
+            | ScalarExpression::Block(_) | ScalarExpression::If { .. } | ScalarExpression::Match { .. }
+            | ScalarExpression::StructLiteral { .. } | ScalarExpression::ArrayLiteral { .. }
+            | ScalarExpression::EnumConstructor { .. }
+    )
+}
+
+fn release_consumed_capture_slot<'ctx>(
+    context: &'ctx Context,
+    state: &EmitState<'ctx, '_>,
+    slot: PointerValue<'ctx>,
+    ty: &ScalarType,
+) -> Result<(), String> {
+    let Some(lifetime) = &state.capture_lifetimes else { return Ok(()) };
+    let footprint = closure_capture_layout::FootprintResolver {
+        structs: state.structs, layouts: state.layouts, target: state.target_layout,
+    }.describe(ty)?;
+    let roots = closure_capture_layout::CaptureRootTransaction {
+        context, builder: state.builder, runtime: &lifetime.runtime,
+    };
+    roots.release(slot, &footprint)
+}
+
+fn capture_transport_return<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    block: &ScalarBlock,
+    value: &EmitValue<'ctx>,
+    outputs: &crate::ScalarOutputSequence,
+) -> Result<(), String> {
+    if state.capture_lifetimes.is_none() {
+        return Ok(());
+    }
+    if block.final_output_values.len() > 1 {
+        // Each independently-authored output was staged at its own source
+        // evaluation, before a later output could modify its original slot.
+        return Ok(());
+    }
+    for (position, output) in outputs.outputs.iter().enumerate() {
+        let source = block.final_output_values.get(position)
+            .or_else(|| block.final_output_values.as_slice().first());
+        if source.is_some_and(|source| expression_delivers_capture_root(&source.value)) {
+            // Calls and literal construction already provide a temporary root
+            // for this value; tail transfer carries that root to the caller.
+            continue;
+        }
+        let footprint = closure_capture_layout::FootprintResolver {
+            structs: state.structs, layouts: state.layouts, target: state.target_layout,
+        }.describe(&output.ty)?;
+        if footprint == closure_capture_layout::DescriptorFootprint::None {
+            continue;
+        }
+        let value = extract_output(state, value, position)?;
+        capture_transport_value(context, state, value, &output.ty, CaptureTransport::Hold)?;
+    }
+    Ok(())
+}
+
+fn register_global_capture_slot<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    slot: PointerValue<'ctx>,
+    ty: &ScalarType,
+    binding: &crate::ScalarBinding,
+    position: usize,
+) -> Result<(), String> {
+    if state.capture_lifetimes.is_none() {
+        return Ok(());
+    }
+    if state.capture_lifetimes.as_ref().is_some_and(|lifetime| lifetime.keep_exported_globals) {
+        let footprint = closure_capture_layout::FootprintResolver {
+            structs: state.structs, layouts: state.layouts, target: state.target_layout,
+        }.describe(ty)?;
+        let lifetime = state.capture_lifetimes.as_ref().expect("initialized module capture ownership");
+        let roots = closure_capture_layout::CaptureRootTransaction {
+            context, builder: state.builder, runtime: &lifetime.runtime,
+        };
+        // Reactor entry returns before exports execute; this root is owned
+        // by a module slot, not by the call to its startup routine.
+        roots.acquire(slot, &footprint)?;
+    } else {
+        register_capture_slot(context, state, slot, ty)?;
+    }
+    let source = match binding.output_source(position) {
+        ScalarBindingOutput::Evaluate(expression) => expression,
+        ScalarBindingOutput::ProjectPrimary { .. } => &binding.value,
+    };
+    if expression_delivers_capture_root(source) {
+        release_consumed_capture_slot(context, state, slot, ty)?;
+    }
+    Ok(())
+}
+
+fn register_capture_slot<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    slot: PointerValue<'ctx>,
+    ty: &ScalarType,
+) -> Result<(), String> {
+    let Some(capture) = &mut state.capture_lifetimes else { return Ok(()) };
+    let footprint = closure_capture_layout::FootprintResolver {
+        structs: state.structs, layouts: state.layouts, target: state.target_layout,
+    }.describe(ty)?;
+    capture.register_external_slot(context, state.builder, slot, footprint)
+}
+
+fn reserve_declared_capture<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    declaration: Option<wosy_syntax::ByteSpan>,
+    ty: &ScalarType,
+) -> Result<Option<closure_runtime::CaptureNode<'ctx>>, String> {
+    let (Some(token), Some(lifetimes)) = (declaration, &mut state.capture_lifetimes)
+    else { return Ok(None) };
+    lifetimes.if_promoted(context, state.builder, state.module, token, ty, state.layouts, state.target_layout)
+}
+
+fn publish_declared_capture<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    node: Option<closure_runtime::CaptureNode<'ctx>>,
+    ty: &ScalarType,
+) -> Result<(), String> {
+    let Some(node) = node else { return Ok(()) };
+    let lifetimes = state.capture_lifetimes.take()
+        .ok_or("promoted binding has no active owning consumer")?;
+    let result = lifetimes.publish_typed(context, state, node, ty);
+    state.capture_lifetimes = Some(lifetimes);
+    result
+}
+
 fn store_binding_outputs<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -2182,12 +2475,29 @@ fn store_binding_outputs<'ctx, 'module>(
             state.values.insert(name.clone(), EmitValue::Unit);
             continue;
         }
-        let slot = entry_storage_alloca(context, state, ty, name)?;
+        let token = binding.receivers.get(position).map(|receiver| receiver.name_span);
+        let promoted = reserve_declared_capture(context, state, token, ty)?;
+        let slot = match promoted {
+            Some(node) => node.payload,
+            None => entry_storage_alloca(context, state, ty, name)?,
+        };
         store_value(context, state, slot, ty, value)?;
-        state.storage.insert_with_token(
-            name.clone(), (slot, ty.clone()),
-            binding.receivers.get(position).map(|receiver| receiver.name_span),
-        );
+        publish_declared_capture(context, state, promoted, ty)?;
+        if promoted.is_none() {
+            register_capture_slot(context, state, slot, ty)?;
+        }
+        if state.capture_lifetimes.is_some() {
+            let source = match binding.output_source(position) {
+                ScalarBindingOutput::Evaluate(expression) => expression,
+                ScalarBindingOutput::ProjectPrimary { .. } => &binding.value,
+            };
+            if expression_delivers_capture_root(source) {
+                // Source temporary has now published its rooted destination or
+                // the managed cell edge. No extra descriptor copy is needed.
+                release_consumed_capture_slot(context, state, slot, ty)?;
+            }
+        }
+        state.storage.insert_with_token(name.clone(), (slot, ty.clone()), token);
         transition_runtime_array_binding_initialization(state, name, ty, &binding.value, position)?;
         transition_automatic_return_result_binding_initialization(
             state,
@@ -2474,7 +2784,7 @@ fn insert_function_result_provenance(
     }
     dynamic_owner_outputs.insert(
         name.into(),
-        ownership::callable_return_owners(function, reference_cfg),
+        ownership::callable_return_owners(function.span, reference_cfg),
     );
 }
 
@@ -2541,6 +2851,47 @@ fn emit_project_binding_value<'ctx, 'module>(
     }
 }
 
+// A view, not a synthesized ScalarFunction: call/initializer tables verify
+// the exact AST occurrence for both named and anonymous authored bodies.
+struct EmissionBody<'syntax> {
+    declaration: Option<&'syntax ScalarFunction>,
+    signature: &'syntax ScalarType,
+    parameters: &'syntax [String],
+    parameter_spans: &'syntax [wosy_syntax::ByteSpan],
+    body: &'syntax ScalarBlock,
+    span: wosy_syntax::ByteSpan,
+}
+
+impl<'syntax> From<&'syntax ScalarFunction> for EmissionBody<'syntax> {
+    fn from(value: &'syntax ScalarFunction) -> Self {
+        Self {
+            declaration: Some(value),
+            signature: &value.signature,
+            parameters: &value.parameters,
+            parameter_spans: &value.parameter_spans,
+            body: &value.body,
+            span: value.span,
+        }
+    }
+}
+
+impl<'syntax> From<crate::scalar::control::AuthoredLexicalOccurrence<'syntax>> for EmissionBody<'syntax> {
+    fn from(value: crate::scalar::control::AuthoredLexicalOccurrence<'syntax>) -> Self {
+        use crate::scalar::control::AuthoredLexicalOccurrence as Occurrence;
+        match value {
+            Occurrence::Declaration(function) => function.into(),
+            Occurrence::Literal(literal, signature) => Self {
+                declaration: None,
+                signature,
+                parameters: &literal.parameters,
+                parameter_spans: &literal.parameter_spans,
+                body: &literal.body,
+                span: literal.span,
+            },
+        }
+    }
+}
+
 fn emit_function<'ctx, 'module>(
     prepared_render: bool,
     aggregate_plan: Option<&'module crate::scalar::ClosedBody>,
@@ -2552,9 +2903,12 @@ fn emit_function<'ctx, 'module>(
     runtime_array_results: &'ctx BTreeMap<String, RuntimeArrayResultProvenance>,
     dynamic_owner_outputs: &'ctx BTreeMap<String, ownership::CallableReturnOwners>,
     globals: &'module BTreeMap<String, GlobalStorage<'ctx>>,
-    function: &ScalarFunction,
+    function: EmissionBody<'_>,
     reference_cfg: &ScalarReferenceCfg,
     body_call_nodes: Option<&'module CallableBodyCallNodes<'module>>,
+    lexical_frame: Option<closure_cells::LexicalFrameInput<'ctx, 'module>>,
+    lexical_entries: Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>,
+    capture_plan: Option<(&'module closure_cells::CapturePromotionIndex, &wosy_syntax::SourceIdentity)>,
     initializer_symbols: &'module InitializerSymbols,
     name: &str,
     names: &'module ModuleNames<'ctx, 'module>,
@@ -2563,16 +2917,21 @@ fn emit_function<'ctx, 'module>(
     layouts: &'module crate::scalar::layout::ScalarLayoutIndex<'module>,
     target_layout: ScalarTargetLayout,
 ) -> Result<(), String> {
-    let value = *functions
-        .get(name)
-        .ok_or_else(|| format!("unknown LLVM function {name}"))?;
+    let value = match lexical_frame {
+        Some(frame) => frame.entry,
+        None => *functions.get(name).ok_or_else(|| format!("unknown LLVM function {name}"))?,
+    };
     let entry = context.append_basic_block(value, "entry");
     builder.position_at_end(entry);
     let (fresh_return_outputs, branch_return_outputs) =
-        fresh_return_outputs(function, reference_cfg)?;
-    let joined_bindings = joined_return_binding_types(function, &branch_return_outputs)?;
+        fresh_return_outputs(function.signature, function.body, function.span, reference_cfg)?;
+    let joined_bindings = joined_return_binding_types(function.signature, &branch_return_outputs)?;
     let joined_assignment_owners =
         joined_assignment_owners(function.span, reference_cfg, &joined_bindings)?;
+    let capture_lifetimes = capture_plan
+        .map(|(plan, source)| closure_lifetimes::CaptureLifetimes::new(
+            context, module, plan, source, function.span, name,
+        )).transpose()?;
     let mut state = EmitState {
         prepared_render,
         aggregate: aggregate_transfer::AggregateEmitter::new(
@@ -2583,6 +2942,9 @@ fn emit_function<'ctx, 'module>(
         initializer_aggregate: None,
         initializer_nodes: None,
         body_call_nodes,
+        lexical_entries,
+        capture_lifetimes,
+
         initializer_symbols: Some(initializer_symbols),
         builder,
         module,
@@ -2593,12 +2955,12 @@ fn emit_function<'ctx, 'module>(
         dynamic_owner_outputs,
         values: BTreeMap::new(),
         storage: StorageBindings::default(),
-        return_bindings: return_bindings(&function.body),
+        return_bindings: return_bindings(function.body),
         fresh_return_outputs,
         branch_return_outputs,
         joined_return_bindings: BTreeMap::new(),
         joined_assignment_owners,
-        return_output_types: match &function.signature {
+        return_output_types: match function.signature {
             ScalarType::Callable { outputs, .. } => outputs
                 .outputs
                 .iter()
@@ -2631,8 +2993,20 @@ fn emit_function<'ctx, 'module>(
         next_literal: 0,
         next_block: 0,
     };
+    if let Some(entries) = lexical_entries {
+        entries.track_storage(&mut state.storage);
+    }
+    if let Some(lifetimes) = &mut state.capture_lifetimes {
+        lifetimes.enter_scope();
+    }
+    if let Some(frame) = lexical_frame {
+        frame.install(context, builder, &mut state.storage)?;
+        if let Some(lifetimes) = &mut state.capture_lifetimes {
+            frame.forward_promoted_cells(context, builder, &mut lifetimes.live, lifetimes.plan, &state.storage)?;
+        }
+    }
     initialize_joined_return_bindings(context, &mut state, joined_bindings)?;
-    if let ScalarType::Callable { parameters, .. } = &function.signature {
+    if let ScalarType::Callable { parameters, .. } = function.signature {
         for (position, output) in dynamic_return_outputs(function.span, reference_cfg)
             .into_iter()
             .enumerate()
@@ -2647,23 +3021,26 @@ fn emit_function<'ctx, 'module>(
             let argument = value
                 .get_nth_param(index as u32)
                 .ok_or_else(|| "missing function parameter".to_owned())?;
-            let (storage, alignment) =
-                storage_type_and_alignment(context, parameter, layouts, target_layout)?;
-            let slot = builder
-                .build_alloca(storage, &function.parameters[index])
-                .map_err(builder_error)?;
-            align_storage_alloca(slot, alignment)?;
-            store_value(
-                context,
-                &mut state,
-                slot,
-                parameter,
-                EmitValue::Basic(argument),
-            )?;
+            let token = function.parameter_spans.get(index).copied();
+            let promoted = reserve_declared_capture(context, &mut state, token, parameter)?;
+            let slot = if let Some(node) = promoted {
+                node.payload
+            } else {
+                let (storage, alignment) =
+                    storage_type_and_alignment(context, parameter, layouts, target_layout)?;
+                let slot = builder
+                    .build_alloca(storage, &function.parameters[index])
+                    .map_err(builder_error)?;
+                align_storage_alloca(slot, alignment)?;
+                slot
+            };
+            store_value(context, &mut state, slot, parameter, EmitValue::Basic(argument))?;
+            publish_declared_capture(context, &mut state, promoted, parameter)?;
+            if promoted.is_none() {
+                register_capture_slot(context, &mut state, slot, parameter)?;
+            }
             state.storage.insert_with_token(
-                function.parameters[index].clone(),
-                (slot, parameter.clone()),
-                function.parameter_spans.get(index).copied(),
+                function.parameters[index].clone(), (slot, parameter.clone()), token,
             );
             if matches!(parameter, ScalarType::RuntimeArray { .. }) {
                 state
@@ -2675,21 +3052,23 @@ fn emit_function<'ctx, 'module>(
             }
         }
     }
-    let outputs = match &function.signature {
+    let outputs = match function.signature {
         ScalarType::Callable { outputs, .. } => outputs,
         _ => return Err("function has no callable signature".into()),
     };
-    if !aggregate_plan.is_some_and(|plan| plan.input.is_some() || plan.ordinary_result || !plan.ordinary_calls.is_empty()) && !value.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) && self_tail::eligible(context, &state, value, function, reference_cfg) {
-        return self_tail::emit(context, &mut state, value, function, None);
+    if let (None, None, Some(declaration)) = (lexical_frame, &state.capture_lifetimes, function.declaration) {
+        if !aggregate_plan.is_some_and(|plan| plan.input.is_some() || plan.ordinary_result || !plan.ordinary_calls.is_empty()) && !value.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) && self_tail::eligible(context, &state, value, declaration, reference_cfg) {
+            return self_tail::emit(context, &mut state, value, declaration, None);
+        }
     }
-    let single_output = if function.body.items.len() == 1 {
+    let single_output = if state.capture_lifetimes.is_none() && function.body.items.len() == 1 {
         function.body.final_expressions().next()
     } else {
         None
     };
     let result = match single_output {
         Some((expression, _))
-            if !aggregate_plan.is_some_and(|plan| plan.input.is_some() || plan.ordinary_result || !plan.ordinary_calls.is_empty()) && !value.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) && canonical_tail_if(&function.body, BlockEmission::Return(outputs), false).is_none()
+            if !aggregate_plan.is_some_and(|plan| plan.input.is_some() || plan.ordinary_result || !plan.ordinary_calls.is_empty()) && !value.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) && canonical_tail_if(function.body, BlockEmission::Return(outputs), false).is_none()
               && (outputs.outputs.len() == 1 || (function.body.tail_match().is_none() && function.body.tail_assignment().is_none())) =>
         {
             if outputs.outputs.len() == 1 {
@@ -2715,20 +3094,26 @@ fn emit_function<'ctx, 'module>(
         _ => emit_block_at(
             context,
             &mut state,
-            &function.body,
+            function.body,
             BlockEmission::Return(outputs),
         )?,
     };
     if let Some((expression, _)) = single_output {
         if let [output] = outputs.outputs.as_slice() {
-            transfer_runtime_array_return(&mut state, &function.body, expression, &output.ty);
+            transfer_runtime_array_return(&mut state, function.body, expression, &output.ty);
         }
         for output in state.return_owner_slots.keys().copied().collect::<Vec<_>>() {
             record_forwarded_return_owner(context, &mut state, expression, output)?;
         }
     }
+    if let Some(lifetime) = &mut state.capture_lifetimes {
+        lifetime.leave_external_scope(context, builder)?;
+    }
     release_scope_runtime_array_owners(context, &mut state, &BTreeMap::new())?;
     release_automatic_return_result_owners(context, &mut state, &BTreeMap::new())?;
+    if let Some(lifetime) = &mut state.capture_lifetimes {
+        lifetime.leave_managed_scope(builder)?;
+    }
     if let Some(returned) =
         aggregate_transfer::finish_return(&mut state)?
     {
@@ -2739,6 +3124,8 @@ fn emit_function<'ctx, 'module>(
 
 fn emit_main<'ctx, 'module>(
     prepared_render: bool,
+    keep_exported_globals: bool,
+    capture_plan: Option<(&'module closure_cells::CapturePromotionIndex, &wosy_syntax::SourceIdentity)>,
     initializer_plan: Option<&'module crate::scalar::ClosedInitializer>,
     context: &'ctx Context,
     builder: &'ctx Builder<'ctx>,
@@ -2763,12 +3150,24 @@ fn emit_main<'ctx, 'module>(
         .ok_or_else(|| "missing main".to_owned())?;
     let entry = context.append_basic_block(main, "entry");
     builder.position_at_end(entry);
+    let mut capture_lifetimes = capture_plan.map(|(plan, source)| {
+        closure_lifetimes::CaptureLifetimes::new(
+            context, module, plan, source, wosy_syntax::ByteSpan::new(0, 0), "main",
+        )
+    }).transpose()?;
+    if let Some(lifetimes) = &mut capture_lifetimes {
+        lifetimes.enter_scope();
+        lifetimes.keep_exported_globals = keep_exported_globals;
+    }
     let mut state = EmitState {
         prepared_render,
         aggregate: None,
         initializer_aggregate: initializer_plan.map(aggregate_transfer::InitializerEmitter::new),
         initializer_nodes,
         body_call_nodes: None,
+        lexical_entries: None,
+        capture_lifetimes,
+
         initializer_symbols: Some(initializer_symbols),
         builder,
         module,
@@ -2834,6 +3233,9 @@ fn emit_main<'ctx, 'module>(
                         .cloned()
                         .ok_or_else(|| format!("unknown LLVM global {name}"))?;
                     store_value(context, &mut state, global.as_pointer_value(), ty, value)?;
+                    register_global_capture_slot(
+                        context, &mut state, global.as_pointer_value(), ty, binding, position,
+                    )?;
                     if matches!(ty, ScalarType::RuntimeArray { .. }) {
                         state
                             .storage
@@ -2859,8 +3261,14 @@ fn emit_main<'ctx, 'module>(
         }
     }
     aggregate_transfer::finish_initializer(&mut state)?;
+    if let Some(lifetime) = &mut state.capture_lifetimes {
+        lifetime.leave_external_scope(context, builder)?;
+    }
     release_scope_runtime_array_owners(context, &mut state, &BTreeMap::new())?;
     release_automatic_return_result_owners(context, &mut state, &BTreeMap::new())?;
+    if let Some(lifetime) = &mut state.capture_lifetimes {
+        lifetime.leave_managed_scope(builder)?;
+    }
     builder
         .build_return(Some(&context.i32_type().const_zero()))
         .map_err(builder_error)?;
@@ -2877,9 +3285,12 @@ fn emit_project_function<'ctx, 'module>(
     signatures: &'ctx BTreeMap<String, ScalarType>,
     runtime_array_results: &'ctx BTreeMap<String, RuntimeArrayResultProvenance>,
     dynamic_owner_outputs: &'ctx BTreeMap<String, ownership::CallableReturnOwners>,
-    function: &ScalarFunction,
+    function: EmissionBody<'_>,
     reference_cfg: &ScalarReferenceCfg,
     body_call_nodes: Option<&'module CallableBodyCallNodes<'module>>,
+    lexical_frame: Option<closure_cells::LexicalFrameInput<'ctx, 'module>>,
+    lexical_entries: Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>,
+    capture_plan: Option<(&'module closure_cells::CapturePromotionIndex, &wosy_syntax::SourceIdentity)>,
     initializer_symbols: &'module InitializerSymbols,
     source_module: &ScalarModule,
     modules: &[&'module ScalarModule],
@@ -2892,16 +3303,21 @@ fn emit_project_function<'ctx, 'module>(
     layouts: &'module crate::scalar::layout::ScalarLayoutIndex<'module>,
     target_layout: ScalarTargetLayout,
 ) -> Result<(), String> {
-    let value = *functions
-        .get(name)
-        .ok_or_else(|| format!("unknown LLVM function {name}"))?;
+    let value = match lexical_frame {
+        Some(frame) => frame.entry,
+        None => *functions.get(name).ok_or_else(|| format!("unknown LLVM function {name}"))?,
+    };
     let entry = context.append_basic_block(value, "entry");
     builder.position_at_end(entry);
     let (fresh_return_outputs, branch_return_outputs) =
-        fresh_return_outputs(function, reference_cfg)?;
-    let joined_bindings = joined_return_binding_types(function, &branch_return_outputs)?;
+        fresh_return_outputs(function.signature, function.body, function.span, reference_cfg)?;
+    let joined_bindings = joined_return_binding_types(function.signature, &branch_return_outputs)?;
     let joined_assignment_owners =
         joined_assignment_owners(function.span, reference_cfg, &joined_bindings)?;
+    let capture_lifetimes = capture_plan
+        .map(|(plan, source)| closure_lifetimes::CaptureLifetimes::new(
+            context, module, plan, source, function.span, name,
+        )).transpose()?;
     let mut state = EmitState {
         prepared_render,
         aggregate: aggregate_transfer::AggregateEmitter::new(
@@ -2912,6 +3328,9 @@ fn emit_project_function<'ctx, 'module>(
         initializer_aggregate: None,
         initializer_nodes: None,
         body_call_nodes,
+        lexical_entries,
+        capture_lifetimes,
+
         initializer_symbols: Some(initializer_symbols),
         builder,
         module,
@@ -2922,12 +3341,12 @@ fn emit_project_function<'ctx, 'module>(
         dynamic_owner_outputs,
         values: BTreeMap::new(),
         storage: StorageBindings::default(),
-        return_bindings: return_bindings(&function.body),
+        return_bindings: return_bindings(function.body),
         fresh_return_outputs,
         branch_return_outputs,
         joined_return_bindings: BTreeMap::new(),
         joined_assignment_owners,
-        return_output_types: match &function.signature {
+        return_output_types: match function.signature {
             ScalarType::Callable { outputs, .. } => outputs
                 .outputs
                 .iter()
@@ -2960,8 +3379,20 @@ fn emit_project_function<'ctx, 'module>(
         next_literal: 0,
         next_block: 0,
     };
+    if let Some(entries) = lexical_entries {
+        entries.track_storage(&mut state.storage);
+    }
+    if let Some(lifetimes) = &mut state.capture_lifetimes {
+        lifetimes.enter_scope();
+    }
+    if let Some(frame) = lexical_frame {
+        frame.install(context, builder, &mut state.storage)?;
+        if let Some(lifetimes) = &mut state.capture_lifetimes {
+            frame.forward_promoted_cells(context, builder, &mut lifetimes.live, lifetimes.plan, &state.storage)?;
+        }
+    }
     initialize_joined_return_bindings(context, &mut state, joined_bindings)?;
-    if let ScalarType::Callable { parameters, .. } = &function.signature {
+    if let ScalarType::Callable { parameters, .. } = function.signature {
         for (position, output) in dynamic_return_outputs(function.span, reference_cfg)
             .into_iter()
             .enumerate()
@@ -2976,23 +3407,26 @@ fn emit_project_function<'ctx, 'module>(
             let argument = value
                 .get_nth_param(index as u32)
                 .ok_or_else(|| "missing function parameter".to_owned())?;
-            let (storage, alignment) =
-                storage_type_and_alignment(context, parameter, layouts, target_layout)?;
-            let slot = builder
-                .build_alloca(storage, &function.parameters[index])
-                .map_err(builder_error)?;
-            align_storage_alloca(slot, alignment)?;
-            store_value(
-                context,
-                &mut state,
-                slot,
-                parameter,
-                EmitValue::Basic(argument),
-            )?;
+            let token = function.parameter_spans.get(index).copied();
+            let promoted = reserve_declared_capture(context, &mut state, token, parameter)?;
+            let slot = if let Some(node) = promoted {
+                node.payload
+            } else {
+                let (storage, alignment) =
+                    storage_type_and_alignment(context, parameter, layouts, target_layout)?;
+                let slot = builder
+                    .build_alloca(storage, &function.parameters[index])
+                    .map_err(builder_error)?;
+                align_storage_alloca(slot, alignment)?;
+                slot
+            };
+            store_value(context, &mut state, slot, parameter, EmitValue::Basic(argument))?;
+            publish_declared_capture(context, &mut state, promoted, parameter)?;
+            if promoted.is_none() {
+                register_capture_slot(context, &mut state, slot, parameter)?;
+            }
             state.storage.insert_with_token(
-                function.parameters[index].clone(),
-                (slot, parameter.clone()),
-                function.parameter_spans.get(index).copied(),
+                function.parameters[index].clone(), (slot, parameter.clone()), token,
             );
             if matches!(parameter, ScalarType::RuntimeArray { .. }) {
                 state
@@ -3004,30 +3438,32 @@ fn emit_project_function<'ctx, 'module>(
             }
         }
     }
-    let outputs = match &function.signature {
+    let outputs = match function.signature {
         ScalarType::Callable { outputs, .. } => outputs,
         _ => return Err("function has no callable signature".into()),
     };
-    if !aggregate_plan.is_some_and(|plan| plan.input.is_some() || plan.ordinary_result || !plan.ordinary_calls.is_empty()) && !value.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) && self_tail::eligible(context, &state, value, function, reference_cfg) {
-        return self_tail::emit(
-            context,
-            &mut state,
-            value,
-            function,
-            Some(ProjectCallScope {
-                module: source_module,
-                modules,
-            }),
-        );
+    if let (None, None, Some(declaration)) = (lexical_frame, &state.capture_lifetimes, function.declaration) {
+        if !aggregate_plan.is_some_and(|plan| plan.input.is_some() || plan.ordinary_result || !plan.ordinary_calls.is_empty()) && !value.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) && self_tail::eligible(context, &state, value, declaration, reference_cfg) {
+                return self_tail::emit(
+                    context,
+                    &mut state,
+                    value,
+                    declaration,
+                    Some(ProjectCallScope {
+                        module: source_module,
+                        modules,
+                    }),
+                );
+            }
     }
-    let single_output = if function.body.items.len() == 1 {
+    let single_output = if state.capture_lifetimes.is_none() && function.body.items.len() == 1 {
         function.body.final_expressions().next()
     } else {
         None
     };
     let result = match single_output {
         Some((expression, _))
-            if !aggregate_plan.is_some_and(|plan| plan.input.is_some() || plan.ordinary_result || !plan.ordinary_calls.is_empty()) && !value.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) && canonical_tail_if(&function.body, BlockEmission::Return(outputs), false).is_none()
+            if !aggregate_plan.is_some_and(|plan| plan.input.is_some() || plan.ordinary_result || !plan.ordinary_calls.is_empty()) && !value.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) && canonical_tail_if(function.body, BlockEmission::Return(outputs), false).is_none()
               && (outputs.outputs.len() == 1 || (function.body.tail_match().is_none() && function.body.tail_assignment().is_none())) =>
         {
             if outputs.outputs.len() == 1 {
@@ -3066,7 +3502,7 @@ fn emit_project_function<'ctx, 'module>(
         _ => emit_project_block_at(
             context,
             &mut state,
-            &function.body,
+            function.body,
             source_module,
             modules,
             BlockEmission::Return(outputs),
@@ -3074,14 +3510,20 @@ fn emit_project_function<'ctx, 'module>(
     };
     if let Some((expression, _)) = single_output {
         if let [output] = outputs.outputs.as_slice() {
-            transfer_runtime_array_return(&mut state, &function.body, expression, &output.ty);
+            transfer_runtime_array_return(&mut state, function.body, expression, &output.ty);
         }
         for output in state.return_owner_slots.keys().copied().collect::<Vec<_>>() {
             record_forwarded_return_owner(context, &mut state, expression, output)?;
         }
     }
+    if let Some(lifetime) = &mut state.capture_lifetimes {
+        lifetime.leave_external_scope(context, builder)?;
+    }
     release_scope_runtime_array_owners(context, &mut state, &BTreeMap::new())?;
     release_automatic_return_result_owners(context, &mut state, &BTreeMap::new())?;
+    if let Some(lifetime) = &mut state.capture_lifetimes {
+        lifetime.leave_managed_scope(builder)?;
+    }
     if let Some(returned) =
         aggregate_transfer::finish_return(&mut state)?
     {
@@ -3092,6 +3534,8 @@ fn emit_project_function<'ctx, 'module>(
 
 fn emit_project_main<'ctx, 'module>(
     prepared_render: bool,
+    keep_exported_globals: bool,
+    capture_plan: Option<(&'module closure_cells::CapturePromotionIndex, &wosy_syntax::SourceIdentity)>,
     aggregates: &'module crate::scalar::ClosedAggregates,
     context: &'ctx Context,
     builder: &'ctx Builder<'ctx>,
@@ -3118,12 +3562,24 @@ fn emit_project_main<'ctx, 'module>(
     builder.position_at_end(entry);
     let empty_globals = GlobalNames(BTreeMap::new());
     let empty_unit_values = BTreeSet::new();
+    let mut capture_lifetimes = capture_plan.map(|(plan, source)| {
+        closure_lifetimes::CaptureLifetimes::new(
+            context, module, plan, source, wosy_syntax::ByteSpan::new(0, 0), "main",
+        )
+    }).transpose()?;
+    if let Some(lifetimes) = &mut capture_lifetimes {
+        lifetimes.enter_scope();
+        lifetimes.keep_exported_globals = keep_exported_globals;
+    }
     let mut state = EmitState {
         prepared_render,
         aggregate: None,
         initializer_aggregate: None,
         initializer_nodes: None,
         body_call_nodes: None,
+        lexical_entries: None,
+        capture_lifetimes,
+
         initializer_symbols: Some(initializer_symbols),
         builder,
         module,
@@ -3176,8 +3632,14 @@ fn emit_project_main<'ctx, 'module>(
         initializer_nodes,
         &mut vec![false; modules.len()],
     )?;
+    if let Some(lifetime) = &mut state.capture_lifetimes {
+        lifetime.leave_external_scope(context, builder)?;
+    }
     release_scope_runtime_array_owners(context, &mut state, &BTreeMap::new())?;
     release_automatic_return_result_owners(context, &mut state, &BTreeMap::new())?;
+    if let Some(lifetime) = &mut state.capture_lifetimes {
+        lifetime.leave_managed_scope(builder)?;
+    }
     builder
         .build_return(Some(&context.i32_type().const_zero()))
         .map_err(builder_error)?;
@@ -3308,6 +3770,9 @@ fn initialize_project_module<'ctx, 'module>(
                         .get(name)
                         .ok_or_else(|| format!("unknown LLVM global {name}"))?;
                     store_value(context, state, global.as_pointer_value(), ty, value)?;
+                    register_global_capture_slot(
+                        context, state, global.as_pointer_value(), ty, binding, position,
+                    )?;
                     if matches!(ty, ScalarType::RuntimeArray { .. }) {
                         state
                             .storage
@@ -3394,7 +3859,7 @@ impl<'a> BlockEmission<'a> {
             Self::Return(outputs) | Self::TailArm(outputs) => match outputs.outputs.as_slice() {
                 [output]
                     if integer_width(&output.ty).is_some()
-                        || matches!(output.ty, ScalarType::F32 | ScalarType::F64 | ScalarType::Struct(_) | ScalarType::RuntimeArray { .. }) =>
+                        || matches!(output.ty, ScalarType::F32 | ScalarType::F64 | ScalarType::Struct(_) | ScalarType::RuntimeArray { .. } | ScalarType::Callable { .. }) =>
                 {
                     Some(&output.ty)
                 }
@@ -3491,6 +3956,9 @@ fn emit_block_at<'ctx, 'module>(
     block: &ScalarBlock,
     emission: BlockEmission<'_>,
 ) -> Result<EmitValue<'ctx>, String> {
+    if let Some(lifetimes) = &mut state.capture_lifetimes {
+        lifetimes.enter_scope();
+    }
     let storage_scope = state.storage.enter_scope();
     let values = state.values.clone();
     let runtime_array_owners = state.runtime_array_owners.clone();
@@ -3508,8 +3976,28 @@ fn emit_block_at<'ctx, 'module>(
         EmitValue::Unit
     };
     let result = finish_block_return(context, state, block, result, emission)?;
+    if state.capture_lifetimes.is_some()
+        && state.builder.get_insert_block().and_then(|b| b.get_terminator()).is_none()
+        && !matches!(result, EmitValue::Unit)
+    {
+        if let Some(outputs) = emission.return_outputs() {
+            capture_transport_return(context, state, block, &result, outputs)?;
+        } else {
+            let contextual = emission.contextual_value_type();
+            let outputs = crate::ScalarOutputSequence {
+                span: block.span,
+                outputs: block.final_output_values.iter().map(|value| crate::ScalarOutput {
+                    ty: contextual.unwrap_or(&value.ty).clone(), span: value.span,
+                }).collect(),
+            };
+            capture_transport_return(context, state, block, &result, &outputs)?;
+        }
+    }
     if let BlockEmission::Return(outputs) = emission {
         aggregate_transfer::commit_return(context, state, &result, outputs)?;
+    }
+    if let Some(lifetime) = &mut state.capture_lifetimes {
+        lifetime.leave_external_scope(context, state.builder)?;
     }
     aggregate_transfer::release_scope(context, state, block)?;
     release_scope_runtime_array_owners(context, state, &runtime_array_owners)?;
@@ -3521,6 +4009,9 @@ fn emit_block_at<'ctx, 'module>(
     if matches!(emission, BlockEmission::TailArm(_)) {
         aggregate_transfer::release_failure_allocation(context, state, block)?;
         aggregate_transfer::publish_checked_backing_arm(state, block)?;
+    }
+    if let Some(lifetimes) = &mut state.capture_lifetimes {
+        lifetimes.leave_managed_scope(state.builder)?;
     }
     state.storage.leave_scope(storage_scope);
     state.values = values;
@@ -3563,6 +4054,9 @@ fn emit_project_block_at<'ctx, 'module>(
     modules: &[&ScalarModule],
     emission: BlockEmission<'_>,
 ) -> Result<EmitValue<'ctx>, String> {
+    if let Some(lifetimes) = &mut state.capture_lifetimes {
+        lifetimes.enter_scope();
+    }
     let storage_scope = state.storage.enter_scope();
     let values = state.values.clone();
     let runtime_array_owners = state.runtime_array_owners.clone();
@@ -3573,6 +4067,9 @@ fn emit_project_block_at<'ctx, 'module>(
     let final_start = block.items.len() - block.final_output_values.len();
     for item in &block.items[..final_start] {
         match item {
+        ScalarBlockItem::LocalFunction(declaration) => {
+                closure_cells::emit_declaration(context, state, declaration)?;
+            }
             ScalarBlockItem::LocalBinding(binding) => {
                 let value = emit_project_binding_value(context, state, binding, module, modules)?;
                 store_binding_outputs(context, state, binding, value)?;
@@ -3594,8 +4091,28 @@ fn emit_project_block_at<'ctx, 'module>(
         EmitValue::Unit
     };
     let result = finish_block_return(context, state, block, result, emission)?;
+    if state.capture_lifetimes.is_some()
+        && state.builder.get_insert_block().and_then(|b| b.get_terminator()).is_none()
+        && !matches!(result, EmitValue::Unit)
+    {
+        if let Some(outputs) = emission.return_outputs() {
+            capture_transport_return(context, state, block, &result, outputs)?;
+        } else {
+            let contextual = emission.contextual_value_type();
+            let outputs = crate::ScalarOutputSequence {
+                span: block.span,
+                outputs: block.final_output_values.iter().map(|value| crate::ScalarOutput {
+                    ty: contextual.unwrap_or(&value.ty).clone(), span: value.span,
+                }).collect(),
+            };
+            capture_transport_return(context, state, block, &result, &outputs)?;
+        }
+    }
     if let BlockEmission::Return(outputs) = emission {
         aggregate_transfer::commit_return(context, state, &result, outputs)?;
+    }
+    if let Some(lifetime) = &mut state.capture_lifetimes {
+        lifetime.leave_external_scope(context, state.builder)?;
     }
     aggregate_transfer::release_scope(context, state, block)?;
     release_scope_runtime_array_owners(context, state, &runtime_array_owners)?;
@@ -3607,6 +4124,9 @@ fn emit_project_block_at<'ctx, 'module>(
     if matches!(emission, BlockEmission::TailArm(_)) {
         aggregate_transfer::release_failure_allocation(context, state, block)?;
         aggregate_transfer::publish_checked_backing_arm(state, block)?;
+    }
+    if let Some(lifetimes) = &mut state.capture_lifetimes {
+        lifetimes.leave_managed_scope(state.builder)?;
     }
     state.storage.leave_scope(storage_scope);
     state.values = values;
@@ -3753,7 +4273,8 @@ fn emit_final_outputs<'ctx, 'module>(
         .enumerate()
         .map(|(position, output)| {
             let expression = final_output_expression(block, position);
-            emit_typed_expression(context, state, expression, &output.ty)
+            let value = emit_typed_expression(context, state, expression, &output.ty)?;
+            stage_ordered_capture_return(context, state, expression, &output.ty, value)
         })
         .collect::<Result<Vec<_>, _>>()?;
     if !state
@@ -3906,7 +4427,8 @@ fn emit_project_final_outputs<'ctx, 'module>(
         .enumerate()
         .map(|(position, output)| {
             let expression = final_output_expression(block, position);
-            emit_project_typed_expression(context, state, expression, &output.ty, module, modules)
+            let value = emit_project_typed_expression(context, state, expression, &output.ty, module, modules)?;
+            stage_ordered_capture_return(context, state, expression, &output.ty, value)
         })
         .collect::<Result<Vec<_>, _>>()?;
     if !state
@@ -3926,6 +4448,33 @@ fn emit_project_final_outputs<'ctx, 'module>(
     build_aggregate(context, state, &outputs, values)
 }
 
+fn stage_ordered_capture_return<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    source: &ScalarExpression,
+    ty: &ScalarType,
+    mut value: EmitValue<'ctx>,
+) -> Result<EmitValue<'ctx>, String> {
+    if state.capture_lifetimes.is_none() {
+        return Ok(value);
+    }
+    let shape = closure_capture_layout::FootprintResolver {
+        structs: state.structs, layouts: state.layouts, target: state.target_layout,
+    }.describe(ty)?;
+    if shape == closure_capture_layout::DescriptorFootprint::None {
+        return Ok(value);
+    }
+    if memory::uses_address_value(ty, state.layouts) {
+        let slot = entry_storage_alloca(context, state, ty, "ordered_output_capture_stage")?;
+        store_value(context, state, slot, ty, value)?;
+        value = EmitValue::Basic(slot.into());
+    }
+    if !expression_delivers_capture_root(source) {
+        capture_transport_value(context, state, value.clone(), ty, CaptureTransport::Hold)?;
+    }
+    Ok(value)
+}
+
 fn emit_ordered_final_outputs<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -3936,11 +4485,14 @@ fn emit_ordered_final_outputs<'ctx, 'module>(
     let values = block
         .final_expressions()
         .zip(&outputs.outputs)
-        .map(|((expression, _), output)| match project {
-            Some((module, modules)) => emit_project_typed_expression(
-                context, state, expression, &output.ty, module, modules,
-            ),
-            None => emit_typed_expression(context, state, expression, &output.ty),
+        .map(|((expression, _), output)| {
+            let value = match project {
+                Some((module, modules)) => emit_project_typed_expression(
+                    context, state, expression, &output.ty, module, modules,
+                ),
+                None => emit_typed_expression(context, state, expression, &output.ty),
+            }?;
+            stage_ordered_capture_return(context, state, expression, &output.ty, value)
         })
         .collect::<Result<Vec<_>, _>>()?;
     if !state
@@ -3970,6 +4522,7 @@ enum AssignmentDestination<'ctx> {
     NewStorage {
         name: String,
         slot: PointerValue<'ctx>,
+        managed: Option<closure_runtime::CaptureNode<'ctx>>,
     },
 }
 
@@ -4320,7 +4873,7 @@ fn retain_assignment_destination<'ctx>(
         return Ok(AssignmentDestination::Unit);
     }
     match &target.place {
-        crate::ScalarPlace::Name { name, .. } => {
+        crate::ScalarPlace::Name { name, span } => {
             if state.initializer_nodes
                 .and_then(|nodes| nodes.introduced_module_place(&target.place))
                 .is_some()
@@ -4329,6 +4882,7 @@ fn retain_assignment_destination<'ctx>(
                     return Ok(AssignmentDestination::NewStorage {
                         name: name.clone(),
                         slot: global.as_pointer_value(),
+                        managed: None,
                     });
                 }
             }
@@ -4340,7 +4894,17 @@ fn retain_assignment_destination<'ctx>(
             }) {
                 Some(destination) => Ok(AssignmentDestination::Existing(destination)),
                 None => {
-                    let slot = if let Some(source) = state.initializer_nodes
+                    let managed = if state.initializer_nodes
+                        .and_then(|nodes| nodes.introduced_module_place(&target.place))
+                        .is_some()
+                    {
+                        None
+                    } else {
+                        reserve_declared_capture(context, state, Some(*span), ty)?
+                    };
+                    let slot = if let Some(node) = managed {
+                        node.payload
+                    } else if let Some(source) = state.initializer_nodes
                         .and_then(|nodes| nodes.introduced_module_place(&target.place))
                     {
                         let (llvm_ty, alignment) = storage_type_and_alignment(
@@ -4361,6 +4925,7 @@ fn retain_assignment_destination<'ctx>(
                     Ok(AssignmentDestination::NewStorage {
                         name: name.clone(),
                         slot,
+                        managed,
                     })
                 }
             }
@@ -4391,7 +4956,7 @@ fn install_assignment_destination<'ctx>(
             None
         }
         AssignmentDestination::Existing(pointer) => Some(pointer),
-        AssignmentDestination::NewStorage { name, slot } => {
+        AssignmentDestination::NewStorage { name, slot, .. } => {
             let token = match &target.place {
                 crate::ScalarPlace::Name { span, .. } => Some(*span),
                 _ => None,
@@ -4522,6 +5087,134 @@ fn emit_compound_assignment<'ctx, 'module>(
     if previous_count == 0 { Ok(EmitValue::Unit) } else { Ok(EmitValue::Basic(old)) }
 }
 
+enum CaptureAssignment<'ctx> {
+    ExternalExisting,
+    ExternalDirect(closure_capture_layout::DescriptorFootprint),
+    ExternalNew(closure_capture_layout::DescriptorFootprint),
+    ManagedExisting,
+    ManagedNew(closure_runtime::CaptureNode<'ctx>),
+}
+
+fn checked_assignment_root<'ctx>(
+    state: &EmitState<'ctx, '_>,
+    target: &crate::ScalarPlace,
+    physical: PointerValue<'ctx>,
+) -> Result<bool, String> {
+    let lifetime = state.capture_lifetimes.as_ref()
+        .ok_or("capture assignment has no ownership scope")?;
+    if lifetime.names_managed_slot(physical) { return Ok(true) }
+    if lifetime.names_external_slot(physical) || state.all_globals.values()
+        .any(|(global, _)| global.as_pointer_value() == physical)
+    {
+        return Ok(false);
+    }
+    let mut root = target;
+    loop {
+        match root {
+            crate::ScalarPlace::Field { base, .. } | crate::ScalarPlace::Index { base, .. } => root = base,
+            crate::ScalarPlace::Name { name, .. } => {
+                if let Some((address, _)) = state.storage.get(name) {
+                    if lifetime.names_managed_slot(*address) { return Ok(true) }
+                    if lifetime.names_external_slot(*address) { return Ok(false) }
+                }
+                if state.globals.get(name).is_some() { return Ok(false) }
+                break;
+            }
+            crate::ScalarPlace::Dereference { .. } => break,
+        }
+    }
+    Err("no checked ownership class for a callable-valued assignment destination".into())
+}
+
+fn prepare_capture_assignment<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    assignment: &ScalarAssignment,
+    values: &[AssignmentValue<'ctx>],
+    destinations: &[AssignmentDestination<'ctx>],
+    saved: &[(ScalarType, EmitValue<'ctx>)],
+) -> Result<Vec<Option<CaptureAssignment<'ctx>>>, String> {
+    if state.capture_lifetimes.is_none() {
+        return Ok((0..destinations.len()).map(|_| None).collect());
+    }
+    for (ty, value) in saved {
+        // A projected previous value owns an independent temporary root even
+        // when the replaced place is the currently selected callee.
+        capture_transport_value(context, state, value.clone(), ty, CaptureTransport::Hold)?;
+    }
+    let mut planned = Vec::with_capacity(destinations.len());
+    for ((target, value), destination) in assignment.targets.iter().zip(values).zip(destinations) {
+        if let AssignmentDestination::NewStorage { managed: Some(node), .. } = destination {
+            planned.push(Some(CaptureAssignment::ManagedNew(*node)));
+            continue;
+        }
+        let footprint = closure_capture_layout::FootprintResolver {
+            structs: state.structs, layouts: state.layouts, target: state.target_layout,
+        }.describe(&value.ty)?;
+        if footprint == closure_capture_layout::DescriptorFootprint::None {
+            planned.push(None);
+            continue;
+        }
+        let plan = match destination {
+            AssignmentDestination::Unit => None,
+            AssignmentDestination::NewStorage { managed: None, .. } =>
+                Some(CaptureAssignment::ExternalNew(footprint)),
+            AssignmentDestination::NewStorage { managed: Some(_), .. } =>
+                unreachable!("managed declarations are handled before the footprint"),
+            AssignmentDestination::Existing(slot) => {
+                if checked_assignment_root(state, &target.place, *slot)? {
+                    Some(CaptureAssignment::ManagedExisting)
+                } else if matches!(value.ty, ScalarType::Callable { .. }) {
+                    // Distinct index expressions can resolve to the same slot.
+                    // Each write retires what actually occupies that slot, not
+                    // what occupied it before the entire assignment group.
+                    Some(CaptureAssignment::ExternalDirect(footprint))
+                } else {
+                    let lifetime = state.capture_lifetimes.as_ref().expect("assigned capture");
+                    let tx = closure_capture_layout::CaptureRootTransaction {
+                        context, builder: state.builder, runtime: &lifetime.runtime,
+                    };
+                    // RHS values have exact staged roots; readers of previous
+                    // outputs were protected above. Old roots can now be
+                    // released while old aggregate backing still exists.
+                    tx.release(*slot, &footprint)?;
+                    Some(CaptureAssignment::ExternalExisting)
+                }
+            }
+        };
+        planned.push(plan);
+    }
+    Ok(planned)
+}
+
+fn commit_capture_assignment<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    slot: PointerValue<'ctx>,
+    ty: &ScalarType,
+    plan: Option<CaptureAssignment<'ctx>>,
+) -> Result<bool, String> {
+    let Some(plan) = plan else { return Ok(false) };
+    match plan {
+        CaptureAssignment::ExternalExisting | CaptureAssignment::ExternalDirect(_) =>
+            Ok(false), // RHS root becomes the slot root.
+        CaptureAssignment::ExternalNew(footprint) => {
+            state.capture_lifetimes.as_mut().ok_or("new callable storage has no lifetime plan")?
+                .adopt_external_slot(slot, footprint)?;
+            Ok(false)
+        }
+        CaptureAssignment::ManagedNew(node) => {
+            publish_declared_capture(context, state, Some(node), ty)?;
+            release_consumed_capture_slot(context, state, slot, ty)?;
+            Ok(true)
+        }
+        CaptureAssignment::ManagedExisting => {
+            release_consumed_capture_slot(context, state, slot, ty)?;
+            Ok(true)
+        }
+    }
+}
+
 fn emit_assignment<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -4582,6 +5275,11 @@ fn emit_assignment<'ctx, 'module>(
     let mut saved = capture_previous_assignment_outputs(
         context, state, assignment, &values, &destinations, previous_count,
     )?;
+    let mut capture_writes = prepare_capture_assignment(
+        context, state, assignment, &values, &destinations, &saved,
+    )?.into_iter();
+    let mut changed_capture_edges = false;
+
     let mut previous = assignment
         .targets
         .iter()
@@ -4628,6 +5326,7 @@ fn emit_assignment<'ctx, 'module>(
             runtime_array_source: _,
             same_array_rebind: _,
         } = staged;
+        let capture = capture_writes.next().flatten();
         let replaces_existing = matches!(destination, AssignmentDestination::Existing(_));
         let Some(destination) = install_assignment_destination(state, target, &ty, destination)
         else {
@@ -4656,10 +5355,26 @@ fn emit_assignment<'ctx, 'module>(
         if previous_count > 0 {
             install_checked_replacement_for_previous_assignment(state, target, &ty, checked_replacement_owner);
         }
+        if let Some(CaptureAssignment::ExternalDirect(footprint)) = &capture {
+            let lifetime = state.capture_lifetimes.as_ref().ok_or("capture replacement lost its ownership scope")?;
+            closure_capture_layout::CaptureRootTransaction {
+                context, builder: state.builder, runtime: &lifetime.runtime,
+            }.release(destination, footprint)?;
+        }
         store_value(context, state, destination, &ty, value)?;
+        changed_capture_edges |= commit_capture_assignment(context, state, destination, &ty, capture)?;
         aggregate_transfer::enroll_scalar_descriptor(state, target, expression, position, &ty, call_flag)?;
     }
+    if changed_capture_edges {
+        let lifetime = state.capture_lifetimes.as_ref().ok_or("capture edge update lost its ownership state")?;
+        closure_capture_layout::CaptureRootTransaction {
+            context, builder: state.builder, runtime: &lifetime.runtime,
+        }.after_owned_cell_replacement()?;
+    }
     for value in discarded {
+        if !matches!(&assignment.values[value.source_expression], ScalarExpression::Assignment(_)) {
+            capture_transport_value(context, state, value.value.clone(), &value.ty, CaptureTransport::Release)?;
+        }
         release_discarded_assignment_output(context, state, &assignment.values[value.source_expression],
             value.source_output, &value.ty, value.value)?;
     }
@@ -4760,6 +5475,11 @@ fn emit_project_assignment<'ctx, 'module>(
     let mut saved = capture_previous_assignment_outputs(
         context, state, assignment, &values, &destinations, previous_count,
     )?;
+    let mut capture_writes = prepare_capture_assignment(
+        context, state, assignment, &values, &destinations, &saved,
+    )?.into_iter();
+    let mut changed_capture_edges = false;
+
     let mut previous = assignment
         .targets
         .iter()
@@ -4806,6 +5526,7 @@ fn emit_project_assignment<'ctx, 'module>(
             runtime_array_source: _,
             same_array_rebind: _,
         } = staged;
+        let capture = capture_writes.next().flatten();
         let replaces_existing = matches!(destination, AssignmentDestination::Existing(_));
         let Some(destination) = install_assignment_destination(state, target, &ty, destination)
         else {
@@ -4834,10 +5555,26 @@ fn emit_project_assignment<'ctx, 'module>(
         if previous_count > 0 {
             install_checked_replacement_for_previous_assignment(state, target, &ty, checked_replacement_owner);
         }
+        if let Some(CaptureAssignment::ExternalDirect(footprint)) = &capture {
+            let lifetime = state.capture_lifetimes.as_ref().ok_or("capture replacement lost its ownership scope")?;
+            closure_capture_layout::CaptureRootTransaction {
+                context, builder: state.builder, runtime: &lifetime.runtime,
+            }.release(destination, footprint)?;
+        }
         store_value(context, state, destination, &ty, value)?;
+        changed_capture_edges |= commit_capture_assignment(context, state, destination, &ty, capture)?;
         aggregate_transfer::enroll_scalar_descriptor(state, target, expression, position, &ty, call_flag)?;
     }
+    if changed_capture_edges {
+        let lifetime = state.capture_lifetimes.as_ref().ok_or("capture edge update lost its ownership state")?;
+        closure_capture_layout::CaptureRootTransaction {
+            context, builder: state.builder, runtime: &lifetime.runtime,
+        }.after_owned_cell_replacement()?;
+    }
     for value in discarded {
+        if !matches!(&assignment.values[value.source_expression], ScalarExpression::Assignment(_)) {
+            capture_transport_value(context, state, value.value.clone(), &value.ty, CaptureTransport::Release)?;
+        }
         release_discarded_assignment_output(context, state, &assignment.values[value.source_expression],
             value.source_output, &value.ty, value.value)?;
     }
@@ -5549,6 +6286,9 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
                         .map_err(builder_error)?,
                 )
             };
+            if !expression_delivers_capture_root(expression) {
+                capture_transport_value(context, state, value.clone(), &ty, CaptureTransport::Hold)?;
+            }
             values.push(AssignmentValue {
                 source_expression,
                 source_output: output_position,
@@ -5600,6 +6340,7 @@ fn emit_block_item<'ctx, 'module>(
     item: &ScalarBlockItem,
 ) -> Result<EmitValue<'ctx>, String> {
     match item {
+        ScalarBlockItem::LocalFunction(declaration) => closure_cells::emit_declaration(context, state, declaration),
         ScalarBlockItem::LocalBinding(binding) => {
             let value = emit_binding_value(context, state, binding)?;
             store_binding_outputs(context, state, binding, value)?;
@@ -5625,6 +6366,7 @@ fn emit_project_block_item<'ctx, 'module>(
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
     match item {
+        ScalarBlockItem::LocalFunction(_) => return Err("frontend-only closure test: LLVM emission is not enabled".into()),
         ScalarBlockItem::LocalBinding(binding) => {
             if binding.is_allocation {
                 let receiver = binding
@@ -5771,13 +6513,13 @@ enum EmissionPolicy {
 #[derive(Clone, Copy)]
 enum GenericInitializerInput<'a> {
     RawStandalone(&'a crate::scalar::PreparedProgram),
-    RawProject(&'a crate::PreparedScalarProject),
-    PreparedRows(&'a crate::PreparedScalarProject),
+    RawProject(&'a crate::PreparedScalarProject, &'a ScalarBuildValidation<'a>),
+    PreparedRows(&'a crate::PreparedScalarProject, &'a ScalarBuildValidation<'a>),
 }
 
 impl GenericInitializerInput<'_> {
     fn prepared_render(self) -> bool {
-        matches!(self, Self::PreparedRows(_))
+        matches!(self, Self::PreparedRows(..))
     }
 
     fn visit_body_overloads(
@@ -5794,7 +6536,7 @@ impl GenericInitializerInput<'_> {
                 .body_overload_reservations(item)
                 .ok_or_else(missing)?
                 .try_for_each(&mut visitor),
-            Self::RawProject(prepared) | Self::PreparedRows(prepared) => prepared
+            Self::RawProject(prepared, _) | Self::PreparedRows(prepared, _) => prepared
                 .body_overload_reservations(module, item)
                 .ok_or_else(missing)?
                 .try_for_each(&mut visitor),
@@ -5810,11 +6552,35 @@ impl GenericInitializerInput<'_> {
     ) -> Result<Option<CallableBodyCallNodes<'a>>, String> {
         match self {
             Self::RawStandalone(prepared) => prepared.bind_body(item, arm, body).map(Some),
-            Self::RawProject(prepared) | Self::PreparedRows(prepared) => prepared
+            Self::RawProject(prepared, _) | Self::PreparedRows(prepared, _) => prepared
                 .bind_callable_body_call_nodes(module, item, arm, body)
                 .map(Some),
         }
     }
+
+    fn uses_owned_capture_runtime(self) -> bool {
+        match self {
+            Self::RawStandalone(prepared) => prepared.uses_owned_capture_runtime(),
+            Self::RawProject(_, validation) | Self::PreparedRows(_, validation) =>
+                validation.uses_owned_capture_runtime(),
+        }
+    }
+
+    fn bind_lexical_for_emission<'a>(
+        &'a self,
+        module: usize,
+        item: usize,
+        arm: Option<usize>,
+        path: &[wosy_syntax::ByteSpan],
+        body: &'a ScalarBlock,
+    ) -> Result<(crate::scalar::BoundLexicalCallable<'a>, &'a ScalarReferenceCfg, bool), String> {
+        match self {
+            Self::RawStandalone(prepared) => prepared.bind_lexical_build_body(item, arm, path, body),
+            Self::RawProject(_, validation) | Self::PreparedRows(_, validation) =>
+                validation.bind_lexical_build_body(module, item, arm, path, body),
+        }
+    }
+
 }
 
 mod initializer_calls;

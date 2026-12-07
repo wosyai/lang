@@ -201,6 +201,7 @@ pub(super) struct ScalarInferenceBuilder<'a> {
     occurrences: PreparationOccurrenceTyping,
     float_literal_shapes: HashMap<*const ScalarExpression, bool>,
     in_module_initialization: bool,
+    lexical_callable: Option<ByteSpan>,
     suppress_checked_occurrences: bool,
 }
 
@@ -212,6 +213,7 @@ impl<'a> ScalarInferenceBuilder<'a> {
             occurrences: PreparationOccurrenceTyping::default(),
             float_literal_shapes: HashMap::new(),
             in_module_initialization: false,
+            lexical_callable: None,
             suppress_checked_occurrences: true,
         }
     }
@@ -251,6 +253,22 @@ impl<'a> ScalarInferenceBuilder<'a> {
         let shape = classify(self);
         self.float_literal_shapes.insert(key, shape);
         shape
+    }
+
+    // Body facts use the child declaration/literal span, including when the
+    // closure is authored as part of a module initializer. Its creation is not
+    // execution of the child body or assignment into module storage.
+    pub(super) fn with_lexical_callable<R>(
+        &mut self,
+        site: ByteSpan,
+        body: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let owner = self.lexical_callable.replace(site);
+        let root_initialization = std::mem::replace(&mut self.in_module_initialization, false);
+        let result = body(self);
+        self.in_module_initialization = root_initialization;
+        self.lexical_callable = owner;
+        result
     }
 
     pub(super) fn without_checked_occurrences(
@@ -477,7 +495,7 @@ impl<'a> ScalarInferenceBuilder<'a> {
             );
             return;
         }
-        let Some(function_span) = self.owners.function_span(assignment.span) else {
+        let Some(function_span) = self.lexical_callable.or_else(|| self.owners.function_span(assignment.span)) else {
             return;
         };
         for (output_index, (target, output)) in
@@ -1099,5 +1117,46 @@ i64(i64) body = fn(n) { pick(n) };
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod lexical_body_inference {
+    use super::*;
+    use crate::parse_source;
+
+    #[test]
+    fn nested_assignment_has_the_child_callable_identity() {
+        let source = SourceIdentity::new(
+            "project".into(), "package".into(), "lexical-child.w".into(), "r1".into(),
+        );
+        let parsed = parse_source(source.clone(), r#"%%start
+i32(i32) outer = fn(input) {
+    i32() inner = fn {
+        saved = input;
+        saved
+    };
+    inner()
+};
+%%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let typed = typecheck_scalar_program(
+            derive_scalar_declarations_from_cst(parsed.result.canonical_cst()),
+            ScalarTargetLayout::NATIVE64,
+        );
+        assert!(typed.diagnostics.is_empty(), "{:?}", typed.diagnostics);
+        let ScalarItem::Function(outer) = &typed.program.items[0] else { panic!("outer function"); };
+        let ScalarBlockItem::LocalFunction(inner) = &outer.body.items[0] else { panic!("inner function"); };
+        let ScalarBlockItem::Assignment(assignment) = &inner.body.items[0] else { panic!("child assignment"); };
+        let key = ResolvedAssignmentOutputId {
+            source,
+            function_span: inner.span,
+            target_span: assignment.targets[0].target_span,
+            output_index: 0,
+        };
+        assert_eq!(typed.program.resolved_assignment_outputs.get(&key), Some(&ScalarType::I32));
+        assert!(typed.program.resolved_assignment_outputs.get(&ResolvedAssignmentOutputId {
+            function_span: outer.span, ..key
+        }).is_none());
     }
 }

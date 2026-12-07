@@ -92,6 +92,7 @@ pub(super) fn emit_expression<'ctx, 'module>(
     expression: &ScalarExpression,
 ) -> Result<EmitValue<'ctx>, String> {
     match expression {
+        ScalarExpression::CallableLiteral(literal) => super::closure_cells::emit_literal(context, state, literal),
         ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } => {
             if let Some(result) = emit_projected_match(context, state, expression, 1, ExpressionPath::Single)? {
                 return Ok(result);
@@ -449,7 +450,7 @@ pub(super) fn emit_project_typed_expression<'ctx, 'module>(
             emit_contextual_runtime_array(context, state, expression, expected,
                 ExpressionPath::Project { module, modules }),
         ScalarExpression::If { .. } | ScalarExpression::Block(_)
-            if matches!(expected, ScalarType::Struct(_)) =>
+            if matches!(expected, ScalarType::Struct(_) | ScalarType::Callable { .. }) =>
         {
             emit_contextual_aggregate(context, state, expression, expected, ExpressionPath::Project { module, modules })
         }
@@ -498,6 +499,7 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
     match expression {
+        ScalarExpression::CallableLiteral(literal) => super::closure_cells::emit_literal(context, state, literal),
         ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } => {
             if let Some(result) = emit_projected_match(context, state, expression, 1, ExpressionPath::Project { module, modules })? {
                 return Ok(result);
@@ -745,7 +747,9 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             let values = emit_contextual_arguments(
                 context, state, arguments, parameters, Some(ProjectCallScope { module, modules }),
             )?;
-            emit_call_values(context, state, &target, values)
+            let result = emit_call_values(context, state, &target, values.values)?;
+            release_argument_frame_roots(state, values.roots)?;
+            Ok(result)
         }
         ScalarExpression::Name { .. } => emit_expression(context, state, expression),
         ScalarExpression::Integer { value, .. } => Ok(EmitValue::Basic(
@@ -918,7 +922,27 @@ fn emit_prepared_call<'ctx, 'module>(
         return Err(state.missing_prepared_signature(target));
     };
     let values = emit_contextual_arguments(context, state, arguments, parameters, project)?;
-    emit_call_values(context, state, target, values)
+    let result = emit_call_values(context, state, target, values.values)?;
+    release_argument_frame_roots(state, values.roots)?;
+    Ok(result)
+}
+
+pub(super) struct ArgumentsWithFrameRoots<'ctx> {
+    pub(super) values: Vec<EmitValue<'ctx>>,
+    pub(super) roots: Vec<closure_runtime::SelectedFrameRoot<'ctx>>,
+}
+
+pub(super) fn release_argument_frame_roots<'ctx>(
+    state: &EmitState<'ctx, '_>,
+    roots: Vec<closure_runtime::SelectedFrameRoot<'ctx>>,
+) -> Result<(), String> {
+    if roots.is_empty() { return Ok(()) }
+    let lifetime = state.capture_lifetimes.as_ref()
+        .ok_or("call operands lost their capture ownership context")?;
+    for root in roots.into_iter().rev() {
+        lifetime.runtime.release_selected_view(state.builder, root)?;
+    }
+    Ok(())
 }
 
 pub(super) fn emit_contextual_arguments<'ctx, 'module>(
@@ -927,24 +951,35 @@ pub(super) fn emit_contextual_arguments<'ctx, 'module>(
     arguments: &[ScalarExpression],
     parameters: &[ScalarType],
     project: Option<ProjectCallScope<'_>>,
-) -> Result<Vec<EmitValue<'ctx>>, String> {
-    arguments
-        .iter()
-        .zip(parameters)
-        .map(|(argument, parameter)| {
-            let value = match project {
-                Some(ProjectCallScope { module, modules }) => {
-                    emit_project_typed_expression(context, state, argument, parameter, module, modules)?
-                }
-                None => emit_typed_expression(context, state, argument, parameter)?,
-            };
-            if matches!(parameter, ScalarType::RuntimeArray { .. }) {
-                ownership::transfer_runtime_array_argument(context, state, argument, project)?;
+) -> Result<ArgumentsWithFrameRoots<'ctx>, String> {
+    let mut operands = ArgumentsWithFrameRoots { values: Vec::new(), roots: Vec::new() };
+    for (argument, parameter) in arguments.iter().zip(parameters) {
+        let value = match project {
+            Some(ProjectCallScope { module, modules }) =>
+                emit_project_typed_expression(context, state, argument, parameter, module, modules)?,
+            None => emit_typed_expression(context, state, argument, parameter)?,
+        };
+        if let Some(lifetime) = &state.capture_lifetimes {
+            if matches!(parameter, ScalarType::Callable { .. }) {
+                let descriptor = take_basic(value.clone())?.into_struct_value();
+                let view = state.builder.build_extract_value(descriptor, 1, "argument_capture_view")
+                    .map_err(builder_error)?.into_pointer_value();
+                // Protect the actual selected descriptor *before* evaluating
+                // any later operand which can overwrite the argument slot.
+                let root = if expression_delivers_capture_root(argument) {
+                    lifetime.runtime.adopt_temporary_view(state.builder, view)?
+                } else {
+                    lifetime.runtime.retain_selected_view(state.builder, view)?
+                };
+                operands.roots.push(root);
             }
-            Ok(value)
-        })
-        .collect()
-
+        }
+        if matches!(parameter, ScalarType::RuntimeArray { .. }) {
+            ownership::transfer_runtime_array_argument(context, state, argument, project)?;
+        }
+        operands.values.push(value);
+    }
+    Ok(operands)
 }
 
 fn emit_call<'ctx, 'module>(
@@ -972,7 +1007,9 @@ fn emit_call<'ctx, 'module>(
         ));
     };
     let values = emit_contextual_arguments(context, state, arguments, parameters, None)?;
-    emit_call_values(context, state, &target, values)
+    let result = emit_call_values(context, state, &target, values.values)?;
+    release_argument_frame_roots(state, values.roots)?;
+    Ok(result)
 }
 
 fn allocation_root_name(place: &crate::ScalarPlace) -> Result<&str, String> {

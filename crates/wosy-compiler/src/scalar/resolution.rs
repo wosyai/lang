@@ -104,6 +104,7 @@ fn resolve_callable_types(function: &mut ScalarFunction, names: &BTreeMap<String
 
 fn resolve_item_types(item: &mut ScalarBlockItem, names: &BTreeMap<String, ScalarType>) {
     match item {
+        ScalarBlockItem::LocalFunction(function) => resolve_callable_types(function, names),
         ScalarBlockItem::LocalBinding(binding) => {
             binding.declared_type = resolve_type(&binding.declared_type, names);
             for receiver in &mut binding.receivers {
@@ -127,6 +128,17 @@ fn resolve_block_types(
 ) {
     for item in &mut block.items {
         match item {
+            ScalarBlockItem::LocalFunction(function) => {
+                let mut lexical_parameters = generics.to_vec();
+                lexical_parameters.extend(function.generic_parameters.iter().cloned());
+                function.signature = resolve_scoped_type(&function.signature, names, &lexical_parameters);
+                if let ScalarType::Callable { outputs, .. } = &function.signature {
+                    for (value, output) in function.body.final_output_values.iter_mut().zip(&outputs.outputs) {
+                        value.ty = output.ty.clone();
+                    }
+                }
+                resolve_block_types(&mut function.body, names, &lexical_parameters);
+            }
             ScalarBlockItem::LocalBinding(binding) => {
                 binding.declared_type =
                     resolve_scoped_type(&binding.declared_type, names, generics);
@@ -160,6 +172,7 @@ fn resolve_expression_types(
     generics: &[ScalarGenericParameter],
 ) {
     match expression {
+        ScalarExpression::CallableLiteral(literal) => resolve_block_types(&mut literal.body, names, generics),
         ScalarExpression::Match { scrutinee, arms, .. } => {
             resolve_expression_types(scrutinee, names, generics);
             for arm in arms { resolve_block_types(&mut arm.body, names, generics); }
@@ -454,6 +467,20 @@ fn resolve_item_places(
     owners: &ScalarAssignmentOwners,
 ) {
     match item {
+        ScalarBlockItem::LocalFunction(function) => {
+            scope.insert(function.name.clone(), function.signature.clone());
+            let mut child = scope.clone();
+            if let ScalarType::Callable { parameters, .. } = &function.signature {
+                for (name, ty) in function.parameters.iter().zip(parameters) {
+                    if name != "_" {
+                        child.insert(name.clone(), ty.clone());
+                    }
+                }
+            }
+            resolve_block_places(
+                &mut function.body, &mut child, program, names, false, overloads, owners,
+            );
+        }
         ScalarBlockItem::LocalBinding(binding) => {
             resolve_expression_places(
                 &mut binding.value,
@@ -575,6 +602,7 @@ fn resolve_expression_places(
     owners: &ScalarAssignmentOwners,
 ) {
     match expression {
+        ScalarExpression::CallableLiteral(_) => {}
         ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } => {
             resolve_expression_places(scrutinee, scope, program, names, unsafe_context, overloads, owners);
             let mut scratch = ScalarInferenceBuilder::new(owners);
@@ -1065,6 +1093,19 @@ fn resolve_item_types_project(
     generics: &[ScalarGenericParameter],
 ) {
     match item {
+        ScalarBlockItem::LocalFunction(function) => {
+            let mut lexical_parameters = generics.to_vec();
+            lexical_parameters.extend(function.generic_parameters.iter().cloned());
+            function.signature = resolve_scoped_type_in_project(
+                &function.signature, declarations, current_module, &lexical_parameters,
+            );
+            if let ScalarType::Callable { outputs, .. } = &function.signature {
+                for (value, output) in function.body.final_output_values.iter_mut().zip(&outputs.outputs) {
+                    value.ty = output.ty.clone();
+                }
+            }
+            resolve_block_types_project(&mut function.body, declarations, current_module, &lexical_parameters);
+        }
         ScalarBlockItem::LocalBinding(binding) => {
             resolve_binding_types_project(binding, declarations, current_module, generics);
         }
@@ -1106,6 +1147,9 @@ fn resolve_expression_types_project(
     generics: &[ScalarGenericParameter],
 ) {
     match expression {
+        ScalarExpression::CallableLiteral(literal) => {
+            resolve_block_types_project(&mut literal.body, declarations, current_module, generics);
+        }
         ScalarExpression::Match { scrutinee, arms, .. } => {
             resolve_expression_types_project(scrutinee, declarations, current_module, generics);
             for arm in arms { resolve_block_types_project(&mut arm.body, declarations, current_module, generics); }
@@ -1373,6 +1417,21 @@ fn resolve_item_module_places(
     owners: &ScalarAssignmentOwners,
 ) {
     match item {
+        ScalarBlockItem::LocalFunction(function) => {
+            let mut child = scope.clone();
+            child.insert(function.name.clone(), function.signature.clone());
+            if let ScalarType::Callable { parameters, .. } = &function.signature {
+                for (name, ty) in function.parameters.iter().zip(parameters) {
+                    if name != "_" {
+                        child.insert(name.clone(), ty.clone());
+                    }
+                }
+            }
+            resolve_block_module_places(
+                &mut function.body, &mut child, module, modules, names, false,
+                declarations, current_module, overloads, owners,
+            );
+        }
         ScalarBlockItem::LocalBinding(binding) => {
             resolve_expression_module_places(
                 &mut binding.value,
@@ -1485,6 +1544,9 @@ fn resolve_block_module_places(
             owners,
         );
         match item {
+            ScalarBlockItem::LocalFunction(function) => {
+                scope.insert(function.name.clone(), function.signature.clone());
+            }
             ScalarBlockItem::LocalBinding(binding) => {
                 for receiver in &binding.receivers {
                     scope.insert(receiver.name.clone(), receiver.ty.clone());
@@ -1529,6 +1591,7 @@ fn resolve_expression_module_places(
     owners: &ScalarAssignmentOwners,
 ) {
     match expression {
+        ScalarExpression::CallableLiteral(_) => {}
         ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } => {
             resolve_expression_module_places(scrutinee, scope, module, modules, names, unsafe_context, declarations, current_module, overloads, owners);
             let mut scratch = ScalarInferenceBuilder::new(owners);

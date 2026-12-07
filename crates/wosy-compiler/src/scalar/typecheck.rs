@@ -403,6 +403,7 @@ fn scalar_call_result_in_module(outputs: &ScalarOutputSequence) -> ScalarType {
 
 pub(super) fn expression_span(expression: &ScalarExpression) -> ByteSpan {
     match expression {
+        ScalarExpression::CallableLiteral(literal) => literal.span,
         ScalarExpression::Match { span, .. } => *span,
         ScalarExpression::EnumConstructor { span, .. } => *span,
         ScalarExpression::Assignment(assignment) => assignment.span,
@@ -585,7 +586,7 @@ impl<'a> BlockLexicalScope<'a> {
                 self.install_inferred_names(inferred_names);
                 ty
             }
-            (ScalarBlockItem::LocalBinding(_), _) => typing.block_item_type(
+            (ScalarBlockItem::LocalBinding(_) | ScalarBlockItem::LocalFunction(_), _) => typing.block_item_type(
                 item,
                 self.types.to_mut(),
                 self.names.to_mut(),
@@ -596,6 +597,181 @@ impl<'a> BlockLexicalScope<'a> {
                 inference,
             ),
         }
+    }
+}
+
+fn validate_lexical_callable_declaration(
+    function: &super::ScalarFunction,
+    types: &mut BTreeMap<String, ScalarType>,
+    names: &mut BTreeSet<String>,
+    folded_names: &mut BTreeMap<String, (String, ByteSpan)>,
+    typing: TailConditionalTyping<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+    overloads: &ScalarTypingView<'_>,
+    inference: &mut ScalarInferenceBuilder<'_>,
+) {
+    // Reserving the declaration before checking the child body permits recursion.
+    // A rejected spelling never shadows or replaces existing storage.
+    let accepted = match typing {
+        TailConditionalTyping::Program(program) => {
+            validate_program_identifier_style(program, &function.name, function.name_span, diagnostics);
+            declare_program_name(program, &function.name, function.name_span, names, folded_names, diagnostics)
+        }
+        TailConditionalTyping::Module { module, .. } => {
+            validate_identifier_style(&module.source, &function.name, function.name_span, diagnostics);
+            declare_module_name(module, &function.name, function.name_span, names, folded_names, diagnostics)
+        }
+    };
+    if !accepted {
+        return;
+    }
+    types.insert(function.name.clone(), function.signature.clone());
+    let parent = BlockLexicalScope::new(types, names, folded_names);
+    inference.with_lexical_callable(function.span, |child| {
+        validate_lexical_callable_body(
+            &function.body, &function.parameters, &function.parameter_spans, &function.signature,
+            function.span, &parent, typing, diagnostics, overloads, child,
+        );
+    });
+}
+
+fn check_callable_literal(
+    literal: &super::ScalarCallableLiteral,
+    expected: Option<&ScalarType>,
+    types: &BTreeMap<String, ScalarType>,
+    names: &BTreeSet<String>,
+    folded_names: &BTreeMap<String, (String, ByteSpan)>,
+    typing: TailConditionalTyping<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+    overloads: &ScalarTypingView<'_>,
+    inference: &mut ScalarInferenceBuilder<'_>,
+) -> ScalarType {
+    if expected.is_some_and(is_error_type) {
+        return ScalarType::Error;
+    }
+    let Some(expected @ ScalarType::Callable { .. }) = expected else {
+        diagnostics.push(typing.diagnostic(
+            "B0004", "callable literal requires an expected callable type", literal.span,
+        ));
+        return ScalarType::Error;
+    };
+    let parent = BlockLexicalScope::new(types, names, folded_names);
+    let before = diagnostics.len();
+    inference.with_lexical_callable(literal.span, |child| {
+        validate_lexical_callable_body(
+            &literal.body, &literal.parameters, &literal.parameter_spans, expected,
+            literal.span, &parent, typing, diagnostics, overloads, child,
+        );
+    });
+    if diagnostics.len() == before { expected.clone() } else { ScalarType::Error }
+}
+
+// A child callable has its own executing lexical scope. Use this routine only
+// under the child preparation/inference key. The parent has already registered
+// a named callable's signature, permitting recursion, but never its formals.
+fn validate_lexical_callable_body(
+    body: &ScalarBlock,
+    parameters: &[String],
+    parameter_spans: &[ByteSpan],
+    signature: &ScalarType,
+    site: ByteSpan,
+    enclosing: &BlockLexicalScope<'_>,
+    typing: TailConditionalTyping<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+    overloads: &ScalarTypingView<'_>,
+    child_inference: &mut ScalarInferenceBuilder<'_>,
+) {
+    let ScalarType::Callable { parameters: input_types, outputs } = signature else {
+        diagnostics.push(typing.diagnostic(
+            "B0004", "callable literal requires an expected callable type", site,
+        ));
+        return;
+    };
+    if parameters.len() != input_types.len() || parameters.len() != parameter_spans.len() {
+        diagnostics.push(typing.diagnostic(
+            "B0004", "function parameter arity does not match its type", site,
+        ));
+        return;
+    }
+    let mut local = BlockLexicalScope::new(&enclosing.types, &enclosing.names, &enclosing.folded_names);
+    typing.declare_parameter_occurrences(
+        parameters, parameter_spans, input_types, local.types.to_mut(),
+        local.names.to_mut(), local.folded_names.to_mut(), diagnostics,
+    );
+    let unsafe_context = body.unsafe_context;
+    let [head, remainder @ ..] = outputs.outputs.as_slice() else {
+        let ty = match typing {
+            TailConditionalTyping::Program(program) => block_type(
+                body, &local.types, &local.names, &local.folded_names, program,
+                diagnostics, false, overloads, child_inference,
+            ),
+            TailConditionalTyping::Module { module, modules } => block_type_in_module(
+                body, &local.types, &local.names, &local.folded_names, module, modules,
+                diagnostics, false, overloads, child_inference,
+            ),
+        };
+        typing.expect_type(&ScalarType::Unit, &ty, body.span, diagnostics);
+        return;
+    };
+    if remainder.is_empty() {
+        let ty = match typing {
+            TailConditionalTyping::Program(program) => block_type_expected(
+                body, &head.ty, &local.types, &local.names, &local.folded_names, program,
+                diagnostics, false, overloads, child_inference,
+            ),
+            TailConditionalTyping::Module { module, modules } => block_type_in_module_expected(
+                body, Some(&head.ty), &local.types, &local.names, &local.folded_names, module, modules,
+                diagnostics, false, overloads, child_inference,
+            ),
+        };
+        typing.expect_type(&head.ty, &ty, body.span, diagnostics);
+        return;
+    }
+    check_final_output_prefix(
+        body, local.types.to_mut(), local.names.to_mut(), local.folded_names.to_mut(),
+        typing, diagnostics, unsafe_context, overloads, child_inference,
+    );
+    if let Some(tail) = body.tail_conditional() {
+        validate_tail_conditional_return(
+            tail, &outputs.outputs, &local.types, &local.names, &local.folded_names,
+            typing, diagnostics, unsafe_context, overloads, child_inference,
+        );
+        return;
+    }
+    if let Some(tail) = body.tail_match() {
+        tail_match_types(
+            tail, &outputs.outputs, &local.types, &local.names, &local.folded_names,
+            typing, diagnostics, unsafe_context, overloads, child_inference,
+        );
+        return;
+    }
+    if let Some(tail) = body.tail_assignment() {
+        tail_assignment_types(
+            tail, &outputs.outputs, &local.types, &local.names, &local.folded_names,
+            typing, diagnostics, unsafe_context, overloads, child_inference,
+        );
+        return;
+    }
+    if body.final_output_values.len() == 1 {
+        if let Some((expression @ ScalarExpression::Call { .. }, value)) = body.final_expressions().next() {
+            typing.validate_sole_final_call(
+                expression, value.span, outputs, &local.types, &local.names, &local.folded_names,
+                diagnostics, overloads, child_inference,
+            );
+            return;
+        }
+    }
+    if body.final_output_values.len() != outputs.outputs.len() {
+        diagnostics.push(typing.diagnostic(
+            "B0004", "function output arity does not match its final output list", body.span,
+        ));
+    }
+    for ((expression, value), output) in body.final_expressions().zip(&outputs.outputs) {
+        let actual = typing.expression_type(
+            expression, Some(&output.ty), &local.types, &local.names, &local.folded_names,
+            diagnostics, unsafe_context, overloads, child_inference,
+        );
+        typing.expect_type(&output.ty, &actual, value.span, diagnostics);
     }
 }
 
@@ -861,8 +1037,25 @@ impl TailConditionalTyping<'_> {
         folded_names: &mut BTreeMap<String, (String, ByteSpan)>,
         diagnostics: &mut Vec<super::Diagnostic>,
     ) {
-        for (index, name) in function.parameters.iter().enumerate() {
-            let span = function.parameter_spans[index];
+        self.declare_parameter_occurrences(
+            &function.parameters, &function.parameter_spans, parameters,
+            scope, visible_names, folded_names, diagnostics,
+        );
+    }
+
+    fn declare_parameter_occurrences(
+        self,
+        names: &[String],
+        spans: &[ByteSpan],
+        parameters: &[ScalarType],
+        scope: &mut BTreeMap<String, ScalarType>,
+        visible_names: &mut BTreeSet<String>,
+        folded_names: &mut BTreeMap<String, (String, ByteSpan)>,
+        diagnostics: &mut Vec<super::Diagnostic>,
+    ) {
+        debug_assert_eq!(names.len(), spans.len());
+        for (index, name) in names.iter().enumerate() {
+            let span = spans[index];
             match self {
                 Self::Program(program) => {
                     validate_program_identifier_style(program, name, span, diagnostics);
@@ -1278,6 +1471,13 @@ pub(super) fn block_item_type_in_module(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
     match item {
+        ScalarBlockItem::LocalFunction(function) => {
+            validate_lexical_callable_declaration(
+                function, scope, visible_names, folded_names, TailConditionalTyping::Module { module, modules },
+                diagnostics, overloads, inference,
+            );
+            ScalarType::Unit
+        },
         ScalarBlockItem::LocalBinding(binding) => {
             for receiver in &binding.receivers {
                 validate_identifier_style(
@@ -3841,6 +4041,10 @@ fn check_expression_type_in_module(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
     match expression {
+        ScalarExpression::CallableLiteral(literal) => check_callable_literal(
+            literal, None, scope, visible_names, folded_names, TailConditionalTyping::Module { module, modules },
+            diagnostics, overloads, inference,
+        ),
         ScalarExpression::Match { .. } => {
             assignment_match_types(expression, &[], scope, visible_names, folded_names,
                 TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference)
@@ -4905,6 +5109,13 @@ fn check_expression_type_in_module_expected(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
+    if let ScalarExpression::CallableLiteral(literal) = expression {
+        return check_callable_literal(
+            literal, expected, scope, visible_names, folded_names, TailConditionalTyping::Module { module, modules },
+            diagnostics, overloads, inference,
+        );
+    }
+
     if let ScalarExpression::Match { .. } = expression {
             return assignment_match_types(expression, &[expected.cloned()], scope, visible_names, folded_names,
                 TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference)
@@ -7273,6 +7484,9 @@ fn validate_unit_if_positions_in_item(
     diagnostics: &mut Vec<super::Diagnostic>,
 ) {
     match item {
+        ScalarBlockItem::LocalFunction(function) => {
+            validate_unit_if_positions_in_block(&function.body, source, diagnostics);
+        }
         ScalarBlockItem::LocalBinding(binding) => {
             validate_unit_if_position(&binding.value, false, source, diagnostics)
         }
@@ -7294,6 +7508,9 @@ fn validate_unit_if_position(
     diagnostics: &mut Vec<super::Diagnostic>,
 ) {
     match expression {
+        ScalarExpression::CallableLiteral(literal) => {
+            validate_unit_if_positions_in_block(&literal.body, source, diagnostics);
+        }
         ScalarExpression::Match { scrutinee, arms, .. } => {
             validate_unit_if_position(scrutinee, false, source, diagnostics);
             for arm in arms { validate_unit_if_positions_in_block(&arm.body, source, diagnostics); }
@@ -7907,8 +8124,43 @@ impl<'tree> StaticUseAnalyzer<'tree> {
         }
     }
 
+    fn callable_body(
+        &mut self,
+        parameters: &'tree [String],
+        spans: &'tree [ByteSpan],
+        body: &'tree ScalarBlock,
+    ) {
+        let mut previous = Vec::new();
+        for (name, span) in parameters.iter().zip(spans) {
+            if name != "_" {
+                previous.push((name.as_str(), self.visible.insert(name, *span)));
+                self.declarations.push(*span);
+            }
+        }
+        // The parent view remains visible: an actual reference in the
+        // child counts as use of that authored parent binding, not a
+        // declaration of anonymous duplicate storage.
+        self.block(body);
+        for (name, binding) in previous.into_iter().rev() {
+            if let Some(span) = binding {
+                self.visible.insert(name, span);
+            } else {
+                self.visible.remove(name);
+            }
+        }
+    }
+
     fn item(&mut self, item: &'tree ScalarBlockItem, nested: bool) {
         match item {
+            ScalarBlockItem::LocalFunction(function) => {
+                let name = function.name.as_str();
+                let previous = self.visible.insert(name, function.name_span);
+                if nested {
+                    self.scope_changes.push((name, previous));
+                }
+                self.declarations.push(function.name_span);
+                self.callable_body(&function.parameters, &function.parameter_spans, &function.body);
+            }
             ScalarBlockItem::LocalBinding(binding) => {
                 if binding.is_allocation {
                     for receiver in &binding.receivers {
@@ -7942,6 +8194,9 @@ impl<'tree> StaticUseAnalyzer<'tree> {
 
     fn expression(&mut self, expression: &'tree ScalarExpression) {
         match expression {
+            ScalarExpression::CallableLiteral(literal) => {
+                self.callable_body(&literal.parameters, &literal.parameter_spans, &literal.body);
+            }
             ScalarExpression::Match { scrutinee, arms, .. } => {
                 self.expression(scrutinee);
                 for arm in arms {
@@ -8261,6 +8516,13 @@ fn block_item_type(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
     match item {
+        ScalarBlockItem::LocalFunction(function) => {
+            validate_lexical_callable_declaration(
+                function, scope, visible_names, folded_names, TailConditionalTyping::Program(program),
+                diagnostics, overloads, inference,
+            );
+            ScalarType::Unit
+        },
         ScalarBlockItem::LocalBinding(binding) => {
             for receiver in &binding.receivers {
                 validate_program_identifier_style(
@@ -8713,6 +8975,10 @@ fn check_expression_type(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
     match expression {
+        ScalarExpression::CallableLiteral(literal) => check_callable_literal(
+            literal, None, scope, visible_names, folded_names, TailConditionalTyping::Program(program),
+            diagnostics, overloads, inference,
+        ),
         ScalarExpression::Match { .. } => {
             assignment_match_types(expression, &[], scope, visible_names, folded_names,
                 TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference)
@@ -9736,6 +10002,13 @@ fn check_expression_type_expected(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
+    if let ScalarExpression::CallableLiteral(literal) = expression {
+        return check_callable_literal(
+            literal, Some(expected), scope, visible_names, folded_names, TailConditionalTyping::Program(program),
+            diagnostics, overloads, inference,
+        );
+    }
+
     if let ScalarExpression::Match { .. } = expression {
             return assignment_match_types(expression, &[Some(expected.clone())], scope, visible_names, folded_names,
                 TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference)

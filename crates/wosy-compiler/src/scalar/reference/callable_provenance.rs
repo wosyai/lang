@@ -10,6 +10,7 @@ pub(super) enum CallableProvider {
         declaration: SourceSpan,
         selection: ConcreteCallSelection,
     },
+    Lexical(SourceSpan),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -232,6 +233,162 @@ pub(super) fn selected_local_providers(
         }
     }
     result
+}
+
+/// A complete local-use receipt for scalar callable copies and calls.
+/// Descriptor copies can be tracked even where the provider identity of
+/// another branch is opaque. Field/reference storage and escaping consumer
+/// edges need their own read/write summary before certifying confinement.
+pub(super) fn local_lexical_view(
+    source: &SourceIdentity,
+    function: ByteSpan,
+    cfg: &ScalarReferenceCfg,
+    facts: &CallablePointFacts,
+    child: &SourceSpan,
+    cells: &[PreparedCaptureCell],
+    captured: &HashSet<ReferenceBindingId>,
+) -> bool {
+    use super::closure_placement::{confines_view, DescriptorDemand, DescriptorDemands};
+    use CfgPointKind as Kind;
+    let receipts = &facts.indirect_selections;
+    let points = &cfg.initial_points;
+    let roots: Vec<_> = receipts.materialized_providers.iter()
+        .filter_map(|(&id, provider)| matches!(provider, CallableProvider::Lexical(span) if span == child)
+            .then_some(id))
+        .collect();
+    let &[root] = roots.as_slice() else { return false };
+    let Some(seed) = points.get(root.0) else { return false };
+    let ends: BTreeSet<_> = points.iter().filter(|point| matches!(point.kind, Kind::ScopeExit) &&
+        (point.scope == seed.scope || cells.iter().any(|cell|
+            cell.identity.function_span == function
+                && cell.identity.block_span == point.source_span.range)))
+        .map(|point| point.id.0).collect();
+    let mut selected = HashMap::<CfgPointId, Vec<&ReferenceBindingId>>::new();
+    for receipt in receipts.primary_calls.values() {
+        if let ResolvedCallTarget::LocalCallable(binding) = &receipt.target {
+            selected.entry(receipt.before_arguments).or_default().push(binding);
+        }
+    }
+
+    let mut incoming = vec![BTreeSet::<ReferenceBindingId>::new(); points.len()];
+    let mut initial = BTreeSet::new();
+    let mut values = vec![false; points.len()];
+    let mut described = BTreeSet::new();
+    let mut observations = BTreeSet::new();
+    let mut reached = vec![false; points.len()];
+    reached[root.0] = true;
+    let mut exposed = captured.clone();
+    for point in points {
+        match &point.kind {
+            Kind::Borrow { place, .. } => { exposed.insert(place.binding.clone()); }
+            Kind::Evaluate(ScalarExpression::RawAddress { .. }) => {
+                // A raw address without an exact root can have been saved
+                // before any descriptor reached the corresponding slot.
+                return false;
+            }
+            _ => {}
+        }
+    }
+    let owns_slot = |binding: &ReferenceBindingId| {
+        binding.source == *source && binding.function_span == function
+            && !exposed.contains(binding)
+    };
+    for point in points {
+        let id = point.id;
+        if !reached[id.0] { continue }
+        let mut slots = std::mem::take(&mut incoming[id.0]);
+        let mut known = id == root;
+        if let Kind::Call { argument_points, .. } = &point.kind {
+            if argument_points.iter().any(|p| values[p.0]) {
+                return false;
+            }
+        }
+        match &point.kind {
+            Kind::Bind { binding } => {
+                if let Some(&value) = receipts.slot_initializers.get(&id) {
+                    if values[value.0] {
+                        described.insert(value);
+                        known = true;
+                    }
+                }
+                if known {
+                    if !owns_slot(binding) { return false }
+                    observations.insert(id);
+                    slots.insert(binding.clone());
+                } else {
+                    slots.remove(binding);
+                }
+                known = false;
+            }
+            Kind::Assign { target, rhs_point, .. } => {
+                if values[rhs_point.0] {
+                    if !target.projections.is_empty() || !owns_slot(&target.binding) {
+                        return false;
+                    }
+                    described.insert(*rhs_point);
+                    observations.insert(id);
+                    slots.insert(target.binding.clone());
+                } else if target.projections.is_empty() {
+                    slots.remove(&target.binding);
+                }
+            }
+            Kind::AssignThrough { rhs_point, .. } if values[rhs_point.0] => return false,
+            Kind::Read { binding } if slots.contains(binding) => {
+                known = true;
+                observations.insert(id);
+            }
+            Kind::Borrow { place, .. } | Kind::Move { place, .. } | Kind::DeferredMove { place, .. }
+                if slots.contains(&place.binding) => return false,
+            Kind::Evaluate(ScalarExpression::RawAddress { .. }) if !slots.is_empty() => return false,
+            Kind::ReturnOutput { value_point, .. } if values[value_point.0] => return false,
+            _ => {}
+        }
+        let forwarded: &[CfgPointId] = match &point.kind {
+            Kind::ProjectedOutputForward { captured } => std::slice::from_ref(captured),
+            Kind::MatchOutput(sources) => sources,
+            _ => receipts.value_sources.get(&id).map(Vec::as_slice).unwrap_or_default(),
+        };
+        // This also records conditional output edges, in canonical order.
+        let alternate;
+        let forwarded = if let Kind::ConditionalOutput { then_point, else_point } = &point.kind {
+            alternate = [*then_point, *else_point];
+            &alternate
+        } else { forwarded };
+        for &producer in forwarded {
+            if values[producer.0] {
+                described.insert(producer);
+                known = true;
+            }
+        }
+        values[id.0] = known;
+        if known {
+            initial.insert(id);
+        }
+        if matches!(point.kind, Kind::ScopeExit) {
+            slots.retain(|binding| binding.block_span != point.source_span.range);
+        }
+        if let Some(read) = selected.get(&id) {
+            if read.iter().any(|binding| slots.contains(*binding)) {
+                observations.insert(id);
+            }
+        }
+        for &successor in &point.successors {
+            if successor.0 <= id.0 || successor.0 >= points.len() {
+                return false;
+            }
+            reached[successor.0] = true;
+            incoming[successor.0].extend(slots.iter().cloned());
+        }
+    }
+    // No optimistic disappearance through an unmodeled value consumer:
+    // each materialized/read version must be forwarded or consumed.
+    if !initial.is_subset(&described) {
+        return false;
+    }
+    let demands = DescriptorDemands::from([
+        (root.0, observations.into_iter().map(DescriptorDemand::Observe).collect()),
+    ]);
+    confines_view(points, root, &ends, root.0, &demands)
 }
 
 #[cfg(test)]

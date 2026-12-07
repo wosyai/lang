@@ -101,6 +101,7 @@ pub enum SyntaxKind {
     EnumConstructor,
     CompoundAssignmentOperator,
     CallableTypeSuffix,
+    CallableLiteral,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -201,6 +202,7 @@ impl Language for WosyLanguage {
             88 => SyntaxKind::EnumConstructor,
             89 => SyntaxKind::CompoundAssignmentOperator,
             90 => SyntaxKind::CallableTypeSuffix,
+            91 => SyntaxKind::CallableLiteral,
             _ => panic!("invalid syntax kind: {}", raw.0),
         }
     }
@@ -897,6 +899,7 @@ fn kind(rule: Rule) -> SyntaxKind {
         Rule::extern_decl => SyntaxKind::ExternDecl,
         Rule::extern_function => SyntaxKind::ExternFunction,
         Rule::function_decl => SyntaxKind::FunctionDecl,
+        Rule::callable_literal => SyntaxKind::CallableLiteral,
         Rule::generic_decl => SyntaxKind::GenericDecl,
         Rule::generic_function_decl => SyntaxKind::GenericFunctionDecl,
         Rule::overload_decl => SyntaxKind::OverloadDecl,
@@ -2740,6 +2743,22 @@ mod tests {
         }).collect();
         assert!(!ops.is_empty());
         assert!(ops.iter().all(|op| op.to_string() == "+="));
+    }
+
+    #[test]
+    fn nested_function_and_literal_are_distinct_lossless_occurrences() {
+        let text = "%%start\ni32(i32) twice = fn(amount) {\n\ti32(i32) add = fn(value) { value + amount };\n\tevaluate(fn(other) { add(other) })\n};\n%%end";
+        let parsed = parse(identity(), text.into(), &[]);
+        assert!(parsed.is_valid(), "{:?}", parsed.errors);
+        assert_eq!(parsed.reconstruct(), text);
+        let functions = parsed.root.descendants().filter(|n| n.kind() == SyntaxKind::FunctionDecl)
+            .collect::<Vec<_>>();
+        assert_eq!(functions.len(), 2);
+        assert_eq!(functions[1].text().to_string(), "i32(i32) add = fn(value) { value + amount };");
+        let literal = parsed.root.descendants().find(|n| n.kind() == SyntaxKind::CallableLiteral).unwrap();
+        assert_eq!(literal.text().to_string(), "fn(other) { add(other) }");
+        let span = byte_span(&literal);
+        assert_eq!(&text[span.start as usize..span.end as usize], literal.text().to_string());
     }
 
     #[test]

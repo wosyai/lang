@@ -849,7 +849,7 @@ fn emit_initializer_test_input(
     region: &crate::scalar::control::ModuleInitializationRegion,
 ) -> [Result<LlvmPartition, String>; 2] {
     let module = &project.modules[0];
-    let input = super::GenericInitializerInput::PreparedRows(build.prepared());
+    let input = super::GenericInitializerInput::PreparedRows(build.prepared(), build);
     [
         super::emit_single_module_llvm(
             &module.source,
@@ -1270,7 +1270,7 @@ fn prepared_initializer_namespace_member_uses_selected_storage_on_both_layouts()
             *name = "decoy_member".into();
             *enum_tag = Some(99);
         }
-        let input = super::GenericInitializerInput::PreparedRows(&prepared);
+        let input = super::GenericInitializerInput::PreparedRows(&prepared, &build);
         let emit = |region: &crate::scalar::control::ModuleInitializationRegion| {
             super::emit_project_llvm(
                 &mutated,
@@ -1360,7 +1360,7 @@ i32 nested = unsafe { echo(33) };
         }
 
         let region = prepared.initialization_region(0).unwrap();
-        let input = super::GenericInitializerInput::PreparedRows(build.prepared());
+        let input = super::GenericInitializerInput::PreparedRows(build.prepared(), &build);
         let emitted = [
             super::emit_single_module_llvm(
                 &source,
@@ -3077,7 +3077,7 @@ select = overload {
         let missing = super::emit_project_llvm(
             &legacy.project,
             &|module| prepared.initialization_region(module),
-            super::GenericInitializerInput::RawProject(&prepared),
+            super::GenericInitializerInput::RawProject(&prepared, &build),
             &|_| Ok(crate::scalar::ClosedAggregates::default()),
             &|module, item, arm, function| {
                 if (module, item, arm) == (0, 1, Some(1)) {
@@ -7247,7 +7247,7 @@ fn detached_project_llvm_initializes_interleaved_namespace_diamond_once() {
                     prepared.initialization_region(module)
                 }
             },
-            super::GenericInitializerInput::PreparedRows(&prepared),
+            super::GenericInitializerInput::PreparedRows(&prepared, &build),
             &|reservations| build.aggregate(reservations),
             &|module, item, arm, _| build.reference_cfg(module, item, arm),
             None,
@@ -11724,30 +11724,94 @@ if (first(7) != 8 || second(7) != 7) { core.system_panic(); };
 }
 
 #[test]
-fn zero_argument_callable_suffix_preserves_nested_ordered_outputs() {
-    let text = r#"%%start
-(u8,u8)(bool) split = fn(use_first) {
-    if (use_first) { 3, 5 } else { 8, 13 }
+fn named_checked_callables_publish_exact_owner_slots_through_the_value_entry() {
+    let source = r#"%%start
+struct copy Sample {
+    i32 mark;
+}
+*Sample(bool, *Sample) select = fn(make_new, supplied) {
+    if (make_new) {
+        Sample fresh = { .mark = 61; };
+        &fresh
+    } else {
+        supplied
+    }
 };
-
-(u8,u8)(bool)() choose = fn { split };
-((u8,u8)(bool))() same = choose;
-(u8,u8)(bool) call_split = same();
-
-u8 first, u8 second = call_split(true);
-u8 third, u8 fourth = call_split(false);
-if (first != 3 || second != 5 || third != 8 || fourth != 13) {
-    core.system_panic();
+i32(bool, i32) execute = fn(use_fresh, previous) {
+    Sample existing = { .mark = previous; };
+    *Sample(bool, *Sample) descriptor = select;
+    *Sample selected = descriptor(use_fresh, &existing);
+    i32 observed = (*selected).mark;
+    if (existing.mark != previous) { core.system_panic(); };
+    observed
 };
+if (execute(false, 22) != 22 || execute(true, 24) != 61) { core.system_panic(); };
 %%end"#;
-    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-        let prepared = prepare_initializer_test(text, target_layout);
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, layout);
         let build = analyze_scalar_build(&prepared);
-        assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
-        for result in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
-            let ir = result.expect("lower the returned callable and its separate outputs").to_text();
-            let invocations = ir.lines().filter(|line| line.contains("call ") && line.contains("%callable_code")).count();
-            assert_eq!(invocations, 3, "{ir}");
+        assert!(build.diagnostics().is_empty(), "{layout:?}: {:?}", build.diagnostics());
+        for artifact in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let ir = artifact.expect("carry the same checked ownership contract through a callable descriptor").to_text();
+            let call = ir.lines().find(|line| line.contains("call ptr %callable_code")).expect("indirect checked call");
+            assert!(call.contains("%checked_return_owner_0"), "{ir}");
+            assert!(call.contains("%callable_context"), "{ir}");
+            assert!(ir.lines().any(|line| line.contains("%checked_return_owned_0") && line.contains("load i1")), "{ir}");
+        }
+    }
+}
+
+#[test]
+fn lexical_emission_reserves_named_and_anonymous_authored_body_occurrences() {
+    let text = r#"%%start
+u8((u8(u8)), u8) apply = fn(operation, input) { operation(input) };
+u8() outer = fn {
+    u8(u8) inner = fn(input) { input + 1 };
+    u8 first = apply(inner, 3);
+    apply(fn(second) { second + 2 }, first)
+};
+if (outer() != 6) { core.system_panic(); };
+%%end"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for emitted in [
+            emit_scalar_build_single_module_llvm(&build),
+            emit_scalar_build_project_llvm(&build),
+        ] {
+            let ir = emitted.expect("lexical declarations and literals must emit their own bodies").to_text();
+            assert_eq!(ir.lines().filter(|line| line.contains("define private i8 @wosy_lexical_entry")
+                && line.contains("i8 %0, ptr %1")).count(), 2, "{ir}");
+            assert!(ir.contains("call i8 %callable_code"), "{ir}");
+        }
+    }
+}
+
+#[test]
+fn confined_lexical_copies_reference_the_same_mutable_live_cell() {
+    let text = r#"%%start
+i32() outer = fn {
+    i32 counter = 3;
+    i32() read_counter = fn { counter };
+    i32() alias = read_counter;
+    counter = counter + 2;
+    alias() + read_counter()
+};
+if (outer() != 10) { core.system_panic(); };
+%%end"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for emitted in [
+            emit_scalar_build_single_module_llvm(&build),
+            emit_scalar_build_project_llvm(&build),
+        ] {
+            let ir = emitted.expect("proven confined captures emit").to_text();
+            assert!(ir.contains("alloca { ptr, ptr }"), "{ir}");
+            assert!(ir.contains("store ptr %counter, ptr %captured_cell_slot"), "{ir}");
+            assert!(ir.contains("load i32, ptr %captured_cell_address"), "{ir}");
         }
     }
 }
@@ -11790,39 +11854,30 @@ if (exercise() != 11) { core.system_panic(); };
 }
 
 #[test]
-fn named_checked_callables_publish_exact_owner_slots_through_the_value_entry() {
-    let source = r#"%%start
-struct copy Sample {
-    i32 mark;
-}
-*Sample(bool, *Sample) select = fn(make_new, supplied) {
-    if (make_new) {
-        Sample fresh = { .mark = 61; };
-        &fresh
-    } else {
-        supplied
-    }
+fn zero_argument_callable_suffix_preserves_nested_ordered_outputs() {
+    let text = r#"%%start
+(u8,u8)(bool) split = fn(use_first) {
+    if (use_first) { 3, 5 } else { 8, 13 }
 };
-i32(bool, i32) execute = fn(use_fresh, previous) {
-    Sample existing = { .mark = previous; };
-    *Sample(bool, *Sample) descriptor = select;
-    *Sample selected = descriptor(use_fresh, &existing);
-    i32 observed = (*selected).mark;
-    if (existing.mark != previous) { core.system_panic(); };
-    observed
+
+(u8,u8)(bool)() choose = fn { split };
+((u8,u8)(bool))() same = choose;
+(u8,u8)(bool) call_split = same();
+
+u8 first, u8 second = call_split(true);
+u8 third, u8 fourth = call_split(false);
+if (first != 3 || second != 5 || third != 8 || fourth != 13) {
+    core.system_panic();
 };
-if (execute(false, 22) != 22 || execute(true, 24) != 61) { core.system_panic(); };
 %%end"#;
-    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-        let prepared = prepare_initializer_test(source, layout);
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target_layout);
         let build = analyze_scalar_build(&prepared);
-        assert!(build.diagnostics().is_empty(), "{layout:?}: {:?}", build.diagnostics());
-        for artifact in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
-            let ir = artifact.expect("carry the same checked ownership contract through a callable descriptor").to_text();
-            let call = ir.lines().find(|line| line.contains("call ptr %callable_code")).expect("indirect checked call");
-            assert!(call.contains("%checked_return_owner_0"), "{ir}");
-            assert!(call.contains("%callable_context"), "{ir}");
-            assert!(ir.lines().any(|line| line.contains("%checked_return_owned_0") && line.contains("load i1")), "{ir}");
+        assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+        for result in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let ir = result.expect("lower the returned callable and its separate outputs").to_text();
+            let invocations = ir.lines().filter(|line| line.contains("call ") && line.contains("%callable_code")).count();
+            assert_eq!(invocations, 3, "{ir}");
         }
     }
 }

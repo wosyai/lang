@@ -12,6 +12,7 @@ mod initializer_call_nodes;
 pub(crate) use super::reference::{
     DirectDestinationIdentity, NamedPlaceRootIdentity, PlainNameIdentity,
 };
+pub(crate) use initializer_call_nodes::AuthoredLexicalOccurrence;
 pub(crate) use initializer_call_nodes::{
     BoundInitializerMember, CallableBodyCallNodes, InitializerCallNodes, InitializerFacts,
     InitializerFactsError,
@@ -521,6 +522,7 @@ impl BindingRegion {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum BlockItemKind {
+    ClosureConstruction { span: ByteSpan },
     Binding(BindingRegion),
     Evaluation { expression: OccurrenceOrdinal },
     FinalOutput(FinalOutputSlot),

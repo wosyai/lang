@@ -19,10 +19,11 @@ use super::*;
 
 pub(crate) mod aggregate;
 pub(super) mod self_tail;
-mod callable_provenance;
 
 #[cfg(test)]
 mod input_tests;
+mod callable_provenance;
+mod closure_placement;
 
 #[cfg(test)]
 pub(super) mod call_site_comparisons {
@@ -135,16 +136,40 @@ pub(super) struct ProgramReferenceResults {
     errors: Vec<ReferenceAnalysisError>,
 }
 
+#[derive(Default)]
+pub(super) struct LexicalFlowIndex {
+    roots: HashMap<(usize, Option<usize>), Vec<PreparedLexicalFlow>>,
+}
+
+impl LexicalFlowIndex {
+    pub(super) fn uses_owned_capture_runtime(&self) -> bool {
+        self.roots.values().any(|scope| scope.iter().any(PreparedLexicalFlow::uses_owned_capture_runtime))
+    }
+
+    pub(super) fn body(&self, item: usize, arm: Option<usize>, path: &[ByteSpan]) -> Option<&PreparedLexicalFlow> {
+        lexical_flow_at(self.roots.get(&(item, arm))?, path)
+    }
+}
+
 impl ProgramReferenceResults {
-    pub(super) fn install_retaining_aggregate(self, program: &mut ScalarProgram) -> (Vec<ReferenceAnalysisError>, aggregate::InstalledAggregateFacts) {
+    pub(super) fn install_retaining_aggregate(self, program: &mut ScalarProgram) -> (Vec<ReferenceAnalysisError>, aggregate::InstalledAggregateFacts, LexicalFlowIndex) {
         let mut facts = aggregate::InstalledAggregateFacts::default();
-        for (ordinal, result) in self.updates {
+        let mut lexical = LexicalFlowIndex::default();
+        for (ordinal, mut result) in self.updates {
+            if !result.lexical.is_empty() {
+                lexical.roots.insert((ordinal, None), std::mem::take(&mut result.lexical));
+            }
+            for (index, arm) in result.arms.iter_mut().enumerate() {
+                if !arm.lexical.is_empty() {
+                    lexical.roots.insert((ordinal, Some(index)), std::mem::take(&mut arm.lexical));
+                }
+            }
             let ScalarItem::Function(function) = &mut program.items[ordinal] else {
                 unreachable!("function result ordinal");
             };
             result.install_body(function, ordinal, None, Some(&mut facts));
         }
-        (self.errors, facts)
+        (self.errors, facts, lexical)
     }
 
     pub(super) fn install(self, program: &mut ScalarProgram) -> Vec<ReferenceAnalysisError> {
@@ -405,6 +430,17 @@ impl<'a> ReferenceFlowBuilder<'a> {
         structs: &'a [ScalarStruct],
         enums: &'a [ScalarEnum],
     ) -> Self {
+        Self::from_body_span(source, function.span, module_names, call_sites, structs, enums)
+    }
+
+    fn from_body_span(
+        source: &SourceIdentity,
+        function_span: ByteSpan,
+        module_names: &'a HashSet<String>,
+        call_sites: &'a FunctionCallSites,
+        structs: &'a [ScalarStruct],
+        enums: &'a [ScalarEnum],
+    ) -> Self {
         Self {
             capture_call_points: false,
             aggregate_facts: aggregate::AggregateFlowFacts::default(),
@@ -416,7 +452,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             checked_result_origins: BTreeSet::new(),
             proof_points: CallablePointFacts::default(),
             source: source.clone(),
-            function_span: function.span,
+            function_span,
             names: BTreeMap::new(),
             module_names,
             call_sites,
@@ -1340,7 +1376,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
 
     fn assignment_previous_is_plain(&self, ty: &ScalarType) -> bool {
         match ty {
-            ScalarType::Unit | ScalarType::RawPointer(_) | ScalarType::RuntimeArray { .. } => true,
+            ScalarType::Unit | ScalarType::RawPointer(_) | ScalarType::RuntimeArray { .. }
+            | ScalarType::Callable { .. } => true,
             ScalarType::Struct(id) => self.structs.iter().find(|item| &item.id == id)
                 .is_some_and(|shape| shape.fields.iter().all(|field|
                     self.assignment_previous_is_plain(&field.ty))),
@@ -1571,6 +1608,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let parent = OccurrenceParent::Expression(ordinal);
         let calls = self.call_sites;
         match expression {
+            ScalarExpression::CallableLiteral(_) => {
+                self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
+                Ok(ReferenceValue::Other)
+            }
             ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } => {
                 let projection = calls.structure.conditional_output_projections.get(&ordinal);
                 let types = projection.map(|row| row.types.as_slice()).or_else(||
@@ -3649,6 +3690,34 @@ impl<'a> ReferenceFlowBuilder<'a> {
             next_item = item_index + 1;
             let item = &block.items[item_index];
             match (item, &record.kind) {
+                (
+                    ScalarBlockItem::LocalFunction(function),
+                    BlockItemKind::ClosureConstruction { span },
+                ) if function.span == *span => {
+                    let child = calls.closure_bodies.get(span);
+                    if child.is_none() {
+                        return Err(self.missing_context(*span,
+                            ReferenceAnalysisErrorReason::MissingResolvedBinding));
+                    }
+                    let binding = ReferenceBindingId {
+                        source: self.source.clone(),
+                        function_span: self.function_span,
+                        declaration_span: function.name_span,
+                        block_span: block.span,
+                        kind: ReferenceBindingKind::Declared,
+                    };
+                    let name = function.name.clone();
+                    let old = self.names.insert(name.clone(), binding.clone());
+                    self.binding_types.insert(binding.clone(), function.signature.clone());
+                    declared.push((name, binding.clone(), old));
+                    let point = self.point(CfgPointKind::Bind { binding },
+                        function.name_span, scope, BTreeSet::new());
+                    self.proof_points.indirect_selections.materialized_providers.insert(
+                        point,
+                        callable_provenance::CallableProvider::Lexical(
+                            SourceSpan::new(self.source.clone(), *span)),
+                    );
+                }
                 (
                     ScalarBlockItem::LocalBinding(binding),
                     BlockItemKind::Binding(binding_region),
@@ -6797,11 +6866,11 @@ pub(super) struct ModuleStorageInstall {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct OccurrenceStructure {
-    callable_providers: HashMap<OccurrenceOrdinal, callable_provenance::CallableProvider>,
     pub(super) root: BlockOrdinal,
     pub(super) blocks: Vec<BlockRegion>,
     pub(super) edges: HashMap<(OccurrenceParent, OccurrenceEdge), OccurrenceNode>,
     pub(super) checked_types: CheckedOccurrenceTypes,
+    callable_providers: HashMap<OccurrenceOrdinal, callable_provenance::CallableProvider>,
     pub(super) literal_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
     pub(super) value_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
     raw_module_places: HashMap<OccurrenceOrdinal, SourceSpan>,
@@ -6822,11 +6891,11 @@ pub(super) struct OccurrenceStructure {
 impl OccurrenceStructure {
     fn new(span: ByteSpan) -> Self {
         Self {
-            callable_providers: HashMap::new(),
             root: BlockOrdinal(0),
             blocks: vec![BlockRegion::new(span, Vec::new())],
             edges: HashMap::new(),
             checked_types: CheckedOccurrenceTypes::default(),
+            callable_providers: HashMap::new(),
             literal_fields: HashMap::new(),
             value_fields: HashMap::new(),
             raw_module_places: HashMap::new(),
@@ -6957,11 +7026,176 @@ enum MemberFacts {
     Prepared(HashMap<OccurrenceOrdinal, PreparedMemberIdentity>),
 }
 
+// Structural receipts for one callable's authored body. These answer only
+// which declaration must remain accessible. They do not prove its owner,
+// liveness, escape class, Copy policy or the validity of any borrow.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum CaptureUse {
+    Value,
+    Place,
+    Replace,
+    Invoke,
+    Forward,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct CaptureInventory {
+    lexical: BTreeMap<ReferenceBindingId, BTreeSet<CaptureUse>>,
+}
+
+impl CaptureInventory {
+    fn external_use(
+        &mut self,
+        owner: &SourceSpan,
+        binding: &ReferenceBindingId,
+        use_kind: CaptureUse,
+    ) {
+        if binding.source != owner.source || binding.function_span == owner.range
+            || binding.kind != ReferenceBindingKind::Declared
+        {
+            return;
+        }
+        self.lexical.entry(binding.clone()).or_default().insert(use_kind);
+    }
+
+    // A nested closure can use the parent's owned cell locally; only the
+    // child's bindings from further up the lexical chain need forwarding.
+    fn forward_child(&mut self, owner: &SourceSpan, child: &CaptureInventory) {
+        for binding in child.lexical.keys() {
+            self.external_use(owner, binding, CaptureUse::Forward);
+        }
+    }
+
+    fn from_prepared(
+        owner: &SourceSpan,
+        names: &PlainNameFacts,
+        place_roots: &NamedPlaceRootFacts,
+        destinations: &DirectDestinationFacts,
+        members: &MemberFacts,
+        call_sites: &[ResolvedCallSite],
+    ) -> Option<Self> {
+        let (
+            PlainNameFacts::Prepared(names),
+            NamedPlaceRootFacts::Prepared(place_roots),
+            DirectDestinationFacts::Prepared(destinations),
+            MemberFacts::Prepared(members),
+        ) = (names, place_roots, destinations, members) else {
+            // A raw structural walk is never evidence of zero captures.
+            return None;
+        };
+
+        let mut result = Self::default();
+        for identity in names.values() {
+            if let PlainNameIdentity::Lexical(binding) = identity {
+                result.external_use(owner, binding, CaptureUse::Value);
+            }
+        }
+        for identity in place_roots.values() {
+            if let NamedPlaceRootIdentity::Lexical(binding) = identity {
+                result.external_use(owner, binding, CaptureUse::Place);
+            }
+        }
+        for identity in destinations.values() {
+            if let DirectDestinationIdentity::Existing(binding) = identity {
+                result.external_use(owner, binding, CaptureUse::Replace);
+            }
+        }
+        for identity in members.values() {
+            if let PreparedMemberIdentity::Lexical { binding, .. } = identity {
+                result.external_use(owner, binding, CaptureUse::Value);
+            }
+        }
+        for call in call_sites {
+            match &call.target {
+                ResolvedCallTarget::LocalCallable(binding) => {
+                    result.external_use(owner, binding, CaptureUse::Invoke);
+                }
+                ResolvedCallTarget::CallableField { receiver_place, .. } => {
+                    result.external_use(owner, &receiver_place.binding, CaptureUse::Invoke);
+                }
+                ResolvedCallTarget::Core(_)
+                | ResolvedCallTarget::ModuleCallable { .. }
+                | ResolvedCallTarget::ExternCallable { .. } => {}
+            }
+        }
+        Some(result)
+    }
+}
+
+// The environment needs validated typed cells, not a list of variable names.
+// Inverse lookup is construction-only. The cell's registered identity remains
+// ReferenceBindingId through scope, CFG and code generation.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PreparedCaptureCell {
+    pub(crate) identity: ReferenceBindingId,
+    pub(crate) declared_name: String,
+    pub(crate) ty: ScalarType,
+    uses: BTreeSet<CaptureUse>,
+}
+
+#[cfg(test)]
+impl PreparedCaptureCell {
+    pub(crate) fn frame_fixture(
+        identity: ReferenceBindingId,
+        declared_name: String,
+        ty: ScalarType,
+    ) -> Self {
+        Self { identity, declared_name, ty, uses: BTreeSet::from([CaptureUse::Place]) }
+    }
+}
+
+impl CaptureInventory {
+    fn bind_cells(
+        &self,
+        closure: &SourceSpan,
+        visible_declarations: &BTreeMap<String, WalkBinding>,
+        visible_types: &BTreeMap<String, ScalarType>,
+    ) -> Result<Vec<PreparedCaptureCell>, ReferenceAnalysisError> {
+        // Only authenticated declaration-owned rows may enter the inverse map.
+        // The raw walker and synthetic spans of initializer storage are handled
+        // by their distinct prepared routes, never mistaken for this body.
+        let mut origins = HashMap::new();
+        for (name, binding) in visible_declarations {
+            let Some(function_span) = binding.owner_function else { continue };
+            if binding.module_storage { continue; }
+            let receipt = binding.reference_id(&closure.source, function_span);
+            if origins.insert(receipt, name).is_some() {
+                return Err(missing_capture_cell(closure.clone()));
+            }
+        }
+        self.lexical.iter().map(|(identity, uses)| {
+            let name = origins.get(identity).ok_or_else(|| {
+                missing_capture_cell(closure.clone())
+            })?;
+            let ty = visible_types.get(*name).ok_or_else(|| {
+                missing_capture_cell(SourceSpan::new(closure.source.clone(), identity.declaration_span))
+            })?;
+            Ok(PreparedCaptureCell {
+                identity: identity.clone(),
+                declared_name: (*name).clone(),
+                ty: ty.clone(),
+                uses: uses.clone(),
+            })
+        }).collect()
+    }
+}
+
+fn missing_capture_cell(source_span: SourceSpan) -> ReferenceAnalysisError {
+    ReferenceAnalysisError::MissingContext {
+        source_span,
+        reason: ReferenceAnalysisErrorReason::MissingResolvedBinding,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct FunctionCallSites {
     pub(super) boundary: CallableBoundary,
     pub(super) sites: Vec<ResolvedCallSite>,
     pub(super) arms: Vec<FunctionCallSites>,
+    closure_bodies: HashMap<ByteSpan, FunctionCallSites>,
+    captures: Option<CaptureInventory>,
+    capture_cells: Option<Vec<PreparedCaptureCell>>,
+    lexical_body_identity: Option<ScalarBlockIdentity>,
     pub(super) occurrences: Vec<OccurrenceMetadata>,
     pub(super) call_occurrences: Vec<CallOccurrence>,
     declared_unsafe_calls: BTreeSet<usize>,
@@ -6983,6 +7217,29 @@ pub(super) struct FunctionCallSites {
 }
 
 impl FunctionCallSites {
+    pub(super) fn lexical_descendant(&self, path: &[ByteSpan]) -> Option<&Self> {
+        let (first, rest) = path.split_first()?;
+        let mut current = self.closure_bodies.get(first)?;
+        for site in rest {
+            current = current.closure_bodies.get(site)?;
+        }
+        // In contrast with an explicitly empty inventory, a raw structural
+        // walk did not establish any lexical invocation/capture facts.
+        current.capture_cells.as_ref()?;
+        Some(current)
+    }
+
+    pub(super) fn lexical_capture_cells(
+        &self,
+        body: &ScalarBlock,
+    ) -> Option<&[PreparedCaptureCell]> {
+        let expected = self.lexical_body_identity.as_ref()?;
+        if scalar_block_identity(body) != *expected {
+            return None;
+        }
+        self.capture_cells.as_deref()
+    }
+
     pub(super) fn overload_reservations(&self) -> impl Iterator<Item = &ResolvedCallTarget> {
         self.overload_reservation_sites
             .iter()
@@ -7229,6 +7486,9 @@ enum WalkMode<'a> {
 
 #[derive(Clone, Copy)]
 struct WalkBinding {
+    // Stamped at declaration, not lookup: a nested invocation can resolve
+    // the caller's lexical binding without changing its identity.
+    owner_function: Option<ByteSpan>,
     declaration_span: ByteSpan,
     block_span: ByteSpan,
     introduced_by_assignment: bool,
@@ -7246,7 +7506,7 @@ impl WalkBinding {
     fn reference_id(self, source: &SourceIdentity, function_span: ByteSpan) -> ReferenceBindingId {
         ReferenceBindingId {
             source: source.clone(),
-            function_span,
+            function_span: self.owner_function.unwrap_or(function_span),
             declaration_span: self.declaration_span,
             block_span: self.block_span,
             kind: ReferenceBindingKind::Declared,
@@ -7298,6 +7558,7 @@ struct StructuralWalker<'a, 'typing> {
     structural_calls: Vec<OccurrenceOrdinal>,
     occurrences: Vec<OccurrenceMetadata>,
     structure: OccurrenceStructure,
+    closure_bodies: HashMap<ByteSpan, FunctionCallSites>,
     assignments: HashMap<(BlockOrdinal, usize), AssignmentGroup>,
     conditionals: HashMap<OccurrenceOrdinal, ConditionalRegion>,
     short_circuits: HashMap<OccurrenceOrdinal, ShortCircuitRegion>,
@@ -7345,9 +7606,42 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             structural_calls: Vec::new(),
             occurrences: Vec::new(),
             structure: OccurrenceStructure::new(span),
+            closure_bodies: HashMap::new(),
             assignments: HashMap::new(),
             conditionals: HashMap::new(),
             short_circuits: HashMap::new(),
+        }
+    }
+
+    fn lexical_body(
+        &mut self,
+        span: ByteSpan,
+        signature: &ScalarType,
+        parameter_names: &[String],
+        parameter_spans: &[ByteSpan],
+        body: &ScalarBlock,
+        names: &BTreeMap<String, WalkBinding>,
+        types: &BTreeMap<String, ScalarType>,
+    ) -> Result<(), ReferenceAnalysisError> {
+        // Detached body facts use an independent occurrence namespace. The
+        // enclosing body owns only the descriptor construction occurrence.
+        let WalkMode::Callable(caller) = &self.mode else { return Ok(()) };
+        let owner = caller.target_resolver;
+        let mut nested = walk_callable_source(
+            owner.source, span, signature, parameter_names, parameter_spans, body, &[],
+            owner.declarations, caller.assignment_outputs, caller.prepared, self.occurrence_typing,
+            names, types, Vec::new(),
+        )?;
+        nested.lexical_body_identity = Some(scalar_block_identity(body));
+        assert!(self.closure_bodies.insert(span, nested).is_none());
+        Ok(())
+    }
+
+    fn enclosing_callable(&self) -> Option<ByteSpan> {
+        match &self.mode {
+            WalkMode::Callable(callable) => Some(callable.target_resolver.function_span),
+            WalkMode::CallableAllocationLength(resolver) => Some(resolver.function_span),
+            WalkMode::ModuleInitialization { .. } | WalkMode::StructuralOnly => None,
         }
     }
 
@@ -7737,13 +8031,14 @@ impl CallableTargetResolver<'_> {
                 .ok_or_else(missing)?;
             let binding = names.get(binding_name).ok_or_else(missing)?;
             let receiver_span = receiver_span.ok_or_else(missing)?;
+            let binding = binding.reference_id(self.source, self.function_span);
             Some(ResolvedCallTarget::CallableField {
                 receiver_place: ReferencePlaceId {
                     source: self.source.clone(),
-                    function_span: self.function_span,
+                    function_span: binding.function_span,
                     declaration_span: binding.declaration_span,
                     block_span: binding.block_span,
-                    binding: binding.reference_id(self.source, self.function_span),
+                    binding,
                     projections: Vec::new(),
                     place: ScalarPlace::Name {
                         name: binding_name.clone(),
@@ -7959,6 +8254,22 @@ impl StructuralWalker<'_, '_> {
     ) -> Result<(), ReferenceAnalysisError> {
         let parent = OccurrenceParent::Expression(ordinal);
         match expression {
+            ScalarExpression::CallableLiteral(literal) => {
+                if let Some(signature) = self.structure.checked_types.expressions.get(&ordinal).cloned() {
+                    self.lexical_body(
+                        literal.span, &signature, &literal.parameters, &literal.parameter_spans,
+                        &literal.body, names, types,
+                    )?;
+                    if let WalkMode::Callable(owner) = &self.mode {
+                        let source = (*owner.target_resolver.source).clone();
+                        self.structure.callable_providers.insert(
+                            ordinal,
+                            callable_provenance::CallableProvider::Lexical(
+                                SourceSpan::new(source, literal.span)),
+                        );
+                    }
+                }
+            }
             ScalarExpression::Match { scrutinee, arms, .. } => {
                 self.expression_at(scrutinee, names, types, parent, OccurrenceEdge::MatchScrutinee)?;
                 for (index, arm) in arms.iter().enumerate() {
@@ -7966,6 +8277,7 @@ impl StructuralWalker<'_, '_> {
                     let mut arm_types = types.clone();
                     for ((name, span), ty) in arm.bindings.iter().zip(&arm.payload_types) {
                         arm_names.insert(name.clone(), WalkBinding {
+                            owner_function: self.enclosing_callable(),
                             declaration_span: *span, block_span: arm.body.span, introduced_by_assignment: false, module_storage: false,
                         });
                         arm_types.insert(name.clone(), ty.clone());
@@ -8569,6 +8881,7 @@ impl StructuralWalker<'_, '_> {
                 scope.names.insert(
                     receiver.name.clone(),
                     WalkBinding {
+                        owner_function: self.enclosing_callable(),
                         declaration_span: receiver.name_span,
                         block_span,
                         introduced_by_assignment: false,
@@ -8597,6 +8910,22 @@ impl StructuralWalker<'_, '_> {
         let parent = OccurrenceParent::Block(ordinal);
         let WalkScope { names, types } = scope;
         let kind = match item {
+            ScalarBlockItem::LocalFunction(function) => {
+                let owner = self.enclosing_callable();
+                names.insert(function.name.clone(), WalkBinding {
+                    owner_function: owner,
+                    declaration_span: function.name_span,
+                    block_span,
+                    introduced_by_assignment: false,
+                    module_storage: false,
+                });
+                types.insert(function.name.clone(), function.signature.clone());
+                self.lexical_body(
+                    function.span, &function.signature, &function.parameters,
+                    &function.parameter_spans, &function.body, names, types,
+                )?;
+                BlockItemKind::ClosureConstruction { span: function.span }
+            }
             ScalarBlockItem::LocalBinding(binding) => {
                 BlockItemKind::Binding(self.binding_region(binding, position, block_span, scope)?)
             }
@@ -8759,6 +9088,7 @@ impl StructuralWalker<'_, '_> {
                                 block_span,
                                 introduced_by_assignment: true,
                                 module_storage: false,
+                                owner_function: Some(resolver.function_span),
                             };
                             let id = binding.reference_id(resolver.source, resolver.function_span);
                             introduced.insert(name.clone(), binding);
@@ -8797,6 +9127,7 @@ impl StructuralWalker<'_, '_> {
                                 block_span,
                                 introduced_by_assignment: true,
                                 module_storage,
+                                owner_function: None,
                             };
                             types.insert(name.clone(), ty.clone());
                             names.insert(name.clone(), binding);
@@ -8852,6 +9183,7 @@ impl StructuralWalker<'_, '_> {
                                         block_span,
                                         introduced_by_assignment: true,
                                         module_storage: false,
+                                        owner_function: self.enclosing_callable(),
                                     },
                                 );
                             }
@@ -8986,6 +9318,7 @@ fn walk_module_initialization(
             }
             (ModuleInitializationStepKind::ExecutableItem, ScalarItem::Executable(item)) => {
                 let span = match item {
+                    ScalarBlockItem::LocalFunction(function) => function.span,
                     ScalarBlockItem::LocalBinding(binding) => binding.span,
                     ScalarBlockItem::Expression(expression) => expression_span(expression),
                     ScalarBlockItem::Assignment(assignment) => assignment.span,
@@ -9088,10 +9421,34 @@ fn resolve_function_call_sites(
             occurrence_typing,
         )?);
     }
+    walk_callable_source(
+        source, function.span, &function.signature, &function.parameters,
+        &function.parameter_spans, &function.body, &function.generic_parameters,
+        declarations, assignment_outputs, prepared, occurrence_typing,
+        &BTreeMap::new(), &BTreeMap::new(), arms,
+    )
+}
+
+fn walk_callable_source(
+    source: &SourceIdentity,
+    span: ByteSpan,
+    signature: &ScalarType,
+    parameter_names: &[String],
+    parameter_spans: &[ByteSpan],
+    body: &ScalarBlock,
+    generic_parameters: &[ScalarGenericParameter],
+    declarations: &CallDeclarationIndex<'_>,
+    assignment_outputs: &HashMap<ResolvedAssignmentOutputId, ScalarType>,
+    prepared: bool,
+    occurrence_typing: &mut PreparationOccurrenceTyping,
+    enclosing_names: &BTreeMap<String, WalkBinding>,
+    enclosing_types: &BTreeMap<String, ScalarType>,
+    arms: Vec<FunctionCallSites>,
+) -> Result<FunctionCallSites, ReferenceAnalysisError> {
     let callable = CallableWalk {
         target_resolver: CallableTargetResolver {
             source,
-            function_span: function.span,
+            function_span: span,
             declarations,
         },
         prepared,
@@ -9105,22 +9462,21 @@ fn resolve_function_call_sites(
     };
     let mut resolver = StructuralWalker::new(
         WalkMode::Callable(callable),
-        function.body.span,
+        body.span,
         occurrence_typing,
     );
-    let mut parameter_names = BTreeMap::new();
-    let mut parameter_types = BTreeMap::new();
+    let mut names = enclosing_names.clone();
+    let mut types = enclosing_types.clone();
     let ScalarType::Callable {
         parameters,
         outputs,
-    } = &function.signature
+    } = signature
     else {
         unreachable!("validated function signature")
     };
-    let parameters = function
-        .parameters
+    let parameters = parameter_names
         .iter()
-        .zip(&function.parameter_spans)
+        .zip(parameter_spans)
         .enumerate()
         .map(|(ordinal, (name, span))| ParameterSlot {
             ordinal,
@@ -9130,19 +9486,20 @@ fn resolve_function_call_sites(
         })
         .collect::<Vec<_>>();
     for slot in &parameters {
-        parameter_types.insert(slot.name.clone(), slot.ty.clone());
-        parameter_names.insert(
+        types.insert(slot.name.clone(), slot.ty.clone());
+        names.insert(
             slot.name.clone(),
             WalkBinding {
+                owner_function: Some(span),
                 declaration_span: slot.span,
-                block_span: function.body.span,
+                block_span: body.span,
                 introduced_by_assignment: false,
                 module_storage: false,
             },
         );
     }
     let root = resolver.structure.root;
-    resolver.block_items(&function.body, &parameter_names, &parameter_types, root, false)?;
+    resolver.block_items(body, &names, &types, root, false)?;
     let root_conditional = resolver.structure.blocks[root.0]
         .items
         .last()
@@ -9159,8 +9516,7 @@ fn resolve_function_call_sites(
     };
     let root_outputs = match root_conditional {
         Some(row) => row.types.iter().enumerate().map(root_output).collect(),
-        None => function
-            .body
+        None => body
             .final_output_values
             .iter()
             .map(|value| &value.ty)
@@ -9181,15 +9537,34 @@ fn resolve_function_call_sites(
             })
             .collect(),
         root_outputs,
-        generics: function.generic_parameters.clone(),
+        generics: generic_parameters.to_vec(),
     };
     let WalkMode::Callable(callable) = resolver.mode else {
         unreachable!("callable structural traversal")
     };
+    let identity = SourceSpan::new(source.clone(), span);
+    let mut captures = CaptureInventory::from_prepared(
+        &identity, &resolver.plain_names, &resolver.named_place_roots,
+        &resolver.direct_destinations, &resolver.members, &callable.sites,
+    );
+    if let Some(inventory) = &mut captures {
+        for child in resolver.closure_bodies.values() {
+            if let Some(child) = &child.captures {
+                inventory.forward_child(&identity, child);
+            }
+        }
+    }
+    let capture_cells = captures.as_ref()
+        .map(|inventory| inventory.bind_cells(&identity, enclosing_names, enclosing_types))
+        .transpose()?;
     Ok(FunctionCallSites {
         boundary,
         sites: callable.sites,
         arms,
+        closure_bodies: resolver.closure_bodies,
+        captures,
+        capture_cells,
+        lexical_body_identity: None,
         occurrences: resolver.occurrences,
         call_occurrences: callable.call_occurrences,
         declared_unsafe_calls: callable.declared_unsafe_calls,
@@ -9297,6 +9672,11 @@ pub(super) struct ProjectReferenceResults {
 }
 
 impl ProjectReferenceResults {
+    pub(super) fn uses_owned_capture_runtime(&self) -> bool {
+        self.updates.iter().flat_map(|(_, functions)| functions.iter())
+            .any(|(_, body)| body.uses_owned_capture_runtime())
+    }
+
     pub(super) fn errors(&self) -> &[ReferenceAnalysisError] {
         &self.errors
     }
@@ -9312,6 +9692,17 @@ impl ProjectReferenceResults {
                 .function_result(module_ordinal, item_ordinal, arm_index)?
                 .cfg,
         )
+    }
+
+    pub(super) fn lexical_body_flow(
+        &self,
+        module: usize,
+        item: usize,
+        arm: Option<usize>,
+        path: &[ByteSpan],
+    ) -> Option<&PreparedLexicalFlow> {
+        let result = self.function_result(module, item, arm)?;
+        lexical_flow_at(&result.lexical, path)
     }
 
     pub(super) fn callable_point_facts(
@@ -9526,7 +9917,11 @@ fn indirect_output_origins(
 ) -> Option<Vec<ReferenceOrigin>> {
     let mut facts = Vec::new();
     for provider in providers.known()? {
-        let callable_provenance::CallableProvider::Declared { declaration, selection } = provider;
+        let callable_provenance::CallableProvider::Declared { declaration, selection } = provider else {
+            // The closure's own finalized capture contract is required
+            // before its lexically inherited origins can cross the call.
+            return None;
+        };
         let (contract, true) = contracts.find(&declaration.source, declaration.range, selection, output)?
         else { return None };
         if contract.origins.is_empty() {
@@ -10071,16 +10466,104 @@ impl CheckedContractReturn {
     }
 }
 
+pub(super) struct PreparedLexicalFlow {
+    pub(super) span: ByteSpan,
+    pub(super) cfg: ScalarReferenceCfg,
+    pub(super) view_confined: bool,
+    children: Vec<Self>,
+}
+
+impl PreparedLexicalFlow {
+    fn uses_owned_capture_runtime(&self) -> bool {
+        !self.view_confined || self.children.iter().any(Self::uses_owned_capture_runtime)
+    }
+}
+
+fn lexical_flow_at<'a>(mut roots: &'a [PreparedLexicalFlow], path: &[ByteSpan]) -> Option<&'a PreparedLexicalFlow> {
+    let (first, rest) = path.split_first()?;
+    let mut node = roots.iter().find(|entry| entry.span == *first)?;
+    for span in rest {
+        roots = &node.children;
+        node = roots.iter().find(|entry| entry.span == *span)?;
+    }
+    Some(node)
+}
+
+fn derive_lexical_flow_tree<'a>(
+    source: &'a SourceIdentity,
+    body: &'a ScalarBlock,
+    body_span: ByteSpan,
+    body_cfg: &ScalarReferenceCfg,
+    body_facts: &CallablePointFacts,
+    call_sites: &'a FunctionCallSites,
+    module_names: &'a HashSet<String>,
+    structs: &'a [ScalarStruct],
+    enums: &'a [ScalarEnum],
+    errors: &mut Vec<ReferenceAnalysisError>,
+) -> Vec<PreparedLexicalFlow> {
+    if call_sites.closure_bodies.is_empty() {
+        return vec![];
+    }
+    let Ok(bound) = super::control::CallableBodyCallNodes::bind(source, body, call_sites, None)
+    else {
+        errors.push(missing_capture_cell(SourceSpan::new(source.clone(), body.span)));
+        return vec![];
+    };
+    if bound.lexical_constructions().len() != call_sites.closure_bodies.len() {
+        errors.push(missing_capture_cell(SourceSpan::new(source.clone(), body.span)));
+        return vec![];
+    }
+    let captured = call_sites.closure_bodies.values()
+        .flat_map(|child| child.capture_cells.iter().flatten())
+        .map(|cell| cell.identity.clone())
+        .collect();
+    bound.lexical_constructions().iter().copied().filter_map(|occurrence| {
+        let span = occurrence.span();
+        let Some(child) = call_sites.lexical_descendant(&[span]) else {
+            errors.push(missing_capture_cell(SourceSpan::new(source.clone(), span)));
+            return None;
+        };
+        let closure_body = occurrence.body();
+        let Some(cells) = child.lexical_capture_cells(closure_body) else {
+            errors.push(missing_capture_cell(SourceSpan::new(source.clone(), span)));
+            return None;
+        };
+        let view_confined = cells.is_empty() || callable_provenance::local_lexical_view(
+            source, body_span, body_cfg, body_facts, &SourceSpan::new(source.clone(), span), cells, &captured,
+        );
+        let (cfg, child_errors, child_facts, _) = match build_lexical_reference_cfg(
+            call_sites, occurrence, source, module_names, structs, enums,
+        ) {
+            Ok(result) => result,
+            Err(_) => {
+                errors.push(missing_capture_cell(SourceSpan::new(source.clone(), span)));
+                return None;
+            }
+        };
+        errors.extend(child_errors);
+        let children = derive_lexical_flow_tree(
+            source, closure_body, span, &cfg, &child_facts, child, module_names, structs, enums, errors,
+        );
+        Some(PreparedLexicalFlow { span, cfg, view_confined, children })
+    }).collect()
+}
+
 struct FunctionReferenceResult {
     cfg: ScalarReferenceCfg,
     checked_contract_returns: Vec<CheckedContractReturn>,
     indirect_providers: HashMap<CfgPointId, callable_provenance::ProviderSet>,
+    lexical: Vec<PreparedLexicalFlow>,
     proof_points: CallablePointFacts,
     aggregate: aggregate::AggregateFlowResult,
     arms: Vec<FunctionReferenceResult>,
 }
 
 impl FunctionReferenceResult {
+    fn uses_owned_capture_runtime(&self) -> bool {
+        self.lexical.iter().any(PreparedLexicalFlow::uses_owned_capture_runtime)
+            || self.arms.iter().any(Self::uses_owned_capture_runtime)
+    }
+
     fn install(self, function: &mut ScalarFunction) {
         self.install_body(function, 0, None, None);
     }
@@ -10154,10 +10637,18 @@ fn derive_function_reference_result(
     let (cfg, current_errors, proof_points, aggregate) =
         build_function_reference_cfg(builder, function, errors.len() == entry_errors);
     errors.extend(current_errors);
+    let captured = call_sites.closure_bodies.values()
+        .flat_map(|child| child.capture_cells.iter().flatten())
+        .map(|cell| cell.identity.clone())
+        .collect();
     let indirect_providers = callable_provenance::selected_local_providers(
-        source, function.span, &cfg, &proof_points, &HashSet::new(),
+        source, function.span, &cfg, &proof_points, &captured,
+    );
+    let lexical = derive_lexical_flow_tree(
+        source, &function.body, function.span, &cfg, &proof_points, call_sites, module_names, structs, enums, errors,
     );
     FunctionReferenceResult {
+        lexical,
         indirect_providers,
         checked_contract_returns: CheckedContractReturn::collect(&function.signature, &cfg.initial_points),
         cfg,
@@ -10184,32 +10675,80 @@ fn derive_function_reference_cfg(
     (cfg, errors)
 }
 
-fn build_function_reference_cfg(
-    mut builder: ReferenceFlowBuilder<'_>,
-    function: &ScalarFunction,
-    prior_children_succeeded: bool,
-) -> (
+type ReferenceBodyResult = (
     ScalarReferenceCfg,
     Vec<ReferenceAnalysisError>,
     CallablePointFacts,
     aggregate::AggregateFlowResult,
-) {
+);
+
+fn build_function_reference_cfg(
+    builder: ReferenceFlowBuilder<'_>,
+    function: &ScalarFunction,
+    prior_children_succeeded: bool,
+) -> ReferenceBodyResult {
+    build_reference_body_cfg(builder, function.span, &function.signature, &function.body, prior_children_succeeded)
+}
+
+fn build_lexical_reference_cfg<'a>(
+    enclosing: &'a FunctionCallSites,
+    occurrence: super::control::AuthoredLexicalOccurrence<'a>,
+    source: &'a SourceIdentity,
+    module_names: &'a HashSet<String>,
+    structs: &'a [ScalarStruct],
+    enums: &'a [ScalarEnum],
+) -> Result<ReferenceBodyResult, String> {
+    let sites = enclosing.lexical_descendant(&[occurrence.span()])
+        .ok_or_else(|| format!("missing lexical reference body at {:?}", occurrence.span()))?;
+    let body = occurrence.body();
+    if sites.lexical_capture_cells(body).is_none() {
+        return Err(format!("lexical body identity mismatch at {:?}", occurrence.span()));
+    }
+    let builder = ReferenceFlowBuilder::from_body_span(
+        source, occurrence.span(), module_names, sites, structs, enums,
+    );
+    Ok(build_reference_body_cfg(
+        builder, occurrence.span(), occurrence.signature(), body, true,
+    ))
+}
+
+fn build_reference_body_cfg(
+    mut builder: ReferenceFlowBuilder<'_>,
+    function_span: ByteSpan,
+    signature: &ScalarType,
+    body: &ScalarBlock,
+    prior_children_succeeded: bool,
+) -> ReferenceBodyResult {
     let mut errors = Vec::new();
     let call_sites = builder.call_sites;
     builder.point(
         CfgPointKind::Entry,
-        function.span,
+        function_span,
         ReferenceScopeId(0),
         BTreeSet::new(),
     );
+    if let Some(captures) = call_sites.lexical_capture_cells(body) {
+        for cell in captures {
+            let id = cell.identity.clone();
+            let prior = builder.names.insert(cell.declared_name.clone(), id.clone());
+            assert!(prior.is_none(), "one exact inherited capture per local name");
+            builder.binding_types.insert(id.clone(), cell.ty.clone());
+            if matches!(cell.ty, ScalarType::CheckedReference { .. }) {
+                // The caller's precise origin still has to be supplied by its
+                // closure invocation contract. Do not create a formal loan
+                // or treat a missing origin as an ordinary scalar capture.
+                builder.checked.insert(id);
+            }
+        }
+    }
     for slot in &call_sites.boundary.parameters {
         builder.names.insert(
             slot.name.clone(),
             ReferenceBindingId {
                 source: builder.source.clone(),
-                function_span: function.span,
+                function_span,
                 declaration_span: slot.span,
-                block_span: function.body.span,
+                block_span: body.span,
                 kind: ReferenceBindingKind::Declared,
             },
         );
@@ -10228,11 +10767,11 @@ fn build_function_reference_cfg(
             .binding_types
             .insert(builder.names[name].clone(), ty.clone());
         if slot.ordinal == 0 && matches!(&call_sites.named_place_roots, NamedPlaceRootFacts::Prepared(_))
-            && matches!(&function.signature, ScalarType::Callable { parameters, outputs }
+            && matches!(signature, ScalarType::Callable { parameters, outputs }
             if aggregate::array_roundtrip_signature(parameters, outputs))
         {
             builder.aggregate_facts.array_formal = Some(builder.names[name].clone());
-            builder.aggregate_result.array_neutral = matches!(&function.signature, ScalarType::Callable {
+            builder.aggregate_result.array_neutral = matches!(signature, ScalarType::Callable {
                 parameters, outputs
             } if aggregate::neutral_array_signature(parameters, outputs))
                 && call_sites.allocation_length_call_targets.is_empty()
@@ -10260,9 +10799,9 @@ fn build_function_reference_cfg(
                 mode: *mutability,
                 origin_place: ReferencePlaceId {
                     source: builder.source.clone(),
-                    function_span: function.span,
+                    function_span,
                     declaration_span: *span,
-                    block_span: function.body.span,
+                    block_span: body.span,
                     binding: binding.clone(),
                     projections: Vec::new(),
                     place: ScalarPlace::Name {
@@ -10295,7 +10834,7 @@ fn build_function_reference_cfg(
     {
         builder.formal_forward_shape = Some((None, None));
     }
-    match builder.block(&function.body, call_sites.structure.root) {
+    match builder.block(body, call_sites.structure.root) {
         Err(error) => errors.push(error),
         Ok(result) => {
             if matches!(
@@ -10389,6 +10928,87 @@ fn build_function_reference_cfg(
     aggregate.read_formals = builder.aggregate_facts.raw_formals.into_keys().collect();
     aggregate.read_formal_fields = builder.aggregate_facts.read_fields;
     (builder.cfg, errors, builder.proof_points, aggregate)
+}
+
+#[cfg(test)]
+mod lexical_body_capture_receipts {
+    use super::*;
+
+    #[test]
+    fn grandchild_receipt_forwards_exact_outer_binding() {
+        let source = SourceIdentity::new(
+            "project".into(), "package".into(), "lexical-child.w".into(), "r1".into(),
+        );
+        let parsed = crate::parse_source(source.clone(), r#"%%start
+i32(i32) outer = fn(initial) {
+    i32() parent = fn {
+        i32() child = fn { initial };
+        child()
+    };
+    parent()
+};
+%%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let declarations = super::super::derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        let (validated, typing) = super::super::typecheck_scalar_program_with_occurrences(
+            declarations, super::super::ScalarTargetLayout::NATIVE64,
+        );
+        assert!(validated.diagnostics.is_empty(), "{:?}", validated.diagnostics);
+        let ScalarItem::Function(outer) = &validated.program.items[0] else { panic!("outer"); };
+        let ScalarBlockItem::LocalFunction(parent) = &outer.body.items[0] else { panic!("parent"); };
+        let ScalarBlockItem::LocalFunction(child) = &parent.body.items[0] else { panic!("child"); };
+        let tree = resolve_program_call_sites_with_occurrences(&validated.program, typing).unwrap();
+        let outer_sites = tree.function_body(0, None).unwrap();
+        let parent_sites = &outer_sites.closure_bodies[&parent.span];
+        let child_sites = &parent_sites.closure_bodies[&child.span];
+        assert!(std::ptr::eq(
+            outer_sites.lexical_descendant(&[parent.span, child.span]).unwrap(), child_sites,
+        ));
+        assert!(outer_sites.lexical_descendant(&[child.span]).is_none());
+        assert!(child_sites.lexical_capture_cells(&parent.body).is_none(),
+            "a different body cannot borrow the child's capture receipts");
+        let mut changed_child = child.body.clone();
+        changed_child.items.clear();
+        assert!(child_sites.lexical_capture_cells(&changed_child).is_none(),
+            "same source span is not sufficient to authenticate the checked body");
+        assert_eq!(child_sites.lexical_capture_cells(&child.body).unwrap().len(), 1);
+        let nodes = super::super::control::CallableBodyCallNodes::bind(
+            &validated.program.source, &child.body, child_sites, None,
+        );
+        assert!(nodes.is_ok(), "child topology must bind independently");
+
+        let expected = ReferenceBindingId {
+            source: source.clone(),
+            function_span: outer.span,
+            block_span: outer.body.span,
+            declaration_span: outer.parameter_spans[0],
+            kind: ReferenceBindingKind::Declared,
+        };
+        let module_names = HashSet::from([outer.name.clone()]);
+        let mut errors = Vec::new();
+        let derive = |function, sites, errors: &mut Vec<_>| derive_function_reference_result(
+            &source, function, &module_names, sites, &validated.program.structs,
+            &validated.program.enums, true, errors,
+        );
+        let enclosing_cfg = derive(outer, outer_sites, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(!enclosing_cfg.cfg.initial_points.iter().any(|point| matches!(
+            &point.kind, CfgPointKind::Read { binding } if binding == &expected
+        )), "constructing a descriptor does not execute its nested body");
+        let child_cfg = derive(child, child_sites, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(child_cfg.cfg.initial_points.iter().any(|point| matches!(
+            &point.kind, CfgPointKind::Read { binding } if binding == &expected
+        )), "invocation reads the exact inherited cell");
+        assert_eq!(outer_sites.captures.as_ref().unwrap().lexical.len(), 0);
+        assert_eq!(parent_sites.captures.as_ref().unwrap().lexical[&expected], BTreeSet::from([CaptureUse::Forward]));
+        assert_eq!(child_sites.captures.as_ref().unwrap().lexical[&expected], BTreeSet::from([CaptureUse::Value]));
+        let cells = child_sites.capture_cells.as_ref().unwrap();
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0].identity, expected);
+        assert_eq!(cells[0].ty, super::super::ScalarType::I32);
+        assert_eq!(cells[0].declared_name, "initial");
+    }
 }
 
 #[cfg(test)]
@@ -10521,6 +11141,56 @@ if (result != 3) { core.system_panic(); };
                     other => panic!("expected actual local argument, got {other:?}"),
                 }).collect::<BTreeSet<_>>();
             assert_eq!(names, BTreeSet::from(["first_input", "second_input"]));
+        }
+    }
+}
+#[cfg(test)]
+mod lexical_body_cfg_binding {
+    use super::*;
+
+    #[test]
+    fn check_prepares_named_and_unnamed_bodies_from_their_own_occurrences() {
+        let source = SourceIdentity::new("p".into(), "pkg".into(), "root.w".into(), "r1".into());
+        let parsed = crate::parse_source(source.clone(), r#"%%start
+i32((i32(i32)), i32) apply = fn(operation, value) { operation(value) };
+i32(i32) enclosing = fn(bias) {
+    i32(i32) inner = fn(input) { input + bias };
+    i32 prior = inner(10);
+    apply(fn(current) { current + prior }, 7)
+};
+%%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let declarations = super::super::derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        let (validated, typing) = super::super::typecheck_scalar_program_with_occurrences(
+            declarations, super::super::ScalarTargetLayout::NATIVE64,
+        );
+        assert!(validated.diagnostics.is_empty(), "{:?}", validated.diagnostics);
+        let ScalarItem::Function(outer) = &validated.program.items[1] else { panic!("outer"); };
+        let prepared = resolve_program_call_sites_with_occurrences(&validated.program, typing).unwrap();
+        let sites = prepared.function_body(1, None).unwrap();
+        let nodes = super::super::control::CallableBodyCallNodes::bind(&source, &outer.body, sites, None).unwrap();
+        let constructions = nodes.lexical_constructions();
+        assert_eq!(constructions.len(), 2);
+        let (installed, failures) = derive_and_converge_program_references(&validated.program, &prepared);
+        assert!(failures.is_empty(), "{failures:?}");
+        let (_, parent_flow) = installed.iter().find(|(index, _)| *index == 1).unwrap();
+        for entry in constructions {
+            let child_flow = lexical_flow_at(&parent_flow.lexical, &[entry.span()]).expect("retained child");
+            assert_eq!(child_flow.cfg.points.first().unwrap().source_span.range, entry.span());
+        }
+        use super::super::control::AuthoredLexicalOccurrence as Kind;
+        assert!(matches!(constructions[0], Kind::Declaration(function) if function.name == "inner"));
+        assert!(matches!(constructions[1], Kind::Literal(literal, _) if literal.parameters == ["current"]));
+        for (occurrence, expected_capture) in constructions.iter().copied().zip(["bias", "prior"]) {
+            let (_, issues, _, _) = build_lexical_reference_cfg(
+                sites, occurrence, &source, &HashSet::from(["apply".into(), "enclosing".into()]),
+                &validated.program.structs, &validated.program.enums,
+            ).unwrap();
+            assert!(issues.is_empty(), "{issues:?}");
+            let child = sites.lexical_descendant(&[occurrence.span()]).unwrap();
+            let captures = child.lexical_capture_cells(occurrence.body()).unwrap();
+            assert_eq!(captures.len(), 1);
+            assert_eq!(captures[0].declared_name, expected_capture);
         }
     }
 }

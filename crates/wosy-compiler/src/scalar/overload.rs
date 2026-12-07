@@ -438,6 +438,15 @@ fn record_expression_overload_selection(
     overloads: &BTreeMap<String, &ScalarOverloadHeader>,
 ) {
     match expression {
+        ScalarExpression::CallableLiteral(literal) => {
+            if let Some(ScalarType::Callable { parameters, .. }) = expected {
+                let mut inner = scope.clone();
+                for (name, ty) in literal.parameters.iter().zip(parameters) {
+                    inner.insert(name.clone(), ty.clone());
+                }
+                record_block_overload_selections(&mut literal.body, &inner, overloads);
+            }
+        }
         ScalarExpression::Match { scrutinee, arms, .. } => {
             record_expression_overload_selection(scrutinee, None, scope, overloads);
             for arm in arms { record_block_overload_selections(&mut arm.body, scope, overloads); }
@@ -608,6 +617,16 @@ fn record_block_item_overload_selections(
     overloads: &BTreeMap<String, &ScalarOverloadHeader>,
 ) {
     match item {
+        ScalarBlockItem::LocalFunction(function) => {
+            scope.insert(function.name.clone(), function.signature.clone());
+            let mut inner = scope.clone();
+            if let ScalarType::Callable { parameters, .. } = &function.signature {
+                for (name, ty) in function.parameters.iter().zip(parameters) {
+                    inner.insert(name.clone(), ty.clone());
+                }
+            }
+            record_block_overload_selections(&mut function.body, &inner, overloads);
+        }
         ScalarBlockItem::LocalBinding(binding) => {
             let expected = binding
                 .receivers

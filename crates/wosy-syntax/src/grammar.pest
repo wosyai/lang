@@ -24,6 +24,8 @@ namespace_decl = { identifier ~ "=" ~ "namespace" ~ identifier ~ string ~ ";" }
 extern_decl = { identifier ~ "=" ~ "extern" ~ identifier ~ string ~ "{" ~ extern_function+ ~ "}" ~ ";" }
 extern_function = { unsafe_marker? ~ callable_type ~ identifier ~ ";" }
 function_decl = { unsafe_marker? ~ callable_type ~ identifier ~ "=" ~ "fn" ~ parameters? ~ block ~ ";" }
+callable_literal = { callable_keyword ~ parameters? ~ block }
+callable_keyword = @{ "fn" ~ !(ASCII_ALPHANUMERIC | "_") }
 generic_decl = { "generic" ~ identifier ~ ";" }
 generic_function_decl = { generic_decl ~ function_decl }
 overload_decl = { identifier ~ "=" ~ "overload" ~ "{" ~ overload_arm+ ~ "}" ~ ";" }
@@ -52,7 +54,7 @@ conditional_block_entry = { conditional_expr ~ (conditional_terminated | conditi
 conditional_terminated = { ";" }
 conditional_tail = { &"}" }
 conditional_unterminated = { !";" ~ !"}" }
-block_item = { local_binding | unsafe_block_item ~ !";" | expression ~ ";" }
+block_item = { function_decl | local_binding | unsafe_block_item ~ !";" | expression ~ ";" }
 unsafe_block_item = { unsafe_expr }
 final_output_list = { output_list }
 local_binding = { allocation_binding | receiver_list ~ "=" ~ output_list ~ ";" }
@@ -84,7 +86,7 @@ shift = { additive ~ (shift_operator ~ additive)* }
 additive = { multiplicative ~ (add_operator ~ multiplicative)* }
 multiplicative = { unary ~ (multiply_operator ~ unary)* }
 unary = { unary_operator ~ unary | primary }
-primary = { enum_constructor | call_primary | raw_address | checked_address | parenthesized_primary | (!"(" ~ (indexed_value_place | field_access)) | dereference | struct_literal | array_literal | boolean | identifier | float | integer | char | string }
+primary = { callable_literal | enum_constructor | call_primary | raw_address | checked_address | parenthesized_primary | (!"(" ~ (indexed_value_place | field_access)) | dereference | struct_literal | array_literal | boolean | identifier | float | integer | char | string }
 enum_constructor = { identifier ~ ("." ~ identifier)? ~ "::" ~ identifier ~ "(" ~ expression ~ ("," ~ expression)* ~ ")" }
 call_primary = ${ call ~ parenthesized_field_suffix? }
 parenthesized_primary = ${ parenthesized ~ parenthesized_primary_suffix? }

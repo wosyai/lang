@@ -5,7 +5,7 @@ use super::ownership::CallableOutputOwner;
 // This is the ordinary by-value convention for calls with no ownership
 // sidecars or captured environment. Materialization and invocation must
 // calculate the same complete LLVM shape from the exact checked signature.
-fn checked_lanes(outputs: &crate::ScalarOutputSequence) -> BTreeSet<usize> {
+pub(super) fn checked_lanes(outputs: &crate::ScalarOutputSequence) -> BTreeSet<usize> {
     outputs.outputs.iter().enumerate()
         .filter_map(|(index, output)| matches!(output.ty, ScalarType::CheckedReference { .. }).then_some(index))
         .collect()
@@ -89,13 +89,40 @@ pub(super) fn ordinary_entry_type<'ctx>(
     Ok((bare, inline))
 }
 
-fn with_environment<'ctx>(context: &'ctx Context, bare: FunctionType<'ctx>) -> FunctionType<'ctx> {
+pub(super) fn with_environment<'ctx>(context: &'ctx Context, bare: FunctionType<'ctx>) -> FunctionType<'ctx> {
     let mut args = bare.get_param_types();
     args.push(context.ptr_type(AddressSpace::default()).into());
     match bare.get_return_type() {
         Some(ty) => ty.fn_type(&args, false),
         None => context.void_type().fn_type(&args, false),
     }
+}
+
+pub(super) fn capture_free_descriptor<'ctx>(
+    context: &'ctx Context,
+    entry: FunctionValue<'ctx>,
+) -> EmitValue<'ctx> {
+    let descriptor = memory::callable_descriptor_type(context).const_named_struct(&[
+        entry.as_global_value().as_pointer_value().into(),
+        context.ptr_type(AddressSpace::default()).const_null().into(),
+    ]);
+    EmitValue::Basic(descriptor.into())
+}
+
+pub(super) fn captured_descriptor<'ctx>(
+    context: &'ctx Context,
+    builder: &Builder<'ctx>,
+    entry: FunctionValue<'ctx>,
+    frame: PointerValue<'ctx>,
+) -> Result<EmitValue<'ctx>, String> {
+    let descriptor = memory::callable_descriptor_type(context).get_undef();
+    let with_entry = builder.build_insert_value(
+        descriptor, entry.as_global_value().as_pointer_value(), 0, "closure_code",
+    ).map_err(builder_error)?;
+    let with_frame = builder.build_insert_value(
+        with_entry, frame, 1, "closure_frame",
+    ).map_err(builder_error)?;
+    Ok(EmitValue::Basic(with_frame.into_struct_value().into()))
 }
 
 pub(super) fn named<'ctx>(
@@ -107,38 +134,64 @@ pub(super) fn named<'ctx>(
         .ok_or_else(|| format!("missing authenticated LLVM callable {symbol}"))?;
     let signature = state.signatures.get(symbol)
         .ok_or_else(|| format!("missing authored callable signature {symbol}"))?;
-    let ScalarType::Callable { parameters, outputs } = signature else {
-        return Err("named callable has no complete signature".into());
-    };
     let (bare, inline) = ordinary_entry_type(context, state, signature)?;
-    let checked = checked_lanes(outputs);
     let authorities = state.dynamic_owner_outputs.get(symbol);
+    let direct = authored_function_type(
+        context, signature, state.target_layout, state.layouts, inline,
+        authorities.map_or(0, |entry| entry.dynamic.len()),
+    )?;
+    let adapter_name = encoded_llvm_name("wosy_callable_entry", [symbol]);
+    let entry = owner_adapter(
+        context, state.module, &adapter_name, signature, bare, direct, concrete, authorities, false,
+    )?;
+    Ok(capture_free_descriptor(context, entry))
+}
+
+/// Emits the descriptor ABI for an already-authenticated concrete body.
+/// A lexical entry forwards the original view pointer; a module-defined
+/// entry has no hidden environment parameter on its concrete body.
+pub(super) fn owner_adapter<'ctx>(
+    context: &'ctx Context,
+    module: &Module<'ctx>,
+    adapter_name: &str,
+    signature: &ScalarType,
+    normalized_bare: FunctionType<'ctx>,
+    direct_bare: FunctionType<'ctx>,
+    concrete: FunctionValue<'ctx>,
+    authorities: Option<&ownership::CallableReturnOwners>,
+    carries_environment: bool,
+) -> Result<FunctionValue<'ctx>, String> {
+    let ScalarType::Callable { parameters, outputs } = signature else {
+        return Err("callable adapter requires a complete signature".into());
+    };
+    let checked = checked_lanes(outputs);
     let dynamic = authorities.map_or_else(BTreeSet::new, |entry| entry.dynamic.clone());
     if !dynamic.is_subset(&checked) {
-        return Err(format!("callable {symbol} has an unexpected direct owner slot"));
+        return Err(format!("callable {adapter_name} has an unexpected direct owner slot"));
     }
     for output in &checked {
         let proof = authorities.and_then(|entry| entry.checked.get(output))
-            .ok_or_else(|| format!("callable {symbol} has no ownership proof for output {output}"))?;
+            .ok_or_else(|| format!("callable {adapter_name} has no ownership proof for output {output}"))?;
         if (*proof == CallableOutputOwner::Dynamic) != dynamic.contains(output) {
-            return Err(format!("callable {symbol} has a mismatched dynamic owner slot"));
+            return Err(format!("callable {adapter_name} has a mismatched dynamic owner slot"));
         }
     }
-    let direct = authored_function_type(
-        context, signature, state.target_layout, state.layouts, inline, dynamic.len(),
-    )?;
+    let direct = if carries_environment {
+        with_environment(context, direct_bare)
+    } else {
+        direct_bare
+    };
     if concrete.get_type() != direct {
-        return Err(format!("callable {symbol} has no compatible direct entry signature"));
+        return Err(format!("callable {adapter_name} has no compatible direct entry signature"));
     }
-    let shape = with_environment(context, bare);
-    let adapter_name = encoded_llvm_name("wosy_callable_entry", [symbol]);
-    let entry = if let Some(entry) = state.module.get_function(&adapter_name) {
+    let shape = with_environment(context, normalized_bare);
+    let entry = if let Some(entry) = module.get_function(adapter_name) {
         if entry.get_type() != shape {
             return Err("inconsistent callable value entry signature".into());
         }
         entry
     } else {
-        let entry = state.module.add_function(&adapter_name, shape, Some(Linkage::Private));
+        let entry = module.add_function(adapter_name, shape, Some(Linkage::Private));
         let builder = context.create_builder();
         let block = context.append_basic_block(entry, "entry");
         builder.position_at_end(block);
@@ -156,6 +209,11 @@ pub(super) fn named<'ctx>(
                 CallableOutputOwner::Borrowed => static_owners.push((slot, false)),
             }
         }
+        if carries_environment {
+            let env = entry.get_last_param()
+                .ok_or_else(|| "missing normalized lexical frame parameter".to_owned())?;
+            arguments.push(env.into());
+        }
         let call = builder.build_call(concrete, &arguments, "").map_err(builder_error)?;
         for (slot, owned) in static_owners {
             builder.build_store(slot, context.bool_type().const_int(u64::from(owned), false))
@@ -166,11 +224,7 @@ pub(super) fn named<'ctx>(
             .map_err(builder_error)?;
         entry
     };
-    let descriptor = memory::callable_descriptor_type(context).const_named_struct(&[
-        entry.as_global_value().as_pointer_value().into(),
-        context.ptr_type(AddressSpace::default()).const_null().into(),
-    ]);
-    Ok(EmitValue::Basic(descriptor.into()))
+    Ok(entry)
 }
 
 pub(super) fn invoke<'ctx, 'module>(
@@ -202,15 +256,24 @@ pub(super) fn invoke<'ctx, 'module>(
         .map_err(builder_error)?.into_pointer_value();
     let env = state.builder.build_extract_value(descriptor, 1, "callable_context")
         .map_err(builder_error)?.into_pointer_value();
+    let held = state.capture_lifetimes.as_ref().map(|capture|
+        capture.runtime.retain_selected_view(state.builder, env)).transpose()?;
     // Load the selected value before argument evaluation can write the same slot.
-    let mut values = expression::emit_contextual_arguments(context, state, arguments, parameters, project)?
-        .into_iter().map(take_basic).map(|value| value.map(Into::into))
+    let expression::ArgumentsWithFrameRoots { values, roots } =
+        expression::emit_contextual_arguments(context, state, arguments, parameters, project)?;
+    let mut values = values.into_iter().map(take_basic).map(|value| value.map(Into::into))
         .collect::<Result<Vec<BasicMetadataValueEnum<'ctx>>, _>>()?;
     let slots = expression::stage_checked_return_sidecars(context, state, &sidecars, &mut values)?;
     values.push(env.into());
     let result = state.builder.build_indirect_call(with_environment(context, bare), code, &values, "")
         .map_err(builder_error)?.try_as_basic_value();
     expression::publish_checked_return_sidecars(context, state, slots)?;
+    expression::release_argument_frame_roots(state, roots)?;
+    if let Some(held) = held {
+        let lifetimes = state.capture_lifetimes.as_ref()
+            .ok_or("indirect call lost the ownership context of its selected frame")?;
+        lifetimes.runtime.release_selected_view(state.builder, held)?;
+    }
     if let Some(BasicTypeEnum::ArrayType(expected)) = inline {
         let (ValueKind::Basic(BasicValueEnum::ArrayValue(bytes)), [output]) =
             (result, outputs.outputs.as_slice()) else {

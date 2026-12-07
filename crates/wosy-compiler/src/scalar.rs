@@ -944,6 +944,7 @@ enum ScalarFieldIdentity {
 
 #[derive(Clone, Debug, PartialEq)]
 enum ScalarExpressionIdentity {
+    CallableLiteral(ByteSpan, Vec<String>, ScalarBlockIdentity),
     Assignment(Option<BinaryOperator>, Vec<ScalarPlaceIdentity>, Vec<ScalarExpressionIdentity>),
     EnumConstructor(String, String, Vec<ScalarExpressionIdentity>),
     Match(Box<ScalarExpressionIdentity>, Vec<(String, Vec<String>, ScalarBlockIdentity)>),
@@ -1023,6 +1024,7 @@ struct ScalarBlockIdentity {
 
 #[derive(Clone, Debug, PartialEq)]
 enum ScalarBlockItemIdentity {
+    LocalFunction(ByteSpan, String, ScalarTypeIdentity, Vec<String>, ScalarBlockIdentity),
     LocalBinding(
         String,
         ScalarTypeIdentity,
@@ -1066,6 +1068,9 @@ fn scalar_place_target_span(place: &ScalarPlace) -> ByteSpan {
 
 fn scalar_expression_identity(expression: &ScalarExpression) -> ScalarExpressionIdentity {
     match expression {
+        ScalarExpression::CallableLiteral(literal) => ScalarExpressionIdentity::CallableLiteral(
+            literal.span, literal.parameters.clone(), scalar_block_identity(&literal.body),
+        ),
         ScalarExpression::Match { scrutinee, arms, .. } => ScalarExpressionIdentity::Match(
             Box::new(scalar_expression_identity(scrutinee)),
             arms.iter().map(|arm| (arm.variant.clone(), arm.bindings.iter().map(|(name, _)| name.clone()).collect(),
@@ -1225,6 +1230,10 @@ fn scalar_block_identity(block: &ScalarBlock) -> ScalarBlockIdentity {
             .items
             .iter()
             .map(|item| match item {
+                ScalarBlockItem::LocalFunction(function) => ScalarBlockItemIdentity::LocalFunction(
+                    function.span, function.name.clone(), scalar_type_identity(&function.signature),
+                    function.parameters.clone(), scalar_block_identity(&function.body),
+                ),
                 ScalarBlockItem::LocalBinding(binding) => ScalarBlockItemIdentity::LocalBinding(
                     binding.name.clone(),
                     scalar_type_identity(&binding.declared_type),
@@ -1946,6 +1955,7 @@ pub enum ScalarExpression {
         span: ByteSpan,
     },
     Block(ScalarBlock),
+    CallableLiteral(Box<ScalarCallableLiteral>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -2073,6 +2083,7 @@ pub enum ScalarBlockItem {
     LocalBinding(ScalarBinding),
     Expression(ScalarExpression),
     Assignment(ScalarAssignment),
+    LocalFunction(Box<ScalarFunction>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -2176,6 +2187,16 @@ pub struct ScalarNamespace {
     pub binding_span: ByteSpan,
     pub package_span: ByteSpan,
     pub path_span: ByteSpan,
+    pub span: ByteSpan,
+}
+
+/// An authored callable occurrence whose signature is supplied by its receiver
+/// or formal. It is not a manufactured declaration or a resolved closure.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ScalarCallableLiteral {
+    pub parameters: Vec<String>,
+    pub parameter_spans: Vec<ByteSpan>,
+    pub body: ScalarBlock,
     pub span: ByteSpan,
 }
 
@@ -3737,6 +3758,21 @@ fn layout_error_source(
     });
 }
 
+fn derive_callable_literal(node: &CstNode) -> ScalarCallableLiteral {
+    let children = direct_nodes(node);
+    let (parameters, parameter_spans) = children.iter()
+        .find(|child| child.kind() == SyntaxKind::Parameters)
+        .into_iter().flat_map(|parameters| parameters.children_with_tokens())
+        .filter_map(|element| match element {
+            NodeOrToken::Token(token) if token.kind() == SyntaxKind::Identifier =>
+                Some((token.text().to_owned(), token_span(&token))),
+            _ => None,
+        }).unzip();
+    let body = children.iter().find(|child| child.kind() == SyntaxKind::Block)
+        .map(derive_block).expect("literal callable body");
+    ScalarCallableLiteral { parameters, parameter_spans, body, span: wosy_syntax::byte_span(node) }
+}
+
 fn derive_function(node: &CstNode) -> ScalarFunction {
     let children = direct_nodes(node);
     let signature = derive_type(
@@ -3941,9 +3977,10 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
 pub(crate) mod control;
 mod occurrence_obligations;
 mod reference;
+pub(crate) use reference::PreparedCaptureCell;
 mod static_calls;
 pub(crate) use reference::aggregate::{AggregateReservations, ClosedAggregates, ClosedBody, ClosedCall, ClosedInitializer, ClosedInitializerInput, ClosedInput, ClosedReturn};
-pub(crate) use static_calls::PreparedProgram;
+pub(crate) use static_calls::{BoundLexicalCallable, PreparedProgram};
 pub use static_calls::{
     analyze_scalar_build, PreparedScalarProject, ScalarBuildValidation,
     ScalarProjectPreparationRejection,
@@ -4348,8 +4385,10 @@ fn derive_block_with_context(node: &CstNode, unsafe_context: bool) -> ScalarBloc
     for child in node.children() {
         match child.kind() {
             SyntaxKind::BlockItem => {
-                items.push(derive_block_item(&child));
-                terminated_items.push(child.children_with_tokens().any(|element| {
+                let item = derive_block_item(&child);
+                let has_nested_terminator = matches!(item, ScalarBlockItem::LocalFunction(_));
+                items.push(item);
+                terminated_items.push(has_nested_terminator || child.children_with_tokens().any(|element| {
                     matches!(
                         element,
                         NodeOrToken::Token(token)
@@ -4425,6 +4464,7 @@ fn derive_block_with_context(node: &CstNode, unsafe_context: bool) -> ScalarBloc
 fn derive_block_item(node: &CstNode) -> ScalarBlockItem {
     let child = node.children().next().expect("block item");
     match child.kind() {
+        SyntaxKind::FunctionDecl => ScalarBlockItem::LocalFunction(Box::new(derive_function(&child))),
         SyntaxKind::LocalBinding => ScalarBlockItem::LocalBinding(derive_binding(&child)),
         SyntaxKind::Expression => {
             let actual = child.children().next().expect("expression");
@@ -4589,6 +4629,7 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
         node
     };
     match actual.kind() {
+        SyntaxKind::CallableLiteral => ScalarExpression::CallableLiteral(Box::new(derive_callable_literal(actual))),
         SyntaxKind::MatchExpr => derive_match(actual),
         SyntaxKind::EnumConstructor => derive_enum_constructor(actual),
         SyntaxKind::IfExpr => {
@@ -5160,6 +5201,7 @@ fn token_span(token: &CstToken) -> ByteSpan {
 
 fn span_of(expression: &ScalarExpression) -> ByteSpan {
     match expression {
+        ScalarExpression::CallableLiteral(literal) => literal.span,
         ScalarExpression::Assignment(assignment) => assignment.span,
         ScalarExpression::EnumConstructor { span, .. } | ScalarExpression::Match { span, .. } => *span,
         ScalarExpression::Name { span, .. }

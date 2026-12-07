@@ -1,8 +1,26 @@
 use super::*;
 
+pub(crate) struct BoundLexicalCallable<'a> {
+    pub(crate) cells: &'a [reference::PreparedCaptureCell],
+    pub(crate) nodes: control::CallableBodyCallNodes<'a>,
+}
+
+fn bind_lexical_callable<'a>(
+    source: &'a SourceIdentity,
+    body: &'a ScalarBlock,
+    calls: &'a reference::FunctionCallSites,
+) -> Result<BoundLexicalCallable<'a>, String> {
+    let cells = calls.lexical_capture_cells(body).ok_or_else(|| {
+        format!("lexical callable body differs from its checked preparation in {source:?}")
+    })?;
+    let nodes = control::CallableBodyCallNodes::bind(source, body, calls, None)?;
+    Ok(BoundLexicalCallable { cells, nodes })
+}
+
 pub(crate) struct PreparedProgram {
     program: ScalarProgram,
     aggregate: reference::aggregate::InstalledAggregateFacts,
+    lexical: reference::LexicalFlowIndex,
     calls: reference::ModuleCallSites,
 }
 
@@ -20,16 +38,21 @@ impl PreparedProgram {
         )
         .map_err(|_| "cannot emit LLVM for an invalid scalar program".to_owned())?;
         let results = prepared.analyze();
-        let (errors, aggregate) = results.install_retaining_aggregate(&mut prepared.program);
+        let (errors, aggregate, lexical) = results.install_retaining_aggregate(&mut prepared.program);
         if !errors.is_empty() {
             return Err("cannot emit LLVM for an invalid scalar program".into());
         }
         prepared.aggregate = aggregate;
+        prepared.lexical = lexical;
         Ok(prepared)
     }
 
     pub(crate) fn aggregate(&self, reservations: &AggregateReservations) -> Result<ClosedAggregates, String> {
         reference::aggregate::close_installed(reservations, &self.program, &self.calls, &self.aggregate)
+    }
+
+    pub(crate) fn uses_owned_capture_runtime(&self) -> bool {
+        self.lexical.uses_owned_capture_runtime()
     }
 
     pub(crate) fn program(&self) -> &ScalarProgram {
@@ -64,6 +87,33 @@ impl PreparedProgram {
         control::CallableBodyCallNodes::bind(source, body, calls, None)
     }
 
+    pub(crate) fn bind_lexical_body<'a>(
+        &'a self,
+        item: usize,
+        arm: Option<usize>,
+        lexical_path: &[ByteSpan],
+        body: &'a ScalarBlock,
+    ) -> Result<BoundLexicalCallable<'a>, String> {
+        let source = &self.program.source;
+        let calls = self.calls.function_body(item, arm)
+            .and_then(|enclosing| enclosing.lexical_descendant(lexical_path))
+            .ok_or_else(|| format!("missing prepared lexical callable in {source:?} at {lexical_path:?}"))?;
+        bind_lexical_callable(source, body, calls)
+    }
+
+    pub(crate) fn bind_lexical_build_body<'a>(
+        &'a self,
+        item: usize,
+        arm: Option<usize>,
+        path: &[ByteSpan],
+        body: &'a ScalarBlock,
+    ) -> Result<(BoundLexicalCallable<'a>, &'a ScalarReferenceCfg, bool), String> {
+        let bound = self.bind_lexical_body(item, arm, path, body)?;
+        let flow = self.lexical.body(item, arm, path)
+            .ok_or_else(|| format!("missing standalone analyzed lexical body at {path:?}"))?;
+        Ok((bound, &flow.cfg, flow.view_confined))
+    }
+
     #[cfg(test)]
     pub(super) fn function_calls(&self, item: usize) -> &reference::FunctionCallSites {
         self.calls.function(item)
@@ -91,6 +141,7 @@ impl PreparedProgram {
         Ok(Self {
             program: validation.program,
             aggregate: reference::aggregate::InstalledAggregateFacts::default(),
+            lexical: reference::LexicalFlowIndex::default(),
             calls,
         })
     }
@@ -272,6 +323,22 @@ impl PreparedScalarProject {
         control::InitializerFacts::bind(region, &module.items)
     }
 
+    pub(crate) fn bind_lexical_body<'a>(
+        &'a self,
+        module_ordinal: usize,
+        item_ordinal: usize,
+        arm_index: Option<usize>,
+        lexical_path: &[ByteSpan],
+        body: &'a ScalarBlock,
+    ) -> Result<BoundLexicalCallable<'a>, String> {
+        let module = self.project.modules.get(module_ordinal)
+            .ok_or_else(|| format!("missing lexical callable module {module_ordinal}"))?;
+        let calls = self.calls.function_body(module_ordinal, item_ordinal, arm_index)
+            .and_then(|enclosing| enclosing.lexical_descendant(lexical_path))
+            .ok_or_else(|| format!("missing prepared lexical callable in {:?} at {lexical_path:?}", module.source))?;
+        bind_lexical_callable(&module.source, body, calls)
+    }
+
     fn bind_body_with_proof<'a>(
         &'a self,
         module_ordinal: usize,
@@ -385,6 +452,24 @@ impl<'a> ScalarBuildValidation<'a> {
         };
         self.prepared
             .bind_body_with_proof(module, item, None, &function.body, proof)
+    }
+
+    pub(crate) fn uses_owned_capture_runtime(&self) -> bool {
+        self.results.uses_owned_capture_runtime()
+    }
+
+    pub(crate) fn bind_lexical_build_body<'b>(
+        &'b self,
+        module: usize,
+        item: usize,
+        arm: Option<usize>,
+        path: &[ByteSpan],
+        body: &'b ScalarBlock,
+    ) -> Result<(BoundLexicalCallable<'b>, &'b ScalarReferenceCfg, bool), String> {
+        let bound = self.prepared.bind_lexical_body(module, item, arm, path, body)?;
+        let flow = self.results.lexical_body_flow(module, item, arm, path)
+            .ok_or_else(|| format!("missing project analyzed lexical body at {path:?}"))?;
+        Ok((bound, &flow.cfg, flow.view_confined))
     }
 
     pub(crate) fn reference_cfg(
