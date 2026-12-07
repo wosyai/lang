@@ -58,13 +58,8 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
     let cost = recipe.terms.iter().try_fold(0usize, |cost, term| cost.checked_add(term.steps.len()))?;
     charge_call_work(&mut work, cost)?;
     let range = |recipe: &Recipe<'_>, hulls: &[(BigInt, BigInt)], closed: Option<&DifferenceBounds>| {
-        if let Some(closed) = closed {
-            if let Some(bounds) = recipe.direct_difference(closed, &dimension_at) {
-                return Some(bounds);
-            }
-        }
         let original = dimension_at.iter().map(|dimension| hulls[*dimension].clone()).collect::<Vec<_>>();
-        recipe.range(&original, classes)
+        recipe.range(&original, classes, &dimension_at, closed)
     };
     if orders.is_empty() && range(&recipe, &hulls, None)
         .is_some_and(|(low, high)| relation.accepts_closed(&low, &high, bound))
@@ -207,30 +202,24 @@ struct Recipe<'a> {
 }
 
 impl Recipe<'_> {
-    fn direct_difference(
-        &self, order: &DifferenceBounds, dimensions: &[usize],
+    fn range(
+        &self, inputs: &[(BigInt, BigInt)], classes: &[usize], dimensions: &[usize],
+        closed: Option<&DifferenceBounds>,
     ) -> Option<(BigInt, BigInt)> {
-        let [term] = self.terms.as_slice() else { return None; };
-        let [ExactIntegerTreeStep::Axis(first), ExactIntegerTreeStep::Axis(second),
-            ExactIntegerTreeStep::Operation(BinaryOperator::Subtract, layout)] = term.steps.as_slice()
-            else { return None; };
-        let (lower, upper) = order.difference(*dimensions.get(*first)?, *dimensions.get(*second)?)?;
-        let (_, min, max, _) = term.layouts.get(*layout)?;
-        (&lower >= min && &upper <= max).then_some((lower, upper))
-    }
-
-    fn range(&self, inputs: &[(BigInt, BigInt)], classes: &[usize]) -> Option<(BigInt, BigInt)> {
         let mut identities = HashMap::new();
-        let mut environment = inputs.iter().zip(classes).map(|((low, high), &axis)| {
+        let mut axis_by_id = HashMap::new();
+        let mut environment = inputs.iter().zip(classes).zip(dimensions).map(|(((low, high), &axis), &dimension)| {
             let id = intern(&mut identities, ValueIdentity::Axis(axis));
+            axis_by_id.insert(id, dimension);
             (low.clone(), high.clone(), id)
         }).collect::<Vec<_>>();
         if environment.len() != inputs.len() { return None; }
+        let order = closed.map(|bounds| (bounds, &axis_by_id));
         let (returned, initializers) = self.terms.split_last()?;
         for term in initializers {
-            environment.push(envelope(term, &environment, &mut identities)?);
+            environment.push(envelope(term, &environment, &mut identities, order)?);
         }
-        let (low, high, _) = envelope(returned, &environment, &mut identities)?;
+        let (low, high, _) = envelope(returned, &environment, &mut identities, order)?;
         Some((low, high))
     }
 
@@ -310,6 +299,7 @@ type IntervalValue = (BigInt, BigInt, usize);
 
 fn envelope<'a>(
     tape: &'a ExactIntegerTree<'a>, inputs: &[IntervalValue], identities: &mut HashMap<ValueIdentity<'a>, usize>,
+    order: Option<(&DifferenceBounds, &HashMap<usize, usize>)>,
 ) -> Option<IntervalValue> {
     use BinaryOperator::*;
     use ExactIntegerTreeStep::*;
@@ -330,7 +320,14 @@ fn envelope<'a>(
                 let (low, high) = match operation {
                     Add => (ll + rl, lh + rh),
                     Subtract if same_value => (BigInt::default(), BigInt::default()),
-                    Subtract => (ll - rh, lh - rl),
+                    Subtract => {
+                        // A plain immutable alias and a value-preserving cast
+                        // carry the same identity. New arithmetic and wrapping
+                        // casts never get an original-axis identity.
+                        order.and_then(|(bounds, axes)|
+                            bounds.difference(*axes.get(&left_key)?, *axes.get(&right_key)?))
+                            .unwrap_or_else(|| (ll - rh, lh - rl))
+                    }
                     Multiply if same_value => {
                         let first = &ll * &ll;
                         let last = &lh * &lh;
