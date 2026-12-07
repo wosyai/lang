@@ -1164,7 +1164,8 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
         };
         let caller_formals: HashMap<_, _> = formal_bindings.iter()
             .zip(&calls.boundary.parameters)
-            .filter_map(|(binding, formal)| is_integer_type(&formal.ty).then_some((binding, &formal.ty)))
+            .filter_map(|(binding, formal)| (is_integer_type(&formal.ty) || formal.ty == ScalarType::Bool)
+                .then_some((binding, &formal.ty)))
             .collect();
         let imported: HashMap<_,_> = origins.iter().map(|((_,_,origin,_),ty)| (&origin.binding,*ty)).collect();
         let Some(prepared_comparisons) = qualified_requirement_suffix(calls, requirements, |binding, predicate_type| {
@@ -1564,6 +1565,21 @@ mod tests {
             assert_eq!(&bad_both[failure.condition.start as usize..failure.condition.end as usize],
                 "lower <= 127 && second_value >= 129");
             for axis in [1, 3] {
+                assert!(failure.witness.intervals_at(0, axis).unwrap().eq([(&at_boundary, &at_boundary)]));
+            }
+            // A symbolic categorical input gates the same proof. A refutation
+            // must name the one reachable tag as well as the integer boundary.
+            let tagged = pair.replace("unit(u8,u8) check = fn(lower,upper)", "unit(Bool,u8,u8) check = fn(flag,lower,upper)")
+                .replace("if (first_value <= 127", "if (flag && first_value <= 127");
+            let result = run(&tagged, pass_through, increment, exact_alias, package).unwrap();
+            assert!(result.active && result.directives.is_empty() && result.symbolic_diagnostic.is_none());
+            let bad_tagged = tagged.replace("second_value >= 128", "second_value >= 129");
+            let result = run(&bad_tagged, pass_through, increment, exact_alias, package).unwrap();
+            let [failure] = result.directives.as_slice() else { panic!("the exact Boolean tag and boundary must refute"); };
+            assert_eq!(failure.code(), &BigInt::from(83));
+            let one = BigInt::from(1);
+            assert!(failure.witness.intervals_at(0, 0).unwrap().eq([(&one, &one)]));
+            for axis in [2, 4] {
                 assert!(failure.witness.intervals_at(0, axis).unwrap().eq([(&at_boundary, &at_boundary)]));
             }
             // Two disjoint admitted ranges must not become their convex hull.

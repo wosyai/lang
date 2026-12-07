@@ -176,6 +176,8 @@ trait ScopedAuthoredReturn<'a>: Copy {
     fn allows_context_history(self) -> bool { false }
     #[cfg(feature = "internal-checker")]
     fn allows_imported_condition_comparisons(self) -> bool { false }
+    #[cfg(feature = "internal-checker")]
+    fn allows_imported_boolean_entry(self) -> bool { false }
     fn allows_imported_condition_arithmetic(self) -> bool { false }
     #[cfg(feature = "internal-checker")]
     fn imported_enum_match_position(self) -> Option<usize> { None }
@@ -6698,6 +6700,8 @@ impl<'a> ScopedAuthoredReturn<'a> for ImportedRequirementConditions {
     const ENABLED: bool = false;
     #[cfg(feature = "internal-checker")]
     fn allows_imported_condition_comparisons(self) -> bool { self.comparisons }
+    #[cfg(feature = "internal-checker")]
+    fn allows_imported_boolean_entry(self) -> bool { self.comparisons }
     fn imported_enum_match_position(self) -> Option<usize> { self.enum_match }
     fn at(
         self, _: &FunctionCallSites, _: BlockOrdinal, _: FinalOutputSlot, _: &ScalarType,
@@ -8618,6 +8622,7 @@ fn run_integer_callable<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool,
         } else {
             #[cfg(feature = "internal-checker")]
             let allow_bool = Authored::ALLOW_ORDINARY_INTEGER_LOCALS
+                || authored_return.allows_imported_boolean_entry()
                 || (roots.callable_history.is_some() && calls.checker_has_authored_match_history());
             #[cfg(not(feature = "internal-checker"))]
             let allow_bool = false;
