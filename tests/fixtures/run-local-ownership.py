@@ -516,7 +516,8 @@ def check(cli, target, name, body, expected, declarations=""):
     return check_source(cli, target, name, source + "%%end\n", expected is None)
 
 
-def check_source(cli, target, name, source, reject=False):
+def check_source(cli, target, name, source, reject=False,
+                 diagnostic="origin of conflicting place or loan"):
     with tempfile.TemporaryDirectory(prefix="wosy-local-ownership-") as tmp:
         project = Path(tmp)
         shutil.copyfile(PROJECT / "wosy.toml", project / "wosy.toml")
@@ -532,7 +533,7 @@ def check_source(cli, target, name, source, reject=False):
         build = subprocess.run([cli, "build", target], cwd=project, text=True, capture_output=True)
         if reject:
             ok = (build.returncode == 1 and "B0003" in build.stderr
-                  and "origin of conflicting place or loan" in build.stderr
+                  and diagnostic in build.stderr
                   and "unexpected artifact builder invocation" not in build.stderr
                   and not any(p.is_file() for p in (project / ".wosy/artifacts").rglob("*")))
             for line_number, line in enumerate(source.splitlines(), 1):
@@ -801,6 +802,24 @@ if __name__ == "__main__":
     results = [check(cli, target, *case) for target in ("host", "wasi") for case in cases]
     retirement = (PROJECT.parents[1] / "conditional-owner-retirement.w").read_text()
     results.extend(check_source(cli, target, "shared owner retires exactly once in the selected arm", retirement)
+                   for target in ("host", "wasi"))
+    # Reading through a named whole loan must not itself establish that
+    # the original fallible allocation exists. Require the Build diagnostic
+    # and stop before either artifact builder is called.
+    missing_presence = """%%start
+struct Cell { u8 value; }
+u8(bool) inspect = fn(flag) {
+    flag;
+    Cell available =? { .value = 7; };
+    *Cell reader = &available;
+    (*reader).value
+};
+inspect(true);
+%%end
+"""
+    results.extend(check_source(cli, target, "whole named nominal loan needs a present edge",
+                                missing_presence, reject=True,
+                                diagnostic="fallible allocation is not known to be available")
                    for target in ("host", "wasi"))
     print(f"{sum(results)}/{len(results)} passed")
     sys.exit(0 if all(results) else 1)
