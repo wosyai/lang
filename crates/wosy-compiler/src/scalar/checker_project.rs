@@ -17056,7 +17056,7 @@ fn closed_local_startup_scalar_edge(
             && closed_pure_integer_chain_frame(child, source)
     } else {
         *ty == ScalarType::Bool && reached_unit && has_bound_startup_bool_return(parent, effect.occurrence())
-            && child.checker_pure_calling_frame() && closed_startup_scalar_history(child)
+            && closed_startup_scalar_history(child)
     }
 }
 

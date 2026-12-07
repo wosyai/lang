@@ -45,6 +45,17 @@ unit() check = fn {
 };
 check();
 %%end""", "core.require(!result", "core.require(result", (133, "BOOLEAN")),
+    "boolean-child-obligation": ("""%%start
+bool(i8) ready = fn(entry) {
+    core.require(entry == 0, { .stdout = ""; .stderr = "CHILD"; .code = 134; .files = []; });
+    true
+};
+unit(i8) check = fn(entry) {
+    bool result = ready(entry);
+    core.require(result, { .stdout = ""; .stderr = "PARENT"; .code = 135; .files = []; });
+};
+check(1);
+%%end""", "check(1)", "check(0)", (134, "CHILD")),
 }
 for output in ("native", "wasm-wasip1"):
     with tempfile.TemporaryDirectory(prefix="dev3-startup-local-scalar-") as directory:
