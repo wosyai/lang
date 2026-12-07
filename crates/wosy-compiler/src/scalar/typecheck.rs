@@ -1380,28 +1380,87 @@ pub(super) fn block_item_type_in_module(
 // Assignment receivers constrain each result of the selected match arm,
 // not just the first value. A mixed RHS uses the explicit arm sequence width;
 // a sole RHS can also forward an already typed multi-result call from its arms.
-fn assignment_match_output_context(
+// A match contributes its actual ordered result sequence, irrespective of
+// how many assignment destinations are already declared. The receiver only
+// supplies type context; it may not decide the number of produced values.
+fn assignment_match_types(
     expression: &ScalarExpression,
-    destinations: &[Option<ScalarType>],
-    start: usize,
-    sole_rhs: bool,
-) -> Option<Vec<ScalarOutput>> {
-    let ScalarExpression::Match { arms, span, .. } = expression else {
-        return None;
+    expected: &[Option<ScalarType>],
+    scope: &BTreeMap<String, ScalarType>,
+    names: &BTreeSet<String>,
+    folded_names: &BTreeMap<String, (String, ByteSpan)>,
+    typing: TailConditionalTyping<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+    unsafe_context: bool,
+    overloads: &ScalarTypingView<'_>,
+    inference: &mut ScalarInferenceBuilder<'_>,
+) -> Vec<ScalarType> {
+    let ScalarExpression::Match { scrutinee, arms, span, .. } = expression else {
+        unreachable!("expected assignment match");
     };
-    let remaining = destinations.get(start..)?;
-    let explicit_width = arms.iter().map(|arm| arm.body.final_output_values.len()).max()?;
-    let width = if sole_rhs && explicit_width == 1 {
-        remaining.len()
-    } else {
-        explicit_width
+    let before = diagnostics.len();
+    let ty = typing.expression_type(scrutinee, None, scope, names, folded_names,
+        diagnostics, unsafe_context, overloads, inference);
+    let enums: Box<dyn Iterator<Item = &ScalarEnum> + '_> = match typing {
+        TailConditionalTyping::Program(program) => Box::new(program.enums.iter()),
+        TailConditionalTyping::Module { module, modules } =>
+            Box::new(module.enums.iter().chain(modules.iter().flat_map(|entry| entry.enums))),
     };
-    if width <= 1 {
-        return None;
+    let actual = check_match_arm_sequences(ty, enums, arms, *span, scope, names, folded_names,
+        typing, diagnostics, |block, types, names, folded, diagnostics| {
+            let mut scope = BlockLexicalScope::new(types, names, folded);
+            let unsafe_context = unsafe_context || block.unsafe_context;
+            let final_start = block.items.len() - block.final_output_values.len();
+            for item in &block.items[..final_start] {
+                match item {
+                    ScalarBlockItem::Expression(
+                        expression @ (ScalarExpression::If { .. } | ScalarExpression::UnitIf { .. }),
+                    ) => typing.expression_type(expression, Some(&ScalarType::Unit), &scope.types,
+                        &scope.names, &scope.folded_names, diagnostics, unsafe_context, overloads, inference),
+                    _ => scope.item_type(item, typing, diagnostics, unsafe_context, overloads, inference),
+                };
+            }
+            if block.final_output_values.is_empty() {
+                return vec![ScalarType::Unit];
+            }
+            let mut outputs = Vec::new();
+            for (value, _) in block.final_expressions() {
+                let offset = outputs.len();
+                if matches!(value, ScalarExpression::Match { .. }) {
+                    outputs.extend(assignment_match_types(value, expected.get(offset..).unwrap_or_default(),
+                        &scope.types, &scope.names, &scope.folded_names, typing, diagnostics,
+                        unsafe_context, overloads, inference));
+                    continue;
+                }
+                let context = expected.get(offset).and_then(Option::as_ref);
+                let actual = typing.expression_type(value, context, &scope.types, &scope.names,
+                    &scope.folded_names, diagnostics, unsafe_context, overloads, inference);
+                let lanes = inference.assignment_result(value)
+                    .or_else(|| inference.checked_non_core_call_outputs(value));
+                let actual_types = lanes.map(|lanes| lanes.outputs.iter().map(|out| out.ty.clone()).collect())
+                    .unwrap_or_else(|| vec![actual]);
+                for ty in actual_types {
+                    let ty = match expected.get(outputs.len()).and_then(Option::as_ref) {
+                        Some(context) => {
+                            typing.expect_type(context, &ty, expression_span(value), diagnostics);
+                            // Storage follows the validated receiver representation, e.g.
+                            // a fixed literal initializing an owning runtime array.
+                            context.clone()
+                        }
+                        None => ty,
+                    };
+                    outputs.push(ty);
+                }
+            }
+            outputs
+        });
+    if let Some(first) = actual.first() {
+        inference.record_expression_type(expression, first, true);
     }
-    remaining.get(..width)?.iter()
-        .map(|ty| Some(ScalarOutput { ty: ty.clone()?, span: *span }))
-        .collect()
+    if actual.len() > 1 && diagnostics.len() == before {
+        inference.record_tail_conditional_outputs(expression, &actual);
+    }
+    actual
 }
 
 fn assignment_type_in_module(
@@ -1450,24 +1509,13 @@ fn assignment_type_in_module(
         .values
         .iter()
         .map(|value| {
-            if let Some(context) = assignment_match_output_context(
-                value, &expected, position, assignment.values.len() == 1,
-            ) {
-                let before = diagnostics.len();
-                let types = tail_match_types(value, &context, scope, visible_names, folded_names,
-                    TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context,
-                    overloads, inference);
+            if matches!(value, ScalarExpression::Match { .. }) {
+                let types = assignment_match_types(value, expected.get(position..).unwrap_or_default(),
+                    scope, visible_names, folded_names, TailConditionalTyping::Module { module, modules }, diagnostics,
+                    unsafe_context, overloads, inference);
                 position += types.len();
-                if diagnostics.len() == before && !types.iter().any(is_error_type) {
-                    // Context establishes the storage actually materialized by the
-                    // branch emitter. An array literal can have a fixed source
-                    // width while the receiver expects an owning runtime descriptor.
-                    inference.record_tail_conditional_outputs(value,
-                        &context.iter().map(|out| out.ty.clone()).collect::<Vec<_>>());
-                    return Some(context);
-                }
-                return Some(types.into_iter().zip(context).map(|(ty, out)|
-                    ScalarOutput { ty, span: out.span }).collect());
+                let span = expression_span(value);
+                return Some(types.into_iter().map(|ty| ScalarOutput { ty, span }).collect());
             }
             let actual = expression_type_in_module_expected(
                 value,
@@ -8262,24 +8310,13 @@ fn assignment_type(
         .values
         .iter()
         .map(|value| {
-            if let Some(context) = assignment_match_output_context(
-                value, &expected, position, assignment.values.len() == 1,
-            ) {
-                let before = diagnostics.len();
-                let types = tail_match_types(value, &context, scope, visible_names, folded_names,
-                    TailConditionalTyping::Program(program), diagnostics, unsafe_context,
-                    overloads, inference);
+            if matches!(value, ScalarExpression::Match { .. }) {
+                let types = assignment_match_types(value, expected.get(position..).unwrap_or_default(),
+                    scope, visible_names, folded_names, TailConditionalTyping::Program(program), diagnostics,
+                    unsafe_context, overloads, inference);
                 position += types.len();
-                if diagnostics.len() == before && !types.iter().any(is_error_type) {
-                    // Context establishes the storage actually materialized by the
-                    // branch emitter. An array literal can have a fixed source
-                    // width while the receiver expects an owning runtime descriptor.
-                    inference.record_tail_conditional_outputs(value,
-                        &context.iter().map(|out| out.ty.clone()).collect::<Vec<_>>());
-                    return Some(context);
-                }
-                return Some(types.into_iter().zip(context).map(|(ty, out)|
-                    ScalarOutput { ty, span: out.span }).collect());
+                let span = expression_span(value);
+                return Some(types.into_iter().map(|ty| ScalarOutput { ty, span }).collect());
             }
             let actual = match expected.get(position).and_then(Option::as_ref) {
                 Some(expected) => expression_type_expected(
