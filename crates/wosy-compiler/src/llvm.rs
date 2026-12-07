@@ -4291,10 +4291,14 @@ fn emit_assignment<'ctx, 'module>(
             runtime_array_source: _,
             same_array_rebind: _,
         } = staged;
+        let replaces_existing = matches!(destination, AssignmentDestination::Existing(_));
         let Some(destination) = install_assignment_destination(state, target, &ty, destination)
         else {
             continue;
         };
+        if !capture_result && replaces_existing && memory::uses_address_value(&ty, state.layouts) {
+            runtime_array::drop_inline_owners(context, state, destination, &ty)?;
+        }
         let expression = &assignment.values[source_expression];
         let value = transition_joined_checked_assignment(
             context,
@@ -4428,10 +4432,14 @@ fn emit_project_assignment<'ctx, 'module>(
             runtime_array_source: _,
             same_array_rebind: _,
         } = staged;
+        let replaces_existing = matches!(destination, AssignmentDestination::Existing(_));
         let Some(destination) = install_assignment_destination(state, target, &ty, destination)
         else {
             continue;
         };
+        if !capture_result && replaces_existing && memory::uses_address_value(&ty, state.layouts) {
+            runtime_array::drop_inline_owners(context, state, destination, &ty)?;
+        }
         let expression = &assignment.values[source_expression];
         let value = transition_joined_checked_assignment(
             context,
