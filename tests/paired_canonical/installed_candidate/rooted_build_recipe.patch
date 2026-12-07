@@ -3436,10 +3436,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..086a0e7
+index 0000000..e69e75e
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1087 @@
+@@ -0,0 +1,1100 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -4518,6 +4518,19 @@ index 0000000..086a0e7
 +            assert!(result.is_err());
 +            assert!(!failed_generation.exists());
 +            assert_eq!(fs::read(store.join("current-artifact-roster.json")).unwrap(), before);
++
++            if real_slot.is_none() {
++                // Successful fixture builders must not publish a generation
++                // whose source changed while the build was running.
++                fs::write(&manifest_path, &fixture_manifest).unwrap();
++                fs::write(&builder, format!("{builder_source}\nprintf '%s\\n' '# WHY: source changed during build' >> src/main.w\n")).unwrap();
++                let live_before = publish_build_source(&root, &edited, &mut state, &reopened);
++                let (result, stale_generation) = qualify(&mut state, live_before.root);
++                let error = result.unwrap_err();
++                assert!(error.contains("workspace changed"), "{error}");
++                assert!(!stale_generation.exists());
++                assert_eq!(fs::read(store.join("current-artifact-roster.json")).unwrap(), before);
++            }
 +
 +            // The already completed closure borrows the worker; no later
 +            // use may race closing its graph owner.
