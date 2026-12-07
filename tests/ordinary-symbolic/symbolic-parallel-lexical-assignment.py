@@ -76,7 +76,7 @@ with tempfile.TemporaryDirectory(prefix="dev3-projected-narrow-") as path:
         for name,text,code,stderr,later,files,other in cases:
             (root/"src/main.w").write_text(text)
             for scope in ((),("--main-flow-only",),("--declared-package",)):
-                for quota in ((),("--all-errors",)):
+                for quota in ((),("--max-errors","2"),("--all-errors",)):
                     run=subprocess.run([cli,"check",*scope,*quota],cwd=root,capture_output=True,timeout=20)
                     output=root/".wosy/outputs/check"
                     observed={p.name:p.read_bytes() for p in output.glob("*.json")}

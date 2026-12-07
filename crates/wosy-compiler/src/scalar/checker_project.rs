@@ -1860,6 +1860,30 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
             active |= symbolic.had_obligations;
             continue;
         }
+        #[cfg(feature = "internal-checker")]
+        if COLLECT && !Proof::ENABLED && !body.assignments.is_empty() && closed_conditional_scalar_unit(body) {
+            // A symbolic assignment can join states with identical values
+            // but distinct decisions. The unbounded command must use the
+            // same structural packets as bounded authored reporting.
+            let work = std::cell::Cell::new(0);
+            let effects = failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?;
+            let (end, _) = super::checker_flow::search_callable_history_frame(
+                body, IntegerRequirementEntry::Arbitrary, &work, None, false,
+                super::checker_flow::HistoryFrameEffects::ClosedConditionalScalar, None,
+                |failure, _steps| {
+                    if ENTRY_EVIDENCE {
+                        effects.capture_entry_evidence(body, function, &module.source, &failure);
+                    }
+                    effects.push_callable(body, &module.source, failure);
+                    Some(false)
+                },
+            ).ok_or(ProjectCheck::Unsupported)?;
+            let super::checker_flow::CallableHistoryCompletion::Exhausted(observed) = end else {
+                return Err(ProjectCheck::Unsupported);
+            };
+            active |= observed;
+            continue;
+        }
         if body.structure.checker_direct_targets.is_empty() {
             if COLLECT {
                 #[cfg(feature = "internal-checker")]
