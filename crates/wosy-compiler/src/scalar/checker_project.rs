@@ -12299,13 +12299,29 @@ impl SelectedSymbolicProof<'_, '_> {
                 calls.boundary.parameters.iter().all(|p| is_integer_type(&p.ty))) {
                 let proofs = std::iter::once(first).chain(rest);
                 let mut work = 0;
+                let mut applicable = false;
+                let mut verified_recipe = forwarded_output.is_some();
                 let exact = proofs.clone().map(|proof| {
                     let [result] = calls.boundary.results.as_slice() else { return None; };
                     super::checker_flow::charge_call_work(&mut work, 1)?;
                     let domains = proof.guard.integer_rectangle(calls, &mut work)?;
+                    let relation = proof.relation().ok()?;
+                    let bound = proof.bound.literal()?;
+                    if domains.iter().any(IntegerSet::is_empty) {
+                        // An empty clause contributes no fact. Do not skip independent
+                        // obligations in an arbitrary body simply because its clause is empty.
+                        if !verified_recipe {
+                            verified_recipe = super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(
+                                exact_body, &result.ty,
+                            );
+                        }
+                        return verified_recipe.then_some(None);
+                    }
                     let mut failure = super::checker_flow::ordinary_scalar_arithmetic::prove_rectangle(
-                        exact_body, &result.ty, &domains, proof.relation().ok()?, proof.bound.literal()?,
+                        exact_body, &result.ty, &domains, relation, bound,
                     )?;
+                    verified_recipe = true;
+                    applicable = true;
                     if let Some((failure, forwarded_output)) = failure.as_mut().zip(forwarded_output) {
                         // The exact argument tuple was forwarded unchanged.
                         // Render the witness in the original caller frame.
@@ -12322,7 +12338,7 @@ impl SelectedSymbolicProof<'_, '_> {
                             self.record(proof, function, source, effects.records.len(), failure, None)?;
                         }
                     }
-                    return Ok(Some(true));
+                    return Ok(Some(applicable));
                 }
             }
         }
