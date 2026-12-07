@@ -3569,7 +3569,7 @@ fn check_expression_type_in_module(
             for (argument, expected) in arguments.iter().zip(&arm.payload) {
                 let actual = expression_type_in_module_expected(argument, Some(expected), scope, visible_names, folded_names,
                     module, modules, diagnostics, unsafe_context, overloads, inference);
-                if !is_error_type(&actual) && actual != *expected {
+                if !is_error_type(&actual) && !scalar_type_equal(&actual, expected) {
                     diagnostics.push(module_diagnostic(module, "B0003", "enum constructor argument type does not match the variant payload", expression_span(argument)));
                 }
             }
@@ -8325,7 +8325,7 @@ fn check_expression_type(
             for (argument, expected) in arguments.iter().zip(&arm.payload) {
                 let actual = expression_type_expected(argument, expected, scope, visible_names, folded_names,
                     program, diagnostics, unsafe_context, overloads, inference);
-                if !is_error_type(&actual) && actual != *expected {
+                if !is_error_type(&actual) && !scalar_type_equal(&actual, expected) {
                     diagnostics.push(diagnostic(program, "B0003", "enum constructor argument type does not match the variant payload", expression_span(argument)));
                 }
             }
