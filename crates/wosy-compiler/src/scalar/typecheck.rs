@@ -7641,7 +7641,18 @@ impl<'tree> StaticUseAnalyzer<'tree> {
         match expression {
             ScalarExpression::Match { scrutinee, arms, .. } => {
                 self.expression(scrutinee);
-                for arm in arms { self.block(&arm.body); }
+                for arm in arms {
+                    let mut prior = Vec::with_capacity(arm.bindings.len());
+                    for (name, span) in &arm.bindings {
+                        prior.push((name.as_str(), self.visible.insert(name, *span)));
+                        self.declarations.push(*span);
+                    }
+                    self.block(&arm.body);
+                    for (name, previous) in prior.into_iter().rev() {
+                        if let Some(span) = previous { self.visible.insert(name, span); }
+                        else { self.visible.remove(name); }
+                    }
+                }
             }
             ScalarExpression::EnumConstructor { arguments, .. } => {
                 for argument in arguments { self.expression(argument); }
