@@ -2879,3 +2879,70 @@ if (prepare_value(4) != 19) { core.system_panic(); };
         }
     }
 }
+
+#[test]
+fn shared_read_order_is_proven_at_either_conditional_or_recursive_call() {
+    let wrapper = r#"%%start
+u8(*u8, *u8) read_then_release = fn(releaser, reader) {
+    u8 seen = *reader;
+    core.free(releaser);
+    seen
+};
+u8(*u8, *u8, u64) wrapped = fn(reader, releaser, remaining) {
+    if (remaining == 0) {
+        read_then_release(releaser, reader)
+    } else {
+        read_then_release(releaser, reader)
+    }
+};
+u8(u64) prepare_value = fn(count) {
+    u8[count] values;
+    values[0] = 7;
+    *u8 view = &values[0];
+    wrapped(view, view, count)
+};
+if (prepare_value(2) != 7) { core.system_panic(); };
+%%end"#;
+    let recursive = wrapper.replace(
+        "    } else {
+        read_then_release(releaser, reader)
+",
+        "    } else {
+        wrapped(reader, releaser, remaining - 1)
+",
+    );
+    let late = recursive.replace(
+        "        read_then_release(releaser, reader)
+",
+        "        u8 seen = read_then_release(releaser, reader);
+        seen + *reader - 7
+",
+    );
+    assert_ne!(recursive, wrapper);
+    assert_ne!(late, recursive);
+    for (layout, target) in [(ScalarTargetLayout::NATIVE64, "native64"), (ScalarTargetLayout::WASM32, "wasm32")] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+        let prepare = |program: &str| {
+            let parsed = parse_source(source.clone(), program.into(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{target}: {:?}", parsed.diagnostics);
+            let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+            prepare_scalar_project(vec![(declarations, vec![])], vec![source.clone()],
+                ScalarPreparationInputs { target_layout: layout }).unwrap()
+        };
+        for (name, program) in [("conditional", wrapper), ("recursive", recursive.as_str())] {
+            let prepared = prepare(program);
+            let checked = analyze_scalar_build(&prepared);
+            assert!(checked.diagnostics().is_empty(), "{target} {name}: {:?}", checked.diagnostics());
+            let single = wosy_compiler::emit_scalar_build_single_module_llvm(&checked).expect("single branch forwarded owner").to_text();
+            let project = emit_scalar_build_project_llvm(&checked).expect("project branch forwarded owner").to_text();
+            if let Some(out) = std::env::var_os("WOSY_CHECKED_BRANCHED_PEER_RELEASE_IR_DIR") {
+                for (route, ir) in [("standalone", single), ("project", project)] {
+                    std::fs::write(std::path::PathBuf::from(&out).join(format!("{name}-{target}-{route}.ll")), ir).unwrap();
+                }
+            }
+        }
+        let prepared = prepare(&late);
+        let checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().iter().any(|d| d.code == "B0003"), "{target}: {:?}", checked.diagnostics());
+    }
+}
