@@ -17201,19 +17201,27 @@ fn is_authored_unit_guard_call(body: &FunctionCallSites, site: OccurrenceOrdinal
 }
 
 /// The original direct site has already passed argument and target
-/// authentication. This admits only a typed bound result in that live trace.
+/// authentication. Admit only a typed scalar result in that live trace.
 #[cfg(feature = "internal-checker")]
 fn closed_local_startup_scalar_edge(
     parent: &FunctionCallSites, source: &SourceIdentity, plain_unit: bool,
     child: &FunctionCallSites, effect: ExactCallEffect<'_>,
 ) -> bool {
+    let pure_integer_parent = || closed_pure_integer_chain_frame(parent, source);
+    let pure_leaf = || child.structure.checker_directives.is_empty() && closed_startup_scalar_history(child);
+    if let ExactCallEffect::TailInteger { ty, .. } = effect {
+        // The exact cursor has already read the typed argument tuple and
+        // selected this original same-source return edge. An ordinary pure
+        // child may take a Bool atom alongside integer parameters.
+        return is_integer_type(ty) && pure_integer_parent() && pure_leaf();
+    }
     let ExactCallEffect::Scalar { binding, ty, .. } = effect else { return false; };
     let reached_unit = plain_unit && closed_actual_unit_with_scalar_history_frame(parent);
     if is_integer_type(ty) {
         binding.is_some()
             && ((reached_unit && closed_startup_scalar_history(child))
-                || ((reached_unit || closed_pure_integer_chain_frame(parent, source))
-                    && closed_pure_integer_chain_frame(child, source)))
+                || (pure_integer_parent() && pure_leaf())
+                || ((reached_unit || pure_integer_parent()) && closed_pure_integer_chain_frame(child, source)))
     } else {
         *ty == ScalarType::Bool && (reached_unit || closed_startup_bool_chain_frame(parent, source))
             && (if binding.is_some() { has_bound_startup_bool_return(parent, effect.occurrence()) }
