@@ -11665,3 +11665,36 @@ if (consumer(payload) != 11 || consumer(empty) != 0) { core.system_panic(); };
         }
     }
 }
+
+#[test]
+fn imported_fixed_array_widens_before_typed_indirect_dispatch() {
+    let source = |path: &str| SourceIdentity::new("project".into(), "package".into(), path.into(), "r1".into());
+    let root = source("src/main.w");
+    let child = source("src/child.w");
+    let declarations = |source: &SourceIdentity, text: &str| {
+        let parsed = parse_source(source.clone(), text.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
+    };
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let main = declarations(&root, r#"%%start
+inputs = namespace package "src/child.w";
+u8(u8[]) read = fn(items) { items[1] };
+u8(u8[]) apply = read;
+if (apply(inputs.source) != 22 || inputs.source[0] != 21) { core.system_panic(); };
+%%end"#);
+        let namespaces = main.namespaces().map(|namespace| ScalarNamespaceBinding {
+            binding: namespace.binding.clone(), target: child.clone(), span: namespace.span,
+        }).collect();
+        let child_source = declarations(&child, "%%start\nu8[2] source = [21,22];\n%%end");
+        let prepared = prepare_scalar_project(vec![(main, namespaces), (child_source, Vec::new())],
+            vec![root.clone(), child.clone()], ScalarPreparationInputs { target_layout })
+            .unwrap_or_else(|error| panic!("{target_layout:?}: {:?}", error.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+        let llvm = emit_scalar_build_project_llvm(&build)
+            .expect("imported fixed values widen after exact source resolution").to_text();
+        assert!(llvm.lines().any(|line| line.contains("call i8 %callable_code")
+            && line.contains("{ ptr, i64 }")), "{llvm}");
+    }
+}
