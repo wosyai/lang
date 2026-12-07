@@ -144,7 +144,7 @@ cases = (
     ("unreached-effect", conditional,
         (196, b"PRIOR", {}), (196, b"PRIORUNCHANGED-OLDRETURNED-SELECTED",
             {"state.json":b'{"type":{"kind":"i8"},"value":2}\n'})),
-    ("reached-unsupported-effect", invalid, (2,None,{}), (2,None,{})),
+    ("reached-authored-effect", invalid, (197,b"ARM-EFFECT",{}), (197,b"ARM-EFFECT",{})),
     ("tail-local-write", tail_forward,
         (188, b"REVISED", nested_files), (188, b"REVISEDAFTER-WRITE", nested_files)),
     ("sequential-local-continuations", sequential,

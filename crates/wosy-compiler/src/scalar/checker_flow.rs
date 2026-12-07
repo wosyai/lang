@@ -9439,7 +9439,17 @@ impl IntegerInputs {
 
 }
 
-struct UnitBranchFrame {
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Copy)]
+struct ExactValueAssignment {
+    group: BlockPosition,
+    arm: BlockOrdinal,
+    scope_depth: usize,
+}
+
+struct IntegerBranchFrame {
+    #[cfg(feature = "internal-checker")]
+    value_assignment: Option<ExactValueAssignment>,
     block: BlockOrdinal,
     next: usize,
     depth: usize,
@@ -10011,7 +10021,7 @@ struct IntegerBlockCursor {
     next: usize,
     depth: usize,
     path: IntegerInputs,
-    branches: Vec<UnitBranchFrame>,
+    branches: Vec<IntegerBranchFrame>,
     terminal: Vec<(BlockOrdinal, IntegerInputs, usize)>,
     #[cfg(feature = "internal-checker")]
     guard: Option<OrdinaryGuard>,
@@ -10145,6 +10155,18 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
             let Some(mut frame) = branches.pop() else {
                 return Some(IntegerControl::Continue(path));
             };
+            #[cfg(feature = "internal-checker")]
+            if let Some(write) = frame.value_assignment {
+                // A normal selected arm must have delivered its typed output.
+                // A reached Narrow may instead have removed the entire row.
+                if !path.is_unreachable() || roots.axes.len() < write.scope_depth { return None; }
+                path.drop_locals(write.scope_depth);
+                roots.truncate(write.scope_depth);
+                block = frame.block;
+                next = frame.next;
+                depth = frame.depth;
+                continue;
+            }
             if let Some((alternate_block, alternate_path)) = frame.alternate.take() {
                 if let Some(alternate_block) = alternate_block {
                     frame.first = Some(path);
@@ -10937,7 +10959,11 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     } else {
                         (then_block, yes, (!no.is_unreachable()).then_some((else_block, no)))
                     };
-                    branches.push(UnitBranchFrame { block, next, depth, axis, keep_arm_rows, alternate, first: None });
+                    branches.push(IntegerBranchFrame {
+                        #[cfg(feature = "internal-checker")]
+                        value_assignment: None,
+                        block, next, depth, axis, keep_arm_rows, alternate, first: None,
+                    });
                     block = arm;
                     next = 0;
                     depth = roots.axes.len();
@@ -10945,6 +10971,48 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 }
             }
             BlockItemKind::FinalOutput(slot) => {
+                #[cfg(feature = "internal-checker")]
+                if let Some(write) = branches.last().and_then(|frame| frame.value_assignment) {
+                    if !SUSPEND_CALL || block != write.arm || slot.output != 0 || region.final_outputs().nth(1).is_some()
+                        || structure.edges.get(&(OccurrenceParent::Block(block), OccurrenceEdge::FinalOutput {
+                            item: slot.item, output: 0,
+                        })) != Some(&OccurrenceNode::Expression(slot.expression))
+                    {
+                        return None;
+                    }
+                    let (binding, ty, _, _) = checked_scalar_assignment(calls, write.group)?;
+                    let (axis, actual_ty) = roots.lookup(binding)?;
+                    if axis < roots.parameters || axis >= write.scope_depth || ty != actual_ty
+                        || structure.checked_types.expressions.get(&slot.expression) != Some(ty)
+                    {
+                        return None;
+                    }
+                    let [row] = path.0.as_slice() else { return None; };
+                    if row.affine.is_some() || row.entry.is_some() { return None; }
+                    if matches!(calls.conditionals.get(&slot.expression), Some(ConditionalRegion::Value { .. })) {
+                        let (arm, condition, chosen) = exact_conditional_value_arm(calls, roots, row, slot.expression)?;
+                        trace_exact_value_arm(calls, roots, condition, chosen)?;
+                        branches.last_mut()?.value_assignment.as_mut()?.arm = arm;
+                        block = arm;
+                        next = 0;
+                        depth = roots.axes.len();
+                        continue;
+                    }
+                    let value = exact_returning_local_write_value(calls, roots, row, slot.expression, ty)?;
+                    let frame = branches.pop()?;
+                    if roots.axes.len() < write.scope_depth { return None; }
+                    path.drop_locals(write.scope_depth);
+                    roots.truncate(write.scope_depth);
+                    let [row] = path.0.as_mut_slice() else { return None; };
+                    row.get(axis)?.singleton_value()?;
+                    charge_call_work(roots.ordinary_local_work.get_or_insert(0),
+                        4usize.saturating_add(row.equal_axes().len().saturating_mul(3)))?;
+                    row.overwrite(axis, value, false);
+                    block = frame.block;
+                    next = frame.next;
+                    depth = frame.depth;
+                    continue;
+                }
                 #[cfg(feature = "internal-checker")]
                 if Authored::OBSERVE_RESULT_PAIR {
                     authored_return.observe_result_pair(calls, block, slot, roots, &path)?;
@@ -11502,6 +11570,34 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 }
                 #[cfg(feature = "internal-checker")]
                 if roots.exact_returning_local_writes {
+                    // Re-enter the original typed branch cursor when the RHS
+                    // is a value region. Its authored effects precede storing
+                    // the resulting value in the caller's lexical cell.
+                    if let Some((binding, ty, rhs, place)) = checked_scalar_assignment(calls, group) {
+                        if SUSPEND_CALL && matches!(calls.conditionals.get(&rhs), Some(ConditionalRegion::Value { .. })) {
+                            let (axis, actual) = roots.lookup(binding)?;
+                            if axis < roots.parameters || ty != actual
+                                || structure.checked_types.expressions.get(&rhs) != Some(ty)
+                                || structure.checker_contextual_occurrences.contains(&place)
+                                || structure.checker_contextual_occurrences.contains(&rhs)
+                            {
+                                return None;
+                            }
+                            let [row] = path.0.as_slice() else { return None; };
+                            if row.affine.is_some() || row.entry.is_some() { return None; }
+                            let (arm, condition, chosen) = exact_conditional_value_arm(calls, roots, row, rhs)?;
+                            trace_exact_value_arm(calls, roots, condition, chosen)?;
+                            let scope_depth = roots.axes.len();
+                            branches.push(IntegerBranchFrame {
+                                block, next, depth, axis: None, keep_arm_rows: false, alternate: None, first: None,
+                                value_assignment: Some(ExactValueAssignment { group, arm, scope_depth }),
+                            });
+                            block = arm;
+                            next = 0;
+                            depth = scope_depth;
+                            continue;
+                        }
+                    }
                     path = exact_returning_local_write(calls, roots, group, path)?;
                     continue;
                 }
@@ -15102,40 +15198,60 @@ fn exact_returning_local_write(
 }
 
 #[cfg(feature = "internal-checker")]
+fn exact_conditional_value_arm(
+    calls: &FunctionCallSites, roots: &mut IntegerRoots<'_>, row: &IntegerRow, rhs: OccurrenceOrdinal,
+) -> Option<(BlockOrdinal, OccurrenceOrdinal, bool)> {
+    use super::reference::CheckerOrdinaryBoolean;
+    let structure = &calls.structure;
+    let ConditionalRegion::Value { condition, then_block, else_block, resume, .. } = calls.conditionals.get(&rhs)?
+        else { return None; };
+    charge_call_work(roots.ordinary_local_work.get_or_insert(0), 8)?;
+    if *resume != rhs || structure.checked_types.expressions.get(condition)? != &ScalarType::Bool
+        || structure.checker_contextual_occurrences.contains(condition)
+    {
+        return None;
+    }
+    let choose = match structure.checker_branches.get(condition) {
+        Some(CheckerPredicate::Boolean(value)) => *value,
+        Some(CheckerPredicate::Integer(predicate)) => {
+            plain_conditional_integer_operands(structure, *condition)?;
+            let (axis, axis_ty) = roots.lookup(&predicate.binding)?;
+            if axis_ty != &predicate.ty { return None; }
+            let value = row.get(axis)?.singleton_value()?;
+            IntegerRelation::from_operator(&predicate.operator)?.accepts(value.cmp(&predicate.bound))
+        }
+        None => {
+            let CheckerOrdinaryBoolean::Binding(binding) = structure.checker_ordinary_booleans.get(condition)?
+                else { return None; };
+            let (axis, axis_ty) = roots.lookup(binding)?;
+            if *axis_ty != ScalarType::Bool { return None; }
+            bool_result_lane(row.get(axis)?.singleton_value()?)? == 1
+        }
+        _ => return None,
+    };
+    Some((if choose { *then_block } else { *else_block }, *condition, choose))
+}
+
+#[cfg(feature = "internal-checker")]
+fn trace_exact_value_arm(
+    calls: &FunctionCallSites, roots: &IntegerRoots<'_>, condition: OccurrenceOrdinal, chosen: bool,
+) -> Option<()> {
+    if let Some((source, trace)) = &roots.startup_trace {
+        let at = calls.occurrences.get(condition.0)?.span;
+        trace.try_borrow_mut().ok()?.branch(wosy_syntax::SourceSpan::new((*source).clone(), at), chosen)?;
+    }
+    Some(())
+}
+
+#[cfg(feature = "internal-checker")]
 fn exact_returning_local_write_value(
     calls: &FunctionCallSites, roots: &mut IntegerRoots<'_>, row: &IntegerRow,
     rhs: OccurrenceOrdinal, ty: &ScalarType,
 ) -> Option<Rc<IntegerSet>> {
-    use super::reference::CheckerOrdinaryBoolean;
     let structure = &calls.structure;
-    let selected = if let Some(ConditionalRegion::Value { condition, then_block, else_block, resume, .. }) =
-        calls.conditionals.get(&rhs)
-    {
-        charge_call_work(roots.ordinary_local_work.get_or_insert(0), 8)?;
-        if *resume != rhs || structure.checked_types.expressions.get(condition)? != &ScalarType::Bool
-            || structure.checker_contextual_occurrences.contains(condition)
-        {
-            return None;
-        }
-        let choose = match structure.checker_branches.get(condition) {
-            Some(CheckerPredicate::Boolean(value)) => *value,
-            Some(CheckerPredicate::Integer(predicate)) => {
-                plain_conditional_integer_operands(structure, *condition)?;
-                let (axis, axis_ty) = roots.lookup(&predicate.binding)?;
-                if axis_ty != &predicate.ty { return None; }
-                let value = row.get(axis)?.singleton_value()?;
-                IntegerRelation::from_operator(&predicate.operator)?.accepts(value.cmp(&predicate.bound))
-            }
-            None => {
-                let CheckerOrdinaryBoolean::Binding(binding) = structure.checker_ordinary_booleans.get(condition)?
-                    else { return None; };
-                let (axis, axis_ty) = roots.lookup(binding)?;
-                if *axis_ty != ScalarType::Bool { return None; }
-                bool_result_lane(row.get(axis)?.singleton_value()?)? == 1
-            }
-            _ => return None,
-        };
-        checked_conditional_scalar_leaf(structure, if choose { *then_block } else { *else_block })?
+    let selected = if matches!(calls.conditionals.get(&rhs), Some(ConditionalRegion::Value { .. })) {
+        let (arm, _, _) = exact_conditional_value_arm(calls, roots, row, rhs)?;
+        checked_conditional_scalar_leaf(structure, arm)?
     } else {
         rhs
     };
