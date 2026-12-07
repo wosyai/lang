@@ -11528,13 +11528,15 @@ fn closed_aggregates<'a>(
         let facts = body.facts.ok_or_else(|| format!("missing owning formal facts {callee:?}"))?;
         let lane_count = owned_slots[&callee];
         let multiple = lane_count > 1;
+        let guarded_nominal = users.iter().any(|&(caller, point, ordinal, _, _)|
+            guarded_inputs.contains_key(&(caller, point, ordinal, slot)));
         if !facts.multi_formal_forward.is_empty()
             && (facts.multi_formal_forward.len() != lane_count || lane_count != facts.formals.len()
                 || !forward_edges.get(&(callee, slot)).is_some_and(|&(target, _)| owned_slots.get(&target) == Some(&lane_count)))
         {
             return Err(format!("aggregate direct forwarding requires all of its exact owning lanes in {:?} at slot {slot}", body.source));
         }
-        if multiple && (mixed || (facts.multi_formal_forward.is_empty() && forward_edges.contains_key(&(callee, slot)))
+        if multiple && ((mixed && !guarded_nominal) || (facts.multi_formal_forward.is_empty() && forward_edges.contains_key(&(callee, slot)))
             || conditional_forward_edges.contains_key(&(callee, slot))
             || !ordinary_formal_outputs(&body.sites.boundary.root_outputs)
             || !facts.raw_uses.is_empty())
@@ -11692,14 +11694,9 @@ fn closed_aggregates<'a>(
             terminal_formals.push((callee, slot));
             Some(endpoint)
         };
-        let guarded_nominal = users.iter().any(|&(caller, point, ordinal, _, _)|
-            guarded_inputs.contains_key(&(caller, point, ordinal, slot)));
         if guarded_nominal {
             if release.is_none() {
                 return Err(format!("guarded nominal input has no terminal release proof in {:?}", body.source));
-            }
-            if multiple {
-                return Err(format!("guarded nominal input overlaps another owning formal in {:?}", body.source));
             }
             if initializer_users.contains_key(&(callee, slot)) {
                 return Err(format!("guarded nominal input has an unauthenticated initializer use in {:?}", body.source));
@@ -11748,7 +11745,7 @@ fn closed_aggregates<'a>(
                 continue;
             }
             let action = if let Some(guarded) = guarded {
-                if multiple || moved != ArgumentProvenance::WholeMove(guarded.moved) {
+                if moved != ArgumentProvenance::WholeMove(guarded.moved) {
                     return Err(format!("guarded owned argument has no exact scalar-result ownership lane in {:?}", bodies[&caller].source));
                 }
                 ClosedInput::GuardedTransfer { argument: guarded.argument.0, owner: guarded.source.declaration_span }
@@ -11846,7 +11843,7 @@ fn closed_aggregates<'a>(
                 _ => return Err(format!("aggregate owning input has unproved emitted incoming use in {:?} at call {ordinal} slot {slot}", bodies[&caller].source)),
             }};
             if multiple && !match action {
-                ClosedInput::Transfer(_) => true,
+                ClosedInput::Transfer(_) | ClosedInput::GuardedTransfer { .. } | ClosedInput::GuardedPlain => true,
                 ClosedInput::ForwardFormal(formal) => bodies[&caller].facts.is_some_and(|facts|
                     facts.multi_formal_forward.get(&(consumer, ordinal, slot)) == Some(&formal)
                     && facts.multi_formal_forward.len() == lane_count),
@@ -11885,9 +11882,12 @@ fn closed_aggregates<'a>(
         // complete permutation of its caller's original owning formals.
         let slots = actions.expect("exact owning input slots").as_slice();
         let mut authorities = BTreeSet::new();
+        let mut guarded_authorities = BTreeSet::new();
         let forwards = matches!(slots[0].1, ClosedInput::ForwardFormal(_));
         if !slots.iter().all(|(_, action)| match *action {
             ClosedInput::Transfer(receipt) if !forwards => authorities.insert(receipt),
+            ClosedInput::GuardedTransfer { owner, .. } if !forwards => guarded_authorities.insert((owner.start, owner.end)),
+            ClosedInput::GuardedPlain if !forwards => true,
             ClosedInput::ForwardFormal(formal) if forwards => authorities.insert(formal),
             _ => false,
         }) {

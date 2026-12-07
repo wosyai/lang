@@ -1014,6 +1014,35 @@ inspect(true);
                                 missing_argument_presence, reject=True,
                                 diagnostic="fallible allocation is not known to be available")
                    for target in ("host", "wasi"))
+    pair_function = """
+u8(Cell, Cell) consume_pair = fn(a, b) {
+    a.value + b.value
+};
+"""
+    pair_inputs = """
+Cell first =? { .value = 7; };
+if (&first == null) { 0 } else {
+    Cell second =? { .value = 9; };
+    if (&second == null) { 0 } else {
+        REPLACE
+    }
+}
+"""
+    distinct_pair = pair_inputs.replace("REPLACE", "consume_pair(first, second)")
+    mixed_pair = pair_inputs.replace("REPLACE", """
+        Cell plain = { .value = 3; };
+        if (flag) { consume_pair(first, plain) } else { consume_pair(plain, second) }
+    """)
+    pair_program = "\n".join(("%%start", TYPES, pair_function,
+        f"u8() different = fn() {{ {distinct_pair} }};",
+        f"u8(bool) mixed = fn(flag) {{ {mixed_pair} }};",
+        "if (different() != 16 || mixed(true) != 10 || mixed(false) != 12) { core.system_panic(); };",
+        "%%end"))
+    for target in ("host", "wasi"):
+        results.append(check_source(cli, target,
+            "two guarded nominal parameters and their exact inline alternatives", pair_program))
+        results.append(check(cli, target, "two owned arguments must not move the same guarded binding",
+            pair_inputs.replace("REPLACE", "consume_pair(first, first)"), None, pair_function))
     imported_owner_main = """%%start
 model = namespace checked_access_release "src/model.w";
 u8() inspect = fn() {
