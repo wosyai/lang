@@ -4017,16 +4017,11 @@ impl<'a> BlockEmission<'a> {
         if expression_count == 1 && matches!(block.final_expressions().next(), Some((ScalarExpression::Call { .. }, _))) {
             return Ok(None);
         }
-        let (outputs, site) = match self {
-            Self::TailArm(outputs) if outputs.outputs.len() > 1 => (outputs, "conditional arm"),
-            Self::Return(outputs) if expression_count > 1 && outputs.outputs.len() > 1 => {
-                (outputs, "callable return")
-            }
+        let outputs = match self {
+            Self::TailArm(outputs) if outputs.outputs.len() > 1 => outputs,
+            Self::Return(outputs) if expression_count > 1 && outputs.outputs.len() > 1 => outputs,
             _ => return Ok(None),
         };
-        if expression_count != outputs.outputs.len() {
-            return Err(format!("{site} has the wrong number of LLVM outputs"));
-        }
         Ok(Some(outputs))
     }
 }
@@ -4604,29 +4599,51 @@ fn emit_ordered_final_outputs<'ctx, 'module>(
     outputs: &crate::ScalarOutputSequence,
     project: Option<(&ScalarModule, &[&ScalarModule])>,
 ) -> Result<EmitValue<'ctx>, String> {
-    let values = block
-        .final_expressions()
-        .zip(&outputs.outputs)
-        .map(|((expression, _), output)| {
+    let path = match project {
+        Some((module, modules)) => expression::ExpressionPath::Project { module, modules },
+        None => expression::ExpressionPath::Single,
+    };
+    let mut values = Vec::with_capacity(outputs.outputs.len());
+    let mut sources = Vec::with_capacity(outputs.outputs.len());
+    for (expression, _) in block.final_expressions() {
+        let offset = values.len();
+        let branch = state.body_call_nodes.and_then(|nodes| nodes.checked_branch_outputs(expression))
+            .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.checked_branch_outputs(expression)))
+            .filter(|types| types.len() > 1 && matches!(expression,
+                ScalarExpression::If { .. } | ScalarExpression::Match { .. }));
+        let width = branch.map_or(1, |types| types.len());
+        let destinations = outputs.outputs.get(offset..offset + width)
+            .ok_or("ordered branch produces too many results")?;
+        if branch.is_some() {
+            let sequence = crate::ScalarOutputSequence { span: outputs.span, outputs: destinations.to_vec() };
+            let result = expression::emit_ordered_branch_outputs(context, state, expression, &sequence, path)?;
+            for (index, output) in destinations.iter().enumerate() {
+                let value = extract_output(state, &result, index)?;
+                values.push(stage_ordered_capture_return(context, state, expression, &output.ty, value)?);
+                sources.push(expression);
+            }
+        } else {
+            let output = &destinations[0];
             let value = match project {
                 Some((module, modules)) => emit_project_typed_expression(
                     context, state, expression, &output.ty, module, modules,
                 ),
                 None => emit_typed_expression(context, state, expression, &output.ty),
             }?;
-            stage_ordered_capture_return(context, state, expression, &output.ty, value)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    if !state
-        .branch_return_outputs
-        .contains_key(&(block.span.start, block.span.end))
-    {
-        for (position, (expression, _)) in block.final_expressions().enumerate() {
+            values.push(stage_ordered_capture_return(context, state, expression, &output.ty, value)?);
+            sources.push(expression);
+        }
+    }
+    if values.len() != outputs.outputs.len() {
+        return Err("ordered branch has the wrong number of LLVM outputs".into());
+    }
+    if !state.branch_return_outputs.contains_key(&(block.span.start, block.span.end)) {
+        for (position, expression) in sources.iter().enumerate() {
             record_forwarded_return_owner(context, state, expression, position)?;
         }
     }
     record_named_branch_return_owners(context, state, block)?;
-    for ((expression, _), output) in block.final_expressions().zip(&outputs.outputs) {
+    for (expression, output) in sources.into_iter().zip(&outputs.outputs) {
         if matches!(output.ty, ScalarType::RuntimeArray { .. }) {
             ownership::transfer_contextual_runtime_array_output(context, state, block, expression,
                 project.map(|(module, modules)| ProjectCallScope { module, modules }))?;

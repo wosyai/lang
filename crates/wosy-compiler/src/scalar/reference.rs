@@ -3971,8 +3971,23 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 .conditional_output_projections
                                 .get(&slot.expression)
                             {
-                                result = self
-                                    .projected_conditional(expression, scope, region, slot, row)?;
+                                if block.final_output_values.len() == 1 {
+                                    result = self.projected_conditional(expression, scope, region, slot, row)?;
+                                } else {
+                                    // This producer occupies only its own segment of the arm.
+                                    // Preserve the preceding receipts and continue evaluating
+                                    // the other final expressions in authored order.
+                                    let value = self.expression_with_projected_origins(
+                                        expression, scope, slot.expression, true,
+                                    )?;
+                                    let points = self.projected_expression_outputs.get(&slot.expression)
+                                        .ok_or_else(|| self.missing_context(slot.span,
+                                            ReferenceAnalysisErrorReason::MissingResolvedBinding))?;
+                                    result.output_points.extend(points.iter().copied());
+                                    if !matches!(value, ReferenceValue::Other) {
+                                        result.scalar = Some(value);
+                                    }
+                                }
                                 continue;
                             }
                             slot.expression
