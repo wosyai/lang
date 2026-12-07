@@ -556,7 +556,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                         identity = super::super::checker_flow::IntegerAffineTransform::unit(false, BigInt::from(0));
                         (&identity, VerifiedSymbolicResult::EntryAlias(0))
                     }
-                    MainFlowProofBound::EntryAffine { slot: 0, transform } =>
+                    MainFlowProofBound::EntryAffine { slot: 0, transform, .. } =>
                         (transform.as_ref(), VerifiedSymbolicResult::EntryAffine { slot: 0, transform: Rc::clone(transform) }),
                     _ => return Err(ProjectCheck::Unsupported),
                 };
@@ -662,7 +662,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                         let goal=match claim.bound {
                             MainFlowProofBound::Literal(v)=>PartitionedProofGoal::Literal(claim.relation()?,v),
                             MainFlowProofBound::Entry(slot)=>PartitionedProofGoal::EntryAffineComparison {slot,transform:&identity,relation:claim.relation()?},
-                            MainFlowProofBound::EntryAffine{slot,transform}=>PartitionedProofGoal::EntryAffineComparison {slot,transform,relation:claim.relation()?},
+                            MainFlowProofBound::EntryAffine{slot,transform, .. }=>PartitionedProofGoal::EntryAffineComparison {slot,transform,relation:claim.relation()?},
                             _=>return Err(ProjectCheck::Unsupported),
                         };
                         if let Some(failure)=plan.verify_bound_result(completed.body,&completed.formals,returned,&spans,
@@ -723,7 +723,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                     let goal=match claim.bound {
                         MainFlowProofBound::Literal(v)=>PartitionedProofGoal::Literal(claim.relation()?,v),
                         MainFlowProofBound::Entry(slot)=>PartitionedProofGoal::EntryAffineComparison {slot,transform:&identity,relation:claim.relation()?},
-                        MainFlowProofBound::EntryAffine{slot,transform}=>PartitionedProofGoal::EntryAffineComparison {slot,transform,relation:claim.relation()?},
+                        MainFlowProofBound::EntryAffine{slot,transform, .. }=>PartitionedProofGoal::EntryAffineComparison {slot,transform,relation:claim.relation()?},
                         _=>return Err(ProjectCheck::Unsupported),
                     };
                     if let Some(failure)=plan.verify_reached(&actual,&args,callee_body,&guard,goal,&mut self.qualified.work)
@@ -842,7 +842,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                 let goal=match case.bound {
                     MainFlowProofBound::Literal(v)=>PartitionedProofGoal::Literal(case.relation()?,v),
                     MainFlowProofBound::Entry(slot)=>PartitionedProofGoal::EntryAffineComparison {slot,transform:&identity_transform,relation:case.relation()?},
-                    MainFlowProofBound::EntryAffine{slot,transform}=>PartitionedProofGoal::EntryAffineComparison {slot,transform,relation:case.relation()?},
+                    MainFlowProofBound::EntryAffine{slot,transform, .. }=>PartitionedProofGoal::EntryAffineComparison {slot,transform,relation:case.relation()?},
                     _=>return Err(ProjectCheck::Unsupported),
                 };
                 let verdict=receipt.verify(body,&domains,goal,&mut self.qualified.work).ok_or(ProjectCheck::Unsupported)?;
@@ -994,7 +994,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                             PartitionedProofGoal::EntryEquality(slot),
                         MainFlowProofBound::Entry(slot) =>
                             PartitionedProofGoal::EntryAffineComparison { slot, transform: &identity_transform, relation: claim.relation()? },
-                        MainFlowProofBound::EntryAffine { slot, transform } =>
+                        MainFlowProofBound::EntryAffine { slot, transform, .. } =>
                             PartitionedProofGoal::EntryAffineComparison { slot, transform, relation: claim.relation()? },
                         _ => return Err(ProjectCheck::Unsupported),
                     };
@@ -1049,7 +1049,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
             let composable_goal = match case.bound {
                 MainFlowProofBound::Entry(slot) if case.relation == eq => Some(PartitionedProofGoal::EntryEquality(slot)),
                 MainFlowProofBound::Entry(slot) => Some(PartitionedProofGoal::EntryAffineComparison { slot, transform: &identity_transform, relation: case.relation()? }),
-                MainFlowProofBound::EntryAffine {slot,transform} =>
+                MainFlowProofBound::EntryAffine {slot,transform, .. } =>
                     Some(PartitionedProofGoal::EntryAffineComparison {slot,transform,relation: case.relation()?}),
                 MainFlowProofBound::Literal(bound) => Some(PartitionedProofGoal::Literal(case.relation()?,bound)),
                 _ => None,
@@ -1092,7 +1092,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
             }
             let checked = match case.bound {
                 MainFlowProofBound::Entry(slot) => Some((slot, &identity)),
-                MainFlowProofBound::EntryAffine { slot, transform } => Some((slot, transform.as_ref())),
+                MainFlowProofBound::EntryAffine { slot, transform, .. } => Some((slot, transform.as_ref())),
                 _ => None,
             };
             let (active, directives, returned, failure) = if let Some((entry, expected)) = checked {
