@@ -10958,7 +10958,7 @@ u8(Data) inspect = fn(sample) {
         for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
             let llvm = emitted.expect("the selected array must keep the actual backing owner").to_text();
             assert!(llvm.contains("phi { ptr, i64 }"), "{llvm}");
-            assert!(llvm.contains("selected_runtime_array_owner"), "{llvm}");
+            assert!(llvm.lines().any(|line| line.contains("runtime_array_owner") && line.contains("load") && line.contains("ptr %selected")), "{llvm}");
         }
     }
 }
