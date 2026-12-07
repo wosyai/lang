@@ -2588,6 +2588,24 @@ u8(u64) prepare_value = fn(count) {
 };
 if (prepare_value(2) != 7) { core.system_panic(); };
 %%end"#;
+    let forwarded = valid.replace(
+        "u8(u64) prepare_value",
+        r#"u8(*u8, *u8) forward_reversed = fn(reader, releaser) {
+    read_then_release(releaser, reader)
+};
+u8(*u8, *u8) forward_again = fn(releaser, reader) {
+    forward_reversed(reader, releaser)
+};
+u8(u64) prepare_value"#,
+    ).replace("    read_then_release(view, view)", "    forward_again(view, view)");
+    let forwarded_late = forwarded.replace(
+        "    forward_reversed(reader, releaser)
+",
+        "    u8 seen = forward_reversed(reader, releaser);
+    seen + *reader - 7
+",
+    );
+    assert_ne!(forwarded_late, forwarded);
     let branch = r#"%%start
 u8(*u8, *u8, bool) read_or_release = fn(releaser, reader, choose) {
     if (choose) {
@@ -2634,6 +2652,20 @@ if (prepare_value(2,true) != 19 || prepare_value(2,false) != 7) { core.system_pa
                 std::fs::write(std::path::PathBuf::from(&out).join(format!("{target}-{route}.ll")), ir).unwrap();
             }
         }
+        let forwarded = prepare(&forwarded);
+        let result = analyze_scalar_build(&forwarded);
+        assert!(result.diagnostics().is_empty(), "{target}: {:?}", result.diagnostics());
+        let single = emit_scalar_build_single_module_llvm(&result).expect("forwarded shared peer standalone").to_text();
+        let project = emit_scalar_build_project_llvm(&result).expect("forwarded shared peer project").to_text();
+        if let Some(out) = std::env::var_os("WOSY_CHECKED_PEER_FORWARDED_RELEASE_IR_DIR") {
+            for (route, ir) in [("standalone", single), ("project", project)] {
+                std::fs::write(std::path::PathBuf::from(&out).join(format!("{target}-{route}.ll")), ir).unwrap();
+            }
+        }
+        let forwarded_late = prepare(&forwarded_late);
+        let rejected = analyze_scalar_build(&forwarded_late);
+        assert!(rejected.diagnostics().iter().any(|d| d.code == "B0003"),
+            "{target}: {:?}", rejected.diagnostics());
         let disjoint = prepare(branch);
         let result = analyze_scalar_build(&disjoint);
         assert!(result.diagnostics().is_empty(), "{target}: {:?}", result.diagnostics());

@@ -307,6 +307,25 @@ fn peer_control_choices(
     Some(result)
 }
 
+fn is_shared_scalar(ty: &ScalarType) -> bool {
+    matches!(ty, ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner }
+        if aggregate::ordinary_value(inner))
+}
+
+fn is_root_formal(binding: &ReferenceBindingId, function: &ScalarFunction, span: ByteSpan) -> bool {
+    binding.kind == ReferenceBindingKind::Declared && binding.function_span == function.span
+        && binding.block_span == function.body.span && binding.declaration_span == span
+}
+
+fn formal_has_named_place(body: &FunctionCallSites, function: &ScalarFunction, slot: &ParameterSlot) -> bool {
+    match &body.named_place_roots {
+        NamedPlaceRootFacts::Raw => true,
+        NamedPlaceRootFacts::Prepared(roots) => roots.values().any(|identity|
+            matches!(identity, NamedPlaceRootIdentity::Lexical(binding)
+                if is_root_formal(binding, function, slot.span))),
+    }
+}
+
 // A closed cross-formal contract: a shared peer's ordinary read must be
 // before the exact release or on an authored edge exclusive with it. No
 // other call may hide a use, and no symbolic branch equivalence is assumed.
@@ -318,9 +337,6 @@ fn consumed_shared_peers(
     let mut sites = release_sites.iter();
     let Some((&release, &releasing)) = sites.next() else { return BTreeSet::new(); };
     if sites.next().is_some() { return BTreeSet::new(); }
-    let is_shared_scalar = |ty: &ScalarType| matches!(ty,
-        ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner }
-            if aggregate::ordinary_value(inner));
     if calls.call_occurrences.len() != 1 || !calls.assignments.is_empty()
         || !calls.structure.blocks.get(calls.structure.root.0).is_some_and(|root| root.span == function.body.span)
         || !calls.structure.blocks.iter().any(|block| block.items.iter().any(|item| matches!(item.kind,
@@ -344,10 +360,12 @@ fn consumed_shared_peers(
     }
     let release_choices = peer_control_choices(calls.structure.root, release, &parents);
     calls.boundary.parameters.iter().filter_map(|peer| {
-        if peer.ordinal == releasing || !is_shared_scalar(&peer.ty) { return None; }
+        if peer.ordinal == releasing || !is_shared_scalar(&peer.ty)
+            || formal_has_named_place(calls, function, peer)
+        { return None; }
         let ScalarType::CheckedReference { inner, .. } = &peer.ty else { return None; };
         let exact_uses = names.iter().filter(|(_, identity)| matches!(identity, PlainNameIdentity::Lexical(binding)
-            if binding.declaration_span == peer.span && binding.block_span == function.body.span)).all(|(read, _)| {
+            if is_root_formal(binding, function, peer.span))).all(|(read, _)| {
             let Some(Some((OccurrenceParent::Place(place), OccurrenceEdge::DereferencePointer))) =
                 parents.get(&OccurrenceParent::Expression(*read))
                 else { return false; };
@@ -365,6 +383,45 @@ fn consumed_shared_peers(
                 && (before_release || exclusive)
         });
         exact_uses.then_some((releasing, peer.ordinal))
+    }).collect()
+}
+
+// A closed forwarding body can preserve an already proven ordering contract
+// without equating unrelated roots or introducing another source of release.
+fn forwarded_shared_peers(
+    function: &ScalarFunction,
+    body: &FunctionCallSites,
+    call: &ReleasingCall,
+    occurrence: OccurrenceOrdinal,
+    callee_peers: &BTreeSet<(usize, usize)>,
+) -> BTreeSet<(usize, usize)> {
+    if body.call_occurrences.len() != 1 || !body.assignments.is_empty() {
+        return BTreeSet::new();
+    }
+    let PlainNameFacts::Prepared(names) = &body.plain_names else { return BTreeSet::new(); };
+    let argument = |slot| match body.structure.edges.get(&(
+        OccurrenceParent::Expression(occurrence), OccurrenceEdge::CallArgument(slot),
+    )) {
+        Some(OccurrenceNode::Expression(value)) => Some(*value),
+        _ => None,
+    };
+    let exact_parameter = |slot: usize, edge: OccurrenceOrdinal| {
+        let param = body.boundary.parameters.get(slot)?;
+        if !is_shared_scalar(&param.ty) || formal_has_named_place(body, function, param) { return None; }
+        let is_param = |name: &PlainNameIdentity| matches!(name, PlainNameIdentity::Lexical(binding)
+            if is_root_formal(binding, function, param.span));
+        if !names.get(&edge).is_some_and(is_param) { return None; }
+        names.iter().all(|(id, name)| *id == edge || !is_param(name)).then_some(slot)
+    };
+    callee_peers.iter().filter_map(|&(released, reader)| {
+        let mut released_slots = call.arguments.get(released)?.iter();
+        let mut reader_slots = call.arguments.get(reader)?.iter();
+        let released = exact_parameter(*released_slots.next()?, argument(released)?)?;
+        let reader = exact_parameter(*reader_slots.next()?, argument(reader)?)?;
+        if released == reader || released_slots.next().is_some() || reader_slots.next().is_some() {
+            return None;
+        }
+        Some((released, reader))
     }).collect()
 }
 
@@ -460,8 +517,27 @@ pub(super) fn prepare_project_retirement(
             }
         }
     }
-    let compatible_peers: Vec<_> = bodies.iter().zip(&rows).map(|((_, _, _, function, body, _), row)|
+    let mut compatible_peers: Vec<_> = bodies.iter().zip(&rows).map(|((_, _, _, function, body, _), row)|
         consumed_shared_peers(function, body, &row.formal_release_sites)).collect();
+    // Least fixed point: only a proven leaf can ground a forwarding contract.
+    let mut incoming = vec![Vec::new(); bodies.len()];
+    for (call, &occurrence) in calls.iter().zip(&occurrences) {
+        incoming[call.callee].push((call, occurrence));
+    }
+    let mut pending: std::collections::VecDeque<_> = compatible_peers.iter().enumerate()
+        .filter_map(|(body, pairs)| (!pairs.is_empty()).then_some(body)).collect();
+    while let Some(callee) = pending.pop_front() {
+        for &(call, occurrence) in &incoming[callee] {
+            let (_, _, _, function, body, _) = bodies[call.caller];
+            let pairs = forwarded_shared_peers(
+                function, body, call, occurrence, &compatible_peers[callee],
+            );
+            let caller_peers = &mut compatible_peers[call.caller];
+            let prior = caller_peers.len();
+            caller_peers.extend(pairs);
+            if caller_peers.len() != prior { pending.push_back(call.caller); }
+        }
+    }
     for (call, occurrence) in calls.iter().zip(occurrences) {
         let effects = &demand[call.callee];
         if !effects.is_empty() {
