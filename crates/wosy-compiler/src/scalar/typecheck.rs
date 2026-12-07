@@ -10149,6 +10149,8 @@ fn constant_unsigned_extent(expression: &ScalarExpression) -> Option<u64> {
                 BinaryOperator::BitAnd => Some(left & right),
                 BinaryOperator::BitOr => Some(left | right),
                 BinaryOperator::BitXor => Some(left ^ right),
+                BinaryOperator::ShiftLeft => left.checked_shl(u32::try_from(right).ok()?),
+                BinaryOperator::ShiftRight => left.checked_shr(u32::try_from(right).ok()?),
                 _ => None,
             }
         }

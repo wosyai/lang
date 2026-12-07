@@ -8044,6 +8044,8 @@ fn generated_arrays_use_one_typed_extent_and_indexed_callable_selection() {
         "%%start
 u64(u64) twice = fn(index) { index * 2 };
 u64[3] fixed = [twice; 1 + 2];
+u64[4] fixed_left_shift = [twice; 1 << 2];
+u64[3] fixed_right_shift = [twice; 24 >> 3];
 u64[] widened = [twice; 3];
 %%end",
         "%%start
@@ -8068,6 +8070,10 @@ u64[2] values = [identity; 3];
 u64() count = fn { 2 };
 u64(u64) identity = fn(index) { index };
 u64[2] values = [identity; count()];
+%%end"),
+        ("generated extent does not match the fixed array receiver", "%%start
+u64(u64) identity = fn(index) { index };
+u64[1] values = [identity; 1 << 64];
 %%end"),
         ("indexed value is not callable", "%%start
 u64[1] numbers = [1];
