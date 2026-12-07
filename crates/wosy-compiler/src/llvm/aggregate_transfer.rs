@@ -648,9 +648,16 @@ pub(super) fn emit_value_field_receiver<'ctx, 'module>(
     let ScalarExpression::Call { arguments, .. } = receiver else {
         return Err("field value receiver must be a call result".to_owned());
     };
-    let ordinal = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(receiver))
-        .ok_or_else(|| "call result has no proven caller-owned storage for field projection".to_owned())?;
-    let value = if let Some(value) = try_emit_witnessed_ordinary_call(context, state, receiver, arguments, project, ordinal)? {
+    let witnessed = if let Some(nodes) = state.body_call_nodes {
+        let ordinal = nodes.expression_ordinal(receiver)
+            .ok_or_else(|| "missing field projection receiver occurrence".to_owned())?;
+        try_emit_witnessed_ordinary_call(context, state, receiver, arguments, project, ordinal)?
+    } else {
+        let nodes = state.initializer_nodes.ok_or_else(|| "missing checked initializer call nodes".to_owned())?;
+        nodes.bound_call(receiver)?;
+        None
+    };
+    let value = if let Some(value) = witnessed {
         value
     } else {
         let resolved = state.prepared_call(receiver)?

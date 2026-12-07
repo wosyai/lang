@@ -2144,12 +2144,16 @@ fn emit_value_field<'ctx, 'module>(
     receiver: &ScalarExpression,
     project: Option<(&ScalarModule, &[&ScalarModule])>,
 ) -> Result<EmitValue<'ctx>, String> {
-    let nodes = state.body_call_nodes
-        .ok_or_else(|| "call result has no proven caller-owned storage for field projection".to_owned())?;
-    let field = nodes.checked_value_field(expression)
-        .ok_or_else(|| "missing checked value field identity".to_owned())?;
-    let ty = nodes.checked_expression_type(expression)
-        .ok_or_else(|| "missing checked value field type".to_owned())?;
+    let (field, ty) = if let Some(nodes) = state.body_call_nodes {
+        let field = nodes.checked_value_field(expression)
+            .ok_or_else(|| "missing checked value field identity".to_owned())?;
+        let ty = nodes.checked_expression_type(expression)
+            .ok_or_else(|| "missing checked value field type".to_owned())?;
+        (field, ty)
+    } else {
+        state.initializer_nodes.and_then(|nodes| nodes.checked_value_projection(expression))
+            .ok_or_else(|| "missing checked initializer field projection".to_owned())?
+    };
     let base = aggregate_transfer::emit_value_field_receiver(context, state, receiver, &field.structure, project)?;
     let pointer = resolved_field_pointer(context, state, base, field)?;
     load_place_value(context, state, pointer, ty)

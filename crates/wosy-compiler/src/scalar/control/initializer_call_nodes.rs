@@ -23,6 +23,7 @@ pub(crate) struct InitializerCallNodes<'a> {
     names: HashMap<*const ScalarExpression, &'a InitializationName>,
     generated_array_types: HashMap<*const ScalarExpression, &'a ScalarType>,
     float_types: HashMap<*const ScalarExpression, &'a ScalarType>,
+    value_projections: HashMap<*const ScalarExpression, (&'a ScalarStructFieldId, &'a ScalarType)>,
     branch_outputs: HashMap<*const ScalarExpression, &'a [ScalarType]>,
     integer_conversion_sources: HashMap<*const ScalarExpression, &'a ScalarType>,
     ordered_comparison_operands: HashMap<*const ScalarExpression, &'a ScalarType>,
@@ -64,6 +65,12 @@ impl<'a> InitializerCallNodes<'a> {
         self.branch_outputs.get(&std::ptr::from_ref(expression)).copied()
     }
 
+    pub(crate) fn checked_value_projection(
+        &self, expression: &ScalarExpression,
+    ) -> Option<(&'a ScalarStructFieldId, &'a ScalarType)> {
+        self.value_projections.get(&std::ptr::from_ref(expression)).copied()
+    }
+
     pub(crate) fn introduced_module_place(&self, place: &ScalarPlace) -> Option<&SourceIdentity> {
         self.module_introductions.contains(&std::ptr::from_ref(place)).then_some(self.source)
     }
@@ -86,6 +93,7 @@ impl<'a> InitializerCallNodes<'a> {
             call_signatures: HashMap::new(),
             names: HashMap::new(),
             float_types: HashMap::new(),
+            value_projections: HashMap::new(),
             generated_array_types: HashMap::new(),
             branch_outputs: HashMap::new(),
             integer_conversion_sources: HashMap::new(),
@@ -175,6 +183,11 @@ impl<'a> InitializerCallNodes<'a> {
                             nodes.ordered_comparison_operands.insert(std::ptr::from_ref(left.as_ref()), ty);
                         }
                     }
+                }
+            }
+            if let Some(field) = topology.structure.value_fields.get(&ordinal) {
+                if let Some(ty) = topology.structure.checked_types.expressions.get(&ordinal) {
+                    nodes.value_projections.insert(std::ptr::from_ref(expression), (field, ty));
                 }
             }
             if matches!(expression, ScalarExpression::GeneratedArray { .. }) {
