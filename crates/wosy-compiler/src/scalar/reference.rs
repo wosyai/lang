@@ -463,7 +463,7 @@ pub(super) struct ReferenceFlowBuilder<'a> {
     deferred_reborrow_roots: Vec<(ReferenceBindingId, super::control::DeferredReborrowRoot, CfgPointId, ReferenceOriginId)>,
     deferred_local_reborrow: bool,
     joined_local_reborrow: bool,
-    joined_root_reborrow: Option<CfgPointId>,
+    joined_root_reborrows: BTreeSet<CfgPointId>,
     joined_mutable_children: HashSet<ReferenceBindingId>,
     joined_reborrow_call_admission: Option<bool>,
     pub(super) source: SourceIdentity,
@@ -635,7 +635,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             deferred_reborrow_roots: Vec::new(),
             deferred_local_reborrow: local_reborrow && call_sites.call_occurrences.is_empty(),
             joined_local_reborrow: local_reborrow,
-            joined_root_reborrow: None,
+            joined_root_reborrows: BTreeSet::new(),
             joined_mutable_children: HashSet::new(),
             joined_reborrow_call_admission: None,
             source: source.clone(),
@@ -3743,10 +3743,16 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                     }
                                 }
                             }
-                            let joined_mode = if self.joined_root_reborrow.is_none() || self.joined_mutable_children.contains(&binding) {
-                                ScalarReferenceMutability::Mutable
-                            } else {
+                            let mutable_descendant = self.joined_mutable_children.contains(&binding);
+                            let shared_descendant = !self.joined_root_reborrows.is_empty()
+                                && matches!(self.binding_types.get(&binding), Some(ScalarType::CheckedReference {
+                                    mutability: ScalarReferenceMutability::Shared, ..
+                                }));
+                            let is_descendant = mutable_descendant || shared_descendant;
+                            let joined_mode = if shared_descendant {
                                 ScalarReferenceMutability::Shared
+                            } else {
+                                ScalarReferenceMutability::Mutable
                             };
                             let joined_source = self.binding_types.get(&binding).is_some_and(|ty| {
                                 let ScalarType::CheckedReference { mutability: parent_mode, inner } = ty else { return false };
@@ -3758,13 +3764,13 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 let row = |ty: &ScalarType| matches!(ty, ScalarType::Struct(_))
                                     && aggregate::ordinary_inline_projection_row(ty, &|id| self.structs.iter().find(|row| row.id == *id));
                                 let Some(field_type) = checked_types.places.get(&place_ordinal) else { return false; };
-                                if self.joined_root_reborrow.is_some() {
+                                if is_descendant {
                                     // Follow a resolved inline field from an authored
                                     // holder, with the same typed in-range requirement
                                     // below for a literal index into a fixed array.
                                     let child_is_typed = aggregate::ordinary_value(field_type)
                                         || (*mutability == ScalarReferenceMutability::Mutable && row(field_type));
-                                    if !self.joined_mutable_children.contains(&binding) || !row(inner)
+                                    if !mutable_descendant || !row(inner)
                                         || !child_is_typed
                                     { return false; }
                                 } else if !(aggregate::ordinary_value(field_type)
@@ -3798,8 +3804,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                         Some(ScalarType::CheckedReference { mutability: output_mode, inner })
                                             if output_mode == mutability && inner.as_ref() == field_type)
                             });
-                            if (*mutability == ScalarReferenceMutability::Shared || self.joined_root_reborrow.is_none()
-                                || self.joined_mutable_children.contains(&binding))
+                            if (*mutability == ScalarReferenceMutability::Shared || !is_descendant || mutable_descendant)
                                 && joined_source && self.joined_local_reborrow
                                 && matches!(binding.kind, ReferenceBindingKind::Declared)
                                 && *self.joined_reborrow_call_admission.get_or_insert_with(|| {
@@ -3814,10 +3819,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                     CfgPointKind::ReborrowThrough { mode: *mutability, place: proof_place.clone().into_owned(), pointer_point },
                                     span, scope, None,
                                 );
-                                if self.joined_root_reborrow.is_some() {
+                                if is_descendant {
                                     self.proof_points.joined_reborrow_descendants.push(point);
                                 } else {
-                                    self.joined_root_reborrow = Some(point);
+                                    self.joined_root_reborrows.insert(point);
                                 }
                                 self.aggregate_facts.receipt_loan_sinks.insert(point, vec![pointer_point]);
                                 return Ok(ReferenceValue::Uncomputed);
@@ -6400,7 +6405,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 self.proof_points.checked_shared_copy_installs.push(bind);
                             }
                             if receiver == 0
-                                && (self.joined_root_reborrow == Some(value)
+                                && (self.joined_root_reborrows.contains(&value)
                                     || self.proof_points.joined_reborrow_descendants.last() == Some(&value))
                                 && matches!(ty, ScalarType::CheckedReference {
                                     mutability: ScalarReferenceMutability::Mutable, inner,
@@ -6414,7 +6419,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             {
                                 self.joined_mutable_children.insert(binding.clone());
                             }
-                            if self.joined_root_reborrow.is_some() && receiver == 0
+                            if !self.joined_root_reborrows.is_empty() && receiver == 0
                                 && matches!(ty, ScalarType::CheckedReference {
                                     mutability: ScalarReferenceMutability::Shared, inner,
                                 } if aggregate::ordinary_value(inner))
@@ -8186,7 +8191,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         }
                     }
                     if capture.is_none()
-                        && (self.proof_points.pending_named_reborrow.is_some() || self.has_projected_child || self.joined_root_reborrow.is_some())
+                        && (self.proof_points.pending_named_reborrow.is_some() || self.has_projected_child || !self.joined_root_reborrows.is_empty())
                         && matches!(&self.cfg.points[pointer_point.0].kind,
                             CfgPointKind::Read { binding } if matches!(self.binding_types.get(binding),
                                 Some(ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Mutable, inner })
@@ -8194,7 +8199,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                         ScalarPlace::Dereference { pointer, .. } => matches!(pointer.as_ref(),
                                             ScalarExpression::Name { .. })
                                             && aggregate::ordinary_value(inner) && **inner == output_types[position],
-                                        place @ ScalarPlace::Index { .. } => self.joined_root_reborrow.is_some()
+                                        place @ ScalarPlace::Index { .. } => !self.joined_root_reborrows.is_empty()
                                             && self.exact_indexed_store_type(place, slot.destination, inner, &output_types[position]),
                                         place => self.has_projected_child && aggregate::ordinary_value(&output_types[position])
                                             && matches!(direct_checked_field_base(place),
@@ -12192,8 +12197,10 @@ fn joined_root_reborrow_binding<'a>(
             _ => (),
         }
     }
-    (observed_root && (!nested || nested_exit.is_some())
-        && descendants.keys().copied().eq(descendant_sites.iter().copied()))
+    // Each descendant in this shape has an exact holder in this family.
+    // A descendant of another family neither belongs here nor invalidates
+    // this shape. Replay still requires a proved family for every issuance.
+    (observed_root && (!nested || nested_exit.is_some()))
         .then_some(JoinedReborrowShape { parent: binding, holders, descendants, returned_aliases, nested_exit })
 }
 
@@ -13409,7 +13416,7 @@ fn transfer_reference_facts(
         });
     }
     let mut forward_cursor = 0;
-    let mut joined_family = None;
+    let mut joined_families = Vec::<JoinedLoanFamily<'_>>::new();
     let mut forward_single_observation = None;
     let ordinary_forward = strictly_forward && pending.is_none() && descriptor.is_none();
     let mut errors = Vec::new();
@@ -13642,11 +13649,11 @@ fn transfer_reference_facts(
                         parents_by_site.entry(loan.creation_span).or_default().push(parent);
                     }
                 }
-                joined_family = Some(JoinedLoanFamily { shape, first_issuance: id,
+                joined_families.push(JoinedLoanFamily { shape, first_issuance: id,
                     selected_parents: parents.clone(), parents_by_site });
             }
         }
-        let joined_call = joined_family.as_ref().and_then(|family| {
+        let joined_call = joined_families.iter().find_map(|family| {
             if !matches!(initial_point.kind, CfgPointKind::Call { output: 0, .. }) { return None; }
             let index = cfg.shared_scalar_read_calls.binary_search_by_key(&id, |&(call, _)| call).ok()?;
             let argument = cfg.shared_scalar_read_calls[index].1;
@@ -13656,7 +13663,7 @@ fn transfer_reference_facts(
                 mode: ScalarReferenceMutability::Shared, ..
             }).then_some((family, binding, argument))
         });
-        let joined_write = joined_family.as_ref().and_then(|family| {
+        let joined_write = joined_families.iter().find_map(|family| {
             if !matches!(initial_point.kind, CfgPointKind::Move { .. }) { return None; }
             let index = cfg.exclusive_scalar_write_moves.binary_search_by_key(&id, |&(moved, _, _)| moved).ok()?;
             let (_, argument, _) = cfg.exclusive_scalar_write_moves[index];
@@ -13666,7 +13673,7 @@ fn transfer_reference_facts(
                 mode: ScalarReferenceMutability::Mutable, ..
             })).then_some((family, binding, argument))
         });
-        let joined_return = joined_family.as_ref().and_then(|family| {
+        let joined_return = joined_families.iter().find_map(|family| {
             let &(holder, argument) = family.shape.returned_aliases.get(&id)?;
             Some((family, holder, argument))
         });
@@ -14390,7 +14397,7 @@ fn transfer_reference_facts(
                 };
                 let ReferenceOrigin::Fresh { loan: parent, .. } = cfg.facts.get(candidate.origin.0)?
                 else { return None };
-                let joined = joined_family.as_ref().and_then(|family| {
+                let joined = joined_families.iter().find_map(|family| {
                     let issuance = original_points.get(family.first_issuance.0)?;
                     let CfgPointKind::ReborrowThrough { mode, place, .. } = &issuance.kind else { return None };
                     if family.shape.parent != binding || !family.shape.descendants.is_empty()
@@ -15126,9 +15133,10 @@ fn transfer_reference_facts(
                         origins.first().filter(|id| origins.len() == 1 && parents.contains(id)).copied()
                     });
                     let admitted = admitted.or_else(|| {
-                        let family = joined_family.as_ref()?;
-                        let (_, holder) = family.shape.descendants.get(&id)?;
-                        family.live_authorized_origin(original_points, cfg.facts, &state, holder, *pointer_point)
+                        joined_families.iter().find_map(|family| {
+                            let (_, holder) = family.shape.descendants.get(&id)?;
+                            family.live_authorized_origin(original_points, cfg.facts, &state, holder, *pointer_point)
+                        })
                     });
                     let Some(parent_id) = admitted else {
                         let reason = ReferenceAnalysisErrorReason::MissingRequiredDereferenceOrigin;
@@ -22535,7 +22543,7 @@ fn build_function_reference_cfg(
     }
     let mut provisional_origin_index = (has_flow
         && (builder.proof_points.pending_named_reborrow.is_some()
-            || builder.joined_root_reborrow.is_some())).then_some(builder.origin_index);
+            || !builder.joined_root_reborrows.is_empty())).then_some(builder.origin_index);
     let mut aggregate = std::mem::take(&mut builder.aggregate_result);
     if let ScalarDescriptorCandidates::One(_, marker) = &builder.proof_points.backing_descriptor_install {
         aggregate.passive_descriptor_read = passive_descriptor_read(
@@ -22772,7 +22780,7 @@ fn build_function_reference_cfg(
                 }
             }
         }
-        if builder.joined_root_reborrow.is_some() {
+        if !builder.joined_root_reborrows.is_empty() {
             errors.extend(provisional.iter().cloned());
         } else {
             errors.extend(provisional.iter().filter(|error| matches!(error,
@@ -22791,7 +22799,7 @@ fn build_function_reference_cfg(
                 }
             )).cloned());
         }
-        if builder.joined_root_reborrow.is_none() && !provisional.is_empty() {
+        if builder.joined_root_reborrows.is_empty() && !provisional.is_empty() {
             // Guarded holders are subject to the ordinary loan rules. Retain
             // the exact conflicting projected loan rather than misdiagnosing
             // the authored null guard when its backing is already present.

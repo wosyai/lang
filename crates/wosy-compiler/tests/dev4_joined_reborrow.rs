@@ -23,6 +23,7 @@ enum Expected {
     LiveMutableProjectionConflict,
     LiveIndexedProjectionConflict,
     LiveSiblingIndexConflict,
+    LiveAcrossIndependentJoinedFamilies,
     LiveSelectedIndexConflict,
     LiveDescendantConflict,
     LiveFamilyConflict,
@@ -74,6 +75,16 @@ fn check_case(text: &str, expected: Expected, witness_dir: Option<&str>) {
                             && diagnostic.message == message
                             && diagnostic.labels.first().is_some_and(|label| label.span.range.start == start)
                     }), "{target}/{route}: {diagnostics:?}");
+                }
+                Expected::LiveAcrossIndependentJoinedFamilies => {
+                    let mutation = text.find("first_left = 17;").unwrap() as u32;
+                    let current = text.find("&(*first)").unwrap() as u32;
+                    let predecessor = text.find("&!first_left").unwrap() as u32;
+                    assert!(diagnostics.iter().any(|d| d.code == "B0003"
+                        && d.labels.first().is_some_and(|label| label.span.range.start == mutation)
+                        && d.labels.iter().skip(1).any(|label|
+                            matches!(label.span.range.start, start if start == current || start == predecessor))),
+                        "{target}/{route}: {diagnostics:?}");
                 }
                 Expected::LiveSiblingIndexConflict => {
                     let projection = "&!(*group).values[0]";
@@ -1396,4 +1407,34 @@ if (inspect(true) != 15916 || inspect(false) != 7283) { core.system_panic(); };
     let overlap = program.replace("&!(*group).values[1]", "&!(*group).values[0]");
     assert_ne!(overlap, program);
     check(&overlap, Expected::LiveSiblingIndexConflict);
+}
+
+#[test]
+fn joined_independent_families_keep_their_live_selected_owners() {
+    let program = r#"%%start
+i32(bool) inspect = fn(choose) {
+    i32 first_left = 7;
+    i32 first_right = 9;
+    i32 second_left = 11;
+    i32 second_right = 13;
+    *!i32 first = null;
+    *!i32 second = null;
+    if (choose) { first = &!first_left; } else { first = &!first_right; };
+    if (choose) { second = &!second_right; } else { second = &!second_left; };
+    *i32 child = &(*first);
+    *i32 distinct = &(*second);
+    i32 seen = *child + 10 * *distinct;
+    first_left = 17;
+    second_left = 19;
+    seen
+};
+if (inspect(true) != 137 || inspect(false) != 119) { core.system_panic(); };
+%%end"#;
+    check_case(program, Expected::Valid, Some("WOSY_JOINED_INDEPENDENT_IR_DIR"));
+    let overlap = program.replace("    i32 seen = *child + 10 * *distinct;
+    first_left = 17;",
+        "    first_left = 17;
+    i32 seen = *child + 10 * *distinct;");
+    assert_ne!(program, overlap);
+    check(&overlap, Expected::LiveAcrossIndependentJoinedFamilies);
 }
