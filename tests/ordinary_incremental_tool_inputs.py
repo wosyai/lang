@@ -206,7 +206,8 @@ def verify(root, layout, output):
     assert changed_digest != digest
     require_runner(root, "runner-v2", "beta")
     (root / "main.w").write_text(source)
-    _, restored_digest, _, _ = build(root, False)
+    # The earlier compiler partition returns; the current tool still runs.
+    _, restored_digest, _, _ = build(root, True)
     assert restored_digest == digest
     require_runner(root, "runner-v2", "beta")
 
@@ -270,7 +271,8 @@ def verify_layout_switch(root):
     assert build(root, True)[1] == wasm_digest
     path.write_text(saved)
     expect_stale(root)
-    _, restored_digest, _, _ = build(root, False)
+    # The layout transition was a miss. Returning to Native64 is a hit.
+    _, restored_digest, _, _ = build(root, True)
     assert restored_digest == native_digest and first.read_bytes() == native_bytes
     require_runner(root, "runner-v1", "alpha")
     assert len(read_ledger(root, "build-ledger")) == 5
