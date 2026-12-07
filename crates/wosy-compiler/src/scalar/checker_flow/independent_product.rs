@@ -642,3 +642,6 @@ fn select_literal(
     let kept=domain.keep_relation(relation,&cut);
     if kept.is_empty() {Some(vec![])} else {*domain=Rc::new(kept);Some(vec![cells])}
 }
+
+#[cfg(test)]
+mod difference;
