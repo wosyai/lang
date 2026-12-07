@@ -37,10 +37,9 @@ def case(folder, profile, proof):
     first, graph=run(root,db,profile)
     assert len(graph['nodes'])==(1 if proof else 3)
     second, _=run(root,db,profile)
-    # The pinned provider only serializes a proof-free startup. Named proofs
-    # must still yield the canonical verdict; do not claim an unproduced hit.
+    # Only the provider can attest that it consumed the stored continuation.
     hits=(first['offered'],first['consumed'],second['offered'],second['consumed'])
-    assert hits==((False,False,False,False) if proof else (False,False,True,True)),(first,second)
+    assert hits==(False,False,True,True),(first,second)
     assert first['report']==second['report']==[],first
     if proof: leaf.write_text(src.replace('out ==','out !='))
     else: leaf.write_text(leaf_text("false",True))
@@ -57,12 +56,14 @@ def case(folder, profile, proof):
         assert oracle==(19,b'changed',b''),oracle
         effects=[d['Effects']['deferred'] for d in report if 'Effects' in d]
         assert len(effects)==1 and bytes(effects[0]['stdout'])==oracle[1] and bytes(effects[0]['stderr'])==oracle[2],effects
+    refuted_again,_=run(root,db,profile)
+    assert refuted_again == dict(changed, offered=True, consumed=True), refuted_again
     # Reverting the leaf must not resurrect an old stored checkpoint. A
     # target/profile owns its current state only, not an archive of builds.
     leaf.write_bytes(original)
     reverted,_=run(root,db,profile)
     assert reverted==first,(reverted,first)
-    print(profile, 'named proof: canonical valid/refuted parity, no continuation' if proof else 'main->middle->leaf: stored, resumed, invalidated, cold parity')
+    print(profile, 'named proof: stored, resumed, invalidated, cold parity' if proof else 'main->middle->leaf: stored, resumed, invalidated, cold parity')
 for profile in ('dev','wasm'):
     for proof in (False,True):
         with tempfile.TemporaryDirectory(prefix="wosy-canonical-cut-") as work:

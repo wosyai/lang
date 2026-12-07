@@ -1,5 +1,6 @@
 """Public staged release acceptance (custody and output; see internal reuse test)."""
 import fcntl
+import json
 import os
 import subprocess
 from itertools import product
@@ -149,6 +150,62 @@ proof unchanged for same(entry) -> (out) ensures (out == core.old(entry)) {}
                 assert result == oracle, (profile, "refuted proof", result, oracle)
 
 
+
+def proof_reuse(binary, incumbent):
+    """Observe the canonical evaluator's receipt after durable owner commit."""
+    source = """%%start
+i16(i16) same = fn(v) { v };
+i16 result = same(7);
+proof unchanged for same(entry) -> (out) ensures (out == core.old(entry)) {}
+%%end
+"""
+    for profile, transitive in product(("dev", "wasm"), (False, True)):
+        with tempfile.TemporaryDirectory(prefix="wosy-installed-reuse-") as tmp:
+            tmp = Path(tmp)
+            warm, cold = tmp / "warm", tmp / "cold"
+            leaf = fixture(warm, "true", single=not transitive, transitive=transitive)
+            cold_leaf = fixture(cold, "true", single=not transitive, transitive=transitive)
+            if transitive:
+                # Import the producer without inventing a second startup call.
+                for folder in (warm, cold):
+                    (folder / "main.w").write_text(MAIN.replace("library.w", "middle.w"))
+                    (folder / "middle.w").write_text(MAIN)
+            leaf.write_text(source)
+            cold_leaf.write_text(source)
+            trace = tmp / "receipt.jsonl"
+
+            def run(project, expected):
+                command = [binary, "check", "app", "--profile", profile,
+                           "--main-flow-only", "--all-errors"]
+                result = subprocess.run(command, cwd=project, capture_output=True, timeout=30,
+                                        env=dict(os.environ, WOSY_TEST_RECEIPT_PATH=str(trace)))
+                lines = trace.read_text().splitlines()
+                assert len(lines) == 1, lines
+                trace.unlink()
+                pid, offered, consumed, produced = json.loads(lines[0])
+                assert (offered, consumed, produced) == expected, (profile, transitive, lines)
+                return pid, (result.returncode, result.stdout, result.stderr)
+
+            first_pid, first = run(warm, (False, False, True))
+            second_pid, second = run(warm, (True, True, True))
+            assert first_pid != second_pid
+            assert first == second == check(incumbent, cold, profile) == (0, b"", b"")
+            changed = source.replace("out ==", "out !=")
+            leaf.write_text(changed)
+            cold_leaf.write_text(changed)
+            oracle = check(incumbent, cold, profile)
+            assert oracle[0] == 1 and b"proof obligation failed" in oracle[2], (profile, transitive, oracle)
+            changed_pid, result = run(warm, (False, False, True))
+            resumed_pid, resumed = run(warm, (True, True, True))
+            _, independently_cold = run(cold, (False, False, True))
+            assert changed_pid != resumed_pid
+            assert result == resumed == independently_cold == oracle
+            leaf.write_text(source)
+            _, reverted = run(warm, (False, False, True))
+            assert reverted == first
+            print(f"{profile}: {'transitive leaf' if transitive else 'root'} named proof valid and refuted reused across PIDs; edit invalidated; cold diagnostics identical")
+
+
 def malformed_parity(binary,incumbent):
     binary,incumbent=map(lambda s:Path(s).absolute(),(binary,incumbent))
     with tempfile.TemporaryDirectory(prefix="wosy-installed-malformed-") as work:
@@ -220,5 +277,7 @@ if __name__ == "__main__":
     main(sys.argv[1], sys.argv[2])
     reject_modified_install(sys.argv[1])
     proof_parity(sys.argv[1], sys.argv[2])
+    if "--observe-reuse" in sys.argv[3:]:
+        proof_reuse(sys.argv[1], sys.argv[2])
     malformed_parity(sys.argv[1], sys.argv[2])
     standard_command_parity(sys.argv[1], sys.argv[2])

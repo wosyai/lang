@@ -12,7 +12,9 @@ parent=$(cd "$3" && pwd)
 stage=$(mktemp -d "$parent/wosy-canonical-release.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 mkdir -p "$stage"/{sources,bin,libexec}
-pin=$(git -C "$dev3" rev-parse '5caeb472^{commit}')
+pin=$(<"$scripts/dev3.pin")
+[[ "$pin" =~ ^[a-f0-9]{40}$ ]]
+[[ $(git -C "$dev3" rev-parse "$pin^{commit}") == "$pin" ]]
 git -C "$dev3" archive "$pin" | tar -x -C "$stage/sources"
 # Build commands and relinking execute within the caller's shared slot. The
 # standalone tests below never hold it. b3sum may be supplied via WOSY_B3SUM.
@@ -31,11 +33,13 @@ slot=(); [[ -z ${WOSY_BUILD_SLOT:-} ]] || slot=("$WOSY_BUILD_SLOT")
   git apply --check "$scripts/dev3-installed-v2.patch"
   git apply "$scripts/dev3-installed-v2.patch"
   test "$before" != "$(git hash-object crates/wosy-cli/src/installed_main_flow.rs)"
+  # Trace the real evaluator receipt only in this disposable acceptance CLI.
+  python3 "$scripts/stage_receipt_observer.py" "$stage/sources"
   digest=$("${WOSY_B3SUM:-b3sum}" "$stage/libexec/wosy-main-flow-owner")
   export WOSY_INSTALLED_MAIN_FLOW_OWNER_BLAKE3=${digest%% *}
   [[ "$WOSY_INSTALLED_MAIN_FLOW_OWNER_BLAKE3" =~ ^[a-f0-9]{64}$ ]]
   cargo build --offline --locked -p wosy-cli --bin wosy
   ln "$CARGO_TARGET_DIR/debug/wosy" "$stage/bin/wosy"
 ' bash "$stage" "$dev6" "$scripts"
-PYTHONDONTWRITEBYTECODE=1 python3 "$dev6/tests/installed_main_flow_check.py" "$stage/bin/wosy" "$stage/incumbent"
+PYTHONDONTWRITEBYTECODE=1 python3 "$dev6/tests/installed_main_flow_check.py" "$stage/bin/wosy" "$stage/incumbent" --observe-reuse
 printf 'Packaged MainFlow Check parity passed; Dev3 %s / Dev6 %s\n' "$pin" "$(git -C "$dev6" rev-parse HEAD)"
