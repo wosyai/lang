@@ -297,6 +297,21 @@ multi_pruned = f"""%%start
     }};
     audit(-3);
 %%end"""
+second_narrow = f"""%%start
+    i8(i8) forward = fn(input) {{ input }};
+    i8(i8) nonnegative = fn(input) {{
+        core.narrow(input >= 0, {report(195,"SECOND-NARROW",("later.json","input"))});
+        input
+    }};
+    unit(i8) audit = fn(input) {{
+        i8 first = 2;
+        i8 second = 4;
+        core.require(first == 2 && second == 4, {report(197,"BEFORE")});
+        first, second = forward(input), nonnegative(input);
+        core.require(first > 0, {report(196,"PRUNED-FIRST",("first.json","first"))});
+        core.require(second >= 0, {report(198,"SECOND")});
+    }};
+%%end"""
 cases = (
     ("reached-multi-call-first-empty-prevents-later", multi_pruned, 194, b"FIRST-PRUNE", b"",
         {"first.json": b'{"type":{"kind":"i8"},"value":-3}\n'}, {}),
@@ -325,6 +340,8 @@ cases = (
     ("reached-direct-call-pair-shares-the-original-input",
         two_direct_calls.replace("%%end", "audit(2);\n%%end"),
         196, b"AFFINE-CALL", b"", {"branch.json": b'{"type":{"kind":"i8"},"value":3}\n'}, {}),
+    ("second-call-prunes-earlier-correlated-sample", second_narrow,
+        196, b"PRUNED-FIRST", b"", {"first.json": b'{"type":{"kind":"i8"},"value":0}\n'}, {}),
     ("direct-affine-call-in-simultaneous-rhs", affine_bound_call.replace(
         "i8 forwarded = advance(input);\n        first, second = forwarded, input;",
         "first, second = advance(input), input;"),
