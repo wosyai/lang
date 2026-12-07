@@ -849,10 +849,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..5c6c29b
+index 0000000..c62737e
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,1040 @@
+@@ -0,0 +1,1053 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -1646,6 +1646,13 @@ index 0000000..5c6c29b
 +output = "native"
 +builder = "fixture"
 +run_runner = "fixture"
++[targets.app.artifacts.secondary]
++artifact = "Application"
++[targets.app.artifacts.secondary.profiles.release]
++backend = "llvm"
++output = "native"
++builder = "fixture"
++run_runner = "fixture"
 +[targets.app.profiles.release]
 +main_artifact = "main"
 +"#)).unwrap();
@@ -1718,14 +1725,20 @@ index 0000000..5c6c29b
 +        // app as owner of the same authored workspace and dependency lock.
 +        let declare_leaf = |mut source: crate::source_preparation::PreparedSources| {
 +            let mut top = wosy_protocol::Node::decode(source.delta.nodes.remove(&source.root).unwrap().as_slice()).unwrap();
-+            let config_id = wosy_protocol::source_preparation_parts(&top).unwrap().config;
++            let parts = wosy_protocol::source_preparation_parts(&top).unwrap();
++            let config_id = parts.config;
++            let exported_entry = parts.files.iter().find_map(|id| {
++                let file = wosy_protocol::FileEntry::from_node(
++                    *id, wosy_protocol::Node::decode(&source.delta.nodes[id]).unwrap(),
++                ).unwrap();
++                (file.metadata.source.package == "leaf").then(|| wosy_protocol::FileKey::from(&file.metadata.source))
++            }).expect("the declared package must be in the admitted authored graph");
 +            let mut configuration = wosy_protocol::Node::decode(
 +                source.delta.nodes.remove(&config_id).unwrap().as_slice(),
 +            ).unwrap();
 +            let mut config: wosy_protocol::SourceConfig = serde_json::from_slice(&configuration.data).unwrap();
 +            config.artifact_variants.get_mut("release").unwrap().get_mut("main").unwrap().entry =
-+                Some(wosy_protocol::FileKey { package: "leaf".into(),
-+                    path: wosy_project::PackageRelativePath::new("src/leaf.w".into()).unwrap() });
++                Some(exported_entry);
 +            configuration.data = serde_json::to_vec(&config).unwrap();
 +            top.children[0] = source.delta.add(configuration.kind, configuration.data, configuration.children);
 +            (source.delta.add(top.kind, top.data, top.children), source.delta)
