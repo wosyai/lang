@@ -1187,10 +1187,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..a9dcebe
+index 0000000..af50a29
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,557 @@
+@@ -0,0 +1,729 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -1686,6 +1686,80 @@ index 0000000..a9dcebe
 +        });
 +    }
 +
++    fn publish_build_source(
++        root: &Path, text: &str, state: &mut wosy_cli::source_state::SqliteSourceState,
++        store: &SourceStore,
++    ) -> wosy_protocol::BuildSourceSelection {
++        use wosy_cli::source_state::ReplaySource;
++        fs::write(root.join("src/main.w"), text).unwrap();
++        let staged = state.stage_local_proposal_with_authored_reader("app", store).unwrap();
++        let attempt = staged.pending.expect("a new authored edit must be staged");
++        let proposal = state.replay("app", ReplaySource::Pending).unwrap().unwrap();
++        let tokio = tokio::runtime::Handle::current();
++        // The fixture drives the same replay endpoint as the standalone
++        // transport; the socket pair itself does not test filesystem sockets.
++        tokio.block_on(async {
++            let (mut outgoing, mut server) = tokio::net::UnixStream::pair().unwrap();
++            #[derive(Serialize)]
++            struct Record<'a> { id: NodeId, bytes: &'a [u8] }
++            #[derive(Serialize)]
++            struct Replay<'a> { source: NodeId, records: Vec<Record<'a>> }
++            let records = proposal.source.delta.nodes.iter().map(|(id, bytes)| Record { id: *id, bytes }).collect();
++            let frame = wosy_protocol::encode_session_frame(&Replay { source: staged.root, records }).unwrap();
++            let owner = crate::retained_build_exchange::replay_complete_base(
++                root, "app", crate::retained_build_exchange::SelectedBuildOwner {
++                    source_root: staged.root, deadline_budget: std::time::Duration::from_secs(20), operation_sequence: 0,
++                }, store, &mut server,
++            );
++            let client = async {
++                assert!(wosy_protocol::write_encoded_session_frame(&mut outgoing, &frame, || true).await.unwrap());
++                let receipt = wosy_protocol::SessionFrameReader::default().read::<_, serde_json::Value>(&mut outgoing)
++                    .await.unwrap().unwrap();
++                assert_eq!(receipt["terminal"], "eligible");
++            };
++            let (result, ()) = tokio::join!(owner, client);
++            result.unwrap();
++        });
++        assert!(state.acknowledge("app", attempt).unwrap());
++        state.capture_acknowledged_source("app").unwrap().unwrap().selection().clone()
++    }
++
++    fn selected_builder_projection(
++        root: &Path, state: &mut wosy_cli::source_state::SqliteSourceState,
++        worker: &Arc<SourceStorageWorker>,
++    ) -> Result<wosy_cli::source_state::AcknowledgedOrdinaryLlvm<wosy_cli::source_state::AcknowledgedOrdinaryBuilderInputs>,
++        Box<dyn std::error::Error + Send + Sync>> {
++        let runtime = tokio::runtime::Handle::current();
++        let budget = std::time::Duration::from_secs(20);
++        runtime.block_on(async {
++            let mut completion = None;
++            let plan = super::retained_builder_client::select_builder_inputs(
++                state, "app", "dev", root.join(".wosy/artifacts/app/dev/main"), fs::File::open("/proc/self/exe")?,
++                usize::MAX, budget, |selection| {
++                    let s = (|| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
++                        let (client, mut server) = tokio::net::UnixStream::pair()?;
++                        let worker = worker.clone();
++                        let project = std::path::PathBuf::from(&selection.project);
++                        completion = Some(tokio::spawn(async move {
++                            crate::retained_build_exchange::select_ordinary_inputs(&project, "app", "dev",
++                                crate::retained_build_exchange::SelectedBuildOwner {
++                                    source_root: selection.root, deadline_budget: budget, operation_sequence: 1,
++                                }, wosy_daemon::BaseCstAdmissionLimits {
++                                    records: 100_000, record_bytes: 16 << 20, graph_edges: 100_000,
++                                    expanded_record_bytes: 16 << 20, cst_occurrences: 100_000,
++                                    cst_depth: 1024, authored_bytes: 1 << 20,
++                                }, &worker, &mut server).await
++                        }));
++                        Ok(client)
++                    })();
++                    std::future::ready(s)
++                }
++            ).await?;
++            if let Some(task) = completion { task.await??; }
++            Ok(plan)
++        })
++    }
++
 +    /// An already connected local channel tests the shared graph and real
 +    /// compiler, not whether deployment permits opening filesystem sockets.
 +    #[test]
@@ -1747,6 +1821,104 @@ index 0000000..a9dcebe
 +        drop(worker);
 +        runtime.block_on(Arc::try_unwrap(store).ok().unwrap().close()).unwrap();
 +    }
++    #[test]
++    fn same_retained_graph_builds_exact_llvm_for_edited_workspaces() {
++        use wosy_cli::{source_recovery::ClientSourceLimits, source_state::{SqliteSourceState, AcknowledgedOrdinaryLlvm}};
++        let temp = super::local_daemon_socket::TestScratch::new().unwrap();
++        let directory = temp.path().join("graph");
++        fs::create_dir(&directory).unwrap();
++        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
++        let _guard = runtime.enter();
++        let two = NonZeroUsize::new(2).unwrap();
++        let open = || Arc::new(runtime.block_on(async { SourceStore::open(&directory, 8 << 20).unwrap() }));
++        let new_worker = |store: &Arc<SourceStore>| Arc::new(SourceStorageWorker::new(store.clone(), runtime.handle().clone(), two, two, two).unwrap());
++        let valid = "%%start\n# WHY: original annotation\ni32() answer = fn { 12 };\n%%end\n";
++        for (label, output) in [("native", "native"), ("wasm", "wasm-wasip1")] {
++            let root = temp.path().join(label);
++            fs::create_dir_all(root.join("src")).unwrap();
++            let exports = if output == "wasm-wasip1" {
++                "[targets.app.artifacts.main.profiles.dev.exports]\nfixture_answer = \"answer\""
++            } else { "" };
++            fs::write(root.join("wosy.toml"), format!(r#"
++[package]
++name = "app"
++default_target = "app"
++source_root = "src"
++[comments]
++categories = ["WHY"]
++[builders.never]
++command = ["never"]
++toolchain_identity = "fixture-no-external-builder"
++args = []
++[runners.never]
++command = ["never"]
++args = []
++[targets.app]
++root = "src/main.w"
++default_profile = "dev"
++[targets.app.artifacts.main]
++artifact = "RuntimeStdio"
++[targets.app.artifacts.main.profiles.dev]
++backend = "llvm"
++output = "{output}"
++builder = "never"
++run_runner = "never"
++{exports}
++[targets.app.profiles.dev]
++main_artifact = "main"
++"#)).unwrap();
++            let mut state = SqliteSourceState::open(&root, ClientSourceLimits { nodes: 100_000, encoded_bytes: 16 << 20 }).unwrap();
++            let store = open();
++            let worker = new_worker(&store);
++            let selected = publish_build_source(&root, valid, &mut state, &store);
++            let read = |state: &mut SqliteSourceState, worker: &Arc<SourceStorageWorker>| {
++                match selected_builder_projection(&root, state, worker).unwrap() {
++                    AcknowledgedOrdinaryLlvm::Partition(plan) => {
++                        assert!(plan.verified_executable_partition().is_some());
++                        assert!(plan.partition().contains("define "));
++                        (plan.source().selection().root, plan.executable_partition_digest().unwrap(),
++                            plan.retained_partition_identity().unwrap(), plan.restored_partition().unwrap())
++                    }
++                    _ => panic!("selected Build returned no verified executable partition"),
++                }
++            };
++            let cold = read(&mut state, &worker);
++            assert_eq!(cold.0, selected.root);
++            assert!(!cold.3, "a cold graph must derive its partition");
++            assert_eq!(read(&mut state, &worker), (cold.0, cold.1, cold.2, true));
++            drop(worker);
++            runtime.block_on(Arc::try_unwrap(store).ok().unwrap().close()).unwrap();
++
++            let reopened = open();
++            let worker = new_worker(&reopened);
++            assert_eq!(read(&mut state, &worker), (cold.0, cold.1, cold.2, true));
++            let annotation = valid.replace("original annotation", "authored-only edit");
++            let comment_selection = publish_build_source(&root, &annotation, &mut state, &reopened);
++            assert_ne!(comment_selection.root, cold.0);
++            let before_shape = reopened.snapshot(cold.0).unwrap().unwrap();
++            let after_shape = reopened.snapshot(comment_selection.root).unwrap().unwrap();
++            assert_eq!(before_shape.ordinary_executable_llvm_inputs("dev").unwrap(),
++                after_shape.ordinary_executable_llvm_inputs("dev").unwrap(),
++                "editing a declared typed comment must preserve compiler inputs");
++            drop((before_shape, after_shape));
++            assert_eq!(read(&mut state, &worker), (comment_selection.root, cold.1, cold.2, true));
++            let edited = valid.replace("12", "13");
++            let changed = publish_build_source(&root, &edited, &mut state, &reopened);
++            let recomputed = read(&mut state, &worker);
++            assert_eq!(recomputed.0, changed.root);
++            assert_ne!(recomputed.0, cold.0);
++            assert!(!recomputed.3, "an executable input change cannot restore the old partition");
++            if output == "wasm-wasip1" {
++                assert_ne!(recomputed.1, cold.1);
++                assert_ne!(recomputed.2, cold.2);
++            }
++            assert!(!root.join(".wosy/incremental-daemon").exists());
++            assert!(!root.join(".wosy/artifacts/app/dev/main/incremental/artifact-manifest.json").exists());
++            drop(worker);
++            runtime.block_on(Arc::try_unwrap(reopened).ok().unwrap().close()).unwrap();
++        }
++    }
++
 +}
 diff --git a/crates/wosy-cli/src/local_build_daemon/owned_child.rs b/crates/wosy-cli/src/local_build_daemon/owned_child.rs
 index 9983f23..aa4d3bc 100644
@@ -1971,7 +2143,7 @@ index 0000000..6ea7244
 +    }
 +}
 diff --git a/crates/wosy-cli/src/main.rs b/crates/wosy-cli/src/main.rs
-index 9974f86..3a1f117 100644
+index 9974f86..5c6f514 100644
 --- a/crates/wosy-cli/src/main.rs
 +++ b/crates/wosy-cli/src/main.rs
 @@ -24,9 +24,11 @@ use wosy_compiler::{
@@ -2432,7 +2604,7 @@ index 9974f86..3a1f117 100644
  }
 
  fn source_observation_path(observation: &SourceObservation) -> std::path::PathBuf {
-@@ -528,6 +589,14 @@ mod configured_check;
+@@ -528,6 +589,16 @@ mod configured_check;
  mod main_flow_provider;
  #[cfg(feature = "internal-checker")]
  mod installed_main_flow;
@@ -2442,12 +2614,14 @@ index 9974f86..3a1f117 100644
 +mod canonical_check_queries;
 +#[cfg(all(test, target_os = "linux", feature = "installed-cache-fixture"))]
 +mod daemon_authored_exchange;
++#[cfg(all(test, target_os = "linux", feature = "installed-cache-fixture"))]
++mod retained_build_exchange;
 +#[cfg(all(feature = "internal-checker", target_os = "linux"))]
 +mod authored_cst_wire;
  #[cfg(feature = "internal-checker")]
  use configured_check::{InternalCheckEffect, InternalCheckStatus, OrderedCheckEffects};
 
-@@ -859,6 +928,29 @@ fn compile_project_with_persistence(
+@@ -859,6 +930,29 @@ fn compile_project_with_persistence(
      target_layout: ScalarTargetLayout,
      persist: Option<canonical_loader::PersistCst>,
      root_exports: Option<&BTreeMap<String, String>>,
@@ -2477,7 +2651,7 @@ index 9974f86..3a1f117 100644
  ) -> Result<(LlvmPartition, Vec<SourceObservation>), String> {
      let CanonicalProjectInputs {
          declarations,
-@@ -866,7 +958,11 @@ fn compile_project_with_persistence(
+@@ -866,7 +960,11 @@ fn compile_project_with_persistence(
          graph,
          texts,
          ..
@@ -2490,7 +2664,7 @@ index 9974f86..3a1f117 100644
          .map_err(|failure| failure.report("build"))?;
      #[cfg(test)]
      routing_observations::record(|counts| counts.preparations += 1);
-@@ -1186,11 +1282,21 @@ fn check_and_publish(
+@@ -1186,11 +1284,21 @@ fn check_and_publish(
      scope: ScalarCheckerScope, dependencies: bool, limit: Option<std::num::NonZeroUsize>,
      load: impl FnOnce(&std::path::Path) -> Result<Vec<configured_check::ConfiguredCheckReceipt>, configured_check::ConfiguredCheckLoadError>,
  ) -> Result<u8, String> {
@@ -2515,7 +2689,7 @@ index 9974f86..3a1f117 100644
              LoadError::Canonical(failure) | LoadError::Dormant(failure) => failure.report_check(limit),
              LoadError::Root => "check: invalid project root".to_owned(),
              LoadError::Manifest(error) => format!("check: invalid manifest: {error}"),
-@@ -1200,11 +1306,7 @@ fn check_and_publish(
+@@ -1200,11 +1308,7 @@ fn check_and_publish(
              LoadError::Dependency(error) => format!("check: {error}"),
              LoadError::PackageSourceRoot(error) => format!("check: {error}"),
              LoadError::DormantPath => "check: invalid declared source path".to_owned(),
@@ -2528,7 +2702,7 @@ index 9974f86..3a1f117 100644
  }
 
  #[cfg(all(test, feature = "internal-checker"))]
-@@ -1614,71 +1716,6 @@ fn entry_point_note(
+@@ -1614,71 +1718,6 @@ fn entry_point_note(
      Some(format!("{origin}: {}", entries.join(", ")))
  }
 
@@ -2600,7 +2774,7 @@ index 9974f86..3a1f117 100644
 
  fn invoke_direct_with_arguments(
      root: &std::path::Path,
-@@ -1796,6 +1833,11 @@ mod routing_observations {
+@@ -1796,6 +1835,11 @@ mod routing_observations {
  mod tests {
      use super::*;
 
@@ -2612,7 +2786,7 @@ index 9974f86..3a1f117 100644
      fn snapshot_test_path(name: &str) -> std::path::PathBuf {
          let current_thread = std::thread::current();
          let thread_name = current_thread.name().expect("named test thread");
-@@ -1889,6 +1931,33 @@ mod tests {
+@@ -1889,6 +1933,33 @@ mod tests {
          (project, configuration)
      }
 
@@ -3297,10 +3471,10 @@ index 0000000..aae9728
 +}
 diff --git a/crates/wosy-cli/src/retained_build_exchange.rs b/crates/wosy-cli/src/retained_build_exchange.rs
 new file mode 100644
-index 0000000..5ed0564
+index 0000000..2f9bb82
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_build_exchange.rs
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,159 @@
 +//! Drive the existing rooted Build protocols on the one daemon graph.
 +//! This transport never calls an external builder or publishes a client file.
 +use std::{path::Path, time::{Duration, Instant}};
@@ -3388,17 +3562,16 @@ index 0000000..5ed0564
 +    if profile.is_empty() { return Err("selected builder inputs have no profile".into()); }
 +    let selection = selected(root, target, activating.source_root)?;
 +    let deadline = Instant::now().checked_add(activating.deadline_budget).ok_or("builder input deadline overflow")?;
-+    let end = storage.serve_selected_executable_builder_input_session(
++    storage.serve_selected_executable_builder_input_session(
 +        &mut *stream, selection, profile.into(), limits,
 +        MAX_SESSION_FRAME_BYTES, deadline,
 +    ).await?;
-+    let terminal = match end {
-+        BuildSessionEnd::Disconnected => Terminal::Eligible,
-+        BuildSessionEnd::ReplayRequired => Terminal::ReplayRequired,
-+        BuildSessionEnd::Refused => Terminal::Ineligible,
-+        BuildSessionEnd::Expired | BuildSessionEnd::PeerClosed => return Ok(()),
-+    };
-+    write_terminal(deadline, stream, Completion { operation_sequence: activating.operation_sequence, terminal }).await
++    // The framed conversation already emits the matching Close or Replay
++    // acknowledgement; it requires EOF after that. The replay upload uses a
++    // separate terminal format, never an extra frame on this exchange.
++    stream.shutdown().await?;
++    Ok(())
++
 +}
 +
 +/// Service-side admission of one sparse source generation. The daemon
@@ -3463,7 +3636,7 @@ index 0000000..5ed0564
 +}
 diff --git a/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
-index 0000000..ec61635
+index 0000000..0235c85
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_builder_client.rs
 @@ -0,0 +1,224 @@
@@ -3490,7 +3663,7 @@ index 0000000..ec61635
 +    Stream: AsyncRead + AsyncWrite + Unpin + 'static,
 +{
 +    let expected_peer = AuthorizedOrdinaryBuilderPeer::from_open_executable(owner)?;
-+    client.live_executable_builder_inputs(target, profile, lifetime, max_authored_source_bytes,
++    client.live_retained_builder_ir(target, profile, lifetime, max_authored_source_bytes,
 +        MAX_SESSION_FRAME_BYTES, &expected_peer, output, activate).await
 +}
 +
@@ -3951,6 +4124,135 @@ index 08efbcc..e2e5843 100644
          let closure = reachable(current.root, &current.delta, None, limits)?;
          current.delta.nodes.retain(|id, _| closure.nodes.contains(id));
          Ok(Self { current, files, usage: closure.usage(), limits })
+diff --git a/crates/wosy-cli/src/source_state/diagnostic_report.rs b/crates/wosy-cli/src/source_state/diagnostic_report.rs
+index 07db628..861529d 100644
+--- a/crates/wosy-cli/src/source_state/diagnostic_report.rs
++++ b/crates/wosy-cli/src/source_state/diagnostic_report.rs
+@@ -20,7 +20,7 @@ use wosy_protocol::{
+     walk_cst, BuildDiagnosticResponse, BuildSessionRefusal, CstEvent, CstExpansionBudget,
+     BuildSessionReply, BuildSessionRequest, BuildSourceSelection, FileEntry, FileKey, NodeId, OrdinaryLlvmProjection,
+     MAX_SESSION_FRAME_BYTES, ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION, ORDINARY_LLVM_BUILDER_INPUT_VERSION,
+-    ORDINARY_LLVM_PROJECTION_VERSION,
++    ORDINARY_LLVM_PROJECTION_VERSION, RETAINED_EXECUTABLE_BUILDER_IR_VERSION,
+ };
+ use wosy_syntax::SourceIdentity;
+ #[path = "main_flow_input.rs"]
+@@ -91,6 +91,8 @@ pub struct AcknowledgedOrdinaryBuilderInputs {
+     partition: String,
+     runtime: &'static str,
+     executable_partition_digest: Option<NodeId>,
++    retained_partition_identity: Option<NodeId>,
++    retained_hit: Option<bool>,
+     #[cfg(target_os = "linux")]
+     profile: String,
+     #[cfg(all(target_os = "linux", feature = "native-diagnostics"))]
+@@ -136,6 +138,8 @@ impl AcknowledgedOrdinaryBuilderInputs {
+     pub fn runtime(&self) -> &'static str { self.runtime }
+     /// Comparison data for explicitly requested executable LLVM, not an artifact reuse key.
+     pub fn executable_partition_digest(&self) -> Option<NodeId> { self.executable_partition_digest }
++    pub fn retained_partition_identity(&self) -> Option<NodeId> { self.retained_partition_identity }
++    pub fn restored_partition(&self) -> Option<bool> { self.retained_hit }
+     #[cfg(target_os = "linux")]
+     pub fn verified_executable_partition(&self) -> Option<crate::artifact_inputs::VerifiedCompilerPartition> {
+         let digest = self.executable_partition_digest?.hex();
+@@ -238,6 +242,7 @@ enum OrdinaryLlvmMode {
+     Projection,
+     KnownBuilderInputs,
+     KnownExecutableBuilderInputs,
++    KnownRetainedBuilderIr,
+ }
+
+ impl SqliteSourceState {
+@@ -495,6 +500,21 @@ impl SqliteSourceState {
+             expected_peer, output, open, OrdinaryLlvmMode::KnownExecutableBuilderInputs).await
+     }
+
++    /// Installed authority uses the same scoped conversation, with a
++    /// versioned pure IR partition instead of already rendered LLVM text.
++    pub async fn live_retained_builder_ir<Open, Opening, Stream>(
++        &mut self, target: &str, profile: &str, timeout: Duration, max_authored_source_bytes: usize,
++        max_partition_bytes: usize, expected_peer: &AuthorizedOrdinaryBuilderPeer, output: PathBuf, open: Open,
++    ) -> Result<AcknowledgedOrdinaryLlvm<AcknowledgedOrdinaryBuilderInputs>>
++    where
++        Open: FnMut(BuildSourceSelection) -> Opening,
++        Opening: Future<Output = Result<Stream>>,
++        Stream: AsyncRead + AsyncWrite + Unpin + 'static,
++    {
++        self.live_builder_inputs(target, profile, timeout, max_authored_source_bytes, max_partition_bytes,
++            expected_peer, output, open, OrdinaryLlvmMode::KnownRetainedBuilderIr).await
++    }
++
+     async fn live_builder_inputs<Open, Opening, Stream>(
+         &mut self, target: &str, profile: &str, timeout: Duration, max_authored_source_bytes: usize,
+         max_partition_bytes: usize, expected_peer: &AuthorizedOrdinaryBuilderPeer, output: PathBuf, open: Open, mode: OrdinaryLlvmMode,
+@@ -542,6 +562,7 @@ impl SqliteSourceState {
+             OrdinaryLlvmMode::Projection => (ORDINARY_LLVM_PROJECTION_VERSION, true),
+             OrdinaryLlvmMode::KnownBuilderInputs => (ORDINARY_LLVM_BUILDER_INPUT_VERSION, false),
+             OrdinaryLlvmMode::KnownExecutableBuilderInputs => (ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION, false),
++            OrdinaryLlvmMode::KnownRetainedBuilderIr => (RETAINED_EXECUTABLE_BUILDER_IR_VERSION, false),
+         };
+         let answer = self.exchange_for_capture(&captured, deadline, open, allow_replay,
+             |capture| capture.ordinary_llvm_request(version),
+@@ -709,12 +730,20 @@ fn bind_builder_inputs(
+         || blake3::hash(runtime.as_bytes()).as_bytes() != &witness.runtime_digest.0 {
+         return Err("ordinary builder inputs have a different compiler/runtime identity".into());
+     }
++    let (partition, emitted, retained_partition_identity) = if projection.version == RETAINED_EXECUTABLE_BUILDER_IR_VERSION {
++        // The fixed package emitter renders the already selected IR. This
++        // does not re-parse Wosy, type-check, lower or run a builder.
++        let bytes = wosy_compiler::LlvmPartition::builder_text_from_ir(projection.partition.as_bytes(), MAX_SESSION_FRAME_BYTES)?;
++        let emitted = NodeId(*blake3::hash(&bytes).as_bytes());
++        (String::from_utf8(bytes)?, emitted, Some(projection.digest))
++    } else { (projection.partition, projection.digest, None) };
+     let paths = BuilderInputPaths::new(output);
+     let inputs = pending_builder_inputs(&observed.configuration, observed.configuration_identity, target, &projection.profile,
+-        artifact, profile, observed.source, projection.digest.hex(), &paths.output)?;
+-    let executable_partition_digest = (projection.version == ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION).then_some(projection.digest);
++        artifact, profile, observed.source, emitted.hex(), &paths.output)?;
++    let executable_partition_digest = matches!(projection.version,
++        ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION | RETAINED_EXECUTABLE_BUILDER_IR_VERSION).then_some(emitted);
+     Ok(AcknowledgedOrdinaryBuilderInputs { project: observed.project, source, paths, inputs,
+-        partition: projection.partition, runtime, executable_partition_digest,
++        partition, runtime, executable_partition_digest, retained_partition_identity, retained_hit: projection.retained_hit,
+         #[cfg(target_os = "linux")]
+         profile: projection.profile,
+         #[cfg(all(target_os = "linux", feature = "native-diagnostics"))]
+@@ -1602,7 +1631,7 @@ main_artifact = "main"
+         fs::write(&inputs.manifest.executable, b"storage-only fixture bytes").unwrap();
+         (AcknowledgedOrdinaryBuilderInputs {
+             source: captured.source, project: observed.project, paths, inputs,
+-            partition: String::new(), runtime: "", executable_partition_digest: Some(digest), profile: "wasm".into(),
++            partition: String::new(), runtime: "", executable_partition_digest: Some(digest), retained_partition_identity: None, retained_hit: None, profile: "wasm".into(),
+             #[cfg(feature = "native-diagnostics")]
+             origin: BuilderPlanOrigin::LocalAdapter,
+         }, stage)
+diff --git a/crates/wosy-cli/src/source_state/diagnostics.rs b/crates/wosy-cli/src/source_state/diagnostics.rs
+index dad7bbd..43656c2 100644
+--- a/crates/wosy-cli/src/source_state/diagnostics.rs
++++ b/crates/wosy-cli/src/source_state/diagnostics.rs
+@@ -8,7 +8,7 @@ use wosy_protocol::{
+     encode_session_frame, write_encoded_session_frame, BuildDiagnosticRequest, BuildDiagnosticResponse, BuildSessionCommand,
+     BuildSessionCommandId, BuildSessionRefusal, BuildSessionReply, BuildSessionRequest,
+     BuildSessionResponse, BuildSourceSelection, OrdinaryLlvmProjection, SessionFrameReader, BUILD_DIAGNOSTIC_VERSION,
+-    BUILD_RECONCILIATION_VERSION, ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION, ORDINARY_LLVM_BUILDER_INPUT_VERSION,
++    BUILD_RECONCILIATION_VERSION, ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION, RETAINED_EXECUTABLE_BUILDER_IR_VERSION, ORDINARY_LLVM_BUILDER_INPUT_VERSION,
+ };
+
+ #[derive(Clone)]
+@@ -148,9 +148,12 @@ impl CapturedBuildDiagnostics {
+             || projection.profile != self.profile {
+             return Err("ordinary LLVM reply did not match the captured source and profile".into());
+         }
+-        if projection.builder.is_some() != matches!(version, ORDINARY_LLVM_BUILDER_INPUT_VERSION | ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION) {
++        if projection.builder.is_some() != matches!(version, ORDINARY_LLVM_BUILDER_INPUT_VERSION | ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION | RETAINED_EXECUTABLE_BUILDER_IR_VERSION) {
+             return Err("ordinary LLVM reply has different versioned builder evidence".into());
+         }
++        if projection.retained_hit.is_some() != (version == RETAINED_EXECUTABLE_BUILDER_IR_VERSION) {
++            return Err("ordinary LLVM reply has different versioned retention evidence".into());
++        }
+         if projection.partition.len() > max_bytes {
+             return Err("ordinary LLVM partition exceeds the client byte budget".into());
+         }
 diff --git a/crates/wosy-cli/src/source_state.rs b/crates/wosy-cli/src/source_state.rs
 index fff169d..7c18478 100644
 --- a/crates/wosy-cli/src/source_state.rs
@@ -4708,7 +5010,7 @@ index 2d88d59..b4b6250 100644
  fn adjacent_pointer_fields_use_target_alignment_and_transport_null_without_casts() {
      let text = "%%start
 diff --git a/crates/wosy-compiler/src/llvm.rs b/crates/wosy-compiler/src/llvm.rs
-index a8e5312..70e8d7b 100644
+index a8e5312..e5c9596 100644
 --- a/crates/wosy-compiler/src/llvm.rs
 +++ b/crates/wosy-compiler/src/llvm.rs
 @@ -404,13 +404,28 @@ fn emit_scalar_llvm_with_metadata(
@@ -5122,7 +5424,31 @@ index a8e5312..70e8d7b 100644
      if !exports.is_empty() {
          emit_wasm_root_export_wrappers(&context, &module, &functions, exports)?;
      }
-@@ -1512,6 +1631,27 @@ impl LlvmPartition {
+@@ -1492,6 +1611,23 @@ pub fn emit_scalar_llvm_text(validation: &ScalarValidation) -> Result<String, St
+     Ok(emit_scalar_llvm_with_metadata(validation, PartitionMetadata::ExternsOnly)?.into_text())
+ }
+
++/// Transport retains code and declaration attributes, not the additional
++/// per-function inspection view that is redundant with the module body.
++#[derive(Serialize)]
++struct BuilderPartitionRef<'a> {
++    module: &'a str,
++    declarations: &'a [LlvmFunction],
++    module_ir: &'a str,
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct BuilderPartition {
++    module: String,
++    declarations: Vec<LlvmFunction>,
++    module_ir: String,
++}
++
+ impl LlvmPartition {
+     fn into_text(mut self) -> String {
+         if !self.declarations.is_empty() || self.text.contains("\r\n") {
+@@ -1512,6 +1648,56 @@ impl LlvmPartition {
          String::from_utf8(bytes).expect("LLVM partition text is UTF-8")
      }
 
@@ -5147,10 +5473,52 @@ index a8e5312..70e8d7b 100644
 +        Ok(output.bytes)
 +    }
 +
++    pub fn to_bounded_builder_ir(&self, limit: usize) -> std::io::Result<Vec<u8>> {
++        use std::io::{self, Write};
++        struct Budget { bytes: Vec<u8>, limit: usize }
++        impl Write for Budget {
++            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
++                if data.len() > self.limit - self.bytes.len() {
++                    return Err(io::Error::other("structured LLVM partition exceeds its wire byte budget"));
++                }
++                self.bytes.extend_from_slice(data);
++                Ok(data.len())
++            }
++            fn flush(&mut self) -> io::Result<()> { Ok(()) }
++        }
++        let mut writer = Budget { bytes: Vec::new(), limit };
++        serde_json::to_writer(&mut writer, &BuilderPartitionRef {
++            module: &self.module_name, declarations: &self.declarations, module_ir: &self.text,
++        })?;
++        Ok(writer.bytes)
++    }
++
++    pub fn builder_text_from_ir(input: &[u8], limit: usize) -> std::io::Result<Vec<u8>> {
++        let wire: BuilderPartition = serde_json::from_slice(input)?;
++        if wire.module.is_empty() || wire.module_ir.is_empty() {
++            return Err(std::io::Error::other("structured LLVM partition contains no module"));
++        }
++        Self { module_name: wire.module, declarations: wire.declarations, functions: Vec::new(), text: wire.module_ir }
++            .to_bounded_text_bytes(limit)
++    }
++
      pub fn write_text(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
          if !self.declarations.is_empty() {
              let mut declarations = self
-@@ -5017,20 +5157,27 @@ use return_memory::{
+@@ -1565,8 +1751,10 @@ impl LlvmPartition {
+             output.write_all(b"\n\n")?;
+             for declaration in &self.declarations {
+                 let line = declarations[declaration.name.as_str()]
+-                    .expect("LLVM extern declaration is present in module text");
+-                writeln!(output, "{line} #{}", declaration.attributes[0].group)?;
++                    .ok_or_else(|| std::io::Error::other("LLVM extern declaration is missing from module IR"))?;
++                let attributes = declaration.attributes.first()
++                    .ok_or_else(|| std::io::Error::other("LLVM extern declaration lacks its attributes"))?;
++                writeln!(output, "{line} #{}", attributes.group)?;
+             }
+             output.write_all(b"\n")?;
+             for attributes in declaration_attributes(&self.declarations) {
+@@ -5017,20 +5205,27 @@ use return_memory::{
      record_named_branch_return_owners,
      transfer_automatic_return_result,
  };
@@ -5190,7 +5558,7 @@ index a8e5312..70e8d7b 100644
  }
 
  fn llvm_extern_identity(
-@@ -5040,12 +5187,12 @@ fn llvm_extern_identity(
+@@ -5040,12 +5235,12 @@ fn llvm_extern_identity(
      import_name: &str,
      signature: &ScalarType,
  ) -> LlvmExternIdentity {
@@ -5206,7 +5574,7 @@ index a8e5312..70e8d7b 100644
              binding,
              import_module,
              import_name,
-@@ -5506,20 +5653,21 @@ fn generic_type_name(ty: &ScalarType) -> String {
+@@ -5506,20 +5701,21 @@ fn generic_type_name(ty: &ScalarType) -> String {
          ScalarType::Qualified {
              receiver, member, ..
          } => format!("qualified({receiver}.{member})"),
@@ -9186,6 +9554,40 @@ index 1f659ed..0fb5a46 100644
  }
 
  struct BoundedDeclarationBytes<'a> {
+diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
+index df53c57..3c82fc4 100644
+--- a/crates/wosy-daemon/src/build_session.rs
++++ b/crates/wosy-daemon/src/build_session.rs
+@@ -798,6 +798,29 @@ impl BuildDiagnosticSession<'_> {
+         }).await?
+     }
+
++    pub(super) async fn project_retained_builder_llvm_framed(
++        &self, profile: String, limits: BaseCstAdmissionLimits, bytes: usize,
++    ) -> Result<(RootedLlvmProjection, Option<OrdinaryLlvmBuilderWitness>)> {
++        let slot = self.worker.try_slot()?;
++        let lease = Arc::clone(&self.lease);
++        let (_observer, cancellation) = QueryCancellation::observe_before(self.hard_deadline());
++        self.worker.spawn_reserved_query(slot, Some(cancellation.clone()), move |worker| async move {
++            let checking = cancellation.clone();
++            let leasing = lease.clone();
++            let (projection, witness, retained) = worker.phase(None, move |store| store.project_retained_builder_ll(
++                &leasing, profile, limits, bytes, || QueryCancellation::check(Some(&checking)),
++            )).await?;
++            if let (Some(cut), RootedLlvmProjection::Emitted(partition)) = (retained, &projection) {
++                QueryCancellation::check(Some(&cancellation))?;
++                let phases = super::storage_worker::QueryPhases::new(&worker.store, Some(&worker), None);
++                cut.publish(phases, Arc::from(partition.bytes.as_slice()), partition.digest).await?;
++            }
++            lease.finish_current(|| QueryCancellation::check(Some(&cancellation)))
++                .ok_or(BuildRequestRejection::Expired)??;
++            Ok((projection, witness))
++        }).await?
++    }
++
+     pub(super) async fn dispatch_framed(&self, request: BuildDiagnosticRequest) -> Result<BuildDiagnosticResponse<Diagnostic>> {
+         self.dispatch(request).await
+     }
 diff --git a/crates/wosy-daemon/src/canonical_check_selection.rs b/crates/wosy-daemon/src/canonical_check_selection.rs
 new file mode 100644
 index 0000000..9caebe7
@@ -9318,10 +9720,45 @@ index 0000000..9caebe7
 +    }
 +}
 diff --git a/crates/wosy-daemon/src/framed_session.rs b/crates/wosy-daemon/src/framed_session.rs
-index dc22c3a..99d1f83 100644
+index dc22c3a..f3664c5 100644
 --- a/crates/wosy-daemon/src/framed_session.rs
 +++ b/crates/wosy-daemon/src/framed_session.rs
-@@ -218,6 +218,25 @@ impl SourceStorageWorker {
+@@ -15,7 +15,7 @@ use wosy_protocol::{
+     BuildSessionRefusal as Refusal, BuildSessionReply, BuildSessionRequest as Request,
+     write_encoded_session_frame, BuildSessionResponse, BuildSourceSelection, Delta, BASE_DECLARATION_PROJECTION_VERSION,
+     OrdinaryLlvmBuilderWitness, OrdinaryLlvmProjection, BUILD_DIAGNOSTIC_VERSION, BUILD_RECONCILIATION_VERSION,
+-    MAX_SESSION_FRAME_BYTES, ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION, ORDINARY_LLVM_BUILDER_INPUT_VERSION, ORDINARY_LLVM_PROJECTION_VERSION,
++    MAX_SESSION_FRAME_BYTES, ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION, ORDINARY_LLVM_BUILDER_INPUT_VERSION, ORDINARY_LLVM_PROJECTION_VERSION, RETAINED_EXECUTABLE_BUILDER_IR_VERSION,
+ };
+
+ type Reply = BuildSessionReply<Diagnostic>;
+@@ -48,6 +48,7 @@ struct OrdinaryLlvmScope {
+     version: u16,
+     pinned_profile: Option<String>,
+     require_completed_projection: bool,
++    retained_builder: bool,
+ }
+
+ enum Opening {
+@@ -154,7 +155,7 @@ impl SourceStorageWorker {
+     ) -> Result<BuildSessionEnd> {
+         let ordinary_llvm = Some(OrdinaryLlvmScope {
+             limits, bytes: max_partition_bytes.min(MAX_SESSION_FRAME_BYTES), version: ORDINARY_LLVM_PROJECTION_VERSION,
+-            pinned_profile: None, require_completed_projection: false,
++            pinned_profile: None, require_completed_projection: false, retained_builder: false,
+         });
+         self.serve_selected_session(stream, selected, lifetime,
+             Opening::Recoverable { replay, limits, ordinary_llvm }, None).await
+@@ -192,7 +193,7 @@ impl SourceStorageWorker {
+         let lifetime = cutoff.saturating_duration_since(Instant::now());
+         let ordinary_llvm = Some(OrdinaryLlvmScope {
+             limits, bytes: max_partition_bytes.min(MAX_SESSION_FRAME_BYTES),
+-            version: ORDINARY_LLVM_PROJECTION_VERSION, pinned_profile: Some(profile), require_completed_projection,
++            version: ORDINARY_LLVM_PROJECTION_VERSION, pinned_profile: Some(profile), require_completed_projection, retained_builder: false,
+         });
+         self.serve_selected_session(stream, selected, lifetime,
+             Opening::Recoverable { replay, limits, ordinary_llvm }, Some(cutoff)).await
+@@ -218,12 +219,31 @@ impl SourceStorageWorker {
              ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION).await
      }
 
@@ -9337,8 +9774,8 @@ index dc22c3a..99d1f83 100644
 +        let lifetime = cutoff.saturating_duration_since(Instant::now());
 +        let ordinary_llvm = Some(OrdinaryLlvmScope {
 +            limits, bytes: max_partition_bytes.min(MAX_SESSION_FRAME_BYTES),
-+            version: ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION, pinned_profile: Some(profile),
-+            require_completed_projection: false,
++            version: RETAINED_EXECUTABLE_BUILDER_IR_VERSION, pinned_profile: Some(profile),
++            require_completed_projection: false, retained_builder: true,
 +        });
 +        self.serve_selected_session(stream, selected, lifetime,
 +            Opening::Recoverable { replay: None, limits, ordinary_llvm }, Some(cutoff)).await
@@ -9347,8 +9784,52 @@ index dc22c3a..99d1f83 100644
      async fn serve_known_builder_input_session<T: AsyncRead + AsyncWrite + Unpin>(
          &self, stream: T, selected: BuildSourceSelection,
          limits: BaseCstAdmissionLimits, max_partition_bytes: usize, lifetime: Duration, version: u16,
+     ) -> Result<BuildSessionEnd> {
+         let ordinary_llvm = Some(OrdinaryLlvmScope {
+-            limits, bytes: max_partition_bytes.min(MAX_SESSION_FRAME_BYTES), version, pinned_profile: None, require_completed_projection: false,
++            limits, bytes: max_partition_bytes.min(MAX_SESSION_FRAME_BYTES), version, pinned_profile: None, require_completed_projection: false, retained_builder: false,
+         });
+         self.serve_selected_session(stream, selected, lifetime,
+             Opening::Recoverable { replay: None, limits, ordinary_llvm }, None).await
+@@ -236,7 +256,7 @@ impl SourceStorageWorker {
+     ) -> Result<BuildSessionEnd> {
+         let ordinary_llvm = Some(OrdinaryLlvmScope {
+             limits, bytes: max_partition_bytes.min(MAX_SESSION_FRAME_BYTES),
+-            version: ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION, pinned_profile: Some(profile), require_completed_projection: false,
++            version: ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION, pinned_profile: Some(profile), require_completed_projection: false, retained_builder: false,
+         });
+         self.serve_selected_session(stream, selected, lifetime,
+             Opening::Recoverable { replay: None, limits, ordinary_llvm }, Some(cutoff)).await
+@@ -402,7 +422,7 @@ async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+                 continue;
+             }
+             Some(Command { id, request: Request::ProjectOrdinaryLlvm { version, profile } }) => {
+-                let supported = matches!(version, ORDINARY_LLVM_PROJECTION_VERSION | ORDINARY_LLVM_BUILDER_INPUT_VERSION | ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION);
++                let supported = matches!(version, ORDINARY_LLVM_PROJECTION_VERSION | ORDINARY_LLVM_BUILDER_INPUT_VERSION | ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION | RETAINED_EXECUTABLE_BUILDER_IR_VERSION);
+                 let scope = ordinary_llvm.as_ref().filter(|scope| scope.version == version
+                     && !profile.is_empty()
+                     && scope.pinned_profile.as_ref().is_none_or(|selected| selected == &profile)).cloned();
+@@ -445,6 +465,9 @@ async fn drive<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+             Operation::Project(scope, proposal) => session.project_base_declarations(
+                 scope.binding.clone(), proposal, scope.admission_limits, scope.declaration_bytes,
+             ).await.map(Completed::Projection),
++            Operation::OrdinaryLlvm(scope, version, profile) if scope.retained_builder => session.project_retained_builder_llvm_framed(
++                profile, scope.limits, scope.bytes,
++            ).await.map(|(projection, witness)| Completed::OrdinaryLlvm(version, projection, witness)),
+             Operation::OrdinaryLlvm(scope, version, profile) => session.project_ordinary_llvm_framed(
+                 profile, scope.limits, scope.bytes, version != ORDINARY_LLVM_PROJECTION_VERSION,
+                 version == ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION,
+@@ -479,6 +502,8 @@ async fn drive<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+                             version, builder,
+                             source_root: partition.source_root, profile: partition.profile,
+                             compiler_image: partition.compiler_image, digest: partition.digest,
++                            retained_hit: (version == RETAINED_EXECUTABLE_BUILDER_IR_VERSION)
++                                .then_some(partition.origin == super::RootedLlvmOrigin::PersistentExecutableReceipt),
+                             partition: String::from_utf8(partition.bytes)?,
+                         }},
+                     Ok(Completed::OrdinaryLlvm(..)) => Reply::Refused { reason: Refusal::OrdinaryLlvmUnavailable },
 diff --git a/crates/wosy-daemon/src/lib.rs b/crates/wosy-daemon/src/lib.rs
-index 3398902..f65befd 100644
+index 3398902..717b257 100644
 --- a/crates/wosy-daemon/src/lib.rs
 +++ b/crates/wosy-daemon/src/lib.rs
 @@ -60,6 +60,7 @@ mod native_diagnostics;
@@ -9359,7 +9840,15 @@ index 3398902..f65befd 100644
  mod installed_git_scope;
  mod derivation_image;
  mod diagnostic_jobs;
-@@ -235,7 +236,7 @@ impl SourceStore {
+@@ -79,6 +80,7 @@ pub use main_flow_input::{MainFlowAuthoredEdge, MainFlowAuthoredModule, MainFlow
+ mod rooted_llvm;
+ mod retention_plan;
+ mod rooted_llvm_receipts;
++mod persisted_executable_llvm;
+ mod saved_diagnostics;
+ pub use saved_diagnostics::{SavedBuildDiagnostic, SavedBuildDiagnosticView, SavedBuildPhase};
+ mod source_impact;
+@@ -235,7 +237,7 @@ impl SourceStore {
                      }
                  }
              };
@@ -9368,7 +9857,7 @@ index 3398902..f65befd 100644
                  added.and_then(|delta| delta.nodes.get(&id))
                      .or_else(|| base.and_then(|delta| delta.nodes.get(&id))).map(Vec::as_slice)
              })?;
-@@ -319,9 +320,9 @@ fn source_top(tx: &Transaction, root: NodeId) -> Result<Option<Node>> {
+@@ -319,9 +321,9 @@ fn source_top(tx: &Transaction, root: NodeId) -> Result<Option<Node>> {
  }
 
  fn intern_closure<'a>(
@@ -9380,17 +9869,18 @@ index 3398902..f65befd 100644
      let mut visited = HashMap::new();
      let mut inserted = 0;
      while let Some((id, expected)) = work.pop() {
-@@ -404,6 +405,9 @@ fn validate_shape(node: &Node) -> Result<()> {
+@@ -404,6 +406,10 @@ fn validate_shape(node: &Node) -> Result<()> {
          SemanticComptime | SemanticBuild | SemanticCheck => count == 1,
          SemanticCheckPartial => count == 3,
          SemanticCheckModulePartial => count == 2,
 +        SemanticCheckSelection => count == 2 && canonical_check_selection::SelectionBasis::decode(&node.data).is_some(),
 +        CheckSelectionFiles => count != 0 && node.data.is_empty(),
 +        CheckSelectionQueries => node.data.is_empty(),
++        RetainedExecutableLlvm => count == 2 && node.data.len() > 64,
          SemanticCheckQuery => node.data.len() >= 65,
          SemanticCheckQueryWithFact => node.data.len() >= 65 && count != 0,
          SemanticCheckScalarFact => wosy_protocol::canonical_check_value::ScalarFact::decode(node).is_some(),
-@@ -442,6 +446,8 @@ enum Edge {
+@@ -442,6 +448,8 @@ enum Edge {
      SemanticSource,
      SemanticCheckDependency,
      SemanticCheckProducedValue,
@@ -9399,7 +9889,7 @@ index 3398902..f65befd 100644
  }
 
  fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
-@@ -502,6 +508,10 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -502,6 +510,12 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
          },
          SemanticComptime | SemanticBuild | SemanticCheck =>
              (Edge::SemanticSource, Exact(SourcePreparation)),
@@ -9407,10 +9897,12 @@ index 3398902..f65befd 100644
 +        SemanticCheckSelection => (Edge::CheckSelectionQueries, Exact(CheckSelectionQueries)),
 +        CheckSelectionFiles => (Edge::Files, Exact(File)),
 +        CheckSelectionQueries => (Edge::SemanticCheckDependency, Expected::CheckInput),
++        RetainedExecutableLlvm if i == 0 => (Edge::Executable, Exact(Executables)),
++        RetainedExecutableLlvm => (Edge::Dependencies, Exact(Dependencies)),
          SemanticCheckQueryWithFact if i == 0 =>
              (Edge::SemanticCheckProducedValue, Exact(SemanticCheckScalarFact)),
          SemanticCheckQuery | SemanticCheckQueryWithFact =>
-@@ -939,6 +949,7 @@ struct ConfiguredSourceView {
+@@ -939,6 +953,7 @@ struct ConfiguredSourceView {
  }
 
  pub struct AuthoredFile {
@@ -9418,7 +9910,7 @@ index 3398902..f65befd 100644
      pub cst: CanonicalCstRoot,
      pub comments: Vec<TypedComment>,
  }
-@@ -1070,6 +1081,7 @@ impl SourceView {
+@@ -1070,6 +1085,7 @@ impl SourceView {
      pub fn authored(&self, key: &FileKey) -> Result<AuthoredFile> {
          let file = self.files.get(key).ok_or("file outside selected source root")?;
          Ok(AuthoredFile {
@@ -9426,7 +9918,7 @@ index 3398902..f65befd 100644
              cst: CanonicalCstRoot::new(file_source(file)?, read_cst(&self.tx, file.authored)?),
              comments: read_comments(&self.tx, file.annotation)?,
          })
-@@ -1080,5 +1092,7 @@ mod main_flow_check_wire;
+@@ -1080,5 +1096,7 @@ mod main_flow_check_wire;
  pub use main_flow_check_wire::ActivatedMainFlow;
 
 
@@ -9434,6 +9926,99 @@ index 3398902..f65befd 100644
 +pub use canonical_check_selection::SelectionBasis as CanonicalCheckSelection;
  mod canonical_check_queries;
  pub use canonical_check_queries::{CanonicalCheckQuery, CanonicalCheckQueryResult};
+diff --git a/crates/wosy-daemon/src/persisted_executable_llvm.rs b/crates/wosy-daemon/src/persisted_executable_llvm.rs
+new file mode 100644
+index 0000000..86c748f
+--- /dev/null
++++ b/crates/wosy-daemon/src/persisted_executable_llvm.rs
+@@ -0,0 +1,87 @@
++//! Recomputable executable LLVM derivation. Publication never selects an
++//! artifact, runs a tool, or retains an authored workspace generation.
++use crate::{key, read_verified_node_with, Kind, Node, NodeId, Result};
++use crate::rooted_llvm_receipts::ExecutableLlvmReceipt;
++use crate::storage_worker::QueryPhases;
++use surrealkv::{Durability, Transaction};
++use std::sync::Arc;
++
++const EXECUTABLE_LLVM_BY_INPUT: u8 = 31;
++
++#[derive(Clone, Copy)]
++pub(super) struct DependencyCut {
++    pub identity: NodeId,
++    pub executable: NodeId,
++    pub dependencies: NodeId,
++}
++
++impl DependencyCut {
++    fn index(self) -> [u8; 33] { key(EXECUTABLE_LLVM_BY_INPUT, self.identity) }
++
++    fn verify_children(self, tx: &Transaction) -> Result<()> {
++        for (id, expected) in [(self.executable, Kind::Executables), (self.dependencies, Kind::Dependencies)] {
++            if read_verified_node_with(tx, id, |_| Ok(()))?.kind != expected {
++                return Err("retained executable LLVM has a different dependency shape".into());
++            }
++        }
++        Ok(())
++    }
++
++    pub(super) fn load(self, tx: &Transaction, limit: usize) -> Result<Option<Arc<ExecutableLlvmReceipt>>> {
++        let Some(value) = tx.get(&self.index())? else { return Ok(None); };
++        let node_id = NodeId(value.as_slice().try_into().map_err(|_| "incorrect retained executable LLVM index")?);
++        let node = read_verified_node_with(tx, node_id, |len| {
++            if len.saturating_sub(137) <= limit { Ok(()) } else { Err("retained executable LLVM exceeds the selected output budget".into()) }
++        })?;
++        if node.kind != Kind::RetainedExecutableLlvm || node.children != [self.executable, self.dependencies]
++            || node.data.len() <= 64 || node.data[..32] != self.identity.0
++        {
++            return Err("retained executable LLVM differs from its immutable dependency cut".into());
++        }
++        let bytes = &node.data[64..];
++        if bytes.len() > limit { return Err("retained executable LLVM exceeds the selected output budget".into()); }
++        let digest = NodeId(*blake3::hash(bytes).as_bytes());
++        if node.data[32..64] != digest.0 { return Err("retained executable LLVM content digest differs".into()); }
++        self.verify_children(tx)?;
++        Ok(Some(Arc::new(ExecutableLlvmReceipt { digest, bytes: bytes.into() })))
++    }
++
++    pub(super) async fn publish(self, phases: QueryPhases<'_>, bytes: Arc<[u8]>, digest: NodeId) -> Result<()> {
++        if bytes.is_empty() || *blake3::hash(&bytes).as_bytes() != digest.0 {
++            return Err("cannot retain unverified executable LLVM".into());
++        }
++        loop {
++            let bytes = bytes.clone();
++            let staged = phases.run(move |store| {
++                let mut tx = store.tree.begin()?;
++                tx.set_durability(Durability::Eventual);
++                if tx.get_for_update(&self.index())?.is_some() {
++                    let previous = self.load(&tx, bytes.len())?.ok_or("missing indexed executable LLVM")?;
++                    return if previous.digest == digest && previous.bytes.as_ref() == bytes.as_ref() {
++                        Ok(None)
++                    } else {
++                        Err("two different executable LLVM results for an identical dependency cut".into())
++                    };
++                }
++                self.verify_children(&tx)?;
++                let mut data = Vec::with_capacity(64 + bytes.len());
++                data.extend_from_slice(&self.identity.0);
++                data.extend_from_slice(&digest.0);
++                data.extend_from_slice(&bytes);
++                let node = Node {
++                    kind: Kind::RetainedExecutableLlvm, data, children: vec![self.executable, self.dependencies],
++                };
++                let id = Node::id(&node.encode());
++                super::semantic_snapshot::intern(&mut tx, id, &node)?;
++                tx.set(&self.index(), &id.0)?;
++                Ok(Some(tx))
++            }).await?;
++            let Some(mut tx) = staged else { return Ok(()); };
++            match tx.commit().await {
++                Ok(()) => return Ok(()),
++                Err(surrealkv::Error::TransactionWriteConflict) => continue,
++                Err(error) => return Err(error.into()),
++            }
++        }
++    }
++}
 diff --git a/crates/wosy-daemon/src/retention_plan.rs b/crates/wosy-daemon/src/retention_plan.rs
 index 5c3b482..e42312a 100644
 --- a/crates/wosy-daemon/src/retention_plan.rs
@@ -9474,6 +10059,178 @@ index 5c3b482..e42312a 100644
          walk(&mut reader, published.difference(&candidates).map(|&root| (root, WalkOrigin::Published)),
              image, PROTECTED, limit, &mut marks)?;
          walk(&mut reader, candidates.iter().map(|&root| (root, WalkOrigin::Published)),
+diff --git a/crates/wosy-daemon/src/rooted_llvm.rs b/crates/wosy-daemon/src/rooted_llvm.rs
+index 2f4e297..35bde9a 100644
+--- a/crates/wosy-daemon/src/rooted_llvm.rs
++++ b/crates/wosy-daemon/src/rooted_llvm.rs
+@@ -29,7 +29,7 @@ pub enum RootedLlvmIdentity {
+ }
+
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+-pub enum RootedLlvmOrigin { Derived, LiveExecutableReceipt, LiveNamedAuthoredReceipt }
++pub enum RootedLlvmOrigin { Derived, LiveExecutableReceipt, LiveNamedAuthoredReceipt, PersistentExecutableReceipt }
+
+ impl RootedLlvmIdentity {
+     fn tree(self) -> FileTree {
+@@ -71,6 +71,7 @@ pub enum RootedLlvmUnsupported {
+     LegacySourcePath,
+     CompilerImageUnavailable,
+     AuthoredGrammarNotVerified,
++    RequiresSelectedComptime,
+ }
+
+ #[derive(Debug)]
+@@ -205,6 +206,8 @@ pub(super) struct ScalarPlan {
+     order: RootedOrder,
+     receipt_key: Option<ExecutableLlvmKey>,
+     stable_symbols: bool,
++    no_comptime: bool,
++    structured: bool,
+ }
+
+ pub(super) struct ScalarObservation<T> {
+@@ -360,6 +363,64 @@ impl SourceStore {
+         Ok((answer, builder))
+     }
+
++    /// Same rooted build derivation as executable V3. Effects (including a
++    /// comptime invocation or final builder) may never flow through this
++    /// no-comptime cache. Return only a pure cut to the worker for admission.
++    pub(super) fn project_retained_builder_ll(
++        &self, lease: &SourceLease, profile: String, limits: BaseCstAdmissionLimits,
++        output_bytes: usize, check_active: impl Fn() -> Result<()>,
++    ) -> Result<(RootedLlvmProjection, Option<OrdinaryLlvmBuilderWitness>, Option<super::persisted_executable_llvm::DependencyCut>)> {
++        use super::persisted_executable_llvm::DependencyCut;
++        let grant = lease.grant();
++        let (tx, _read) = self.begin_leased_source(grant, Mode::ReadOnly)?.ok_or(BuildRequestRejection::Expired)?;
++        let mut plan = match self.plan_scalar_with_receipts(&tx, grant.root, profile, limits,
++            RootedLlvmIdentity::Executable, ExecutableReceiptPolicy::ComparisonOnly)? {
++            ScalarPlanning::Ready(plan) => plan,
++            ScalarPlanning::Unsupported(reason) => return Ok((RootedLlvmProjection::Unsupported(reason), None, None)),
++        };
++        plan.stable_symbols = true;
++        plan.no_comptime = true;
++        plan.structured = true;
++        let runtime = wosy_compiler::core_runtime(&plan.backend, &plan.output)?;
++        let witness = OrdinaryLlvmBuilderWitness {
++            compiler: wosy_compiler::COMPILER_IDENTITY.into(),
++            llvm_adapter: wosy_compiler::LLVM_ADAPTER_IDENTITY.into(),
++            linked_llvm: wosy_compiler::linked_llvm_version(),
++            backend: plan.backend.clone(), output: plan.output.clone(),
++            runtime_digest: NodeId(*blake3::hash(runtime.as_bytes()).as_bytes()),
++        };
++        let cut = super::current_compiler_runtime_fingerprint().map(|linked| {
++            let top = crate::read_verified_node_with(&tx, grant.root, |_| Ok(()))?;
++            let parts = source_preparation_parts(&top).ok_or("retained ordinary LLVM has no verified emitted source root")?;
++            // Keep builder/runner command, authored-only edits and unused
++            // profiles out of the LLVM input key. Bind exact parser, ABI,
++            // canonical export selection, layout, emitted tree and namespace
++            // routing. The final binary has its separate builder identity.
++            let config = serde_json::to_vec(&(
++                linked, &plan.parser, &plan.backend, &plan.output,
++                plan.layout.pointer_size, plan.layout.pointer_alignment, &plan.exports,
++            ))?;
++            let inputs = NodeId(blake3::derive_key("WOSY retained executable LLVM V4 structured inputs", &config));
++            let identity = ExecutableLlvmKey::new(plan.image, inputs, parts.executable, parts.dependencies,
++                &plan.profile, &plan.order).identity();
++            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(DependencyCut {
++                identity, executable: parts.executable, dependencies: parts.dependencies,
++            })
++        }).transpose()?;
++        let previous = cut.map(|cut| cut.load(&tx, output_bytes)).transpose()?.flatten();
++        let fresh = previous.is_none();
++        let mut evidence = ProjectionEvidence::default();
++        let answer = self.project_planned_ll(&tx, plan, limits, output_bytes, previous, &mut evidence)?;
++        let grammar_memo = (!evidence.grammar.is_empty()).then(|| self.grammar_receipts.admission());
++        lease.finish_current(|| {
++            check_active()?;
++            if let Some(mut memo) = grammar_memo { memo.accept(evidence.grammar); }
++            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
++        }).ok_or(BuildRequestRejection::Expired)??;
++        let derive = (fresh && matches!(answer, RootedLlvmProjection::Emitted(_))).then_some(cut).flatten();
++        Ok((answer, Some(witness), derive))
++    }
++
+     fn finish_ll(
+         &self, lease: &SourceLease, result: &RootedLlvmProjection, evidence: ProjectionEvidence,
+     ) -> Result<Option<Arc<ExecutableLlvmReceipt>>> {
+@@ -508,7 +569,7 @@ impl SourceStore {
+         let layout = ScalarTargetLayout { pointer_size: layout.pointer_size, pointer_alignment: layout.pointer_alignment };
+         Ok(ScalarPlanning::Ready(ScalarPlan {
+             named_artifact, root, profile, exports: artifact.exports, backend: artifact.backend, output: artifact.output, layout,
+-            parser: config.parser, identity, image, workspace, order, receipt_key, stable_symbols: false,
++            parser: config.parser, identity, image, workspace, order, receipt_key, stable_symbols: false, no_comptime: false, structured: false,
+         }))
+     }
+
+@@ -519,7 +580,9 @@ impl SourceStore {
+         use RootedLlvmProjection as Projection;
+         let exports = plan.exports.take();
+         let identity = plan.identity;
+-        let cached_origin = if plan.named_artifact.is_some() { RootedLlvmOrigin::LiveNamedAuthoredReceipt }
++        let structured = plan.structured;
++        let cached_origin = if structured { RootedLlvmOrigin::PersistentExecutableReceipt }
++            else if plan.named_artifact.is_some() { RootedLlvmOrigin::LiveNamedAuthoredReceipt }
+             else { RootedLlvmOrigin::LiveExecutableReceipt };
+         let receipt_key = plan.receipt_key;
+         let ordinary = self.observe_planned_scalar(tx, plan, limits,
+@@ -532,7 +595,10 @@ impl SourceStore {
+                         Ok(partition) => partition,
+                         Err(error) => return Ok(Err(error)),
+                     };
+-                    Ok(Ok(bounded_partition_bytes(&partition, output_bytes)?))
++                    let bytes = if structured { partition.to_bounded_builder_ir(output_bytes)? }
++                        else { return Ok(Ok(bounded_partition_bytes(&partition, output_bytes)?)); };
++                    let digest = NodeId(*blake3::hash(&bytes).as_bytes());
++                    Ok(Ok((bytes, digest)))
+                 })?;
+         let project = |bytes, digest, origin| Projection::Emitted(RootedLlvmPartition {
+             source_root: ordinary.root, profile: ordinary.profile, compiler_image: ordinary.image, identity, origin, bytes, digest,
+@@ -566,7 +632,7 @@ impl SourceStore {
+         use RootedLlvmRejection as Rejection;
+         use RootedLlvmUnsupported as Unsupported;
+
+-        let ScalarPlan { root, profile, layout, parser, identity, image, workspace, order, stable_symbols, .. } = plan;
++        let ScalarPlan { root, profile, layout, parser, identity, image, workspace, order, stable_symbols, no_comptime, .. } = plan;
+         let policy = parser.id();
+         let module_count = order.modules.len();
+         let mut grammar_verification = Duration::ZERO;
+@@ -600,7 +666,11 @@ impl SourceStore {
+         let mut authored_sources = HashMap::new();
+         let mut original_owners = original_owners.into_iter();
+         for (ordinal, module) in order.modules.into_iter().enumerate() {
+-            let grammar_known = llvm_memo.is_some() && self.grammar_receipts.contains(&module.file);
++            let grammar = llvm_memo.as_ref().and_then(|_| self.grammar_receipts.authored_comptime(&module.file));
++            let grammar_known = grammar.is_some();
++            if no_comptime && grammar == Some(true) {
++                return complete(ScalarOutcome::Unsupported(Unsupported::RequiresSelectedComptime), grammar_reparsed_files, grammar_verification);
++            }
+             let trees = match (cache_hit, grammar_known) {
+                 (true, true) => FileTree::None,
+                 (true, false) => FileTree::Authored,
+@@ -619,6 +689,9 @@ impl SourceStore {
+                 };
+                 grammar_verification += verification.elapsed();
+                 grammar_reparsed_files += 1;
++                if no_comptime && present {
++                    return complete(ScalarOutcome::Unsupported(Unsupported::RequiresSelectedComptime), grammar_reparsed_files, grammar_verification);
++                }
+                 if let Some((_, grammar)) = llvm_memo.as_mut() { grammar.verified(&module.file, present); }
+             }
+             if cache_hit { continue; }
+diff --git a/crates/wosy-daemon/src/rooted_llvm_receipts.rs b/crates/wosy-daemon/src/rooted_llvm_receipts.rs
+index 0da7fd3..1b39692 100644
+--- a/crates/wosy-daemon/src/rooted_llvm_receipts.rs
++++ b/crates/wosy-daemon/src/rooted_llvm_receipts.rs
+@@ -34,6 +34,8 @@ impl ExecutableLlvmKey {
+         Self(NodeId(*hash.finalize().as_bytes()))
+     }
+
++    pub(super) fn identity(self) -> NodeId { self.0 }
++
+     pub fn named_authored(
+         image: NodeId, selected: super::rooted_llvm::NamedArtifactSourceInput, order: &RootedOrder,
+     ) -> Self {
 diff --git a/crates/wosy-project/src/lib.rs b/crates/wosy-project/src/lib.rs
 index 40c15b3..8356507 100644
 --- a/crates/wosy-project/src/lib.rs
@@ -9838,6 +10595,37 @@ index 4dddf29..2846c94 100644
 
  const LOCKFILE: &str = "wosy.lock";
  const DEPS: &str = "deps";
+diff --git a/crates/wosy-protocol/src/build_diagnostics.rs b/crates/wosy-protocol/src/build_diagnostics.rs
+index ef7342c..08e028b 100644
+--- a/crates/wosy-protocol/src/build_diagnostics.rs
++++ b/crates/wosy-protocol/src/build_diagnostics.rs
+@@ -9,6 +9,8 @@ pub const ORDINARY_LLVM_PROJECTION_VERSION: u16 = 1;
+ pub const ORDINARY_LLVM_BUILDER_INPUT_VERSION: u16 = 2;
+ /// Explicit opt-in normalized executable partition, never ordinary Build authority.
+ pub const ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION: u16 = 3;
++/// Compiler-authored structured partition, rendered by the installed client.
++pub const RETAINED_EXECUTABLE_BUILDER_IR_VERSION: u16 = 4;
+
+ /// Local adapter's already acknowledged SQLite selection. This is not a
+ /// wire authorization or a way for a request to switch roots.
+@@ -154,6 +156,9 @@ pub struct OrdinaryLlvmProjection {
+     pub compiler_image: NodeId,
+     pub digest: NodeId,
+     pub partition: String,
++    /// Present only on an installed IR response. Never grants publication.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub retained_hit: Option<bool>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub builder: Option<OrdinaryLlvmBuilderWitness>,
+ }
+@@ -187,6 +192,7 @@ mod tests {
+             version: ORDINARY_LLVM_PROJECTION_VERSION,
+             source_root: root, profile: "dev".into(), compiler_image: image, digest,
+             partition: "; ordinary fixture\n".into(), builder: None,
++            retained_hit: None,
+         };
+         let existing = serde_json::json!({
+             "version": 1, "source_root": root, "profile": "dev", "compiler_image": image, "digest": digest,
 diff --git a/crates/wosy-protocol/src/canonical_check_snapshot.rs b/crates/wosy-protocol/src/canonical_check_snapshot.rs
 index 942cdb6..e662584 100644
 --- a/crates/wosy-protocol/src/canonical_check_snapshot.rs
@@ -9968,24 +10756,34 @@ index 942cdb6..e662584 100644
 +    }
 +}
 diff --git a/crates/wosy-protocol/src/lib.rs b/crates/wosy-protocol/src/lib.rs
-index acc34ef..ac9059d 100644
+index acc34ef..bc67c65 100644
 --- a/crates/wosy-protocol/src/lib.rs
 +++ b/crates/wosy-protocol/src/lib.rs
-@@ -108,6 +108,9 @@ pub enum Kind {
+@@ -23,7 +23,7 @@ pub use build_diagnostics::{
+     BuildDiagnosticResponse, BuildSourceSelection, BuildSessionCommand, BuildSessionCommandId,
+     BuildSessionRefusal, BuildSessionReply, BuildSessionRequest, BuildSessionResponse, OrdinaryLlvmBuilderWitness, OrdinaryLlvmProjection,
+     BASE_DECLARATION_PROJECTION_VERSION, BUILD_DIAGNOSTIC_VERSION, BUILD_RECONCILIATION_VERSION,
+-    ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION, ORDINARY_LLVM_BUILDER_INPUT_VERSION, ORDINARY_LLVM_PROJECTION_VERSION,
++    ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION, ORDINARY_LLVM_BUILDER_INPUT_VERSION, ORDINARY_LLVM_PROJECTION_VERSION, RETAINED_EXECUTABLE_BUILDER_IR_VERSION,
+ };
+ #[cfg(all(target_os = "linux", feature = "native-diagnostics"))]
+ pub mod native_diagnostics;
+@@ -108,6 +108,10 @@ pub enum Kind {
      SemanticCheckQuery,
      SemanticCheckScalarFact,
      SemanticCheckQueryWithFact,
 +    SemanticCheckSelection,
 +    CheckSelectionFiles,
 +    CheckSelectionQueries,
++    RetainedExecutableLlvm,
  }
 
  impl Kind {
-@@ -119,6 +122,7 @@ impl Kind {
+@@ -119,6 +123,7 @@ impl Kind {
              BaseDeclarations, ModuleDeclarations, BuildDiagnosticReceipt, SavedBuildDiagnostic,
              SemanticSnapshot, SemanticComptime, SemanticBuild, SemanticCheck, SemanticCheckPartial, SemanticCheckModulePartial,
              SemanticCheckQuery, SemanticCheckScalarFact, SemanticCheckQueryWithFact,
-+            SemanticCheckSelection, CheckSelectionFiles, CheckSelectionQueries,
++            SemanticCheckSelection, CheckSelectionFiles, CheckSelectionQueries, RetainedExecutableLlvm,
          ];
          tags.get(tag.checked_sub(1)? as usize).copied()
      }

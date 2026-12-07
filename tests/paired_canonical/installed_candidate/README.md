@@ -126,3 +126,13 @@ executable outside the lane with
 `--exact installed_main_flow::retained_graph_test::same_graph_accepts_authored_and_check_sessions_for_distinct_projects`.
 The test verifies the real shared graph implementation with isolated
 Native64 and WASM32 projects, not Unix pathname socket deployment.
+
+The rooted Build recipe also tests selected structured IR through the
+existing authenticated conversation. The daemon's persistent graph
+restores the same IR after reopening SurrealKV and after an edit to a
+declared typed comment, while an executable edit derives new IR. The
+client only renders the returned partition with the same textual LLVM
+writer. The test asserts the actual retained-hit flag, not merely equal
+bytes. Run alongside the original graph test by filtering the already
+compiled `wosy` test harness with `installed_main_flow::retained_graph_test`
+outside the build lane.
