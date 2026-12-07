@@ -160,10 +160,10 @@ index 8d3e53e..1634573 100644
      ) -> Self {
 diff --git a/crates/wosy-cli/src/artifact_reuse/objects.rs b/crates/wosy-cli/src/artifact_reuse/objects.rs
 new file mode 100644
-index 0000000..e04b115
+index 0000000..67f123d
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/objects.rs
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,201 @@
 +//! Candidate CAS admission for bytes whose exact artifact inputs and signer
 +//! have already been checked. This module neither selects nor runs an artifact.
 +use std::{
@@ -242,6 +242,10 @@ index 0000000..e04b115
 +        }
 +        Ok(Self { directory })
 +    }
++
++    /// Sustain a durable catalogue acknowledgement even if a concurrent
++    /// writer renamed the verified object immediately before this reader.
++    pub(super) fn sync_directory(&self) -> io::Result<()> { self.directory.sync_all() }
 +
 +    /// A missing object is a cache miss and never a current manifest.
 +    pub(super) fn retain(&self, digest: blake3::Hash, length: u64) -> io::Result<Option<ArtifactObject>> {
@@ -478,10 +482,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..e130736
+index 0000000..bb9a5ca
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,299 @@
+@@ -0,0 +1,368 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -675,6 +679,56 @@ index 0000000..e130736
 +    seal_selected_object(roots, codegen, accepted.content, object).map(Some)
 +}
 +
++/// Admit a signed offer only against the selected locked Git dependency.
++/// The catalogue acknowledgement follows durable blob custody; a failure
++/// can leave an unreferenced object, never an acknowledged missing blob.
++pub(super) async fn record_catalogue_artifact(
++    project: &Path, dependency: &str, roots: &ArtifactRoots, codegen: &ArtifactCodegen,
++    offer: &wosy_protocol::ArtifactCatalogueOffer, payload: impl std::io::Read,
++    cas: &super::objects::ArtifactObjects, store: &wosy_daemon::SourceStore,
++) -> Result<Option<SelectedLockedArtifact>> {
++    let Some(authority) = LockedArtifactAuthority::read(project, dependency)? else { return Ok(None); };
++    record_catalogue_under_authority(&authority, roots, codegen, offer, payload, cas, store).await
++}
++
++async fn record_catalogue_under_authority(
++    authority: &LockedArtifactAuthority, roots: &ArtifactRoots, codegen: &ArtifactCodegen,
++    offer: &wosy_protocol::ArtifactCatalogueOffer, payload: impl std::io::Read,
++    cas: &super::objects::ArtifactObjects, store: &wosy_daemon::SourceStore,
++) -> Result<Option<SelectedLockedArtifact>> {
++    let Some(selected) = select_offer_under_authority(authority, roots, codegen, offer, payload, cas)? else {
++        return Ok(None);
++    };
++    cas.sync_directory()?;
++    store.remember_artifact_candidate(offer).await?;
++    Ok(Some(selected))
++}
++
++/// Reopen only candidates for the active locked revision, exact variant
++/// key and currently declared signers. The surviving manifest and local
++/// bytes are authenticated again; persistence alone never permits Run.
++pub(super) fn select_catalogue_artifact(
++    project: &Path, dependency: &str, roots: &ArtifactRoots, codegen: &ArtifactCodegen,
++    cas: &super::objects::ArtifactObjects, store: &wosy_daemon::SourceStore,
++) -> Result<Option<SelectedLockedArtifact>> {
++    let Some(authority) = LockedArtifactAuthority::read(project, dependency)? else { return Ok(None); };
++    select_catalogue_under_authority(&authority, roots, codegen, cas, store)
++}
++
++fn select_catalogue_under_authority(
++    authority: &LockedArtifactAuthority, roots: &ArtifactRoots, codegen: &ArtifactCodegen,
++    cas: &super::objects::ArtifactObjects, store: &wosy_daemon::SourceStore,
++) -> Result<Option<SelectedLockedArtifact>> {
++    let key = wosy_protocol::NodeId(*super::ArtifactKey::from_selected_inputs(roots, codegen)?.digest().as_bytes());
++    for signer in authority.keys.keys() {
++        let Some(offer) = store.artifact_candidate(key, &authority.revision, signer)? else { continue; };
++        if let Some(selected) = select_retained_offer_under_authority(authority, roots, codegen, &offer, cas)? {
++            return Ok(Some(selected));
++        }
++    }
++    Ok(None)
++}
++
 +fn seal_selected_object(
 +    roots: &ArtifactRoots, codegen: &ArtifactCodegen, digest: blake3::Hash,
 +    object: super::objects::ArtifactObject,
@@ -775,6 +829,25 @@ index 0000000..e130736
 +        offer.signature[0] ^= 1;
 +        assert_eq!(select_offer_under_authority(&authority, &roots(), &codegen(), &offer, bytes.as_slice(), &cas)
 +            .unwrap().unwrap().variant, retained.variant);
++        let catalogue_path = directory.join("artifact-catalogue");
++        std::fs::DirBuilder::new().mode(0o700).create(&catalogue_path).unwrap();
++        let store = wosy_daemon::SourceStore::open(&catalogue_path, 1 << 20).unwrap();
++        assert!(select_catalogue_under_authority(&authority, &roots(), &codegen(), &cas, &store).unwrap().is_none());
++        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
++        offer.signature[0] ^= 1;
++        assert!(runtime.block_on(record_catalogue_under_authority(&authority, &roots(), &codegen(), &offer,
++            MustNotRead, &cas, &store)).unwrap().is_none());
++        assert!(store.artifact_candidate(offer.artifact_key, &offer.locked_revision, &offer.signing_key).unwrap().is_none());
++        offer.signature[0] ^= 1;
++        assert!(runtime.block_on(record_catalogue_under_authority(&authority, &roots(), &codegen(), &offer,
++            bytes.as_slice(), &cas, &store)).unwrap().is_some());
++        runtime.block_on(store.close()).unwrap();
++        let reopened = wosy_daemon::SourceStore::open(&catalogue_path, 1 << 20).unwrap();
++        let found = select_catalogue_under_authority(&authority, &roots(), &codegen(), &cas, &reopened).unwrap().unwrap();
++        assert_eq!(found.image.digest, digest);
++        assert!(select_catalogue_under_authority(&changed_authority, &roots(), &codegen(), &cas, &reopened).unwrap().is_none());
++        assert!(select_catalogue_under_authority(&authority, &roots(), &changed, &cas, &reopened).unwrap().is_none());
++        runtime.block_on(reopened.close()).unwrap();
 +        let mut signature = signature;
 +        signature[0] ^= 1;
 +        let invalid = SignedClaim { key: "fixture", manifest: &manifest, signature: &signature };
