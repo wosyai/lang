@@ -422,6 +422,8 @@ pub(super) fn expression_span(expression: &ScalarExpression) -> ByteSpan {
         | ScalarExpression::ValueField { span, .. }
         | ScalarExpression::StructLiteral { span, .. }
         | ScalarExpression::ArrayLiteral { span, .. }
+        | ScalarExpression::GeneratedArray { span, .. }
+        | ScalarExpression::IndexedCall { span, .. }
         | ScalarExpression::Binary { span, .. }
         | ScalarExpression::Unary { span, .. }
         | ScalarExpression::Call { span, .. }
@@ -4201,8 +4203,16 @@ fn check_expression_type_in_module(
             overloads,
             inference,
         ),
+        ScalarExpression::IndexedCall { place, arguments, span } => {
+            let callable = projected_path_type_in_module(ProjectedAccess::Read, place, scope, module, modules, diagnostics, overloads, inference);
+            inference.record_place_type(place, &callable);
+            validate_indexed_callable_arguments(
+                expression, &callable, arguments, *span, scope, visible_names, folded_names,
+                TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference,
+            )
+        }
         ScalarExpression::StructLiteral { .. } => ScalarType::Error,
-        ScalarExpression::ArrayLiteral { span, .. } => {
+        ScalarExpression::ArrayLiteral { span, .. } | ScalarExpression::GeneratedArray { span, .. } => {
             diagnostics.push(module_diagnostic(
                 module,
                 "B0003",
@@ -5145,6 +5155,12 @@ fn check_expression_type_in_module_expected(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
+    if let ScalarExpression::GeneratedArray { factory, count, span } = expression {
+        return check_generated_array(
+            factory, count, *span, expected, scope, visible_names, folded_names,
+            TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference,
+        );
+    }
     if let ScalarExpression::CallableLiteral(literal) = expression {
         return check_callable_literal(
             literal, expected, scope, visible_names, folded_names, TailConditionalTyping::Module { module, modules },
@@ -7654,6 +7670,16 @@ fn validate_unit_if_position(
                 validate_unit_if_position(&field.value, false, source, diagnostics);
             }
         }
+        ScalarExpression::GeneratedArray { factory, count, .. } => {
+            validate_unit_if_position(factory, false, source, diagnostics);
+            validate_unit_if_position(count, false, source, diagnostics);
+        }
+        ScalarExpression::IndexedCall { place, arguments, .. } => {
+            validate_unit_if_position_in_place(place, source, diagnostics);
+            for argument in arguments {
+                validate_unit_if_position(argument, false, source, diagnostics);
+            }
+        }
         ScalarExpression::ArrayLiteral { elements, .. } => {
             for element in elements {
                 validate_unit_if_position(element, false, source, diagnostics);
@@ -8356,6 +8382,16 @@ impl<'tree> StaticUseAnalyzer<'tree> {
             ScalarExpression::StructLiteral { fields, .. } => {
                 for field in fields {
                     self.expression(&field.value);
+                }
+            }
+            ScalarExpression::GeneratedArray { factory, count, .. } => {
+                self.expression(factory);
+                self.expression(count);
+            }
+            ScalarExpression::IndexedCall { place, arguments, .. } => {
+                self.place(place);
+                for argument in arguments {
+                    self.expression(argument);
                 }
             }
             ScalarExpression::ArrayLiteral { elements, .. } => {
@@ -9167,8 +9203,16 @@ fn check_expression_type(
         ScalarExpression::IndexedRead { place, .. } => {
             projected_path_type(ProjectedAccess::Read, place, scope, program, diagnostics, overloads, inference)
         }
+        ScalarExpression::IndexedCall { place, arguments, span } => {
+            let callable = projected_path_type(ProjectedAccess::Read, place, scope, program, diagnostics, overloads, inference);
+            inference.record_place_type(place, &callable);
+            validate_indexed_callable_arguments(
+                expression, &callable, arguments, *span, scope, visible_names, folded_names,
+                TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference,
+            )
+        }
         ScalarExpression::StructLiteral { .. } => ScalarType::Error,
-        ScalarExpression::ArrayLiteral { span, .. } => {
+        ScalarExpression::ArrayLiteral { span, .. } | ScalarExpression::GeneratedArray { span, .. } => {
             diagnostics.push(diagnostic(
                 program,
                 "B0003",
@@ -10048,6 +10092,128 @@ fn expect_integer(
     }
 }
 
+fn validate_indexed_callable_arguments(
+    expression: &ScalarExpression,
+    callable: &ScalarType,
+    arguments: &[ScalarExpression],
+    span: ByteSpan,
+    scope: &BTreeMap<String, ScalarType>,
+    visible_names: &BTreeSet<String>,
+    folded_names: &BTreeMap<String, (String, ByteSpan)>,
+    typing: TailConditionalTyping<'_>,
+    diagnostics: &mut Vec<super::Diagnostic>,
+    unsafe_context: bool,
+    overloads: &ScalarTypingView<'_>,
+    inference: &mut ScalarInferenceBuilder<'_>,
+) -> ScalarType {
+    let ScalarType::Callable { parameters, outputs } = callable else {
+        if !is_error_type(callable) {
+            diagnostics.push(typing.diagnostic("B0003", "indexed value is not callable", span));
+        }
+        return ScalarType::Error;
+    };
+    if arguments.len() != parameters.len() {
+        diagnostics.push(typing.diagnostic("B0004", "indexed call argument arity differs from its type", span));
+        return ScalarType::Error;
+    }
+    let initial_diagnostics = diagnostics.len();
+    for (argument, parameter) in arguments.iter().zip(parameters) {
+        let ty = typing.expression_type(
+            argument, Some(parameter), scope, visible_names, folded_names, diagnostics,
+            unsafe_context, overloads, inference,
+        );
+        typing.expect_type(parameter, &ty, expression_span(argument), diagnostics);
+    }
+    if diagnostics.len() != initial_diagnostics {
+        return ScalarType::Error;
+    }
+    inference.record_call_signature(expression, parameters, outputs, None);
+    scalar_call_result(outputs)
+}
+
+/// Derive fixed extent from total u64 arithmetic over authored constants.
+/// Exceeding a regular operation's valid domain is never fixed evidence;
+/// do not execute a callable or infer that a source identifier is constant.
+fn constant_unsigned_extent(expression: &ScalarExpression) -> Option<u64> {
+    match expression {
+        ScalarExpression::Integer { value, .. } => u64::try_from(value.clone()).ok(),
+        ScalarExpression::Binary { operator, left, right, .. } => {
+            let left = constant_unsigned_extent(left)?;
+            let right = constant_unsigned_extent(right)?;
+            match operator {
+                BinaryOperator::Add => left.checked_add(right),
+                BinaryOperator::Subtract => left.checked_sub(right),
+                BinaryOperator::Multiply => left.checked_mul(right),
+                BinaryOperator::Divide => left.checked_div(right),
+                BinaryOperator::Remainder => left.checked_rem(right),
+                BinaryOperator::BitAnd => Some(left & right),
+                BinaryOperator::BitOr => Some(left | right),
+                BinaryOperator::BitXor => Some(left ^ right),
+                _ => None,
+            }
+        }
+        ScalarExpression::Unary { operator: UnaryOperator::BitwiseNot, operand, .. } => {
+            constant_unsigned_extent(operand).map(|bits| !bits)
+        }
+        _ => None,
+    }
+}
+
+fn check_generated_array(
+    factory: &ScalarExpression,
+    count: &ScalarExpression,
+    span: ByteSpan,
+    expected: Option<&ScalarType>,
+    scope: &BTreeMap<String, ScalarType>,
+    visible_names: &BTreeSet<String>,
+    folded_names: &BTreeMap<String, (String, ByteSpan)>,
+    typing: TailConditionalTyping<'_>,
+    diagnostics: &mut Vec<super::Diagnostic>,
+    unsafe_context: bool,
+    overloads: &ScalarTypingView<'_>,
+    inference: &mut ScalarInferenceBuilder<'_>,
+) -> ScalarType {
+    let Some((element, exact)) = expected.and_then(|array| match array {
+        ScalarType::Array { element, length, .. } => Some((element, Some(*length))),
+        ScalarType::RuntimeArray { element, .. } => Some((element, None)),
+        _ => None,
+    }) else {
+        diagnostics.push(typing.diagnostic(
+            "B0003", "generated array requires an element type context", span,
+        ));
+        return ScalarType::Error;
+    };
+    let signature = ScalarType::Callable {
+        parameters: vec![ScalarType::U64],
+        outputs: ScalarOutputSequence {
+            outputs: vec![ScalarOutput { ty: element.as_ref().clone(), span }],
+            span,
+        },
+    };
+    let factory_type = typing.expression_type(
+        factory, Some(&signature), scope, visible_names, folded_names,
+        diagnostics, unsafe_context, overloads, inference,
+    );
+    typing.expect_type(&signature, &factory_type, expression_span(factory), diagnostics);
+    let count_type = typing.expression_type(
+        count, Some(&ScalarType::U64), scope, visible_names, folded_names,
+        diagnostics, unsafe_context, overloads, inference,
+    );
+    let length_span = expression_span(count);
+    typing.expect_type(&ScalarType::U64, &count_type, length_span, diagnostics);
+    let fixed = constant_unsigned_extent(count);
+    if exact.is_some_and(|required| fixed != Some(required)) {
+        diagnostics.push(typing.diagnostic(
+            "B0003", "generated extent does not match the fixed array receiver", length_span,
+        ));
+        return ScalarType::Error;
+    }
+    match fixed {
+        Some(length) => ScalarType::Array { element: element.clone(), length, length_span, span },
+        None => ScalarType::RuntimeArray { element: element.clone(), span },
+    }
+}
+
 fn expression_type_expected(
     expression: &ScalarExpression,
     expected: &ScalarType,
@@ -10088,6 +10254,12 @@ fn check_expression_type_expected(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
+    if let ScalarExpression::GeneratedArray { factory, count, span } = expression {
+        return check_generated_array(
+            factory, count, *span, Some(expected), scope, visible_names, folded_names,
+            TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference,
+        );
+    }
     if let ScalarExpression::CallableLiteral(literal) = expression {
         return check_callable_literal(
             literal, Some(expected), scope, visible_names, folded_names, TailConditionalTyping::Program(program),

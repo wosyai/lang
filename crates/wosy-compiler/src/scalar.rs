@@ -964,6 +964,8 @@ enum ScalarExpressionIdentity {
     IndexedRead(ScalarPlaceIdentity),
     StructLiteral(Vec<(String, ScalarExpressionIdentity)>),
     ArrayLiteral(Vec<ScalarExpressionIdentity>),
+    GeneratedArray(Box<ScalarExpressionIdentity>, Box<ScalarExpressionIdentity>),
+    IndexedCall(ScalarPlaceIdentity, Vec<ScalarExpressionIdentity>),
     Binary(
         BinaryOperator,
         Box<ScalarExpressionIdentity>,
@@ -1118,6 +1120,13 @@ fn scalar_expression_identity(expression: &ScalarExpression) -> ScalarExpression
         ScalarExpression::ArrayLiteral { elements, .. } => ScalarExpressionIdentity::ArrayLiteral(
             elements.iter().map(scalar_expression_identity).collect(),
         ),
+        ScalarExpression::GeneratedArray { factory, count, .. } =>
+            ScalarExpressionIdentity::GeneratedArray(
+                Box::new(scalar_expression_identity(factory)), Box::new(scalar_expression_identity(count)),
+            ),
+        ScalarExpression::IndexedCall { place, arguments, .. } =>
+            ScalarExpressionIdentity::IndexedCall(scalar_place_identity(place),
+                arguments.iter().map(scalar_expression_identity).collect()),
         ScalarExpression::Binary {
             operator,
             left,
@@ -1920,6 +1929,16 @@ pub enum ScalarExpression {
     },
     ArrayLiteral {
         elements: Vec<ScalarExpression>,
+        span: ByteSpan,
+    },
+    GeneratedArray {
+        factory: Box<ScalarExpression>,
+        count: Box<ScalarExpression>,
+        span: ByteSpan,
+    },
+    IndexedCall {
+        place: ScalarPlace,
+        arguments: Vec<ScalarExpression>,
         span: ByteSpan,
     },
     Binary {
@@ -4627,6 +4646,25 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                 .expect("unsafe block"),
             true,
         )),
+        SyntaxKind::GeneratedArrayLiteral => {
+            let mut expressions = actual.children().filter(|child| child.kind() == SyntaxKind::Expression);
+            let factory = expressions.next().expect("generated array factory");
+            let count = expressions.next().expect("generated array count");
+            ScalarExpression::GeneratedArray {
+                factory: Box::new(derive_expression(&factory)), count: Box::new(derive_expression(&count)),
+                span: wosy_syntax::byte_span(actual),
+            }
+        }
+        SyntaxKind::IndexedCall => {
+            let receiver = actual.children().find(|child| child.kind() == SyntaxKind::IndexedPlace)
+                .expect("indexed callable place");
+            ScalarExpression::IndexedCall {
+                place: derive_place(&receiver),
+                arguments: actual.children().filter(|child| child.kind() == SyntaxKind::Expression)
+                    .map(|child| derive_expression(&child)).collect(),
+                span: wosy_syntax::byte_span(actual),
+            }
+        }
         SyntaxKind::ArrayLiteral => ScalarExpression::ArrayLiteral {
             elements: actual.children()
                 .filter(|child| child.kind() == SyntaxKind::Expression)
@@ -5195,7 +5233,9 @@ fn span_of(expression: &ScalarExpression) -> ByteSpan {
         | ScalarExpression::Dereference { span, .. }
         | ScalarExpression::IndexedRead { span, .. }
         | ScalarExpression::StructLiteral { span, .. }
-        | ScalarExpression::ArrayLiteral { span, .. } => *span,
+        | ScalarExpression::ArrayLiteral { span, .. }
+        | ScalarExpression::GeneratedArray { span, .. }
+        | ScalarExpression::IndexedCall { span, .. } => *span,
         ScalarExpression::Block(block) => block.span,
     }
 }

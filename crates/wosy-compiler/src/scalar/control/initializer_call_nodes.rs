@@ -20,6 +20,7 @@ pub(crate) struct InitializerCallNodes<'a> {
     members: HashMap<*const ScalarExpression, BoundInitializerMember<'a>>,
     call_signatures: HashMap<*const ScalarExpression, &'a CheckedCallSignature>,
     names: HashMap<*const ScalarExpression, &'a InitializationName>,
+    generated_array_types: HashMap<*const ScalarExpression, &'a ScalarType>,
     float_types: HashMap<*const ScalarExpression, &'a ScalarType>,
     match_outputs: HashMap<*const ScalarExpression, &'a [ScalarType]>,
     integer_conversion_sources: HashMap<*const ScalarExpression, &'a ScalarType>,
@@ -76,6 +77,7 @@ impl<'a> InitializerCallNodes<'a> {
             call_signatures: HashMap::new(),
             names: HashMap::new(),
             float_types: HashMap::new(),
+            generated_array_types: HashMap::new(),
             match_outputs: HashMap::new(),
             integer_conversion_sources: HashMap::new(),
             ordered_comparison_operands: HashMap::new(),
@@ -162,6 +164,11 @@ impl<'a> InitializerCallNodes<'a> {
                     }
                 }
             }
+            if matches!(expression, ScalarExpression::GeneratedArray { .. }) {
+                if let Some(ty) = topology.structure.checked_types.expressions.get(&ordinal) {
+                    nodes.generated_array_types.insert(std::ptr::from_ref(expression), ty);
+                }
+            }
             if matches!(expression, ScalarExpression::Float { .. }) {
                 if let Some(ty @ (ScalarType::F32 | ScalarType::F64)) =
                     topology.structure.checked_types.expressions.get(&ordinal)
@@ -192,6 +199,10 @@ impl<'a> InitializerCallNodes<'a> {
             ));
         }
         Ok(nodes)
+    }
+
+    pub(crate) fn checked_generated_array_type(&self, expression: &ScalarExpression) -> Option<&'a ScalarType> {
+        self.generated_array_types.get(&std::ptr::from_ref(expression)).copied()
     }
 
     pub(crate) fn checked_float_type(&self, expression: &ScalarExpression) -> Option<&'a ScalarType> {
@@ -1275,6 +1286,16 @@ impl<'a> Binder<'a, '_> {
             ScalarExpression::StructLiteral { fields, .. } => {
                 for (index, field) in fields.iter().enumerate() {
                     self.expression(parent, Edge::AggregateField(index), &field.value)?;
+                }
+            }
+            ScalarExpression::GeneratedArray { factory, count, .. } => {
+                self.expression(parent, Edge::GeneratedArrayFactory, factory)?;
+                self.expression(parent, Edge::GeneratedArrayExtent, count)?;
+            }
+            ScalarExpression::IndexedCall { place, arguments, .. } => {
+                self.place(parent, Edge::IndexedCallablePlace, place)?;
+                for (position, argument) in arguments.iter().enumerate() {
+                    self.expression(parent, Edge::CallArgument(position), argument)?;
                 }
             }
             ScalarExpression::ArrayLiteral { elements, .. } => {

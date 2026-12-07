@@ -103,6 +103,8 @@ pub enum SyntaxKind {
     CallableTypeSuffix,
     CallableLiteral,
     IgnoredCallableParameter,
+    GeneratedArrayLiteral,
+    IndexedCall,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -205,6 +207,8 @@ impl Language for WosyLanguage {
             90 => SyntaxKind::CallableTypeSuffix,
             91 => SyntaxKind::CallableLiteral,
             92 => SyntaxKind::IgnoredCallableParameter,
+            93 => SyntaxKind::GeneratedArrayLiteral,
+            94 => SyntaxKind::IndexedCall,
             _ => panic!("invalid syntax kind: {}", raw.0),
         }
     }
@@ -910,6 +914,8 @@ fn kind(rule: Rule) -> SyntaxKind {
         Rule::erased_array_suffix => SyntaxKind::ErasedArraySuffix,
         Rule::fixed_array_length => SyntaxKind::FixedArrayLength,
         Rule::array_literal => SyntaxKind::ArrayLiteral,
+        Rule::generated_array_literal => SyntaxKind::GeneratedArrayLiteral,
+        Rule::indexed_call => SyntaxKind::IndexedCall,
         Rule::binding_decl => SyntaxKind::BindingDecl,
         Rule::local_binding => SyntaxKind::LocalBinding,
         Rule::allocation_binding => SyntaxKind::ReceiverList,
@@ -2762,6 +2768,26 @@ mod tests {
         assert_eq!(literal.text().to_string(), "fn(other) { add(other) }");
         let span = byte_span(&literal);
         assert_eq!(&text[span.start as usize..span.end as usize], literal.text().to_string());
+    }
+
+    #[test]
+    fn generated_callable_array_and_indexed_invocation_are_lossless() {
+        let text = r#"%%start
+u64 count = 5;
+u64()[] operations = [fn(index) { fn() { index } }; count];
+u64 answer = operations[3]();
+%%end"#;
+        let result = parse(identity(), text.into(), &[]);
+        assert!(result.is_valid(), "{:?}", result.errors);
+        assert_eq!(result.reconstruct(), text);
+        let generator = result.root.descendants()
+            .find(|node| node.kind() == SyntaxKind::GeneratedArrayLiteral).unwrap();
+        let operands = generator.children().filter(|node| node.kind() == SyntaxKind::Expression)
+            .map(|node| node.text().to_string()).collect::<Vec<_>>();
+        assert_eq!(operands, ["fn(index) { fn() { index } }", "count"]);
+        let call = result.root.descendants()
+            .find(|node| node.kind() == SyntaxKind::IndexedCall).unwrap();
+        assert_eq!(call.text().to_string(), "operations[3]()");
     }
 
     #[test]

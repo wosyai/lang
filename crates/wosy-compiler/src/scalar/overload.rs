@@ -562,6 +562,16 @@ fn record_expression_overload_selection(
                 record_expression_overload_selection(&mut field.value, None, scope, overloads);
             }
         }
+        ScalarExpression::GeneratedArray { factory, count, .. } => {
+            record_expression_overload_selection(factory, None, scope, overloads);
+            record_expression_overload_selection(count, Some(&ScalarType::U64), scope, overloads);
+        }
+        ScalarExpression::IndexedCall { place, arguments, .. } => {
+            record_place_overload_selections(place, scope, overloads);
+            for argument in arguments {
+                record_expression_overload_selection(argument, None, scope, overloads);
+            }
+        }
         ScalarExpression::ArrayLiteral { elements, .. } => {
             for element in elements {
                 record_expression_overload_selection(element, None, scope, overloads);

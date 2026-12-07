@@ -8013,6 +8013,52 @@ struct _ { u64 field; }
 }
 
 #[test]
+fn generated_arrays_use_one_typed_extent_and_indexed_callable_selection() {
+    for text in [
+        "%%start
+u64(u64) twice = fn(index) { index * 2 };
+u64[3] fixed = [twice; 1 + 2];
+u64[] widened = [twice; 3];
+%%end",
+        "%%start
+u64() count = fn { 4 };
+u64()[] operations = [fn(index) { fn() { index } }; count()];
+u64 first = operations[0]();
+%%end",
+        "%%start
+u64()[0] operations = [fn(_) { fn() { 7 } }; 0];
+%%end",
+    ] {
+        let result = validate_text(text);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    }
+
+    for (message, text) in [
+        ("generated extent does not match the fixed array receiver", "%%start
+u64(u64) identity = fn(index) { index };
+u64[2] values = [identity; 3];
+%%end"),
+        ("generated extent does not match the fixed array receiver", "%%start
+u64() count = fn { 2 };
+u64(u64) identity = fn(index) { index };
+u64[2] values = [identity; count()];
+%%end"),
+        ("indexed value is not callable", "%%start
+u64[1] numbers = [1];
+u64 value = numbers[0]();
+%%end"),
+        ("indexed call argument arity differs from its type", "%%start
+u64()[1] operations = [fn() { 7 }];
+u64 value = operations[0](1);
+%%end"),
+    ] {
+        let result = validate_text(text);
+        assert!(result.diagnostics.iter().any(|diagnostic| diagnostic.message == message),
+            "expected {message:?}; actual {:?}", result.diagnostics);
+    }
+}
+
+#[test]
 fn uninitialized_arrays_reject_by_value_callable_elements_without_rejecting_indirection() {
     let invalid = "%%start
 struct Holder { u64() action; }

@@ -1232,3 +1232,107 @@ pub(super) fn extract_output<'ctx, 'module>(
     }
     Ok(EmitValue::Basic(extracted.into()))
 }
+
+/// The array type and factory signature come from checked authored
+/// occurrences. In particular, a runtime count supplies only one extent.
+pub(super) fn emit_generated_array<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    ty: &ScalarType,
+       factory: &ScalarExpression,
+    count: &ScalarExpression,
+    site: wosy_syntax::ByteSpan,
+    path: ExpressionPath<'_>,
+) -> Result<EmitValue<'ctx>, String> {
+    let (element, fixed) = match ty {
+        ScalarType::Array { element, .. } => (element.as_ref(), true),
+        ScalarType::RuntimeArray { element, .. } => (element.as_ref(), false),
+        _ => return Err("generated array lacks its checked array type".into()),
+    };
+    let signature = ScalarType::Callable {
+        parameters: vec![ScalarType::U64],
+        outputs: crate::ScalarOutputSequence {
+            outputs: vec![crate::ScalarOutput { ty: element.clone(), span: site }],
+            span: site,
+        },
+    };
+    let factory_signature = &signature;
+    let factory_value = match path {
+        ExpressionPath::Single => emit_typed_expression(context, state, factory, factory_signature)?,
+        ExpressionPath::Project { module, modules } => emit_project_typed_expression(
+            context, state, factory, factory_signature, module, modules,
+        )?,
+    };
+    // Own a snapshot across count evaluation and the whole loop. A count
+    // expression may legitimately replace the author's callable binding.
+    let factory_slot = entry_storage_alloca(context, state, factory_signature, "generated_factory")?;
+    if !super::expression_delivers_capture_root(factory) {
+        super::capture_transport_value(context, state, factory_value.clone(), factory_signature,
+            super::CaptureTransport::Hold)?;
+    }
+    store_value(context, state, factory_slot, factory_signature, factory_value)?;
+    let extent = take_basic(match path {
+        ExpressionPath::Single => emit_typed_expression(context, state, count, &ScalarType::U64)?,
+        ExpressionPath::Project { module, modules } => emit_project_typed_expression(
+            context, state, count, &ScalarType::U64, module, modules,
+        )?,
+    })?.into_int_value();
+    let backing = if fixed {
+        entry_storage_alloca(context, state, ty, "generated_array")?
+    } else {
+        super::emit_runtime_array_allocation(context, state, element, extent)?
+    };
+    let origin = state.builder.get_insert_block()
+        .ok_or("generated array initializer has no LLVM block")?;
+    let function = origin.get_parent().ok_or("generated array initializer has no LLVM function")?;
+    let test = context.append_basic_block(function, "generate_test");
+    let body = context.append_basic_block(function, "generate_body");
+    let end = context.append_basic_block(function, "generate_end");
+    state.builder.build_unconditional_branch(test).map_err(builder_error)?;
+    state.builder.position_at_end(test);
+    let induction = state.builder.build_phi(context.i64_type(), "generate_index")
+        .map_err(builder_error)?;
+    induction.add_incoming(&[(&context.i64_type().const_zero(), origin)]);
+    let index = induction.as_basic_value().into_int_value();
+    let has_element = state.builder.build_int_compare(
+        IntPredicate::ULT, index, extent, "generate_has_element",
+    ).map_err(builder_error)?;
+    state.builder.build_conditional_branch(has_element, body, end).map_err(builder_error)?;
+    state.builder.position_at_end(body);
+    let value = callable_value::invoke_factory_index(
+        context, state, factory_slot, factory_signature, site, index,
+    )?;
+    let index_pointer = state.builder.build_int_cast(
+        index, pointer_integer_type(context, state.target_layout), "generate_storage_index",
+    ).map_err(builder_error)?;
+    let location = if fixed {
+        let backing_type = storage_type(context, ty, state.layouts, state.target_layout)?;
+        // The fixed extent agrees by static type validation. No dynamic equality test.
+        unsafe { state.builder.build_in_bounds_gep(backing_type, backing,
+            &[context.i32_type().const_zero(), index_pointer], "generated_element") }
+    } else {
+        let element_type = storage_type(context, element, state.layouts, state.target_layout)?;
+        // Allocation has already validated the single byte extent for the target.
+        unsafe { state.builder.build_in_bounds_gep(element_type, backing,
+            &[index_pointer], "generated_element") }
+    }.map_err(builder_error)?;
+    // Function return transfers ownership of the produced element to the array.
+    store_value(context, state, location, element, value)?;
+    let next = state.builder.build_int_add(
+        index, context.i64_type().const_int(1, false), "generate_next",
+    ).map_err(builder_error)?;
+    let latch = state.builder.get_insert_block().ok_or("generated loop lost its latch")?;
+    state.builder.build_unconditional_branch(test).map_err(builder_error)?;
+    induction.add_incoming(&[(&next, latch)]);
+    state.builder.position_at_end(end);
+    let descriptor = state.builder.build_load(
+        callable_descriptor_type(context), factory_slot, "retire_generated_factory",
+    ).map_err(builder_error)?;
+    super::capture_transport_value(context, state, EmitValue::Basic(descriptor),
+        factory_signature, super::CaptureTransport::Release)?;
+    if fixed {
+        Ok(EmitValue::Basic(backing.into()))
+    } else {
+        Ok(EmitValue::Basic(super::runtime_array::descriptor(context, state.builder, backing, extent)?.into()))
+    }
+}

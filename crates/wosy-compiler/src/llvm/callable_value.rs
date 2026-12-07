@@ -236,10 +236,56 @@ pub(super) fn invoke<'ctx, 'module>(
     arguments: &[ScalarExpression],
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<EmitValue<'ctx>, String> {
+    invoke_with_arguments(
+        context, state, location, checked_signature, span, arguments.len(),
+        |state, parameters| expression::emit_contextual_arguments(
+            context, state, arguments, parameters, project,
+        ),
+    )
+}
+
+/// Factory indices are typed instructions bound by the generated array loop;
+/// they are not invented ScalarExpressions and have no independent syntax.
+pub(super) fn invoke_factory_index<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    location: PointerValue<'ctx>,
+    checked_signature: &ScalarType,
+    span: wosy_syntax::ByteSpan,
+    index: inkwell::values::IntValue<'ctx>,
+) -> Result<EmitValue<'ctx>, String> {
+    let ScalarType::Callable { parameters, outputs } = checked_signature else {
+        return Err("generated array factory has no checked signature".into());
+    };
+    if parameters.as_slice() != &[ScalarType::U64] || outputs.outputs.len() != 1
+        || index.get_type() != context.i64_type()
+    {
+        return Err("generated array factory must accept one u64 index and produce one value".into());
+    }
+    invoke_with_arguments(context, state, location, checked_signature, span, 1, |_, _| {
+        Ok(expression::ArgumentsWithFrameRoots {
+            values: vec![EmitValue::Basic(index.into())],
+            roots: Vec::new(),
+        })
+    })
+}
+
+fn invoke_with_arguments<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    location: PointerValue<'ctx>,
+    checked_signature: &ScalarType,
+    span: wosy_syntax::ByteSpan,
+    arguments_count: usize,
+    emit_arguments: impl FnOnce(
+        &mut EmitState<'ctx, 'module>,
+        &[ScalarType],
+    ) -> Result<expression::ArgumentsWithFrameRoots<'ctx>, String>,
+) -> Result<EmitValue<'ctx>, String> {
     let ScalarType::Callable { parameters, outputs } = checked_signature else {
         return Err("indirect LLVM call lacks its checked signature".into());
     };
-    if arguments.len() != parameters.len() {
+    if arguments_count != parameters.len() {
         return Err("indirect LLVM call arity differs from its checked signature".into());
     }
     let (bare, inline) = ordinary_entry_type(context, state, checked_signature)?;
@@ -260,7 +306,7 @@ pub(super) fn invoke<'ctx, 'module>(
         capture.runtime.retain_selected_view(state.builder, env)).transpose()?;
     // Load the selected value before argument evaluation can write the same slot.
     let expression::ArgumentsWithFrameRoots { values, roots } =
-        expression::emit_contextual_arguments(context, state, arguments, parameters, project)?;
+        emit_arguments(state, parameters)?;
     let mut values = values.into_iter().map(take_basic).map(|value| value.map(Into::into))
         .collect::<Result<Vec<BasicMetadataValueEnum<'ctx>>, _>>()?;
     let slots = expression::stage_checked_return_sidecars(context, state, &sidecars, &mut values)?;

@@ -1010,6 +1010,13 @@ fn extend_return_bindings_from_expression(
     expression: &ScalarExpression,
 ) {
     match expression {
+        ScalarExpression::GeneratedArray { factory, count, .. } => {
+            extend_return_bindings_from_expression(bindings, factory);
+            extend_return_bindings_from_expression(bindings, count);
+        }
+        ScalarExpression::IndexedCall { arguments, .. } => {
+            for arg in arguments { extend_return_bindings_from_expression(bindings, arg); }
+        }
         ScalarExpression::CallableLiteral(_) => {}
         ScalarExpression::Match { arms, .. } => {
             for arm in arms { bindings.extend(return_bindings(&arm.body)); }
@@ -1062,6 +1069,7 @@ fn escaped_runtime_array_owners(
     visited: &mut BTreeSet<String>,
 ) -> BTreeSet<String> {
     match expression {
+        ScalarExpression::GeneratedArray { .. } | ScalarExpression::IndexedCall { .. } => BTreeSet::new(),
         ScalarExpression::CallableLiteral(_) => BTreeSet::new(),
         ScalarExpression::Match { arms, .. } => arms.iter()
             .flat_map(|arm| escaped_runtime_array_owners_in_block(&arm.body, bindings, visited)).collect(),

@@ -2309,7 +2309,8 @@ fn expression_delivers_capture_root(expression: &ScalarExpression) -> bool {
         ScalarExpression::Call { .. } | ScalarExpression::CallableLiteral(_) | ScalarExpression::Assignment(_)
             | ScalarExpression::Block(_) | ScalarExpression::If { .. } | ScalarExpression::Match { .. }
             | ScalarExpression::StructLiteral { .. } | ScalarExpression::ArrayLiteral { .. }
-            | ScalarExpression::EnumConstructor { .. }
+            | ScalarExpression::EnumConstructor { .. } | ScalarExpression::GeneratedArray { .. }
+            | ScalarExpression::IndexedCall { .. }
     )
 }
 
@@ -2759,6 +2760,8 @@ fn runtime_array_assignment_provenance(
         }
         ScalarExpression::Member { .. }
         | ScalarExpression::ArrayLiteral { .. }
+        | ScalarExpression::GeneratedArray { .. }
+        | ScalarExpression::IndexedCall { .. }
         | ScalarExpression::If { .. }
         | ScalarExpression::Match { .. }
         | ScalarExpression::Block(_) => RuntimeArrayAssignmentProvenance {

@@ -261,6 +261,14 @@ fn resolve_expression_type_operands(
                 resolve(&mut field.value);
             }
         }
+        ScalarExpression::GeneratedArray { factory, count, .. } => {
+            resolve(factory);
+            resolve(count);
+        }
+        ScalarExpression::IndexedCall { place, arguments, .. } => {
+            resolve_assignment_selector_types(place, resolve);
+            arguments.iter_mut().for_each(resolve);
+        }
         ScalarExpression::ArrayLiteral { elements, .. } => {
             for element in elements {
                 resolve(element);
@@ -686,6 +694,16 @@ fn resolve_expression_places(
                     overloads,
                     owners,
                 );
+            }
+        }
+        ScalarExpression::GeneratedArray { factory, count, .. } => {
+            resolve_expression_places(factory, scope, program, names, unsafe_context, overloads, owners);
+            resolve_expression_places(count, scope, program, names, unsafe_context, overloads, owners);
+        }
+        ScalarExpression::IndexedCall { place, arguments, .. } => {
+            resolve_place(place, scope, program, names, unsafe_context, overloads, owners);
+            for argument in arguments {
+                resolve_expression_places(argument, scope, program, names, unsafe_context, overloads, owners);
             }
         }
         ScalarExpression::ArrayLiteral { elements, .. } => {
@@ -1693,6 +1711,16 @@ fn resolve_expression_module_places(
                     overloads,
                     owners,
                 );
+            }
+        }
+        ScalarExpression::GeneratedArray { factory, count, .. } => {
+            resolve_expression_module_places(factory, scope, module, modules, names, unsafe_context, declarations, current_module, overloads, owners);
+            resolve_expression_module_places(count, scope, module, modules, names, unsafe_context, declarations, current_module, overloads, owners);
+        }
+        ScalarExpression::IndexedCall { place, arguments, .. } => {
+            resolve_module_place(place, scope, module, modules, names, unsafe_context, declarations, current_module, overloads, owners);
+            for argument in arguments {
+                resolve_expression_module_places(argument, scope, module, modules, names, unsafe_context, declarations, current_module, overloads, owners);
             }
         }
         ScalarExpression::ArrayLiteral { elements, .. } => {

@@ -191,6 +191,14 @@ pub(super) fn emit_expression<'ctx, 'module>(
         ScalarExpression::Dereference { place, .. } => emit_place_value(context, state, place),
         ScalarExpression::ValueField { receiver, .. } =>
             emit_value_field(context, state, expression, receiver, None),
+        ScalarExpression::GeneratedArray { factory, count, span } => {
+            let ty = state.body_call_nodes.and_then(|nodes| nodes.checked_expression_type(expression))
+                .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.checked_generated_array_type(expression)))
+                .ok_or("generated array is missing its checked type")?;
+            memory::emit_generated_array(context, state, ty, factory, count, *span, ExpressionPath::Single)
+        }
+        ScalarExpression::IndexedCall { place, arguments, span } =>
+            emit_indexed_callable(context, state, place, arguments, *span, ExpressionPath::Single),
         ScalarExpression::IndexedRead { place, .. } => emit_place_value(context, state, place),
         ScalarExpression::Integer { value, .. } => Ok(EmitValue::Basic(
             context
@@ -348,6 +356,27 @@ pub(super) fn emit_expression<'ctx, 'module>(
     }
 }
 
+fn emit_indexed_callable<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    place: &crate::ScalarPlace,
+    arguments: &[ScalarExpression],
+    span: wosy_syntax::ByteSpan,
+    path: ExpressionPath<'_>,
+) -> Result<EmitValue<'ctx>, String> {
+    let project = match path {
+        ExpressionPath::Single => None,
+        ExpressionPath::Project { module, modules } => Some(ProjectCallScope { module, modules }),
+    };
+    let signature = match state.body_call_nodes.and_then(|nodes| nodes.checked_place_type(place)) {
+        Some(ty) => ty.clone(),
+        None => memory::qualified_projected_place_type(state, place, project)?
+            .ok_or("indexed call lacks the checked place type")?,
+    };
+    let location = place_pointer(context, state, place, project)?;
+    callable_value::invoke(context, state, location, &signature, span, arguments, project)
+}
+
 pub(super) fn emit_contextual_aggregate<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -385,6 +414,8 @@ pub(super) fn emit_contextual_runtime_array<'ctx, 'module>(
     let declared = match expression {
         ScalarExpression::If { .. } | ScalarExpression::Block(_) =>
             return emit_contextual_aggregate(context, state, expression, expected, path),
+        ScalarExpression::GeneratedArray { factory, count, span } =>
+            return memory::emit_generated_array(context, state, expected, factory, count, *span, path),
         ScalarExpression::ArrayLiteral { elements, .. } =>
             return memory::emit_array_literal(context, state, expected, elements),
         ScalarExpression::Name { name, .. } => memory::named_fixed_array_type(state, name),
@@ -569,6 +600,14 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
         ),
         ScalarExpression::ValueField { receiver, .. } =>
             emit_value_field(context, state, expression, receiver, Some((module, modules))),
+        ScalarExpression::GeneratedArray { factory, count, span } => {
+            let ty = state.body_call_nodes.and_then(|nodes| nodes.checked_expression_type(expression))
+                .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.checked_generated_array_type(expression)))
+                .ok_or("generated array is missing its checked type")?;
+            memory::emit_generated_array(context, state, ty, factory, count, *span, ExpressionPath::Project { module, modules })
+        }
+        ScalarExpression::IndexedCall { place, arguments, span } =>
+            emit_indexed_callable(context, state, place, arguments, *span, ExpressionPath::Project { module, modules }),
         ScalarExpression::IndexedRead { place, .. } => emit_place_value_in_project(
             context,
             state,

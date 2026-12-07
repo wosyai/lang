@@ -2082,6 +2082,30 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 );
                 Ok(ReferenceValue::Other)
             }
+            ScalarExpression::GeneratedArray { factory, count, .. } => {
+                self.expression_child(factory, scope, parent, OccurrenceEdge::GeneratedArrayFactory)?;
+                self.expression_child(count, scope, parent, OccurrenceEdge::GeneratedArrayExtent)?;
+                self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
+                Ok(ReferenceValue::Other)
+            }
+            ScalarExpression::IndexedCall { place, arguments, .. } => {
+                let place_ordinal = self.place_ordinal(parent, OccurrenceEdge::IndexedCallablePlace);
+                self.checked_place_read(place, expression, span, scope, CheckedReadSource::Place(place_ordinal))?;
+                for (position, argument) in arguments.iter().enumerate() {
+                    let argument_ordinal = self.expression_ordinal(parent, OccurrenceEdge::CallArgument(position));
+                    self.expression(argument, scope, argument_ordinal)?;
+                    self.move_value(argument, scope, argument_ordinal)?;
+                }
+                // The selected callable's provenance is not the array owner.
+                // An unproved checked result must never inherit that origin.
+                if matches!(calls.structure.checked_types.expressions.get(&ordinal), Some(ScalarType::CheckedReference { .. })) {
+                    self.uncomputed_point(CfgPointKind::Evaluate(expression.clone()), span, scope);
+                    Ok(ReferenceValue::Uncomputed)
+                } else {
+                    self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
+                    Ok(ReferenceValue::Other)
+                }
+            }
             ScalarExpression::ArrayLiteral { elements, .. } => {
                 let track_raw = !self.aggregate_facts.raw_formals.is_empty() || !self.aggregate_facts.formals.is_empty();
                 let mut operands = Vec::new();
@@ -5049,7 +5073,8 @@ impl ScalarDescriptorReplay<'_> {
             }
             CfgPointKind::Evaluate(ScalarExpression::StructLiteral { .. })
                 if self.passive.is_some_and(|proof| proof.literal == point.id) => {}
-            CfgPointKind::Evaluate(ScalarExpression::RawAddress { .. } | ScalarExpression::StructLiteral { .. } | ScalarExpression::ArrayLiteral { .. })
+            CfgPointKind::Evaluate(ScalarExpression::RawAddress { .. } | ScalarExpression::StructLiteral { .. } | ScalarExpression::ArrayLiteral { .. }
+                | ScalarExpression::GeneratedArray { .. } | ScalarExpression::IndexedCall { .. })
             | CfgPointKind::AssignThrough { .. } | CfgPointKind::MoveThrough { .. }
             | CfgPointKind::DeferredMoveThrough { .. } | CfgPointKind::Release { .. } | CfgPointKind::Invalidate { .. } => {
                 self.invalid = true;
@@ -6803,6 +6828,9 @@ pub(super) enum OccurrenceParent {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum OccurrenceEdge {
     CallArgument(usize),
+    GeneratedArrayFactory,
+    GeneratedArrayExtent,
+    IndexedCallablePlace,
     BinaryLeft,
     BinaryRight,
     UnaryOperand,
@@ -8518,6 +8546,17 @@ impl StructuralWalker<'_, '_> {
                     if let Some(id) = self.occurrence_typing.take_literal_field(&field.value) {
                         self.structure.literal_fields.insert(ordinal, id);
                     }
+                }
+            }
+            ScalarExpression::GeneratedArray { factory, count, .. } => {
+                self.expression(factory, names, types, parent, OccurrenceEdge::GeneratedArrayFactory)?;
+                self.expression(count, names, types, parent, OccurrenceEdge::GeneratedArrayExtent)?;
+            }
+            ScalarExpression::IndexedCall { place, arguments, .. } => {
+                self.place_at(place, names, types, parent, OccurrenceEdge::IndexedCallablePlace,
+                    ModuleStorageRole::Project)?;
+                for (position, argument) in arguments.iter().enumerate() {
+                    self.expression(argument, names, types, parent, OccurrenceEdge::CallArgument(position))?;
                 }
             }
             ScalarExpression::ArrayLiteral { elements, .. } => {
