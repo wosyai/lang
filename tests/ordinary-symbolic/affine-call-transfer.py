@@ -3853,6 +3853,18 @@ with tempfile.TemporaryDirectory(prefix="affine-calls-") as path:
                 (root/"src/main.w").write_text(text.strip()+"\n")
                 if name in namespace_children:
                     (root/"src/calc.w").write_text(namespace_children[name].strip()+"\n")
+                # Normal Check publishes one failing structural path. The
+                # selected downstream startup arm is observable after that
+                # initial receipt only in the explicit all-errors invocation.
+                if name in ("exact-startup-bool-return-initializes-false-module-value",
+                            "exact-startup-bool-return-initializes-true-module-value"):
+                    full = subprocess.run([cli,"check",scope,"--all-errors"], cwd=root,
+                                          capture_output=True, timeout=20)
+                    assert (full.returncode, full.stdout, full.stderr) == (code,b"",expected_stderr), full
+                    full_state = root / ".wosy/outputs/check/state.json"
+                    assert full_state.read_bytes() == authored_files[name]["state.json"]
+                    full_state.unlink()
+                    expected_stderr = b"BOOL-CALLEE"
                 res=subprocess.run([cli,"check",scope],cwd=root,capture_output=True,timeout=20)
                 print(target,scope,name,res.returncode,res.stdout,res.stderr,flush=True)
                 assert res.returncode==code,res
