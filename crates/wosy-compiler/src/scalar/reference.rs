@@ -1350,7 +1350,20 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     ReferenceAnalysisErrorReason::MissingResolvedBinding))?;
                 ReferenceAssignmentDestination::Resolved(self.reference_place(&target.place, id, None))
             } else {
-                self.assignment_destination(target, scope, ordinal)?
+                match self.assignment_destination(target, scope, ordinal)? {
+                    ReferenceAssignmentDestination::EvaluationOnly => {
+                        let declaration = self.call_sites.structure.module_storage_uses.iter()
+                            .find(|(_, uses)| uses.contains(&(ordinal, ModuleStorageRole::Replace)))
+                            .map(|(declaration, _)| declaration)
+                            .ok_or_else(|| self.missing_context(target.target_span,
+                                ReferenceAnalysisErrorReason::MissingResolvedBinding))?;
+                        let place = ScalarPlace::Name { name: target.target.clone(), span: target.target_span };
+                        ReferenceAssignmentDestination::Resolved(self.reference_place(
+                            &place, module_binding(declaration), None,
+                        ))
+                    }
+                    destination => destination,
+                }
             };
             destinations.push(destination);
         }
