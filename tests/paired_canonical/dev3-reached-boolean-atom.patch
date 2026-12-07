@@ -1,0 +1,191 @@
+--- a/crates/wosy-compiler/src/scalar/checker_project.rs
++++ b/crates/wosy-compiler/src/scalar/checker_project.rs
+@@ -2310,8 +2310,24 @@
+                     let evaluate=|| evaluate_initializer_predicate(predicate,storage,true,Some(reads));
+                     let session=failures.as_ref().and_then(|effects| effects.incremental_queries.as_ref());
+                     let value=match (session, passive_receiver) {
+-                        (Some(session), Some(receiver)) => session.evaluate_boolean(source,module.target_layout,
+-                            &receiver.name,receiver.span,predicate,storage,reads,evaluate),
++                        (Some(session), Some(receiver)) => {
++                            use super::checker_directive::InitializerLogic as Logic;
++                            match predicate {
++                                InitializerPredicate::Logic(nodes)
++                                    if nodes.iter().any(|node| matches!(node, Logic::And(..) | Logic::Or(..))) =>
++                                {
++                                    walk_initializer_logic_with_atoms(
++                                        nodes, storage, Some(reads), (), |(), _| Ok(()),
++                                        |(), _, _| Err(ProjectCheck::Unsupported),
++                                        |index, atom| session.evaluate_reached_boolean_atom(
++                                            source, module.target_layout, &receiver.name, index, atom, storage, reads,
++                                            || evaluate_initializer_predicate_in_scope(atom, storage, false, Some(reads), None)),
++                                    ).ok().flatten()
++                                }
++                                _ => session.evaluate_boolean(source,module.target_layout,
++                                    &receiver.name,receiver.span,predicate,storage,reads,evaluate),
++                            }
++                        }
+                         _ => evaluate(),
+                     };
+                     (value,false)
+@@ -5672,7 +5688,19 @@
+     reads:Option<QualifiedStartupReads<'_,'_>>,
+     locals:Option<&StartupLexicalValues>,
+     root:S,child:impl Fn(S,super::reference::OccurrenceEdge)->Result<S,ProjectCheck>,
++    evaluate_call:impl FnMut(S,&super::checker_directive::InitializerLogic,&[ObservedExactValue])->Result<Option<bool>,ProjectCheck>,
++) -> Result<Option<bool>,ProjectCheck> {
++    walk_initializer_logic_with_atoms(nodes, storage, reads, root, child, evaluate_call,
++        |_, atom| evaluate_initializer_predicate_in_scope(atom, storage, false, reads, locals))
++}
++
++#[cfg(feature = "internal-checker")]
++fn walk_initializer_logic_with_atoms<S:Copy>(
++    nodes: &[super::checker_directive::InitializerLogic], storage: &HashMap<ByteSpan, InitializerValue<'_>>,
++    reads:Option<QualifiedStartupReads<'_,'_>>,
++    root:S,child:impl Fn(S,super::reference::OccurrenceEdge)->Result<S,ProjectCheck>,
+     mut evaluate_call:impl FnMut(S,&super::checker_directive::InitializerLogic,&[ObservedExactValue])->Result<Option<bool>,ProjectCheck>,
++    mut evaluate_atom:impl FnMut(usize, &InitializerPredicate)->Option<bool>,
+ ) -> Result<Option<bool>,ProjectCheck> {
+     use super::checker_directive::{HypotheticalArgument as Argument,InitializerLogic as Logic};
+     use super::reference::OccurrenceEdge as Edge;
+@@ -5694,7 +5722,7 @@
+                     value=result;
+                 }
+                 Logic::HypotheticalCall {..} => work.push(Work::Arguments {call:index,at,next:0,base:values.len(),collect:false}),
+-                Logic::Atom(atom) => value=evaluate_initializer_predicate_in_scope(atom,storage,false,reads,locals).ok_or(ProjectCheck::Unsupported)?,
++                Logic::Atom(atom) => value=evaluate_atom(index, atom).ok_or(ProjectCheck::Unsupported)?,
+                 Logic::And(left,right) | Logic::Or(left,right) => work.extend([
+                     Work::Then(matches!(nodes[index],Logic::And(..)),*right,at),
+                     Work::Visit(*left,child(at,Edge::BinaryLeft)?),
+@@ -28052,6 +28080,68 @@
+         }
+     }
+
++    #[cfg(feature = "internal-checker")]
++    #[test]
++    fn ordinary_typed_boolean_query_reuse_follows_canonical_reached_atoms() {
++        #[derive(Default)]
++        struct Store {
++            values: RefCell<HashMap<[u8; 32], Vec<u8>>>,
++            visited: RefCell<Vec<(bool, [u8; 32])>>,
++        }
++        impl ScalarCheckQueryStore for Store {
++            fn load(&self, key: [u8; 32], _: &[[u8; 32]]) -> Option<Vec<u8>> {
++                self.values.borrow().get(&key).cloned()
++            }
++            fn save(&self, key: [u8; 32], _: &[[u8; 32]], bytes: &[u8]) {
++                self.values.borrow_mut().insert(key, bytes.to_vec());
++            }
++            fn restored(&self, key: [u8; 32], _: &[[u8; 32]]) {
++                self.visited.borrow_mut().push((true, key));
++            }
++            fn evaluated(&self, key: [u8; 32], _: &[[u8; 32]]) {
++                self.visited.borrow_mut().push((false, key));
++            }
++        }
++
++        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
++            let prepare = |left, right, revision| {
++                let text = format!(r#"%%start
++                    bool flag = {left} && {right};
++                    core.require(!flag, {{ .stdout = "active"; .stderr = ""; .code = 11; .files = []; }});
++                %%end"#);
++                let app = source("src/main.w", revision);
++                prepare_loaded_scalar_ordered_local_proof_contexts(
++                    vec![(declarations(&app, &text), Vec::new())], [], vec![app.clone()],
++                    ScalarPreparationInputs { target_layout }, ScalarCheckerScope::MainFlowOnly, Vec::new(),
++                ).unwrap()
++            };
++            let store = Rc::new(Store::default());
++            let (cold, work) = prepare("(4 < 1)", "(2 < 1)", "cold").run_main_flow_with_queries(store.clone());
++            assert!(cold.unwrap().directives.is_empty());
++            assert_eq!(work, ScalarCheckQueryWork { evaluated: 1, restored: 0 });
++            let first = store.visited.take();
++            let (skipped, work) = prepare("(4 < 1)", "(2 < 5)", "skipped").run_main_flow_with_queries(store.clone());
++            assert!(skipped.unwrap().directives.is_empty());
++            assert_eq!(work, ScalarCheckQueryWork { evaluated: 0, restored: 1 });
++            assert_eq!(store.visited.take(), [(true, first[0].1)]);
++
++            let (open, work) = prepare("(4 < 7)", "(2 < 5)", "open").run_main_flow_with_queries(store.clone());
++            let actual = open.unwrap();
++            let expected = prepare("(4 < 7)", "(2 < 5)", "open").run().unwrap();
++            assert_eq!(actual.directives, expected.directives);
++            assert_eq!(actual.directives.len(), 1);
++            assert_eq!(work, ScalarCheckQueryWork { evaluated: 2, restored: 0 });
++            let reached = store.visited.take();
++            assert_ne!(first[0].1, reached[0].1);
++            assert_ne!(reached[0].1, reached[1].1);
++
++            let (warm, work) = prepare("(4 < 7)", "(2 < 5)", "reopen").run_main_flow_with_queries(store.clone());
++            assert_eq!(work, ScalarCheckQueryWork { evaluated: 0, restored: 2 });
++            assert_eq!(warm.unwrap().directives.len(), 1);
++            assert_eq!(store.visited.take(), [(true, reached[0].1), (true, reached[1].1)]);
++        }
++    }
++
+     #[cfg(feature = "internal-checker")]
+     #[test]
+     fn ordinary_typed_query_reuse_survives_sibling_edit_and_reanchors_current_report() {
+--- a/crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs
++++ b/crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs
+@@ -85,22 +85,52 @@
+     ) -> Option<bool> {
+         let Some((key, dependencies)) = self.boolean_identity(source, layout, name, predicate, storage, reads)
+             else { return evaluate(); };
++        let value = self.restore_or_evaluate_boolean(key, &dependencies, evaluate)?;
++        self.boolean_outputs.borrow_mut().entry(owner(source)).or_default().insert(span, (key, value));
++        Some(value)
++    }
++
++    /// Invoked only when the canonical walk reaches this atom. The receipt
++    /// cannot bypass the enclosing walk or certify its path decision.
++    pub(super) fn evaluate_reached_boolean_atom(
++        &self, source: &SourceIdentity, layout: ScalarTargetLayout, name: &str, occurrence: usize,
++        atom: &Predicate, storage: &HashMap<ByteSpan, InitializerValue<'_>>,
++        reads: QualifiedStartupReads<'_, '_>, evaluate: impl FnOnce() -> Option<bool>,
++    ) -> Option<bool> {
++        let mut h = blake3::Hasher::new_derive_key("wosy.check.reached-startup-boolean-atom.v1");
++        hash_owner(&mut h, source);
++        string(&mut h, name);
++        h.update(&(occurrence as u64).to_le_bytes());
++        h.update(&layout.pointer_size.to_le_bytes());
++        h.update(&layout.pointer_alignment.to_le_bytes());
++        let mut dependencies = Vec::new();
++        if self.boolean_atom(&mut h, &mut dependencies, source, layout, atom, storage, reads).is_none() {
++            return evaluate();
++        }
++        dependencies.sort_unstable();
++        dependencies.dedup();
++        h.update(&(dependencies.len() as u64).to_le_bytes());
++        for dependency in &dependencies { h.update(dependency); }
++        self.restore_or_evaluate_boolean(*h.finalize().as_bytes(), &dependencies, evaluate)
++    }
++
++    fn restore_or_evaluate_boolean(&self, key: [u8; 32], dependencies: &[[u8; 32]],
++        evaluate: impl FnOnce() -> Option<bool>,
++    ) -> Option<bool> {
+         let mut work = self.work.get();
+-        let value = if let Some(value) = self.store.load(key, &dependencies).and_then(|bytes| restore_bool(key, &bytes)) {
++        if let Some(value) = self.store.load(key, dependencies).and_then(|bytes| restore_bool(key, &bytes)) {
+             work.restored = work.restored.saturating_add(1);
+             self.work.set(work);
+-            self.store.restored(key, &dependencies);
+-            value
++            self.store.restored(key, dependencies);
++            Some(value)
+         } else {
+             work.evaluated = work.evaluated.saturating_add(1);
+             self.work.set(work);
+-            self.store.evaluated(key, &dependencies);
++            self.store.evaluated(key, dependencies);
+             let value = evaluate()?;
+-            self.store.save(key, &dependencies, &encode_bool(key, value));
+-            value
+-        };
+-        self.boolean_outputs.borrow_mut().entry(owner(source)).or_default().insert(span, (key, value));
+-        Some(value)
++            self.store.save(key, dependencies, &encode_bool(key, value));
++            Some(value)
++        }
+     }
+
+     fn boolean_identity(

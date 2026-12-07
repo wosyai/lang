@@ -257,6 +257,45 @@ core.require(d == 21 && b.value == 6 && c.value == 13, {
             print(f"{profile}/{'mixed Boolean/integer' if boolean else 'integer'}: A/D re-evaluated, B/C restored; cold parity and cache-loss reopen verified")
 
 
+def reached_boolean_atoms(binary, incumbent):
+    source = """%%start
+bool value = (4 < 1) && (2 < 1);
+core.require(!value, { .stdout = "active"; .stderr = ""; .code = 23; .files = []; });
+%%end
+"""
+    for profile in ("dev", "wasm"):
+        with tempfile.TemporaryDirectory(prefix="wosy-reached-atom-") as directory:
+            base = Path(directory)
+            project = base / "project"
+            entry = fixture(project, "true", single=True)
+            trace = base / "receipt.jsonl"
+
+            def check_with_receipts(text, expected):
+                entry.write_text(text, encoding="utf-8")
+                command = [binary, "check", "app", "--profile", profile,
+                           "--main-flow-only", "--all-errors"]
+                result = subprocess.run(command, cwd=project, capture_output=True,
+                                        timeout=30, env=dict(os.environ, WOSY_TEST_RECEIPT_PATH=str(trace)))
+                assert (result.returncode, result.stdout, result.stderr) == expected, result
+                assert check(incumbent, project, profile) == expected
+                events = [json.loads(row) for row in trace.read_text().splitlines()]
+                trace.unlink()
+                return [(op, key) for _, op, key, _ in events]
+
+            initial = check_with_receipts(source, (0, b"", b""))
+            assert [op for op, _ in initial] == ["evaluated"], initial
+            skipped_source = source.replace("(2 < 1)", "(2 < 5)")
+            skipped = check_with_receipts(skipped_source, (0, b"", b""))
+            assert skipped == [("restored", initial[0][1])], skipped
+            activated_source = skipped_source.replace("(4 < 1)", "(4 < 7)")
+            activated = check_with_receipts(activated_source, (23, b"active", b""))
+            assert [op for op, _ in activated] == ["evaluated", "evaluated"], activated
+            assert activated[0][1] != initial[0][1] and activated[0][1] != activated[1][1]
+            warm = check_with_receipts(activated_source, (23, b"active", b""))
+            assert warm == [("restored", key) for _, key in activated], warm
+            print(f"{profile}: canonical short-circuit visits only reached atoms; cold parity verified")
+
+
 def malformed_parity(binary,incumbent):
     binary,incumbent=map(lambda s:Path(s).absolute(),(binary,incumbent))
     with tempfile.TemporaryDirectory(prefix="wosy-installed-malformed-") as work:
@@ -384,11 +423,13 @@ if __name__ == "__main__":
         proof_reuse(observed, sys.argv[2])
         proof_reuse(observed, sys.argv[2], boolean=True)
         proof_reuse(observed, sys.argv[2], boolean=True, floating=True)
+        reached_boolean_atoms(observed, sys.argv[2])
         standard_command_lifecycle(sys.argv[1], sys.argv[2])
     elif "--observe-reuse" in sys.argv[3:]:
         proof_reuse(sys.argv[1], sys.argv[2])
         proof_reuse(sys.argv[1], sys.argv[2], boolean=True)
         proof_reuse(sys.argv[1], sys.argv[2], boolean=True, floating=True)
+        reached_boolean_atoms(sys.argv[1], sys.argv[2])
     malformed_parity(sys.argv[1], sys.argv[2])
     standard_command_parity(sys.argv[1], sys.argv[2])
     print("installed Check custody, diagnostic parity and requested public lifecycle tests passed")

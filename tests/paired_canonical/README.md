@@ -4,7 +4,8 @@ The release driver applies `dev3-installed-v3.patch` to a disposable archive
 of `dev3.pin`. The separate `dev3-typed-boolean-query.patch` supplies the
 evaluator-side Boolean receipt seam, without changing its evaluation rules.
 The typed float patch extends that seam to comparisons over observable binary32
-and binary64 atoms, with width and bits preserved.
+and binary64 atoms, with width and bits preserved. The reached-atom patch lets the original
+short-circuit walk reuse exact pure atom results only on the edge it visits.
 Check keeps the same Dev3 preparation, evaluator and diagnostic
 publisher as the unpaired compiler. The Dev6 companion holds the normal local
 store custody. It never synthesizes Check results or parses proof payloads.
@@ -34,8 +35,10 @@ publication to match an independent cold run for Native64 and WASM32.
 The mixed Boolean/integer variant requires the same behavior for a pure
 Boolean comparison and its downstream negation. Literal Booleans, observed
 scalar storage reads, integer comparisons, negation and Boolean equality
-and float comparisons can supply receipts; paths involving calls, lexical values, short-circuit
-edges or unobserved state are still evaluated normally by Dev3. This is
+and float comparisons can supply receipts. For short-circuit initializers
+without reached calls, atom receipts avoid evaluating reused pure atoms;
+the original Dev3 walk still selects the edge and does not visit skipped
+operands. Calls, lexical values and unobserved state remain evaluated normally. This is
 not the full Phase 6 graph.
 
 
