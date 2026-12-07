@@ -10411,6 +10411,40 @@ if (first.value != 5 || second.value != 6) { core.system_panic(); };
 }
 
 #[test]
+fn inferred_assignment_bindings_keep_their_lexical_name_identity() {
+    let source = SourceIdentity::new(
+        "project".into(), "package".into(), "src/main.w".into(), "r1".into(),
+    );
+    for (text, diagnostic) in [
+        ("u8 seed = 4;
+value, second = seed, seed;
+VALUE = second;
+if (value != VALUE) { core.system_panic(); };", "B0008"),
+        ("u8(u8) f = fn(seed) { value = seed; u8 value = seed; value };
+if (f(1) != 1) { core.system_panic(); };", "B0002"),
+        ("u8 seed = 4;
+value = seed;
+if (value != 0) { u8 value = seed; if (value == 0) { core.system_panic(); }; };", "B0002"),
+    ] {
+        let parsed = crate::parse_source(
+            source.clone(),
+            format!("%%start\n{text}\n%%end"),
+            &[],
+        );
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let declarations = crate::derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+            let error = crate::prepare_scalar_project(
+                vec![(declarations, vec![])], vec![source.clone()],
+                crate::ScalarPreparationInputs { target_layout },
+            ).expect_err("an inferred name cannot be redeclared in a visible scope");
+            assert!(error.diagnostics.iter().any(|value| value.code == diagnostic),
+                "{:?}: {:?}", target_layout, error.diagnostics);
+        }
+    }
+}
+
+#[test]
 fn match_executes_all_ordered_results_but_delivers_only_the_receiver_prefix() {
     let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
     let text = "%%start

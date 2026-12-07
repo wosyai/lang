@@ -489,6 +489,8 @@ fn validate_output_receivers(
     }
 }
 
+type InferredLexicalNames = (BTreeSet<String>, BTreeMap<String, (String, ByteSpan)>);
+
 struct BlockLexicalScope<'a> {
     types: Cow<'a, BTreeMap<String, ScalarType>>,
     names: Cow<'a, BTreeSet<String>>,
@@ -505,6 +507,13 @@ impl<'a> BlockLexicalScope<'a> {
             types: Cow::Borrowed(types),
             names: Cow::Borrowed(names),
             folded_names: Cow::Borrowed(folded_names),
+        }
+    }
+
+    fn install_inferred_names(&mut self, inferred_names: Option<InferredLexicalNames>) {
+        if let Some((names, folded)) = inferred_names {
+            self.names = Cow::Owned(names);
+            self.folded_names = Cow::Owned(folded);
         }
     }
 
@@ -530,7 +539,7 @@ impl<'a> BlockLexicalScope<'a> {
                 inference,
             ),
             (ScalarBlockItem::Assignment(assignment), TailConditionalTyping::Program(program)) => {
-                assignment_type(
+                let (ty, inferred_names) = assignment_type(
                     assignment,
                     self.types.to_mut(),
                     &self.names,
@@ -541,24 +550,30 @@ impl<'a> BlockLexicalScope<'a> {
                     overloads,
                     inference,
                     false,
-                )
+                );
+                self.install_inferred_names(inferred_names);
+                ty
             }
             (
                 ScalarBlockItem::Assignment(assignment),
                 TailConditionalTyping::Module { module, modules },
-            ) => assignment_type_in_module(
-                assignment,
-                self.types.to_mut(),
-                &self.names,
-                &self.folded_names,
-                module,
-                modules,
-                diagnostics,
-                unsafe_context,
-                overloads,
-                inference,
-                false,
-            ),
+            ) => {
+                let (ty, inferred_names) = assignment_type_in_module(
+                    assignment,
+                    self.types.to_mut(),
+                    &self.names,
+                    &self.folded_names,
+                    module,
+                    modules,
+                    diagnostics,
+                    unsafe_context,
+                    overloads,
+                    inference,
+                    false,
+                );
+                self.install_inferred_names(inferred_names);
+                ty
+            }
             (ScalarBlockItem::LocalBinding(_), _) => typing.block_item_type(
                 item,
                 self.types.to_mut(),
@@ -1361,19 +1376,26 @@ pub(super) fn block_item_type_in_module(
             overloads,
             inference,
         ),
-        ScalarBlockItem::Assignment(assignment) => assignment_type_in_module(
-            assignment,
-            scope,
-            visible_names,
-            folded_names,
-            module,
-            modules,
-            diagnostics,
-            unsafe_context,
-            overloads,
-            inference,
-            false,
-        ),
+        ScalarBlockItem::Assignment(assignment) => {
+            let (ty, inferred_names) = assignment_type_in_module(
+                assignment,
+                scope,
+                visible_names,
+                folded_names,
+                module,
+                modules,
+                diagnostics,
+                unsafe_context,
+                overloads,
+                inference,
+                false,
+            );
+            if let Some((names, folded)) = inferred_names {
+                *visible_names = names;
+                *folded_names = folded;
+            }
+            ty
+        }
     }
 }
 
@@ -1518,7 +1540,7 @@ fn assignment_type_in_module(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
     capture_result: bool,
-) -> ScalarType {
+) -> (ScalarType, Option<InferredLexicalNames>) {
     let expected = assignment
         .targets
         .iter()
@@ -1593,6 +1615,7 @@ fn assignment_type_in_module(
             outputs: outputs.into_iter().flatten().collect(),
             span: assignment.span,
         });
+    let mut inferred_names = None;
     if let Some(outputs) = outputs {
         inference.record_assignment_outputs(&module.source, assignment, &outputs);
         if assignment.targets.len() > outputs.outputs.len() {
@@ -1603,7 +1626,6 @@ fn assignment_type_in_module(
                 assignment.span,
             ));
         }
-        let mut inferred_names = None;
         for ((index, (target, expected)), output) in assignment
             .targets
             .iter()
@@ -1641,14 +1663,15 @@ fn assignment_type_in_module(
             }
         }
     }
-    match previous {
+    let ty = match previous {
         Some(previous) => {
             let first = previous.outputs.first().map(|out| out.ty.clone()).unwrap_or(ScalarType::Error);
             inference.record_assignment_result(assignment, previous);
             first
         }
         None => ScalarType::Unit,
-    }
+    };
+    (ty, inferred_names)
 }
 
 fn assignment_target_type_in_module(
@@ -3822,7 +3845,7 @@ fn check_expression_type_in_module(
         ScalarExpression::Assignment(assignment) => {
             let mut effects_scope = scope.clone();
             assignment_type_in_module(assignment, &mut effects_scope, visible_names, folded_names,
-                module, modules, diagnostics, unsafe_context, overloads, inference, true)
+                module, modules, diagnostics, unsafe_context, overloads, inference, true).0
         }
         ScalarExpression::ValueField { receiver, name, name_span, span } => {
             if !matches!(receiver.as_ref(), ScalarExpression::Call { .. }) {
@@ -8280,18 +8303,25 @@ fn block_item_type(
             overloads,
             inference,
         ),
-        ScalarBlockItem::Assignment(assignment) => assignment_type(
-            assignment,
-            scope,
-            visible_names,
-            folded_names,
-            program,
-            diagnostics,
-            unsafe_context,
-            overloads,
-            inference,
-            false,
-        ),
+        ScalarBlockItem::Assignment(assignment) => {
+            let (ty, inferred_names) = assignment_type(
+                assignment,
+                scope,
+                visible_names,
+                folded_names,
+                program,
+                diagnostics,
+                unsafe_context,
+                overloads,
+                inference,
+                false,
+            );
+            if let Some((names, folded)) = inferred_names {
+                *visible_names = names;
+                *folded_names = folded;
+            }
+            ty
+        }
     }
 }
 
@@ -8306,7 +8336,7 @@ fn assignment_type(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
     capture_result: bool,
-) -> ScalarType {
+) -> (ScalarType, Option<InferredLexicalNames>) {
     let expected = assignment
         .targets
         .iter()
@@ -8385,6 +8415,7 @@ fn assignment_type(
             outputs: outputs.into_iter().flatten().collect(),
             span: assignment.span,
         });
+    let mut inferred_names = None;
     if let Some(outputs) = outputs {
         inference.record_assignment_outputs(&program.source, assignment, &outputs);
         if assignment.targets.len() > outputs.outputs.len() {
@@ -8395,7 +8426,6 @@ fn assignment_type(
                 assignment.span,
             ));
         }
-        let mut inferred_names = None;
         for ((index, (target, expected)), output) in assignment
             .targets
             .iter()
@@ -8433,14 +8463,15 @@ fn assignment_type(
             }
         }
     }
-    match previous {
+    let ty = match previous {
         Some(previous) => {
             let first = previous.outputs.first().map(|out| out.ty.clone()).unwrap_or(ScalarType::Error);
             inference.record_assignment_result(assignment, previous);
             first
         }
         None => ScalarType::Unit,
-    }
+    };
+    (ty, inferred_names)
 }
 
 fn assignment_target_type(
@@ -8634,7 +8665,7 @@ fn check_expression_type(
         ScalarExpression::Assignment(assignment) => {
             let mut effects_scope = scope.clone();
             assignment_type(assignment, &mut effects_scope, visible_names, folded_names,
-                program, diagnostics, unsafe_context, overloads, inference, true)
+                program, diagnostics, unsafe_context, overloads, inference, true).0
         }
         ScalarExpression::ValueField { receiver, name, name_span, span } => {
             if !matches!(receiver.as_ref(), ScalarExpression::Call { .. }) {
