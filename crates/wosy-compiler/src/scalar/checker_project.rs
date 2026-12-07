@@ -19301,6 +19301,7 @@ fn run_private_named_after_startup(
             && qualified_integer_proof_leaf(plan.typed.body, plan.typed.result_type)
     };
     let mut binary_bare = Vec::new();
+    let mut dependent_rectangle_roster = false;
     let mut targets = HashMap::with_capacity(plans.len());
     let mut shared_bare_targets = HashSet::new();
     let mut names = HashSet::with_capacity(plans.len());
@@ -19330,6 +19331,7 @@ fn run_private_named_after_startup(
             && plan.has_no_authored_steps()
             && matches!(&plan.typed.goal, TypedProofGoal::Literal { .. })
             && (pure_rectangle || dependent_rectangle);
+        dependent_rectangle_roster |= rectangular_bound && dependent_rectangle;
         if binary_entry || (rectangular_bound && pure_rectangle) { binary_bare.push(plan.target); }
         let (goal_supported, typed_witness) = match &plan.typed.goal {
             // Independent pair theorems share the formal result observer
@@ -19465,6 +19467,10 @@ fn run_private_named_after_startup(
             project.modules.get(owner.0).map(|module| &module.source) == provider) => StartupNamedMode::Qualified,
         (_, false, false, 0, _) if only_dormant_catalogs => StartupNamedMode::Dormant,
         (true, false, false, 0, _) if has_dormant => StartupNamedMode::BareRoster,
+        // The qualified provider is initialized, but no typed site invoked
+        // the wrapper. Its independent proof evaluates the original
+        // symbolic tuple without inventing a startup observation.
+        (true, false, false, 0, _) if dependent_rectangle_roster => StartupNamedMode::BareRoster,
         (false, false, false, 0, 1) => StartupNamedMode::Dormant,
         (false, false, false, 1, 1) => StartupNamedMode::Invoked,
         (false, false, false, 2.., 1) => StartupNamedMode::RepeatedInvoked,
