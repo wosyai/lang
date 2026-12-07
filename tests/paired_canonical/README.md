@@ -31,7 +31,12 @@ the Cargo target so the small temporary installation can hardlink executables.
 Set `WOSY_BUILD_SLOT` to the shared build wrapper and `WOSY_B3SUM` to a
 BLAKE3 file-hashing program if `b3sum` is not installed.
 
-The packaged acceptance observes the canonical evaluator’s actual receipt after the
-owner commits it. Only the disposable test CLI gets the observation hook. It checks
-reopening in fresh processes, valid and refuted proofs, leaf invalidation, and
-byte-identical diagnostics versus the independently built incumbent.
+The uninstrumented installed binary is tested separately from a disposable
+observer binary. The observer records the canonical evaluator's actual
+receipt after the owner commits it: reopening in fresh processes, valid and
+refuted proofs, leaf invalidation, and byte-identical diagnostics against the
+independent incumbent. The uninstrumented package also runs a real Native64
+Parse/Build/Run/Check/Run lifecycle with its declared builder and runner, and
+checks that running Check neither rewrites the Build manifest nor changes the
+artifact. This is command independence and parity evidence, not evidence that
+the four commands already share preparation nodes.

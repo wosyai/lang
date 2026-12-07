@@ -2,6 +2,7 @@
 import fcntl
 import json
 import os
+import shutil
 import subprocess
 from itertools import product
 import sys
@@ -245,6 +246,49 @@ def standard_command_parity(binary, incumbent):
                 assert received == oracle, (argv, oracle, received)
 
 
+def standard_command_lifecycle(binary, incumbent):
+    """Exercise the *unmodified* installed binary on one real buildable project.
+
+    This proves ordinary command composition and independence, not reuse of
+    shared preparation nodes across Parse/Build/Run. That still requires
+    exposing those nodes through the same incremental query pipeline.
+    """
+    binary, incumbent = (Path(path).absolute() for path in (binary, incumbent))
+    source = Path(__file__).parent / "fixtures/build/short_circuit_project/project"
+    with tempfile.TemporaryDirectory(prefix="wosy-standard-lifecycle-") as work:
+        root = Path(work)
+        for prefix, tool in (("paired", binary), ("unpaired", incumbent)):
+            project = root / prefix
+            shutil.copytree(source, project)
+            trace = root / f"{prefix}-receipt.jsonl"
+
+            def run(*argv):
+                env = dict(os.environ, WOSY_TEST_RECEIPT_PATH=str(trace))
+                done = subprocess.run([tool, *argv], cwd=project, env=env, capture_output=True, timeout=30)
+                return done.returncode, done.stdout, done.stderr
+
+            # Build and Run succeed before any Check. Warm Check can neither
+            # rewrite the build receipt nor replace the published executable.
+            for argv in (("parse", "app"), ("build", "app"), ("run", "app")):
+                r = run(*argv)
+                assert r[0] == 0, (prefix, argv, r)
+            manifest = project / ".wosy/artifacts/app/dev/main/artifact-manifest.json"
+            before = manifest.read_bytes()
+            executable = Path(json.loads(before)["executable"])
+            output = executable.read_bytes()
+            source_before = (project / "src/main.w").read_bytes()
+            args = ("check", "app", "--profile", "dev", "--main-flow-only", "--all-errors")
+            a = run(*args)
+            b = run(*args)
+            assert a == b == (0, b"", b""), (prefix, a, b)
+            assert not trace.exists(), "a test observer leaked into a production or incumbent binary"
+            assert manifest.read_bytes() == before and executable.read_bytes() == output
+            assert (project / "src/main.w").read_bytes() == source_before
+            assert run("run", "app")[0] == 0
+            if prefix == "paired":
+                assert (project / ".wosy/incremental-daemon").is_dir()
+
+
 def reject_modified_install(path):
     binary = Path(path).absolute()
     # Use a private disposable staging prefix on the same filesystem.
@@ -277,7 +321,11 @@ if __name__ == "__main__":
     main(sys.argv[1], sys.argv[2])
     reject_modified_install(sys.argv[1])
     proof_parity(sys.argv[1], sys.argv[2])
-    if "--observe-reuse" in sys.argv[3:]:
+    if "--observe-reuse-bin" in sys.argv[3:]:
+        observed = sys.argv[sys.argv.index("--observe-reuse-bin") + 1]
+        proof_reuse(observed, sys.argv[2])
+        standard_command_lifecycle(sys.argv[1], sys.argv[2])
+    elif "--observe-reuse" in sys.argv[3:]:
         proof_reuse(sys.argv[1], sys.argv[2])
     malformed_parity(sys.argv[1], sys.argv[2])
     standard_command_parity(sys.argv[1], sys.argv[2])

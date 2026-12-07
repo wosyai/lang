@@ -70,7 +70,10 @@ publisher. Dev6 never converts a stored continuation into a verdict. Only one
 current continuation is retained per target/profile in the project store.
 
 The two-pin integration patch and reproduction instructions live in
-`tests/paired_canonical/`. Refuted named proof diagnostics from the staged
-normal CLI match the independent Check byte-for-byte. The pinned Dev3 evaluator
-produces startup continuations only for proof-free startup; named proofs
-produce canonical verdicts without claiming a resumed startup.
+`tests/paired_canonical/`. The staged normal CLI and independent Check
+have byte-identical diagnostics. A separate test build observes the real
+evaluator receipt for proof-free and named-proof continuations, including
+consumption across fresh processes and a cache miss after a leaf-only edit.
+The uninstrumented binary is used for the ordinary command lifecycle.
+This path does not yet prove that Parse, Build, Check, and Run share one
+canonical incremental preparation graph.
