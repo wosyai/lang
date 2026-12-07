@@ -1170,6 +1170,7 @@ pub(super) mod tests {
         let span = ByteSpan::new(0, 100);
         FunctionCallSites {
             boundary: CallableBoundary { parameters: vec![], results: vec![], root_outputs: vec![], generics: vec![] },
+            checked_retirement: None,
             sites: vec![], arms: vec![], occurrences: vec![], call_occurrences: vec![],
             imported_shared_readers: HashMap::new(),
             local_shared_call_families: HashMap::new(),
