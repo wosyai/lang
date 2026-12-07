@@ -482,7 +482,7 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..75b95c8
+index 0000000..20ed754
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
 @@ -0,0 +1,387 @@
@@ -835,9 +835,9 @@ index 0000000..75b95c8
 +            std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
 +        }
 +        let cold_cas = super::super::objects::ArtifactObjects::open(&cold_cas_path).unwrap();
-+        let store = wosy_daemon::SourceStore::open(&catalogue_path, 1 << 20).unwrap();
-+        assert!(select_catalogue_under_authority(&authority, &roots(), &codegen(), &cold_cas, &store).unwrap().is_none());
 +        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
++        let store = runtime.block_on(async { wosy_daemon::SourceStore::open(&catalogue_path, 1 << 20) }).unwrap();
++        assert!(select_catalogue_under_authority(&authority, &roots(), &codegen(), &cold_cas, &store).unwrap().is_none());
 +        offer.signature[0] ^= 1;
 +        assert!(runtime.block_on(record_catalogue_under_authority(&authority, &roots(), &codegen(), &offer,
 +            MustNotRead, &cold_cas, &store)).unwrap().is_none());
@@ -855,7 +855,7 @@ index 0000000..75b95c8
 +        assert!(reader.is_empty(), "truly cold admission consumes the binary");
 +        runtime.block_on(store.close()).unwrap();
 +        drop(cold_cas);
-+        let reopened = wosy_daemon::SourceStore::open(&catalogue_path, 1 << 20).unwrap();
++        let reopened = runtime.block_on(async { wosy_daemon::SourceStore::open(&catalogue_path, 1 << 20) }).unwrap();
 +        let warm_cas = super::super::objects::ArtifactObjects::open(&cold_cas_path).unwrap();
 +        let found = select_catalogue_under_authority(&authority, &roots(), &codegen(), &warm_cas, &reopened).unwrap().unwrap();
 +        assert_eq!(found.image.digest, digest);
