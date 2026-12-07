@@ -1,0 +1,11 @@
+[[steps]]
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+command = ["wosy", "run", "app"]
+exit = 0
