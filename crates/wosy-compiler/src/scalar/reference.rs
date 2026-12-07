@@ -6911,6 +6911,7 @@ pub(super) struct OccurrenceStructure {
     callable_providers: HashMap<OccurrenceOrdinal, callable_provenance::CallableProvider>,
     pub(super) literal_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
     pub(super) value_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
+    pub(super) enum_constructors: HashMap<OccurrenceOrdinal, (ScalarEnumId, u32)>,
     raw_module_places: HashMap<OccurrenceOrdinal, SourceSpan>,
     // Exact namespace-field assignment destinations, independently of the
     // struct-only module transfer-use table.
@@ -6936,6 +6937,7 @@ impl OccurrenceStructure {
             callable_providers: HashMap::new(),
             literal_fields: HashMap::new(),
             value_fields: HashMap::new(),
+            enum_constructors: HashMap::new(),
             raw_module_places: HashMap::new(),
             namespace_assignment_places: HashMap::new(),
             module_storage_uses: HashMap::new(),
@@ -8028,6 +8030,13 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 self.initialization_identities
                     .members
                     .insert(ordinal, identity);
+            }
+        }
+        if matches!(expression, ScalarExpression::EnumConstructor { .. }) {
+            if let Some(CheckedMember::Enum { enumeration, tag }) =
+                self.occurrence_typing.take_member(expression)
+            {
+                self.structure.enum_constructors.insert(ordinal, (enumeration, tag));
             }
         }
         self.expression_children(expression, names, types, ordinal, initializer_statement)?;

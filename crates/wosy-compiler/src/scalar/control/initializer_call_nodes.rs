@@ -18,6 +18,7 @@ pub(crate) struct InitializerCallNodes<'a> {
     source: &'a SourceIdentity,
     targets: HashMap<*const ScalarExpression, (usize, &'a ModuleInitializationCallTarget)>,
     members: HashMap<*const ScalarExpression, BoundInitializerMember<'a>>,
+    enum_constructors: HashMap<*const ScalarExpression, &'a (crate::ScalarEnumId, u32)>,
     call_signatures: HashMap<*const ScalarExpression, &'a CheckedCallSignature>,
     names: HashMap<*const ScalarExpression, &'a InitializationName>,
     generated_array_types: HashMap<*const ScalarExpression, &'a ScalarType>,
@@ -37,6 +38,12 @@ pub(crate) struct BoundInitializerMember<'a> {
 }
 
 impl<'a> InitializerCallNodes<'a> {
+    pub(crate) fn enum_constructor(
+        &self, expression: &ScalarExpression,
+    ) -> Option<&'a (crate::ScalarEnumId, u32)> {
+        self.enum_constructors.get(&std::ptr::from_ref(expression)).copied()
+    }
+
     pub(crate) fn named_module_value(&self, expression: &ScalarExpression) -> Option<SourceSpan> {
         let InitializationName::Storage(InitializationStorage::Module(span)) =
             self.names.get(&std::ptr::from_ref(expression)).copied()?
@@ -75,6 +82,7 @@ impl<'a> InitializerCallNodes<'a> {
             source: &region.source,
             targets: HashMap::with_capacity(topology.calls.len()),
             members: HashMap::with_capacity(topology.identities.members.len()),
+            enum_constructors: HashMap::new(),
             call_signatures: HashMap::new(),
             names: HashMap::new(),
             float_types: HashMap::new(),
@@ -145,6 +153,9 @@ impl<'a> InitializerCallNodes<'a> {
         };
         let mut bind_type = |ordinal, expression: &'a ScalarExpression| {
             use super::super::BinaryOperator;
+            if let Some(constructor) = topology.structure.enum_constructors.get(&ordinal) {
+                nodes.enum_constructors.insert(std::ptr::from_ref(expression), constructor);
+            }
             if let Some(identity) = topology.identities.names.get(&ordinal) {
                 nodes.names.insert(std::ptr::from_ref(expression), identity);
             }
@@ -817,6 +828,13 @@ impl<'a> InitializerFacts<'a> {
 }
 
 impl<'a> CallableBodyCallNodes<'a> {
+    pub(crate) fn enum_constructor(
+        &self, expression: &ScalarExpression,
+    ) -> Option<&'a (crate::ScalarEnumId, u32)> {
+        let ordinal = self.proof_nodes.expressions.get(&std::ptr::from_ref(expression))?;
+        self.proof_nodes.calls?.structure.enum_constructors.get(ordinal)
+    }
+
     pub(crate) fn indirect_signature(
         &self, expression: &ScalarExpression,
     ) -> Option<(&'a [ScalarType], &'a ScalarOutputSequence)> {

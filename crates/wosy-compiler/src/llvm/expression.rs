@@ -86,6 +86,30 @@ fn emit_initializer_member<'ctx>(
     }
 }
 
+fn checked_enum_constructor(
+    state: &EmitState<'_, '_>,
+    expression: &ScalarExpression,
+) -> Result<crate::scalar::ScalarEnumConstructor, String> {
+    let ScalarExpression::EnumConstructor { resolved, .. } = expression else {
+        return Err("expected enum constructor expression".into());
+    };
+    if !state.prepared_render {
+        return resolved.as_deref().cloned()
+            .ok_or_else(|| "missing resolved enum constructor selection".into());
+    }
+    let (enumeration, tag) = if let Some(nodes) = state.body_call_nodes {
+        nodes.enum_constructor(expression)
+    } else if let Some(nodes) = state.initializer_nodes {
+        nodes.enum_constructor(expression)
+    } else {
+        None
+    }.ok_or("missing checked enum constructor occurrence")?;
+    let payload = state.layouts.enumeration(enumeration)
+        .and_then(|shape| shape.variant_types.get(*tag as usize))
+        .ok_or("checked enum constructor has no target layout")?.clone();
+    Ok(crate::scalar::ScalarEnumConstructor { enumeration: enumeration.clone(), tag: *tag, payload })
+}
+
 pub(super) fn emit_expression<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -102,16 +126,17 @@ pub(super) fn emit_expression<'ctx, 'module>(
                 scrutinee_type.as_ref().ok_or("match scrutinee type was not resolved")?, arms,
                 |state, block| emit_block(context, state, block))
         }
-        ScalarExpression::EnumConstructor { resolved, arguments, .. } =>
-            memory::emit_enum_constructor(context, state,
-                resolved.as_ref().ok_or("missing checked enum constructor selection")?, arguments,
+        ScalarExpression::EnumConstructor { arguments, .. } => {
+            let constructor = checked_enum_constructor(state, expression)?;
+            memory::emit_enum_constructor(context, state, &constructor, arguments,
                 |state, argument, ty| {
                     let value = emit_typed_expression(context, state, argument, ty)?;
                     if matches!(ty, ScalarType::RuntimeArray { .. }) {
                         ownership::transfer_runtime_array_argument(context, state, argument, None)?;
                     }
                     Ok(value)
-                }),
+                })
+        }
         ScalarExpression::Assignment(assignment) => super::emit_assignment(context, state, assignment, 1),
         ScalarExpression::Name { name, .. } => {
             if let Some(symbol) = state.prepared_named_callable_source(expression) {
@@ -540,16 +565,17 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
                 scrutinee_type.as_ref().ok_or("match scrutinee type was not resolved")?, arms,
                 |state, block| emit_project_block(context, state, block, module, modules))
         }
-        ScalarExpression::EnumConstructor { resolved, arguments, .. } =>
-            memory::emit_enum_constructor(context, state,
-                resolved.as_ref().ok_or("missing checked enum constructor selection")?, arguments,
+        ScalarExpression::EnumConstructor { arguments, .. } => {
+            let constructor = checked_enum_constructor(state, expression)?;
+            memory::emit_enum_constructor(context, state, &constructor, arguments,
                 |state, argument, ty| {
                     let value = emit_project_typed_expression(context, state, argument, ty, module, modules)?;
                     if matches!(ty, ScalarType::RuntimeArray { .. }) {
                         ownership::transfer_runtime_array_argument(context, state, argument, Some(ProjectCallScope { module, modules }))?;
                     }
                     Ok(value)
-                }),
+                })
+        }
         ScalarExpression::Assignment(assignment) => super::emit_project_assignment(context, state, assignment, module, modules, 1),
         ScalarExpression::Member {
             receiver,
