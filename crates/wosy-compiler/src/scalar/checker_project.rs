@@ -27918,12 +27918,15 @@ i32(i32) transform=fn(x) { x };
         let checked = r#"%%start
             i16(i16) same = fn(v) { v };
             i16 result = same(7);
+            i16 repeated = same(7);
+            i16 different = same(8);
             proof unchanged for same(entry) -> (out) ensures (out == core.old(entry)) {}
         %%end"#;
         let refuted = checked.replace("out ==", "out !=");
         for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
             let prepare = |text: &str| {
-                let catalog = crate::parse_proof_source(app.clone(), text.to_owned(), &[]).unwrap().1;
+                let catalog = crate::parse_proof_source(app.clone(), text.to_owned(), &[])
+                    .unwrap_or_else(|_| panic!("valid checkpoint test fixture")).1;
                 prepare_loaded_scalar_ordered_local_proof_contexts(
                     Vec::new(), [(catalog, Vec::new())], vec![app.clone()],
                     ScalarPreparationInputs { target_layout }, ScalarCheckerScope::MainFlowOnly, Vec::new(),
@@ -27933,7 +27936,7 @@ i32(i32) transform=fn(x) { x };
             let walks = || MAIN_FLOW_CHECKPOINT_WALKS.with(|count| count.get());
             let before = walks();
             let mut saved_valid = None;
-            for (program, key, failures) in [(checked, [14; 32], 0), (refuted.as_str(), [15; 32], 1)] {
+            for (program, key, failures) in [(checked, [14; 32], 0), (refuted.as_str(), [15; 32], 3)] {
                 let expected = prepare(program).run().unwrap();
                 let old = saved_valid.as_deref();
                 let (cold, checkpoint, hit) = prepare(program).run_main_flow_with_startup_checkpoint(key, old).unwrap();
@@ -27942,6 +27945,14 @@ i32(i32) transform=fn(x) { x };
                 assert_eq!(cold.diagnostics.len(), failures);
                 assert_eq!(digest(&cold), digest(&expected));
                 assert_eq!(cold.directives, expected.directives);
+                if failures != 0 {
+                    let calls = cold.diagnostics.iter().map(|failure| &failure.invocation).collect::<Vec<_>>();
+                    assert!(calls.windows(2).all(|pair| pair[0].call.range.start < pair[1].call.range.start));
+                    for (call, input) in calls.into_iter().zip([7, 7, 8]) {
+                        assert_eq!(call.arguments.as_slice(), &[(ScalarType::I16, BigInt::from(input))]);
+                        assert_eq!(call.returned, BigInt::from(input));
+                    }
+                }
                 let before_resume = walks();
                 let (warm, next, hit) = prepare(program).run_main_flow_with_startup_checkpoint(key, Some(&checkpoint)).unwrap();
                 assert!(hit && next.is_none() && warm.active);
