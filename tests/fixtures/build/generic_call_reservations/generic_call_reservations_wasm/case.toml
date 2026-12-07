@@ -204,3 +204,49 @@ exit = 0
 source = "../ordered-overload-if-assign.w"
 command = ["wosy", "run", "app"]
 exit = 0
+
+[[steps]]
+source = "../ordered-overload-if-mixed.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-overload-if-mixed.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-overload-if-mixed.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-overload-if-callable.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-overload-if-callable.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-overload-if-callable.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-overload-if-invalid-arity.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-overload-if-invalid-arity.w"
+command = ["wosy", "build", "app"]
+exit = 1
+
+[[assert]]
+source = "../ordered-overload-if-invalid-arity.w"
+command = ["wosy", "build", "app"]
+exit = 1
+stderr_contains = ["B0003", "conditional branches must return the same sequence of types"]
