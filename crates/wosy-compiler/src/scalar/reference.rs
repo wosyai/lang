@@ -371,6 +371,7 @@ pub(crate) struct GuardedRuntimeMove {
     pub(crate) target_ty: ScalarType,
     pub(crate) rhs: usize,
     pub(crate) replacement: Option<usize>,
+    pub(crate) relay: Option<CfgPointId>,
     moved: CfgPointId,
     scope: ReferenceScopeId,
 }
@@ -431,6 +432,7 @@ enum ExpressionReadMode {
     GuardedWholeReleaseArgument,
     GuardedNominalBorrowArgument(ByteSpan),
     GuardedNominalTransfer(ByteSpan),
+    GuardedNominalRelay(ByteSpan),
     WidenedBorrowAddress(ByteSpan),
     WidenedOwningRoundtrip(ByteSpan),
     FixedCopyOwningArgument(ByteSpan, u64),
@@ -2536,6 +2538,15 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         self.expression_with_read_mode(argument, scope, ordinal, ExpressionReadMode::ArrayLengthArgument)?;
                     } else if guarded_release.is_some() {
                         self.expression_with_read_mode(argument, scope, ordinal, ExpressionReadMode::GuardedWholeReleaseArgument)?;
+                    } else if let ExpressionReadMode::GuardedNominalRelay(owner) = read_mode {
+                        if position != 0 || !matches!(argument, ScalarExpression::Name { span, .. }
+                            if matches!(self.prepared_name_identity(ordinal, *span)?,
+                                Some(PlainNameIdentity::Lexical(binding)) if binding.declaration_span == owner))
+                        {
+                            return Err(self.missing_context(expression_span(argument),
+                                ReferenceAnalysisErrorReason::MissingGuardedAllocationProof));
+                        }
+                        self.expression_with_read_mode(argument, scope, ordinal, ExpressionReadMode::GuardedNominalTransfer(owner))?;
                     } else if let Some(owner) = guarded_nominal_borrow {
                         self.expression_with_read_mode(argument, scope, ordinal,
                             ExpressionReadMode::GuardedNominalBorrowArgument(owner))?;
@@ -2684,7 +2695,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 _ => None,
                             });
                     }
-                    if matches!(parameter, Some(ScalarType::Struct(_))) {
+                    if matches!(parameter, Some(ScalarType::Struct(_)))
+                        && !matches!(read_mode, ExpressionReadMode::GuardedNominalRelay(_)) {
                         let whole_move = self.cursor.filter(|moved| {
                             Some(*moved) != read && matches!(&self.cfg.points[moved.0].kind,
                                 CfgPointKind::Move { place, .. } if place.projections.is_empty())
@@ -3173,7 +3185,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         self.aggregate_facts.neutral_array_calls.insert(id);
                     }
                 }
-                if carries_struct_result {
+                if carries_struct_result && !matches!(read_mode, ExpressionReadMode::GuardedNominalRelay(_)) {
                     self.aggregate_facts.calls.insert(id, ordinal);
                 } else if let Some(lanes) = mixed_result {
                     let selected = matches!(&self.cfg.points[id.0].kind, CfgPointKind::Call {
@@ -7343,23 +7355,40 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 || !self.generic_parameters.is_empty() || binding_region.receivers().len() != 1
                 || !outputs.secondary.is_empty()
             { return None; }
-            let ScalarExpression::Name { span, .. } = primary else { return None; };
-            let Some(PlainNameIdentity::Lexical(source)) = self.prepared_name_identity(primary_ordinal, *span).ok().flatten()
+            let (operand, ordinal, relay) = match primary {
+                ScalarExpression::Call { arguments, type_arguments, .. } if type_arguments.is_empty()
+                    && !self.independent_checked_query && matches!(&receiver.ty, ScalarType::Struct(_))
+                    && !calls.declared_unsafe_calls.contains(&primary_ordinal.0)
+                    && matches!(self.call_target(primary, primary_ordinal).ok()?,
+                        ResolvedCallTarget::ModuleCallable { concrete: ConcreteCallSelection::Declaration, .. })
+                    && calls.checked_call_signatures.get(&primary_ordinal).is_some_and(|signature|
+                        signature.parameters.as_slice() == [receiver.ty.clone()]
+                        && matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == receiver.ty)) => {
+                    let [operand] = arguments.as_slice() else { return None; };
+                    let ordinal = self.expression_ordinal(OccurrenceParent::Expression(primary_ordinal), OccurrenceEdge::CallArgument(0));
+                    (operand, ordinal, true)
+                }
+                _ => (primary, primary_ordinal, false),
+            };
+            let ScalarExpression::Name { span, .. } = operand else { return None; };
+            let Some(PlainNameIdentity::Lexical(source)) = self.prepared_name_identity(ordinal, *span).ok().flatten()
             else { return None; };
             if self.proof_points.fallible_allocation_bindings.as_ref().and_then(|sites| sites.get(source))
                 .is_some_and(|site| site.moves_backing_to(&receiver.ty))
             {
-                Some((source.clone(), false))
+                Some((source.clone(), false, relay))
             } else if self.proof_points.guarded_runtime_receivers.contains(source)
                 && matches!(&receiver.ty, ScalarType::Struct(_))
                 && self.binding_types.get(source) == Some(&receiver.ty)
             {
-                Some((source.clone(), true))
+                Some((source.clone(), true, relay))
             } else {
                 None
             }
         })();
-        let value = if let Some((owner, true)) = &guarded_move {
+        let value = if let Some((owner, _, true)) = &guarded_move {
+            self.expression_with_read_mode(primary, scope, primary_ordinal, ExpressionReadMode::GuardedNominalRelay(owner.declaration_span))?
+        } else if let Some((owner, true, false)) = &guarded_move {
             self.expression_with_read_mode(primary, scope, primary_ordinal, ExpressionReadMode::GuardedNominalTransfer(owner.declaration_span))?
         } else if let Some((owner, count)) = fixed_copy_receiver {
             self.expression_with_read_mode(primary, scope, primary_ordinal, ExpressionReadMode::FixedCopyOwningArgument(owner, count))?
@@ -7585,17 +7614,24 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 primary_ordinal, aggregate::OrdinaryArrayDestination::Declaration(receiver.span), paths,
             ));
         }
-        if let Some((source, _)) = guarded_move {
+        if let Some((source, _, relay)) = guarded_move {
             *declares_guarded_owner = true;
-            let read = initializer.ok_or_else(|| self.missing_context(expression_span(primary),
-                ReferenceAnalysisErrorReason::UnprovedWidenedArrayTransfer))?;
-            let moved = self.cursor.filter(|point| *point != read)
-                .ok_or_else(|| self.missing_context(expression_span(primary),
-                    ReferenceAnalysisErrorReason::UnprovedWidenedArrayTransfer))?;
+            let unavailable = || self.missing_context(expression_span(primary),
+                ReferenceAnalysisErrorReason::MissingGuardedAllocationProof);
+            let evaluated = initializer.ok_or_else(unavailable)?;
+            let (read, moved, relay) = if relay {
+                let CfgPointKind::Call { argument_points, .. } = &self.cfg.points[evaluated.0].kind
+                    else { return Err(unavailable()); };
+                let [read] = argument_points.as_slice() else { return Err(unavailable()); };
+                let [moved] = self.cfg.points[read.0].successors.as_slice() else { return Err(unavailable()); };
+                (*read, *moved, Some(evaluated))
+            } else {
+                (evaluated, self.cursor.filter(|point| *point != evaluated).ok_or_else(unavailable)?, None)
+            };
             self.cfg.allocations.insert(id.clone());
             self.proof_points.guarded_runtime_receivers.insert(id.clone());
             self.proof_points.guarded_runtime_moves.insert(read, GuardedRuntimeMove {
-                source, target: id.clone(), target_ty: receiver.ty.clone(), rhs: primary_ordinal.0, replacement: None, moved, scope,
+                source, target: id.clone(), target_ty: receiver.ty.clone(), rhs: primary_ordinal.0, replacement: None, relay, moved, scope,
             });
         }
         if let Some(owner) = alias_owner {
@@ -8220,7 +8256,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         ReferenceAnalysisErrorReason::UnprovedWidenedArrayTransfer))?;
                 self.proof_points.guarded_runtime_moves.insert(rhs_point, GuardedRuntimeMove {
                     source: source.clone(), target: target.clone(), target_ty: ty.clone(), rhs: rhs.0,
-                    replacement: Some(destination.0), moved, scope,
+                    replacement: Some(destination.0), relay: None, moved, scope,
                 });
             }
             values.push((result, rhs_point));
@@ -22940,8 +22976,19 @@ fn seal_guarded_scalar_allocations(
         if !moves_backing_to(&receipt.target_ty) { return None; }
         let before = cfg.points.get(read.0)?;
         let moved = cfg.points.get(receipt.moved.0)?;
-        let [installed] = moved.successors.as_slice() else { return None; };
-        let installed = cfg.points.get(installed.0)?;
+        let [next] = moved.successors.as_slice() else { return None; };
+        let installed = if let Some(relay) = receipt.relay {
+            let call = cfg.points.get(relay.0)?;
+            let [input] = call.successors.as_slice() else { return None; };
+            if *next != relay || call.scope != receipt.scope || receipt.replacement.is_some()
+                || !matches!(&call.kind, CfgPointKind::Call { target: ResolvedCallTarget::ModuleCallable {
+                        concrete: ConcreteCallSelection::Declaration, .. },
+                    output: 0, argument_points, .. } if argument_points.as_slice() == [*read])
+            { return None; }
+            cfg.points.get(input.0)?
+        } else {
+            cfg.points.get(next.0)?
+        };
         let exit = points.guarded_allocation_scopes.get(&receipt.scope.0)?.exit;
         if before.scope != receipt.scope || moved.scope != receipt.scope || installed.scope != receipt.scope
             || !matches!(&before.kind, CfgPointKind::Read { binding } if binding == &receipt.source)

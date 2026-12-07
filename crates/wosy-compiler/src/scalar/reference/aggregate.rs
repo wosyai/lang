@@ -3568,6 +3568,7 @@ pub(crate) struct ClosedBody {
     pub(crate) multi_forward: Option<(usize, Vec<usize>)>,
     pub(crate) recommits: BTreeMap<usize, usize>,
     pub(crate) identity_relay: Option<usize>,
+    pub(crate) guarded_nominal_relays: BTreeSet<usize>,
     pub(crate) scope_exits: BTreeMap<usize, CfgPointId>,
     pub(crate) releases: BTreeMap<CfgPointId, Vec<ClosedOwnerRelease>>,
     pub(crate) conditional_inputs: BTreeMap<usize, ClosedConditionalInputs>,
@@ -9474,6 +9475,7 @@ fn closed_aggregates<'a>(
             });
         }
         if facts.is_some_and(AggregateFlowResult::has_observations)
+            || cfg.guarded_scalar_allocations().iter().flat_map(|site| site.runtime_moves()).any(|move_| move_.relay.is_some())
             || !sites.callable_escapes.is_empty() {
             let supports_input_result = matches!(&body.signature, ScalarType::Callable { outputs, .. }
                 if match outputs.outputs.as_slice() {
@@ -10324,6 +10326,17 @@ fn closed_aggregates<'a>(
     let mut result = ClosedAggregates::default();
 
     for (&key, body) in &bodies {
+        for receipt in body.cfg.guarded_scalar_allocations().iter().flat_map(|site| site.runtime_moves()) {
+            let Some(call) = receipt.relay else { continue; };
+            let exact_relay = target_body(&declarations, body.cfg, call)
+                .is_some_and(|callee| identity_relays.get(&callee) == Some(&0));
+            if !exact_relay || !body.is_monomorphic || key.2.is_some() {
+                return Err(format!("guarded nominal transfer requires a proved same-owner relay in {:?} at call {}", body.source, receipt.rhs));
+            }
+            if !result.bodies.entry(key).or_default().guarded_nominal_relays.insert(receipt.rhs) {
+                return Err("ambiguous guarded nominal same-owner relay".into());
+            }
+        }
         if let Some(facts) = body.facts {
             // Borrow only completed caller proofs during this existing pass.
             // BTreeMap order preserves enrollment precedence at finalization.
@@ -12214,7 +12227,7 @@ fn closed_aggregates<'a>(
         }
         if returning || !plan.calls.is_empty() || !plan.recommits.is_empty() || !plan.inputs.is_empty() || !plan.input_calls.is_empty()
             || !plan.multi_receives.is_empty() || plan.identity_relay.is_some() || !plan.same_array_rebinds.is_empty() || !plan.fresh_array_recommits.is_empty() || plan.scalar_descriptor_assignment.is_some()
-            || plan.checked_backing_wrapper.is_some()
+            || plan.checked_backing_wrapper.is_some() || !plan.guarded_nominal_relays.is_empty()
         {
             result.bodies.insert(key, plan);
         }

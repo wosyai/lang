@@ -1178,7 +1178,7 @@ pub(super) struct GuardedScalarSites<'ctx> {
     declarations: HashMap<(u32, u32), usize>,
     conditions: HashMap<usize, (usize, bool)>,
     aliases: HashMap<usize, usize>,
-    runtime_moves: HashMap<(u32, u32), (usize, usize, usize)>,
+    runtime_moves: HashMap<(u32, u32), (usize, usize, usize, bool)>,
     runtime_replacements: HashMap<usize, (usize, usize, usize)>,
     releases: HashMap<(u32, u32), (usize, Option<ByteSpan>)>,
     active: Vec<Option<GuardedScalarOwner<'ctx>>>,
@@ -1226,7 +1226,7 @@ impl<'ctx> GuardedScalarSites<'ctx> {
                 let declaration = (span.start, span.end);
                 let target = sites.len();
                 if declarations.insert(declaration, target).is_some()
-                    || runtime_moves.insert(declaration, (source, target, receipt.rhs)).is_some()
+                    || runtime_moves.insert(declaration, (source, target, receipt.rhs, receipt.relay.is_some())).is_some()
                 { return None; }
                 sites.push(GuardedScalarSite { scope: receipt.target.block_span, ty: receipt.target_ty.clone(),
                     runtime_literal_length: None, runtime_returned: matches!(&receipt.target_ty, ScalarType::RuntimeArray { .. }),
@@ -1294,10 +1294,24 @@ pub(super) fn move_guarded_runtime_owner<'ctx>(
     let Some(sites) = state.guarded_scalar.as_ref().filter(|sites| !sites.runtime_moves.is_empty()) else { return Ok(false); };
     let [receiver] = binding.receivers.as_slice() else { return Ok(false); };
     let span = receiver.name_span;
-    let Some(&(source, target, rhs)) = sites.runtime_moves.get(&(span.start, span.end)) else { return Ok(false); };
-    let ScalarExpression::Name { name, .. } = &binding.value else { return Err("guarded move lost its exact lexical source".into()); };
+    let Some(&(source, target, rhs, relay)) = sites.runtime_moves.get(&(span.start, span.end)) else { return Ok(false); };
     let nodes = state.body_call_nodes.ok_or("guarded move lacks exact prepared binding")?;
-    let declaration = nodes.lexical_expression_declaration(&binding.value)
+    let operand = if relay {
+        if !state.aggregate.as_ref().is_some_and(|frame| frame.plan().guarded_nominal_relays.contains(&rhs)) {
+            return Err("guarded move lacks a sealed identity relay".into());
+        }
+        let ScalarExpression::Call { arguments, .. } = &binding.value else {
+            return Err("guarded identity relay changed its call".into());
+        };
+        let [operand] = arguments.as_slice() else {
+            return Err("guarded identity relay changed its input arity".into());
+        };
+        operand
+    } else {
+        &binding.value
+    };
+    let ScalarExpression::Name { name, .. } = operand else { return Err("guarded move lost its exact lexical source".into()); };
+    let declaration = nodes.lexical_expression_declaration(operand)
         .map(|span| (span.start, span.end));
     let owner = sites.active[source].ok_or("guarded move has no source receipt")?;
     if nodes.expression_ordinal(&binding.value) != Some(rhs) || nodes.binding_position(binding).is_none()

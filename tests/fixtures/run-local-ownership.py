@@ -840,6 +840,40 @@ if __name__ == "__main__":
             }
         """, None, guarded_observer),
     ])
+    identity_cell = "Cell(Cell) relay_cell = fn(value) { value };"
+    cases.extend([
+        ("known guarded nominal owner moves through a same-owner relay", """
+            Cell available =? { .value = 7; };
+            if (&available == null) { 0 } else {
+                Cell moved = relay_cell(available);
+                Cell moved_again = relay_cell(moved);
+                u8 value = moved_again.value;
+                core.free(&moved_again);
+                value
+            }
+        """, (7, 7), identity_cell),
+        ("old guarded nominal owner remains moved across a same-owner relay", """
+            Cell available =? { .value = 7; };
+            if (&available == null) { 0 } else {
+                Cell moved = relay_cell(available);
+                moved.value + available.value
+            }
+        """, None, identity_cell),
+        ("a live whole peer loan prevents a same-owner relay", """
+            Cell available =? { .value = 7; };
+            if (&available == null) { 0 } else {
+                *Cell peer = &available;
+                Cell moved = relay_cell(available);
+                moved.value + (*peer).value
+            }
+        """, None, identity_cell),
+        ("a guarded nominal still requires presence before a same-owner relay", """
+            flag;
+            Cell available =? { .value = 7; };
+            Cell moved = relay_cell(available);
+            moved.value
+        """, None, identity_cell),
+    ])
     results = [check(cli, target, *case) for target in ("host", "wasi") for case in cases]
     retirement = (PROJECT.parents[1] / "conditional-owner-retirement.w").read_text()
     results.extend(check_source(cli, target, "shared owner retires exactly once in the selected arm", retirement)
