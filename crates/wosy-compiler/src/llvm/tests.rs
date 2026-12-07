@@ -24239,12 +24239,16 @@ if (inspect(true) != 7 || inspect(false) != 9) { core.system_panic(); };
                 std::fs::write(std::path::PathBuf::from(dir).join(format!("{target}-{route}.ll")), ir).unwrap();
             }
         }
-        // Both field stores occur while the conditional loan remains
-        // live. Neither may invalidate the selected scalar leaf, even
-        // though the stores use the same nested nominal type and roots.
-        let disjoint = text.replace("    i32 seen = read_position(child);",
-            "    first.position.y = 21;
-    second.position.y = 23;
+        // An independent root with the same nominal fields must remain
+        // writable while the selected leaf is live. The two original
+        // owners still cannot be accessed around the exclusive parent.
+        let disjoint = text.replace("    *!Record parent = null;",
+            "    Coordinates other_point = { .x = 4; .y = 5; };
+    Record other = { .position = other_point; .tag = 6; };
+    *!Record parent = null;")
+            .replace("    i32 seen = read_position(child);",
+                "    other.position.x = 21;
+    other.position.y = 23;
     i32 seen = read_position(child);");
         assert_ne!(disjoint, text);
         let disjoint_program = prepare_initializer_test(&disjoint, layout);
