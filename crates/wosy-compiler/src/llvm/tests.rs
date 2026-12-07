@@ -46,6 +46,7 @@ fn prepare_initializer_test(
 fn callable_array_factory_contract_through_checked_llvm_lowering() {
     let cases = [
         ("returned independent runtime arrays of captured callables", include_str!("../../../../tests/fixtures/build/array_factory_order/returned-callable-arrays.w")),
+        ("recursively generated fixed arrays", include_str!("../../../../tests/fixtures/build/array_factory_order/nested-generated-fixed-arrays.w")),
         ("fixed zero and order at startup", include_str!("../../../../tests/fixtures/build/array_factory_order/fixed-zero-and-observable-order.w")),
         ("fixed zero and order in a callable", include_str!("../../../../tests/fixtures/build/array_factory_order/fixed-zero-and-observable-order-lexical.w")),
         ("widen fixed factory output with managed elements", include_str!("../../../../tests/fixtures/build/array_factory_order/fixed-callable-widening.w")),
