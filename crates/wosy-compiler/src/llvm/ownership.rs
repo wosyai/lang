@@ -766,7 +766,7 @@ pub(super) fn release_scope_inline_array_owners<'ctx, 'module>(
     let mut bindings = state.return_bindings.clone();
     bindings.extend(return_bindings(block));
     for output in &block.final_output_values {
-        if matches!(output.ty, ScalarType::Struct(_) | ScalarType::Array { .. } |
+        if matches!(output.ty, ScalarType::Struct(_) | ScalarType::Enum(_) | ScalarType::Array { .. } |
             ScalarType::CheckedReference { .. } | ScalarType::RawPointer(_))
         {
             let expression = &output.value;
@@ -777,7 +777,7 @@ pub(super) fn release_scope_inline_array_owners<'ctx, 'module>(
         }
     }
     for (name, (pointer, ty)) in state.storage.introduced_in(scope) {
-        if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. }) && !escaped.contains(&name) {
+        if memory::uses_address_value(&ty, state.layouts) && !escaped.contains(&name) {
             runtime_array::drop_inline_owners(context, state, pointer, &ty)?;
         }
     }

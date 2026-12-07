@@ -507,6 +507,7 @@ pub(crate) struct ScalarEnumLayout {
     pub layout: ScalarLayout,
     pub payload_offset: u64,
     pub variant_fields: Vec<Vec<u64>>,
+    pub variant_types: Vec<Vec<ScalarType>>,
 }
 
 pub(super) fn layout_tagged_union(
@@ -544,6 +545,7 @@ pub(super) fn layout_tagged_union(
         layout: ScalarLayout { size, alignment },
         payload_offset,
         variant_fields,
+        variant_types: declaration.variants.iter().map(|arm| arm.payload.clone()).collect(),
     })
 }
 

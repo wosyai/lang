@@ -70,6 +70,14 @@ pub(super) fn has_inline_owner(state: &EmitState<'_, '_>, ty: &ScalarType) -> Re
             }
             contains
         }
+        ScalarType::Enum(id) => {
+            let layout = state.layouts.enumeration(id).ok_or("missing enum ownership layout")?;
+            let mut contains = false;
+            for field in layout.variant_types.iter().flatten() {
+                if has_inline_owner(state, field)? { contains = true; break; }
+            }
+            contains
+        }
         _ => false,
     })
 }
@@ -108,6 +116,32 @@ fn visit_inline_owners<'ctx, 'module>(
                 let slot = memory::resolved_field_pointer(context, state, ptr, &field.id)?;
                 visit_inline_owners(context, state, slot, &field.ty, visit)?;
             }
+            Ok(())
+        }
+        ScalarType::Enum(id) => {
+            let shape = state.layouts.enumeration(id).ok_or("missing enum ownership layout")?.clone();
+            let entry = state.builder.get_insert_block().ok_or("enum ownership outside a block")?;
+            let function = entry.get_parent().ok_or("enum ownership outside a function")?;
+            let merge = context.append_basic_block(function, "enum.owner.end");
+            let tag = state.builder.build_load(context.i32_type(), ptr, "enum.owner.tag")
+                .map_err(builder_error)?.into_int_value();
+            let cases: Vec<_> = shape.variant_types.iter().enumerate().map(|(index, _)| {
+                let label = context.i32_type().const_int(index as u64, false);
+                (label, context.append_basic_block(function, "enum.owner.variant"))
+            }).collect();
+            let invalid = context.append_basic_block(function, "enum.owner.invalid");
+            state.builder.build_switch(tag, invalid, &cases).map_err(builder_error)?;
+            state.builder.position_at_end(invalid);
+            state.builder.build_unreachable().map_err(builder_error)?;
+            for ((_, block), (types, offsets)) in cases.into_iter().zip(shape.variant_types.iter().zip(&shape.variant_fields)) {
+                state.builder.position_at_end(block);
+                for (field, offset) in types.iter().zip(offsets) {
+                    let slot = memory::byte_layout_field_pointer(context, state, ptr, *offset, "enum.owner.field")?;
+                    visit_inline_owners(context, state, slot, field, visit)?;
+                }
+                state.builder.build_unconditional_branch(merge).map_err(builder_error)?;
+            }
+            state.builder.position_at_end(merge);
             Ok(())
         }
         ScalarType::Array { element, length, .. } => {
