@@ -185,6 +185,7 @@ impl OwnerTiedAnonymousPool {
     }
 }
 
+#[cfg(test)]
 fn prepare_owner_tied_pool(
     canonical: &CanonicalCstRoot, target: ScalarTargetLayout,
 ) -> Result<OwnerTiedAnonymousPool, Vec<Diagnostic>> {
@@ -199,8 +200,7 @@ fn prepare_owner_tied_pool(
         .map_err(|error| error.diagnostics.clone())?;
     let checked = analyze_scalar_build(&outer);
     if !checked.diagnostics().is_empty() { return Err(checked.diagnostics().to_vec()); }
-    let outer_references = checked.into_reference_results();
-    let arms = collect_prepared_inline_arms(&outer)?;
+    let (outer_references, arms) = checked.into_reference_results_and_inline_arms();
     // The analysis-only entry is not a general collector or a Build mode.
     let authored_count = canonical.root.descendants().filter(|node| node.kind() == SyntaxKind::CallableLiteral).count();
     if arms.len() != authored_count {
@@ -530,7 +530,8 @@ pub(super) struct InlineCheckedBody {
     pub(super) table_operations: BTreeSet<usize>,
 }
 
-pub(super) type InlineCheckedCalls = BTreeMap<reference::aggregate::BodyKey, InlineCheckedBody>;
+pub(super) type InlineCheckedCalls =
+    BTreeMap<reference::aggregate::BodyKey, std::sync::Arc<InlineCheckedBody>>;
 
 pub(super) fn collect_prepared_inline_checked_calls(
     outer: &PreparedScalarProject,
@@ -598,7 +599,7 @@ pub(super) fn collect_prepared_inline_checked_calls(
             origins.insert(table, std::sync::Arc::<[ReferenceOrigin]>::from(actual));
         }
         let calls = selections.calls.into_iter().map(|(ordinal, table)| (ordinal, origins[&table].clone())).collect();
-        selected.insert((module, item, None), InlineCheckedBody { calls, direct: selections.direct, table_operations: selections.table_operations });
+        selected.insert((module, item, None), std::sync::Arc::new(InlineCheckedBody { calls, direct: selections.direct, table_operations: selections.table_operations }));
     }
     Ok(selected)
 }
@@ -1051,7 +1052,7 @@ unit() owner = fn {
         assert!(pool.arm_for(0, 1, &first.clone(), 0).is_none()); // same source metadata, wrong actual node
         assert!(pool.arm_for(0, 1, first, 2).is_none()); // wrong rank
         assert!(derive_scalar_declarations_from_cst(canonical).diagnostics.is_empty());
-        assert_eq!(pool.outer.inline_arms().count(), 3);
+        assert_eq!(pool.arms.len(), 3);
     }
 }
 

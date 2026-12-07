@@ -1173,8 +1173,6 @@ pub(super) mod tests {
             sites: vec![], arms: vec![], occurrences: vec![], call_occurrences: vec![],
             imported_shared_readers: HashMap::new(),
             local_shared_call_families: HashMap::new(),
-            local_checked_result_families: Default::default(),
-            indexed_checked_result_targets: Default::default(),
             borrowed_struct_calls: Default::default(),
             boolean_relay_inversions: Default::default(),
             exclusive_scalar_writers: HashSet::new(),
@@ -1482,7 +1480,7 @@ pub(super) mod tests {
         builder.seal_local_borrow();
         builder.cfg.initial_points = builder.cfg.points.clone();
         FunctionReferenceResult {
-            cfg: builder.cfg, retirement: None, proof_points: builder.proof_points, inline_checked_origins: vec![],
+            cfg: builder.cfg, build_facts: FunctionBuildFacts::default(), proof_points: builder.proof_points, inline_checked_origins: vec![],
             checked_contract_returns: vec![], whole_generic_formal: None, aggregate: aggregate::AggregateFlowResult::default(), arms: vec![],
         }
     }
@@ -2492,7 +2490,7 @@ unit(bool, bool) examine = fn(a, b) {
                 return None;
             }
             let mut result = FunctionReferenceResult {
-                cfg: builder.cfg, retirement: None, proof_points: builder.proof_points, inline_checked_origins: vec![],
+                cfg: builder.cfg, build_facts: FunctionBuildFacts::default(), proof_points: builder.proof_points, inline_checked_origins: vec![],
                 checked_contract_returns: vec![], whole_generic_formal: None, aggregate: aggregate::AggregateFlowResult::default(), arms: vec![],
             };
             Some(definitive(&mut result))

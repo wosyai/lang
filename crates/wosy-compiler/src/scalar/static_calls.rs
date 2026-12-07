@@ -115,6 +115,14 @@ pub struct PreparedScalarProject {
 
     require_release_checked_access: bool,
     root_array_uses: reference::ClosedRootArrayUses,
+    generated_count: usize,
+    inline_count: usize,
+}
+
+/// The checked owner and lowering data that only Build consumes. Never retain
+/// this in the shared typed program used by symbolic Check.
+#[derive(Default)]
+struct BuildCallableFacts {
     generated_callables: BTreeMap<super::anonymous_callable::PreparedInlineOwner, super::anonymous_callable::PreparedGeneratedCallable>,
     inline_arms: BTreeMap<super::anonymous_callable::PreparedInlineOwner, super::anonymous_callable::PreparedAnonymousCallable>,
     inline_tree_calls: super::anonymous_callable::InlineTreeCalls,
@@ -338,81 +346,44 @@ impl PreparedScalarProject {
                 kind: ProjectPreparationRejectionKind::StaticLookup(calls),
             });
         }
-        let mut prepared = Self { project, calls, checked_access, require_release_checked_access, inline_arms: BTreeMap::new(), inline_tree_calls: BTreeMap::new(), inline_checked_calls: BTreeMap::new(), generated_callables: BTreeMap::new(), root_array_uses: Default::default() };
-        if inline_count != 0 {
-            if isolated_anonymous_arm.is_some() {
-                return Err(ScalarProjectPreparationRejection::extraction_or_typing(ScalarProjectValidation {
-                    project: prepared.project,
-                    diagnostics: vec![Diagnostic { code: "B0003".into(), severity: crate::DiagnosticSeverity::Error,
-                        message: "nested inline callable lies outside the closed scalar pool".into(), labels: Vec::new(), notes: Vec::new() }],
-                }));
-            }
-            let mut arms = match super::anonymous_callable::collect_prepared_inline_arms(&prepared) {
-                Ok(arms) if arms.len() == inline_count => arms,
-                result => {
-                    let diagnostics = result.err().unwrap_or_else(|| vec![Diagnostic {
-                        code: "B0003".into(), severity: crate::DiagnosticSeverity::Error,
-                        message: "inline callable is outside its admitted direct lexical fixed array owner".into(),
-                        labels: Vec::new(), notes: Vec::new(),
-                    }]);
-                    return Err(ScalarProjectPreparationRejection::extraction_or_typing(ScalarProjectValidation {
-                        project: prepared.project, diagnostics,
-                    }));
-                }
-            };
-            prepared.inline_tree_calls = match super::anonymous_callable::collect_prepared_inline_tree_calls(&prepared, &mut arms) {
-                Ok(calls) => calls,
-                Err(diagnostics) => return Err(ScalarProjectPreparationRejection::extraction_or_typing(ScalarProjectValidation {
-                    project: prepared.project, diagnostics,
-                })),
-            };
-            prepared.inline_checked_calls = match super::anonymous_callable::collect_prepared_inline_checked_calls(&prepared, &arms) {
-                Ok(calls) => calls,
-                Err(diagnostics) => return Err(ScalarProjectPreparationRejection::extraction_or_typing(ScalarProjectValidation {
-                    project: prepared.project, diagnostics,
-                })),
-            };
-            prepared.calls.install_inline_checked_results(&prepared.inline_checked_calls);
-            prepared.inline_arms = arms;
+        if isolated_anonymous_arm.is_some() && (inline_count != 0 || generated_count != 0) {
+            return Err(ScalarProjectPreparationRejection::extraction_or_typing(ScalarProjectValidation {
+                project,
+                diagnostics: vec![Diagnostic { code: "B0003".into(), severity: crate::DiagnosticSeverity::Error,
+                    message: "nested inline callable lies outside the closed scalar pool".into(), labels: Vec::new(), notes: Vec::new() }],
+            }));
         }
-        if generated_count != 0 {
-            let result = super::anonymous_callable::collect_prepared_generated_callables(&prepared);
-            prepared.generated_callables = match result {
-                Ok(arms) if isolated_anonymous_arm.is_none() && arms.len() == generated_count => arms,
-                result => {
-                    let diagnostics = result.err().unwrap_or_else(|| vec![Diagnostic {
-                        code: "B0003".into(), severity: crate::DiagnosticSeverity::Error,
-                        message: "generated callable is outside its admitted direct lexical fixed array owner".into(),
-                        labels: Vec::new(), notes: Vec::new(),
-                    }]);
-                    return Err(ScalarProjectPreparationRejection::extraction_or_typing(ScalarProjectValidation {
-                        project: prepared.project, diagnostics,
-                    }));
-                }
-            };
-        }
+        let mut prepared = Self { project, calls, checked_access, require_release_checked_access,
+            inline_count, generated_count, root_array_uses: Default::default() };
         prepared.root_array_uses = reference::close_root_array_uses(&prepared, &prepared.calls);
         Ok(prepared)
     }
 
-    pub(crate) fn root_array_uses(&self) -> &reference::ClosedRootArrayUses {
-        &self.root_array_uses
+    fn derive_build_callable_facts(&self) -> Result<BuildCallableFacts, Vec<Diagnostic>> {
+        let mut facts = BuildCallableFacts::default();
+        if self.inline_count != 0 {
+            let mut arms = super::anonymous_callable::collect_prepared_inline_arms(self)?;
+            if arms.len() != self.inline_count {
+                return Err(vec![Diagnostic { code: "B0003".into(), severity: crate::DiagnosticSeverity::Error,
+                    message: "inline callable is outside its admitted direct lexical fixed array owner".into(), labels: Vec::new(), notes: Vec::new() }]);
+            }
+            facts.inline_tree_calls = super::anonymous_callable::collect_prepared_inline_tree_calls(self, &mut arms)?;
+            facts.inline_checked_calls = super::anonymous_callable::collect_prepared_inline_checked_calls(self, &arms)?;
+            facts.inline_arms = arms;
+        }
+        if self.generated_count != 0 {
+            facts.generated_callables = super::anonymous_callable::collect_prepared_generated_callables(self)?;
+            if facts.generated_callables.len() != self.generated_count {
+                return Err(vec![Diagnostic { code: "B0003".into(), severity: crate::DiagnosticSeverity::Error,
+                    message: "generated callable is outside its admitted direct lexical fixed array owner".into(),
+                    labels: Vec::new(), notes: Vec::new() }]);
+            }
+        }
+        Ok(facts)
     }
 
     pub(crate) fn module_extent_declarations(&self) -> std::collections::HashMap<wosy_syntax::SourceSpan, reference::ModuleArrayExtentSource> {
         self.calls.module_extent_declarations(self)
-    }
-
-    pub(crate) fn generated_callables(&self) -> impl Iterator<Item = (
-        super::anonymous_callable::PreparedInlineOwner, &super::anonymous_callable::PreparedGeneratedCallable
-    )> {
-        self.generated_callables.iter().map(|(owner, arm)| (*owner, arm))
-    }
-
-    pub(crate) fn inline_arms(&self) -> impl Iterator<Item = (
-        super::anonymous_callable::PreparedInlineOwner, &super::anonymous_callable::PreparedAnonymousCallable
-    )> {
-        self.inline_arms.iter().map(|(owner, arm)| (*owner, arm))
     }
 
     fn access_diagnostic() -> crate::Diagnostic {
@@ -577,11 +548,23 @@ impl PreparedScalarProject {
     }
 
     pub(super) fn finish(mut self) -> ScalarProjectValidation {
-        if self.checked_access.is_none() {
+        if self.checked_access.is_none() && self.inline_count == 0 && self.generated_count == 0 {
             return finish_project_validation(self.project, &self.calls);
         }
-        let results = reference::analyze_project_references_with_call_points(&self.project.modules, &self.calls,
-            reference::ReferenceCapture { call_points: false, private_runtime_reads: true, ..Default::default() });
+        // Legacy explicit validation remains a Build-side consumer. It is not
+        // used by the shared preparation entry point or symbolic Check.
+        let callables = match self.derive_build_callable_facts() {
+            Ok(facts) => facts,
+            Err(diagnostics) => return ScalarProjectValidation { project: self.project, diagnostics },
+        };
+        let results = reference::analyze_project_references_with_inline_build_facts(&self.project.modules, &self.calls,
+            reference::ReferenceCapture { call_points: false, private_runtime_reads: self.checked_access.is_some(), ..Default::default() },
+            Some(&callables.inline_checked_calls));
+        if self.checked_access.is_none() {
+            let errors = results.install(&mut self.project.modules);
+            return ScalarProjectValidation { project: self.project,
+                diagnostics: errors.iter().map(ReferenceAnalysisError::diagnostic).collect() };
+        }
         let (_, pending_errors) = results.finalize_private_runtime_reads(&self.project, &self.calls, true, false, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
         let mut errors = results.install(&mut self.project.modules);
         errors.extend(pending_errors);
@@ -657,6 +640,7 @@ impl CheckedConcreteBody {
 pub struct ScalarBuildValidation<'a> {
     projected_owner_lowering: bool,
     prepared: &'a PreparedScalarProject,
+    callables: BuildCallableFacts,
     results: reference::ProjectReferenceResults,
     private_runtime_reads: reference::aggregate::PrivateRuntimeReadPlans,
     concrete_runtime_writers: BTreeMap<reference::aggregate::BodyKey, Vec<(Vec<ScalarType>, CheckedConcreteBody)>>,
@@ -670,6 +654,26 @@ pub struct ScalarBuildValidation<'a> {
 }
 
 impl<'a> ScalarBuildValidation<'a> {
+    pub(crate) fn generated_callables(&self) -> impl Iterator<Item = (
+        super::anonymous_callable::PreparedInlineOwner, &super::anonymous_callable::PreparedGeneratedCallable
+    )> {
+        self.callables.generated_callables.iter().map(|(owner, arm)| (*owner, arm))
+    }
+
+    pub(crate) fn inline_arms(&self) -> impl Iterator<Item = (
+        super::anonymous_callable::PreparedInlineOwner, &super::anonymous_callable::PreparedAnonymousCallable
+    )> {
+        self.callables.inline_arms.iter().map(|(owner, arm)| (*owner, arm))
+    }
+
+    #[cfg(test)]
+    pub(super) fn into_reference_results_and_inline_arms(self) ->
+        (reference::ProjectReferenceResults, BTreeMap<super::anonymous_callable::PreparedInlineOwner,
+            super::anonymous_callable::PreparedAnonymousCallable>)
+    {
+        (self.results, self.callables.inline_arms)
+    }
+
     pub(super) fn into_reference_results(self) -> reference::ProjectReferenceResults {
         self.results
     }
@@ -681,7 +685,7 @@ impl<'a> ScalarBuildValidation<'a> {
         result.install_generic_projected_receivers(&self.generic_checked_receivers, &self.generic_checked_relays,
             &self.mixed_checked_producers, reservations)?;
         result.install_inline_checked_receivers(&self.prepared.project, &self.prepared.calls,
-            &self.prepared.inline_checked_calls, &self.results, reservations, &self.generic_checked_relays,
+            &self.callables.inline_checked_calls, &self.results, reservations, &self.generic_checked_relays,
             |body, actual| self.concrete_checked_producers.get(&body).is_some_and(|variants| variants.contains_key(actual)))?;
         Ok(result)
     }
@@ -853,7 +857,7 @@ impl<'a> ScalarBuildValidation<'a> {
 
     fn prepare_indexed_tree_instance(
         &self, key: reference::aggregate::BodyKey, arguments: &[ScalarType],
-    ) -> Result<(PreparedScalarProject, reference::ProjectReferenceResults), String> {
+    ) -> Result<(PreparedScalarProject, reference::ProjectReferenceResults, BuildCallableFacts), String> {
         let project = &self.prepared.project;
         let source = project.modules.get(key.0).ok_or("generic indexed tree source")?;
         let Some(ScalarItem::Function(template)) = source.items.get(key.1)
@@ -925,11 +929,14 @@ impl<'a> ScalarBuildValidation<'a> {
         if actual.source != expected.source || actual.in_extent != expected.in_extent || actual.non_null != expected.non_null {
             return Err(error());
         }
-        let results = reference::analyze_project_references_with_call_points(
+        let callables = prepared.derive_build_callable_facts()
+            .map_err(|errors| format!("{}: {}", error(), errors.first().map_or("callable Build qualification failed", |d| d.message.as_str())))?;
+        let results = reference::analyze_project_references_with_inline_build_facts(
             &prepared.project.modules, &prepared.calls,
             reference::ReferenceCapture { call_points: true, private_runtime_reads: true, projected_owners: true, ..Default::default() },
+            Some(&callables.inline_checked_calls),
         );
-        Ok((prepared, results))
+        Ok((prepared, results, callables))
     }
 
     fn exact_tree_shape_layouts(
@@ -948,7 +955,7 @@ impl<'a> ScalarBuildValidation<'a> {
     fn prepare_concrete_tree_receiver(
         &self, key: reference::aggregate::BodyKey, arguments: &[ScalarType],
     ) -> Result<CheckedConcreteBody, String> {
-        let (prepared, results) = self.prepare_indexed_tree_instance(key, arguments)?;
+        let (prepared, results, callables) = self.prepare_indexed_tree_instance(key, arguments)?;
         let project = &self.prepared.project;
         let ScalarItem::Function(template) = &project.modules[key.0].items[key.1] else { unreachable!() };
         let error = || format!("could not prove exact concrete indexed ownership in {}", template.name);
@@ -979,7 +986,7 @@ impl<'a> ScalarBuildValidation<'a> {
                 }
             }
         }
-        let (plans, errors) = results.finalize_private_runtime_reads(&prepared.project, &prepared.calls, true, true, &producers, &prepared.inline_tree_calls, &prepared.inline_checked_calls);
+        let (plans, errors) = results.finalize_private_runtime_reads(&prepared.project, &prepared.calls, true, true, &producers, &callables.inline_tree_calls, &callables.inline_checked_calls);
         if !results.errors().is_empty() || !errors.is_empty() || !plans.generic_tree_receivers.is_empty() {
             let first = results.errors().iter().chain(&errors).next().map(ReferenceAnalysisError::diagnostic);
             return Err(format!("{}: {}", error(), first.as_ref()
@@ -1011,7 +1018,7 @@ impl<'a> ScalarBuildValidation<'a> {
     fn prepare_concrete_projected_checked_producer(
         &self, key: reference::aggregate::BodyKey, arguments: &[ScalarType],
     ) -> Result<CheckedConcreteBody, String> {
-        let (prepared, results) = self.prepare_indexed_tree_instance(key, arguments)?;
+        let (prepared, results, _callables) = self.prepare_indexed_tree_instance(key, arguments)?;
         let ScalarItem::Function(function) = &prepared.project.modules[0].items[0] else { unreachable!() };
         let error = || format!("could not prove exact instantiated checked projected result in {}", function.name);
         let ScalarType::Callable { parameters, outputs } = &function.signature else { return Err(error()); };
@@ -1048,7 +1055,7 @@ impl<'a> ScalarBuildValidation<'a> {
     fn prepare_concrete_tree_producer(
         &self, key: reference::aggregate::BodyKey, arguments: &[ScalarType],
     ) -> Result<CheckedConcreteBody, String> {
-        let (prepared, results) = self.prepare_indexed_tree_instance(key, arguments)?;
+        let (prepared, results, _callables) = self.prepare_indexed_tree_instance(key, arguments)?;
         let ScalarItem::Function(function) = &prepared.project.modules[0].items[0] else { unreachable!() };
         let error = || format!("could not prove exact concrete indexed tree production in {}", function.name);
         let ScalarType::Callable { parameters, outputs } = &function.signature else { return Err(error()); };
@@ -1313,15 +1320,25 @@ pub fn analyze_scalar_build(prepared: &PreparedScalarProject) -> ScalarBuildVali
 fn analyze_scalar_build_mode(
     prepared: &PreparedScalarProject, projected_owners: bool,
 ) -> ScalarBuildValidation<'_> {
-    let results = reference::analyze_project_references_with_call_points(
-        &prepared.project.modules,
-        &prepared.calls,
-        reference::ReferenceCapture { call_points: true, private_runtime_reads: prepared.checked_access.is_some(), projected_owners: prepared.checked_access.is_some(), checked_retirement: true },
-    );
-    let diagnostics = results.errors().iter().map(ReferenceAnalysisError::diagnostic).collect();
+    let (callables, preparation_diagnostics) = match prepared.derive_build_callable_facts() {
+        Ok(facts) => (facts, Vec::new()),
+        Err(diagnostics) => (BuildCallableFacts::default(), diagnostics),
+    };
+    let results = if preparation_diagnostics.is_empty() {
+        reference::analyze_project_references_with_inline_build_facts(
+            &prepared.project.modules,
+            &prepared.calls,
+            reference::ReferenceCapture { call_points: true, private_runtime_reads: prepared.checked_access.is_some(), projected_owners: prepared.checked_access.is_some(), checked_retirement: true },
+            Some(&callables.inline_checked_calls),
+        )
+    } else { reference::ProjectReferenceResults::default() };
+    let mut diagnostics = preparation_diagnostics;
+    let failed_callable_preparation = !diagnostics.is_empty();
+    diagnostics.extend(results.errors().iter().map(ReferenceAnalysisError::diagnostic));
     let mut validation = ScalarBuildValidation {
         projected_owner_lowering: projected_owners,
         prepared,
+        callables,
         results,
         private_runtime_reads: Default::default(),
         concrete_runtime_writers: BTreeMap::new(),
@@ -1333,6 +1350,7 @@ fn analyze_scalar_build_mode(
         generic_checked_relays: BTreeMap::new(),
         diagnostics,
     };
+    if failed_callable_preparation { return validation; }
     if projected_owners && prepared.checked_access.is_some() && validation.diagnostics.is_empty() {
         let requests = validation.results.indexed_tree_producer_requests(&prepared.project, &prepared.calls)
             .unwrap_or_default();
@@ -1350,11 +1368,11 @@ fn analyze_scalar_build_mode(
         instances.iter().map(|(args, body)| (args.clone(), body.plan.projected_tree.as_ref()
             .expect("concrete producer tree").clone())).collect())).collect();
     let (plans, pending_errors) = validation.results.finalize_private_runtime_reads(
-        &prepared.project, &prepared.calls, prepared.checked_access.is_some(), projected_owners, &shapes, &prepared.inline_tree_calls, &prepared.inline_checked_calls,
+        &prepared.project, &prepared.calls, prepared.checked_access.is_some(), projected_owners, &shapes, &validation.callables.inline_tree_calls, &validation.callables.inline_checked_calls,
     );
     if projected_owners && prepared.checked_access.is_some() && validation.diagnostics.is_empty() {
         let cohorts = validation.results.checked_projected_generic_cohorts(&prepared.project, &prepared.calls,
-            &prepared.inline_checked_calls, &plans.projected).unwrap_or_default();
+            &validation.callables.inline_checked_calls, &plans.projected).unwrap_or_default();
         for cohort in cohorts {
             let mut optional_by_recipe: BTreeMap<_, Vec<_>> = cohort.ordinary_producers.iter().map(|(&key, plan)|
                 (key, vec![plan.checked_indexed_alternatives.as_ref().is_some_and(|choice| !choice.nulls.is_empty())])).collect();
@@ -1385,7 +1403,7 @@ fn analyze_scalar_build_mode(
             validation.concrete_checked_producers.extend(qualified);
         }
     }
-    for (&body, uses) in &prepared.inline_tree_calls {
+    for (&body, uses) in &validation.callables.inline_tree_calls {
         if let Some(occurrence) = uses.calls.keys().find(|occurrence| !plans.projected.get(&body)
             .is_some_and(|plan| plan.received_trees.contains_key(occurrence)))
         {

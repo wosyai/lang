@@ -474,6 +474,7 @@ pub(super) struct ReferenceFlowBuilder<'a> {
     pub(super) module_names: &'a HashSet<String>,
     pub(super) call_sites: &'a FunctionCallSites,
     retirement_plan: Option<&'a checked_retirement::PreparedRetirement>,
+    inline_checked: Option<&'a super::anonymous_callable::InlineCheckedBody>,
     pub(super) origins: HashMap<ReferenceBindingId, BTreeSet<ReferenceOriginId>>,
     pub(super) checked: HashSet<ReferenceBindingId>,
     pub(super) binding_types: ReferenceBindingTypes,
@@ -630,6 +631,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             mixed_owners: None,
             shared_scalar_read_effects: None,
             retirement_plan: None,
+            inline_checked: None,
             local_borrow: (matches!(&call_sites.named_place_roots, NamedPlaceRootFacts::Prepared(roots)
                 if !roots.is_empty() || (call_sites.conditionals.len() == 1
                     && matches!(call_sites.conditionals.values().next(), Some(ConditionalRegion::Unit { .. }))))
@@ -3452,7 +3454,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             }
             ScalarExpression::IndexedInvoke { selected, arguments, .. } => {
                 let selection = self.expression_ordinal(parent, OccurrenceEdge::CallableSelection);
-                let target = self.call_sites.indexed_checked_result_targets.get(&ordinal.0);
+                let target = self.inline_checked.and_then(|inline| inline.direct.get(&ordinal.0));
                 if target.is_none() && matches!(self.call_sites.structure.checked_types.expressions.get(&ordinal),
                     Some(ScalarType::CheckedReference { .. }))
                 {
@@ -5314,7 +5316,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
     }
 
     fn exact_prepared_checked_read(&self, operand: &ScalarExpression, ordinal: OccurrenceOrdinal) -> bool {
-        if self.call_sites.local_checked_result_families.contains_key(&ordinal.0) { return true; }
+        if self.inline_checked.is_some_and(|inline| inline.calls.contains_key(&ordinal.0)) { return true; }
         let ScalarExpression::Call { name, .. } = operand else { return false; };
         if !super::typecheck::is_module_private_name(name) { return false; }
         if !matches!(self.call_target(operand, ordinal), Ok(ResolvedCallTarget::ModuleCallable {
@@ -17415,8 +17417,6 @@ pub(super) struct FunctionCallSites {
     pub(super) call_occurrences: Vec<CallOccurrence>,
     imported_shared_readers: HashMap<OccurrenceOrdinal, (SourceSpan, SharedScalarReadEffect)>,
     pub(super) local_shared_call_families: HashMap<OccurrenceOrdinal, bool>,
-    local_checked_result_families: BTreeMap<usize, std::sync::Arc<[ReferenceOrigin]>>,
-    indexed_checked_result_targets: BTreeMap<usize, ReferenceBindingId>,
     borrowed_struct_calls: HashMap<OccurrenceOrdinal, BorrowedStructFields>,
     boolean_relay_inversions: HashMap<OccurrenceOrdinal, bool>,
     exclusive_scalar_writers: HashSet<OccurrenceOrdinal>,
@@ -18376,17 +18376,6 @@ impl ProjectCallSiteResults {
         match arm_index {
             Some(arm) => function.arms.get(arm),
             None => Some(function),
-        }
-    }
-
-    pub(super) fn install_inline_checked_results(&mut self, tables: &super::anonymous_callable::InlineCheckedCalls) {
-        for (&(module, item, arm), body) in tables {
-            debug_assert!(arm.is_none());
-            let sites = self.modules[module].as_mut().expect("prepared inline checked module");
-            let function = sites.functions.get_mut(&item).expect("prepared inline checked owner");
-            function.local_checked_result_families = body.calls.iter()
-                .map(|(&ordinal, origins)| (ordinal, origins.clone())).collect();
-            function.indexed_checked_result_targets = body.direct.clone();
         }
     }
 
@@ -21063,8 +21052,6 @@ fn resolve_function_call_sites(
         imported_shared_readers: HashMap::new(),
         exclusive_scalar_writers: HashSet::new(),
         local_shared_call_families: HashMap::new(),
-        local_checked_result_families: BTreeMap::new(),
-        indexed_checked_result_targets: BTreeMap::new(),
         borrowed_struct_calls: HashMap::new(),
         boolean_relay_inversions: HashMap::new(),
         declared_unsafe_calls: {
@@ -21334,7 +21321,7 @@ fn derive_module_reference_origins(
     let mut targets = HashMap::new();
     let capture = ReferenceCapture { call_points: capture_call_points, ..Default::default() };
     let (mut updates, mut errors, cohort) =
-        derive_module_reference_cohort(source, items, call_sites, structs, enums, capture, &mut targets, |_| None, |_| {});
+        derive_module_reference_cohort(source, items, call_sites, structs, enums, capture, &mut targets, |_| FunctionBuildFacts::default(), |_| {});
     if errors.is_empty() {
         if let Some(cohort) = cohort {
             let owners = cohort.grounds(source, items, call_sites, &mut updates, &targets);
@@ -21354,7 +21341,7 @@ fn derive_module_reference_cohort(
     source: &SourceIdentity, items: &[ScalarItem], call_sites: &ModuleCallSites,
     structs: &[ScalarStruct], enums: &[ScalarEnum], capture: ReferenceCapture,
     mixed_targets: &mut MixedReceiptTargets,
-    retirement: impl Fn(usize) -> Option<std::sync::Arc<checked_retirement::PreparedRetirement>>,
+    build_facts: impl Fn(usize) -> FunctionBuildFacts,
     mut pending_runtime_read: impl FnMut(usize),
 ) -> (Vec<(usize, FunctionReferenceResult)>, Vec<ReferenceAnalysisError>, Option<MixedReceiptCohort>) {
     #[cfg(test)]
@@ -21378,7 +21365,7 @@ fn derive_module_reference_cohort(
         if let ScalarItem::Function(function) = item {
             let result = derive_function_reference_result(
                 source, function, &module_names, &call_sites.functions[&index],
-                structs, enums, Some(&call_sites.shared_scalar_read_effects), retirement(index), capture, &mut errors,
+                structs, enums, Some(&call_sites.shared_scalar_read_effects), build_facts(index), capture, &mut errors,
             );
             if capture.private_runtime_reads && (
                 (!result.cfg.runtime_array_read_sites.is_empty()
@@ -21499,6 +21486,7 @@ pub(super) fn record_project_reference_origins(
     analyze_project_references(modules, call_sites).install(modules)
 }
 
+#[derive(Default)]
 pub(super) struct ProjectReferenceResults {
     pending_runtime_reads: Vec<(usize, usize)>,
     updates: Vec<(usize, Vec<(usize, FunctionReferenceResult)>)>,
@@ -21586,8 +21574,17 @@ pub(super) fn analyze_project_references_with_call_points(
     call_sites: &ProjectCallSiteResults,
     capture: ReferenceCapture,
 ) -> ProjectReferenceResults {
+    analyze_project_references_with_inline_build_facts(modules, call_sites, capture, None)
+}
+
+pub(super) fn analyze_project_references_with_inline_build_facts(
+    modules: &[ScalarModule],
+    call_sites: &ProjectCallSiteResults,
+    capture: ReferenceCapture,
+    inline: Option<&super::anonymous_callable::InlineCheckedCalls>,
+) -> ProjectReferenceResults {
     let (mut updates, mut errors, inventory, pending_runtime_reads) =
-        derive_and_converge_project_references(modules, call_sites, capture);
+        derive_and_converge_project_references(modules, call_sites, capture, inline);
     if errors.is_empty() && !modules.is_empty() {
         let (structs, enums) =
             inventory.expect("successful module call lookup built aggregate inventory");
@@ -21608,6 +21605,7 @@ fn derive_and_converge_project_references(
     modules: &[ScalarModule],
     call_sites: &ProjectCallSiteResults,
     capture: ReferenceCapture,
+    inline: Option<&super::anonymous_callable::InlineCheckedCalls>,
 ) -> (
     Vec<(usize, Vec<(usize, FunctionReferenceResult)>)>,
     Vec<ReferenceAnalysisError>,
@@ -21615,7 +21613,7 @@ fn derive_and_converge_project_references(
     Vec<(usize, usize)>,
 ) {
     let (mut updates, mut errors, inventory, pending_runtime_reads) =
-        derive_project_reference_origins(modules, call_sites, capture);
+        derive_project_reference_origins(modules, call_sites, capture, inline);
     if errors.is_empty() {
         let mut views = updates
             .iter_mut()
@@ -21634,6 +21632,7 @@ fn derive_project_reference_origins(
     modules: &[ScalarModule],
     call_sites: &ProjectCallSiteResults,
     capture: ReferenceCapture,
+    inline: Option<&super::anonymous_callable::InlineCheckedCalls>,
 ) -> (
     Vec<(usize, Vec<(usize, FunctionReferenceResult)>)>,
     Vec<ReferenceAnalysisError>,
@@ -21673,7 +21672,10 @@ fn derive_project_reference_origins(
                     enums,
                     capture,
                     &mut targets,
-                    |item| retirement.as_ref().and_then(|plans| plans.get(&(index, item))).cloned(),
+                    |item| FunctionBuildFacts {
+                        retirement: retirement.as_ref().and_then(|plans| plans.get(&(index, item))).cloned(),
+                        inline_checked: inline.and_then(|plans| plans.get(&(index, item, None))).cloned(),
+                    },
                     |item| pending_runtime_reads.push((index, item)),
                 );
                 if let Some(cohort) = cohort {
@@ -22536,9 +22538,15 @@ impl CheckedContractReturn {
     }
 }
 
+#[derive(Default)]
+struct FunctionBuildFacts {
+    retirement: Option<std::sync::Arc<checked_retirement::PreparedRetirement>>,
+    inline_checked: Option<std::sync::Arc<super::anonymous_callable::InlineCheckedBody>>,
+}
+
 struct FunctionReferenceResult {
     cfg: ScalarReferenceCfg,
-    retirement: Option<std::sync::Arc<checked_retirement::PreparedRetirement>>,
+    build_facts: FunctionBuildFacts,
     checked_contract_returns: Vec<CheckedContractReturn>,
     whole_generic_formal: Option<String>,
     inline_checked_origins: Vec<(CfgPointId, std::sync::Arc<[ReferenceOrigin]>)>,
@@ -22688,7 +22696,8 @@ impl FunctionReferenceResult {
         builder.capture_generic_tree_candidates = capture.projected_owners
             && !function.generic_parameters.is_empty() && sites.has_indexed_tree_call_candidate();
         builder.capture_private_runtime_reads = capture.private_runtime_reads && function.overload_arms.is_empty();
-        builder.install_build_retirement(capture.checked_retirement, self.retirement.as_deref());
+        builder.install_build_retirement(capture.checked_retirement, self.build_facts.retirement.as_deref());
+        builder.inline_checked = self.build_facts.inline_checked.as_deref();
         builder.mixed_owners = Some(owners);
         builder.aggregate_facts.multi_forwarder = owners.is_multi_forwarder(source, &function.name_span);
         builder.shared_scalar_read_effects = Some(effects);
@@ -22698,6 +22707,7 @@ impl FunctionReferenceResult {
             aggregate.mixed_forward = aggregate.mixed_result_bindings.first().copied();
         }
         errors.extend(emitted_errors);
+        self.inline_checked_origins = exact_inline_owner_receipts(&cfg, self.build_facts.inline_checked.as_deref());
         self.cfg = cfg;
         self.proof_points = proof_points;
         self.aggregate = aggregate;
@@ -22746,7 +22756,7 @@ pub(super) fn record_function_reference_origins(
         structs,
         enums,
         None,
-        None,
+        FunctionBuildFacts::default(),
         ReferenceCapture::default(),
         &mut errors,
     );
@@ -22892,6 +22902,20 @@ fn prepared_whole_generic_formal(calls: &FunctionCallSites, cfg: &ScalarReferenc
     saw_return.then(|| generic.name.clone())
 }
 
+fn exact_inline_owner_receipts(
+    cfg: &ScalarReferenceCfg,
+    inline: Option<&super::anonymous_callable::InlineCheckedBody>,
+) -> Vec<(CfgPointId, std::sync::Arc<[ReferenceOrigin]>)> {
+    let mut receipts = inline.iter().flat_map(|body| &body.calls).filter_map(|(&ordinal, origins)| {
+        let id = cfg.primary_call_point(OccurrenceOrdinal(ordinal))?;
+        matches!(&cfg.initial_points.get(id.0)?.kind,
+            CfgPointKind::Call { target: ResolvedCallTarget::LocalCallable(_), output: 0, .. })
+            .then(|| (id, origins.clone()))
+    }).collect::<Vec<_>>();
+    receipts.sort_unstable_by_key(|(point, _)| *point);
+    receipts
+}
+
 fn derive_function_reference_result(
     source: &SourceIdentity,
     function: &ScalarFunction,
@@ -22900,7 +22924,7 @@ fn derive_function_reference_result(
     structs: &[ScalarStruct],
     enums: &[ScalarEnum],
     effects: Option<&HashMap<ByteSpan, SharedScalarReadEffect>>,
-    retirement: Option<std::sync::Arc<checked_retirement::PreparedRetirement>>,
+    build_facts: FunctionBuildFacts,
     capture: ReferenceCapture,
     errors: &mut Vec<ReferenceAnalysisError>,
 ) -> FunctionReferenceResult {
@@ -22916,7 +22940,7 @@ fn derive_function_reference_result(
             structs,
             enums,
             effects,
-            None,
+            FunctionBuildFacts::default(),
             ReferenceCapture { private_runtime_reads: false, ..capture },
             errors,
         ));
@@ -22924,7 +22948,8 @@ fn derive_function_reference_result(
     let mut builder =
         ReferenceFlowBuilder::new(source, function, module_names, call_sites, structs, enums);
     builder.capture_call_points = capture.call_points;
-    builder.install_build_retirement(capture.checked_retirement, retirement.as_deref());
+    builder.install_build_retirement(capture.checked_retirement, build_facts.retirement.as_deref());
+    builder.inline_checked = build_facts.inline_checked.as_deref();
     builder.capture_projected_owners = capture.projected_owners && function.generic_parameters.is_empty();
     builder.capture_generic_tree_candidates = capture.projected_owners
         && !function.generic_parameters.is_empty() && call_sites.has_indexed_tree_call_candidate();
@@ -22934,19 +22959,13 @@ fn derive_function_reference_result(
         build_function_reference_cfg(builder, function, errors.len() == entry_errors);
     let whole_generic_formal = current_errors.is_empty().then(|| prepared_whole_generic_formal(call_sites, &cfg)).flatten();
     errors.extend(current_errors);
-    let mut inline_checked_origins: Vec<_> = call_sites.local_checked_result_families.iter().filter_map(|(&ordinal, origins)| {
-        let id = cfg.primary_call_point(OccurrenceOrdinal(ordinal))?;
-        matches!(&cfg.initial_points.get(id.0)?.kind,
-            CfgPointKind::Call { target: ResolvedCallTarget::LocalCallable(_), output: 0, .. })
-            .then(|| (id, origins.clone()))
-    }).collect();
-    inline_checked_origins.sort_unstable_by_key(|(point, _)| *point);
+    let inline_checked_origins = exact_inline_owner_receipts(&cfg, build_facts.inline_checked.as_deref());
     FunctionReferenceResult {
         checked_contract_returns,
         whole_generic_formal,
         inline_checked_origins,
         cfg,
-        retirement,
+        build_facts,
         arms,
         proof_points,
         aggregate,
@@ -24086,7 +24105,7 @@ unit(bool,u64,u64,u64) inspect = fn(change, first, second, index) {{
                     let mut errors = Vec::new();
                     let inactive = derive_function_reference_result(
                         &source, function, &HashSet::new(), prepared.function_calls(0, item),
-                        &module.structs, &module.enums, None, None, capture, &mut errors,
+                        &module.structs, &module.enums, None, FunctionBuildFacts::default(), capture, &mut errors,
                     );
                     assert!(errors.is_empty(), "{errors:?}");
                     assert_eq!(inactive.cfg.points.iter().filter(|point| matches!(&point.kind,

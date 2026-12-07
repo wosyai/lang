@@ -1988,7 +1988,7 @@ fn emit_project_llvm<'a>(
         let prepared = build.prepared();
         let mut reachable = None;
         let mut bound_owner: Option<((usize, usize), CallableBodyCallNodes<'_>)> = None;
-        for (owner, arm) in prepared.inline_arms() {
+        for (owner, arm) in build.inline_arms() {
             let reachable = reachable.get_or_insert_with(|| ordered_modules.iter().map(|&(module, _)| module)
                 .collect::<std::collections::HashSet<_>>());
             if !reachable.contains(&owner.module) {
@@ -2028,7 +2028,7 @@ fn emit_project_llvm<'a>(
         let prepared = build.prepared();
         let mut bound_owner = None;
         let mut reachable = None;
-        for (owner, arm) in prepared.generated_callables() {
+        for (owner, arm) in build.generated_callables() {
             if !reachable.get_or_insert_with(|| ordered_modules.iter().map(|&(module, _)| module)
                 .collect::<std::collections::HashSet<_>>()).contains(&owner.module) { continue; }
             let key = (owner.module, owner.item);

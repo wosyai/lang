@@ -15713,7 +15713,7 @@ u64(Parcel, Parcel, Parcel, u64, Parcel, Parcel) wide_changed = fn(a, b, c, key,
                 let mut errors = Vec::new();
                 let result = derive_function_reference_result(
                     &source, function, &HashSet::new(), sites, &module.structs, &module.enums,
-                    None, None, ReferenceCapture { call_points: true, ..Default::default() }, &mut errors,
+                    None, FunctionBuildFacts::default(), ReferenceCapture { call_points: true, ..Default::default() }, &mut errors,
                 );
                 assert!(errors.is_empty(), "{errors:?}");
                 let body = Body { facts: Some(&result.aggregate), cfg: &result.cfg, sites, source: &source,
@@ -15793,7 +15793,7 @@ Parcel(Parcel) relay = fn(input) {{ input }};
                         let mut errors = Vec::new();
                         let result = derive_function_reference_result(
                             &source, function, &HashSet::new(), sites, &module.structs, &module.enums,
-                            None, None, ReferenceCapture { call_points: true, ..Default::default() }, &mut errors,
+                            None, FunctionBuildFacts::default(), ReferenceCapture { call_points: true, ..Default::default() }, &mut errors,
                         );
                         assert!(errors.is_empty(), "{errors:?}");
                         (function, sites, result)
@@ -15862,7 +15862,7 @@ Parcel(Parcel) relay = fn(input) {{ input }};
             let sites = prepared.function_calls(0, item);
             let mut errors = Vec::new();
             let result = derive_function_reference_result(&source, function, &HashSet::new(), sites,
-                &module.structs, &module.enums, None, None, ReferenceCapture { call_points: true, ..Default::default() }, &mut errors);
+                &module.structs, &module.enums, None, FunctionBuildFacts::default(), ReferenceCapture { call_points: true, ..Default::default() }, &mut errors);
             assert!(errors.is_empty(), "{errors:?}");
             results.insert(key, (result, sites));
             lookup.insert(function.name.as_str(), key);

@@ -19276,10 +19276,10 @@ if (ordered(2,0) != 20 || ordered(0,1) != 1 || constant(0) != 7 || constant(1) !
             )
         };
         let prepared = parse(text).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
-        let generated = prepared.generated_callables().map(|(_, arm)| arm.captures_index).collect::<Vec<_>>();
-        assert_eq!(generated, vec![true, false, false]);
         let checked = analyze_scalar_build(&prepared);
         assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        let generated = checked.generated_callables().map(|(_, arm)| arm.captures_index).collect::<Vec<_>>();
+        assert_eq!(generated, vec![true, false, false]);
         let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
         let access = prepared.checked_access().unwrap();
         let bounds = format!("call void @{}(", project_function_name(&access.source, &access.in_extent));
@@ -19336,9 +19336,9 @@ if (observe(3,2,1) != 21 || empty(0) != 0) { core.system_panic(); };
             )
         };
         let prepared = parse(text).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
-        assert_eq!(prepared.generated_callables().count(), 2);
         let checked = analyze_scalar_build(&prepared);
         assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        assert_eq!(checked.generated_callables().count(), 2);
         let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
         let access = prepared.checked_access().unwrap();
         let bounds = format!("call void @{}(", project_function_name(&access.source, &access.in_extent));
@@ -19378,9 +19378,9 @@ if (observe(3,2,1) != 21 || empty(0) != 0) { core.system_panic(); };
             .replace("; count];", "; count ^ count];");
         assert_ne!(inline_count, text);
         let prepared = parse(&inline_count).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
-        assert_eq!(prepared.generated_callables().count(), 2);
         let checked = analyze_scalar_build(&prepared);
         assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        assert_eq!(checked.generated_callables().count(), 2);
         let inline_ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
         let observe = self_tail_test_body(&inline_ir, "i64", &project_function_name(&source, "observe"));
         let evaluated = observe.lines().find_map(|line| line.trim().split_once(&format!(" = {choose}"))
@@ -19391,7 +19391,9 @@ if (observe(3,2,1) != 21 || empty(0) != 0) { core.system_panic(); };
         assert_eq!(observe.lines().filter(|line| line.contains(&bounds)
             && line.ends_with(&format!(", i64 {extent})"))).count(), 2);
         let escape = inline_count.replace("    saved_first() *", "    operations;\n    saved_first() *");
-        let errors = parse(&escape).err().expect("generic runtime private owner use is not legal").diagnostics.clone();
+        let escaped = parse(&escape).unwrap_or_else(|error| panic!("static input unexpectedly ran Build: {:?}", error.diagnostics));
+        let rejected = analyze_scalar_build(&escaped);
+        let errors = rejected.diagnostics();
         assert!(errors.iter().any(|error| error.message.contains("only direct checked selection")), "{errors:?}");
         if let Some(out) = std::env::var_os("WOSY_DEV4_RUNTIME_CALLABLE_IR_DIR") {
             let target = if target == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };

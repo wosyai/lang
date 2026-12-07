@@ -82,6 +82,34 @@ prepare_value(2);
     }
 
     #[test]
+    fn inline_callable_owners_do_not_run_build_during_typed_preparation() {
+        let program = r#"%%start
+u8(u64) observe = fn(index) {
+    u8()[2] operations = [fn() { 3 }, fn() { 7 }];
+    u8() selected = operations[index];
+    selected()
+};
+if (observe(1) != 7) { core.system_panic(); };
+%%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let before = BUILT_PLANS.with(std::cell::Cell::get);
+            let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+            let parsed = crate::parse_source(source.clone(), program.into(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let declarations = crate::derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+            let typed = crate::prepare_scalar_project_with_access(
+                vec![(declarations, vec![])], vec![source],
+                crate::ScalarPreparationInputs { target_layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked())).unwrap();
+            assert_eq!(BUILT_PLANS.with(std::cell::Cell::get), before);
+            let result = crate::analyze_scalar_build(&typed);
+            assert!(result.diagnostics().is_empty(), "{:?}", result.diagnostics());
+            assert_eq!(result.inline_arms().count(), 2);
+            assert_eq!(BUILT_PLANS.with(std::cell::Cell::get), before + 3);
+        }
+    }
+
+    #[test]
     fn release_equations_reach_recursion_only_from_an_actual_release() {
         let call = |callee, caller, arguments| ReleasingCall { callee, caller, arguments };
         let uses = vec![
