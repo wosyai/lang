@@ -1302,9 +1302,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         target: &ScalarAssignmentTarget,
         ordinal: OccurrenceOrdinal,
     ) -> Result<ReferencePlaceId, ReferenceAnalysisError> {
-        let declaration = self.call_sites.structure.module_storage_uses.iter()
-            .find(|(_, uses)| uses.contains(&(ordinal, ModuleStorageRole::Replace)))
-            .map(|(declaration, _)| declaration)
+        let declaration = self.call_sites.structure.namespace_assignment_places.get(&ordinal)
             .ok_or_else(|| self.missing_context(target.target_span,
                 ReferenceAnalysisErrorReason::MissingResolvedBinding))?;
         let place = ScalarPlace::Name { name: target.target.clone(), span: target.target_span };
@@ -6723,6 +6721,9 @@ pub(super) struct OccurrenceStructure {
     pub(super) literal_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
     pub(super) value_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
     raw_module_places: HashMap<OccurrenceOrdinal, SourceSpan>,
+    // Exact namespace-field assignment destinations, independently of the
+    // struct-only module transfer-use table.
+    namespace_assignment_places: HashMap<OccurrenceOrdinal, SourceSpan>,
     pub(super) module_storage_uses: HashMap<SourceSpan, Vec<(OccurrenceOrdinal, ModuleStorageRole)>>,
     pub(super) module_storage_installs: BTreeMap<usize, ModuleStorageInstall>,
     pub(super) initializer_static_utf8: HashSet<OccurrenceOrdinal>,
@@ -6744,6 +6745,7 @@ impl OccurrenceStructure {
             literal_fields: HashMap::new(),
             value_fields: HashMap::new(),
             raw_module_places: HashMap::new(),
+            namespace_assignment_places: HashMap::new(),
             module_storage_uses: HashMap::new(),
             module_storage_installs: BTreeMap::new(),
             initializer_static_utf8: HashSet::new(),
@@ -8225,6 +8227,13 @@ impl StructuralWalker<'_, '_> {
                         WalkMode::StructuralOnly => None,
                     };
                     if let Some(declarations) = declarations {
+                        if storage_role == ModuleStorageRole::Replace {
+                            if let Some((span, _)) = declarations.binding(&source, name) {
+                                self.structure.namespace_assignment_places.insert(
+                                    ordinal, SourceSpan::new(source.clone(), span),
+                                );
+                            }
+                        }
                         Self::storage_use(&mut self.structure, declarations, &source, name, ordinal, storage_role);
                     }
                 }
