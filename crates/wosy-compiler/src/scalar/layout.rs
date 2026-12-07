@@ -1307,6 +1307,36 @@ mod tagged_union_tests {
     use wosy_syntax::parse;
 
     #[test]
+    fn shared_dependency_graph_layouts_and_rejects_recursive_struct_enum_pair() {
+        let source = SourceIdentity::new("test".into(), "lib".into(), "src/main.w".into(), "1".into());
+        let text = "%%start
+enum Payload { none; item(u64); }
+struct Envelope { u8 kind; Payload body; }
+%%end";
+        let parsed = parse(source, text.into(), &[]);
+        let mut declarations = derive_scalar_declarations_from_cst(parsed.canonical_cst());
+        let enumeration = &mut declarations.enums[0];
+        let structure = &mut declarations.structs[0];
+        structure.fields[1].ty = ScalarType::Enum(enumeration.id.clone());
+        for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let mut diagnostics = Vec::new();
+            let (records, enums) = compute_layouts(&[(structure, target)], &[(enumeration, target)], &mut diagnostics);
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            assert_eq!(records[&structure.id].fields[1].offset, Some(8));
+            assert_eq!(records[&structure.id].layout, Some(ScalarLayout { size: 24, alignment: 8 }));
+            assert_eq!(enums[&enumeration.id].layout, ScalarLayout { size: 16, alignment: 8 });
+        }
+        enumeration.variants[1].payload[0] = ScalarType::Struct(structure.id.clone());
+        let mut diagnostics = Vec::new();
+        let target = ScalarTargetLayout::NATIVE64;
+        let (records, enums) = compute_layouts(&[(structure, target)], &[(enumeration, target)], &mut diagnostics);
+        assert_eq!(records[&structure.id].layout, None);
+        assert!(enums.is_empty());
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].code, "B0003");
+    }
+
+    #[test]
     fn tagged_union_uses_a_shared_payload_base_and_preserves_field_order() {
         let source = SourceIdentity::new("test".into(), "lib".into(), "src/main.w".into(), "1".into());
         let text = "%%start\nenum Payload { none; align(u8, u64, u8); largest(u32, u32, u32, u32); }\n%%end";
