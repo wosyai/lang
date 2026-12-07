@@ -3021,3 +3021,25 @@ if (prepare_value(2) != 7) { core.system_panic(); };
         }
     }
 }
+#[test]
+fn exact_shared_owner_can_retire_on_either_mutually_exclusive_formal() {
+    let program = r#"%%start
+unit(*u8, *u8, bool) retire_once = fn(left, right, choose) {
+    if (choose) {
+        core.free(left);
+    } else {
+        core.free(right);
+    };
+};
+unit(u64, bool) prepare_value = fn(count, choose) {
+    u8[count] values;
+    values[0] = 7;
+    *u8 view = &values[0];
+    retire_once(view, view, choose);
+};
+prepare_value(2, true);
+prepare_value(2, false);
+%%end"#;
+    check_case(program, Expected::Valid,
+        std::env::var("WOSY_EXCLUSIVE_FORMAL_PAIR_IR_DIR").ok().as_deref());
+}

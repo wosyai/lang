@@ -150,7 +150,7 @@ pub(super) fn authorize_release_arguments(
         reason: ReferenceAnalysisErrorReason::MissingRequiredDereferenceOrigin,
     };
     let mut transports = Vec::new();
-    let mut earlier_owners = BTreeSet::new();
+    let mut earlier_owners: BTreeMap<ReferenceBindingId, BTreeSet<usize>> = BTreeMap::new();
     for &formal in required {
         let argument = arguments.get(formal).ok_or_else(missing)?;
         let origins = state.point_values.get(*argument).ok_or_else(missing)?;
@@ -165,7 +165,9 @@ pub(super) fn authorize_release_arguments(
             };
             let mut owner = loan.origin_place.clone();
             owner.projections.clear();
-            if earlier_owners.contains(&owner.binding) || state.released.contains(&owner.binding)
+            if earlier_owners.get(&owner.binding).is_some_and(|prior| prior.iter().any(|&peer|
+                compatible_inputs.is_none_or(|pairs| !pairs.contains(&(formal, peer)))))
+                || state.released.contains(&owner.binding)
                 || state.invalidated.contains(&owner.binding) || state.uninitialized.contains(&owner.binding)
             {
                 return Err(missing());
@@ -200,7 +202,7 @@ pub(super) fn authorize_release_arguments(
                 origin, place: loan.origin_place.clone(), loan: loan.clone(),
             });
         }
-        earlier_owners.extend(owners);
+        for owner in owners { earlier_owners.entry(owner).or_default().insert(formal); }
         transports.push((formal, slots));
     }
     Ok(transports)
@@ -573,6 +575,52 @@ fn proven_peer_pairs(
     }).collect()
 }
 
+// The narrow direct-choice case needs no interprocedural order inference:
+// each arm consists only of one exact checked release. For one shared
+// owner supplied in both slots, exactly one retirement occurs and there
+// is no other use of either formal. Keep this separate from the read-peer
+// fixed point; it must not act as evidence for arbitrary forwarded calls.
+fn direct_exclusive_release_pair(
+    function: &ScalarFunction,
+    body: &FunctionCallSites,
+    release_sites: &HashMap<OccurrenceOrdinal, usize>,
+) -> Option<(usize, usize)> {
+    fn only_evaluation(block: &BlockRegion) -> Option<OccurrenceOrdinal> {
+        let [item] = block.items.as_slice() else { return None; };
+        match item.kind {
+            BlockItemKind::Evaluation { expression } => Some(expression),
+            _ => None,
+        }
+    }
+    if body.call_occurrences.len() != 2 || release_sites.len() != 2 {
+        return None;
+    }
+    let structure = &body.structure;
+    let choice = only_evaluation(structure.blocks.get(structure.root.0)?)?;
+    let release_in_arm = |edge| {
+        let OccurrenceNode::Block(block) = *structure.edges.get(&(
+            OccurrenceParent::Expression(choice), edge,
+        ))? else { return None; };
+        let release = only_evaluation(structure.blocks.get(block.0)?)?;
+        let &slot = release_sites.get(&release)?;
+        let formal = body.boundary.parameters.get(slot)?;
+        if !is_shared_scalar(&formal.ty) || formal_has_named_place(body, function, formal) {
+            return None;
+        }
+        let OccurrenceNode::Expression(argument) = *structure.edges.get(&(
+            OccurrenceParent::Expression(release), OccurrenceEdge::CallArgument(0),
+        ))? else { return None; };
+        let PlainNameFacts::Prepared(names) = &body.plain_names else { return None; };
+        let mut uses = names.iter().filter_map(|(&occurrence, identity)|
+            matches!(identity, PlainNameIdentity::Lexical(binding)
+                if is_root_formal(binding, function, formal.span)).then_some(occurrence));
+        (uses.next() == Some(argument) && uses.next().is_none()).then_some(slot)
+    };
+    let left = release_in_arm(OccurrenceEdge::ThenBranch)?;
+    let right = release_in_arm(OccurrenceEdge::ElseBranch)?;
+    (left != right).then_some((left, right))
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct PreparedRetirement {
     pub(super) formal_release_sites: HashMap<OccurrenceOrdinal, usize>,
@@ -716,9 +764,15 @@ pub(super) fn prepare_project_retirement(
         let effects = &demand[call.callee];
         if !effects.is_empty() {
             rows[call.caller].direct_calls.insert(occurrence, effects.clone());
-            let peers = &compatible_peers[call.callee];
+            let mut peers = compatible_peers[call.callee].clone();
+            let (_, _, _, function, body, _) = bodies[call.callee];
+            if let Some((a, b)) = direct_exclusive_release_pair(
+                function, body, &rows[call.callee].formal_release_sites,
+            ) {
+                peers.extend([(a, b), (b, a)]);
+            }
             if !peers.is_empty() {
-                rows[call.caller].shared_peers.insert(occurrence, peers.clone());
+                rows[call.caller].shared_peers.insert(occurrence, peers);
             }
         }
     }
