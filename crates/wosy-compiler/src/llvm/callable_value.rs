@@ -23,6 +23,9 @@ fn ordinary_entry_type<'ctx>(
             // A dynamic array is by value here: its descriptor and ownership
             // are transferred by the same route as a direct authored call.
             ScalarType::RuntimeArray { element, .. } => fixed_passive(element),
+            ScalarType::Callable { parameters, outputs } =>
+                parameters.iter().all(ordinary_value)
+                    && outputs.outputs.iter().all(|output| ordinary_value(&output.ty)),
             _ => fixed_passive(ty),
         }
     }
