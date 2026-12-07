@@ -722,7 +722,7 @@ pub(super) fn emit_place_value_in_project<'ctx, 'module>(
             pointer_target_type(state, pointer, project)
                 .ok_or_else(|| "unknown LLVM dereference target type".to_owned())?
         }
-        crate::ScalarPlace::Index { .. } => assignment_place_type(state, place)
+        crate::ScalarPlace::Index { .. } => qualified_projected_place_type(state, place, project)?
             .ok_or_else(|| "unknown LLVM indexed place type".to_owned())?,
     };
     load_place_value(context, state, pointer, &ty)
