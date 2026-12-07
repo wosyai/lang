@@ -156,6 +156,40 @@ struct RetirementLexicalRoutes {
     changed: HashSet<(ByteSpan, ByteSpan)>,
 }
 
+// Walk the typed address producer to a checked pointer occurrence, without
+// inferring lexical identity from its source text, index, or field name.
+fn reborrowed_checked_pointer(
+    calls: &FunctionCallSites,
+    value: OccurrenceOrdinal,
+) -> Option<OccurrenceOrdinal> {
+    let checked = |value| matches!(calls.structure.checked_types.expressions.get(&value),
+        Some(ScalarType::CheckedReference { .. }));
+    let ScalarType::CheckedReference { inner, .. } =
+        calls.structure.checked_types.expressions.get(&value)? else { return None; };
+    let OccurrenceNode::Place(mut place) = *calls.structure.edges.get(&(
+        OccurrenceParent::Expression(value), OccurrenceEdge::ExpressionPlace,
+    ))? else { return None; };
+    // A checked address produces a reference to the place type. An ordinary
+    // dereference that reads a stored reference has the place's type itself
+    // and must not inherit the storage address's allocation authority.
+    if calls.structure.checked_types.places.get(&place) != Some(inner.as_ref()) {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    while seen.insert(place) {
+        let parent = OccurrenceParent::Place(place);
+        if let Some(OccurrenceNode::Expression(pointer)) =
+            calls.structure.edges.get(&(parent, OccurrenceEdge::DereferencePointer))
+        {
+            return checked(*pointer).then_some(*pointer);
+        }
+        let OccurrenceNode::Place(base) = *calls.structure.edges.get(&(parent, OccurrenceEdge::PlaceBase))?
+            else { return None; };
+        place = base;
+    }
+    None
+}
+
 fn retirement_aliases(calls: &FunctionCallSites) -> RetirementLexicalRoutes {
     let mut routes = RetirementLexicalRoutes::default();
     for group in calls.assignments.values() {
@@ -175,7 +209,8 @@ fn retirement_aliases(calls: &FunctionCallSites) -> RetirementLexicalRoutes {
                 else { continue; };
             if !outputs.secondary.is_empty() || !matches!(receiver.ty, ScalarType::CheckedReference { .. })
                 || calls.structure.checked_types.expressions.get(&outputs.primary) != Some(&receiver.ty)
-                || !matches!(calls.prepared_plain_name(outputs.primary), Some(PlainNameIdentity::Lexical(_)))
+                || (!matches!(calls.prepared_plain_name(outputs.primary), Some(PlainNameIdentity::Lexical(_)))
+                    && reborrowed_checked_pointer(calls, outputs.primary).is_none())
             {
                 continue;
             }
@@ -199,14 +234,16 @@ fn lexical_formal(
     let OccurrenceNode::Expression(mut value) = *calls.structure.edges.get(&(
         OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(argument),
     ))? else { return None };
-    let ty = calls.structure.checked_types.expressions.get(&value)?;
-    if !matches!(ty, ScalarType::CheckedReference { .. }) { return None; }
     let mut visited = HashSet::new();
     while visited.insert(value) {
-        let PlainNameIdentity::Lexical(binding) = calls.prepared_plain_name(value)? else { return None; };
+        let ty = calls.structure.checked_types.expressions.get(&value)?;
+        if !matches!(ty, ScalarType::CheckedReference { .. }) { return None; }
+        let Some(PlainNameIdentity::Lexical(binding)) = calls.prepared_plain_name(value) else {
+            value = reborrowed_checked_pointer(calls, value)?;
+            continue;
+        };
         if binding.source != *source || binding.function_span != function.span
             || binding.kind != ReferenceBindingKind::Declared
-            || calls.structure.checked_types.expressions.get(&value) != Some(ty)
             || routes.changed.contains(&(binding.block_span, binding.declaration_span))
         {
             return None;

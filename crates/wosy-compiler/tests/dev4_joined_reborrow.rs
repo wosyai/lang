@@ -2395,6 +2395,13 @@ unit(*!u8) forward = fn(view) { dispose(view); };",
 unit(*!u8) forward = fn(view) { *!u8 passed = view; dispose(passed); };",
     );
     assert_ne!(copied, valid);
+    let reborrowed = valid.replace(
+        "unit(*!u8) dispose = fn(view) { core.free(view); };
+unit(*!u8) forward = fn(view) { dispose(view); };",
+        "unit(*!u8) dispose = fn(view) { core.free(&(*view)); };
+unit(*!u8) forward = fn(view) { *!u8 child = &!(*view); dispose(child); };",
+    );
+    assert_ne!(reborrowed, valid);
     let rebound = valid.replace(
         "u8(u64) prepare_value = fn(count) {",
         "unit(u64, *!u8) replace_view = fn(count, view) {
@@ -2439,6 +2446,18 @@ u8(u64) prepare_value = fn(count) {",
         assert!(checked_copy.diagnostics().is_empty(), "{target}: {:?}", checked_copy.diagnostics());
         emit_scalar_build_single_module_llvm(&checked_copy).expect("copied formal standalone");
         emit_scalar_build_project_llvm(&checked_copy).expect("copied formal project");
+        let prepared_reborrowed = prepare(&reborrowed);
+        let checked_reborrowed = analyze_scalar_build(&prepared_reborrowed);
+        assert!(checked_reborrowed.diagnostics().is_empty(), "{target}: {:?}", checked_reborrowed.diagnostics());
+        let reborrow_single = emit_scalar_build_single_module_llvm(&checked_reborrowed)
+            .expect("reborrowed formal standalone").to_text();
+        let reborrow_project = emit_scalar_build_project_llvm(&checked_reborrowed)
+            .expect("reborrowed formal project").to_text();
+        if let Some(out) = std::env::var_os("WOSY_CHECKED_REBORROWED_RELEASE_IR_DIR") {
+            for (route, ir) in [("standalone", reborrow_single), ("project", reborrow_project)] {
+                std::fs::write(std::path::PathBuf::from(&out).join(format!("{target}-{route}.ll")), ir).unwrap();
+            }
+        }
         let prepared_rebound = prepare(&rebound);
         let checked_rebound = analyze_scalar_build(&prepared_rebound);
         assert!(checked_rebound.diagnostics().is_empty(), "{target}: {:?}", checked_rebound.diagnostics());

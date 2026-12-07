@@ -14579,11 +14579,11 @@ fn transfer_reference_facts(
                                     && selection.projections.is_empty() && candidate.loan.origin_place == *selection));
                         let formal_owner = cfg.checked_retirement.as_ref().is_some_and(|retirement| {
                             let Some(formal) = retirement.formal_sites.get(&id) else { return false };
-                            let [candidate] = candidates.as_slice() else { return false };
-                            retirement.required_inputs.contains(formal) && candidate.place.binding == *binding
-                                && matches!(cfg.facts.get(candidate.origin.0),
-                                    Some(ReferenceOrigin::BorrowedFrom { parameter, loan })
-                                        if parameter == formal && loan == &candidate.loan)
+                            retirement.required_inputs.contains(formal) && !candidates.is_empty()
+                                && candidates.iter().all(|candidate| candidate.place.binding == *binding
+                                    && matches!(cfg.facts.get(candidate.origin.0),
+                                        Some(ReferenceOrigin::BorrowedFrom { parameter, loan })
+                                            if parameter == formal && loan == &candidate.loan))
                         });
                         let requires_incoming_owner = cfg.checked_retirement.as_ref()
                             .is_some_and(|retirement| retirement.formal_sites.contains_key(&id));

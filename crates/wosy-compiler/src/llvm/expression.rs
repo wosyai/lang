@@ -1569,8 +1569,18 @@ fn emit_core_invalidation<'ctx, 'module>(
         if let Some(incoming) = state.checked_retirement.as_ref().and_then(|frame| {
             frame.release_sites.get(&(span.start, span.end)).and_then(|formal| frame.incoming.get(formal))
         }).copied() {
-            if !matches!(arguments, [ScalarExpression::Name { .. }]) {
-                return Err("prepared checked-release operation changed its formal occurrence".into());
+            match arguments {
+                [ScalarExpression::Name { .. }] => (),
+                [expression @ ScalarExpression::CheckedAddress { .. }] => {
+                    let address = match project {
+                        Some(scope) => emit_project_expression(context, state, expression, scope.module, scope.modules)?,
+                        None => emit_expression(context, state, expression)?,
+                    };
+                    if !matches!(address, EmitValue::Basic(BasicValueEnum::IntValue(_))) {
+                        return Err("checked projection lost its address at the formal release site".into());
+                    }
+                }
+                _ => return Err("prepared checked-release operation changed its formal occurrence".into()),
             }
             super::checked_retirement::retire_incoming_owner(context, state, incoming)?;
             return Ok(EmitValue::Unit);
