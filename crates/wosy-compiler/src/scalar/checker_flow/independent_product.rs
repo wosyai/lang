@@ -416,6 +416,14 @@ impl ProductComposition {
                         if let Some(value)=r {
                             return select_literal(cells,&left,wanted,&value,work);
                         }
+                        // A relation may be constant throughout two distinct
+                        // typed domains even when both coordinates vary.
+                        if refuting_point(&cells,&left,wanted,&right,work)?.is_none() {
+                            return Some(vec![cells]);
+                        }
+                        if refuting_point(&cells,&left,wanted.complement(),&right,work)?.is_none() {
+                            return Some(vec![]);
+                        }
                         return None;
                     }
                     (Some(a), Some(_)) => {
