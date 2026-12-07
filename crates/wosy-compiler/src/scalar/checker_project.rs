@@ -19335,6 +19335,7 @@ fn run_private_named_after_startup(
     };
     let mut binary_bare = Vec::new();
     let mut dependent_rectangle_roster = false;
+    let mut initialized_arithmetic_providers = Vec::new();
     let mut targets = HashMap::with_capacity(plans.len());
     let mut shared_bare_targets = HashSet::new();
     let mut names = HashSet::with_capacity(plans.len());
@@ -19356,8 +19357,10 @@ fn run_private_named_after_startup(
         // obligations use the rectangle; reached obligations consume only
         // observations from the ordinary capped startup trace.
         let pure_rectangle = super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(body, plan.typed.result_type);
-        let dependent_rectangle = automatic_relations && plan.proof_source == root
-            && closed_symbolic_arithmetic_forwarder(project, calls, plan.target, body, plan.typed.result_type).is_some();
+        let dependent_forwarder = (automatic_relations && plan.proof_source == root)
+            .then(|| closed_symbolic_arithmetic_forwarder(project, calls, plan.target, body, plan.typed.result_type))
+            .flatten();
+        let dependent_rectangle = dependent_forwarder.is_some();
         let rectangular_bound = automatic_relations && ordinals.contains_key(plan.proof_source)
             && matches!(body.boundary.parameters.as_slice(), [first, second]
                 if is_integer_type(&first.ty) && is_integer_type(&second.ty))
@@ -19365,6 +19368,12 @@ fn run_private_named_after_startup(
             && matches!(&plan.typed.goal, TypedProofGoal::Literal { .. })
             && (pure_rectangle || dependent_rectangle);
         dependent_rectangle_roster |= rectangular_bound && dependent_rectangle;
+        if let Some((provider, ..)) = dependent_forwarder.filter(|_| rectangular_bound && !has_dormant) {
+            let source = &project.modules.get(provider.0).ok_or(ProjectCheck::MissingRoot)?.source;
+            if owner.reached_foreign_catalog(source) {
+                initialized_arithmetic_providers.push(source);
+            }
+        }
         if binary_entry || (rectangular_bound && pure_rectangle) { binary_bare.push(plan.target); }
         let (goal_supported, typed_witness) = match &plan.typed.goal {
             // Independent pair theorems share the formal result observer
@@ -19402,6 +19411,7 @@ fn run_private_named_after_startup(
         // Keep specialized, imported and dormant-source catalog gates.
         let shareable = ordinary_relations && !has_dormant && plan.proof_source == root
             && ((unary_bound && matches!(&plan.typed.goal, TypedProofGoal::Literal { .. }))
+                || (rectangular_bound && pure_rectangle)
                 || plan.typed.is_result_pair());
         if let Some(prior) = targets.insert(plan.target, shareable) {
             if !prior || !shareable { return Err(ProjectCheck::Unsupported); }
@@ -19431,10 +19441,13 @@ fn run_private_named_after_startup(
     // Only the selected, resolved foreign proof leaf may contribute a
     // startup observation. Other foreign sources keep the original
     // census restriction, as do named ranks, arrays and dormant catalogs.
-    let qualified_imports = plans.iter().filter(|plan|
+    let mut qualified_imports = plans.iter().filter(|plan|
         !has_dormant && scope == ScalarCheckerScope::CurrentPackage
             && binary_bare.contains(&plan.target) && owner.reached_foreign_catalog(plan.proof_source))
         .map(|plan| plan.proof_source).collect::<Vec<_>>();
+    // This pure typed call authorizes its exact initialized owner in the
+    // startup census, not an independent theorem under main-flow-only.
+    qualified_imports.extend(initialized_arithmetic_providers);
     let incoming = calls.owned_startup_callable_uses_by_source(root, &sources,
         plans.iter().chain(ranked.iter())
             .map(|plan| (plan.proof_source, plan.function.name_span))
