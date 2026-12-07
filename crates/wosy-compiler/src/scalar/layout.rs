@@ -18,6 +18,7 @@ pub struct ScalarTargetLayouts {
     pub target: ScalarTargetLayout,
     #[serde(with = "aggregate_entries")]
     aggregates: BTreeMap<ScalarStructId, ScalarAggregateLayout>,
+    tagged_unions: Vec<(ScalarEnumId, ScalarEnumLayout)>,
 }
 
 mod aggregate_entries {
@@ -87,6 +88,7 @@ impl ScalarTargetLayouts {
         Self {
             target,
             aggregates: BTreeMap::new(),
+            tagged_unions: Vec::new(),
         }
     }
 
@@ -101,6 +103,7 @@ impl ScalarTargetLayouts {
 
 pub(crate) struct ScalarLayoutIndex<'a> {
     aggregates: BTreeMap<&'a ScalarStructId, &'a ScalarAggregateLayout>,
+    tagged_unions: BTreeMap<&'a ScalarEnumId, &'a ScalarEnumLayout>,
 }
 
 impl<'a> ScalarLayoutIndex<'a> {
@@ -109,6 +112,7 @@ impl<'a> ScalarLayoutIndex<'a> {
         observations::record_lookup(layouts.aggregates.len());
         Self {
             aggregates: layouts.aggregates.iter().collect(),
+            tagged_unions: layouts.tagged_unions.iter().map(|(id, layout)| (id, layout)).collect(),
         }
     }
 
@@ -125,7 +129,13 @@ impl<'a> ScalarLayoutIndex<'a> {
                 .iter()
                 .flat_map(|module| module.layouts.aggregates.iter())
                 .collect(),
+            tagged_unions: modules.iter().flat_map(|module| &module.layouts.tagged_unions)
+                .map(|(id, layout)| (id, layout)).collect(),
         }
+    }
+
+    pub(crate) fn enumeration(&self, id: &ScalarEnumId) -> Option<&ScalarEnumLayout> {
+        self.tagged_unions.get(id).copied()
     }
 
     pub(crate) fn aggregate(&self, id: &ScalarStructId) -> Option<&ScalarAggregateLayout> {
@@ -146,9 +156,13 @@ pub(super) fn resolve_program_struct_layouts(
         .iter()
         .map(|structure| (structure, program.target_layout))
         .collect::<Vec<_>>();
+    let enums = program.enums.iter().map(|declaration| (declaration, program.target_layout))
+        .collect::<Vec<_>>();
+    let (aggregates, tagged_unions) = compute_layouts(&declarations, &enums, diagnostics);
     program.layouts = ScalarTargetLayouts {
         target: program.target_layout,
-        aggregates: compute_layouts(&declarations, diagnostics),
+        aggregates,
+        tagged_unions: tagged_unions.into_iter().collect(),
     };
 }
 
@@ -169,7 +183,10 @@ pub(super) fn resolve_project_struct_layouts(
                 .map(move |structure| (structure, module.target_layout))
         })
         .collect::<Vec<_>>();
-    let mut results = compute_layouts(&declarations, diagnostics);
+    let enums = project.modules.iter().flat_map(|module| {
+        module.enums.iter().map(move |declaration| (declaration, module.target_layout))
+    }).collect::<Vec<_>>();
+    let (mut results, mut tagged_unions) = compute_layouts(&declarations, &enums, diagnostics);
     for module in &mut project.modules {
         for structure in &module.structs {
             let (id, result) = results
@@ -177,79 +194,97 @@ pub(super) fn resolve_project_struct_layouts(
                 .expect("computed aggregate layout");
             module.layouts.aggregates.insert(id, result);
         }
+        for declaration in &module.enums {
+            if let Some(entry) = tagged_unions.remove_entry(&declaration.id) {
+                module.layouts.tagged_unions.push(entry);
+            }
+        }
     }
     assert!(results.is_empty());
 }
 
 fn compute_layouts(
     declarations: &[(&ScalarStruct, ScalarTargetLayout)],
+    enums: &[(&ScalarEnum, ScalarTargetLayout)],
     diagnostics: &mut Vec<super::Diagnostic>,
-) -> BTreeMap<ScalarStructId, ScalarAggregateLayout> {
+) -> (BTreeMap<ScalarStructId, ScalarAggregateLayout>, BTreeMap<ScalarEnumId, ScalarEnumLayout>) {
     #[cfg(test)]
     observations::record_context(declarations);
-    let (cycles, order) = aggregate_layout_order(declarations);
-    let mut results = BTreeMap::new();
-    for ((participant, field_index), cycle) in cycles {
-        let field = &declarations[participant].0.fields[field_index];
-        recursive_layout_diagnostic(
-            &declarations[participant].0.id.source,
-            field.name_span,
-            diagnostics,
-        );
-        for index in cycle {
-            let (structure, target) = declarations[index];
-            results.insert(structure.id.clone(), absent_layout(structure, target));
+    let split = declarations.len();
+    let struct_ids = declarations.iter().enumerate().map(|(i, (shape, _))| (&shape.id, i))
+        .collect::<BTreeMap<_, _>>();
+    let enum_ids = enums.iter().enumerate().map(|(i, (shape, _))| (&shape.id, split + i))
+        .collect::<BTreeMap<_, _>>();
+    let mut dependencies = vec![Vec::new(); split + enums.len()];
+    let add = |edges: &mut Vec<usize>, mut ty: &ScalarType| {
+        while let ScalarType::Array { element, .. } = ty { ty = element; }
+        match ty {
+            ScalarType::Struct(id) => edges.extend(struct_ids.get(id).copied()),
+            ScalarType::Enum(id) => edges.extend(enum_ids.get(id).copied()),
+            _ => {}
+        }
+    };
+    for (index, (shape, _)) in declarations.iter().enumerate() {
+        for field in &shape.fields { add(&mut dependencies[index], &field.ty); }
+    }
+    for (index, (shape, _)) in enums.iter().enumerate() {
+        for ty in shape.variants.iter().flat_map(|variant| &variant.payload) {
+            add(&mut dependencies[split + index], ty);
         }
     }
-    for index in order {
-        let (structure, target) = declarations[index];
-        let result = compute_struct_layout(structure, &results, target, diagnostics);
-        results.insert(structure.id.clone(), result);
-    }
-    results
-}
-
-fn aggregate_layout_order(
-    structures: &[(&ScalarStruct, ScalarTargetLayout)],
-) -> (Vec<((usize, usize), Vec<usize>)>, Vec<usize>) {
-    let indices = structures
-        .iter()
-        .enumerate()
-        .map(|(index, (structure, _))| (&structure.id, index))
-        .collect::<BTreeMap<_, _>>();
-    let dependencies = structures
-        .iter()
-        .map(|(structure, _)| {
-            let mut ids = Vec::new();
-            for field in &structure.fields {
-                by_value_struct_dependencies(&field.ty, &mut ids);
-            }
-            ids.into_iter()
-                .filter_map(|id| indices.get(id).copied())
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
     #[cfg(test)]
     observations::record_edges(dependencies.iter().map(Vec::len).sum());
-    let components = aggregate_layout_components(&dependencies);
-    let mut cyclic = vec![false; structures.len()];
-    let mut cycles = Vec::new();
-    for component in components {
-        let self_edge = component.len() == 1 && dependencies[component[0]].contains(&component[0]);
-        if component.len() > 1 || self_edge {
-            for &index in &component {
-                cyclic[index] = true;
-            }
-            cycles.push((cycle_participant(structures, &component), component));
+    let mut layouts = BTreeMap::new();
+    let mut tagged = BTreeMap::new();
+    let mut cyclic = vec![false; dependencies.len()];
+    let mut cycles: Vec<_> = aggregate_layout_components(&dependencies).into_iter()
+        .filter(|nodes| nodes.len() > 1 || dependencies[nodes[0]].contains(&nodes[0]))
+        .collect();
+    cycles.sort_by_key(|nodes| nodes.iter().copied().min().unwrap());
+    for nodes in cycles {
+        let first = *nodes.iter().min().unwrap();
+        if nodes.iter().all(|&i| i < split) {
+            let (node, field) = cycle_participant(declarations, &nodes);
+            let shape = declarations[node].0;
+            recursive_layout_diagnostic(&shape.id.source, shape.fields[field].name_span, diagnostics);
+        } else {
+            let shape = enums[nodes.iter().copied().filter(|&i| i >= split).min().unwrap() - split].0;
+            let range = SourceSpan::new(shape.id.source.clone(), shape.name_span);
+            diagnostics.push(Diagnostic {
+                code: "B0003".into(), severity: DiagnosticSeverity::Error,
+                message: "recursive by-value aggregate layout".into(),
+                labels: vec![DiagnosticLabel { kind: DiagnosticLabelKind::Primary, span: range,
+                    message: "enum participates in a recursive aggregate layout".into() }], notes: Vec::new(),
+            });
         }
+        for index in nodes {
+            cyclic[index] = true;
+            if index < split {
+                let (shape, target) = declarations[index];
+                layouts.insert(shape.id.clone(), absent_layout(shape, target));
+            }
+        }
+        debug_assert!(cyclic[first]);
     }
-    cycles.sort_unstable_by_key(|(participant, _)| *participant);
-    let mut visited = vec![false; structures.len()];
+    let mut visited = vec![false; dependencies.len()];
     let mut order = Vec::new();
-    for index in 0..structures.len() {
+    for index in 0..dependencies.len() {
         aggregate_layout_visit(index, &dependencies, &cyclic, &mut visited, &mut order);
     }
-    (cycles, order)
+    for index in order {
+        if index < split {
+            let (shape, target) = declarations[index];
+            let layout = compute_struct_layout(shape, &layouts, &tagged, target, diagnostics);
+            layouts.insert(shape.id.clone(), layout);
+        } else {
+            let (shape, target) = enums[index - split];
+            match layout_tagged_union(shape, |ty| layout_for_type_in_results(ty, &layouts, &tagged, target)) {
+                Ok(layout) => { tagged.insert(shape.id.clone(), layout); }
+                Err(error) => layout_error_source(&shape.id.source, error, diagnostics),
+            }
+        }
+    }
+    (layouts, tagged)
 }
 
 fn by_value_struct_dependencies<'a>(
@@ -412,6 +447,7 @@ fn absent_layout(structure: &ScalarStruct, target: ScalarTargetLayout) -> Scalar
 fn compute_struct_layout(
     structure: &ScalarStruct,
     results: &BTreeMap<ScalarStructId, ScalarAggregateLayout>,
+    tagged: &BTreeMap<ScalarEnumId, ScalarEnumLayout>,
     target_layout: ScalarTargetLayout,
     diagnostics: &mut Vec<super::Diagnostic>,
 ) -> ScalarAggregateLayout {
@@ -422,7 +458,7 @@ fn compute_struct_layout(
     let mut alignment = 1;
     let mut result = absent_layout(structure, target_layout);
     for (field, observation) in structure.fields.iter().zip(&mut result.fields) {
-        let layout = match layout_for_type_in_results(&field.ty, results, target_layout) {
+        let layout = match layout_for_type_in_results(&field.ty, results, tagged, target_layout) {
             Ok(layout) => layout,
             Err(error) => {
                 layout_error_source(source, error, diagnostics);
@@ -514,6 +550,7 @@ pub(super) fn layout_tagged_union(
 fn layout_for_type_in_results(
     ty: &ScalarType,
     results: &BTreeMap<ScalarStructId, ScalarAggregateLayout>,
+    tagged: &BTreeMap<ScalarEnumId, ScalarEnumLayout>,
     target_layout: ScalarTargetLayout,
 ) -> Result<ScalarLayout, LayoutError> {
     match ty {
@@ -523,7 +560,7 @@ fn layout_for_type_in_results(
             length_span,
             ..
         } => {
-            let element = layout_for_type_in_results(element, results, target_layout)?;
+            let element = layout_for_type_in_results(element, results, tagged, target_layout)?;
             Ok(ScalarLayout {
                 size: element
                     .size
@@ -536,6 +573,7 @@ fn layout_for_type_in_results(
             .get(id)
             .and_then(|structure| structure.layout.clone())
             .ok_or(LayoutError::InvalidType),
+        ScalarType::Enum(id) => tagged.get(id).map(|shape| shape.layout.clone()).ok_or(LayoutError::InvalidType),
         _ => layout_for_type(ty, target_layout),
     }
 }
