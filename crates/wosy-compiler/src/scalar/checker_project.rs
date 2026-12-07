@@ -11188,6 +11188,30 @@ fn ranked_scalar_return_origin(calls: &FunctionCallSites) -> Option<RankedScalar
 fn closed_symbolic_arithmetic_forwarder<'a>(
     project: &'a ScalarProject, sites: &'a ProjectCallSiteResults, target: PreparedCallable,
     body: &'a FunctionCallSites, expected: &ScalarType,
+) -> Option<(Vec<PreparedCallable>, &'a FunctionCallSites, ByteSpan)> {
+    let mut callers = HashSet::from([target]);
+    let mut chain = Vec::new();
+    let mut current = (target, body);
+    let mut root_output = None;
+    loop {
+        let (callee, callee_body, output) =
+            closed_symbolic_arithmetic_step(project, sites, current.0, current.1, expected)?;
+        if !callers.insert(callee) {
+            return None;
+        }
+        chain.push(callee);
+        let root_output = *root_output.get_or_insert(output);
+        if super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(callee_body, expected) {
+            return Some((chain, callee_body, root_output));
+        }
+        current = (callee, callee_body);
+    }
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_symbolic_arithmetic_step<'a>(
+    project: &'a ScalarProject, sites: &'a ProjectCallSiteResults, target: PreparedCallable,
+    body: &'a FunctionCallSites, expected: &ScalarType,
 ) -> Option<(PreparedCallable, &'a FunctionCallSites, ByteSpan)> {
     use super::reference::{CheckerIntegerCallArgument, PlainNameIdentity};
     // A later pure call cannot justify skipping an earlier call's obligations.
@@ -11212,7 +11236,6 @@ fn closed_symbolic_arithmetic_forwarder<'a>(
     if !matches!(declaration, ResolvedCallTarget::ModuleCallable {
         source, declaration_span, concrete: ConcreteCallSelection::Declaration,
     } if source == &owner.source && *declaration_span == function.name_span)
-        || !super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(callee_body, expected)
     { return None; }
     let signature = body.checked_call_signatures.get(&origin.call)?;
     let arguments = origin.arguments.as_slice();
@@ -12272,9 +12295,10 @@ impl SelectedSymbolicProof<'_, '_> {
                 Some((calls, None))
             } else if let [result] = calls.boundary.results.as_slice() {
                 closed_symbolic_arithmetic_forwarder(runtime.project, runtime.calls, target, calls, &result.ty)
-                    .filter(|(callee, ..)| runtime.visits.is_none_or(|visits|
-                        visits.get(callee.0) == Some(&InitializationVisit::Completed)))
-                    .filter(|(callee, ..)| self.watched.first.0 != *callee && !self.watched.other.contains_key(callee))
+                    .filter(|(chain, ..)| chain.iter().all(|callee| {
+                        runtime.visits.is_none_or(|visits| visits.get(callee.0) == Some(&InitializationVisit::Completed))
+                            && self.watched.first.0 != *callee && !self.watched.other.contains_key(callee)
+                    }))
                     .map(|(_, provider, output)| (provider, Some(output)))
             } else { None };
             if let Some((exact_body, forwarded_output)) = exact_source.filter(|_|
@@ -19375,10 +19399,12 @@ fn run_private_named_after_startup(
             && matches!(&plan.typed.goal, TypedProofGoal::Literal { .. })
             && (pure_rectangle || dependent_rectangle);
         dependent_rectangle_roster |= rectangular_bound && dependent_rectangle;
-        if let Some((provider, ..)) = dependent_forwarder.filter(|_| rectangular_bound && !has_dormant) {
-            let source = &project.modules.get(provider.0).ok_or(ProjectCheck::MissingRoot)?.source;
-            if owner.reached_foreign_catalog(source) {
-                initialized_arithmetic_providers.push(source);
+        if let Some((chain, ..)) = dependent_forwarder.filter(|_| rectangular_bound && !has_dormant) {
+            for provider in chain {
+                let source = &project.modules.get(provider.0).ok_or(ProjectCheck::MissingRoot)?.source;
+                if owner.reached_foreign_catalog(source) {
+                    initialized_arithmetic_providers.push(source);
+                }
             }
         }
         if binary_entry || (rectangular_bound && pure_rectangle) { binary_bare.push(plan.target); }
