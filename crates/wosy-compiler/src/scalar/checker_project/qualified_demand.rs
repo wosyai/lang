@@ -131,8 +131,12 @@ fn qualified_requirement_suffix(
         let Some(item) = items.next() else { remaining.pop(); continue; };
         let BlockItemKind::Evaluation { expression } = item.kind else { return None; };
         if let Some(directive) = body.checker_directives.get(&expression) {
-            let Some(CheckerPredicate::Integer(predicate)) = &directive.predicate else { return None; };
-            if !origin_binding(&predicate.binding, &predicate.ty) || !obligations.insert(expression)
+            let (binding, ty) = match directive.predicate.as_ref()? {
+                CheckerPredicate::Integer(predicate) => (&predicate.binding, &predicate.ty),
+                CheckerPredicate::DirectiveDisjunction { binding, ty, .. } => (binding, ty),
+                _ => return None,
+            };
+            if !origin_binding(binding, ty) || !obligations.insert(expression)
             {
                 return None;
             }
@@ -1526,6 +1530,46 @@ mod tests {
             }
             assert!(failure.witness.intervals_at(0, 0).unwrap()
                 .all(|(_, upper)| upper < &at_boundary));
+            // This is a symbolic product of full u128 domains, not a
+            // finite-enumeration fast path for the smaller u8 example.
+            let wide_pair = pair.replace("u8", "u128");
+            let wide_wrapper = pass_through.replace("u8", "u128");
+            let wide_provider = exact_alias.replace("u8", "u128");
+            let result = run(&wide_pair, &wide_wrapper, increment, &wide_provider, package).unwrap();
+            assert!(result.active && result.directives.is_empty() && result.symbolic_diagnostic.is_none());
+            let wide_bad = wide_pair.replace("second_value >= 128", "second_value >= 129");
+            let result = run(&wide_bad, &wide_wrapper, increment, &wide_provider, package).unwrap();
+            let [failure] = result.directives.as_slice() else { panic!("one wide symbolic failure"); };
+            assert_eq!(failure.code(), &BigInt::from(83));
+            for axis in [1, 3] {
+                assert!(failure.witness.intervals_at(0, axis).unwrap().eq([(&at_boundary, &at_boundary)]));
+            }
+            // Two disjoint admitted ranges must not become their convex hull.
+            // The failure is on the first point of the second range, not in
+            // the gap, and the same qualified return preserves that identity.
+            let split_range = r#"%%start
+                joined = namespace package "src/hub.w";
+                next = namespace package "src/right.w";
+                unit(u8) check = fn(input) {
+                    u8 first_value = joined.compose(input);
+                    u8 second_value = next.shift(first_value);
+                    if (input <= 42 || input >= 250) {
+                        core.require(second_value <= 42 || second_value >= 250,
+                            { .stdout = ""; .stderr = "two lanes"; .code = 84; .files = []; });
+                    };
+                };
+            %%end"#;
+            let result = run(split_range, pass_through, increment, exact_alias, package).unwrap();
+            assert!(result.active && result.directives.is_empty() && result.symbolic_diagnostic.is_none());
+            let bad_split = split_range.replace("second_value >= 250", "second_value >= 251");
+            let result = run(&bad_split, pass_through, increment, exact_alias, package).unwrap();
+            let [failure] = result.directives.as_slice() else { panic!("only one disjoint-range failure"); };
+            assert_eq!(failure.code(), &BigInt::from(84));
+            assert_eq!(failure.source, app);
+            let edge = BigInt::from(250);
+            for axis in 0..3 {
+                assert!(failure.witness.intervals_at(0, axis).unwrap().eq([(&edge, &edge)]));
+            }
             // Both reflected calls are checked across the full u8 domain.
             // The first summary has slope -1; composing a second reflection
             // must restore the exact entry axis, not just the same range.
