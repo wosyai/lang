@@ -7496,6 +7496,8 @@ pub(super) fn validate(
         }
     }
     let mut scope = declarations.clone();
+    let mut startup_names = declaration_names.clone();
+    let mut startup_folded = folded_declarations.clone();
     for item in items {
         inference.set_validation_root(item);
         match item {
@@ -7509,9 +7511,9 @@ pub(super) fn validate(
                         let actual = expression_type_expected(
                             length,
                             &ScalarType::U64,
-                            &declarations,
-                            &BTreeSet::new(),
-                            &BTreeMap::new(),
+                            &scope,
+                            &startup_names,
+                            &startup_folded,
                             program,
                             &mut diagnostics,
                             false,
@@ -7529,14 +7531,14 @@ pub(super) fn validate(
                     continue;
                 }
                 let actual = TailConditionalTyping::Program(program).binding_primary_type(
-                    binding, &declarations, &BTreeSet::new(), &BTreeMap::new(),
+                    binding, &scope, &startup_names, &startup_folded,
                     &mut diagnostics, false, overloads, inference,
                 );
                 validate_output_receivers(
                     &binding.value,
                     &binding.receivers,
                     binding.span,
-                    &declarations,
+                    &scope,
                     program,
                     &mut diagnostics,
                     inference,
@@ -7551,9 +7553,9 @@ pub(super) fn validate(
                 );
                 TailConditionalTyping::Program(program).validate_secondary_binding_initializers(
                     binding,
-                    &declarations,
-                    &BTreeSet::new(),
-                    &BTreeMap::new(),
+                    &scope,
+                    &startup_names,
+                    &startup_folded,
                     &mut diagnostics,
                     false,
                     overloads,
@@ -7755,13 +7757,11 @@ pub(super) fn validate(
                 }
             }
             ScalarItem::Executable(executable) => {
-                let mut visible_names = declaration_names.clone();
-                let mut folded_names = folded_declarations.clone();
                 let _ = block_item_type(
                     executable,
                     &mut scope,
-                    &mut visible_names,
-                    &mut folded_names,
+                    &mut startup_names,
+                    &mut startup_folded,
                     program,
                     &mut diagnostics,
                     false,

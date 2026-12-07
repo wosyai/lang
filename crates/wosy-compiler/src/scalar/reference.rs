@@ -7076,6 +7076,7 @@ struct WalkBinding {
     declaration_span: ByteSpan,
     block_span: ByteSpan,
     introduced_by_assignment: bool,
+    module_storage: bool,
 }
 
 impl WalkBinding {
@@ -7104,7 +7105,11 @@ fn initializer_storage(
     declarations: &CallDeclarationIndex<'_>,
 ) -> Option<InitializationStorage> {
     if let Some(binding) = names.get(name) {
-        Some(InitializationStorage::Lexical(binding.initializer_id()))
+        Some(if binding.module_storage {
+            InitializationStorage::Module(binding.declaration_span)
+        } else {
+            InitializationStorage::Lexical(binding.initializer_id())
+        })
     } else {
         declarations
             .value_token(source, name)
@@ -7770,7 +7775,7 @@ impl StructuralWalker<'_, '_> {
                     let mut arm_types = types.clone();
                     for ((name, span), ty) in arm.bindings.iter().zip(&arm.payload_types) {
                         arm_names.insert(name.clone(), WalkBinding {
-                            declaration_span: *span, block_span: arm.body.span, introduced_by_assignment: false,
+                            declaration_span: *span, block_span: arm.body.span, introduced_by_assignment: false, module_storage: false,
                         });
                         arm_types.insert(name.clone(), ty.clone());
                     }
@@ -8367,6 +8372,7 @@ impl StructuralWalker<'_, '_> {
                         declaration_span: receiver.name_span,
                         block_span,
                         introduced_by_assignment: false,
+                        module_storage: false,
                     },
                 );
             }
@@ -8552,6 +8558,7 @@ impl StructuralWalker<'_, '_> {
                                 declaration_span: target.target_span,
                                 block_span,
                                 introduced_by_assignment: true,
+                                module_storage: false,
                             };
                             let id = binding.reference_id(resolver.source, resolver.function_span);
                             introduced.insert(name.clone(), binding);
@@ -8584,16 +8591,18 @@ impl StructuralWalker<'_, '_> {
                         {
                             InitializationDestination::Existing(storage)
                         } else if let AssignmentReplacement::Resolved(ty) = &slot.replacement {
-                            if ordinal == self.structure.root {
+                            let module_storage = ordinal == self.structure.root;
+                            let binding = WalkBinding {
+                                declaration_span: target.target_span,
+                                block_span,
+                                introduced_by_assignment: true,
+                                module_storage,
+                            };
+                            types.insert(name.clone(), ty.clone());
+                            names.insert(name.clone(), binding);
+                            if module_storage {
                                 InitializationDestination::IntroduceModule(target.target_span)
                             } else {
-                                let binding = WalkBinding {
-                                    declaration_span: target.target_span,
-                                    block_span,
-                                    introduced_by_assignment: true,
-                                };
-                                types.insert(name.clone(), ty.clone());
-                                names.insert(name.clone(), binding);
                                 InitializationDestination::Introduce(binding.initializer_id())
                             }
                         } else {
@@ -8642,6 +8651,7 @@ impl StructuralWalker<'_, '_> {
                                         declaration_span: target.target_span,
                                         block_span,
                                         introduced_by_assignment: true,
+                                        module_storage: false,
                                     },
                                 );
                             }
@@ -8722,6 +8732,7 @@ fn walk_module_initialization(
         StructuralWalker::new(initialization_mode, ByteSpan::new(0, 0), occurrence_typing);
     let root = walker.structure.root;
     let mut block_items = Vec::new();
+    let mut startup_scope = WalkScope::default();
     let mut extent: Option<ByteSpan> = None;
     let mut last_install = None;
     for step in &region.steps {
@@ -8741,8 +8752,13 @@ fn walk_module_initialization(
                     binding,
                     position,
                     binding.span,
-                    &mut WalkScope::default(),
+                    &mut startup_scope,
                 )?;
+                for receiver in &binding.receivers {
+                    if let Some(binding) = startup_scope.names.get_mut(&receiver.name) {
+                        binding.module_storage = true;
+                    }
+                }
                 if let (WalkMode::ModuleInitialization { source, declarations },
                     BindingInitialization::Outputs(outputs), [receiver]) =
                     (&walker.mode, &binding_region.initialization, binding.receivers.as_slice())
@@ -8784,7 +8800,7 @@ fn walk_module_initialization(
                     position,
                     span,
                     false,
-                    &mut WalkScope::default(),
+                    &mut startup_scope,
                     initializer_statement,
                 )?;
                 if let (Some(previous), BlockItemKind::Evaluation { expression: consumer }) =
@@ -8924,6 +8940,7 @@ fn resolve_function_call_sites(
                 declaration_span: slot.span,
                 block_span: function.body.span,
                 introduced_by_assignment: false,
+                module_storage: false,
             },
         );
     }

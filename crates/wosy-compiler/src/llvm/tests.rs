@@ -10346,6 +10346,36 @@ if (global_count != 9 || global_factor != 2.5 || collect(global_choice) != 12 ||
 }
 
 #[test]
+fn inferred_startup_receivers_are_retained_for_later_initializer_items() {
+    let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    let text = "%%start
+u8 left = 3;
+u8 right = 8;
+first, second = (left, right = right, left);
+u8 witness = second;
+if (first != 3 || witness != 8 || left != 8 || right != 3) { core.system_panic(); };
+first, second = second, first;
+if (first != 8 || second != 3) { core.system_panic(); };
+%%end";
+    let parsed = crate::parse_source(source.clone(), text.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let declarations = crate::derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        let project = crate::prepare_scalar_project(
+            vec![(declarations, vec![])], vec![source.clone()],
+            crate::ScalarPreparationInputs { target_layout },
+        ).unwrap_or_else(|error| panic!("retain both inferred destinations: {:?}", error.diagnostics));
+        let build = analyze_scalar_build(&project);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = emitted.expect("initialize and subsequently read both inferred destinations").to_text();
+            assert!(llvm.contains("load i8"));
+            assert!(llvm.contains("store i8"));
+        }
+    }
+}
+
+#[test]
 fn match_executes_all_ordered_results_but_delivers_only_the_receiver_prefix() {
     let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
     let text = "%%start

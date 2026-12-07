@@ -4207,7 +4207,24 @@ fn retain_assignment_destination<'ctx>(
             }) {
                 Some(destination) => Ok(AssignmentDestination::Existing(destination)),
                 None => {
-                    let slot = entry_storage_alloca(context, state, ty, name)?;
+                    let slot = if let Some(source) = state.initializer_nodes
+                        .and_then(|nodes| nodes.introduced_module_place(&target.place))
+                    {
+                        let (llvm_ty, alignment) = storage_type_and_alignment(
+                            context, ty, state.layouts, state.target_layout,
+                        )?;
+                        let global = state.module.add_global(
+                            llvm_ty, None, &project_global_name(source, name),
+                        );
+                        if let Some(alignment) = storage_alignment(alignment)? {
+                            global.set_alignment(alignment);
+                        }
+                        global.set_linkage(Linkage::Internal);
+                        global.set_initializer(&llvm_ty.const_zero());
+                        global.as_pointer_value()
+                    } else {
+                        entry_storage_alloca(context, state, ty, name)?
+                    };
                     Ok(AssignmentDestination::NewStorage {
                         name: name.clone(),
                         slot,

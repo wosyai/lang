@@ -47,7 +47,8 @@ fn emit_initializer_member<'ctx>(
                 InitializationStorage::Module(_) => state
                     .globals
                     .get(receiver_name)
-                    .map(|(global, _)| global.as_pointer_value()),
+                    .map(|(global, _)| global.as_pointer_value())
+                    .or_else(|| state.storage.get(receiver_name).map(|(slot, _)| *slot)),
             }
             .ok_or_else(|| format!("unknown LLVM place {receiver_name}"))?;
             let pointer = resolved_field_pointer(context, state, base, field)?;

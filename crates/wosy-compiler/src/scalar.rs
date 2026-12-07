@@ -2877,6 +2877,11 @@ fn typecheck_scalar_project_with_occurrences(
                 validate_extern(&module.source, extern_decl, &mut diagnostics);
             }
         }
+        // Each module has one source-ordered initializer. Names inferred by
+        // a statement remain visible to later items in that initializer.
+        let mut startup_types = declarations.clone();
+        let mut startup_names = declaration_names.clone();
+        let mut startup_folded = folded_declarations.clone();
         for item in items {
             inference.set_validation_root(item);
             match item {
@@ -2890,9 +2895,9 @@ fn typecheck_scalar_project_with_occurrences(
                             let actual = expression_type_in_module_expected(
                                 length,
                                 Some(&ScalarType::U64),
-                                &declarations,
-                                &BTreeSet::new(),
-                                &BTreeMap::new(),
+                                &startup_types,
+                                &startup_names,
+                                &startup_folded,
                                 module,
                                 &modules,
                                 &mut diagnostics,
@@ -2911,13 +2916,13 @@ fn typecheck_scalar_project_with_occurrences(
                         continue;
                     }
                     let actual = TailConditionalTyping::Module { module, modules: &modules }
-                        .binding_primary_type(binding, &declarations, &BTreeSet::new(), &BTreeMap::new(),
+                        .binding_primary_type(binding, &startup_types, &startup_names, &startup_folded,
                             &mut diagnostics, false, &overloads, &mut inference);
                     validate_output_receivers_in_module(
                         &binding.value,
                         &binding.receivers,
                         binding.span,
-                        &declarations,
+                        &startup_types,
                         module,
                         &modules,
                         &mut diagnostics,
@@ -2937,9 +2942,9 @@ fn typecheck_scalar_project_with_occurrences(
                     }
                     .validate_secondary_binding_initializers(
                         binding,
-                        &declarations,
-                        &BTreeSet::new(),
-                        &BTreeMap::new(),
+                        &startup_types,
+                        &startup_names,
+                        &startup_folded,
                         &mut diagnostics,
                         false,
                         &overloads,
@@ -3131,14 +3136,11 @@ fn typecheck_scalar_project_with_occurrences(
                     }
                 }
                 ScalarItem::Executable(executable) => {
-                    let mut scope = declarations.clone();
-                    let mut visible_names = declaration_names.clone();
-                    let mut folded_names = folded_declarations.clone();
                     let _ = block_item_type_in_module(
                         executable,
-                        &mut scope,
-                        &mut visible_names,
-                        &mut folded_names,
+                        &mut startup_types,
+                        &mut startup_names,
+                        &mut startup_folded,
                         module,
                         &modules,
                         &mut diagnostics,

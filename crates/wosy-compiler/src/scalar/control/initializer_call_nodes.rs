@@ -22,6 +22,7 @@ pub(crate) struct InitializerCallNodes<'a> {
     match_outputs: HashMap<*const ScalarExpression, &'a [ScalarType]>,
     integer_conversion_sources: HashMap<*const ScalarExpression, &'a ScalarType>,
     ordered_comparison_operands: HashMap<*const ScalarExpression, &'a ScalarType>,
+    module_introductions: std::collections::HashSet<*const ScalarPlace>,
     items: PhantomData<&'a [ScalarItem]>,
 }
 
@@ -34,6 +35,10 @@ pub(crate) struct BoundInitializerMember<'a> {
 impl<'a> InitializerCallNodes<'a> {
     pub(crate) fn checked_match_outputs(&self, expression: &ScalarExpression) -> Option<&'a [ScalarType]> {
         self.match_outputs.get(&std::ptr::from_ref(expression)).copied()
+    }
+
+    pub(crate) fn introduced_module_place(&self, place: &ScalarPlace) -> Option<&SourceIdentity> {
+        self.module_introductions.contains(&std::ptr::from_ref(place)).then_some(self.source)
     }
 
     pub(super) fn bind(
@@ -54,6 +59,7 @@ impl<'a> InitializerCallNodes<'a> {
             match_outputs: HashMap::new(),
             integer_conversion_sources: HashMap::new(),
             ordered_comparison_operands: HashMap::new(),
+            module_introductions: std::collections::HashSet::new(),
             items: PhantomData,
         };
         let mut bind_call = |ordinal: OccurrenceOrdinal, expression: &'a ScalarExpression| {
@@ -134,13 +140,18 @@ impl<'a> InitializerCallNodes<'a> {
                 }
             }
         };
+        let mut bind_named_place = |ordinal, place: &'a ScalarPlace| {
+            if matches!(topology.identities.destinations.get(&ordinal), Some(InitializationDestination::IntroduceModule(_))) {
+                nodes.module_introductions.insert(std::ptr::from_ref(place));
+            }
+        };
         Binder {
             structure: &topology.structure,
             source: &region.source,
             region: "initializer",
             bind_call: &mut bind_call,
             bind_type: Some(&mut bind_type),
-            bind_named_place: None,
+            bind_named_place: Some(&mut bind_named_place),
             proof_nodes: None,
         }
         .initializer_items(region, items)?;
