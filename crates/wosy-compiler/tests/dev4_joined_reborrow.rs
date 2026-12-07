@@ -1918,7 +1918,7 @@ if (inspect(true) != 247 || inspect(false) != 159) { core.system_panic(); };
 }
 
 #[test]
-fn selected_sibling_partial_move_can_be_reinitialized_through_exact_carrier() {
+fn selected_sibling_partial_move_tracks_exact_lexical_field_reinitialization() {
     let program = r#"%%start
 struct Cell { i32 value; }
 struct Board { i32 left; Cell right; }
@@ -1931,23 +1931,28 @@ i32(bool) inspect = fn(choose) {
     if (choose) { parent = &!first; } else { parent = &!second; };
     *i32 child = &(*parent).left;
     Cell taken = (*parent).right;
-    Cell replacement = { .value = 31; };
-    (*parent).right = replacement;
     i32 seen = *child;
-    Board rebuilt = *parent;
-    10000 * seen + 100 * taken.value + rebuilt.right.value
+    Cell replacement_one = { .value = 31; };
+    Cell replacement_two = { .value = 41; };
+    first.right = replacement_one;
+    second.right = replacement_two;
+    Board rebuilt_first = first;
+    Board rebuilt_second = second;
+    10000 * seen + 100 * taken.value + rebuilt_first.right.value + rebuilt_second.right.value
 };
-if (inspect(true) != 72431 || inspect(false) != 91531) { core.system_panic(); };
+if (inspect(true) != 72472 || inspect(false) != 91572) { core.system_panic(); };
 %%end
 "#;
     check_case(program, Expected::Valid, Some("WOSY_JOINED_PARTIAL_REINITIALIZE_IR_DIR"));
-    let no_reinitialize = program.replace("    (*parent).right = replacement;\n", "");
-    let parent_before_child_last_read = program.replace(
-        "    i32 seen = *child;\n    Board rebuilt = *parent;",
-        "    Board rebuilt = *parent;\n    i32 seen = *child;",
-    );
-    for negative in [&no_reinitialize, &parent_before_child_last_read] {
-        assert_ne!(program, *negative);
-        check(negative, Expected::Declined);
+    for missing in ["    first.right = replacement_one;\n", "    second.right = replacement_two;\n"] {
+        let partial_reinitialization = program.replace(missing, "");
+        assert_ne!(program, partial_reinitialization);
+        check(&partial_reinitialization, Expected::Declined);
     }
+    let owner_before_child_last_read = program.replace("    i32 seen = *child;\n", "").replace(
+        "    Board rebuilt_first = first;",
+        "    i32 seen = *child;\n    Board rebuilt_first = first;",
+    );
+    assert_ne!(program, owner_before_child_last_read);
+    check(&owner_before_child_last_read, Expected::Declined);
 }
