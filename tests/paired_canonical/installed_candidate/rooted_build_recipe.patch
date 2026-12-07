@@ -3353,10 +3353,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..3e2710c
+index 0000000..a64da90
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,947 @@
+@@ -0,0 +1,960 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -4257,7 +4257,7 @@ index 0000000..3e2710c
 +            let timeout = std::time::Duration::from_secs(20);
 +            let mut digests: std::collections::BTreeMap<_, _> = changed_builder.iter()
 +                .map(|(key, input)| (key.clone(), input.variant.llvm_digest)).collect();
-+            let builders = state.prepare_retained_named_inputs(&current, "dev", &digests, &outputs, timeout)
++            let mut builders = state.prepare_retained_named_inputs(&current, "dev", &digests, &outputs, timeout)
 +                .unwrap().unwrap();
 +            assert_eq!(builders["main"].builder.toolchain_identity, "fixture-no-external-builder");
 +            assert_eq!(builders["secondary"].builder.toolchain_identity, "other-builder");
@@ -4265,6 +4265,19 @@ index 0000000..3e2710c
 +            assert_eq!(builders["secondary"].manifest.identity.llvm_input_identity,
 +                blake3::hash(&changed_builder["secondary"].llvm).to_hex().to_string());
 +            assert!(!outputs.exists(), "planning a roster cannot reserve or publish artifacts");
++            assert!(state.revalidate_retained_named_inputs(&current, "dev", &digests, &builders, &outputs, timeout)
++                .unwrap());
++            let secondary = builders.remove("secondary").unwrap();
++            assert!(!state.revalidate_retained_named_inputs(&current, "dev", &digests, &builders, &outputs, timeout)
++                .unwrap());
++            builders.insert("secondary".into(), secondary);
++            // This changes disk before the selected source is acknowledged.
++            // No builder plans from the old authored cut may survive.
++            let live_manifest = fs::read_to_string(root.join("wosy.toml")).unwrap();
++            fs::write(root.join("wosy.toml"), &before_builder_change).unwrap();
++            assert!(!state.revalidate_retained_named_inputs(&current, "dev", &digests, &builders, &outputs, timeout)
++                .unwrap());
++            fs::write(root.join("wosy.toml"), live_manifest).unwrap();
 +            digests.remove("secondary");
 +            assert!(state.prepare_retained_named_inputs(&current, "dev", &digests, &outputs, timeout).is_err());
 +            if output == "wasm-wasip1" {
@@ -7093,7 +7106,7 @@ index 08efbcc..e2e5843 100644
          current.delta.nodes.retain(|id, _| closure.nodes.contains(id));
          Ok(Self { current, files, usage: closure.usage(), limits })
 diff --git a/crates/wosy-cli/src/source_state/diagnostic_report.rs b/crates/wosy-cli/src/source_state/diagnostic_report.rs
-index 07db628..721e407 100644
+index 07db628..5a6bcd1 100644
 --- a/crates/wosy-cli/src/source_state/diagnostic_report.rs
 +++ b/crates/wosy-cli/src/source_state/diagnostic_report.rs
 @@ -20,7 +20,7 @@ use wosy_protocol::{
@@ -7185,7 +7198,7 @@ index 07db628..721e407 100644
          #[cfg(target_os = "linux")]
          profile: projection.profile,
          #[cfg(all(target_os = "linux", feature = "native-diagnostics"))]
-@@ -1240,6 +1269,48 @@ impl SqliteSourceState {
+@@ -1240,6 +1269,64 @@ impl SqliteSourceState {
              &selected.target, profile, artifact, config, observed.source, partition.to_owned(), output)?))
      }
 
@@ -7231,10 +7244,26 @@ index 07db628..721e407 100644
 +        Ok(Some(prepared))
 +    }
 +
++    /// Before any builder is invoked, require the full set of selected
++    /// literal plans to still agree with one exact live source observation.
++    /// Builder effects and publication need a later, distinct reservation.
++    pub fn revalidate_retained_named_inputs(
++        &mut self, source: &AcknowledgedSourceGeneration, profile: &str,
++        partitions: &BTreeMap<String, NodeId>, prepared: &BTreeMap<String, PendingBuilderInputs>,
++        output: &Path, timeout: Duration,
++    ) -> Result<bool> {
++        let Some(live) = self.prepare_retained_named_inputs(source, profile, partitions, output, timeout)? else {
++            return Ok(false);
++        };
++        Ok(live.len() == prepared.len() && live.iter().all(|(key, inputs)| {
++            prepared.get(key).is_some_and(|issued| issued.manifest == inputs.manifest && issued.builder == inputs.builder)
++        }))
++    }
++
      /// Reobserve exact ordinary inputs while the caller holds its artifact
      /// writer reservation. This does not exclude non-participating editors.
      pub fn revalidate_ordinary_build_inputs(
-@@ -1602,7 +1673,7 @@ main_artifact = "main"
+@@ -1602,7 +1689,7 @@ main_artifact = "main"
          fs::write(&inputs.manifest.executable, b"storage-only fixture bytes").unwrap();
          (AcknowledgedOrdinaryBuilderInputs {
              source: captured.source, project: observed.project, paths, inputs,
