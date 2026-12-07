@@ -1304,6 +1304,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let unsupported = || self.missing_context(assignment.span,
             ReferenceAnalysisErrorReason::AssignmentValueOwnershipNotImplemented);
         let mut checked_outputs = Vec::with_capacity(assignment.targets.len());
+        let mut deferred_element_moves = Vec::new();
         for (position, target) in assignment.targets.iter().enumerate() {
             let ordinal = self.place_ordinal(parent, OccurrenceEdge::AssignmentExpressionDestination(position));
             let ty = self.call_sites.structure.checked_types.places.get(&ordinal)
@@ -1312,6 +1313,24 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         .and_then(|id| self.binding_types.get(id)),
                     _ => None,
                 }).ok_or_else(unsupported)?;
+            let mut base = &target.place;
+            let moves_element = loop {
+                match base {
+                    ScalarPlace::Index { .. } => break true,
+                    ScalarPlace::Field { base: parent, .. } => base = parent,
+                    ScalarPlace::Name { .. } | ScalarPlace::Dereference { .. } => break false,
+                }
+            };
+            if moves_element {
+                match copy_policy(ty, self.structs, self.enums, &self.generic_parameters)
+                    .map_err(|_| self.missing_context(target.target_span, ReferenceAnalysisErrorReason::MissingResolvedBinding))?
+                {
+                    CopyPolicy::Copy => {}
+                    CopyPolicy::Move => return Err(self.missing_context(target.target_span,
+                        ReferenceAnalysisErrorReason::MoveFromArrayElement)),
+                    CopyPolicy::Deferred => deferred_element_moves.push((target, ty.clone())),
+                }
+            }
             let checked = matches!(ty, ScalarType::CheckedReference { .. });
             if !checked && !self.assignment_previous_is_plain(ty) {
                 return Err(unsupported());
@@ -1373,6 +1392,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 }
             };
             destinations.push(destination);
+        }
+        for (target, ty) in deferred_element_moves {
+            self.point(CfgPointKind::DeferredArrayElement { place: target.place.clone(), ty },
+                target.target_span, scope, BTreeSet::new());
         }
         let mut captured = Vec::with_capacity(destinations.len());
         for ((target, saved), &checked) in assignment.targets.iter().zip(&destinations).zip(&checked_outputs) {
