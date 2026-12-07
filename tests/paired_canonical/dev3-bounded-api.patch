@@ -1,0 +1,110 @@
+--- a/crates/wosy-compiler/src/scalar/checker_project.rs
++++ b/crates/wosy-compiler/src/scalar/checker_project.rs
+@@ -15398,20 +15398,39 @@
+     pub fn run_private_authored_root(
+         self, cap: std::num::NonZeroUsize,
+     ) -> Result<(MainFlowProofReceipt, Option<StartupAuthoredCompletion>), ScalarOrderedCheckerOutcome> {
++        self.run_private_authored_root_with_session(cap, None)
++    }
++
++    /// Run the same bounded checker. Only exact, reached, pure initializer
++    /// producers may be memoized; continuation, quota and reports never are.
++    #[doc(hidden)]
++    pub fn run_private_authored_root_with_queries(
++        self, cap: std::num::NonZeroUsize, store: Rc<dyn ScalarCheckQueryStore>,
++    ) -> (Result<(MainFlowProofReceipt, Option<StartupAuthoredCompletion>), ScalarOrderedCheckerOutcome>, ScalarCheckQueryWork) {
++        let session = Rc::new(incremental_query::Session::new(store));
++        let report = self.run_private_authored_root_with_session(cap, Some(session.clone()));
++        (report, session.work())
++    }
++
++    fn run_private_authored_root_with_session(
++        self, cap: std::num::NonZeroUsize, queries: Option<Rc<incremental_query::Session>>,
++    ) -> Result<(MainFlowProofReceipt, Option<StartupAuthoredCompletion>), ScalarOrderedCheckerOutcome> {
+         let proof_free = match &self.owner {
+             PreparedConfiguredCheck::Plain { .. } => true,
+             PreparedConfiguredCheck::Named { owner, .. } =>
+                 owner.context.is_none() && owner.proofs.values().all(|catalog| catalog.definitions.is_empty()),
+             _ => false,
+         };
+-        if proof_free { return self.into_startup_authored_owner()?.run_report(cap); }
++        if proof_free { return self.into_startup_authored_owner()?.run_report_with_queries(cap, queries); }
+         match self.owner {
+             PreparedConfiguredCheck::Named { owner, startup_count }
+                 if startup_count != 0 =>
+                 run_private_named_after_startup(&owner, self.scope, Some(cap), None)
+                     .map(|(report, completion)| (report, Some(completion))).map_err(configured_ordered_error),
+-            PreparedConfiguredCheck::Contextual { owner, effects, .. } =>
+-                run_private_contextual_startup(&owner, effects, self.scope, Some(cap)).map_err(configured_ordered_error),
++            PreparedConfiguredCheck::Contextual { owner, mut effects, .. } => {
++                effects.incremental_queries = queries;
++                run_private_contextual_startup(&owner, effects, self.scope, Some(cap)).map_err(configured_ordered_error)
++            }
+             PreparedConfiguredCheck::Mixed { owner, ordinary_source, headers, configured_root, .. } =>
+                 run_private_mixed_root_context(&owner, &ordinary_source, headers, self.scope, Some(cap), configured_root)
+                     .map(|(report, completion)| (report, Some(completion))).map_err(configured_ordered_error),
+@@ -17624,7 +17643,14 @@
+     pub fn run_report(
+         self, cap: std::num::NonZeroUsize,
+     ) -> Result<(MainFlowProofReceipt, Option<StartupAuthoredCompletion>), ScalarOrderedCheckerOutcome> {
+-        self.run(cap).map(|(directives, completion, active)| (
++        self.run_report_with_queries(cap, None)
++    }
++
++    fn run_report_with_queries(
++        self, cap: std::num::NonZeroUsize, queries: Option<Rc<incremental_query::Session>>,
++    ) -> Result<(MainFlowProofReceipt, Option<StartupAuthoredCompletion>), ScalarOrderedCheckerOutcome> {
++        let continuation = self.capture_path_with_queries(cap, queries).map_err(configured_ordered_error)?;
++        continuation.resume().map(|(directives, completion, active)| (
+             MainFlowProofReceipt {
+                 active, mixed_context_after_scalar: None, directives, diagnostics: Vec::new(),
+                 contextual_diagnostic: None, additional_contextual_diagnostics: Vec::new(), pointer_effect_diagnostic: None,
+@@ -17694,11 +17720,17 @@
+     }
+
+     fn capture_path(&self, cap: std::num::NonZeroUsize) -> Result<StartupAuthoredContinuation<'_>, ProjectCheck> {
++        self.capture_path_with_queries(cap, None)
++    }
++
++    fn capture_path_with_queries(
++        &self, cap: std::num::NonZeroUsize, queries: Option<Rc<incremental_query::Session>>,
++    ) -> Result<StartupAuthoredContinuation<'_>, ProjectCheck> {
+         let state = match &self.empty_root {
+             Some(root) => AuthoredContinuationState::NoObligations(failure_search::StartUpSearch::new(root, cap)),
+             None => AuthoredContinuationState::AfterStartup(capture_startup_authored_path(
+                 &self.owner, Some(cap), &[], false, &self.callable_roots, Some(&self.mandatory_startup_scalars),
+-                None, false, None, &[], false, false, &[],
++                None, false, None, &[], false, false, &[], queries,
+             )?),
+         };
+         Ok(StartupAuthoredContinuation { state, proven_join: !self.proven_joins.is_empty() })
+@@ -17912,7 +17944,7 @@
+ ) -> Result<(Vec<ScalarOrderedCheckerFailure>, StartupAuthoredCompletion, failure_search::StartUpSearch, bool), ProjectCheck> {
+     capture_startup_authored_path(owner, cap, named, qualified, callable_roots, proof_free_scalars, ranked,
+         retain_single_bare, wide_rank, binary_bare, allow_dormant, stop_after_qualified_authored_limit,
+-        source_named)?.finish()
++        source_named, None)?.finish()
+ }
+
+ // Captured *after* the real module walk. Neither preparation nor that walk is
+@@ -17935,6 +17967,7 @@
+ fn capture_startup_authored_path<'owner>(
+     owner: &'owner PreparedCheckerProject, cap: Option<std::num::NonZeroUsize>, named: &[(PreparedCallable, &[OccurrenceOrdinal])], qualified: bool, callable_roots: &'owner [PreparedCallable], proof_free_scalars: Option<&'owner [PreparedCallable]>, ranked: Option<(PreparedCallable, &[OccurrenceOrdinal])>, retain_single_bare: bool, wide_rank: Option<Rc<ranked::CappedTailRecipe>>, binary_bare: &[PreparedCallable], allow_dormant: bool, stop_after_qualified_authored_limit: bool,
+     source_named: &[(PreparedCallable, &[(&SourceIdentity, OccurrenceOrdinal)])],
++    queries: Option<Rc<incremental_query::Session>>,
+ ) -> Result<CapturedAuthoredStartup<'owner>, ProjectCheck> {
+     let (project, _) = owner.parts();
+     let count = if proof_free_scalars.is_some() || qualified { project.initialization_order.len() }
+@@ -17981,7 +18014,11 @@
+         let start = search.wide_rank_recipe.as_ref().and_then(|recipe| recipe.forwarder).map_or(target, |(wrapper, _)| wrapper);
+         search.enroll_proof_sites(start, Ranked, sites).ok_or(ProjectCheck::Unsupported)?;
+     }
+-    let mut effects = OrderedFailures { startup_search: Some(Rc::new(RefCell::new(search))), ..OrderedFailures::default() };
++    let mut effects = OrderedFailures {
++        startup_search: Some(Rc::new(RefCell::new(search))),
++        incremental_queries: queries,
++        ..OrderedFailures::default()
++    };
+     #[cfg(test)]
+     STARTUP_AUTHORED_WALKS.with(|walks| walks.set(walks.get() + 1));
+     let outcome = check_package_initialization_observing_with_policy::<_, true, true>(

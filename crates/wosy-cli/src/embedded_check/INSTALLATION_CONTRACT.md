@@ -2,10 +2,11 @@
 
 The installed Dev3 CLI is the sole public owner of `wosy check`. Its
 existing flags define the request; Dev6 must not add another command,
-another parser on the production path, or a project setting. Only the
-existing `wosy check [TARGET] --profile PROFILE --main-flow-only --all-errors`
-(without `--dependencies`)
-request uses this custody path. Package/capped modes remain distinct
+another parser on the production path, or a project setting. The existing
+single-owner bounded requests (the default limit of one or explicit
+`--max-errors`, with or without `--main-flow-only`) and
+`--main-flow-only --all-errors` select this custody path.
+Unbounded package and multi-owner dependency requests remain distinct
 requests, not fallbacks for failures in that path.
 
 The packaged Dev3 CLI at `bin/wosy` has the companion BLAKE3 bound at
@@ -60,16 +61,21 @@ for actual custody/skip evidence pair it with the release integration's
 origin assertion. The pin mismatch is exercised separately at the real
 provider seam by `official_provider_rejects_wrong_image_pin`.
 
-## Canonical Check protocol v3
+## Canonical Check protocol v4
 
 The public CLI loads its ordinary configured Check inputs once under the
-project custody lock. It sends the selected graph, texts, manifest identity
-and effective target/profile settings. Dev6 checks the selected graph and
+project custody lock. The request and selection must agree on exact scope
+and nonzero cap (or explicit unbounded MainFlow). It sends the selected
+graph, texts, manifest identity and effective target/profile settings.
+Dev6 checks the selected graph and
 scopes immutable query results to this compiler image and target/profile
 configuration, not to the whole source revision. The evaluator supplies
 its own typed query identities and direct dependency receipts. Dev6 offers
 unchanged results; only an evaluator-confirmed decode counts as reuse.
 The ordinary Dev3 publisher still owns all diagnostics and authored effects.
+The existing bounded ordered checker decides what is reached before the
+quota; neither a prior unbounded receipt nor a later producer may provide
+that decision.
 
 The two-pin integration patch and reproduction instructions live in
 `tests/paired_canonical/`. A release build tests ordinary Check behavior;

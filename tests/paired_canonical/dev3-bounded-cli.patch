@@ -1,0 +1,217 @@
+--- a/crates/wosy-cli/src/main.rs
++++ b/crates/wosy-cli/src/main.rs
+@@ -166,15 +166,17 @@
+             } else {
+                 ScalarCheckerScope::CurrentPackage
+             };
+-            let installed = if all_errors && main_flow_only && !dependencies {
+-                installed_main_flow::dispatch(target.as_deref(), &profile)
++            let limit = (!all_errors)
++                .then(|| max_errors.unwrap_or(std::num::NonZeroUsize::MIN));
++            let installed = if !dependencies && (limit.is_some() || main_flow_only) {
++                installed_main_flow::dispatch(target.as_deref(), &profile, main_flow_only, limit)
+             } else { None };
+             let result = if let Some(dispatched) = installed {
+                 dispatched
+             } else if all_errors {
+                 check_command(target.as_deref(), &profile, scope, dependencies)
+             } else {
+-                let limit = max_errors.unwrap_or(std::num::NonZeroUsize::MIN);
++                let limit = limit.expect("the bounded Check path selected a limit");
+                 check_and_publish(scope, dependencies, Some(limit), |root| {
+                     let load = if dependencies {
+                         configured_check::check_targets_with_private_authored_limit
+@@ -1186,11 +1188,21 @@
+     scope: ScalarCheckerScope, dependencies: bool, limit: Option<std::num::NonZeroUsize>,
+     load: impl FnOnce(&std::path::Path) -> Result<Vec<configured_check::ConfiguredCheckReceipt>, configured_check::ConfiguredCheckLoadError>,
+ ) -> Result<u8, String> {
+-    use configured_check::ConfiguredCheckLoadError as LoadError;
+-
+     let current = env::current_dir().map_err(|error| error.to_string())?;
+     let root = discover_root(&current)?;
+-    let receipts = load(&root).map_err(|failure| match failure {
++    let receipts = load(&root).map_err(|failure| format_configured_check_error(failure, limit))?;
++    let stream = StandardStream::stderr(ColorChoice::Auto);
++    let mut stderr = stream.lock();
++    publish_configured_check_receipts_with_limit(&receipts, scope, dependencies,
++        &mut std::io::stdout().lock(), &mut stderr, limit)
++}
++
++#[cfg(feature = "internal-checker")]
++fn format_configured_check_error(
++    failure: configured_check::ConfiguredCheckLoadError, limit: Option<std::num::NonZeroUsize>,
++) -> String {
++    use configured_check::ConfiguredCheckLoadError as LoadError;
++    match failure {
+             LoadError::Canonical(failure) | LoadError::Dormant(failure) => failure.report_check(limit),
+             LoadError::Root => "check: invalid project root".to_owned(),
+             LoadError::Manifest(error) => format!("check: invalid manifest: {error}"),
+@@ -1200,11 +1212,7 @@
+             LoadError::Dependency(error) => format!("check: {error}"),
+             LoadError::PackageSourceRoot(error) => format!("check: {error}"),
+             LoadError::DormantPath => "check: invalid declared source path".to_owned(),
+-        })?;
+-    let stream = StandardStream::stderr(ColorChoice::Auto);
+-    let mut stderr = stream.lock();
+-    publish_configured_check_receipts_with_limit(&receipts, scope, dependencies,
+-        &mut std::io::stdout().lock(), &mut stderr, limit)
++    }
+ }
+
+ #[cfg(all(test, feature = "internal-checker"))]
+--- a/crates/wosy-cli/src/installed_main_flow.rs
++++ b/crates/wosy-cli/src/installed_main_flow.rs
+@@ -6,17 +6,28 @@
+ /// Unbound developer builds intentionally keep their incumbent Check. A
+ /// bound installation must use its pinned owner or fail; it never retries
+ /// through the unpaired checker.
+-pub(crate) fn dispatch(target: Option<&str>, profile: &str) -> Option<Result<u8, String>> {
+-    PACKAGED_OWNER_BLAKE3.map(|digest| run_installed(digest, target, profile))
++use std::num::NonZeroUsize;
++
++#[derive(Clone, Copy, serde::Serialize)]
++struct CheckDemand {
++    main_flow_only: bool,
++    limit: Option<NonZeroUsize>,
++}
++
++pub(crate) fn dispatch(target: Option<&str>, profile: &str, main_flow_only: bool,
++                       limit: Option<NonZeroUsize>) -> Option<Result<u8, String>> {
++    PACKAGED_OWNER_BLAKE3.map(|digest| {
++        run_installed(digest, target, profile, CheckDemand { main_flow_only, limit })
++    })
+ }
+
+ #[cfg(not(target_os = "linux"))]
+-fn run_installed(_: &str, _: Option<&str>, _: &str) -> Result<u8, String> {
++fn run_installed(_: &str, _: Option<&str>, _: &str, _: CheckDemand) -> Result<u8, String> {
+     Err("check: this binary has a packaged MainFlow owner but its platform cannot verify that installation".into())
+ }
+
+ #[cfg(target_os = "linux")]
+-fn run_installed(digest: &str, target: Option<&str>, profile: &str) -> Result<u8, String> {
++fn run_installed(digest: &str, target: Option<&str>, profile: &str, demand: CheckDemand) -> Result<u8, String> {
+     use std::{fs::{File, OpenOptions}, io::{Seek, SeekFrom, Write},
+         os::fd::{AsRawFd, OwnedFd}, os::unix::{fs::OpenOptionsExt, net::UnixStream},
+         path::Path, process::{Command, Stdio}};
+@@ -27,6 +38,7 @@
+         root: &'a Path,
+         target: Option<&'a str>,
+         profile: &'a str,
++        demand: CheckDemand,
+         provider_blake3: String,
+     }
+
+@@ -56,7 +68,7 @@
+     let mut running = File::open("/proc/self/exe").map_err(|_| error("cannot open the running Check image"))?;
+     let provider_blake3 = blake3::Hasher::new().update_reader(&mut running)
+         .map_err(|_| error("cannot hash the running Check image"))?.finalize().to_hex().to_string();
+-    let mut payload = serde_json::to_vec(&SelectedCheck { version: 3, root: &root, target, profile, provider_blake3 })
++    let mut payload = serde_json::to_vec(&SelectedCheck { version: 4, root: &root, target, profile, demand, provider_blake3 })
+         .map_err(|e| error(&e.to_string()))?;
+     payload.push(b'\n');
+     let (mut channel, peer) = UnixStream::pair().map_err(|e| error(&e.to_string()))?;
+@@ -69,7 +81,7 @@
+     let mut waiting_for_selection=false;
+     let handshake=(|| -> Result<u8,String> {
+         channel.write_all(&payload).map_err(|e| error(&e.to_string()))?;
+-        canonical_exchange(&root,target,profile,&mut channel,&mut waiting_for_selection)
++        canonical_exchange(&root,target,profile,demand,&mut channel,&mut waiting_for_selection)
+     })();
+     if handshake.is_err() {
+         if waiting_for_selection { let _=channel.write_all(b"\"cancel\"\n"); }
+@@ -83,7 +95,7 @@
+
+ 
+ #[cfg(target_os="linux")]
+-fn canonical_exchange(root:&std::path::Path,target:Option<&str>,profile:&str,channel:&mut std::os::unix::net::UnixStream,waiting_for_selection:&mut bool)->Result<u8,String> {
++fn canonical_exchange(root:&std::path::Path,target:Option<&str>,profile:&str,demand:CheckDemand,channel:&mut std::os::unix::net::UnixStream,waiting_for_selection:&mut bool)->Result<u8,String> {
+     use std::io::{BufRead,Write};
+     use crate::{configured_check as cfg,ProjectConfiguration,ScalarCheckerScope};
+     fn send(w:&mut impl Write,v:&impl serde::Serialize)->Result<(),String>{
+@@ -102,22 +114,22 @@
+     let name=config.resolve_target(target).map_err(|_|"check: invalid target")?;
+     let project=crate::ProjectContext::from_manifest(root,&name,manifest.as_table()).map_err(|_|"check: invalid target")?;
+     let (_,_,artifact,_)=config.artifact_profile(&name,profile).map_err(|_|"check: invalid target profile")?;
+-    let scope=ScalarCheckerScope::MainFlowOnly;
+-    let prepared=cfg::prepare_target_from_manifest(root,&config,&manifest,Some(&name),profile,scope,Some(Vec::new())).map_err(|e|match e {
+-        cfg::ConfiguredCheckLoadError::Canonical(f)|cfg::ConfiguredCheckLoadError::Dormant(f)=>f.report_check(None),
+-        _=>"could not prepare selected project for Check".into(),
+-    })?;
++    let scope = if demand.main_flow_only { ScalarCheckerScope::MainFlowOnly }
++                else { ScalarCheckerScope::CurrentPackage };
++    let prepared = cfg::prepare_target_from_manifest(root, &config, &manifest, Some(&name), profile,
++        scope, demand.main_flow_only.then(Vec::new))
++        .map_err(|error| crate::format_configured_check_error(error, demand.limit))?;
+     let texts=prepared.graph.nodes.iter().map(|n|prepared.texts.get(&n.source).ok_or("missing canonical module"))
+         .collect::<Result<Vec<_>,_>>()?;
+     #[derive(serde::Serialize)]
+     struct Selection<'a> { target:&'a str,profile:&'a str,layout:wosy_project::TargetLayout,
+         categories:&'a [String],opaque_artifact:bool,exports:&'a Option<std::collections::BTreeMap<String,String>>,
+-        manifest_digest:[u8;32],graph:&'a wosy_project::SourceGraph,texts:Vec<&'a String> }
++        demand:CheckDemand,manifest_digest:[u8;32],graph:&'a wosy_project::SourceGraph,texts:Vec<&'a String> }
+     *waiting_for_selection=false;
+     send(channel,&"select")?;
+     send(channel,&Selection{target:&name,profile,layout:artifact.target_layout()?,categories:&project.comment_categories,
+         opaque_artifact:config.builders.contains_key(&artifact.builder),exports:&artifact.exports,
+-        manifest_digest:*blake3::hash(manifest.raw().as_bytes()).as_bytes(),graph:&prepared.graph,texts})?;
++        demand, manifest_digest:*blake3::hash(manifest.raw().as_bytes()).as_bytes(),graph:&prepared.graph,texts})?;
+     if read::<String>(&mut inbox)? != "selected" {
+         return Err("Check owner rejected the selected configuration".into());
+     }
+@@ -229,13 +241,17 @@
+         wire: RefCell::new((channel.try_clone().map_err(|e| e.to_string())?, inbox)),
+         first_error: RefCell::new(None),
+     });
+-    let outcome = prepared.check.and_then(|check| check.run_main_flow_with_queries(queries.clone()).0);
++    let receipts = if let Some(limit) = demand.limit {
++        cfg::run_private_prepared_owners(vec![prepared], limit, Some(queries.clone()))
++    } else {
++        let outcome = prepared.check.and_then(|check| check.run_main_flow_with_queries(queries.clone()).0);
++        vec![cfg::ConfiguredCheckReceipt { root: prepared.root, outcome, texts: prepared.texts }]
++    };
+     if !matches!(queries.exchange(Request::Done)?, Reply::Committed) {
+         return Err("Check query exchange was not completed".into());
+     }
+-    let receipt=cfg::ConfiguredCheckReceipt{root:prepared.root,outcome,texts:prepared.texts};
+     let stderr=crate::StandardStream::stderr(crate::ColorChoice::Auto);
+-    let status=crate::publish_configured_check_receipts_with_limit(&[receipt],scope,false,&mut std::io::stdout().lock(),&mut stderr.lock(),None);
++    let status=crate::publish_configured_check_receipts_with_limit(&receipts,scope,false,&mut std::io::stdout().lock(),&mut stderr.lock(),demand.limit);
+     send(channel,&if status.is_ok() {"published"} else {"publication_failed"})?;
+     status
+ }
+--- a/crates/wosy-cli/src/configured_check.rs
++++ b/crates/wosy-cli/src/configured_check.rs
+@@ -311,7 +311,7 @@
+     limit: std::num::NonZeroUsize,
+ ) -> Result<Vec<ConfiguredCheckReceipt>, ConfiguredCheckLoadError> {
+     let prepared = map_dependency_owners(root, target, profile, scope, std::convert::identity)?;
+-    Ok(run_private_prepared_owners(prepared, limit))
++    Ok(run_private_prepared_owners(prepared, limit, None))
+ }
+
+ pub(crate) fn check_target_with_private_authored_limit(
+@@ -320,11 +320,12 @@
+ ) -> Result<Vec<ConfiguredCheckReceipt>, ConfiguredCheckLoadError> {
+     let prepared = prepare_configured_target(root, target, profile, scope,
+         (scope == ScalarCheckerScope::MainFlowOnly).then(Vec::new))?;
+-    Ok(run_private_prepared_owners(vec![prepared], limit))
++    Ok(run_private_prepared_owners(vec![prepared], limit, None))
+ }
+
+-fn run_private_prepared_owners(
++pub(crate) fn run_private_prepared_owners(
+     prepared: Vec<PreparedConfiguredCheckReceipt>, limit: std::num::NonZeroUsize,
++    queries: Option<std::rc::Rc<dyn wosy_compiler::ScalarCheckQueryStore>>,
+ ) -> Vec<ConfiguredCheckReceipt> {
+     // Input failures precede selection and any staged output, even if a
+     // previous package would exhaust the shared authored quota.
+@@ -382,6 +383,8 @@
+         let Some(cap) = std::num::NonZeroUsize::new(remaining) else { continue; };
+         let (report, completion) = match match owner {
+             Owner::ProofFree(owner) => owner.run_report(cap),
++            Owner::Primary(owner) if queries.is_some() => owner
++                .run_private_authored_root_with_queries(cap, queries.as_ref().unwrap().clone()).0,
+             Owner::Primary(owner) | Owner::DependencyBoundedProof(owner) => owner.run_private_authored_root(cap),
+             Owner::DependencyProofOnly(_) => unreachable!("formal owners do not use the authored quota"),
+         } {

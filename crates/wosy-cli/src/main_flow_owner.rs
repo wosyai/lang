@@ -19,6 +19,7 @@ mod linux {
         root: PathBuf,
         target: Option<String>,
         profile: String,
+        demand: super::canonical_check_owner::CheckDemand,
         provider_blake3: String,
     }
 
@@ -50,7 +51,8 @@ mod linux {
         std::io::BufRead::read_until(&mut (&mut reader).take(32769),b'\n',&mut bytes)?;
         if bytes.len() > 32768 { return Err("oversized Check owner request".into()); }
         let request: Request = serde_json::from_slice(&bytes)?;
-        if request.version != 3 || !request.root.is_absolute()
+        if request.version != 4 || (!request.demand.main_flow_only && request.demand.limit.is_none())
+            || !request.root.is_absolute()
             || request.root.canonicalize()? != request.root {
             return Err("invalid installed Check owner request".into());
         }
@@ -64,7 +66,7 @@ mod linux {
         let mut socket=socket;
         tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(
             super::canonical_check_owner::run(&request.root,request.target.as_deref(),&request.profile,
-                *hash.as_bytes(),&mut reader,&mut socket))?;
+                request.demand,*hash.as_bytes(),&mut reader,&mut socket))?;
         Ok(ExitCode::SUCCESS)
     }
 }

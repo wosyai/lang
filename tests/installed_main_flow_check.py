@@ -564,11 +564,7 @@ startup();
             entry.write_text(program.replace("[INPUT]", "false"))
             initial = invoke(binary, warm, profile, flags)
             assert initial == (0, b"", b"", {}), (profile, flags, initial)
-            # The installed trust exchange is currently selected only by
-            # --main-flow-only --all-errors. Also keep diagnostic-quota
-            # parity in the unchanged one-error frontdoor without counting
-            # it as an evaluation that used the companion or SurrealKV.
-            assert (warm / ".wosy/incremental-daemon").is_dir() == all_errors
+            assert (warm / ".wosy/incremental-daemon").is_dir()
             for project in (cold, reference):
                 fixture(project, "true", single=True).write_text(program.replace("[INPUT]", "true"))
             entry.write_text(program.replace("[INPUT]", "true"))
@@ -579,7 +575,58 @@ startup();
     print("scoped Boolean state and first/all diagnostics matched warm and cold on both layouts")
 
 
+def bounded_query_reuse(binary, incumbent):
+    """Fresh public Check processes must stop before caching unreachable producers."""
+    program = """%%start
+i32 before = 5 + 7;
+core.require(before == 11, { .stdout = "FIRST"; .stderr = ""; .code = 11; .files = []; });
+i32 after = 1021 + 23;
+core.require(after == 10, { .stdout = "LATER"; .stderr = ""; .code = 12; .files = []; });
+%%end
+"""
+    for profile, scope in product(("dev", "wasm"), ([], ["--main-flow-only"])):
+        with tempfile.TemporaryDirectory(prefix="wosy-bounded-query-") as directory:
+            base = Path(directory)
+            project, independent = base / "main", base / "reference"
+            warm = fixture(project, "true", nested=True, single=True)
+            reference = fixture(independent, "true", nested=True, single=True)
+            trace = base / "trace.jsonl"
+
+            def invoke(text, extra=()):
+                warm.write_text(text)
+                reference.write_text(text)
+                flags = ["check", "app", "--profile", profile, *scope, *extra]
+                actual = subprocess.run([binary, *flags], cwd=project, capture_output=True, timeout=30,
+                                        env=dict(os.environ, WOSY_TEST_RECEIPT_PATH=str(trace)))
+                expected = subprocess.run([incumbent, *flags], cwd=independent, capture_output=True, timeout=30)
+                outcome = (actual.returncode, actual.stdout, actual.stderr)
+                assert outcome == (expected.returncode, expected.stdout, expected.stderr), (profile, flags, actual, expected)
+                assert trace.exists(), (profile, flags, outcome, "no provider receipt")
+                events = [json.loads(row) for row in trace.read_text().splitlines()]
+                trace.unlink()
+                assert len({row[0] for row in events}) == 1
+                return events[0][0], [row[1:] for row in events], outcome
+
+            a_pid, cold, first = invoke(program)
+            assert [row[0] for row in cold] == ["evaluated"]
+            assert first == (11, b"FIRST", b"")
+            edited_late = program.replace("1021 + 23", "1022 + 23")
+            b_pid, stayed_bounded, same = invoke(edited_late)
+            assert same == first and stayed_bounded == [["restored", *cold[0][1:]]], stayed_bounded
+            c_pid, reached, both = invoke(edited_late, ["--max-errors", "2"])
+            assert both == (11, b"FIRSTLATER", b"")
+            assert [row[0] for row in reached] == ["restored", "evaluated"], reached
+            changed = edited_late.replace("5 + 7", "5 + 6")
+            d_pid, moved, later = invoke(changed)
+            assert later == (12, b"LATER", b"")
+            assert [row[0] for row in moved] == ["evaluated", "restored"], moved
+            assert moved[1][1:] == reached[1][1:] and moved[0][1] != cold[0][1]
+            assert len({a_pid, b_pid, c_pid, d_pid}) == 4
+            print(profile, scope or "default", "proved bounded reuse and precise newly reached work", flush=True)
+
+
 def observe_queries(binary, incumbent):
+    bounded_query_reuse(binary, incumbent)
     proof_reuse(binary, incumbent)
     proof_reuse(binary, incumbent, boolean=True)
     proof_reuse(binary, incumbent, boolean=True, floating=True)
