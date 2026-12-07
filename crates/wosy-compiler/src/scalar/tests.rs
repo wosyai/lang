@@ -4618,10 +4618,7 @@ fn enforces_canonical_assignment_targets_and_writable_place_paths() {
             "%%start\nstruct Record { u8[2] bytes; }\nRecord holder = { .bytes = [1, 2]; };\nholder.bytes = [3, 4];\n%%end",
         ] {
             let result = validate_text(text);
-            assert!(result.diagnostics.iter().any(|diagnostic| {
-                diagnostic.code == "B0003"
-                    && diagnostic.message == "assignment place requires a scalar leaf type"
-            }));
+            assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
         }
 }
 
@@ -4688,13 +4685,11 @@ fn enforces_assignment_target_and_writable_path_rules_in_projects() {
     let aggregate = validate_project_text(
         "%%start\nu8[2] values = [1, 2];\n*!(u8[2]) writer = &!values;\n*writer = [3, 4];\n%%end",
     );
-    assert!(aggregate.diagnostics.iter().any(|diagnostic| {
-        diagnostic.message == "assignment place requires a scalar leaf type"
-    }));
+    assert!(aggregate.diagnostics.is_empty(), "{:?}", aggregate.diagnostics);
 }
 
 #[test]
-fn permits_only_copy_aggregates_in_direct_fixed_array_assignments() {
+fn permits_replacing_fixed_array_elements_but_not_writing_constant_storage() {
     let source_text = "%%start\nstruct copy Entry { u8 value; }\nEntry[2] entries = [{ .value = 1; }, { .value = 2; }];\nu8[2][2] rows = [[1, 2], [3, 4]];\nu8[2] fresh = [8, 9];\nu8(u64) update = fn(index) {\nentries[index] = { .value = 7; };\nrows[index] = fresh;\nentries[index].value + rows[index][0]\n};\n%%end";
     let check_project = |text: &str| {
         let main = module_source("src/main.w");
@@ -4706,16 +4701,13 @@ fn permits_only_copy_aggregates_in_direct_fixed_array_assignments() {
     assert!(validate_text(source_text).diagnostics.is_empty());
     let project = check_project(source_text);
     assert!(project.is_empty(), "{project:?}");
-    for blocked in [
-        source_text.replace("struct copy Entry", "struct Entry"),
-        source_text.replace("rows", "ROWS"),
-    ] {
-        for diagnostics in [validate_text(&blocked).diagnostics, check_project(&blocked)] {
-            assert!(diagnostics.iter().any(|diagnostic| {
-                diagnostic.code == "B0003"
-                    && diagnostic.message == "assignment place requires a scalar leaf type"
-            }), "{diagnostics:?}");
-        }
+    let move_only = source_text.replace("struct copy Entry", "struct Entry");
+    let constant = source_text.replace("rows", "ROWS");
+    for diagnostics in [validate_text(&move_only).diagnostics, check_project(&move_only)] {
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+    for diagnostics in [validate_text(&constant).diagnostics, check_project(&constant)] {
+        assert!(diagnostics.iter().any(|diagnostic| diagnostic.code == "B0007"), "{diagnostics:?}");
     }
 }
 

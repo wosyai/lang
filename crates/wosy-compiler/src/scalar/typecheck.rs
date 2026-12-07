@@ -5708,19 +5708,14 @@ fn writable_place_type(
         return ScalarType::Error;
     }
     let ty = projected_path_type(ProjectedAccess::Write, place, scope, program, diagnostics, overloads, inference);
-    if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. })
-        && !(is_writable_array_element(place)
-            && copy_policy(&ty, program.structs, program.enums, &BTreeSet::new())
-                == Ok(CopyPolicy::Copy))
+    if capture_result && is_writable_array_element(place)
+        && copy_policy(&ty, program.structs, program.enums, &BTreeSet::new())
+                == Ok(CopyPolicy::Move)
     {
         diagnostics.push(diagnostic(
             program,
             "B0003",
-            if capture_result && is_writable_array_element(place) {
-                "array elements cannot be moved individually"
-            } else {
-                "assignment place requires a scalar leaf type"
-            },
+            "array elements cannot be moved individually",
             target_span,
         ));
         return ScalarType::Error;
@@ -5765,9 +5760,8 @@ fn writable_place_type_in_module(
         overloads,
         inference,
     );
-    if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. })
-        && !(is_writable_array_element(place)
-            && copy_policy_with(
+    if capture_result && is_writable_array_element(place)
+        && copy_policy_with(
                 &ty,
                 &BTreeSet::new(),
                 &mut |id| modules.iter().find(|candidate| candidate.source == &id.source)
@@ -5776,16 +5770,12 @@ fn writable_place_type_in_module(
                 &mut |id| modules.iter().find(|candidate| candidate.source == &id.source)
                     .and_then(|owner| owner.enums.iter().find(|enumeration| enumeration.id == *id))
                     .map(|enumeration| enumeration.copy_policy),
-            ) == Ok(CopyPolicy::Copy))
+            ) == Ok(CopyPolicy::Move)
     {
         diagnostics.push(module_diagnostic(
             module,
             "B0003",
-            if capture_result && is_writable_array_element(place) {
-                "array elements cannot be moved individually"
-            } else {
-                "assignment place requires a scalar leaf type"
-            },
+            "array elements cannot be moved individually",
             target_span,
         ));
         return ScalarType::Error;
