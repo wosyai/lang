@@ -2478,7 +2478,7 @@ fn emit_function<'ctx, 'module>(
     let result = match single_output {
         Some((expression, _))
             if !aggregate_plan.is_some_and(|plan| plan.input.is_some() || plan.ordinary_result || !plan.ordinary_calls.is_empty()) && !value.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) && canonical_tail_if(&function.body, BlockEmission::Return(outputs), false).is_none()
-              && (outputs.outputs.len() == 1 || function.body.tail_match().is_none()) =>
+              && (outputs.outputs.len() == 1 || (function.body.tail_match().is_none() && function.body.tail_assignment().is_none())) =>
         {
             if outputs.outputs.len() == 1 {
                 emit_typed_expression(context, &mut state, expression, &outputs.outputs[0].ty)?
@@ -2806,7 +2806,7 @@ fn emit_project_function<'ctx, 'module>(
     let result = match single_output {
         Some((expression, _))
             if !aggregate_plan.is_some_and(|plan| plan.input.is_some() || plan.ordinary_result || !plan.ordinary_calls.is_empty()) && !value.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) && canonical_tail_if(&function.body, BlockEmission::Return(outputs), false).is_none()
-              && (outputs.outputs.len() == 1 || function.body.tail_match().is_none()) =>
+              && (outputs.outputs.len() == 1 || (function.body.tail_match().is_none() && function.body.tail_assignment().is_none())) =>
         {
             if outputs.outputs.len() == 1 {
                 emit_project_typed_expression(
@@ -3408,6 +3408,13 @@ fn emit_final_outputs<'ctx, 'module>(
     block: &ScalarBlock,
     emission: BlockEmission<'_>,
 ) -> Result<EmitValue<'ctx>, String> {
+    if let (Some(expression), Some(outputs)) = (block.tail_assignment(), emission.ordered_outputs()) {
+        let previous = emit_expression(context, state, expression)?;
+        let arity = outputs.outputs.len();
+        let values = (0..arity).map(|position| extract_output(state, &previous, position))
+            .collect::<Result<Vec<_>, _>>()?;
+        return build_aggregate(context, state, outputs, values);
+    }
     if let (Some(expression), Some(outputs)) = (block.tail_match(), emission.ordered_outputs()) {
         return expression::emit_ordered_match(context, state, expression, outputs, expression::ExpressionPath::Single);
     }
@@ -3531,6 +3538,13 @@ fn emit_project_final_outputs<'ctx, 'module>(
     modules: &[&ScalarModule],
     emission: BlockEmission<'_>,
 ) -> Result<EmitValue<'ctx>, String> {
+    if let (Some(expression), Some(outputs)) = (block.tail_assignment(), emission.ordered_outputs()) {
+        let previous = emit_project_expression(context, state, expression, module, modules)?;
+        let arity = outputs.outputs.len();
+        let values = (0..arity).map(|position| extract_output(state, &previous, position))
+            .collect::<Result<Vec<_>, _>>()?;
+        return build_aggregate(context, state, outputs, values);
+    }
     if let (Some(expression), Some(outputs)) = (block.tail_match(), emission.ordered_outputs()) {
         return expression::emit_ordered_match(context, state, expression, outputs, expression::ExpressionPath::Project { module, modules });
     }

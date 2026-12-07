@@ -1134,6 +1134,10 @@ fn conditional_arm_types(
             ),
         };
     }
+    if let Some(expression) = block.tail_assignment() {
+        return tail_assignment_types(expression, expected, &scope.types, &scope.names, &scope.folded_names,
+            typing, diagnostics, unsafe_context, overloads, inference);
+    }
     if let Some(expression) = block.tail_match() {
         return tail_match_types(expression, expected, &scope.types, &scope.names, &scope.folded_names,
             typing, diagnostics, unsafe_context, overloads, inference);
@@ -3538,6 +3542,40 @@ fn check_match_arms<'a>(
     check_match_arm_sequences(scrutinee, enums, arms, span, scope, names, diagnostics, diagnostic,
         |block, types, names, diagnostics| vec![evaluate(block, types, names, diagnostics)])
         .into_iter().next().unwrap_or(ScalarType::Error)
+}
+
+pub(super) fn tail_assignment_types(
+    expression: &ScalarExpression,
+    expected: &[ScalarOutput],
+    scope: &BTreeMap<String, ScalarType>,
+    visible_names: &BTreeSet<String>,
+    folded_names: &BTreeMap<String, (String, ByteSpan)>,
+    typing: TailConditionalTyping<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+    unsafe_context: bool,
+    overloads: &ScalarTypingView<'_>,
+    inference: &mut ScalarInferenceBuilder<'_>,
+) -> Vec<ScalarType> {
+    let start = diagnostics.len();
+    typing.expression_type(expression, None, scope, visible_names, folded_names,
+        diagnostics, unsafe_context, overloads, inference);
+    let span = expression_span(expression);
+    let actual = inference.assignment_result(expression).expect("typed assignment outputs").clone();
+    if actual.outputs.len() < expected.len() {
+        diagnostics.push(typing.diagnostic("B0004", "assignment has fewer previous values than return positions", span));
+    }
+    for (expected, actual) in expected.iter().zip(&actual.outputs) {
+        match typing {
+            TailConditionalTyping::Program(program) => expect_type(program, &expected.ty, &actual.ty, span, diagnostics),
+            TailConditionalTyping::Module { module, .. } => expect_module_type(module, &expected.ty, &actual.ty, span, diagnostics),
+        }
+    }
+    let mut types = actual.outputs.into_iter().take(expected.len()).map(|output| output.ty).collect::<Vec<_>>();
+    types.resize(expected.len(), ScalarType::Error);
+    if diagnostics.len() == start {
+        inference.record_tail_conditional_outputs(expression, &types);
+    }
+    types
 }
 
 pub(super) fn tail_match_types(
@@ -7472,6 +7510,10 @@ pub(super) fn validate(
                                 overloads,
                                 inference,
                             );
+                        } else if let Some(expression) = function.body.tail_assignment() {
+                            tail_assignment_types(expression, &outputs.outputs, &scope.types,
+                                &scope.names, &scope.folded_names, typing, &mut diagnostics,
+                                function.body.unsafe_context, overloads, inference);
                         } else if let Some(expression) = function.body.tail_match() {
                             let actual = tail_match_types(expression, &outputs.outputs, &scope.types,
                                 &scope.names, &scope.folded_names, typing, &mut diagnostics,

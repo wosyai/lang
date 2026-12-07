@@ -10457,3 +10457,27 @@ u64() inspect = fn {
         }
     }
 }
+
+#[test]
+fn returns_the_previous_values_from_a_function_in_destination_order() {
+    let text = "%%start
+(u64,u64)() previous_pair = fn {
+    u64 left = 3;
+    u64 right = 8;
+    (left, right = right, left)
+};
+u64() inspect = fn {
+    u64 first, u64 second = previous_pair();
+    10 * first + second
+};
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{layout:?}: {:?}", build.diagnostics());
+        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = emitted.expect("return the ordered tuple from one assignment").to_text();
+            assert!(llvm.contains("ret { i64, i64 }"));
+        }
+    }
+}

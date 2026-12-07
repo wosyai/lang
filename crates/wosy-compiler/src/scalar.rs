@@ -2001,6 +2001,12 @@ impl ScalarBlock {
         matches!(expression, ScalarExpression::Match { .. }).then_some(expression)
     }
 
+    pub(crate) fn tail_assignment(&self) -> Option<&ScalarExpression> {
+        if self.final_output_values.len() != 1 { return None; }
+        let (expression, _) = self.final_expressions().next()?;
+        matches!(expression, ScalarExpression::Assignment(_)).then_some(expression)
+    }
+
     fn tail_conditional(&self) -> Option<ScalarTailConditional<'_>> {
         if self.final_output_values.len() != 1 {
             return None;
@@ -3045,6 +3051,10 @@ fn typecheck_scalar_project_with_occurrences(
                                     &overloads,
                                     &mut inference,
                                 );
+                            } else if let Some(expression) = function.body.tail_assignment() {
+                                typecheck::tail_assignment_types(expression, &outputs.outputs, &scope,
+                                    &visible_names, &folded_names, typing, &mut diagnostics,
+                                    function.body.unsafe_context, &overloads, &mut inference);
                             } else if let Some(expression) = function.body.tail_match() {
                                 let actual = typecheck::tail_match_types(expression, &outputs.outputs, &scope,
                                     &visible_names, &folded_names, typing, &mut diagnostics,

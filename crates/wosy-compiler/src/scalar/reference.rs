@@ -1016,6 +1016,12 @@ impl<'a> ReferenceFlowBuilder<'a> {
         primary: &FinalOutputSlot,
         row: &ConditionalOutputProjection,
     ) -> Result<ReferenceBlockResult, ReferenceAnalysisError> {
+        if let ScalarExpression::Assignment(assignment) = expression {
+            let scalar = self.ordinary_previous_assignment(assignment, scope, primary.expression)?;
+            let mut output_points = self.assignment_previous_outputs[&primary.expression].clone();
+            output_points.truncate(row.types.len());
+            return Ok(ReferenceBlockResult { scalar: Some(scalar), output_points });
+        }
         if let ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } = expression {
             return self.match_result(scrutinee, arms, scrutinee_type.as_deref(), primary.span, scope,
                 OccurrenceParent::Expression(primary.expression), Some(&row.types));
