@@ -148,6 +148,16 @@ clang/LLD/Wasmtime on PATH and use the shared slot for compilation only.
 This proves the in-process owner and named Build/Run publication path;
 it does not prove the installed filesystem socket route.
 
+The named consumer verifies each roster member against its own selected
+artifact, profile, builder name, backend, output, and exports before invoking
+a builder. Runner settings do not participate in this code-generation
+comparison. For a directly observable project-relative builder, the selected
+generation binds the entry's bytes into its builder identity. An observed
+entry change prevents replacement of the old roster during Build and makes
+the corresponding old generation stale on Run. A bare PATH command, external
+wrapper, interpreter, descendant tool, or transitive read is not authenticated
+by this entry observation; it grants no permission to skip a builder.
+
 With the trusted OpenSSL 3 verifier feature, the `wosy_cli` library test
 filter `artifact_reuse` covers exact artifact keys, signer authority from
 the verified locked Git manifest, cold CAS admission, and warm
