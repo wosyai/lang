@@ -115,8 +115,9 @@ client. Nothing in the standard installation starts a new daemon yet.
 `rooted_build_recipe.json` restores the same selection and source for both
 installed images, including rooted Build inputs, sparse/complete
 publication exchanges, and an IPC-independent shared-graph test.
-The candidate does **not** switch ordinary Build or Run to a different
-production path. The package's standalone filesystem-socket preflight
+Only an explicitly selected test-instrumented installation uses the
+shared Build graph. The candidate does **not** change the production
+default or claim reuse of an external builder output. The package's standalone filesystem-socket preflight
 remains a separate gate; an inherited socket-pair test does not replace it.
 
 After composing this recipe, compile the existing `wosy` test harness
