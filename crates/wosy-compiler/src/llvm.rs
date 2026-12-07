@@ -1950,6 +1950,12 @@ fn emit_binding_value<'ctx, 'module>(
             return emit_assignment(context, state, assignment, binding.receivers.len());
         }
     }
+    if binding.output_origin == ScalarBindingOutputOrigin::SingleExpression
+        && binding.receivers.len() > 1 && matches!(binding.value, ScalarExpression::Match { .. })
+    {
+        return expression::emit_ordered_match(context, state, &binding.value,
+            &binding.output_sequence, expression::ExpressionPath::Single);
+    }
     if binding.output_sequence.outputs.len() == 1 {
         return emit_typed_expression(context, state, &binding.value, &binding.declared_type);
     }
@@ -2390,6 +2396,12 @@ fn emit_project_binding_value<'ctx, 'module>(
         if binding.output_origin == ScalarBindingOutputOrigin::SingleExpression {
             return emit_project_assignment(context, state, assignment, module, modules, binding.receivers.len());
         }
+    }
+    if binding.output_origin == ScalarBindingOutputOrigin::SingleExpression
+        && binding.receivers.len() > 1 && matches!(binding.value, ScalarExpression::Match { .. })
+    {
+        return expression::emit_ordered_match(context, state, &binding.value,
+            &binding.output_sequence, expression::ExpressionPath::Project { module, modules });
     }
     if binding.output_sequence.outputs.len() == 1 {
         return emit_project_typed_expression(

@@ -520,7 +520,7 @@ pub enum CfgPointKind {
     },
     MatchDispatch { scrutinee: CfgPointId, borrowed: bool },
     MatchOutput(Vec<CfgPointId>),
-    AssignmentOutputForward { captured: CfgPointId },
+    ProjectedOutputForward { captured: CfgPointId },
     BorrowEnumPayload {
         scrutinee: CfgPointId,
         enumeration: ScalarEnumId,

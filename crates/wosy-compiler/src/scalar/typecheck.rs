@@ -1265,7 +1265,14 @@ pub(super) fn block_item_type_in_module(
                 }
                 return ScalarType::Unit;
             }
-            let actual = expression_type_in_module_expected(
+            let actual = if binding.output_origin == ScalarBindingOutputOrigin::SingleExpression
+                && binding.receivers.len() > 1 && matches!(binding.value, ScalarExpression::Match { .. })
+            {
+                tail_match_types(&binding.value, &binding.output_sequence.outputs, scope,
+                    visible_names, folded_names, TailConditionalTyping::Module { module, modules }, diagnostics,
+                    unsafe_context, overloads, inference).remove(0)
+            } else {
+                expression_type_in_module_expected(
                 &binding.value,
                 Some(&binding.declared_type),
                 scope,
@@ -1277,7 +1284,8 @@ pub(super) fn block_item_type_in_module(
                 unsafe_context,
                 overloads,
                 inference,
-            );
+            )
+            };
             validate_output_receivers_in_module(
                 &binding.value,
                 &binding.receivers,
@@ -8078,7 +8086,14 @@ fn block_item_type(
                 }
                 return ScalarType::Unit;
             }
-            let actual = expression_type_expected(
+            let actual = if binding.output_origin == ScalarBindingOutputOrigin::SingleExpression
+                && binding.receivers.len() > 1 && matches!(binding.value, ScalarExpression::Match { .. })
+            {
+                tail_match_types(&binding.value, &binding.output_sequence.outputs, scope,
+                    visible_names, folded_names, TailConditionalTyping::Program(program), diagnostics,
+                    unsafe_context, overloads, inference).remove(0)
+            } else {
+                expression_type_expected(
                 &binding.value,
                 &binding.declared_type,
                 scope,
@@ -8089,7 +8104,8 @@ fn block_item_type(
                 unsafe_context,
                 overloads,
                 inference,
-            );
+            )
+            };
             validate_output_receivers(
                 &binding.value,
                 &binding.receivers,

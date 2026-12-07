@@ -294,7 +294,7 @@ pub(super) struct ReferenceFlowBuilder<'a> {
     pub(super) enums: &'a [ScalarEnum],
     pub(super) generic_parameters: BTreeSet<String>,
     pub(super) dereference_points: HashMap<OccurrenceOrdinal, CfgPointId>,
-    assignment_previous_outputs: HashMap<OccurrenceOrdinal, Vec<CfgPointId>>,
+    projected_expression_outputs: HashMap<OccurrenceOrdinal, Vec<CfgPointId>>,
     checked_literal_fields: HashMap<OccurrenceOrdinal, Vec<(ScalarStructFieldId, CfgPointId)>>,
     origin_index: ReferenceOriginIndex,
     pub(super) cfg: ScalarReferenceCfg,
@@ -394,7 +394,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 .map(|parameter| parameter.name.clone())
                 .collect(),
             dereference_points: HashMap::new(),
-            assignment_previous_outputs: HashMap::new(),
+            projected_expression_outputs: HashMap::new(),
             checked_literal_fields: HashMap::new(),
             origin_index: ReferenceOriginIndex::default(),
             cfg: ScalarReferenceCfg {
@@ -1020,7 +1020,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
     ) -> Result<ReferenceBlockResult, ReferenceAnalysisError> {
         if let ScalarExpression::Assignment(assignment) = expression {
             let scalar = self.ordinary_previous_assignment(assignment, scope, primary.expression, row.types.len())?;
-            let mut output_points = self.assignment_previous_outputs[&primary.expression].clone();
+            let mut output_points = self.projected_expression_outputs[&primary.expression].clone();
             output_points.truncate(row.types.len());
             return Ok(ReferenceBlockResult { scalar: Some(scalar), output_points });
         }
@@ -1352,7 +1352,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             };
             let point = self.cursor.expect("evaluated assignment RHS");
             self.move_value(rhs, scope, ordinal)?;
-            if let Some(outputs) = self.assignment_previous_outputs.get(&ordinal) {
+            if let Some(outputs) = self.projected_expression_outputs.get(&ordinal) {
                 replacements.extend(outputs.iter().map(|&point| (point, ReferenceValue::Uncomputed)));
             } else {
                 replacements.push((point, value));
@@ -1429,7 +1429,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             }, target.target_span, scope, (!checked).then(BTreeSet::new)));
         }
         let first_previous = captured.first().copied();
-        self.assignment_previous_outputs.insert(ordinal, captured);
+        self.projected_expression_outputs.insert(ordinal, captured);
         let capture = (assignment.targets.len() > 1).then(|| self.point(
             CfgPointKind::CaptureAssignmentPrevious { writes: Vec::new() },
             assignment.span, scope, BTreeSet::new(),
@@ -1476,7 +1476,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             }
         }
         if previous_count > 0 && checked_outputs.first() == Some(&true) {
-            self.uncomputed_point(CfgPointKind::AssignmentOutputForward { captured: first_previous.expect("first previous value") },
+            self.uncomputed_point(CfgPointKind::ProjectedOutputForward { captured: first_previous.expect("first previous value") },
                 assignment.span, scope);
             Ok(ReferenceValue::Uncomputed)
         } else {
@@ -3254,11 +3254,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     self.expression(&binding.output_values[*source].value, scope, *expression)?;
                 }
                 BindingOutput::ProjectPrimary { output } => {
-                    if let Some(previous) = self.assignment_previous_outputs.get(&primary)
+                    if let Some(previous) = self.projected_expression_outputs.get(&primary)
                         .and_then(|outputs| outputs.get(*output)).copied()
                     {
                         if matches!(receiver.ty, ScalarType::CheckedReference { .. }) {
-                            self.uncomputed_point(CfgPointKind::AssignmentOutputForward { captured: previous }, receiver.span, scope);
+                            self.uncomputed_point(CfgPointKind::ProjectedOutputForward { captured: previous }, receiver.span, scope);
                         }
                     } else if let Some(producer) = call_producer {
                         self.project_call_output(producer, *output);
@@ -3266,7 +3266,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 }
             }
             let initializer = match &secondary[receiver.position - 1] {
-                BindingOutput::ProjectPrimary { output } => self.assignment_previous_outputs
+                BindingOutput::ProjectPrimary { output } => self.projected_expression_outputs
                     .get(&primary).and_then(|outputs| outputs.get(*output)).copied(),
                 BindingOutput::Evaluate { .. } => None,
             }.or_else(|| self.cursor.filter(|_| self.cursor != before));
@@ -3583,6 +3583,17 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         ScalarExpression::Assignment(assignment)) = (&binding.output_origin, primary)
                     {
                         self.ordinary_previous_assignment(assignment, scope, primary_ordinal, binding.receivers.len())?
+                    } else if let ScalarExpression::Match { scrutinee, arms, scrutinee_type, span } = primary
+                        && let Some(row) = self.call_sites.structure.conditional_output_projections.get(&primary_ordinal)
+                    {
+                        let result = self.match_result(scrutinee, arms, scrutinee_type.as_deref(),
+                            *span, scope, OccurrenceParent::Expression(primary_ordinal), Some(&row.types))?;
+                        self.projected_expression_outputs.insert(primary_ordinal, result.output_points);
+                        if matches!(row.types.first(), Some(ScalarType::CheckedReference { .. })) {
+                            let captured = self.projected_expression_outputs[&primary_ordinal][0];
+                            self.uncomputed_point(CfgPointKind::ProjectedOutputForward { captured }, *span, scope);
+                        }
+                        result.scalar.unwrap_or(ReferenceValue::Other)
                     } else {
                         self.expression(primary, scope, primary_ordinal)?
                     };
@@ -3594,7 +3605,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     } else {
                         None
                     };
-                    let initializer = self.assignment_previous_outputs.get(&primary_ordinal)
+                    let initializer = self.projected_expression_outputs.get(&primary_ordinal)
                         .and_then(|outputs| outputs.first()).copied()
                         .or_else(|| self.cursor.filter(|_| self.cursor != before));
                     if prepared_raw_null
@@ -3796,7 +3807,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         } else {
                             self.expression(value, scope, evaluation.expression)?
                         };
-                        let rhs_point = self.assignment_previous_outputs.get(&evaluation.expression)
+                        let rhs_point = self.projected_expression_outputs.get(&evaluation.expression)
                             .and_then(|outputs| outputs.first()).copied()
                             .unwrap_or_else(|| self.cursor.expect("evaluated assignment output"));
                         self.move_value(value, scope, evaluation.expression)?;
@@ -3806,7 +3817,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             values.push((result, rhs_point));
                         }
                         for projection in group.projected_outputs().filter(|projection| projection.producer == *evaluation) {
-                            let projected = match self.assignment_previous_outputs.get(&evaluation.expression) {
+                            let projected = match self.projected_expression_outputs.get(&evaluation.expression) {
                                 Some(outputs) => outputs[projection.output],
                                 None => self.project_call_output(rhs_point, projection.output),
                             };
@@ -4925,7 +4936,7 @@ fn transfer_reference_facts(
             CfgPointKind::BorrowEnumPayload { scrutinee, .. } |
             CfgPointKind::MatchDispatch { scrutinee, .. } => std::slice::from_ref(scrutinee),
             CfgPointKind::MatchOutput(points) => points,
-            CfgPointKind::AssignmentOutputForward { captured } => std::slice::from_ref(captured),
+            CfgPointKind::ProjectedOutputForward { captured } => std::slice::from_ref(captured),
             CfgPointKind::ReturnOutput { value_point, .. } => std::slice::from_ref(value_point),
             CfgPointKind::ConditionalOutput {
                 then_point,
@@ -5896,7 +5907,7 @@ fn transfer_reference_facts(
                 CfgPointKind::Join if point.possible_origins.is_none() => state.value.clone(),
                 CfgPointKind::MatchOutput(outputs) => outputs.iter()
                     .find_map(|point| state.point_values.get(*point)).cloned(),
-                CfgPointKind::AssignmentOutputForward { captured } =>
+                CfgPointKind::ProjectedOutputForward { captured } =>
                     state.point_values.get(*captured).cloned(),
                 CfgPointKind::ConditionalOutput {
                     then_point,
@@ -6003,7 +6014,7 @@ fn transfer_reference_facts(
                 | CfgPointKind::BorrowEnumPayload { .. }
                 | CfgPointKind::MatchOutput(..)
                 | CfgPointKind::ConditionalOutput { .. }
-                | CfgPointKind::AssignmentOutputForward { .. }
+                | CfgPointKind::ProjectedOutputForward { .. }
                 | CfgPointKind::Bind { .. }
                 | CfgPointKind::Assign { .. } => state.value = checked_value,
                 CfgPointKind::AssignThrough { .. } => state.value = checked_value,
@@ -8302,6 +8313,12 @@ impl StructuralWalker<'_, '_> {
                 }
             };
             secondary.push(output);
+        }
+        if matches!(&binding.value, ScalarExpression::Match { .. })
+            && let Some(types) = self.occurrence_typing.take_tail_conditional_outputs(&binding.value)
+        {
+            assert!(self.structure.conditional_output_projections
+                .insert(primary, ConditionalOutputProjection { types }).is_none());
         }
         Ok(BindingOutputs { primary, secondary })
     }
