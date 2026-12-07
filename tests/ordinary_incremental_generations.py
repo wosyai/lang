@@ -311,9 +311,9 @@ def verify_lifecycle(path):
     (path / "mutate-staged-runtime").unlink()
     command(path, "run")
 
-    # Another cooperating OS process holds source-store custody. Both the
-    # unchanged default command and incremental miss still run the ordinary
-    # builder; the latter must not consume or produce a compiler receipt.
+    # Another cooperating OS process holds source-store custody. An
+    # explicitly independent ordinary command can still run, but selected
+    # incremental Build may not silently invoke the ordinary builder.
     directory = os.open(path / ".wosy", os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -328,10 +328,13 @@ def verify_lifecycle(path):
         default, _ = command(path, "build", opted=False)
         command(path, "run", opted=False)
         assert "local Unix socket" not in default and "reused compiler LLVM" not in default
-        fallback, _ = command(path, "build")
-        assert "local Unix socket" not in fallback and "reused compiler LLVM" not in fallback
-        assert not has_receipt(current(path))
-        assert generation(path) == a
+        before_busy = pointer(path).read_bytes()
+        calls = len((path / "builder-ms").read_text().splitlines())
+        refused, _ = command(path, "build", status=1)
+        assert "incremental source store is busy" in refused, refused
+        assert len((path / "builder-ms").read_text().splitlines()) == calls
+        assert pointer(path).read_bytes() == before_busy
+        assert has_receipt(current(path)) and generation(path) == a
         command(path, "run")
     finally:
         try:
@@ -341,7 +344,7 @@ def verify_lifecycle(path):
             holder.kill()
             holder.communicate()
             raise
-    expect_cold(path)
+    expect_warm(path)
     assert generation(path) == a
 
     # The source cut spans a package boundary rather than simply changing
@@ -396,7 +399,7 @@ def verify_lifecycle(path):
     assert current(path)["identity"]["configuration_identity"] == prior_identity
     command(path, "run")
     print(json.dumps({"package_lifecycle": "pass", "generations": [a[1], b[1], c[1], d[1], e[1]],
-        "pinned_runner": "pass", "partial_output_rollback": "pass", "busy_custody_fallback": "pass",
+        "pinned_runner": "pass", "partial_output_rollback": "pass", "busy_custody_no_builder_launch": "pass",
         "recovery_fresh_child": "pass", "incomplete_generation_recovery": "pass", "builder_invocations_completed": len((path / "builder-ms").read_text().splitlines())}))
 
 def measure(root, count):
