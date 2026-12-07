@@ -74,8 +74,11 @@ impl ProductReceipt {
         }
         Some(Self { pieces, entry })
     }
+    pub(in super::super) fn has_constraints(&self) -> bool {
+        self.pieces.iter().any(|piece| !piece.cuts.is_empty())
+    }
     pub(in super::super) fn covers(&self, inputs: &[Rc<IntegerSet>], work: &mut usize) -> Option<bool> {
-        if self.pieces.iter().any(|p| !p.cuts.is_empty()) {
+        if self.has_constraints() {
             return covers_cut_product(inputs, &self.pieces, work);
         }
         charge_call_work(work, inputs.len().saturating_mul(self.pieces.len()))?;
@@ -149,7 +152,9 @@ impl ProductReceipt {
     }
     pub(super) fn attach(&self,path:&IntegerInputs,args:&[ImportedScalarArgument<'_>],types:&[&ScalarType],
         ty:&ScalarType,affine:&mut Option<usize>,meter:&mut usize) -> Option<IntegerInputs> {
-        if args.len()!=types.len() {return None;}
+        // IntegerInputs cannot encode cross-coordinate cuts. Only the
+        // product continuation may consume these relational receipts.
+        if args.len()!=types.len() || self.has_constraints() {return None;}
         let mut out=Vec::new();
         let mut used=affine.is_some();
         let work=affine.as_mut().unwrap_or(meter);
