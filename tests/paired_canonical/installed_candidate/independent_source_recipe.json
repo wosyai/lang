@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "169efd84b5303675fc7a47ad229195b4ffaf18b9",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "58fde56a1ccc941614e0f3ab2e0f9d8b475b843da287e92b055c3acda5d365ba",
+  "patch_sha256": "d7ddce632f7f35fd99ecdc21d8d0fcccf5831c07d9c5bc87f6a162ef79ea9188",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -962,7 +962,7 @@
       "path": "crates/wosy-compiler/src/scalar/checker_project.rs",
       "base": "dev3",
       "base_sha256": "f78d44cdd69382cb558e4ef066d4a10d09185ee332fb739266ae08b333101844",
-      "sha256": "227f8b3e690de821122281a2adefa88c7baaf99cb8222fe46dcebb9fc15e7b63"
+      "sha256": "ddf2813523ee3b784a3a869481c2273845b11621c383299359f574e689f0f4b2"
     },
     {
       "path": "crates/wosy-compiler/src/scalar/comptime/direct/exported.rs",

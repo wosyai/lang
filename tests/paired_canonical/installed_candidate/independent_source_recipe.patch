@@ -4355,7 +4355,7 @@ index 9a3e858..abcb92f 100644
      fn qualified_entry_dependent_summary_preserves_the_admitted_input_axis() {
          let app = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "main".into());
 diff --git a/crates/wosy-compiler/src/scalar/checker_project.rs b/crates/wosy-compiler/src/scalar/checker_project.rs
-index 981695e..686db35 100644
+index 981695e..91018c7 100644
 --- a/crates/wosy-compiler/src/scalar/checker_project.rs
 +++ b/crates/wosy-compiler/src/scalar/checker_project.rs
 @@ -1,7 +1,7 @@
@@ -4367,7 +4367,22 @@ index 981695e..686db35 100644
  use std::{borrow::Cow, cell::RefCell, rc::Rc, collections::{HashMap, HashSet}};
 
  use num_bigint::BigInt;
-@@ -2305,8 +2305,33 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
+@@ -623,8 +623,13 @@ fn run_prepared_ordered_check_profiles<E: OrderedRunEvidence, const PASSIVE_MIXE
+     // Only MainFlow ends after this walk and goes directly to proof/report
+     // finalization. CurrentPackage still consumes projected module storage
+     // and completed arrays while checking independent symbolic roots.
++    // Per-expression queries have closed, typed input identities; unlike the
++    // legacy whole-startup checkpoint, they do not replace the startup walk
++    // or its projected module storage in CurrentPackage.
++    if let Some(queries) = checkpoint.as_ref().and_then(|exchange| exchange.queries.clone()) {
++        effects.incremental_queries = Some(queries);
++    }
+     let mut checkpoint = checkpoint.filter(|_| scope == ScalarCheckerScope::MainFlowOnly);
+-    effects.incremental_queries = checkpoint.as_ref().and_then(|exchange| exchange.queries.clone());
+     let restored = checkpoint.as_deref_mut().filter(|exchange| exchange.queries.is_none()).and_then(|exchange|
+         exchange.restore(project, root, startup_count, &ordinals, &mut evidence));
+     let (initialization, mut evidence) = if let Some((initialization, output_work, passive_work, contextual_work)) = restored {
+@@ -2305,8 +2310,33 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                          Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:Some(&binding_live)}))?;
                      let Some(value) = value else { return Ok(StartupLane::Empty); };
                      (Some(value),called)
@@ -4403,7 +4418,7 @@ index 981695e..686db35 100644
              } else { (None,false) };
              #[cfg(feature = "internal-checker")]
              let passive_callable=passive_receiver.filter(|receiver|matches!(receiver.ty,ScalarType::Callable {..}))
-@@ -5392,7 +5417,7 @@ impl<'a> PassiveLiteralPreparation<'a, '_> {
+@@ -5392,7 +5422,7 @@ impl<'a> PassiveLiteralPreparation<'a, '_> {
                          let declaration = declared.fields.get(field_id.index)?;
                          let already_seen = seen.get_mut(field_id.index)?;
                          if declaration.id != *field_id || field_id.structure != *id
@@ -4412,7 +4427,7 @@ index 981695e..686db35 100644
                          { return None; }
                          positions.push(field_id.index);
                          inputs.push(Task::Read(node, &declaration.ty, &field.value, child_depth));
-@@ -5663,7 +5688,19 @@ fn walk_initializer_logic<S:Copy>(
+@@ -5663,7 +5693,19 @@ fn walk_initializer_logic<S:Copy>(
      reads:Option<QualifiedStartupReads<'_,'_>>,
      locals:Option<&StartupLexicalValues>,
      root:S,child:impl Fn(S,super::reference::OccurrenceEdge)->Result<S,ProjectCheck>,
@@ -4432,7 +4447,7 @@ index 981695e..686db35 100644
  ) -> Result<Option<bool>,ProjectCheck> {
      use super::checker_directive::{HypotheticalArgument as Argument,InitializerLogic as Logic};
      use super::reference::OccurrenceEdge as Edge;
-@@ -5685,7 +5722,7 @@ fn walk_initializer_logic<S:Copy>(
+@@ -5685,7 +5727,7 @@ fn walk_initializer_logic<S:Copy>(
                      value=result;
                  }
                  Logic::HypotheticalCall {..} => work.push(Work::Arguments {call:index,at,next:0,base:values.len(),collect:false}),
@@ -4441,7 +4456,7 @@ index 981695e..686db35 100644
                  Logic::And(left,right) | Logic::Or(left,right) => work.extend([
                      Work::Then(matches!(nodes[index],Logic::And(..)),*right,at),
                      Work::Visit(*left,child(at,Edge::BinaryLeft)?),
-@@ -9930,7 +9967,7 @@ fn render_authored_output(
+@@ -9930,7 +9972,7 @@ fn render_authored_output(
              let file = selected.next()?;
              let bytes: &Box<[u8]> = match (&file.selection, &file.ty) {
                  (CheckerStateSelection::Aggregate(shape), CheckerStateType::Nominal(_) | CheckerStateType::FixedArray) => {
@@ -4450,7 +4465,25 @@ index 981695e..686db35 100644
                          std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                          std::collections::hash_map::Entry::Vacant(entry) => {
                              let mut json = String::new();
-@@ -14947,13 +14984,34 @@ fn prepare_configured_ordered_check<const LOCAL_CATALOGS: bool>(
+@@ -14797,6 +14839,7 @@ fn run_mixed_scalar_contextual(
+     prepared: &PreparedProofModule, ordinary_source: &SourceIdentity,
+     headers: Vec<(SourceIdentity, ContextualProofHeader)>, startup_count: usize,
+     scope: ScalarCheckerScope, configured_root: bool,
++    exchange: Option<&mut MainFlowStartupExchange<'_>>,
+ ) -> Result<MainFlowProofReceipt, ProjectCheck> {
+     let catalog = prepared.proofs.get(ordinary_source).ok_or(ProjectCheck::MissingRoot)?;
+     let mut selections = Vec::with_capacity(catalog.definitions.len());
+@@ -14836,7 +14879,8 @@ fn run_mixed_scalar_contextual(
+         events: Vec::new(), work: 0,
+     });
+     let mut report = run_prepared_ordered_check_profiles::<_, true, false>(
+-        &prepared.prepared, scope, startup_count, OrderedReachPolicy::Closed, NamedOrderedEvidence { observed }, effects, None,
++        &prepared.prepared, scope, startup_count, OrderedReachPolicy::Closed, NamedOrderedEvidence { observed }, effects,
++        exchange.filter(|checkpoint| checkpoint.queries.is_some()),
+     )?;
+     complete_contextual_effects(&mut report, scope, false)?;
+     // The configured-root extraction defers B0003 only for actual
+@@ -14947,13 +14991,34 @@ fn prepare_configured_ordered_check<const LOCAL_CATALOGS: bool>(
  #[cfg(feature = "internal-checker")]
  fn run_configured_ordered_check<const LOCAL_CATALOGS: bool>(
      owner: PreparedConfiguredCheck, scope: ScalarCheckerScope,
@@ -4479,8 +4512,9 @@ index 981695e..686db35 100644
 +            }
 +        }
          PreparedConfiguredCheck::Mixed { owner, ordinary_source, headers, startup_count, configured_root } =>
-             return run_mixed_scalar_contextual(&owner, &ordinary_source, headers, startup_count, scope, configured_root),
+-            return run_mixed_scalar_contextual(&owner, &ordinary_source, headers, startup_count, scope, configured_root),
 -        PreparedConfiguredCheck::Contextual { owner, effects, startup_count } => {
++            return run_mixed_scalar_contextual(&owner, &ordinary_source, headers, startup_count, scope, configured_root, exchange),
 +        PreparedConfiguredCheck::Contextual { owner, mut effects, startup_count } => {
 +            if let Some(exchange) = exchange {
 +                effects.incremental_queries = exchange.queries.clone();
@@ -4488,7 +4522,7 @@ index 981695e..686db35 100644
              let mut report = run_contextual_check(&owner, effects, startup_count, scope, false)?;
              let mut rest = ordered_contextual_diagnostics(report.contextual_proofs)?.into_iter();
              let contextual_diagnostic = rest.next();
-@@ -14970,7 +15028,7 @@ fn run_configured_ordered_check<const LOCAL_CATALOGS: bool>(
+@@ -14970,7 +15035,7 @@ fn run_configured_ordered_check<const LOCAL_CATALOGS: bool>(
          }
          PreparedConfiguredCheck::Named { owner, startup_count } => (owner, startup_count),
      };
@@ -4497,7 +4531,7 @@ index 981695e..686db35 100644
  }
 
  #[cfg(feature = "internal-checker")]
-@@ -15222,6 +15280,23 @@ impl PreparedScalarOrderedCheck {
+@@ -15222,6 +15287,23 @@ impl PreparedScalarOrderedCheck {
          (run, session.work())
      }
 
@@ -4521,7 +4555,7 @@ index 981695e..686db35 100644
      fn run_main_flow_with_exchange(self, exchange: &mut MainFlowStartupExchange<'_>)
          -> Result<MainFlowProofReceipt, ScalarOrderedCheckerOutcome>
      {
-@@ -15360,6 +15435,23 @@ impl PreparedScalarOrderedCheck {
+@@ -15360,6 +15442,23 @@ impl PreparedScalarOrderedCheck {
      #[doc(hidden)]
      pub fn run_private_authored_root(
          self, cap: std::num::NonZeroUsize,
@@ -4545,7 +4579,7 @@ index 981695e..686db35 100644
      ) -> Result<(MainFlowProofReceipt, Option<StartupAuthoredCompletion>), ScalarOrderedCheckerOutcome> {
          let proof_free = match &self.owner {
              PreparedConfiguredCheck::Plain { .. } => true,
-@@ -15367,14 +15459,16 @@ impl PreparedScalarOrderedCheck {
+@@ -15367,14 +15466,16 @@ impl PreparedScalarOrderedCheck {
                  owner.context.is_none() && owner.proofs.values().all(|catalog| catalog.definitions.is_empty()),
              _ => false,
          };
@@ -4565,7 +4599,7 @@ index 981695e..686db35 100644
              PreparedConfiguredCheck::Mixed { owner, ordinary_source, headers, configured_root, .. } =>
                  run_private_mixed_root_context(&owner, &ordinary_source, headers, self.scope, Some(cap), configured_root)
                      .map(|(report, completion)| (report, Some(completion))).map_err(configured_ordered_error),
-@@ -16549,8 +16643,7 @@ fn witness_history_directives_mode(body: &FunctionCallSites, compound: bool, boo
+@@ -16549,8 +16650,7 @@ fn witness_history_directives_mode(body: &FunctionCallSites, compound: bool, boo
      body.structure.checker_directives.iter().all(|(site, directive)| matches!(directive.operation,
          CheckerOperation::Require | CheckerOperation::Narrow)
          && (matches!(directive.predicate, Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))
@@ -4575,7 +4609,7 @@ index 981695e..686db35 100644
                      super::checker_flow::call_free_history_boolean(tree)
                      || (directive.operation == CheckerOperation::Require
                          && (super::checker_flow::single_lexical_requirement(tree).is_some()
-@@ -17588,7 +17681,14 @@ impl PreparedStartupAuthoredCheck {
+@@ -17588,7 +17688,14 @@ impl PreparedStartupAuthoredCheck {
      pub fn run_report(
          self, cap: std::num::NonZeroUsize,
      ) -> Result<(MainFlowProofReceipt, Option<StartupAuthoredCompletion>), ScalarOrderedCheckerOutcome> {
@@ -4591,7 +4625,7 @@ index 981695e..686db35 100644
              MainFlowProofReceipt {
                  active, mixed_context_after_scalar: None, directives, diagnostics: Vec::new(),
                  contextual_diagnostic: None, additional_contextual_diagnostics: Vec::new(), pointer_effect_diagnostic: None,
-@@ -17658,11 +17758,17 @@ impl PreparedStartupAuthoredCheck {
+@@ -17658,11 +17765,17 @@ impl PreparedStartupAuthoredCheck {
      }
 
      fn capture_path(&self, cap: std::num::NonZeroUsize) -> Result<StartupAuthoredContinuation<'_>, ProjectCheck> {
@@ -4610,7 +4644,7 @@ index 981695e..686db35 100644
              )?),
          };
          Ok(StartupAuthoredContinuation { state, proven_join: !self.proven_joins.is_empty() })
-@@ -17876,7 +17982,7 @@ fn run_startup_authored_path_with_binary(
+@@ -17876,7 +17989,7 @@ fn run_startup_authored_path_with_binary(
  ) -> Result<(Vec<ScalarOrderedCheckerFailure>, StartupAuthoredCompletion, failure_search::StartUpSearch, bool), ProjectCheck> {
      capture_startup_authored_path(owner, cap, named, qualified, callable_roots, proof_free_scalars, ranked,
          retain_single_bare, wide_rank, binary_bare, allow_dormant, stop_after_qualified_authored_limit,
@@ -4619,7 +4653,7 @@ index 981695e..686db35 100644
  }
 
  // Captured *after* the real module walk. Neither preparation nor that walk is
-@@ -17899,6 +18005,7 @@ struct CapturedAuthoredStartup<'owner> {
+@@ -17899,6 +18012,7 @@ struct CapturedAuthoredStartup<'owner> {
  fn capture_startup_authored_path<'owner>(
      owner: &'owner PreparedCheckerProject, cap: Option<std::num::NonZeroUsize>, named: &[(PreparedCallable, &[OccurrenceOrdinal])], qualified: bool, callable_roots: &'owner [PreparedCallable], proof_free_scalars: Option<&'owner [PreparedCallable]>, ranked: Option<(PreparedCallable, &[OccurrenceOrdinal])>, retain_single_bare: bool, wide_rank: Option<Rc<ranked::CappedTailRecipe>>, binary_bare: &[PreparedCallable], allow_dormant: bool, stop_after_qualified_authored_limit: bool,
      source_named: &[(PreparedCallable, &[(&SourceIdentity, OccurrenceOrdinal)])],
@@ -4627,7 +4661,7 @@ index 981695e..686db35 100644
  ) -> Result<CapturedAuthoredStartup<'owner>, ProjectCheck> {
      let (project, _) = owner.parts();
      let count = if proof_free_scalars.is_some() || qualified { project.initialization_order.len() }
-@@ -17945,7 +18052,11 @@ fn capture_startup_authored_path<'owner>(
+@@ -17945,7 +18059,11 @@ fn capture_startup_authored_path<'owner>(
          let start = search.wide_rank_recipe.as_ref().and_then(|recipe| recipe.forwarder).map_or(target, |(wrapper, _)| wrapper);
          search.enroll_proof_sites(start, Ranked, sites).ok_or(ProjectCheck::Unsupported)?;
      }
@@ -4640,7 +4674,7 @@ index 981695e..686db35 100644
      #[cfg(test)]
      STARTUP_AUTHORED_WALKS.with(|walks| walks.set(walks.get() + 1));
      let outcome = check_package_initialization_observing_with_policy::<_, true, true>(
-@@ -18904,28 +19015,22 @@ fn run_private_named_after_startup(
+@@ -18904,28 +19022,22 @@ fn run_private_named_after_startup(
              named_definitions.push((proof_source, is_provider, definition, catalog.first_query + index, name));
          }
      }
@@ -4683,7 +4717,7 @@ index 981695e..686db35 100644
          && !package_obligation_roots(&owner.prepared, scope, startup_count, root)?.0
          && (0..startup_count).all(|ordinal| {
              calls.initialization_region(ordinal).is_some_and(|region|
-@@ -28382,6 +28487,68 @@ i32(i32) transform=fn(x) { x };
+@@ -28382,6 +28494,68 @@ i32(i32) transform=fn(x) { x };
          }
      }
 
