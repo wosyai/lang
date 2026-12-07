@@ -10860,7 +10860,7 @@ impl StructuralWalker<'_, '_> {
                 let proof_targets=&walk.target_resolver.declarations.checker_proof_targets;
                 if !self.structure.checker_direct_targets.contains_key(&call)
                     || !(proof_targets.contains(&(owner, *declaration_span))
-                        || proof_targets.contains(&(source, walk.target_resolver.function_span)))
+                        || proof_targets.contains(&(source, walk.checker_name_span)))
                 {
                     return None;
                 }
