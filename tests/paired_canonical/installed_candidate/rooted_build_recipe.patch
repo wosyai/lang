@@ -4522,10 +4522,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..c3f2513
+index 0000000..3825de7
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1244 @@
+@@ -0,0 +1,1256 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -5607,7 +5607,7 @@ index 0000000..c3f2513
 +wasm-ld --no-entry --allow-undefined --export=_start "$2/partition-fixture.o" "$2/runtime-fixture.o" -o "$2/main"
 +chmod 700 "$2/main"
 +"#,
-+                _ => "#!/bin/sh\nset -eu\ntest -s \"$1\"\ntest -s \"$3\"\nprintf '#!/bin/sh\\nexit 0\\n' > \"$2/main\"\nchmod 700 \"$2/main\"\n",
++                _ => "#!/bin/sh\nset -eu\ntest -s \"$1\"\ntest -s \"$3\"\nprintf x >> .wosy/named-builder-invocations\nprintf '#!/bin/sh\\nexit 0\\n' > \"$2/main\"\nchmod 700 \"$2/main\"\n",
 +            };
 +            fs::write(&builder, builder_source).unwrap();
 +            fs::set_permissions(&builder, fs::Permissions::from_mode(0o700)).unwrap();
@@ -5705,6 +5705,18 @@ index 0000000..c3f2513
 +                    };
 +                    assert!(actual.status.success(), "selected {name} {output} did not execute: {actual:?}");
 +                }
++            }
++            if real_slot.is_none() {
++                let pointer = store.join("current-artifact-roster.json");
++                let old = fs::read(&pointer).unwrap();
++                let invocation_log = root.join(".wosy/named-builder-invocations");
++                assert_eq!(fs::read(&invocation_log).unwrap(), b"xx");
++                let (repeated, unused_directory) = qualify(&mut state, selection.root);
++                repeated.unwrap();
++                assert_eq!(fs::read(&invocation_log).unwrap(), b"xx",
++                    "a verified repeat must not invoke either builder again");
++                assert_eq!(fs::read(pointer).unwrap(), old);
++                assert!(!unused_directory.exists(), "retaining existing bytes creates no additional output tree");
 +            }
 +            let before = fs::read(store.join("current-artifact-roster.json")).unwrap();
 +            // Restarting a reader must not silently accept a partial roster.
@@ -7381,7 +7393,7 @@ index 17d97ab..2426405 100644
      }
  }
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..8f8d6ac 100644
+index df9c9fd..925a057 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
 @@ -1,4 +1,4 @@
@@ -7594,7 +7606,7 @@ index df9c9fd..8f8d6ac 100644
              eprintln!("incremental Build reused acknowledged authored CST for {restored} files in {target}");
          }
          Ok(partition)
-@@ -157,6 +222,176 @@ pub(super) fn build(
+@@ -157,6 +222,251 @@ pub(super) fn build(
      Ok(())
  }
 
@@ -7657,6 +7669,9 @@ index df9c9fd..8f8d6ac 100644
 +    roster: wosy_project::StagedArtifactRoster,
 +    plan: crate::installed_main_flow::retained_builder_client::DeclaredBuildPlan,
 +) -> Result<(), String> {
++    if hold_unchanged_declared_roster(root, state, profile, &roster, &plan)? {
++        return Ok(());
++    }
 +    let completed = execute_declared_plan(root, state, profile, &roster.output_dir(), plan)?;
 +    if !state.publish_retained_declared_generation(&completed.source, profile, &completed.digests,
 +        &completed.builders, roster, completed.outputs, Duration::from_secs(120))
@@ -7665,6 +7680,78 @@ index df9c9fd..8f8d6ac 100644
 +        return Err("workspace changed during retained declared Build".into());
 +    }
 +    Ok(())
++}
++
++/// No new publication is necessary when the entire current roster still
++/// belongs to the exact acknowledged source and literal Run selection.
++/// Each member must independently hold the bytes committed under the
++/// same compiler and builder key. Fresh Runtime metadata will require a
++/// separate publication path when the source selection itself changes.
++#[cfg(all(feature = "internal-checker", feature = "installed-cache-fixture"))]
++fn hold_unchanged_declared_roster(
++    root: &Path, state: &mut SqliteSourceState, profile: &str,
++    stage: &wosy_project::StagedArtifactRoster,
++    plan: &crate::installed_main_flow::retained_builder_client::DeclaredBuildPlan,
++) -> Result<bool, String> {
++    let selected = plan.source.selection();
++    let namespace = stage.store_path();
++    let names = plan.builders.keys().cloned().collect();
++    let configuration = ProjectConfiguration::load(root).map_err(|error| error.to_string())?;
++    let mut candidates = Vec::new();
++    let mut generation = None;
++    for (name, pending) in &plan.builders {
++        let Some((published_source, candidate)) = wosy_project::StagedArtifactRoster::open_variant(
++            namespace, &selected.target, profile, name, &names,
++        ).map_err(|error| error.to_string())? else { return Ok(false); };
++        if published_source != selected.root.0 { return Ok(false); }
++        let generation_id = candidate.manifest_path().strip_prefix(namespace).map_err(|error| error.to_string())?
++            .components().next().ok_or("selected roster generation is absent")?.as_os_str().to_owned();
++        if generation.as_ref().is_some_and(|prior| prior != &generation_id) { return Ok(false); }
++        generation = Some(generation_id);
++
++        let mut expected = pending.manifest.identity.clone();
++        let Some(observed) = plan.compiler.observed_no_comptime_named_inputs(
++            name, &plan.source, &configuration, pending,
++        ).map_err(|error| error.to_string())? else { return Ok(false); };
++        let Some(codegen) = observed.codegen_with_observed_entry() else { return Ok(false); };
++        let entry = observed.direct_builder.map(|observed| *observed.bytes.as_bytes());
++        let manifest = candidate.manifest();
++        expected.builder_identity = wosy_cli::artifact_inputs::bound_artifact_builder_identity(&expected.builder_identity, entry);
++        if manifest.identity != expected || manifest.source_observations != pending.manifest.source_observations
++            || manifest.comptime.is_some() || manifest.direct_builder_entry != entry
++        {
++            return Ok(false);
++        }
++        let key = wosy_cli::artifact_reuse::ArtifactKey::from_selected_inputs(&observed.roots, &codegen)
++            .map_err(|error| error.to_string())?;
++        candidates.push((name, candidate, key, observed.direct_builder));
++    }
++    if candidates.is_empty() { return Ok(false); }
++    let mut held = Vec::with_capacity(candidates.len());
++    for (_, candidate, key, _) in &candidates {
++        let Some(output) = candidate.hold_for_cached_build(key.digest())
++            .map_err(|error| error.to_string())? else { return Ok(false); };
++        held.push(output);
++    }
++
++    // These selections need to remain current after all members have been
++    // opened. Holding old bytes by itself does not make them the current
++    // roster, nor does staging a fresh plan prove that sources stayed put.
++    let digests = plan.compiler.variants().iter().map(|(name, input)| (name.clone(), input.variant.llvm_digest)).collect();
++    if !state.revalidate_retained_named_inputs(
++        &plan.source, profile, &digests, &plan.builders, &stage.output_dir(), Duration::from_secs(120),
++    ).map_err(|error| error.to_string())? { return Ok(false); }
++    for (name, _, _, entry) in &candidates {
++        if wosy_cli::artifact_inputs::ObservedDirectBuilder::observe(root, &plan.builders[*name].builder) != *entry {
++            return Ok(false);
++        }
++    }
++    let (first_name, first, _, _) = &candidates[0];
++    let current = wosy_project::StagedArtifactRoster::open_variant(
++        namespace, &selected.target, profile, first_name, &names,
++    ).map_err(|error| error.to_string())?;
++    Ok(current.is_some_and(|(source, member)|
++        source == selected.root.0 && member.manifest_path() == first.manifest_path()))
 +}
 +
 +#[cfg(all(feature = "internal-checker", feature = "installed-cache-fixture"))]
@@ -7771,7 +7858,7 @@ index df9c9fd..8f8d6ac 100644
  struct SelectedOrdinarySource {
      state: SqliteSourceState,
      acknowledged: AcknowledgedSourceGeneration,
-@@ -382,7 +617,7 @@ fn publish_generation(
+@@ -382,7 +692,7 @@ fn publish_generation(
          return if warm && !selected_comptime { Ok(false) }
              else { Err("workspace changed before incremental build".into()) };
      }
@@ -7780,7 +7867,7 @@ index df9c9fd..8f8d6ac 100644
          eprintln!("incremental build reused compiler LLVM for {}", selected.acknowledged.selection().root.hex());
      }
      let verified = if selected_comptime {
-@@ -399,7 +634,7 @@ fn publish_generation(
+@@ -399,7 +709,7 @@ fn publish_generation(
      {
          return Err("workspace changed during incremental build".into());
      }
@@ -7789,7 +7876,7 @@ index df9c9fd..8f8d6ac 100644
          eprintln!("incremental build {} compiler LLVM after {} current comptime (LLVM {} us; evaluator tools {} us; final builder {} us)",
              if partition.reused() { "reused" } else { "compiled" },
              if partition.evaluator_reused() { "reusing" } else { "executing" }, partition.llvm_elapsed().as_micros(),
-@@ -456,9 +691,11 @@ fn selected_source(
+@@ -456,9 +766,11 @@ fn selected_source(
              store.close().await?;
              cut = observed?;
          }
@@ -16374,10 +16461,10 @@ index 1f77394..941b642 100644
          openat2(libc::AT_FDCWD, path, FILE_FLAGS | libc::O_DIRECTORY, NO_LINKS)
      }
 diff --git a/crates/wosy-project/src/packages/artifact_generation.rs b/crates/wosy-project/src/packages/artifact_generation.rs
-index 7f7dada..d7387dc 100644
+index 7f7dada..173159a 100644
 --- a/crates/wosy-project/src/packages/artifact_generation.rs
 +++ b/crates/wosy-project/src/packages/artifact_generation.rs
-@@ -44,6 +44,225 @@ pub struct StagedArtifactGeneration {
+@@ -44,6 +44,227 @@ pub struct StagedArtifactGeneration {
      builder_inputs: Option<HeldBuilderInputs>,
  }
 
@@ -16453,6 +16540,8 @@ index 7f7dada..d7387dc 100644
 +    }
 +
 +    pub fn output_dir(&self) -> PathBuf { self.parent_path.join(&self.name) }
++
++    pub fn store_path(&self) -> &Path { &self.parent_path }
 +
 +    /// Flush successful outputs into an invisible generation. The final
 +    /// authored-source reservation does not have to cover this I/O.
@@ -16603,7 +16692,7 @@ index 7f7dada..d7387dc 100644
  /// A materialized manifest and pointer candidate, not yet visible as current.
  #[doc(hidden)]
  pub struct PreparedArtifactGeneration(StagedArtifactGeneration, StagedOutput);
-@@ -453,6 +672,24 @@ impl StagedArtifactGeneration {
+@@ -453,6 +674,24 @@ impl StagedArtifactGeneration {
          Ok(())
      }
 
@@ -16628,7 +16717,7 @@ index 7f7dada..d7387dc 100644
      pub fn capture_output(&self) -> io::Result<StagedOutput> {
          let file = self.dir.source(Path::new(OUTPUT)).map_err(io::Error::other)?
              .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "artifact generation has no executable"))?;
-@@ -551,7 +788,11 @@ impl PreparedArtifactGeneration {
+@@ -551,7 +790,11 @@ impl PreparedArtifactGeneration {
      /// The caller holds its final selected source/configuration reservation
      /// around this short cut. Return the specific generation manifest, not
      /// the mutable current path. Atomic replacement, not crash durability.
@@ -16641,7 +16730,7 @@ index 7f7dada..d7387dc 100644
          let mut stage = self.0;
          let current_parent = GitDirectory::new(GitDirectory::open_absolute(&stage.parent_path)?)
              .map_err(io::Error::other)?;
-@@ -569,10 +810,22 @@ impl PreparedArtifactGeneration {
+@@ -569,10 +812,22 @@ impl PreparedArtifactGeneration {
          publication.pointer.verify_at(&stage.parent, &stage.name.with_extension("manifest"))
              .map_err(|error| io::Error::other(format!("prepared generation pointer changed: {error}")))?;
          self.1.verify_at(&stage.dir, Path::new(OUTPUT))?;
@@ -16665,7 +16754,7 @@ index 7f7dada..d7387dc 100644
          Ok(generation_path)
      }
  }
-@@ -704,6 +957,7 @@ mod tests {
+@@ -704,6 +959,7 @@ mod tests {
              source_observations: Vec::new(),
              comptime: None,
              committed_builder_output: None,
