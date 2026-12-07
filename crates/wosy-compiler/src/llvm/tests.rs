@@ -9772,13 +9772,13 @@ Vector(f64) vector = fn(value) { { .x = value + 1.0; .y = 2.0; .z = 3.0; } };
 }
 
 #[test]
-fn inline_aggregate_results_keep_static_outputs_by_value_and_decline_unknown_singletons() {
+fn inline_aggregate_results_keep_static_outputs_and_pointer_fields_by_value() {
     let static_pair = "%%start
 struct copy Sample { u32 number; }
 Sample fixed = { .number = 11; };
 (Sample, u32)() pair = fn { fixed, 7 };
 %%end";
-    let unsupported = "%%start
+    let pointer_record = "%%start
 struct copy Packet { *?u8 data; }
 Packet() packet = fn { { .data = null; } };
 %%end";
@@ -9788,11 +9788,15 @@ Packet() packet = fn { { .data = null; } };
         assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
         let llvm = emit_scalar_build_single_module_llvm(&checked).unwrap().to_text();
         assert!(llvm.contains("define { [4 x i8], i32 } @pair("), "{llvm}");
-        let prepared = prepare_initializer_test(unsupported, layout);
+        let prepared = prepare_initializer_test(pointer_record, layout);
         let checked = analyze_scalar_build(&prepared);
         assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
-        let result = emit_scalar_build_single_module_llvm(&checked);
-        assert!(result.unwrap_err().contains("supported fixed inline data layout"));
+        let bytes = layout.pointer_size;
+        for emitted in [emit_scalar_build_single_module_llvm(&checked), emit_scalar_build_project_llvm(&checked)] {
+            let llvm = emitted.unwrap().to_text();
+            assert!(llvm.contains(&format!("ret [{bytes} x i8]")), "{llvm}");
+            assert!(llvm.contains("store ptr null"), "{llvm}");
+        }
     }
 }
 
