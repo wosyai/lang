@@ -3148,10 +3148,10 @@ index 0000000..5b66da3
 +}
 diff --git a/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
 new file mode 100644
-index 0000000..dcb1c69
+index 0000000..fde468b
 --- /dev/null
 +++ b/crates/wosy-cli/src/declared_artifact_delivery.rs
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,237 @@
 +//! The daemon's entire selected roster. An artifact index is not a binary
 +//! cache receipt: execution needs an independently verified variant result.
 +use std::{collections::BTreeMap, io};
@@ -3181,6 +3181,7 @@ index 0000000..dcb1c69
 +    pub root: NodeId,
 +    pub profile: String,
 +    pub sequence: u64,
++    pub replay_required: bool,
 +    // Vec intentionally rejects repeated keys after decoding; JSON maps
 +    // may otherwise keep only the last occurrence of a duplicate key.
 +    pub variants: Vec<(String, Variant)>,
@@ -3199,6 +3200,11 @@ index 0000000..dcb1c69
 +    root: NodeId,
 +    profile: String,
 +    variants: BTreeMap<String, ArtifactInput>,
++}
++
++pub enum DeclaredArtifactDelivery {
++    Selected(VerifiedDeclaredArtifacts),
++    ReplayRequired,
 +}
 +
 +impl VerifiedDeclaredArtifacts {
@@ -3237,7 +3243,7 @@ index 0000000..dcb1c69
 +    header: &Header,
 +    body: BTreeMap<String, Vec<u8>>,
 +) -> Result<()> {
-+    if body.len() != header.variants.len() {
++    if body.len() != header.variants.len() || (header.replay_required && !body.is_empty()) {
 +        return Err("artifact payload differs from its selected roster".into());
 +    }
 +    let framed = encode_session_frame(header)?;
@@ -3262,12 +3268,19 @@ index 0000000..dcb1c69
 +    sequence: u64,
 +    expected_image: NodeId,
 +    max_bytes: usize,
-+) -> Result<VerifiedDeclaredArtifacts> {
++) -> Result<DeclaredArtifactDelivery> {
 +    let Some(header) = SessionFrameReader::default().read::<_, Header>(wire).await? else {
 +        return Err("artifact roster has no selected header".into());
 +    };
 +    if header.root != root || header.profile != profile || header.sequence != sequence {
 +        return Err("artifact roster does not belong to the selected activation".into());
++    }
++    let mut remaining_bytes = [0];
++    if header.replay_required {
++        if !header.variants.is_empty() || wire.read(&mut remaining_bytes).await? != 0 {
++            return Err("artifact replay request contains output".into());
++        }
++        return Ok(DeclaredArtifactDelivery::ReplayRequired);
 +    }
 +    let mut prior: Option<&str> = None;
 +    let mut remaining = max_bytes;
@@ -3295,7 +3308,7 @@ index 0000000..dcb1c69
 +    if wire.read_u8().await.err().is_none_or(|e| e.kind() != io::ErrorKind::UnexpectedEof) {
 +        return Err("artifact roster did not terminate at the selected payload".into());
 +    }
-+    Ok(VerifiedDeclaredArtifacts { root, profile: profile.to_owned(), variants: accepted })
++    Ok(DeclaredArtifactDelivery::Selected(VerifiedDeclaredArtifacts { root, profile: profile.to_owned(), variants: accepted }))
 +}
 +
 +#[cfg(test)]
@@ -3350,14 +3363,16 @@ index 0000000..dcb1c69
 +            selected_codegen: root, compiler_image: root, llvm_digest: NodeId(*blake3::hash(&payload).as_bytes()),
 +            llvm_length: payload.len(),
 +        };
-+        let header = Header { root, profile: "dev".into(), sequence: 7,
++        let header = Header { root, profile: "dev".into(), sequence: 7, replay_required: false,
 +            variants: vec![("main".into(), variant()), ("view".into(), variant())] };
 +        let mut bytes = Vec::new();
 +        send(&mut bytes, &header, BTreeMap::from([
 +            ("main".into(), payload.clone()), ("view".into(), payload.clone()),
 +        ])).await.unwrap();
 +        let total = payload.len() * 2;
-+        let result = read(&mut &bytes[..], root, "dev", 7, root, total).await.unwrap();
++        let DeclaredArtifactDelivery::Selected(result) =
++            read(&mut &bytes[..], root, "dev", 7, root, total).await.unwrap()
++        else { panic!("a complete roster cannot request replay"); };
 +        assert_eq!(result.variants()["view"].llvm, payload);
 +        assert!(read(&mut &bytes[..], root, "dev", 7, root, total - 1).await.is_err());
 +        assert!(read(&mut &bytes[..], root, "dev", 6, root, total).await.is_err());
@@ -3421,10 +3436,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..45ea32c
+index 0000000..65654bb
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,965 @@
+@@ -0,0 +1,966 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -3892,7 +3907,8 @@ index 0000000..45ea32c
 +            let client = super::declared_artifact_delivery::read(&mut reader, selection, "dev", 7, image, budget);
 +            let (owner, received) = tokio::join!(owner, client);
 +            owner?;
-+            let received = received?;
++            let super::declared_artifact_delivery::DeclaredArtifactDelivery::Selected(received) = received?
++                else { return Err("test roster root unexpectedly needed replay".into()); };
 +            let (config, _) = wosy_project::ProjectConfiguration::load_with_manifest(root)?;
 +            super::declared_artifact_delivery::check_selected_variants(received.variants(), &config.targets["app"], "dev")?;
 +            Ok(received)
@@ -6469,10 +6485,10 @@ index 0000000..aae9728
 +}
 diff --git a/crates/wosy-cli/src/retained_build_exchange.rs b/crates/wosy-cli/src/retained_build_exchange.rs
 new file mode 100644
-index 0000000..99d4d99
+index 0000000..4132d09
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_build_exchange.rs
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,214 @@
 +//! Drive the existing rooted Build protocols on the one daemon graph.
 +//! This transport never calls an external builder or publishes a client file.
 +use std::{path::Path, time::{Duration, Instant}};
@@ -6581,7 +6597,7 @@ index 0000000..99d4d99
 +    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
 +) -> Result<()> {
 +    use super::declared_artifact_delivery::{self as delivery, Header, Variant};
-+    use wosy_daemon::{RootedDeclaredArtifacts, RootedNamedArtifactProjection};
++    use wosy_daemon::{BuildSourceOpening, RootedDeclaredArtifacts, RootedNamedArtifactProjection};
 +    if profile.is_empty() { return Err("artifact roster has no selected profile".into()); }
 +    let max_bytes = activating.artifact_byte_budget
 +        .ok_or("artifact roster is missing its declared output budget")?;
@@ -6589,8 +6605,13 @@ index 0000000..99d4d99
 +    let deadline = tokio::time::Instant::now().checked_add(activating.deadline_budget)
 +        .ok_or("artifact roster deadline overflow")?;
 +    tokio::time::timeout_at(deadline, async {
-+        let session = storage.open_build_diagnostics(selection, activating.deadline_budget).await?
-+            .ok_or("artifact roster cannot open the selected Build root")?;
++        let session = match storage.open_recoverable_build_diagnostics(selection, None, limits, activating.deadline_budget).await? {
++            BuildSourceOpening::Opened { session, .. } => session,
++            BuildSourceOpening::ReplayRequired { root } => return delivery::send(stream,
++                &Header { root, profile: profile.to_owned(), sequence: activating.operation_sequence,
++                    replay_required: true, variants: Vec::new() },
++                std::collections::BTreeMap::new()).await,
++        };
 +        let RootedDeclaredArtifacts::Selected { root, profile, variants } =
 +            session.project_declared_root_artifacts(profile.into(), limits, max_bytes).await?
 +            else { return Err("artifact roster has no selected profile in this root".into()); };
@@ -6617,7 +6638,8 @@ index 0000000..99d4d99
 +            }));
 +            bodies.insert(key, partition.bytes);
 +        }
-+        delivery::send(stream, &Header { root, profile, sequence: activating.operation_sequence, variants: index }, bodies).await
++        delivery::send(stream, &Header { root, profile, sequence: activating.operation_sequence,
++            replay_required: false, variants: index }, bodies).await
 +    }).await?
 +}
 +
@@ -6683,10 +6705,10 @@ index 0000000..99d4d99
 +}
 diff --git a/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
-index 0000000..219d946
+index 0000000..9d08adc
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_builder_client.rs
-@@ -0,0 +1,290 @@
+@@ -0,0 +1,306 @@
 +use std::{fs::File, future::Future, path::PathBuf, time::Duration};
 +use tokio::io::{AsyncRead, AsyncWrite};
 +use wosy_cli::source_state::{
@@ -6940,7 +6962,7 @@ index 0000000..219d946
 +    lifetime: Duration,
 +    sequence: u64,
 +    max_bytes: usize,
-+) -> Result<super::declared_artifact_delivery::VerifiedDeclaredArtifacts> {
++) -> Result<super::declared_artifact_delivery::DeclaredArtifactDelivery> {
 +    tokio::time::timeout(lifetime, async {
 +        use std::io::{Seek, SeekFrom};
 +        owner.seek(SeekFrom::Start(0))?;
@@ -6949,7 +6971,9 @@ index 0000000..219d946
 +        let root = selected.root;
 +        let mut stream = activate(owner, selected, profile, lifetime, sequence, BuildCommand::DeclaredInputs { max_bytes }).await?;
 +        let inputs = super::declared_artifact_delivery::read(&mut stream, root, profile, sequence, image, max_bytes).await?;
-+        super::declared_artifact_delivery::check_selected_variants(inputs.variants(), target_config, profile)?;
++        if let super::declared_artifact_delivery::DeclaredArtifactDelivery::Selected(roster) = &inputs {
++            super::declared_artifact_delivery::check_selected_variants(roster.variants(), target_config, profile)?;
++        }
 +        Ok(inputs)
 +    }).await?
 +}
@@ -6967,11 +6991,25 @@ index 0000000..219d946
 +    output: &std::path::Path, max_bytes: usize,
 +) -> Result<DeclaredBuildPlan> {
 +    let lifetime = Duration::from_secs(120);
-+    let (owner, source, sequence) = prepare_source(state, root, target, profile, lifetime).await?;
++    use super::declared_artifact_delivery::DeclaredArtifactDelivery;
++    let (owner, source, mut sequence) = prepare_source(state, root, target, profile, lifetime).await?;
 +    let (config, _) = wosy_project::ProjectConfiguration::load_with_manifest(root)?;
 +    let (target_config, _, _, _) = config.artifact_profile(target, profile)?;
-+    let compiler = select_declared_inputs(owner, source.selection().clone(), profile, target_config,
-+        lifetime, sequence + 1, max_bytes).await?;
++    let mut restored = false;
++    let compiler = loop {
++        sequence += 1;
++        match select_declared_inputs(owner.try_clone()?, source.selection().clone(), profile, target_config,
++            lifetime, sequence, max_bytes).await? {
++            DeclaredArtifactDelivery::Selected(roster) => break roster,
++            DeclaredArtifactDelivery::ReplayRequired if !restored => {
++                restored = true;
++                let replay = state.replay_captured_source(&source)?.ok_or("selected roster source changed before replay")?;
++                sequence += 1;
++                send_replay(owner.try_clone()?, source.selection().clone(), replay, profile, lifetime, sequence).await?;
++            }
++            DeclaredArtifactDelivery::ReplayRequired => return Err("owner could not restore the original roster root".into()),
++        }
++    };
 +    let digests = compiler.variants().iter().map(|(key, input)| (key.clone(), input.variant.llvm_digest)).collect();
 +    let builders = state.prepare_retained_named_inputs(&source, profile, &digests, output, lifetime)?
 +        .ok_or("live workspace changed during declared artifact selection")?;
