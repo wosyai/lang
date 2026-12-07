@@ -10332,3 +10332,25 @@ u8() inspect = fn {
         }
     }
 }
+
+#[test]
+fn match_reports_missing_cases_and_distinct_output_positions() {
+    let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    for (match_body, expected) in [
+        ("one(v) { v, 1.25 }", "match must cover every enum variant"),
+        (
+            "one(v) { v, 1.25 } two(first, second) { first + second }",
+            "function output arity does not match its final output list",
+        ),
+    ] {
+        let text = format!("%%start\nenum Data {{ one(u8); two(u8,u8); }}\n(u8,f64)(Data) read = fn(data) {{ match (data) {{ {match_body} }} }};\n%%end");
+        let parsed = parse_source(source.clone(), text.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        declarations.clear_enum_development_gate_for_internal_test();
+        let result = prepare_scalar_project(vec![(declarations, Vec::new())], vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 });
+        let error = result.err().expect("reject invalid match");
+        assert!(error.diagnostics.iter().any(|entry| entry.message.contains(expected)), "{:?}", error.diagnostics);
+    }
+}
