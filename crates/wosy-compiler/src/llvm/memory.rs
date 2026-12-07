@@ -417,12 +417,54 @@ pub(super) fn structure<'a>(
         .ok_or_else(|| format!("unknown LLVM struct {}", id.index))
 }
 
+fn namespace_place_storage<'ctx>(
+    state: &EmitState<'ctx, '_>,
+    place: &crate::ScalarPlace,
+    project: Option<ProjectCallScope<'_>>,
+) -> Option<Result<(Option<GlobalValue<'ctx>>, ScalarType), String>> {
+    let crate::ScalarPlace::Field {
+        base,
+        field: ScalarFieldReference::Unresolved { name: member, .. },
+        ..
+    } = place else { return None; };
+    let crate::ScalarPlace::Name { name: qualifier, .. } = base.as_ref() else { return None; };
+    let names = state.project_names?;
+    let scope = names.for_module(project?.module);
+    let source = scope.namespaces.get(qualifier.as_str())?;
+    let Some(position) = names.positions.get(*source) else {
+        return Some(Err(format!("missing namespace target {}", source.path)));
+    };
+    Some(project_member_global(&names.scopes[*position], member).map(|(global, ty)| (global, ty.clone())))
+}
+
+pub(super) fn qualified_projected_place_type<'ctx>(
+    state: &EmitState<'ctx, '_>,
+    place: &crate::ScalarPlace,
+    project: Option<ProjectCallScope<'_>>,
+) -> Result<Option<ScalarType>, String> {
+    if let Some(storage) = namespace_place_storage(state, place, project) {
+        return storage.map(|(_, ty)| Some(ty));
+    }
+    if let crate::ScalarPlace::Index { base, .. } = place {
+        return Ok(match qualified_projected_place_type(state, base, project)? {
+            Some(ScalarType::Array { element, .. } | ScalarType::RuntimeArray { element, .. }) => Some(*element),
+            _ => None,
+        });
+    }
+    Ok(assignment_place_type(state, place))
+}
+
 pub(super) fn place_pointer<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     place: &crate::ScalarPlace,
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<PointerValue<'ctx>, String> {
+    if let Some(storage) = namespace_place_storage(state, place, project) {
+        return storage?.0
+            .ok_or_else(|| "qualified module place has no LLVM storage".into())
+            .map(|global| global.as_pointer_value());
+    }
     match place {
         crate::ScalarPlace::Name { name, .. } => state.storage.get(name)
             .map(|(slot, _)| *slot)
@@ -458,7 +500,7 @@ pub(super) fn place_pointer<'ctx, 'module>(
         }
         crate::ScalarPlace::Index { base, index, .. } => {
             let base_pointer = place_pointer(context, state, base, project)?;
-            let base_type = assignment_place_type(state, base)
+            let base_type = qualified_projected_place_type(state, base, project)?
                 .ok_or_else(|| "unknown LLVM indexed place type".to_owned())?;
             if !matches!(
                 base_type,
@@ -546,7 +588,7 @@ pub(super) fn checked_fixed_assignment_element_pointer<'ctx>(
     index: &ScalarExpression,
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<PointerValue<'ctx>, String> {
-    let Some(ty @ ScalarType::Array { length, .. }) = assignment_place_type(state, base) else {
+    let Some(ty @ ScalarType::Array { length, .. }) = qualified_projected_place_type(state, base, project)? else {
         return Err("checked fixed assignment requires a fixed array extent".to_owned());
     };
     let pointer = place_pointer(context, state, base, project)?;
@@ -633,6 +675,14 @@ pub(super) fn emit_place_value_in_project<'ctx, 'module>(
     place: &crate::ScalarPlace,
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<EmitValue<'ctx>, String> {
+    if let Some(storage) = namespace_place_storage(state, place, project) {
+        let (global, ty) = storage?;
+        if ty == ScalarType::Unit {
+            return Ok(EmitValue::Unit);
+        }
+        let pointer = global.ok_or_else(|| "qualified module place has no LLVM storage".to_owned())?.as_pointer_value();
+        return load_place_value(context, state, pointer, &ty);
+    }
     let pointer = place_pointer(context, state, place, project)?;
     let ty = match place {
         crate::ScalarPlace::Field { field, .. } => {

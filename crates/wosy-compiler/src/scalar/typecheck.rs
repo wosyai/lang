@@ -6137,6 +6137,36 @@ fn projected_path_type(
     ty
 }
 
+// A namespace member is a module storage root, not a field at
+// an offset from the namespace binding (the namespace has no runtime storage).
+fn check_namespace_place_in_module(
+    place: &ScalarPlace,
+    module: &ScalarModuleTyping<'_>,
+    modules: &[ScalarModuleTyping<'_>],
+    diagnostics: &mut Vec<Diagnostic>,
+    inference: &mut ScalarInferenceBuilder<'_>,
+    access: ProjectedAccess,
+) -> Option<ScalarType> {
+    let ScalarPlace::Field { base, field: ScalarFieldReference::Unresolved { name, span }, .. } = place else {
+        return None;
+    };
+    let ScalarPlace::Name { name: receiver, .. } = base.as_ref() else { return None; };
+    let namespace = module.namespace_bindings.iter().find(|binding| binding.binding == *receiver)?;
+    let target = modules.iter().find(|target| target.source == &namespace.target)?;
+    let Some(ty) = target.member_type(name) else {
+        diagnostics.push(unknown_member_diagnostic(module, *span, target.source));
+        return Some(ScalarType::Error);
+    };
+    if matches!(access, ProjectedAccess::Write) && is_const_binding_name(name) {
+        diagnostics.push(module_diagnostic(module, "B0007",
+            "assignment targets a SCREAMING_SNAKE_CASE const binding", *span));
+        return Some(ScalarType::Error);
+    }
+    inference.record_resolved_namespace_place(base, target.source);
+    inference.record_place_type(place, ty);
+    Some(ty.clone())
+}
+
 fn projected_path_type_in_module(
     access: ProjectedAccess,
     place: &ScalarPlace,
@@ -6147,6 +6177,9 @@ fn projected_path_type_in_module(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
+    if let Some(ty) = check_namespace_place_in_module(place, module, modules, diagnostics, inference, access) {
+        return ty;
+    }
     let ty = match place {
         ScalarPlace::Name { .. } => check_place_type_in_module(
             place,
@@ -6460,6 +6493,11 @@ fn check_place_type_in_module(
     inference: &mut ScalarInferenceBuilder<'_>,
     raw_address: bool,
 ) -> ScalarType {
+    if let Some(ty) = check_namespace_place_in_module(
+        place, module, modules, diagnostics, inference, ProjectedAccess::Read,
+    ) {
+        return ty;
+    }
     match place {
         ScalarPlace::Name { name, span } => scope.get(name).cloned().unwrap_or_else(|| {
             diagnostics.push(module_diagnostic(module, "B0001", "unknown name", *span));

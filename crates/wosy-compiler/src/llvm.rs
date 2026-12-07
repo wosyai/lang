@@ -4304,7 +4304,7 @@ fn retain_assignment_destination<'ctx>(
         }
         crate::ScalarPlace::Index { base, index, .. }
             if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. })
-                && matches!(assignment_place_type(state, base), Some(ScalarType::Array { .. })) =>
+                && matches!(memory::qualified_projected_place_type(state, base, project)?, Some(ScalarType::Array { .. })) =>
         {
             Ok(AssignmentDestination::Existing(
                 memory::checked_fixed_assignment_element_pointer(context, state, base, index, project)?,
@@ -4584,7 +4584,7 @@ fn emit_project_assignment<'ctx, 'module>(
                 let (global, ty) = project_member_global(&names.scopes[*position], &target.target)?;
                 Ok((Some(ty.clone()), Some(global)))
             } else {
-                Ok((assignment_target_type(state, target), None))
+                Ok((memory::qualified_projected_place_type(state, &target.place, Some(ProjectCallScope { module, modules }))?, None))
             }
         })
         .collect::<Result<Vec<_>, String>>()?;

@@ -11341,3 +11341,42 @@ u64(i32) run = fn(mode) { inspect(make(mode)) };
         }
     }
 }
+
+#[test]
+fn imported_storage_projections_preserve_the_declared_global_on_both_targets() {
+    let main = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    let child = SourceIdentity::new("project".into(), "package".into(), "src/store.w".into(), "r1".into());
+    let source = parse_source(child.clone(), r#"%%start
+struct Record { u8 value; u8[2] bytes; }
+Record record = { .value = 1; .bytes = [2,3]; };
+u8[2] values = [4,5];
+%%end"#.into(), &[]);
+    assert!(source.diagnostics.is_empty(), "{:?}", source.diagnostics);
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let root = parse_source(main.clone(), r#"%%start
+data = namespace package "src/store.w";
+unit() update = fn {
+    data.record.value, data.record.bytes[0] = 9, 8;
+    data.values[1] = 7;
+};
+update();
+%%end"#.into(), &[]);
+        assert!(root.diagnostics.is_empty(), "{:?}", root.diagnostics);
+        let declarations = derive_scalar_declarations_from_cst(root.result.canonical_cst());
+        let span = declarations.namespaces().next().unwrap().span;
+        let project = prepare_scalar_project(vec![
+            (declarations, vec![ScalarNamespaceBinding {
+                binding: "data".into(),
+                target: child.clone(),
+                span,
+            }]),
+            (derive_scalar_declarations_from_cst(source.result.canonical_cst()), vec![]),
+        ], vec![child.clone(), main.clone()], ScalarPreparationInputs { target_layout })
+            .unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let build = analyze_scalar_build(&project);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).expect("qualified storage LLVM").to_text();
+        assert!(ir.contains(&project_global_name(&child, "record")), "{ir}");
+        assert!(ir.contains(&project_global_name(&child, "values")), "{ir}");
+    }
+}
