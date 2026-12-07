@@ -44,7 +44,8 @@ run(START);
 CASES = (
     ('untaken-write', 5, PROGRAM, 0, ''),
     ('reached-write-and-earlier-values', 3, PROGRAM, 0, ''),
-    ('bad-earlier-value-is-not-overwritten', 2, PROGRAM, 62, 'SAVED'),
+    ('bad-earlier-value-is-not-overwritten', 2, PROGRAM.replace('flipped == 1', 'flipped == 2'), 62, 'SAVED'),
+    ('two-bad-earlier-values-retain-quota', 2, PROGRAM, 62, 'SAVED'),
     ('bad-derived-value-is-not-overwritten', 3, PROGRAM.replace('4 - entry', '5 - entry'), 63, 'FLIPPED'),
     ('reached-write-changes-the-formal', 3, PROGRAM.replace('entry = 7;', 'entry = 6;'), 61, 'WRITE'),
 )
@@ -59,7 +60,8 @@ for output in ('native', 'wasm-wasip1'):
             for flags in ([], ['--all-errors']):
                 result = subprocess.run([CLI, 'check', '--main-flow-only', *flags], cwd=root,
                                         capture_output=True, text=True, timeout=15)
-                assert (result.returncode, result.stderr) == (code, diagnostic) and not result.stdout, (
-                    output, name, flags, (code, diagnostic), result)
+                expected = (code, 'SAVEDFLIPPED' if flags and name == 'two-bad-earlier-values-retain-quota' else diagnostic)
+                assert (result.returncode, result.stderr) == expected and not result.stdout, (
+                    output, name, flags, expected, result)
                 assert not (root / '.wosy/artifacts').exists(), 'Check must not build'
                 print('PASS', output, name, flags, flush=True)
