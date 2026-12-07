@@ -11178,8 +11178,7 @@ fn real_enum_typing_rejects_incomplete_matches_and_wrong_constructor_arity() {
         let source = source();
         let parsed = parse_source(source.clone(), text.into(), &[]);
         for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-            let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-            declarations.clear_enum_development_gate_for_internal_test();
+            let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
             let result = crate::prepare_scalar_project(vec![(declarations, Vec::new())],
                 vec![source.clone()], crate::ScalarPreparationInputs { target_layout });
             let rejection = result.err().expect("must reject an invalid enum program");
@@ -11205,8 +11204,7 @@ u8(Data) read = fn(sample) {
     let parsed = parse_source(source.clone(), text.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-        let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-        declarations.clear_enum_development_gate_for_internal_test();
+        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
         let err = crate::prepare_scalar_project(vec![(declarations, Vec::new())], vec![source.clone()],
             crate::ScalarPreparationInputs { target_layout }).err()
             .expect("equal arm types cannot be coerced to an incompatible receiver type");
@@ -11227,8 +11225,7 @@ fn match_payload_names_obey_the_same_lexical_namespace_as_local_bindings() {
         let parsed = parse_source(source.clone(), text, &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-            let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-            declarations.clear_enum_development_gate_for_internal_test();
+            let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
             let err = crate::prepare_scalar_project(vec![(declarations, Vec::new())], vec![source.clone()],
                 crate::ScalarPreparationInputs { target_layout }).err()
                 .expect("a match payload name must not shadow or collide in its case");

@@ -10144,12 +10144,8 @@ u8() inspect = fn {
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let parsed = parse_source(source.clone(), text.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-        let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-        // The feature remains gated in the public compiler until the complete
-        // pass, including ABI and ownership-bearing values, is qualified.
-        // Exercise the real preparation and emitter under that development gate.
-        assert_eq!(declarations.diagnostics().len(), 4);
-        declarations.clear_enum_development_gate_for_internal_test();
+        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        assert!(declarations.diagnostics().is_empty());
         let prepared = prepare_scalar_project(vec![(declarations, Vec::new())],
             vec![source.clone()], ScalarPreparationInputs { target_layout })
             .unwrap_or_else(|error| panic!("{target_layout:?}: {:?}", error.diagnostics));
@@ -10181,8 +10177,7 @@ u8() inspect = fn { read(make(7)) };
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let parsed = parse_source(source.clone(), text.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-        let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-        declarations.clear_enum_development_gate_for_internal_test();
+        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
         let prepared = prepare_scalar_project(vec![(declarations, Vec::new())],
             vec![source.clone()], ScalarPreparationInputs { target_layout })
             .unwrap_or_else(|error| panic!("{target_layout:?}: {:?}", error.diagnostics));
@@ -10217,8 +10212,7 @@ u8() inspect = fn {
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let parsed = parse_source(source.clone(), text.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-        let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-        declarations.clear_enum_development_gate_for_internal_test();
+        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
         let prepared = prepare_scalar_project(vec![(declarations, Vec::new())],
             vec![source.clone()], ScalarPreparationInputs { target_layout })
             .unwrap_or_else(|error| panic!("{target_layout:?}: {:?}", error.diagnostics));
@@ -10277,8 +10271,7 @@ enum Data { one(u8); two(u8, u8); }
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let parsed = parse_source(source.clone(), text.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-        let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-        declarations.clear_enum_development_gate_for_internal_test();
+        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
         let prepared = prepare_scalar_project(vec![(declarations, Vec::new())],
             vec![source.clone()], ScalarPreparationInputs { target_layout })
             .unwrap_or_else(|error| panic!("{target_layout:?}: {:?}", error.diagnostics));
@@ -10317,8 +10310,7 @@ u8() inspect = fn {
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let parsed = parse_source(source.clone(), text.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-        let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-        declarations.clear_enum_development_gate_for_internal_test();
+        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
         let prepared = prepare_scalar_project(vec![(declarations, Vec::new())],
             vec![source.clone()], ScalarPreparationInputs { target_layout })
             .unwrap_or_else(|error| panic!("{target_layout:?}: {:?}", error.diagnostics));
@@ -10346,8 +10338,7 @@ fn match_reports_missing_cases_and_distinct_output_positions() {
         let text = format!("%%start\nenum Data {{ one(u8); two(u8,u8); }}\n(u8,f64)(Data) read = fn(sample) {{ match (sample) {{ {match_body} }} }};\n%%end");
         let parsed = parse_source(source.clone(), text.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-        let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-        declarations.clear_enum_development_gate_for_internal_test();
+        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
         let result = prepare_scalar_project(vec![(declarations, Vec::new())], vec![source.clone()],
             ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 });
         let error = result.err().expect("reject invalid match");
@@ -10364,8 +10355,7 @@ fn enum_and_variant_names_obey_case_folding_in_their_own_namespaces() {
     ] {
         let parsed = parse_source(source.clone(), text.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-        let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-        declarations.clear_enum_development_gate_for_internal_test();
+        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
         let result = prepare_scalar_project(vec![(declarations, Vec::new())], vec![source.clone()],
             ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 });
         let error = result.err().expect("reject ASCII equivalent names in the same namespace");
@@ -10813,8 +10803,7 @@ u8(Data) read = fn(sample) {
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let parsed = parse_source(source.clone(), text.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-        let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-        declarations.clear_enum_development_gate_for_internal_test();
+        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
         let prepared = prepare_scalar_project(vec![(declarations, Vec::new())],
             vec![source.clone()], ScalarPreparationInputs { target_layout })
             .unwrap_or_else(|error| panic!("{target_layout:?}: {:?}", error.diagnostics));
@@ -10843,8 +10832,7 @@ u8(Data) read = fn(sample) {
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let parsed = parse_source(source.clone(), text.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-        let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-        declarations.clear_enum_development_gate_for_internal_test();
+        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
         let prepared = prepare_scalar_project(vec![(declarations, Vec::new())],
             vec![source.clone()], ScalarPreparationInputs { target_layout })
             .unwrap_or_else(|error| panic!("{target_layout:?}: {:?}", error.diagnostics));
@@ -10873,8 +10861,7 @@ u8() inspect = fn { if (rating > 2.0) { count + 1 } else { count } };
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let parsed = parse_source(source.clone(), text.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-        let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-        declarations.clear_enum_development_gate_for_internal_test();
+        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
         let prepared = prepare_scalar_project(vec![(declarations, Vec::new())],
             vec![source.clone()], ScalarPreparationInputs { target_layout })
             .unwrap_or_else(|error| panic!("{target_layout:?}: {:?}", error.diagnostics));
@@ -10896,8 +10883,7 @@ fn qualified_enum_constructor_and_match_share_the_defining_modules_layout() {
     let declarations = |source: &SourceIdentity, text: &str| {
         let parsed = parse_source(source.clone(), text.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-        let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-        declarations.clear_enum_development_gate_for_internal_test();
+        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
         declarations
     };
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
@@ -10948,8 +10934,7 @@ u8(Data) inspect = fn(sample) {
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let parsed = parse_source(source.clone(), text.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-        let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-        declarations.clear_enum_development_gate_for_internal_test();
+        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
         let prepared = prepare_scalar_project(vec![(declarations, Vec::new())],
             vec![source.clone()], ScalarPreparationInputs { target_layout })
             .unwrap_or_else(|error| panic!("{target_layout:?}: {:?}", error.diagnostics));

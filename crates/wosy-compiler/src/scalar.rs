@@ -2343,14 +2343,6 @@ pub struct ScalarSourceDeclarations {
 }
 
 impl ScalarSourceDeclarations {
-    #[cfg(test)]
-    pub(crate) fn clear_enum_development_gate_for_internal_test(&mut self) {
-        self.diagnostics.retain(|entry| !matches!(entry.message.as_str(),
-            "enum payload layout and construction are not implemented" |
-            "enum construction is not implemented" |
-            "value match is not implemented"));
-    }
-
     pub fn source(&self) -> &SourceIdentity {
         &self.source
     }
@@ -2640,28 +2632,6 @@ fn collect_scalar_diagnostics(
                     labels: vec![super::DiagnosticLabel {
                         kind: super::DiagnosticLabelKind::Primary,
                         span: SourceSpan::new(canonical.source.clone(), span),
-                        message: message.to_owned(),
-                    }],
-                    notes: Vec::new(),
-                });
-            }
-            NodeOrToken::Node(node)
-                if matches!(node.kind(), SyntaxKind::EnumPayload | SyntaxKind::EnumConstructor | SyntaxKind::MatchExpr) =>
-            {
-                let message = if node.kind() == SyntaxKind::EnumPayload {
-                    "enum payload layout and construction are not implemented"
-                } else if node.kind() == SyntaxKind::EnumConstructor {
-                    "enum construction is not implemented"
-                } else {
-                    "value match is not implemented"
-                };
-                strings.push(Diagnostic {
-                    code: "B0003".to_owned(),
-                    severity: DiagnosticSeverity::Error,
-                    message: message.to_owned(),
-                    labels: vec![DiagnosticLabel {
-                        kind: DiagnosticLabelKind::Primary,
-                        span: SourceSpan::new(canonical.source.clone(), wosy_syntax::byte_span(&node)),
                         message: message.to_owned(),
                     }],
                     notes: Vec::new(),
