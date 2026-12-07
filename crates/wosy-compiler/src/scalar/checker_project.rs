@@ -16126,7 +16126,7 @@ fn plan_closed_authored_roots(
             continue;
         }
         let symbolic_initialized = module < startup_count && !owner.may_enter_independently((module,item));
-        if allow_startup_scalars && closed_independent_boolean_root(body) {
+        if allow_startup_scalars && (closed_independent_boolean_root(body) || closed_independent_integer_leaf(body)) {
             // Keep the candidate in declaration order. Authenticated concrete
             // startup may discharge it; otherwise traverse its full input domain.
             callable_roots.push((module, item));
@@ -16438,6 +16438,14 @@ fn closed_independent_boolean_root(body: &FunctionCallSites) -> bool {
     matches!(body.boundary.results.as_slice(), [output] if output.ty == ScalarType::Bool)
         && body.call_occurrences.is_empty() && closed_startup_scalar_history(body)
         && !body.structure.has_ordinary_contextual_places()
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_independent_integer_leaf(body: &FunctionCallSites) -> bool {
+    matches!(body.boundary.results.as_slice(), [output] if is_integer_type(&output.ty))
+        && body.call_occurrences.is_empty() && closed_startup_scalar_history(body)
+        && !body.structure.has_ordinary_contextual_places()
+        && !body.structure.checker_has_bool_contextual_declaration
 }
 
 #[cfg(feature = "internal-checker")]
@@ -18229,6 +18237,9 @@ fn collect_unreached_authored_paths(
                 &work, None, false, super::checker_flow::HistoryFrameEffects::ClosedConditionalScalar, None,
                 |failure, steps| record((ordinal,item), failure, &[], steps))
                 .map(|(completion, _)| completion)
+        } else if proof_free_ranks && closed_independent_integer_leaf(body) {
+            super::checker_flow::search_independent_integer_leaf(body, &work,
+                |failure, steps| record((ordinal,item), failure, &[], steps))
         } else if proof_free_ranks && closed_independent_boolean_root(body) {
             // This declaration has no receiving call, but its return paths
             // and obligations must still be traced from unrestricted arguments.

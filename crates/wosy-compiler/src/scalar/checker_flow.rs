@@ -4597,6 +4597,52 @@ pub(super) fn search_callable_history_frame(
     Some((CallableHistoryCompletion::Exhausted(active), pieces))
 }
 
+#[cfg(feature = "internal-checker")]
+pub(super) fn search_independent_integer_leaf(
+    calls: &FunctionCallSites, work: &std::cell::Cell<usize>,
+    mut select: impl FnMut(IntegerCheckFailure<'_>, Vec<CallableHistoryStep>) -> Option<bool>,
+) -> Option<CallableHistoryCompletion> {
+    let [output] = calls.boundary.results.as_slice() else { return None; };
+    if !is_integer_type(&output.ty) || !calls.call_occurrences.is_empty() { return None; }
+    let history = std::cell::RefCell::new(CallableHistories {
+        shared: false, work, nodes: Vec::new(), interned: HashMap::new(),
+        step_owner: None, stopped: false, outgoing_call: None, scalar_return_steps: None,
+        unit_return_arity: None, unit_return_paths: None, received_unit_paths: None,
+    });
+    history.borrow().charge(calls.occurrences.len().saturating_add(calls.boundary.parameters.len()))?;
+    // There is no receiving call. Trace all exact typed return paths
+    // without attempting to cache or compose an invented caller receipt.
+    let mut cursor = ExactCallCursor::arbitrary_root(calls, &output.ty)?;
+    cursor.roots.callable_history = Some(&history);
+    if calls.structure.checker_has_extended_scalar_local { cursor.allow_extended_scalar_locals(); }
+    let mut unpublishable = false;
+    let progress = cursor.advance::<true>(calls, None, false, false, false, true, &mut |mut failure| {
+        let mut trace = history.borrow_mut();
+        let selected = (|| {
+            let node = failure.state.0.first()?.callable_history;
+            trace.charge(failure.state.0.len().saturating_add(failure.axes.len()))?;
+            let steps = trace.steps(node)?;
+            for row in &mut failure.state.0 {
+                if row.callable_history != node { return None; }
+                row.callable_history = 0;
+            }
+            select(failure, steps)
+        })();
+        match selected {
+            Some(true) => trace.stopped = true,
+            Some(false) => {}
+            None => { unpublishable = true; trace.stopped = true; }
+        }
+    });
+    if unpublishable { return None; }
+    if history.borrow().stopped { return Some(CallableHistoryCompletion::LimitReached); }
+    match progress? {
+        ExactCallProgress::Done { active, result: ActualCallResult::Unit | ActualCallResult::EmptyUnit } =>
+            Some(CallableHistoryCompletion::Exhausted(active)),
+        _ => None,
+    }
+}
+
 #[cfg(all(test, feature = "internal-checker"))]
 pub(super) fn test_prepare_pure_observed_return_argument(
     calls: &FunctionCallSites, input: &BigInt, storage: ProjectedStorage, allow_current: bool,
