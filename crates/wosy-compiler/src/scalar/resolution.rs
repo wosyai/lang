@@ -208,11 +208,37 @@ fn resolve_expression_types(
     }
 }
 
+fn resolve_assignment_selector_types(
+    place: &mut ScalarPlace,
+    resolve: &mut impl FnMut(&mut ScalarExpression),
+) {
+    match place {
+        ScalarPlace::Name { .. } => {}
+        ScalarPlace::Field { base, .. } => resolve_assignment_selector_types(base, resolve),
+        ScalarPlace::Index { base, index, .. } => {
+            resolve_assignment_selector_types(base, resolve);
+            resolve(index);
+        }
+        ScalarPlace::Dereference { pointer, .. } => resolve(pointer),
+    }
+}
+
 fn resolve_expression_type_operands(
     expression: &mut ScalarExpression,
     resolve: &mut dyn FnMut(&mut ScalarExpression),
 ) {
     match expression {
+        ScalarExpression::Assignment(assignment) => {
+            for target in &mut assignment.targets {
+                resolve_assignment_selector_types(&mut target.place, resolve);
+            }
+            for value in &mut assignment.values {
+                resolve(value);
+            }
+            if let Some(value) = assignment.values.first() {
+                assignment.value = value.clone();
+            }
+        }
         ScalarExpression::Binary { left, right, .. } => {
             resolve(left);
             resolve(right);
