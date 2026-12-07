@@ -57,6 +57,24 @@ VALID = {
             observed
         }
     """, 7, 7),
+    "named whole loan retires the original guarded nominal owner": ("""
+        Cell initialized =? { .value = 7; };
+        if (&initialized == null) { 0 } else {
+            *Cell reader = &initialized;
+            u8 observed = (*reader).value;
+            core.free(reader);
+            observed
+        }
+    """, 7, 7),
+    "opposite guarded arms can retire through a name or direct address": ("""
+        Cell initialized =? { .value = 7; };
+        if (&initialized == null) { 0 } else {
+            *Cell reader = &initialized;
+            u8 observed = (*reader).value;
+            if (flag) { core.free(reader); } else { core.free(&initialized); };
+            observed
+        }
+    """, 7, 7),
     "named loan retires its exact installed guarded nominal owner": ("""
         Cell initialized =? { .value = 7; };
         if (&initialized == null) { 0 } else {
@@ -227,6 +245,14 @@ VALID = {
 # Each rejection has a single ownership violation. Artifact construction must
 # fail with an ownership diagnostic identifying the conflicting place or loan.
 INVALID = {
+    "named whole loan cannot retire the original guarded nominal owner before its last use": """
+        Cell initialized =? { .value = 7; };
+        if (&initialized == null) { 0 } else {
+            *Cell reader = &initialized;
+            core.free(reader);
+            (*reader).value
+        }
+    """,
     "named loan cannot retire an installed guarded nominal owner before its last read": """
         Cell initialized =? { .value = 7; };
         if (&initialized == null) { 0 } else {

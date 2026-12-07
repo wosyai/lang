@@ -1305,6 +1305,13 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 && (is_integer_type(inner) || site.whole_copy)
                 && self.call_sites.structure.checked_types.places.get(&occurrence) == Some(inner.as_ref()) =>
                 Some(owner.clone()),
+            // A non-Copy nominal whole alias may exist on a reached
+            // present edge. Unlike a scalar root presence handle, making
+            // this borrow itself requires the allocation to be present.
+            ScalarPlace::Name { .. } if site.ty == **inner && matches!(&site.ty, ScalarType::Struct(_))
+                && !site.whole_copy
+                && self.call_sites.structure.checked_types.places.get(&occurrence) == Some(inner.as_ref()) =>
+                Some(owner.clone()),
             // A projected alias never serves as a root presence test. The
             // Borrow CFG point below must already see the same owner present.
             ScalarPlace::Index { .. } if aggregate::ordinary_value(inner)
@@ -2450,9 +2457,17 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 })();
                 let guarded_release = (|| {
                     if target != ResolvedCallTarget::Core(CoreOperationId::Free) { return None; }
+                    let argument = self.expression_ordinal(parent, OccurrenceEdge::CallArgument(0));
+                    if let [ScalarExpression::Name { span, .. }] = arguments.as_slice() {
+                        let Some(PlainNameIdentity::Lexical(alias)) =
+                            self.prepared_name_identity(argument, *span).ok().flatten() else { return None; };
+                        if self.proof_points.fallible_projected_aliases.contains(alias) { return None; }
+                        let owner = self.proof_points.fallible_aliases.get(alias)?;
+                        let site = self.proof_points.fallible_allocation_bindings.as_ref()?.get(owner)?;
+                        return (matches!(site.ty, ScalarType::Struct(_)) && !site.whole_copy).then(|| owner.clone());
+                    }
                     let [ScalarExpression::CheckedAddress { mutability: ScalarReferenceMutability::Shared,
                         place: ScalarPlace::Name { span, .. }, .. }] = arguments.as_slice() else { return None; };
-                    let argument = self.expression_ordinal(parent, OccurrenceEdge::CallArgument(0));
                     let place = self.place_ordinal(OccurrenceParent::Expression(argument), OccurrenceEdge::ExpressionPlace);
                     let PreparedPlaceRoot::Lexical(binding) = self.prepared_place_root(place, *span).ok().flatten()? else { return None; };
                     let original = self.proof_points.fallible_allocation_bindings.as_ref()
@@ -3689,10 +3704,13 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     return Err(self.missing_origin(span, binding, ReferenceAnalysisErrorReason::UnsupportedFallibleAllocationAccess));
                 }
                 if let Some(owner) = self.proof_points.fallible_aliases.get(&binding) {
-                    if !matches!(read_mode, ExpressionReadMode::DereferenceOperand) {
-                        return Err(self.missing_origin(span, binding, ReferenceAnalysisErrorReason::UnsupportedFallibleAllocationAccess));
+                    match read_mode {
+                        ExpressionReadMode::DereferenceOperand =>
+                            self.proof_points.fallible_alias_accesses.push((ordinal, owner.clone())),
+                        ExpressionReadMode::GuardedWholeReleaseArgument => {}
+                        _ => return Err(self.missing_origin(span, binding,
+                            ReferenceAnalysisErrorReason::UnsupportedFallibleAllocationAccess)),
                     }
-                    self.proof_points.fallible_alias_accesses.push((ordinal, owner.clone()));
                 }
                 if self.checked.contains(&binding) {
                     if self.origins.contains_key(&binding) {
@@ -7529,6 +7547,17 @@ impl<'a> ReferenceFlowBuilder<'a> {
             });
         }
         if let Some(owner) = alias_owner {
+            if matches!(primary, ScalarExpression::CheckedAddress { place, .. }
+                if matches!(place, ScalarPlace::Name { .. }))
+                && self.proof_points.fallible_allocation_bindings.as_ref().and_then(|sites| sites.get(&owner))
+                    .is_some_and(|site| matches!(site.ty, ScalarType::Struct(_)) && !site.whole_copy)
+            {
+                let origin = initializer.filter(|point| matches!(&self.cfg.points[point.0].kind,
+                    CfgPointKind::Borrow { place, .. } if place.binding == owner && place.projections.is_empty()))
+                    .ok_or_else(|| self.missing_context(expression_span(primary),
+                        ReferenceAnalysisErrorReason::MissingRequiredDereferenceOrigin))?;
+                self.proof_points.fallible_present_borrows.insert(origin);
+            }
             if matches!(primary, ScalarExpression::CheckedAddress { place, .. }
                 if !matches!(place, ScalarPlace::Name { .. }))
             {
@@ -11815,6 +11844,7 @@ struct ReferenceTransferCfg<'a> {
     widened_rebind_points: Option<&'a HashSet<CfgPointId>>,
     fallible_allocation_bindings: Option<&'a HashMap<ReferenceBindingId, super::control::GuardedAllocationBinding>>,
     fallible_aliases: Option<&'a HashMap<ReferenceBindingId, ReferenceBindingId>>,
+    fallible_present_borrows: Option<&'a HashSet<CfgPointId>>,
     checked_null_branches: Option<&'a BTreeMap<CfgPointId, Vec<(ReferenceBindingId, bool)>>>,
     guarded_allocation_edges: Option<&'a BTreeMap<CfgPointId, super::control::GuardedAllocationEdge>>,
     guarded_indexed_stores: Option<&'a HashSet<CfgPointId>>,
@@ -11872,6 +11902,7 @@ impl<'a> ReferenceTransferCfg<'a> {
                 .filter(|arguments| !arguments.is_empty()),
             fallible_allocation_bindings: proof.and_then(|proof| proof.fallible_allocation_bindings.as_ref()),
             fallible_aliases: proof.map(|proof| &proof.fallible_aliases).filter(|aliases| !aliases.is_empty()),
+            fallible_present_borrows: proof.map(|proof| &proof.fallible_present_borrows).filter(|borrows| !borrows.is_empty()),
             checked_null_branches: proof.map(|proof| &proof.checked_null_branches),
             guarded_allocation_edges: proof.map(|proof| &proof.guarded_allocation_edges),
             guarded_indexed_stores: proof.map(|proof| &proof.guarded_indexed_stores),
@@ -14952,9 +14983,10 @@ fn transfer_reference_facts(
             }
             if let CfgPointKind::Borrow { place, .. } = &point.kind {
                 if let Some(bindings) = cfg.fallible_allocation_bindings {
-                    if bindings.get(&place.binding).is_some_and(|site| site.has_indexed_extent()
-                        || (matches!(&site.ty, ScalarType::Struct(_)) && !place.projections.is_empty()
-                            && is_lexical_field_path(&place.projections)))
+                    if cfg.fallible_present_borrows.is_some_and(|borrows| borrows.contains(&id))
+                        || bindings.get(&place.binding).is_some_and(|site| site.has_indexed_extent()
+                            || (matches!(&site.ty, ScalarType::Struct(_)) && !place.projections.is_empty()
+                                && is_lexical_field_path(&place.projections)))
                     {
                         require_available_fallible_read(bindings, &state, &place.binding, point, false, &mut errors);
                     }
@@ -22506,6 +22538,7 @@ fn derive_function_specialized_copy_policies<'a>(
                         .filter(|arguments| !arguments.is_empty()),
                     fallible_allocation_bindings: template_result.proof_points.fallible_allocation_bindings.as_ref(),
                     fallible_aliases: Some(&template_result.proof_points.fallible_aliases).filter(|aliases| !aliases.is_empty()),
+                    fallible_present_borrows: Some(&template_result.proof_points.fallible_present_borrows).filter(|borrows| !borrows.is_empty()),
                     checked_null_branches: Some(&template_result.proof_points.checked_null_branches),
                     guarded_allocation_edges: Some(&template_result.proof_points.guarded_allocation_edges),
                     guarded_indexed_stores: Some(&template_result.proof_points.guarded_indexed_stores),
@@ -22881,11 +22914,19 @@ fn seal_guarded_scalar_allocations(
     for (point, binding) in &points.guarded_releases {
         let root = if bindings.contains_key(binding) { binding } else { installed_records.get(binding)?.0 };
         let release = cfg.points.get(point.0)?;
-        let CfgPointKind::Release { target: ReleaseTarget::Checked { candidates, .. } } = &release.kind else { return None; };
+        let CfgPointKind::Release { target: ReleaseTarget::Checked { candidates, address_point, .. } } =
+            &release.kind else { return None; };
         let [candidate] = candidates.as_slice() else { return None; };
         if &candidate.place.binding != binding || !candidate.place.projections.is_empty() { return None; }
+        let address = cfg.initial_points.get(address_point.0)?;
+        let named_alias = match &address.kind {
+            CfgPointKind::Read { binding: alias } if points.fallible_aliases.get(alias) == Some(binding)
+                && !points.fallible_projected_aliases.contains(alias) => Some(alias.declaration_span),
+            CfgPointKind::Borrow { place, .. } if &place.binding == binding && place.projections.is_empty() => None,
+            _ => return None,
+        };
         releases_by_owner.entry(root).or_default().push(GuardedOwnerRelease {
-            binding: binding.clone(), span: release.source_span.range, named_alias: None,
+            binding: binding.clone(), span: release.source_span.range, named_alias,
         });
     }
     // The solved release, not the lexical name, determines the owner.
@@ -23595,6 +23636,7 @@ fn build_function_reference_cfg(
                     .collect::<HashSet<_>>();
                 let origins = builder.cfg.initial_points.iter().filter_map(|point|
                     matches!(&point.kind, CfgPointKind::Borrow { place, .. } if is_guarded_projection(place)
+                        || builder.proof_points.fallible_present_borrows.contains(&point.id)
                         || (place.projections.is_empty() && installed_records.contains(&place.binding)))
                         .then_some(&point.source_span)).chain(moves.values().filter_map(|receipt|
                         builder.cfg.initial_points.get(receipt.moved.0).map(|point| &point.source_span)))
