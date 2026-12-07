@@ -4409,6 +4409,47 @@ fn derive_assignment(node: &CstNode) -> ScalarAssignment {
     }
 }
 
+fn derive_match(actual: &CstNode) -> ScalarExpression {
+    let scrutinee = actual.children().find(|child| child.kind() == SyntaxKind::Expression)
+        .expect("match scrutinee");
+    let arms = actual.children().filter(|child| child.kind() == SyntaxKind::MatchArm)
+        .map(|arm| {
+            let variant = direct_token(&arm, SyntaxKind::Identifier).expect("match variant");
+            let bindings = arm.children().find(|child| child.kind() == SyntaxKind::Parameters)
+                .into_iter()
+                .flat_map(|node| node.children_with_tokens().filter_map(NodeOrToken::into_token)
+                    .filter(|token| token.kind() == SyntaxKind::Identifier))
+                .map(|token| (token.text().to_owned(), token_span(&token))).collect();
+            let body = arm.children().find(|child| child.kind() == SyntaxKind::Block)
+                .expect("match arm body");
+            ScalarMatchArm {
+                variant: variant.text().to_owned(),
+                variant_span: token_span(&variant),
+                bindings,
+                tag: None,
+                payload_types: Vec::new(),
+                body: derive_block(&body),
+            }
+        }).collect();
+    ScalarExpression::Match { scrutinee: Box::new(derive_expression(&scrutinee)), arms,
+        scrutinee_type: None, span: wosy_syntax::byte_span(actual) }
+}
+
+fn derive_enum_constructor(actual: &CstNode) -> ScalarExpression {
+    let mut names = actual.children_with_tokens().filter_map(NodeOrToken::into_token)
+        .filter(|token| token.kind() == SyntaxKind::Identifier)
+        .map(|token| token.text().to_owned()).collect::<Vec<_>>();
+    let variant = names.pop().expect("variant identifier");
+    ScalarExpression::EnumConstructor {
+        enumeration: names.join("."),
+        variant,
+        arguments: actual.children().filter(|node| node.kind() == SyntaxKind::Expression)
+            .map(|node| derive_expression(&node)).collect(),
+        resolved: None,
+        span: wosy_syntax::byte_span(actual),
+    }
+}
+
 fn derive_expression(node: &CstNode) -> ScalarExpression {
     let wrapped;
     let actual = if node.kind() == SyntaxKind::Expression {
@@ -4418,45 +4459,8 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
         node
     };
     match actual.kind() {
-        SyntaxKind::MatchExpr => {
-            let scrutinee = actual.children().find(|child| child.kind() == SyntaxKind::Expression)
-                .expect("match scrutinee");
-            let arms = actual.children().filter(|child| child.kind() == SyntaxKind::MatchArm)
-                .map(|arm| {
-                    let variant = direct_token(&arm, SyntaxKind::Identifier).expect("match variant");
-                    let bindings = arm.children().find(|child| child.kind() == SyntaxKind::Parameters)
-                        .into_iter()
-                        .flat_map(|node| node.children_with_tokens().filter_map(NodeOrToken::into_token)
-                            .filter(|token| token.kind() == SyntaxKind::Identifier))
-                        .map(|token| (token.text().to_owned(), token_span(&token))).collect();
-                    let body = arm.children().find(|child| child.kind() == SyntaxKind::Block)
-                        .expect("match arm body");
-                    ScalarMatchArm {
-                        variant: variant.text().to_owned(),
-                        variant_span: token_span(&variant),
-                        bindings,
-                        tag: None,
-                        payload_types: Vec::new(),
-                        body: derive_block(&body),
-                    }
-                }).collect();
-            ScalarExpression::Match { scrutinee: Box::new(derive_expression(&scrutinee)), arms,
-                scrutinee_type: None, span: wosy_syntax::byte_span(actual) }
-        }
-        SyntaxKind::EnumConstructor => {
-            let mut names = actual.children_with_tokens().filter_map(NodeOrToken::into_token)
-                .filter(|token| token.kind() == SyntaxKind::Identifier)
-                .map(|token| token.text().to_owned()).collect::<Vec<_>>();
-            let variant = names.pop().expect("variant identifier");
-            ScalarExpression::EnumConstructor {
-                enumeration: names.join("."),
-                variant,
-                arguments: actual.children().filter(|node| node.kind() == SyntaxKind::Expression)
-                    .map(|node| derive_expression(&node)).collect(),
-                resolved: None,
-                span: wosy_syntax::byte_span(actual),
-            }
-        }
+        SyntaxKind::MatchExpr => derive_match(actual),
+        SyntaxKind::EnumConstructor => derive_enum_constructor(actual),
         SyntaxKind::IfExpr => {
             let mut children = actual.children();
             ScalarExpression::If {
