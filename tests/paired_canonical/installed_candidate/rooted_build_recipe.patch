@@ -510,10 +510,10 @@ index dfe6ec2..44c0276 100644
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/objects.rs b/crates/wosy-cli/src/artifact_reuse/objects.rs
 new file mode 100644
-index 0000000..79dac58
+index 0000000..d0e4bb8
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/objects.rs
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,264 @@
 +//! Candidate CAS admission for bytes whose exact artifact inputs and signer
 +//! have already been checked. This module neither selects nor runs an artifact.
 +use std::{
@@ -644,14 +644,21 @@ index 0000000..79dac58
 +    /// A missing object is a cache miss and never a current manifest.
 +    pub(super) fn retain(&self, digest: blake3::Hash, length: u64) -> io::Result<Option<ArtifactObject>> {
 +        use rustix::fs::{openat, Mode, OFlags};
-+        let mut input = match openat(&self.directory, digest.to_hex().as_str(), OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
++        let mut input = match openat(&self.directory, digest.to_hex().as_str(), OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY,
 +            Mode::empty())
 +        {
 +            Ok(file) => File::from(file),
 +            Err(rustix::io::Errno::NOENT) => return Ok(None),
 +            Err(error) => return Err(error.into()),
 +        };
-+        input.lock_shared()?;
++        if !input.metadata()?.is_file() {
++            return Err(io::Error::new(io::ErrorKind::InvalidData, "artifact CAS entry is not a regular file"));
++        }
++        match input.try_lock_shared() {
++            Ok(()) => (),
++            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
++            Err(std::fs::TryLockError::Error(error)) => return Err(error),
++        }
 +        let current = input.metadata()?;
 +        let owner = rustix::process::geteuid().as_raw();
 +        if !current.is_file() || current.uid() != owner || current.len() != length || current.nlink() != 1
@@ -741,6 +748,10 @@ index 0000000..79dac58
 +        assert!(cas.admit(&b"tampered output!"[..], digest, 16).is_err());
 +        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
 +        assert!(cas.retain(digest, 16).unwrap().is_none());
++        let malformed = scratch.join(digest.to_hex().as_str());
++        std::fs::create_dir(&malformed).unwrap();
++        assert!(matches!(cas.retain(digest, 16), Err(error) if error.kind() == io::ErrorKind::InvalidData));
++        std::fs::remove_dir(&malformed).unwrap();
 +        let held = cas.admit(&b"emitted artifact"[..], digest, 16).unwrap();
 +        assert_eq!(held.digest, digest);
 +        assert_eq!(held.length, 16);
@@ -749,6 +760,14 @@ index 0000000..79dac58
 +        use std::os::unix::fs::MetadataExt;
 +        assert_eq!(other.owned_file().metadata().unwrap().ino(), held.owned_file().metadata().unwrap().ino());
 +        assert_eq!(other.owned_file().metadata().unwrap().permissions().mode() & 0o222, 0);
++        let output_path = scratch.join(digest.to_hex().as_str());
++        drop(other);
++        drop(held);
++        let writer = File::open(output_path).unwrap();
++        writer.lock().unwrap();
++        assert!(cas.retain(digest, 16).unwrap().is_none(), "an unavailable optional cache must not pause Build");
++        writer.unlock().unwrap();
++        let held = cas.retain(digest, 16).unwrap().unwrap();
 +        let sealed = held.seal_for_run().unwrap();
 +        assert_eq!(sealed.digest, digest);
 +        let mut same_descriptor = sealed.file().try_clone().unwrap();
@@ -876,10 +895,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..dc3d0b2
+index 0000000..7406d31
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,1059 @@
+@@ -0,0 +1,1064 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -1026,8 +1045,10 @@ index 0000000..dc3d0b2
 +        if variants.is_empty() { return Ok(None); }
 +        let cas = match super::objects::ArtifactObjects::open_project(project) {
 +            Ok(cas) => cas,
-+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-+            Err(error) => return Err(error.into()),
++            // This cache directory has no role in selecting source or
++            // evaluating Check. An inaccessible or invalid optional cache
++            // grants no signed reuse; Build still demands ordinary IR.
++            Err(_) => return Ok(None),
 +        };
 +        let mut authorities = BTreeMap::new();
 +        for (namespace, (git, manifest)) in observe_locked_git_roster(
@@ -1877,7 +1898,7 @@ index 0000000..dc3d0b2
 +            canonical_manifest: claim, ..offer.clone()
 +        };
 +        let select_product = PreparedSignedCatalogue::prepare(
-+            &consumer, vec![("leaf".into(), definition, exact)],
++            &consumer, vec![("leaf".into(), definition.clone(), exact.clone())],
 +        ).unwrap().unwrap();
 +        assert_eq!(select_product.requests()[0].1.artifact_key, signed_offer.artifact_key);
 +        let secured = select_product.select(vec![("leaf".into(), vec![signed_offer])]).unwrap();
@@ -1889,6 +1910,9 @@ index 0000000..dc3d0b2
 +            "an intermediate symlink must not select a different workspace's cache");
 +        assert!(super::super::objects::ArtifactObjects::provision_project(&alias).is_err(),
 +            "receiving a roster cannot follow an intermediate symlink either");
++        assert!(PreparedSignedCatalogue::prepare(
++            &alias, vec![("leaf".into(), definition, exact)],
++        ).unwrap().is_none(), "unusable optional CAS must leave the requested source build available");
 +        let wrong_scope = wosy_protocol::BuildSourceSelection {
 +            target: "not-selected".into(), ..selected.clone()
 +        };
@@ -4567,7 +4591,7 @@ index 0000000..5b66da3
 +}
 diff --git a/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
 new file mode 100644
-index 0000000..3edf3be
+index 0000000..93af864
 --- /dev/null
 +++ b/crates/wosy-cli/src/declared_artifact_delivery.rs
 @@ -0,0 +1,883 @@
@@ -4667,7 +4691,7 @@ index 0000000..3edf3be
 +/// The independently selected, no-comptime portion of a named artifact
 +/// key. This type does not authorize a catalogue lookup: the actual builder
 +/// input closure still has to be observed by a separate owner.
-+#[derive(Debug, Eq, PartialEq)]
++#[derive(Clone, Debug, Eq, PartialEq)]
 +pub struct ObservedNamedArtifactInputs {
 +    pub roots: crate::artifact_reuse::ArtifactRoots,
 +    pub compiler_image: NodeId,
