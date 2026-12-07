@@ -162,7 +162,7 @@ index 0000000..035cfc9
 +    }
 +}
 diff --git a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
-index 8d3e53e..93b818f 100644
+index 8d3e53e..3a62bb9 100644
 --- a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
 +++ b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
 @@ -12,15 +12,25 @@ pub struct ExecutedOrdinaryGeneration {
@@ -245,7 +245,7 @@ index 8d3e53e..93b818f 100644
      }
 
      pub fn builder_elapsed(&self) -> Duration { self.builder_elapsed }
-@@ -80,6 +123,51 @@ impl ExecutedOrdinaryGeneration {
+@@ -80,6 +123,89 @@ impl ExecutedOrdinaryGeneration {
      }
  }
 
@@ -267,6 +267,44 @@ index 8d3e53e..93b818f 100644
 +}
 +
 +impl SelectedDeclaredOutput {
++    /// Assemble a revalidated signed dependency result into this Build's
++    /// ordinary selected output. The caller independently establishes
++    /// dependency ownership before choosing the signed input. No builder
++    /// command runs here and the roster publication remains atomic.
++    #[cfg(feature = "trusted-openssl3-verifier")]
++    pub(crate) fn accept_signed(
++        mut stage: StagedArtifactGeneration, name: &str, mut inputs: PendingBuilderInputs,
++        source: AcknowledgedSourceGeneration,
++        roster: &crate::declared_artifact_delivery::VerifiedDeclaredArtifacts,
++        config: &wosy_project::ProjectConfiguration,
++        signed: crate::artifact_reuse::SelectedLockedArtifact,
++    ) -> Result<Option<Self>, String> {
++        let root = Path::new(&source.selection().project);
++        if !stage.is_workspace_subdirectory(root).map_err(|error| error.to_string())?
++            || inputs.manifest.executable != stage.output_dir().join("main")
++            || inputs.manifest.direct_builder_entry.is_some()
++        {
++            return Err("signed artifact destination is not this generation's fresh member".into());
++        }
++        let Some(observed) = roster.observed_no_comptime_named_inputs(name, &source, config, &inputs)
++            .map_err(|error| error.to_string())? else { return Ok(None); };
++        let Some(codegen) = observed.codegen_with_observed_entry() else { return Ok(None); };
++        let key = crate::artifact_reuse::ArtifactKey::from_selected_inputs(&observed.roots, &codegen)
++            .map_err(|error| error.to_string())?;
++        let entry = observed.direct_builder.expect("a signed selection has an independently observed builder");
++        if super::ObservedDirectBuilder::observe(root, &inputs.builder) != Some(entry) {
++            return Err(format!("builder entry changed before accepting signed variant {name:?}"));
++        }
++        let Some((output, observation)) = signed.install_for_build(&mut stage, &key)
++            .map_err(|error| error.to_string())? else { return Ok(None); };
++        inputs.manifest.committed_builder_output = Some(observation);
++        inputs.manifest.direct_builder_entry = Some(*entry.bytes.as_bytes());
++        inputs.manifest.identity.builder_identity = super::bound_artifact_builder_identity(
++            &inputs.manifest.identity.builder_identity, inputs.manifest.direct_builder_entry);
++        let prepared = stage.prepare_with_output(&inputs.manifest, output).map_err(|error| error.to_string())?;
++        Ok(Some(Self { source, inputs, prepared, direct_builder_entry: Some(entry) }))
++    }
++
 +    pub fn retain(
 +        stage: StagedArtifactGeneration, store: &Path, name: &str, mut inputs: PendingBuilderInputs,
 +        source: AcknowledgedSourceGeneration, prior: &wosy_project::SelectedArtifactGeneration,
@@ -297,7 +335,7 @@ index 8d3e53e..93b818f 100644
  /// Exact rooted no-comptime compiler projection. It is not evidence that
  /// a particular LLVM partition was produced until comparison or readback.
  pub struct OrdinaryCompilerCut {
-@@ -151,6 +239,22 @@ impl VerifiedCompilerPartition {
+@@ -151,6 +277,22 @@ impl VerifiedCompilerPartition {
          Self { source, profile: profile.to_owned(), digest, key, retained: None }
      }
 
@@ -793,10 +831,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..d66f737
+index 0000000..34c9197
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,781 @@
+@@ -0,0 +1,817 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -902,9 +940,27 @@ index 0000000..d66f737
 +/// Variant-specific signed selection, holding the verified bytes rather
 +/// than reopening a filename at execution. The caller's already selected
 +/// Run plan owns runner, arguments and mounts; none can select another blob.
-+pub(super) struct SelectedLockedArtifact {
++pub(crate) struct SelectedLockedArtifact {
 +    pub(super) variant: super::ArtifactKey,
 +    pub(super) image: super::objects::ImmutableArtifactImage,
++}
++
++impl SelectedLockedArtifact {
++    /// The only path from a catalogue candidate to a named local output.
++    /// Compare against the consumer's freshly selected key before reading
++    /// the sealed image, and use the stage's normal owned publication.
++    pub(crate) fn install_for_build(
++        self, stage: &mut wosy_project::StagedArtifactGeneration, expected: &super::ArtifactKey,
++    ) -> Result<Option<(wosy_project::StagedOutput, wosy_project::CommittedBuilderOutput)>> {
++        if self.variant != *expected { return Ok(None); }
++        let file = self.image.file();
++        let observation = wosy_project::CommittedBuilderOutput {
++            bytes: file.metadata()?.len(), digest: *self.image.digest.as_bytes(),
++        };
++        let output = stage.install_verified_output(file, &observation)?;
++        stage.record_captured_cache_receipt(expected.digest(), &output)?;
++        Ok(Some((output, observation)))
++    }
 +}
 +
 +pub(super) fn select_locked_artifact(
@@ -1528,6 +1584,24 @@ index 0000000..d66f737
 +        let rooted = select_catalogue_roster_for_selected_source(&selected, &rooted_variants, &cas, &graph).unwrap();
 +        assert_eq!(rooted.iter().map(|variant| variant.as_ref().map(|selected| selected.image.digest)).collect::<Vec<_>>(),
 +            vec![Some(digest), Some(other_digest)]);
++        let staged_namespace = consumer.join("qualified-signed-output");
++        std::fs::create_dir(&staged_namespace).unwrap();
++        use std::os::unix::fs::PermissionsExt;
++        std::fs::set_permissions(&staged_namespace, std::fs::Permissions::from_mode(0o700)).unwrap();
++        let mut stage = wosy_project::StagedArtifactGeneration::create(&staged_namespace).unwrap();
++        let mut held = rooted.into_iter();
++        let current_key = super::super::ArtifactKey::from_selected_inputs(&roots, &codegen).unwrap();
++        let wrong_key = super::super::ArtifactKey::from_selected_inputs(&other_roots, &other_codegen).unwrap();
++        assert!(held.next().unwrap().unwrap().install_for_build(&mut stage, &wrong_key).unwrap().is_none());
++        assert!(!stage.output_dir().join("main").exists());
++        let reselected = select_catalogue_roster_for_selected_source(
++            &selected, &rooted_variants[..1], &cas, &graph).unwrap().remove(0).unwrap();
++        let (_, observation) = reselected.install_for_build(&mut stage, &current_key).unwrap().unwrap();
++        assert_eq!(observation.digest, *digest.as_bytes());
++        assert_eq!(std::fs::read(stage.output_dir().join("main")).unwrap(), binary);
++        assert!(!staged_namespace.join("artifact-manifest.json").exists(), "admission alone must not select Run");
++        drop(stage);
++
 +        let wrong_scope = wosy_protocol::BuildSourceSelection {
 +            target: "not-selected".into(), ..selected.clone()
 +        };
@@ -1579,7 +1653,7 @@ index 0000000..d66f737
 +
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse.rs b/crates/wosy-cli/src/artifact_reuse.rs
-index a4d17d6..8c3bdf3 100644
+index a4d17d6..86256f9 100644
 --- a/crates/wosy-cli/src/artifact_reuse.rs
 +++ b/crates/wosy-cli/src/artifact_reuse.rs
 @@ -22,6 +22,12 @@ pub struct ArtifactRoots {
@@ -1682,7 +1756,7 @@ index a4d17d6..8c3bdf3 100644
      }
 
      #[test]
-@@ -176,3 +197,12 @@ mod tests {
+@@ -176,3 +197,15 @@ mod tests {
          assert_eq!(ArtifactKey::from_selected_inputs(&roots, &codegen).unwrap().digest(), &old);
      }
  }
@@ -1695,6 +1769,9 @@ index a4d17d6..8c3bdf3 100644
 +
 +#[cfg(all(target_os = "linux", feature = "trusted-openssl3-verifier"))]
 +mod signer;
++
++#[cfg(all(target_os = "linux", feature = "trusted-openssl3-verifier"))]
++pub(crate) use signer::SelectedLockedArtifact;
 diff --git a/crates/wosy-cli/src/authored_cst_wire.rs b/crates/wosy-cli/src/authored_cst_wire.rs
 new file mode 100644
 index 0000000..cf97800
@@ -17699,7 +17776,7 @@ index 1f77394..c14bda5 100644
  }
 
 diff --git a/crates/wosy-project/src/packages/artifact_generation.rs b/crates/wosy-project/src/packages/artifact_generation.rs
-index 7f7dada..8ea4cb9 100644
+index 7f7dada..02efa1e 100644
 --- a/crates/wosy-project/src/packages/artifact_generation.rs
 +++ b/crates/wosy-project/src/packages/artifact_generation.rs
 @@ -44,9 +44,509 @@ pub struct StagedArtifactGeneration {
@@ -18318,7 +18395,7 @@ index 7f7dada..8ea4cb9 100644
          let current = self.require_generation_directory(GitDirectory::open_absolute(self.generation_directory_path()?)?)?;
          let manifest = current.source(Path::new(MANIFEST)).map_err(io::Error::other)?
              .ok_or_else(|| io::Error::other("committed builder manifest is missing"))?;
-@@ -453,6 +985,24 @@ impl StagedArtifactGeneration {
+@@ -453,6 +985,65 @@ impl StagedArtifactGeneration {
          Ok(())
      }
 
@@ -18340,10 +18417,51 @@ index 7f7dada..8ea4cb9 100644
 +        Ok(())
 +    }
 +
++    /// Put an exact already-authorized binary into this fresh generation.
++    /// No cache path, signature or tool result is accepted as authorization
++    /// here: the caller must hold the independently verified bytes.
++    #[doc(hidden)]
++    pub fn install_verified_output(
++        &self, mut input: impl Read, expected: &CommittedBuilderOutput,
++    ) -> io::Result<StagedOutput> {
++        use std::os::unix::fs::PermissionsExt;
++        if expected.bytes == 0 {
++            return Err(io::Error::other("cannot install an empty signed output"));
++        }
++        let name = self.descriptor.join(OUTPUT);
++        let mut file = open_new(&name)?;
++        let verified = (|| -> io::Result<_> {
++            let mut digest = blake3::Hasher::new();
++            let mut remaining = expected.bytes;
++            let mut buffer = [0u8; 32 * 1024];
++            while remaining > 0 {
++                let length = remaining.min(buffer.len() as u64) as usize;
++                let piece = &mut buffer[..length];
++                input.read_exact(piece)?;
++                file.write_all(piece)?;
++                digest.update(piece);
++                remaining -= length as u64;
++            }
++            if input.read(&mut buffer[..1])? != 0 || digest.finalize().as_bytes() != &expected.digest {
++                return Err(io::Error::other("verified output no longer matches its accepted content"));
++            }
++            file.set_permissions(fs::Permissions::from_mode(0o500))?;
++            let identity = OutputIdentity::from_metadata(&file.metadata()?);
++            if identity.uid != owner() || identity.links != 1 || identity.size != expected.bytes {
++                return Err(io::Error::other("installed artifact output has different custody"));
++            }
++            let output = StagedOutput { file, identity, observation: Some(expected.clone()) };
++            output.verify_at(&self.dir, Path::new(OUTPUT))?;
++            Ok(output)
++        })();
++        if verified.is_err() { let _ = fs::remove_file(&name); }
++        verified
++    }
++
      pub fn capture_output(&self) -> io::Result<StagedOutput> {
          let file = self.dir.source(Path::new(OUTPUT)).map_err(io::Error::other)?
              .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "artifact generation has no executable"))?;
-@@ -469,15 +1019,56 @@ impl StagedArtifactGeneration {
+@@ -469,15 +1060,56 @@ impl StagedArtifactGeneration {
      }
 
      /// Carry the completed output descriptor through pointer preparation.
@@ -18403,7 +18521,7 @@ index 7f7dada..8ea4cb9 100644
          if output.observation != manifest.committed_builder_output {
              return Err(io::Error::other("artifact manifest does not match the held builder observation"));
          }
-@@ -504,7 +1095,7 @@ impl StagedArtifactGeneration {
+@@ -504,7 +1136,7 @@ impl StagedArtifactGeneration {
          self.pending_pointer = Some(pointer);
          let pointer = fill_held(file, &bytes)?;
          self.publication = Some(HeldPublication { manifest, pointer });
@@ -18412,7 +18530,7 @@ index 7f7dada..8ea4cb9 100644
      }
  }
 
-@@ -552,6 +1143,17 @@ impl PreparedArtifactGeneration {
+@@ -552,6 +1184,17 @@ impl PreparedArtifactGeneration {
      /// around this short cut. Return the specific generation manifest, not
      /// the mutable current path. Atomic replacement, not crash durability.
      pub fn publish(self) -> io::Result<PathBuf> {
@@ -18430,7 +18548,7 @@ index 7f7dada..8ea4cb9 100644
          let mut stage = self.0;
          let current_parent = GitDirectory::new(GitDirectory::open_absolute(&stage.parent_path)?)
              .map_err(io::Error::other)?;
-@@ -568,12 +1170,28 @@ impl PreparedArtifactGeneration {
+@@ -568,12 +1211,28 @@ impl PreparedArtifactGeneration {
              .map_err(|error| io::Error::other(format!("prepared generation manifest changed: {error}")))?;
          publication.pointer.verify_at(&stage.parent, &stage.name.with_extension("manifest"))
              .map_err(|error| io::Error::other(format!("prepared generation pointer changed: {error}")))?;
@@ -18462,7 +18580,7 @@ index 7f7dada..8ea4cb9 100644
      }
  }
 
-@@ -704,6 +1322,7 @@ mod tests {
+@@ -704,6 +1363,7 @@ mod tests {
              source_observations: Vec::new(),
              comptime: None,
              committed_builder_output: None,
