@@ -4016,6 +4016,11 @@ fn derive_type(node: &CstNode) -> ScalarType {
                 .descendants()
                 .find(|child| child.kind() == SyntaxKind::CallableOutput)
                 .expect("callable output");
+            let mut suffixes = actual.children().filter(|child| child.kind() == SyntaxKind::CallableTypeSuffix).peekable();
+            let actual_span = wosy_syntax::byte_span(&actual);
+            let mut signature_span = suffixes.peek().map_or(actual_span, |suffix| {
+                ByteSpan::new(actual_span.start, wosy_syntax::byte_span(suffix).start)
+            });
             let outputs = ScalarOutputSequence {
                 outputs: output
                     .children()
@@ -4024,20 +4029,31 @@ fn derive_type(node: &CstNode) -> ScalarType {
                         span: wosy_syntax::byte_span(&child),
                     })
                     .collect(),
-                span: wosy_syntax::byte_span(&actual),
+                span: signature_span,
             };
-            let parameters = actual
-                .children()
-                .filter(|child| child.kind() != SyntaxKind::CallableOutput)
-                .filter(|child| child.kind() == SyntaxKind::Punctuation)
-                .filter(|child| child.text() != "(")
-                .filter(|child| child.text() != ")")
-                .map(|child| derive_callable_array_type(&child))
-                .collect();
-            ScalarType::Callable {
-                outputs,
-                parameters,
+            let parameter_types = |group: &CstNode| {
+                group.children()
+                    .filter(|child| child.kind() == SyntaxKind::Punctuation)
+                    .filter(|child| child.text() != "(")
+                    .filter(|child| child.text() != ")")
+                    .map(|child| derive_callable_array_type(&child))
+                    .collect()
+            };
+            let mut signature = ScalarType::Callable { outputs, parameters: parameter_types(&actual) };
+            // Each additional group makes the preceding signature its single output.
+            // Parenthesized output spelling continues to derive the same type.
+            for suffix in suffixes {
+                let previous_span = signature_span;
+                signature_span = ByteSpan::new(actual_span.start, wosy_syntax::byte_span(&suffix).end);
+                signature = ScalarType::Callable {
+                    parameters: parameter_types(&suffix),
+                    outputs: ScalarOutputSequence {
+                        outputs: vec![ScalarOutput { ty: signature, span: previous_span }],
+                        span: signature_span,
+                    },
+                };
             }
+            signature
         }
         _ => {
             let token = actual

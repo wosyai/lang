@@ -100,6 +100,7 @@ pub enum SyntaxKind {
     MatchArm,
     EnumConstructor,
     CompoundAssignmentOperator,
+    CallableTypeSuffix,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -199,6 +200,7 @@ impl Language for WosyLanguage {
             87 => SyntaxKind::MatchArm,
             88 => SyntaxKind::EnumConstructor,
             89 => SyntaxKind::CompoundAssignmentOperator,
+            90 => SyntaxKind::CallableTypeSuffix,
             _ => panic!("invalid syntax kind: {}", raw.0),
         }
     }
@@ -911,6 +913,7 @@ fn kind(rule: Rule) -> SyntaxKind {
         Rule::item => SyntaxKind::Item,
         Rule::type_spec => SyntaxKind::TypeSpec,
         Rule::callable_type => SyntaxKind::CallableType,
+        Rule::callable_type_suffix => SyntaxKind::CallableTypeSuffix,
         Rule::type_name => SyntaxKind::TypeName,
         Rule::qualified_type => SyntaxKind::QualifiedType,
         Rule::raw_pointer_type => SyntaxKind::RawPointerType,

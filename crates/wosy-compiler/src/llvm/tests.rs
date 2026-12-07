@@ -11698,3 +11698,35 @@ if (apply(inputs.source) != 22 || inputs.source[0] != 21) { core.system_panic();
             && line.contains("{ ptr, i64 }")), "{llvm}");
     }
 }
+
+#[test]
+fn chained_callable_type_preserves_inner_and_outer_parameters() {
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let text = r#"%%start
+u8(u8) increment = fn(number) { number + 1 };
+u8(u8) identity = fn(number) { number };
+u8(u8)(bool) choose = fn(enable) {
+    if (enable) { increment } else { identity }
+};
+(u8(u8))(bool) same = choose;
+u8(u8) first = same(true);
+u8(u8) second = choose(false);
+if (first(7) != 8 || second(7) != 7) { core.system_panic(); };
+%%end"#;
+        let parsed = parse_source(source(), text.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        let root = declarations.source.clone();
+        let prepared = prepare_scalar_project(
+            vec![(declarations, Vec::new())],
+            vec![root],
+            ScalarPreparationInputs { target_layout },
+        ).unwrap_or_else(|error| panic!("{target_layout:?}: {:?}", error.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+        for result in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let ir = result.expect("lower both callable signatures to the same nested ABI").to_text();
+            assert!(ir.lines().any(|line| line.contains("call i8 %callable_code")), "{ir}");
+        }
+    }
+}
