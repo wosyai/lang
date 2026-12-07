@@ -4754,10 +4754,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..ac807a5
+index 0000000..bf5a3a4
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1469 @@
+@@ -0,0 +1,1506 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -6146,7 +6146,7 @@ index 0000000..ac807a5
 +                    &store, "app", "dev", "main", &names).unwrap().unwrap();
 +                let (_, old_secondary) = wosy_project::StagedArtifactRoster::open_variant(
 +                    &store, "app", "dev", "secondary", &names).unwrap().unwrap();
-+                fs::write(&manifest_path, changed_builder).unwrap();
++                fs::write(&manifest_path, &changed_builder).unwrap();
 +                let new_variant = publish_build_source(&root, &edited, &mut state, &reopened);
 +                let (result, staged) = qualify(&mut state, new_variant.root);
 +                result.unwrap();
@@ -6162,6 +6162,43 @@ index 0000000..ac807a5
 +                assert!(secondary.manifest().executable.starts_with(staged.join("secondary")));
 +                main.verify_committed_builder_output().unwrap();
 +                secondary.verify_committed_builder_output().unwrap();
++
++                let third = format!(r#"{changed_builder}
++[targets.app.artifacts.third]
++artifact = "NewStdio"
++[targets.app.artifacts.third.profiles.dev]
++backend = "llvm"
++output = "{output}"
++builder = "never"
++run_runner = "never"
++"#);
++                fs::write(&manifest_path, third).unwrap();
++                let expanded = publish_build_source(&root, &edited, &mut state, &reopened);
++                let (result, new_directory) = qualify(&mut state, expanded.root);
++                result.unwrap();
++                assert_eq!(fs::read(&invocation_log).unwrap(), b"main\nsecondary\nmain\nsecondary\nthird\n",
++                    "adding a variant only invokes its builder");
++                let extended = std::collections::BTreeSet::from(["main".into(), "secondary".into(), "third".into()]);
++                for (name, expected) in [("main", main.manifest().executable.clone()),
++                    ("secondary", secondary.manifest().executable.clone())] {
++                    let (_, retained) = wosy_project::StagedArtifactRoster::open_variant(
++                        &store, "app", "dev", name, &extended).unwrap().unwrap();
++                    assert_eq!(retained.manifest().executable, expected);
++                    assert!(retained.manifest_path().starts_with(new_directory.join(name)));
++                }
++                // Removing a variant does not select the old roster for Run.
++                // It publishes an exact new selection, retaining its outputs.
++                fs::write(&manifest_path, changed_builder).unwrap();
++                let reduced = publish_build_source(&root, &edited, &mut state, &reopened);
++                qualify(&mut state, reduced.root).0.unwrap();
++                assert_eq!(fs::read(&invocation_log).unwrap(), b"main\nsecondary\nmain\nsecondary\nthird\n");
++                for (name, expected) in [("main", main.manifest().executable.clone()),
++                    ("secondary", secondary.manifest().executable.clone())] {
++                    let (root, retained) = wosy_project::StagedArtifactRoster::open_variant(
++                        &store, "app", "dev", name, &names).unwrap().unwrap();
++                    assert_eq!(root, reduced.root.0);
++                    assert_eq!(retained.manifest().executable, expected);
++                }
 +            }
 +            let before = fs::read(store.join("current-artifact-roster.json")).unwrap();
 +            // Restarting a reader must not silently accept a partial roster.
@@ -7838,7 +7875,7 @@ index 17d97ab..2426405 100644
      }
  }
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..5c9f84a 100644
+index df9c9fd..9857e0d 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
 @@ -1,4 +1,4 @@
@@ -8149,8 +8186,8 @@ index df9c9fd..5c9f84a 100644
 +    let mut candidates = Vec::new();
 +    let mut generation = None;
 +    for (name, pending) in builders {
-+        let Some((published_source, candidate)) = wosy_project::StagedArtifactRoster::open_variant(
-+            namespace, &selected.target, profile, name, &names,
++        let Some((published_source, candidate)) = wosy_project::StagedArtifactRoster::open_unchanged_variant_for_build(
++            namespace, &selected.target, profile, name, &names, selected.root.0,
 +        ).map_err(|error| error.to_string())? else { return Ok(false); };
 +        if published_source != selected.root.0 { return Ok(false); }
 +        let generation_id = candidate.manifest_path().strip_prefix(namespace).map_err(|error| error.to_string())?
@@ -8193,8 +8230,8 @@ index df9c9fd..5c9f84a 100644
 +        }
 +    }
 +    let (first_name, first, _, _) = &candidates[0];
-+    let current = wosy_project::StagedArtifactRoster::open_variant(
-+        namespace, &selected.target, profile, first_name, &names,
++    let current = wosy_project::StagedArtifactRoster::open_unchanged_variant_for_build(
++        namespace, &selected.target, profile, first_name, &names, selected.root.0,
 +    ).map_err(|error| error.to_string())?;
 +    Ok(current.is_some_and(|(source, member)|
 +        source == selected.root.0 && member.manifest_path() == first.manifest_path()))
@@ -8297,7 +8334,7 @@ index df9c9fd..5c9f84a 100644
 +        builder.manifest.executable = stage.output_dir().join("main");
 +        let (entry, local_cache_key) = entries[name.as_str()];
 +        if let (Some(entry), Some(key)) = (entry, local_cache_key) {
-+            if let Some((_, prior)) = wosy_project::StagedArtifactRoster::open_variant(
++            if let Some((_, prior)) = wosy_project::StagedArtifactRoster::open_variant_for_build(
 +                store, target, profile, name, &names,
 +            ).map_err(|error| error.to_string())? {
 +                let alternate = PendingBuilderInputs { manifest: builder.manifest.clone(), builder: builder.builder.clone() };
@@ -17060,10 +17097,10 @@ index 1f77394..c14bda5 100644
  }
 
 diff --git a/crates/wosy-project/src/packages/artifact_generation.rs b/crates/wosy-project/src/packages/artifact_generation.rs
-index 7f7dada..531e9c6 100644
+index 7f7dada..9966697 100644
 --- a/crates/wosy-project/src/packages/artifact_generation.rs
 +++ b/crates/wosy-project/src/packages/artifact_generation.rs
-@@ -44,9 +44,314 @@ pub struct StagedArtifactGeneration {
+@@ -44,9 +44,356 @@ pub struct StagedArtifactGeneration {
      builder_inputs: Option<HeldBuilderInputs>,
  }
 
@@ -17225,7 +17262,31 @@ index 7f7dada..531e9c6 100644
 +    pub fn open_variant(parent_path: &Path, target: &str, profile: &str, variant: &str,
 +        expected_members: &std::collections::BTreeSet<String>) -> io::Result<Option<([u8; 32], SelectedArtifactGeneration)>>
 +    {
-+        if !one_name(Path::new(variant)) {
++        Self::open_variant_for(parent_path, target, profile, variant, expected_members, false, None)
++    }
++
++    /// A candidate is attached to one variant, not to the old roster's
++    /// membership. Build may add or drop declared variants. Run must still
++    /// select only an exact fresh and complete roster.
++    pub fn open_variant_for_build(
++        parent_path: &Path, target: &str, profile: &str, variant: &str,
++        expected_members: &std::collections::BTreeSet<String>,
++    ) -> io::Result<Option<([u8; 32], SelectedArtifactGeneration)>> {
++        Self::open_variant_for(parent_path, target, profile, variant, expected_members, true, None)
++    }
++
++    pub fn open_unchanged_variant_for_build(
++        parent_path: &Path, target: &str, profile: &str, variant: &str,
++        expected_members: &std::collections::BTreeSet<String>, source: [u8; 32],
++    ) -> io::Result<Option<([u8; 32], SelectedArtifactGeneration)>> {
++        Self::open_variant_for(parent_path, target, profile, variant, expected_members, true, Some(source))
++    }
++
++    fn open_variant_for(
++        parent_path: &Path, target: &str, profile: &str, variant: &str,
++        expected_members: &std::collections::BTreeSet<String>, prior_roster: bool, required_source: Option<[u8; 32]>,
++    ) -> io::Result<Option<([u8; 32], SelectedArtifactGeneration)>> {
++        if !one_name(Path::new(variant)) || !expected_members.contains(variant) {
 +            return Err(io::Error::other("invalid declared artifact name"));
 +        }
 +        let parent = GitDirectory::new(open_parent(parent_path)?).map_err(io::Error::other)?;
@@ -17234,19 +17295,30 @@ index 7f7dada..531e9c6 100644
 +        let limit = roster_pointer_limit(target, profile, expected_members)?;
 +        file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
 +        if bytes.len() as u64 > limit {
++            // A different prior roster may legitimately have more members.
++            // A cold Build needs no authority from an oversized old pointer.
++            if prior_roster { return Ok(None); }
 +            return Err(io::Error::other("artifact roster pointer exceeds its byte limit"));
 +        }
 +        let pointer: ArtifactRosterPointer = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
 +        let generation = pointer.generation.to_str().and_then(|value| value.strip_prefix("roster-"))
 +            .and_then(|id| uuid::Uuid::parse_str(id).ok());
 +        if pointer.target != target || pointer.profile != profile || !one_name(&pointer.generation)
-+            || generation.is_none() || !expected_members.iter().eq(pointer.members.keys())
++            || generation.is_none()
 +            || serde_json::to_vec(&pointer).map_err(io::Error::other)? != bytes
 +        {
 +            return Err(io::Error::other("artifact roster pointer belongs to another selection"));
 +        }
-+        let held = parent.directory(&pointer.generation).map_err(io::Error::other)?
-+            .ok_or_else(|| io::Error::other("selected artifact roster generation is missing"))?;
++        if required_source.is_some_and(|source| pointer.source != source) {
++            return Ok(None);
++        }
++        if (!prior_roster || required_source.is_some()) && !expected_members.iter().eq(pointer.members.keys()) {
++            return Err(io::Error::other("selected artifact roster has a different member set"));
++        }
++        let Some(held) = parent.directory(&pointer.generation).map_err(io::Error::other)? else {
++            if prior_roster { return Ok(None); }
++            return Err(io::Error::other("selected artifact roster generation is missing"));
++        };
 +        for (key, manifest) in &pointer.members {
 +            let mut pieces = manifest.components();
 +            use std::path::Component::Normal;
@@ -17256,12 +17328,19 @@ index 7f7dada..531e9c6 100644
 +                || !matches!(pieces.next(), Some(Normal(name)) if name.to_str().and_then(|name| name.strip_prefix("build-"))
 +                    .and_then(|id| uuid::Uuid::parse_str(id).ok()).is_some())
 +                || pieces.next() != Some(Normal(std::ffi::OsStr::new(MANIFEST)))
-+                || pieces.next().is_some() || held.source(manifest).map_err(io::Error::other)?.is_none()
++                || pieces.next().is_some()
 +            {
-+                return Err(io::Error::other("selected artifact roster has an absent or invalid member"));
++                return Err(io::Error::other("selected artifact roster has an invalid member path"));
++            }
++            if held.source(manifest).map_err(io::Error::other)?.is_none() {
++                if prior_roster { return Ok(None); }
++                return Err(io::Error::other("selected artifact roster has an absent member"));
 +            }
 +        }
-+        let expected = pointer.members.get(variant).ok_or_else(|| io::Error::other("artifact variant was not published"))?;
++        let Some(expected) = pointer.members.get(variant) else {
++            if prior_roster { return Ok(None); }
++            return Err(io::Error::other("artifact variant was not published"));
++        };
 +        let directory = parent_path.join(&pointer.generation);
 +        let manifest_path = directory.join(expected);
 +        let member_path = manifest_path.parent().ok_or_else(|| io::Error::other("missing selected member directory"))?;
@@ -17379,7 +17458,7 @@ index 7f7dada..531e9c6 100644
 
  /// Holds the actual completed output inode, not an open-by-name promise.
  #[doc(hidden)]
-@@ -114,6 +419,7 @@ impl StagedOutput {
+@@ -114,6 +461,7 @@ impl StagedOutput {
  #[doc(hidden)]
  pub struct SelectedArtifactGeneration {
      _directory: GitDirectory,
@@ -17387,7 +17466,7 @@ index 7f7dada..531e9c6 100644
      manifest_path: PathBuf,
      manifest: ArtifactManifest,
      manifest_digest: blake3::Hash,
-@@ -127,6 +433,8 @@ pub struct SelectedArtifactGeneration {
+@@ -127,6 +475,8 @@ pub struct SelectedArtifactGeneration {
  pub struct HeldSelectedArtifactRun<'a> {
      selected: &'a SelectedArtifactGeneration,
      _reservation: File,
@@ -17396,7 +17475,7 @@ index 7f7dada..531e9c6 100644
  }
 
  impl HeldSelectedArtifactRun<'_> {
-@@ -196,7 +504,7 @@ impl SelectedArtifactGeneration {
+@@ -196,7 +546,7 @@ impl SelectedArtifactGeneration {
          }
          if generation.read(&mut buffer[..1])? != 0 { return Err(differs()); }
          Ok(Some((Self {
@@ -17405,7 +17484,7 @@ index 7f7dada..531e9c6 100644
              manifest_path: parent_path.join(name).join(MANIFEST),
              manifest, manifest_digest: blake3::hash(&bytes),
          }, bytes)))
-@@ -240,7 +548,11 @@ impl SelectedArtifactGeneration {
+@@ -240,7 +590,11 @@ impl SelectedArtifactGeneration {
          receipt.read_exact(&mut bytes)?;
          if &bytes[..32] != key.as_bytes() || bytes[32..] != expected.digest { return Ok(None); }
          // Verify the output and committed generation manifest under shared custody.
@@ -17418,7 +17497,7 @@ index 7f7dada..531e9c6 100644
      }
 
      /// A persisted receipt without owned output custody cannot authorize reuse.
-@@ -259,12 +571,26 @@ impl SelectedArtifactGeneration {
+@@ -259,12 +613,26 @@ impl SelectedArtifactGeneration {
          let lock = GitDirectory::open_absolute(directory)?;
          lock.lock_shared()?;
          self.require_generation_directory(lock.try_clone()?)?;
@@ -17451,7 +17530,7 @@ index 7f7dada..531e9c6 100644
      }
 
      fn generation_directory_path(&self) -> io::Result<&Path> {
-@@ -283,9 +609,14 @@ impl SelectedArtifactGeneration {
+@@ -283,9 +651,14 @@ impl SelectedArtifactGeneration {
      /// generation. Older generations have no assertion to verify. This
      /// does not lock an external runner against unrelated namespace writes.
      pub fn verify_committed_builder_output(&self) -> io::Result<()> {
@@ -17469,7 +17548,7 @@ index 7f7dada..531e9c6 100644
          let meta = file.metadata()?;
          if !meta.is_file() || meta.uid() != owner() || meta.nlink() != 1 || expected.bytes != meta.len() {
              return Err(io::Error::other("committed builder output custody changed"));
-@@ -294,7 +625,11 @@ impl SelectedArtifactGeneration {
+@@ -294,7 +667,11 @@ impl SelectedArtifactGeneration {
          if output.committed_observation()?.ne(expected) {
              return Err(io::Error::other("committed builder output bytes changed"));
          }
@@ -17482,7 +17561,7 @@ index 7f7dada..531e9c6 100644
          let current = self.require_generation_directory(GitDirectory::open_absolute(self.generation_directory_path()?)?)?;
          let manifest = current.source(Path::new(MANIFEST)).map_err(io::Error::other)?
              .ok_or_else(|| io::Error::other("committed builder manifest is missing"))?;
-@@ -453,6 +788,24 @@ impl StagedArtifactGeneration {
+@@ -453,6 +830,24 @@ impl StagedArtifactGeneration {
          Ok(())
      }
 
@@ -17507,7 +17586,7 @@ index 7f7dada..531e9c6 100644
      pub fn capture_output(&self) -> io::Result<StagedOutput> {
          let file = self.dir.source(Path::new(OUTPUT)).map_err(io::Error::other)?
              .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "artifact generation has no executable"))?;
-@@ -469,15 +822,53 @@ impl StagedArtifactGeneration {
+@@ -469,15 +864,53 @@ impl StagedArtifactGeneration {
      }
 
      /// Carry the completed output descriptor through pointer preparation.
@@ -17564,7 +17643,7 @@ index 7f7dada..531e9c6 100644
          if output.observation != manifest.committed_builder_output {
              return Err(io::Error::other("artifact manifest does not match the held builder observation"));
          }
-@@ -504,7 +895,7 @@ impl StagedArtifactGeneration {
+@@ -504,7 +937,7 @@ impl StagedArtifactGeneration {
          self.pending_pointer = Some(pointer);
          let pointer = fill_held(file, &bytes)?;
          self.publication = Some(HeldPublication { manifest, pointer });
@@ -17573,7 +17652,7 @@ index 7f7dada..531e9c6 100644
      }
  }
 
-@@ -552,6 +943,17 @@ impl PreparedArtifactGeneration {
+@@ -552,6 +985,17 @@ impl PreparedArtifactGeneration {
      /// around this short cut. Return the specific generation manifest, not
      /// the mutable current path. Atomic replacement, not crash durability.
      pub fn publish(self) -> io::Result<PathBuf> {
@@ -17591,7 +17670,7 @@ index 7f7dada..531e9c6 100644
          let mut stage = self.0;
          let current_parent = GitDirectory::new(GitDirectory::open_absolute(&stage.parent_path)?)
              .map_err(io::Error::other)?;
-@@ -568,12 +970,28 @@ impl PreparedArtifactGeneration {
+@@ -568,12 +1012,28 @@ impl PreparedArtifactGeneration {
              .map_err(|error| io::Error::other(format!("prepared generation manifest changed: {error}")))?;
          publication.pointer.verify_at(&stage.parent, &stage.name.with_extension("manifest"))
              .map_err(|error| io::Error::other(format!("prepared generation pointer changed: {error}")))?;
@@ -17623,7 +17702,7 @@ index 7f7dada..531e9c6 100644
      }
  }
 
-@@ -704,6 +1122,7 @@ mod tests {
+@@ -704,6 +1164,7 @@ mod tests {
              source_observations: Vec::new(),
              comptime: None,
              committed_builder_output: None,
