@@ -621,10 +621,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..941de0e
+index 0000000..bff681e
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,585 @@
+@@ -0,0 +1,637 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -878,6 +878,45 @@ index 0000000..941de0e
 +    pub dependency: &'a str,
 +    pub roots: &'a ArtifactRoots,
 +    pub codegen: &'a ArtifactCodegen,
++}
++
++/// Receive a candidate for an independently derived roster slot. Neither
++/// the payload nor its envelope may select the dependency or input key.
++pub(super) struct IncomingDependencyArtifact<'a> {
++    pub variant: DependencyArtifactVariant<'a>,
++    pub offer: &'a wosy_protocol::ArtifactCatalogueOffer,
++    pub bytes: &'a [u8],
++}
++
++/// Authenticate every requested member before making any of the metadata
++/// visible. An earlier accepted CAS object may remain recomputable and
++/// unindexed if a later member fails. A restart sees no partial roster
++/// publication, and warming still reauthenticates the retained objects.
++pub(super) async fn record_catalogue_roster(
++    project: &Path, inputs: &[IncomingDependencyArtifact<'_>],
++    cas: &super::objects::ArtifactObjects, store: &wosy_daemon::SourceStore,
++) -> Result<Option<Vec<SelectedLockedArtifact>>> {
++    let mut authorities = BTreeMap::new();
++    for (dependency, (base, manifest)) in observe_locked_git_roster(
++        project, inputs.iter().map(|input| input.variant.dependency),
++    )? {
++        if let Some(authority) = LockedArtifactAuthority::from_observed_manifest(base.revision(), manifest)? {
++            authorities.insert(dependency, authority);
++        }
++    }
++    let mut selected = Vec::new();
++    for input in inputs {
++        let Some(authority) = authorities.get(input.variant.dependency) else { return Ok(None); };
++        let Some(artifact) = select_offer_under_authority(
++            authority, input.variant.roots, input.variant.codegen, input.offer, input.bytes, cas,
++        )? else { return Ok(None); };
++        selected.push(artifact);
++    }
++    if !selected.is_empty() {
++        cas.sync_directory()?;
++        store.remember_artifact_roster(inputs.iter().map(|input| input.offer)).await?;
++    }
++    Ok(Some(selected))
 +}
 +
 +/// Resolve each selected dependency's signer authority once, then select
@@ -1141,8 +1180,6 @@ index 0000000..941de0e
 +        let cas = super::super::objects::ArtifactObjects::open(&cas_path).unwrap();
 +        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 +        let graph = runtime.block_on(async { wosy_daemon::SourceStore::open(&graph_path, 1 << 20) }).unwrap();
-+        assert!(runtime.block_on(record_catalogue_artifact(&consumer, "leaf", &roots, &codegen,
-+            &offer, binary.as_slice(), &cas, &graph)).unwrap().is_some());
 +        let (other_roots, mut other_codegen) = inputs();
 +        other_codegen.profile = "debug".into();
 +        let (signed_other_roots, mut signed_other_codegen) = inputs();
@@ -1158,8 +1195,23 @@ index 0000000..941de0e
 +            binary_digest: wosy_protocol::NodeId(*other_digest.as_bytes()), binary_length: other_binary.len() as u64,
 +            ..offer.clone()
 +        };
-+        assert!(runtime.block_on(record_catalogue_artifact(&consumer, "leaf", &other_roots, &other_codegen,
-+            &other_offer, other_binary.as_slice(), &cas, &graph)).unwrap().is_some());
++        let roster_input = |other_bytes| [
++            IncomingDependencyArtifact {
++                variant: DependencyArtifactVariant { dependency: "leaf", roots: &roots, codegen: &codegen },
++                offer: &offer, bytes: binary.as_slice(),
++            },
++            IncomingDependencyArtifact {
++                variant: DependencyArtifactVariant { dependency: "leaf", roots: &other_roots, codegen: &other_codegen },
++                offer: &other_offer, bytes: other_bytes,
++            },
++        ];
++        let refused = runtime.block_on(record_catalogue_roster(
++            &consumer, &roster_input(b"wrong payload"), &cas, &graph));
++        assert!(!matches!(refused, Ok(Some(_))), "an invalid sibling may not publish a partial roster");
++        assert!(graph.artifact_candidate(offer.artifact_key, &offer.locked_revision, &offer.signing_key).unwrap().is_none());
++        assert!(graph.artifact_candidate(other_offer.artifact_key, &other_offer.locked_revision, &other_offer.signing_key).unwrap().is_none());
++        assert_eq!(runtime.block_on(record_catalogue_roster(
++            &consumer, &roster_input(other_binary), &cas, &graph)).unwrap().unwrap().len(), 2);
 +        runtime.block_on(graph.close()).unwrap();
 +        let graph = runtime.block_on(async { wosy_daemon::SourceStore::open(&graph_path, 1 << 20) }).unwrap();
 +        assert_eq!(select_catalogue_artifact(&consumer, "leaf", &roots, &codegen, &cas, &graph)
@@ -14017,10 +14069,10 @@ index 4b59835..369ae84 100644
      let parsed = parse_source(source.clone(), text.into(), &[]);
 diff --git a/crates/wosy-daemon/src/artifact_catalogue.rs b/crates/wosy-daemon/src/artifact_catalogue.rs
 new file mode 100644
-index 0000000..a3d6896
+index 0000000..66c0781
 --- /dev/null
 +++ b/crates/wosy-daemon/src/artifact_catalogue.rs
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,195 @@
 +//! The durable index for candidate artifact metadata. This is deliberately
 +//! not an authorization boundary: a candidate pinned to a key does not
 +//! constitute signature, binary, or source-retention admission.
@@ -14053,14 +14105,36 @@ index 0000000..a3d6896
 +    /// does not pin an authored or semantic root.
 +    #[doc(hidden)]
 +    pub async fn remember_artifact_candidate(&self, candidate: &ArtifactCatalogueOffer) -> Result<()> {
-+        check_offer(candidate)?;
-+        let slot = catalogue_slot(candidate.artifact_key, &candidate.locked_revision, &candidate.signing_key)?;
-+        let encoded = serde_json::to_vec(candidate)?;
++        self.remember_artifact_roster(std::iter::once(candidate)).await
++    }
++
++    /// Store a complete caller-verified roster's metadata atomically, after
++    /// its independently authenticated CAS objects have been made durable.
++    /// This is still an index, not signing or Build selection authority.
++    #[doc(hidden)]
++    pub async fn remember_artifact_roster<'a>(
++        &self, candidates: impl IntoIterator<Item = &'a ArtifactCatalogueOffer>,
++    ) -> Result<()> {
++        let mut rows = std::collections::BTreeMap::new();
++        for candidate in candidates {
++            check_offer(candidate)?;
++            let slot = catalogue_slot(candidate.artifact_key, &candidate.locked_revision, &candidate.signing_key)?;
++            let encoded = serde_json::to_vec(candidate)?;
++            match rows.entry(slot) {
++                std::collections::btree_map::Entry::Vacant(entry) => { entry.insert(encoded); }
++                std::collections::btree_map::Entry::Occupied(entry) if entry.get() == &encoded => {}
++                std::collections::btree_map::Entry::Occupied(_) =>
++                    return Err("artifact catalogue roster contains conflicting candidates for the same slot".into()),
++            }
++        }
++        if rows.is_empty() { return Ok(()); }
 +        loop {
 +            let mut tx = self.tree.begin_with_mode(Mode::ReadWrite)?;
-+            let old = tx.get_for_update(&slot)?;
-+            if old.as_deref() != Some(encoded.as_slice()) {
-+                tx.set(&slot, &encoded)?;
++            for (slot, encoded) in &rows {
++                let old = tx.get_for_update(slot)?;
++                if old.as_deref() != Some(encoded.as_slice()) {
++                    tx.set(slot, encoded)?;
++                }
 +            }
 +            tx.set_durability(Durability::Immediate);
 +            match tx.commit().await {
