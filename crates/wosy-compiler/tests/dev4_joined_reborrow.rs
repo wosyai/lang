@@ -1652,3 +1652,36 @@ if (inspect(true) != 437 || inspect(false) != 419) { core.system_panic(); };
         }
     }
 }
+
+#[test]
+fn separate_shared_parent_roots_and_their_descendants_remain_distinct() {
+    let program = r#"%%start
+i32(bool) inspect = fn(choose) {
+    i32 first_left = 7;
+    i32 first_right = 9;
+    i32 second_left = 11;
+    i32 second_right = 13;
+    *i32 first = null;
+    *i32 second = null;
+    if (choose) { first = &first_left; } else { first = &first_right; };
+    if (choose) { second = &second_right; } else { second = &second_left; };
+    *i32 child = &(*first);
+    *i32 distinct = &(*second);
+    *i32 descendant = &(*distinct);
+    i32 seen = *child + 10 * *descendant;
+    first_left = 17;
+    second_left = 19;
+    seen
+};
+if (inspect(true) != 137 || inspect(false) != 119) { core.system_panic(); };
+%%end"#;
+    check_case(program, Expected::Valid, Some("WOSY_JOINED_SHARED_PARENTS_IR_DIR"));
+    for write in ["first_left = 17;", "second_left = 19;"] {
+        let early = program.replace(&format!("    {write}\n"), "").replace(
+            "    i32 seen = *child + 10 * *descendant;",
+            &format!("    {write}\n    i32 seen = *child + 10 * *descendant;"),
+        );
+        assert_ne!(program, early);
+        check(&early, Expected::Declined);
+    }
+}

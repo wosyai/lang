@@ -465,6 +465,7 @@ pub(super) struct ReferenceFlowBuilder<'a> {
     joined_local_reborrow: bool,
     joined_root_reborrows: BTreeSet<CfgPointId>,
     joined_mutable_children: HashSet<ReferenceBindingId>,
+    joined_shared_children: HashSet<ReferenceBindingId>,
     joined_reborrow_call_admission: Option<bool>,
     pub(super) source: SourceIdentity,
     pub(super) function_span: ByteSpan,
@@ -637,6 +638,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             joined_local_reborrow: local_reborrow,
             joined_root_reborrows: BTreeSet::new(),
             joined_mutable_children: HashSet::new(),
+            joined_shared_children: HashSet::new(),
             joined_reborrow_call_admission: None,
             source: source.clone(),
             function_span: function.span,
@@ -3784,19 +3786,13 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 }
                             }
                             let mutable_descendant = self.joined_mutable_children.contains(&binding);
-                            let shared_descendant = !self.joined_root_reborrows.is_empty()
-                                && matches!(self.binding_types.get(&binding), Some(ScalarType::CheckedReference {
-                                    mutability: ScalarReferenceMutability::Shared, ..
-                                }));
+                            let shared_descendant = self.joined_shared_children.contains(&binding);
                             let is_descendant = mutable_descendant || shared_descendant;
-                            let joined_mode = if shared_descendant {
-                                ScalarReferenceMutability::Shared
-                            } else {
-                                ScalarReferenceMutability::Mutable
-                            };
                             let joined_source = self.binding_types.get(&binding).is_some_and(|ty| {
                                 let ScalarType::CheckedReference { mutability: parent_mode, inner } = ty else { return false };
-                                if *parent_mode != joined_mode { return false; }
+                                if *parent_mode == ScalarReferenceMutability::Shared
+                                    && *mutability != ScalarReferenceMutability::Shared
+                                { return false; }
                                 if matches!(place, ScalarPlace::Dereference { .. }) {
                                     return aggregate::ordinary_value(inner);
                                 }
@@ -6458,6 +6454,26 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 && self.cfg.points[value.0].scope == self.cfg.points[bind.0].scope
                             {
                                 self.joined_mutable_children.insert(binding.clone());
+                            }
+                            if receiver == 0 && matches!(ty, ScalarType::CheckedReference {
+                                mutability: ScalarReferenceMutability::Shared, inner,
+                            } if aggregate::ordinary_value(inner)) {
+                                let derived = (self.joined_root_reborrows.contains(&value)
+                                    || self.proof_points.joined_reborrow_descendants.last() == Some(&value))
+                                    && matches!(self.cfg.points[value.0].kind,
+                                        CfgPointKind::ReborrowThrough { mode: ScalarReferenceMutability::Shared, .. })
+                                    && self.cfg.points[value.0].successors.as_slice() == [bind]
+                                    && self.cfg.points[value.0].scope == self.cfg.points[bind.0].scope;
+                                let named = self.joined_shared_alias_source(position, value, ty)
+                                    && matches!(&self.cfg.points[value.0].kind,
+                                        CfgPointKind::Read { binding: source } if self.joined_shared_children.contains(source));
+                                let returned = self.proof_points.joined_shared_return_calls.last()
+                                    .is_some_and(|&(call, argument)| call == value
+                                        && matches!(&self.cfg.points[argument.0].kind,
+                                            CfgPointKind::Read { binding: source } if self.joined_shared_children.contains(source)));
+                                if derived || named || returned {
+                                    self.joined_shared_children.insert(binding.clone());
+                                }
                             }
                             if !self.joined_root_reborrows.is_empty() && receiver == 0
                                 && matches!(ty, ScalarType::CheckedReference {
@@ -12392,7 +12408,9 @@ fn checked_joined_reborrow_parent(
     let origin = *origins.first().filter(|_| origins.len() == 1)?;
     let ReferenceOrigin::Fresh { loan, .. } = facts.get(origin.0)? else { return None };
     let owner = &loan.origin_place;
-    if loan.mode != ScalarReferenceMutability::Mutable || loan.parent.is_some()
+    let compatible = loan.mode == ScalarReferenceMutability::Mutable
+        || matches!(site.kind, CfgPointKind::ReborrowThrough { mode: ScalarReferenceMutability::Shared, .. });
+    if !compatible || loan.parent.is_some()
         || !joined_direct_lexical_place(owner)
         || owner.binding == *binding
         || (allocations.contains(&owner.binding) && !joined_allocated_element_parent(site, owner))
