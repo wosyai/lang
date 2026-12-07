@@ -10,10 +10,10 @@ compiler. Build products, credentials, and cache contents are not part of it.
     python3 compose_source.py source_recipe.json /path/to/dev3-git /path/to/dev6-git /tmp/wosy-candidate
 
 The resulting crate tree is the exact source for the linked Linux qualification.
-Compile with the private install-time selection
-`WOSY_INSTALLED_INCREMENTAL_PIPELINE=1`, bind the owner executable BLAKE3 in the
-frontend build as documented for the installed Check package, and call the public
-commands without setting `WOSY_INCREMENTAL`.
+Bind the owner executable BLAKE3 in the frontend build as documented for the
+installed Check package. This binding alone selects all installed phases;
+there is no separate installation toggle. Call the public commands without
+setting `WOSY_INCREMENTAL`.
 
 `shared_cst_witness.py /path/to/installed/bin/wosy` exercises ordinary Build,
 Parse, Check, and Run in disposable projects. It checks that the regular bounded

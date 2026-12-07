@@ -822,10 +822,17 @@ index ae9c58c..e5f0ee8 100644
  The two-pin integration patch and reproduction instructions live in
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
-index 48eb93e..75baf81 100644
+index 48eb93e..d271c13 100644
 --- a/crates/wosy-cli/src/installed_main_flow.rs
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -6,18 +6,29 @@ const PACKAGED_OWNER_BLAKE3: Option<&str> = option_env!("WOSY_INSTALLED_MAIN_FLO
+@@ -3,21 +3,36 @@
+
+ const PACKAGED_OWNER_BLAKE3: Option<&str> = option_env!("WOSY_INSTALLED_MAIN_FLOW_OWNER_BLAKE3");
+
++// The bound companion is the single installed release selection. There is
++// no second setting which can accidentally turn off incremental phases.
++pub(super) fn is_installed() -> bool { PACKAGED_OWNER_BLAKE3.is_some() }
++
  /// Unbound developer builds intentionally keep their incumbent Check. A
  /// bound installation must use its pinned owner or fail; it never retries
  /// through the unpaired checker.
@@ -860,7 +867,7 @@ index 48eb93e..75baf81 100644
          os::fd::{AsRawFd, OwnedFd}, os::unix::{fs::OpenOptionsExt, net::UnixStream},
          path::Path, process::{Command, Stdio}};
 
-@@ -27,6 +38,7 @@ fn run_installed(digest: &str, target: Option<&str>, profile: &str) -> Result<u8
+@@ -27,6 +42,7 @@ fn run_installed(digest: &str, target: Option<&str>, profile: &str) -> Result<u8
          root: &'a Path,
          target: Option<&'a str>,
          profile: &'a str,
@@ -868,7 +875,7 @@ index 48eb93e..75baf81 100644
          provider_blake3: String,
      }
 
-@@ -56,7 +68,7 @@ fn run_installed(digest: &str, target: Option<&str>, profile: &str) -> Result<u8
+@@ -56,7 +72,7 @@ fn run_installed(digest: &str, target: Option<&str>, profile: &str) -> Result<u8
      let mut running = File::open("/proc/self/exe").map_err(|_| error("cannot open the running Check image"))?;
      let provider_blake3 = blake3::Hasher::new().update_reader(&mut running)
          .map_err(|_| error("cannot hash the running Check image"))?.finalize().to_hex().to_string();
@@ -877,7 +884,7 @@ index 48eb93e..75baf81 100644
          .map_err(|e| error(&e.to_string()))?;
      payload.push(b'\n');
      let (mut channel, peer) = UnixStream::pair().map_err(|e| error(&e.to_string()))?;
-@@ -66,13 +78,247 @@ fn run_installed(digest: &str, target: Option<&str>, profile: &str) -> Result<u8
+@@ -66,13 +82,247 @@ fn run_installed(digest: &str, target: Option<&str>, profile: &str) -> Result<u8
          .arg("main-flow-owner").env_clear().stdin(Stdio::from(OwnedFd::from(peer)))
          .stdout(Stdio::inherit()).stderr(Stdio::inherit())
          .spawn().map_err(|e| error(&e.to_string()))?;
@@ -1132,42 +1139,33 @@ index 48eb93e..75baf81 100644
 +    status
  }
 diff --git a/crates/wosy-cli/src/local_build_daemon/owned_child.rs b/crates/wosy-cli/src/local_build_daemon/owned_child.rs
-index 9983f23..33935f8 100644
+index 9983f23..aa4d3bc 100644
 --- a/crates/wosy-cli/src/local_build_daemon/owned_child.rs
 +++ b/crates/wosy-cli/src/local_build_daemon/owned_child.rs
-@@ -357,7 +357,7 @@ async fn child_main(socket: StdUnixStream, reservation: File) -> Result<Outcome>
+@@ -356,8 +356,8 @@ async fn child_main(socket: StdUnixStream, reservation: File) -> Result<Outcome>
+
  /// Hidden trampoline, not a daemon command. A script or normal invocation
  /// cannot enter without the inherited connected socket and same-image parent.
- pub fn enter_if_requested() -> Option<ExitCode> {
+-pub fn enter_if_requested() -> Option<ExitCode> {
 -    if env::var_os("WOSY_INCREMENTAL").as_deref() != Some(std::ffi::OsStr::new("1")) { return None; }
-+    if !super::ordinary_pipeline_enabled() { return None; }
++pub fn enter_if_requested(installed_or_development_fixture: bool) -> Option<ExitCode> {
++    if !installed_or_development_fixture { return None; }
      let mut args = env::args_os().skip(1);
      if args.next().as_deref() != Some(std::ffi::OsStr::new(CHILD_ARG)) || args.next().is_some() { return None; }
      let run = (|| -> Result<Outcome> {
 diff --git a/crates/wosy-cli/src/local_build_daemon.rs b/crates/wosy-cli/src/local_build_daemon.rs
-index efddf6a..7cfe6a0 100644
+index efddf6a..c9bdd91 100644
 --- a/crates/wosy-cli/src/local_build_daemon.rs
 +++ b/crates/wosy-cli/src/local_build_daemon.rs
-@@ -16,6 +16,18 @@ use tokio::{task::JoinSet, time::{timeout_at, Instant}};
+@@ -16,7 +16,6 @@ use tokio::{task::JoinSet, time::{timeout_at, Instant}};
  use wosy_daemon::{BaseCstAdmissionLimits, SourceStorageWorker, SourceStore};
 
  type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-+// Public command dispatch and its exact authenticated child share the
-+// same installation policy. Projects and runtime variables cannot
-+// disable the selected installed pipeline.
-+pub fn installed_ordinary_pipeline() -> bool {
-+    option_env!("WOSY_INSTALLED_INCREMENTAL_PIPELINE") == Some("1")
-+}
-+
-+pub fn ordinary_pipeline_enabled() -> bool {
-+    installed_ordinary_pipeline() ||
-+        std::env::var_os("WOSY_INCREMENTAL").as_deref() == Some(std::ffi::OsStr::new("1"))
-+}
-+
-
+-
  /// Acknowledge a new client cut only after its delta commits. For an
  /// already acknowledged cut, retaining the graph is only an observation:
-@@ -30,7 +42,7 @@ pub async fn stage_local_build_source(
+ /// the scoped child can challenge and replay it on a fresh connection.
+@@ -30,7 +29,7 @@ pub async fn stage_local_build_source(
              return Ok(None);
          }
      }
@@ -1177,7 +1175,7 @@ index efddf6a..7cfe6a0 100644
          if publish_staged_source(source, store, target, &mut staged, attempt).await?.is_none() {
              return Ok(None);
 diff --git a/crates/wosy-cli/src/main.rs b/crates/wosy-cli/src/main.rs
-index 9974f86..c73d9c0 100644
+index 9974f86..7187ded 100644
 --- a/crates/wosy-cli/src/main.rs
 +++ b/crates/wosy-cli/src/main.rs
 @@ -24,9 +24,11 @@ use wosy_compiler::{
@@ -1241,7 +1239,7 @@ index 9974f86..c73d9c0 100644
 
  fn main() -> ExitCode {
 +    #[cfg(target_os = "linux")]
-+    if let Some(exit) = wosy_cli::local_build_daemon::enter_if_requested() {
++    if let Some(exit) = wosy_cli::local_build_daemon::enter_if_requested(ordinary_incremental::enabled()) {
 +        return exit;
 +    }
      let arguments = Arguments::parse();
@@ -1867,10 +1865,16 @@ index 17d97ab..c8a0cee 100644
              || request.root.canonicalize()? != request.root {
              return Err("invalid installed Check owner request".into());
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..936a281 100644
+index df9c9fd..9053d75 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
-@@ -10,10 +10,20 @@ use wosy_cli::{
+@@ -1,4 +1,4 @@
+-//! Opt-in ordinary Build→Run through selected source and retained generations.
++//! Ordinary installed phase routing through selected source and retained generations.
+ use super::*;
+ use std::{num::NonZeroUsize, os::unix::fs::{DirBuilderExt, PermissionsExt}, path::Path, sync::Arc, time::{Duration, Instant}};
+ use wosy_cli::{
+@@ -10,10 +10,23 @@ use wosy_cli::{
  use wosy_daemon::BaseCstAdmissionLimits;
  use wosy_project::{ArtifactConfig, ArtifactProfile, SelectedArtifactGeneration, StagedArtifactGeneration};
 
@@ -1878,7 +1882,10 @@ index df9c9fd..936a281 100644
 +// A linked release uses one ordinary pipeline. The environment option
 +// remains available to exercise it in unbound development fixtures.
 +pub(super) fn packaged_default() -> bool {
-+    wosy_cli::local_build_daemon::installed_ordinary_pipeline()
++    #[cfg(feature = "internal-checker")]
++    { super::installed_main_flow::is_installed() }
++    #[cfg(not(feature = "internal-checker"))]
++    { false }
 +}
 +
 +pub(super) fn explicit_fixture() -> bool {
@@ -1886,13 +1893,13 @@ index df9c9fd..936a281 100644
  }
 
 +pub(super) fn enabled() -> bool {
-+    wosy_cli::local_build_daemon::ordinary_pipeline_enabled()
++    packaged_default() || explicit_fixture()
 +}
 +
  fn require_private_directory(path: &Path) -> Result<(), String> {
      let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
      if !metadata.is_dir() || metadata.permissions().mode() & 0o777 != 0o700 {
-@@ -35,52 +45,68 @@ fn sibling_store(artifact: &Path) -> std::path::PathBuf {
+@@ -35,52 +48,68 @@ fn sibling_store(artifact: &Path) -> std::path::PathBuf {
      artifact.join("incremental")
  }
 
@@ -1993,7 +2000,7 @@ index df9c9fd..936a281 100644
  fn authored_policy(categories: &[String]) -> wosy_protocol::ParserPolicy {
      wosy_protocol::ParserPolicy {
          schema: wosy_protocol::NodeId(*wosy_syntax::base_cst_schema()),
-@@ -88,15 +114,45 @@ fn authored_policy(categories: &[String]) -> wosy_protocol::ParserPolicy {
+@@ -88,15 +117,45 @@ fn authored_policy(categories: &[String]) -> wosy_protocol::ParserPolicy {
      }
  }
 
@@ -2043,7 +2050,7 @@ index df9c9fd..936a281 100644
  }
 
  pub(super) fn compile_with_selected_cst(
-@@ -104,16 +160,14 @@ pub(super) fn compile_with_selected_cst(
+@@ -104,16 +163,14 @@ pub(super) fn compile_with_selected_cst(
      layout: ScalarTargetLayout, exports: Option<&BTreeMap<String, String>>,
  ) -> Result<(LlvmPartition, Vec<SourceObservation>), String> {
      let policy = authored_policy(&project.comment_categories);
@@ -2063,7 +2070,7 @@ index df9c9fd..936a281 100644
              eprintln!("incremental Build reused acknowledged authored CST for {restored} files in {target}");
          }
          Ok(partition)
-@@ -382,7 +436,7 @@ fn publish_generation(
+@@ -382,7 +439,7 @@ fn publish_generation(
          return if warm && !selected_comptime { Ok(false) }
              else { Err("workspace changed before incremental build".into()) };
      }
@@ -2072,7 +2079,7 @@ index df9c9fd..936a281 100644
          eprintln!("incremental build reused compiler LLVM for {}", selected.acknowledged.selection().root.hex());
      }
      let verified = if selected_comptime {
-@@ -399,7 +453,7 @@ fn publish_generation(
+@@ -399,7 +456,7 @@ fn publish_generation(
      {
          return Err("workspace changed during incremental build".into());
      }
@@ -2081,7 +2088,7 @@ index df9c9fd..936a281 100644
          eprintln!("incremental build {} compiler LLVM after {} current comptime (LLVM {} us; evaluator tools {} us; final builder {} us)",
              if partition.reused() { "reused" } else { "compiled" },
              if partition.evaluator_reused() { "reusing" } else { "executing" }, partition.llvm_elapsed().as_micros(),
-@@ -456,9 +510,11 @@ fn selected_source(
+@@ -456,9 +513,11 @@ fn selected_source(
              store.close().await?;
              cut = observed?;
          }

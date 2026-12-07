@@ -36,7 +36,7 @@ python3 "$scripts/compose_source.py" "$recipe" "$dev3" "$dev6" "$source_dir"
   if [[ $profile == release ]]; then args+=(--release); fi
   # The restored private source has no prior Cargo outputs of its own.
   # Validating the receipts prevents a cache path from standing in for it.
-  export WOSY_INSTALLED_INCREMENTAL_PIPELINE=1
+  unset WOSY_INSTALLED_INCREMENTAL_PIPELINE
   unset WOSY_INSTALLED_MAIN_FLOW_OWNER_BLAKE3
   retire_aliases() {
     local bin keep pattern
