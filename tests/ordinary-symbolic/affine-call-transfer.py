@@ -3281,7 +3281,7 @@ startup_bool_binding = f"""%%start
 cases.extend([
     ("exact-startup-computed-bool-binding-true",startup_bool_binding,37,b"STARTUP-BOOL-BINDING"),
     ("exact-startup-computed-bool-binding-false",startup_bool_binding.replace("status == 37","status == 38").replace("narrow(!answer","narrow(answer"),37,b"STARTUP-BOOL-BINDING"),
-    ("exact-startup-computed-bool-binding-live-unsupported",startup_bool_binding.replace("(ready || truth","(!ready || truth"),2,b"unsupported analysis"),
+    ("exact-startup-computed-bool-binding-live",startup_bool_binding.replace("(ready || truth","(!ready || truth"),37,b"STARTUP-BOOL-BINDING"),
 ])
 startup_logic = f"""%%start
     i8(i8) identity = fn(value) {{ value }};
@@ -3301,7 +3301,7 @@ startup_logic = f"""%%start
     %%end"""
 cases.extend([
     ("exact-startup-composed-logic",startup_logic,37,b"STARTUP-LOGIC"),
-    ("exact-startup-composed-logic-live-unsupported",startup_logic.replace("(ready || truth(ready)","(!ready || truth(ready)"),2,b"unsupported analysis"),
+    ("exact-startup-composed-logic-live",startup_logic.replace("(ready || truth(ready)","(!ready || truth(ready)"),37,b"STARTUP-LOGIC"),
 ])
 lexical_code_report = state_report(0,"LEXICAL-CODE","status").replace(".code = 0",".code = status")
 lexical_code = f"""%%start
@@ -3691,7 +3691,9 @@ authored_files = {
     "exact-startup-unit-mixed-storage-empty": {"gate.json": b'{"type":{"kind":"bool"},"value":false}\n'},
     "exact-startup-bool-condition-call-empty": {"state.json": b'{"type":{"kind":"bool"},"value":false}\n'},
     "exact-startup-computed-bool-binding-true": {"answer.json": b'{"type":{"kind":"bool"},"value":true}\n'},
+    "exact-startup-computed-bool-binding-live": {"answer.json": b'{"type":{"kind":"bool"},"value":true}\n'},
     "exact-startup-computed-bool-binding-false": {"answer.json": b'{"type":{"kind":"bool"},"value":false}\n'},
+    "exact-startup-composed-logic-live": {"startup-logic.json": b'{"type":{"kind":"bool"},"value":true}\n'},
     "exact-startup-composed-logic": {"startup-logic.json": b'{"type":{"kind":"bool"},"value":true}\n'},
     **{name: {
         "status.json": b'{"type":{"kind":"i8"},"value":37}\n',

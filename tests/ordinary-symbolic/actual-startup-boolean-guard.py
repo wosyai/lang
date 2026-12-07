@@ -54,6 +54,11 @@ def test():
         ("startup-unreached-rhs", guard_dead.replace("startup();", "startup();\ncheck(4);"), 0),
         ("startup-reached-rhs", guard_dead.replace("startup();", "startup();\ncheck(4);").replace("entry > 4 &&","entry >= 4 &&"),136),
     )
+    exact = guard_dead.replace("startup();", "startup();\ncheck(4);")
+    alternatives += (
+        ("startup-reached-or-rhs", exact.replace("entry <= 4 || observed(entry)", "entry < 4 || observed(entry)"), 136),
+        ("startup-negated-or-skips-evaluation", exact.replace("if (entry <= 4 || observed(entry))", "if (!(entry <= 4 || observed(entry)))"), 0),
+    )
     with tempfile.TemporaryDirectory(prefix="dev3-bool-guard-") as path:
         root=Path(path)
         (root/"src").mkdir()
