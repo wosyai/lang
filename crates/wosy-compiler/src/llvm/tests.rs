@@ -11722,3 +11722,32 @@ if (first(7) != 8 || second(7) != 7) { core.system_panic(); };
         }
     }
 }
+
+#[test]
+fn zero_argument_callable_suffix_preserves_nested_ordered_outputs() {
+    let text = r#"%%start
+(u8,u8)(bool) split = fn(use_first) {
+    if (use_first) { 3, 5 } else { 8, 13 }
+};
+
+(u8,u8)(bool)() choose = fn { split };
+((u8,u8)(bool))() same = choose;
+(u8,u8)(bool) call_split = same();
+
+u8 first, u8 second = call_split(true);
+u8 third, u8 fourth = call_split(false);
+if (first != 3 || second != 5 || third != 8 || fourth != 13) {
+    core.system_panic();
+};
+%%end"#;
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target_layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+        for result in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let ir = result.expect("lower the returned callable and its separate outputs").to_text();
+            let invocations = ir.lines().filter(|line| line.contains("call ") && line.contains("%callable_code")).count();
+            assert_eq!(invocations, 3, "{ir}");
+        }
+    }
+}

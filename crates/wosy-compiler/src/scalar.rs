@@ -4016,10 +4016,19 @@ fn derive_type(node: &CstNode) -> ScalarType {
                 .descendants()
                 .find(|child| child.kind() == SyntaxKind::CallableOutput)
                 .expect("callable output");
-            let mut suffixes = actual.children().filter(|child| child.kind() == SyntaxKind::CallableTypeSuffix).peekable();
+            // A suffix with arguments is a node. The lossless CST represents
+            // a zero-argument suffix as a token; it still wraps the preceding
+            // callable as one result, even if that callable has many outputs.
+            let mut suffixes = actual.children_with_tokens()
+                .filter(|element| element.kind() == SyntaxKind::CallableTypeSuffix)
+                .map(|element| match element {
+                    NodeOrToken::Node(node) => (wosy_syntax::byte_span(&node), Some(node)),
+                    NodeOrToken::Token(token) => (token_span(&token), None),
+                })
+                .peekable();
             let actual_span = wosy_syntax::byte_span(&actual);
-            let mut signature_span = suffixes.peek().map_or(actual_span, |suffix| {
-                ByteSpan::new(actual_span.start, wosy_syntax::byte_span(suffix).start)
+            let mut signature_span = suffixes.peek().map_or(actual_span, |(span, _)| {
+                ByteSpan::new(actual_span.start, span.start)
             });
             let outputs = ScalarOutputSequence {
                 outputs: output
@@ -4042,11 +4051,11 @@ fn derive_type(node: &CstNode) -> ScalarType {
             let mut signature = ScalarType::Callable { outputs, parameters: parameter_types(&actual) };
             // Each additional group makes the preceding signature its single output.
             // Parenthesized output spelling continues to derive the same type.
-            for suffix in suffixes {
+            for (suffix_span, node) in suffixes {
                 let previous_span = signature_span;
-                signature_span = ByteSpan::new(actual_span.start, wosy_syntax::byte_span(&suffix).end);
+                signature_span = ByteSpan::new(actual_span.start, suffix_span.end);
                 signature = ScalarType::Callable {
-                    parameters: parameter_types(&suffix),
+                    parameters: node.as_ref().map_or_else(Vec::new, parameter_types),
                     outputs: ScalarOutputSequence {
                         outputs: vec![ScalarOutput { ty: signature, span: previous_span }],
                         span: signature_span,
