@@ -74,3 +74,11 @@ one file at a time. The selected cut cannot use an unobserved or omitted
 file. This removes the duplicate source-text send from an unchanged Check;
 it does not claim that the frontend and owner already share all typed
 preparation or that the retained tree has no transport cost.
+
+The current recipe gives selected Check derivations an independent immutable
+root: the exact selected file graph owns its admitted authored file nodes and
+its actually confirmed query results. One atomic update moves the published
+scope marker. A second demand on that same source/configuration and evaluator
+adds any newly confirmed queries; an identical or narrower demand does not
+rewrite the root. The retention census follows this root without treating it as
+a selected Build artifact or cached diagnostic report.

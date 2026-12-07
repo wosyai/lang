@@ -197,35 +197,46 @@ index 0000000..eb0b069
 +    }
 +}
 diff --git a/crates/wosy-cli/src/canonical_check_owner.rs b/crates/wosy-cli/src/canonical_check_owner.rs
-index d0a470f..52df2ab 100644
---- a/crates/wosy-cli/src/canonical_check_owner.rs
+new file mode 100644
+index 0000000..1346ea0
+--- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_owner.rs
-@@ -1,11 +1,15 @@
--//! Version 4 of the packaged private exchange. Custody is acquired before the
+@@ -0,0 +1,211 @@
 +//! Version 7 of the packaged private exchange. Custody is acquired before the
- //! compiler loads the project. The same prepared compiler then evaluates and
- //! renders its own result; the companion never parses or evaluates the program.
- use std::{io::{BufRead,Write},num::NonZeroUsize,path::Path,sync::Arc};
- use wosy_daemon::SourceStorageWorker;
- use serde::{Deserialize,Serialize};
--use wosy_cli::local_build_daemon::SourceStoreCustody;
--use wosy_protocol::{canonical_check_snapshot::canonical_check_modules, NodeId};
++//! compiler loads the project. The same prepared compiler then evaluates and
++//! renders its own result; the companion never parses or evaluates the program.
++use std::{io::{BufRead,Write},num::NonZeroUsize,path::Path,sync::Arc};
++use wosy_daemon::SourceStorageWorker;
++use serde::{Deserialize,Serialize};
 +use wosy_cli::{
 +    local_build_daemon::SourceStoreCustody,
 +    source_recovery::ClientSourceLimits,
 +    source_state::SqliteSourceState,
 +};
 +use wosy_protocol::{canonical_check_snapshot::visit_canonical_check_modules, NodeId};
- pub(super) type Result<T>=std::result::Result<T,Box<dyn std::error::Error+Send+Sync>>;
- pub(super) fn send(w:&mut impl Write,x:&impl Serialize)->Result<()> {serde_json::to_writer(&mut *w,x)?;w.write_all(b"\n")?;w.flush()?;Ok(())}
- pub(super) fn read<T:serde::de::DeserializeOwned>(r:&mut impl BufRead)->Result<T> {
-@@ -28,8 +32,50 @@ struct Selected {
-     // Compatibility field from the selected cut, not a dependency of
-     // typed Check evaluation. Runner and formatting edits can change this digest.
-     #[serde(rename = "manifest_digest")]
--    _manifest_digest:[u8;32], graph:wosy_project::SourceGraph,texts:Vec<String>,
-+    _manifest_digest:[u8;32], graph:wosy_project::SourceGraph,
- }
++pub(super) type Result<T>=std::result::Result<T,Box<dyn std::error::Error+Send+Sync>>;
++pub(super) fn send(w:&mut impl Write,x:&impl Serialize)->Result<()> {serde_json::to_writer(&mut *w,x)?;w.write_all(b"\n")?;w.flush()?;Ok(())}
++pub(super) fn read<T:serde::de::DeserializeOwned>(r:&mut impl BufRead)->Result<T> {
++    let mut frame=Vec::new();
++    if r.read_until(b'\n',&mut frame)?==0 || frame.last()!=Some(&b'\n'){return Err("truncated canonical Check exchange".into())}
++    Ok(serde_json::from_slice(&frame)?)
++}
++#[derive(Deserialize, Eq, PartialEq)]
++#[serde(deny_unknown_fields)]
++pub(super) struct CheckDemand {
++    pub(super) main_flow_only: bool,
++    pub(super) limit: Option<NonZeroUsize>,
++}
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Selected {
++    target:String,profile:String,layout:wosy_project::TargetLayout,categories:Vec<String>,
++    demand:CheckDemand,
++    opaque_artifact:bool,exports:Option<std::collections::BTreeMap<String,String>>,
++    // Exact configuration for snapshot retention, not a dependency of each
++    // typed Check query. Runner and formatting edits may change this digest.
++    manifest_digest:[u8;32], graph:wosy_project::SourceGraph,
++}
 +#[derive(Deserialize)]
 +#[serde(deny_unknown_fields)]
 +struct AuthoredQuery {
@@ -268,17 +279,17 @@ index d0a470f..52df2ab 100644
 +    }
 +}
 +
- pub(super) async fn run(root:&Path,target:Option<&str>,profile:&str,demand:CheckDemand,image:[u8;32],
-                         r:&mut impl BufRead,w:&mut impl Write)->Result<()> {
-     let custody=SourceStoreCustody::try_acquire(root)?.ok_or("Check store is already reserved")?;
-@@ -41,19 +87,99 @@ pub(super) async fn run(root:&Path,target:Option<&str>,profile:&str,demand:Check
-         // The canonical frontend may reject the source before it has any
-         // admissible selection. This is a terminal compiler diagnostic, not
-         // a broken transport or another reason to evaluate the source.
--        match read::<String>(r)?.as_str() {
--            "cancel"=>return Ok(()),
--            "select"=>{},
--            _=>return Err("invalid canonical Check preparation disposition".into()),
++pub(super) async fn run(root:&Path,target:Option<&str>,profile:&str,demand:CheckDemand,image:[u8;32],
++                        r:&mut impl BufRead,w:&mut impl Write)->Result<()> {
++    let custody=SourceStoreCustody::try_acquire(root)?.ok_or("Check store is already reserved")?;
++    let store=Arc::new(custody.open_store()?);
++    let one=NonZeroUsize::MIN;
++    let storage=SourceStorageWorker::new(Arc::clone(&store),tokio::runtime::Handle::current(),one,one,one)?;
++    let result=async {
++        send(w,&"ready")?;
++        // The canonical frontend may reject the source before it has any
++        // admissible selection. This is a terminal compiler diagnostic, not
++        // a broken transport or another reason to evaluate the source.
 +        let mut prepared_target = None::<String>;
 +        let mut authored_view = None;
 +        let mut missing = None;
@@ -320,7 +331,7 @@ index d0a470f..52df2ab 100644
 +                        cst: restored.as_ref().map(|item| super::authored_cst_wire::CompactCst(&item.cst.root)),
 +                    })?;
 +                    if let Some(restored) = restored {
-+                        if admitted.insert(query.file, (query.policy.id(), restored.cst)).is_some() {
++                        if admitted.insert(query.file, (query.policy.id(), restored.file, restored.cst)).is_some() {
 +                            return Err("duplicate canonical Check source observation".into());
 +                        }
 +                    } else {
@@ -336,47 +347,112 @@ index d0a470f..52df2ab 100644
 +                    let (file, delta) = wosy_cli::source_preparation::pack_authenticated_authored_file(
 +                        &query.file, &query.policy, &cst, &fresh.comments)?;
 +                    store.retain_fresh_authored_file_from_bound_compiler(file, &delta, &query.policy).await?;
-+                    if admitted.insert(query.file, (query.policy.id(), cst)).is_some() {
++                    if admitted.insert(query.file, (query.policy.id(), file, cst)).is_some() {
 +                        return Err("duplicate canonical Check source observation".into());
 +                    }
 +                    send(w, &"retained")?;
 +                }
 +            }
-         }
++        }
 +        drop(authored_view);
-         let selected:Selected=read(r)?;
++        let selected:Selected=read(r)?;
 +        if prepared_target.as_ref().is_some_and(|name| name != &selected.target) {
 +            return Err("selected target differs from authored CST probes".into());
 +        }
-         if selected.profile!=profile || target.is_some_and(|t|t!=selected.target) || selected.demand!=demand {
-             return Err("canonical Check selection differs from requested target/profile/scope/limit".into());
-         }
--        let modules=canonical_check_modules(selected.graph,selected.texts)?;
--        if modules.first().is_none_or(|m|Path::new(&m.source.project)!=root){
++        if selected.profile!=profile || target.is_some_and(|t|t!=selected.target) || selected.demand!=demand {
++            return Err("canonical Check selection differs from requested target/profile/scope/limit".into());
++        }
 +        if demand.main_flow_only && selected.graph.initialization_order.len() != selected.graph.nodes.len() {
 +            return Err("main-flow Check received a dormant package projection".into());
 +        }
 +        if selected.graph.nodes.first().is_none_or(|m|Path::new(&m.source.project)!=root){
-             return Err("canonical Check graph belongs to a different project".into());
-         }
++            return Err("canonical Check graph belongs to a different project".into());
++        }
 +        let policy = wosy_protocol::ParserPolicy {
 +            categories: selected.categories.clone(),
 +            schema: NodeId(*wosy_syntax::base_cst_schema()),
 +        }.id();
++        let mut graph = blake3::Hasher::new_derive_key("WOSY installed Check source graph v1");
++        serde_json::to_writer(&mut graph, &selected.graph)?;
++        let mut files = Vec::with_capacity(selected.graph.nodes.len());
 +        visit_canonical_check_modules(selected.graph, |module| {
-+            let (observed_policy, cst) = admitted.remove(&module.source)
++            let (observed_policy, file, cst) = admitted.remove(&module.source)
 +                .ok_or("selected canonical module was not admitted during preparation")?;
 +            if observed_policy != policy || cst.source.revision != module.content_revision.0 {
 +                return Err("selected canonical module differs from the admitted authored state");
 +            }
++            files.push(file);
 +            Ok(cst.root.text().to_string())
 +        }, |_| ())?;
 +        if !admitted.is_empty() {
 +            return Err("canonical selection omitted admitted authored files".into());
 +        }
-         // Scope by the selected configuration and evaluator build, never by
-         // source text, module paths, or the complete selected source revision.
-         let mut digest=blake3::Hasher::new_derive_key("WOSY packaged typed Check query epoch v4");
++        // Scope by the selected configuration and evaluator build, never by
++        // source text, module paths, or the complete selected source revision.
++        let mut digest=blake3::Hasher::new_derive_key("WOSY packaged typed Check query epoch v4");
++        serde_json::to_writer(&mut digest,&(&image,&selected.target,&selected.profile,
++            &selected.layout,&selected.categories,selected.opaque_artifact,&selected.exports))?;
++        let epoch=NodeId(*digest.finalize().as_bytes());
++        send(w,&"selected")?;
++        let selection = wosy_daemon::CanonicalCheckSelection {
++            project: root.to_str().ok_or("selected Check project path is not UTF-8")?.to_owned(),
++            target: selected.target,
++            profile: selected.profile,
++            main_flow_only: demand.main_flow_only,
++            graph: NodeId(*graph.finalize().as_bytes()),
++            configuration: NodeId(selected.manifest_digest),
++            epoch,
++        };
++        super::canonical_check_queries::exchange(&storage,selection,files,r,w).await?;
++        // Keep the normal project custody through the compiler's own publication.
++        let published:String=read(r)?;
++        if !matches!(published.as_str(),"published"|"publication_failed"){return Err("canonical Check publication not acknowledged".into())}
++        Ok(())
++    }.await;
++    drop(storage);
++    Arc::try_unwrap(store).map_err(|_| "canonical Check storage worker still owns the store")?.close().await?;
++    result
++}
+diff --git a/crates/wosy-cli/src/canonical_check_queries.rs b/crates/wosy-cli/src/canonical_check_queries.rs
+index 4627236..cbe4e2f 100644
+--- a/crates/wosy-cli/src/canonical_check_queries.rs
++++ b/crates/wosy-cli/src/canonical_check_queries.rs
+@@ -2,7 +2,7 @@
+ //! verifies the exchange and interns the exact immutable dependency graph.
+ use std::{collections::BTreeMap, io::{BufRead, Write}};
+ use serde::{Deserialize, Serialize};
+-use wosy_daemon::{CanonicalCheckQuery, SourceStorageWorker};
++use wosy_daemon::{CanonicalCheckQuery, CanonicalCheckSelection, SourceStorageWorker};
+ use wosy_protocol::{NodeId, canonical_check_value::ScalarFact};
+ use super::canonical_check_owner::{read, send, Result};
+
+@@ -63,8 +63,10 @@ enum Reply {
+ }
+
+ pub(super) async fn exchange(
+-    storage: &SourceStorageWorker, epoch: NodeId, r: &mut impl BufRead, w: &mut impl Write,
++    storage: &SourceStorageWorker, selection: CanonicalCheckSelection, files: Vec<NodeId>,
++    r: &mut impl BufRead, w: &mut impl Write,
+ ) -> Result<()> {
++    let epoch = selection.epoch;
+     // An offered proof is not evidence of reuse. Only the provider's
+     // Restore after decoding it makes its result available to dependents.
+     let mut offered = BTreeMap::new();
+@@ -102,7 +104,13 @@ pub(super) async fn exchange(
+                 confirm(&mut confirmed, query.id, node)?;
+                 send(w, &Reply::Recorded)?;
+             }
+-            Request::Done => return send(w, &Reply::Committed),
++            Request::Done => {
++                // Retain only actual confirmed derivations, not offered records
++                // or queries beyond a bounded invocation's observed prefix.
++                let queries = confirmed.values().map(|query| query.proof).collect();
++                storage.retain_canonical_check_selection(selection, files, queries).await?;
++                return send(w, &Reply::Committed);
++            }
+         }
+     }
+ }
 diff --git a/crates/wosy-cli/src/canonical_loader.rs b/crates/wosy-cli/src/canonical_loader.rs
 index 648189b..76af45f 100644
 --- a/crates/wosy-cli/src/canonical_loader.rs
@@ -7077,7 +7153,7 @@ index 4b59835..369ae84 100644
      let parsed = parse_source(source.clone(), text.into(), &[]);
 diff --git a/crates/wosy-daemon/src/authored_file_cache.rs b/crates/wosy-daemon/src/authored_file_cache.rs
 new file mode 100644
-index 0000000..3d1bc59
+index 0000000..89936a9
 --- /dev/null
 +++ b/crates/wosy-daemon/src/authored_file_cache.rs
 @@ -0,0 +1,59 @@
@@ -7113,7 +7189,7 @@ index 0000000..3d1bc59
 +        }
 +        let checked = validate_file(&tx, &file, &policy.categories, FileTree::Authored, None)?;
 +        let root = checked.authored.ok_or("missing checked authored root")?;
-+        Ok(Some(AuthoredFile { cst: CanonicalCstRoot::new(admitted, root), comments: checked.comments }))
++        Ok(Some(AuthoredFile { file: id, cst: CanonicalCstRoot::new(admitted, root), comments: checked.comments }))
 +    }
 +
 +    /// Only the image-authenticated canonical parser channel may supply a
@@ -7153,8 +7229,139 @@ index 1f659ed..0fb5a46 100644
  }
 
  struct BoundedDeclarationBytes<'a> {
+diff --git a/crates/wosy-daemon/src/canonical_check_selection.rs b/crates/wosy-daemon/src/canonical_check_selection.rs
+new file mode 100644
+index 0000000..9caebe7
+--- /dev/null
++++ b/crates/wosy-daemon/src/canonical_check_selection.rs
+@@ -0,0 +1,125 @@
++//! A selected Check owns its admitted source files and confirmed results.
++//! This root is not a Build selection or a cached command report.
++use serde::{Deserialize, Serialize};
++use std::collections::BTreeSet;
++use surrealkv::{Durability, Transaction};
++use wosy_protocol::{Kind, Node, NodeId};
++
++use super::{key, read_verified_node_with, semantic_snapshot, validate_shape, Result, SourceStorageWorker};
++use super::storage_worker::QueryPhases;
++
++pub(super) const CHECK_SELECTION_ROOTS: u8 = 30;
++
++#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
++#[serde(deny_unknown_fields)]
++pub struct SelectionBasis {
++    pub project: String,
++    pub target: String,
++    pub profile: String,
++    pub main_flow_only: bool,
++    pub graph: NodeId,
++    pub configuration: NodeId,
++    pub epoch: NodeId,
++}
++
++impl SelectionBasis {
++    pub(super) fn decode(data: &[u8]) -> Option<Self> {
++        let basis: Self = serde_json::from_slice(data).ok()?;
++        (!basis.project.is_empty() && !basis.target.is_empty() && !basis.profile.is_empty())
++            .then_some(basis)
++    }
++
++    pub(super) fn index(&self) -> Result<[u8; 33]> {
++        let mut hash = blake3::Hasher::new_derive_key("WOSY installed Check active scope v1");
++        serde_json::to_writer(&mut hash, &(&self.project, &self.target, &self.profile, self.main_flow_only))?;
++        Ok(key(CHECK_SELECTION_ROOTS, NodeId(*hash.finalize().as_bytes())))
++    }
++}
++
++fn read_expected(tx: &Transaction, id: NodeId, expected: Kind) -> Result<Node> {
++    let node = read_verified_node_with(tx, id, |_| Ok(()))?;
++    if node.kind != expected { return Err("retained Check selection has an incompatible edge".into()); }
++    validate_shape(&node)?;
++    Ok(node)
++}
++
++fn intern(tx: &mut Transaction, node: &Node) -> Result<NodeId> {
++    validate_shape(node)?;
++    let id = Node::id(&node.encode());
++    semantic_snapshot::intern(tx, id, node)?;
++    Ok(id)
++}
++
++impl SourceStorageWorker {
++    pub async fn retain_canonical_check_selection(
++        &self, basis: SelectionBasis, files: Vec<NodeId>, checks: Vec<NodeId>,
++    ) -> Result<()> {
++        let slot = self.try_slot()?;
++        self.spawn_reserved_query(slot, None, move |worker| async move {
++            let phases = QueryPhases::new(&worker.store, Some(&worker), None);
++            let index = basis.index()?;
++            let basis = std::sync::Arc::new(basis);
++            let files = std::sync::Arc::new(files);
++            let checks = std::sync::Arc::new(checks);
++            loop {
++                let (basis, files, checks) = (basis.clone(), files.clone(), checks.clone());
++                let staged = phases.run(move |store| {
++                    let mut tx = store.tree.begin()?;
++                    tx.set_durability(Durability::Eventual);
++                    let previous = tx.get_for_update(&index)?;
++                    let data = serde_json::to_vec(&basis.as_ref())?;
++                    let mut prior_queries = BTreeSet::new();
++                    let ordered_files = Node {
++                        kind: Kind::CheckSelectionFiles, data: Vec::new(), children: files.as_ref().clone(),
++                    };
++                    let authored = Node::id(&ordered_files.encode());
++                    if let Some(previous) = previous {
++                        let old = read_expected(&tx, NodeId(previous.as_slice().try_into()?), Kind::SemanticCheckSelection)?;
++                        if old.data == data && old.children[0] == authored {
++                            // Another demand/quota on exactly the same authored
++                            // graph may already own additional confirmed facts.
++                            let queries = read_expected(&tx, old.children[1], Kind::CheckSelectionQueries)?;
++                            prior_queries.extend(queries.children);
++                            if checks.iter().all(|proof| prior_queries.contains(proof)) {
++                                // No new root, namespace writes, or rechecking
++                                // every proof because a command was repeated.
++                                return Ok(None);
++                            }
++                        }
++                    }
++                    for &file in &ordered_files.children { read_expected(&tx, file, Kind::File)?; }
++                    let new_queries: BTreeSet<_> = checks.iter().copied().filter(|proof| !prior_queries.contains(proof)).collect();
++                    for &query in &new_queries {
++                        let proof = read_verified_node_with(&tx, query, |_| Ok(()))?;
++                        if !matches!(proof.kind, Kind::SemanticCheckQuery | Kind::SemanticCheckQueryWithFact)
++                            || !proof.data.starts_with(&basis.epoch.0)
++                        {
++                            return Err("retained result does not belong to the selected Check evaluator".into());
++                        }
++                        validate_shape(&proof)?;
++                    }
++                    let files = intern(&mut tx, &ordered_files)?;
++                    prior_queries.extend(new_queries);
++                    let checks = intern(&mut tx, &Node {
++                        kind: Kind::CheckSelectionQueries, data: Vec::new(),
++                        children: prior_queries.into_iter().collect(),
++                    })?;
++                    let root = intern(&mut tx, &Node {
++                        kind: Kind::SemanticCheckSelection, data, children: vec![files, checks],
++                    })?;
++                    if tx.get(&index)?.is_some_and(|prior| prior.as_slice() == root.0) {
++                        return Ok(None);
++                    }
++                    tx.set(&index, &root.0)?;
++                    Ok(Some(tx))
++                }).await?;
++                let Some(mut tx) = staged else { return Ok(()); };
++                match tx.commit().await {
++                    Ok(()) => return Ok(()),
++                    Err(surrealkv::Error::TransactionWriteConflict) => continue,
++                    Err(error) => return Err(error.into()),
++                }
++            }
++        }).await?
++    }
++}
 diff --git a/crates/wosy-daemon/src/lib.rs b/crates/wosy-daemon/src/lib.rs
-index 3398902..500d94f 100644
+index 3398902..f65befd 100644
 --- a/crates/wosy-daemon/src/lib.rs
 +++ b/crates/wosy-daemon/src/lib.rs
 @@ -60,6 +60,7 @@ mod native_diagnostics;
@@ -7186,11 +7393,65 @@ index 3398902..500d94f 100644
      let mut visited = HashMap::new();
      let mut inserted = 0;
      while let Some((id, expected)) = work.pop() {
+@@ -404,6 +405,9 @@ fn validate_shape(node: &Node) -> Result<()> {
+         SemanticComptime | SemanticBuild | SemanticCheck => count == 1,
+         SemanticCheckPartial => count == 3,
+         SemanticCheckModulePartial => count == 2,
++        SemanticCheckSelection => count == 2 && canonical_check_selection::SelectionBasis::decode(&node.data).is_some(),
++        CheckSelectionFiles => count != 0 && node.data.is_empty(),
++        CheckSelectionQueries => node.data.is_empty(),
+         SemanticCheckQuery => node.data.len() >= 65,
+         SemanticCheckQueryWithFact => node.data.len() >= 65 && count != 0,
+         SemanticCheckScalarFact => wosy_protocol::canonical_check_value::ScalarFact::decode(node).is_some(),
+@@ -442,6 +446,8 @@ enum Edge {
+     SemanticSource,
+     SemanticCheckDependency,
+     SemanticCheckProducedValue,
++    CheckSelectionFiles,
++    CheckSelectionQueries,
+ }
+
+ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -502,6 +508,10 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+         },
+         SemanticComptime | SemanticBuild | SemanticCheck =>
+             (Edge::SemanticSource, Exact(SourcePreparation)),
++        SemanticCheckSelection if i == 0 => (Edge::CheckSelectionFiles, Exact(CheckSelectionFiles)),
++        SemanticCheckSelection => (Edge::CheckSelectionQueries, Exact(CheckSelectionQueries)),
++        CheckSelectionFiles => (Edge::Files, Exact(File)),
++        CheckSelectionQueries => (Edge::SemanticCheckDependency, Expected::CheckInput),
+         SemanticCheckQueryWithFact if i == 0 =>
+             (Edge::SemanticCheckProducedValue, Exact(SemanticCheckScalarFact)),
+         SemanticCheckQuery | SemanticCheckQueryWithFact =>
+@@ -939,6 +949,7 @@ struct ConfiguredSourceView {
+ }
+
+ pub struct AuthoredFile {
++    pub file: NodeId,
+     pub cst: CanonicalCstRoot,
+     pub comments: Vec<TypedComment>,
+ }
+@@ -1070,6 +1081,7 @@ impl SourceView {
+     pub fn authored(&self, key: &FileKey) -> Result<AuthoredFile> {
+         let file = self.files.get(key).ok_or("file outside selected source root")?;
+         Ok(AuthoredFile {
++            file: file.file,
+             cst: CanonicalCstRoot::new(file_source(file)?, read_cst(&self.tx, file.authored)?),
+             comments: read_comments(&self.tx, file.annotation)?,
+         })
+@@ -1080,5 +1092,7 @@ mod main_flow_check_wire;
+ pub use main_flow_check_wire::ActivatedMainFlow;
+
+
++mod canonical_check_selection;
++pub use canonical_check_selection::SelectionBasis as CanonicalCheckSelection;
+ mod canonical_check_queries;
+ pub use canonical_check_queries::{CanonicalCheckQuery, CanonicalCheckQueryResult};
 diff --git a/crates/wosy-daemon/src/retention_plan.rs b/crates/wosy-daemon/src/retention_plan.rs
-index 5c3b482..8453240 100644
+index 5c3b482..e42312a 100644
 --- a/crates/wosy-daemon/src/retention_plan.rs
 +++ b/crates/wosy-daemon/src/retention_plan.rs
-@@ -1041,6 +1041,20 @@ impl SourceStore {
+@@ -1041,6 +1041,35 @@ impl SourceStore {
              }
          }
 
@@ -7204,6 +7465,21 @@ index 5c3b482..8453240 100644
 +            Expected::Exact(Kind::File).check(file.kind)?;
 +            validate_shape(&file)?;
 +            walk(&mut reader, [(id, WalkOrigin::Graph(CstKindEncoding::Current))], image, PROTECTED, limit, &mut marks)?;
++            framed_hash(&mut epoch, catalog);
++            framed_hash(&mut epoch, value);
++            Ok(())
++        })?;
++        rows(&tx, super::canonical_check_selection::CHECK_SELECTION_ROOTS, |catalog, value| {
++            let root = decode_id(value)?;
++            let node = reader.verified(root)?;
++            Expected::Exact(Kind::SemanticCheckSelection).check(node.kind)?;
++            validate_shape(&node)?;
++            let basis = super::canonical_check_selection::SelectionBasis::decode(&node.data)
++                .ok_or("invalid retained Check selection")?;
++            if catalog != basis.index()?.as_slice() {
++                return Err("retained Check selection differs from its project scope".into());
++            }
++            walk(&mut reader, [(root, WalkOrigin::Graph(CstKindEncoding::Current))], image, PROTECTED, limit, &mut marks)?;
 +            framed_hash(&mut epoch, catalog);
 +            framed_hash(&mut epoch, value);
 +            Ok(())
@@ -7697,6 +7973,28 @@ index 942cdb6..e662584 100644
 +        assert_eq!(canonical_check_modules(incorrect, texts).unwrap_err(), "startup imports a dormant-only source");
 +    }
 +}
+diff --git a/crates/wosy-protocol/src/lib.rs b/crates/wosy-protocol/src/lib.rs
+index acc34ef..ac9059d 100644
+--- a/crates/wosy-protocol/src/lib.rs
++++ b/crates/wosy-protocol/src/lib.rs
+@@ -108,6 +108,9 @@ pub enum Kind {
+     SemanticCheckQuery,
+     SemanticCheckScalarFact,
+     SemanticCheckQueryWithFact,
++    SemanticCheckSelection,
++    CheckSelectionFiles,
++    CheckSelectionQueries,
+ }
+
+ impl Kind {
+@@ -119,6 +122,7 @@ impl Kind {
+             BaseDeclarations, ModuleDeclarations, BuildDiagnosticReceipt, SavedBuildDiagnostic,
+             SemanticSnapshot, SemanticComptime, SemanticBuild, SemanticCheck, SemanticCheckPartial, SemanticCheckModulePartial,
+             SemanticCheckQuery, SemanticCheckScalarFact, SemanticCheckQueryWithFact,
++            SemanticCheckSelection, CheckSelectionFiles, CheckSelectionQueries,
+         ];
+         tags.get(tag.checked_sub(1)? as usize).copied()
+     }
 diff --git a/crates/wosy-syntax/Cargo.toml b/crates/wosy-syntax/Cargo.toml
 index 18a7c04..4b58610 100644
 --- a/crates/wosy-syntax/Cargo.toml
