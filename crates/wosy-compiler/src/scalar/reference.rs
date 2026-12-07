@@ -23986,7 +23986,9 @@ fn build_function_reference_cfg(
             &builder.aggregate_facts, &builder.cfg, call_sites, &builder.source, function.name_span,
         );
     aggregate.array_calls = builder.aggregate_facts.array_calls;
-    aggregate.nominal_formal_releases = std::mem::take(&mut builder.proof_points.nominal_formal_releases);
+    // Definitive contract replay must still authenticate the exact release
+    // operand locally. The aggregate planner separately seals its callers.
+    aggregate.nominal_formal_releases = builder.proof_points.nominal_formal_releases.clone();
     aggregate.checked_result_origins = builder.checked_result_origins;
     if builder.aggregate_facts.calls.len() >= 2 {
         let structure = &call_sites.structure;
