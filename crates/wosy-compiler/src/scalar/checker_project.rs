@@ -8608,7 +8608,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && ((is_integer_type(expected) || (module_bool_initializer && *expected == ScalarType::Bool))
                     && closed_startup_scalar_history(body)
                     || (is_integer_type(expected) && caller == &owner.source
-                        && closed_startup_integer_chain_frame(body, &owner.source))
+                        && (closed_startup_integer_chain_frame(body, &owner.source)
+                            || (Observer::EXACT_INTEGER_LOCAL_WRITES && closed_startup_integer_local_write_frame(body))))
                     || (is_integer_type(expected)
                         && closed_pure_integer_chain_frame(body, &owner.source))
                     || (module_bool_initializer && *expected == ScalarType::Bool && caller == &owner.source
@@ -15968,7 +15969,7 @@ fn plan_closed_authored_roots(
         for &(module,item) in &ordered {
             if module != root_module || owner.may_enter_independently((module,item)) { continue; }
             let body = calls.function_body(module,item,None).ok_or(ProjectCheck::Unsupported)?;
-            if !closed_startup_scalar_history(body) { continue; }
+            if !closed_startup_scalar_history(body) && !closed_startup_integer_local_write_frame(body) { continue; }
             let Some(ScalarItem::Function(function)) = project.modules[module].items.get(item) else { return Err(ProjectCheck::Unsupported); };
             candidates.push((item,function.name_span));
         }
@@ -16467,6 +16468,32 @@ fn closed_startup_scalar_history(body: &FunctionCallSites) -> bool {
         // the older literal/integer predicate table. Both identify only the
         // same authenticated directive and never evaluate a hypothetical call.
         && witness_history_directives_mode(body, bool_result, bool_result, false)
+}
+
+/// Authenticate shape only. The live exact cursor still checks each
+/// resolved edge, concrete typed entry, visited path, and returned value.
+#[cfg(feature = "internal-checker")]
+fn closed_startup_integer_local_write_frame(body: &FunctionCallSites) -> bool {
+    let structure = &body.structure;
+    let Some(formals) = body.boundary.checker_parameter_bindings.as_deref() else { return false; };
+    body.contextual_formal().is_none() && !body.assignments.is_empty()
+        && body.boundary.parameters.iter().all(|p| is_integer_type(&p.ty))
+        && matches!(body.boundary.results.as_slice(), [output] if is_integer_type(&output.ty))
+        && structure.module_storage_uses.is_empty() && body.callable_escapes.is_empty()
+        && body.arms.is_empty() && body.call_occurrences.is_empty() && body.allocation_length_calls.is_empty()
+        && structure.checker_direct_targets.is_empty() && !structure.has_ordinary_contextual_places()
+        && structure.checker_ordinary_directive_calls.is_empty() && structure.checker_selected_snapshots.is_empty()
+        && structure.blocks.iter().all(|block| !block.unsafe_context)
+        && !structure.checker_has_bool_contextual_declaration && !structure.checker_has_nonsimple_directive
+        && witness_history_directives_mode(body, true, false, true)
+        && body.assignments.keys().all(|&(block, item)| {
+            super::checker_flow::checked_scalar_assignment(body, super::control::BlockPosition { block, item })
+                .is_some_and(|(binding, ty, rhs, destination)|
+                    !formals.contains(binding) && (is_integer_type(ty) || *ty == ScalarType::Bool)
+                        && structure.checked_types.expressions.get(&rhs) == Some(ty)
+                        && !structure.checker_contextual_occurrences.contains(&destination)
+                        && !structure.checker_contextual_occurrences.contains(&rhs))
+        })
 }
 
 /// Authenticate shape only. The live exact cursor still checks each
