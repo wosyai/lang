@@ -1665,15 +1665,16 @@ fn resolve_overload_candidate(
     arguments: &[ScalarOverloadArgument],
     expected: Option<&ScalarType>,
 ) -> Result<(ScalarType, ScalarOverloadSelection), &'static str> {
+    let receiver = expected.map(Some);
     resolve_overload_candidate_for_receivers(
-        overload, arguments, expected.as_slice(), false,
+        overload, arguments, receiver.as_slice(), false,
     )
 }
 
 fn resolve_overload_candidate_for_receivers(
     overload: &ScalarOverloadHeader,
     arguments: &[ScalarOverloadArgument],
-    receivers: &[&ScalarType],
+    receivers: &[Option<&ScalarType>],
     exact_arity: bool,
 ) -> Result<(ScalarType, ScalarOverloadSelection), &'static str> {
     #[cfg(test)]
@@ -1711,12 +1712,12 @@ fn resolve_overload_candidate_for_receivers(
         if receivers.len() > outputs.outputs.len()
             || (exact_arity && receivers.len() != outputs.outputs.len())
             || !outputs.outputs.iter().zip(receivers).all(|(output, expected)| {
-                infer_overload_substitutions(
+                expected.is_none_or(|expected| infer_overload_substitutions(
                     &output.ty,
                     expected,
                     &arm.generic_parameters,
                     &mut substitutions,
-                )
+                ))
             })
         {
             output_mismatch = true;
@@ -1737,7 +1738,7 @@ fn resolve_overload_candidate_for_receivers(
             unreachable!("overload arms are callable")
         };
         if !outputs.outputs.iter().zip(receivers).all(|(output, expected)| {
-            scalar_type_equal(&output.ty, expected)
+            expected.is_none_or(|expected| scalar_type_equal(&output.ty, expected))
         }) {
             output_mismatch = true;
             continue;

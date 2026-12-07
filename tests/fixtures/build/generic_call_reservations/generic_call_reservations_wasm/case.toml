@@ -129,3 +129,18 @@ exit = 0
 source = "../ordered-overload-receivers.w"
 command = ["wosy", "run", "app"]
 exit = 0
+
+[[steps]]
+source = "../ordered-overload-assignment.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-overload-assignment.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-overload-assignment.w"
+command = ["wosy", "run", "app"]
+exit = 0

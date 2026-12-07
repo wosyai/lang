@@ -921,7 +921,7 @@ impl TailConditionalTyping<'_> {
             && matches!(binding.value, ScalarExpression::Call { .. })
         {
             return inference.with_call_receivers(
-                &binding.value, binding.receivers.iter().map(|r| r.ty.clone()).collect(), false,
+                &binding.value, binding.receivers.iter().map(|r| Some(r.ty.clone())).collect(), false,
                 |inference| self.expression_type(&binding.value, Some(&binding.declared_type), scope,
                     visible_names, folded_names, diagnostics, unsafe_context, overloads, inference),
             );
@@ -954,7 +954,7 @@ impl TailConditionalTyping<'_> {
         };
         let diagnostics_before_call = diagnostics.len();
         let actual = inference.with_call_receivers(
-            expression, outputs.outputs.iter().map(|output| output.ty.clone()).collect(), true,
+            expression, outputs.outputs.iter().map(|output| Some(output.ty.clone())).collect(), true,
             |inference| self.expression_type(
                 expression, expected, scope, visible_names, folded_names, diagnostics,
                 false, overloads, inference,
@@ -1843,7 +1843,7 @@ pub(super) fn assignment_type_in_module(
                 let span = expression_span(value);
                 return Some(types.into_iter().map(|ty| ScalarOutput { ty, span }).collect());
             }
-            let actual = expression_type_in_module_expected(
+            let mut type_value = |inference: &mut ScalarInferenceBuilder<'_>| expression_type_in_module_expected(
                 value,
                 expected.get(position).and_then(Option::as_ref),
                 scope,
@@ -1856,7 +1856,17 @@ pub(super) fn assignment_type_in_module(
                 overloads,
                 inference,
             );
-            let sequence = match inference.assignment_result(value).cloned().or_else(|| call_output_sequence_in_module(value, scope, module, modules, overloads)) {
+            let actual = if assignment.values.len() == 1
+                && expected.len() > 1
+                && matches!(value, ScalarExpression::Call { .. })
+            {
+                inference.with_call_receivers(value, expected.clone(), false, type_value)
+            } else {
+                type_value(inference)
+            };
+            let sequence = match inference.assignment_result(value)
+                .or_else(|| inference.checked_non_core_call_outputs(value))
+                .cloned().or_else(|| call_output_sequence_in_module(value, scope, module, modules, overloads)) {
                 Some(outputs) => Some(outputs.outputs),
                 None if matches!(value, ScalarExpression::Call { .. })
                     && is_error_type(&actual) =>
@@ -8829,7 +8839,7 @@ pub(super) fn assignment_type(
                 let span = expression_span(value);
                 return Some(types.into_iter().map(|ty| ScalarOutput { ty, span }).collect());
             }
-            let actual = match expected.get(position).and_then(Option::as_ref) {
+            let mut type_value = |inference: &mut ScalarInferenceBuilder<'_>| match expected.get(position).and_then(Option::as_ref) {
                 Some(expected) => expression_type_expected(
                     value,
                     expected,
@@ -8854,7 +8864,17 @@ pub(super) fn assignment_type(
                     inference,
                 ),
             };
-            let sequence = match inference.assignment_result(value).cloned().or_else(|| call_output_sequence(value, scope, program, overloads)) {
+            let actual = if assignment.values.len() == 1
+                && expected.len() > 1
+                && matches!(value, ScalarExpression::Call { .. })
+            {
+                inference.with_call_receivers(value, expected.clone(), false, type_value)
+            } else {
+                type_value(inference)
+            };
+            let sequence = match inference.assignment_result(value)
+                .or_else(|| inference.checked_non_core_call_outputs(value))
+                .cloned().or_else(|| call_output_sequence(value, scope, program, overloads)) {
                 Some(outputs) => Some(outputs.outputs),
                 None if matches!(value, ScalarExpression::Call { .. })
                     && is_error_type(&actual) =>
