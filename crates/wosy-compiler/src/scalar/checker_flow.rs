@@ -3182,10 +3182,14 @@ impl IntegerInputs {
     }
 
     fn split_equal_axis(self, index: usize, operator: &BinaryOperator, bound: &BigInt) -> Option<(Self, Self)> {
+        self.split_coordinate(index, |values| values.split(operator, bound))
+    }
+
+    fn split_coordinate(self, index: usize, mut split: impl FnMut(&IntegerSet) -> Option<(IntegerSet, IntegerSet)>) -> Option<(Self, Self)> {
         let mut passing = Self::default();
         let mut failing = Self::default();
         for mut row in self.0 {
-            let (yes, no) = row[index].split(operator, bound)?;
+            let (yes, no) = split(row.get(index)?)?;
             if yes.is_empty() {
                 failing.0.push(row);
             } else if no.is_empty() {

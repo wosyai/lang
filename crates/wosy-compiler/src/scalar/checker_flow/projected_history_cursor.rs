@@ -456,7 +456,8 @@ pub(super) fn resume_plain_result_group<'a>(
     signature: &CheckedCallSignature, roots: &mut IntegerRoots<'a>,
     cursor: &mut IntegerBlockCursor, histories: Option<(&RefCell<CallableHistories<'a>>, Option<usize>)>,
 ) -> Option<Vec<(super::super::ByteSpan, bool)>> {
-    enum Atom { Literal(BigInt), Axis(usize) }
+    #[derive(Clone)]
+    enum Atom { Literal(BigInt), Axis(usize), Affine(usize, Rc<IntegerAffineTransform>) }
     let result = super::super::checker_project::plain_integer_result_group(callee)?;
     if callee.boundary.results.len() < group.bindings.len() || group.arguments.as_slice().len() != signature.parameters.len()
     { return None; }
@@ -481,6 +482,27 @@ pub(super) fn resume_plain_result_group<'a>(
                     if actual != ty { return None; }
                     return Some(Atom::Axis(axis));
                 }
+                CheckerIntegerCallArgument::AffineLexical { source, steps } => {
+                    let PlainNameIdentity::Lexical(binding) = caller.prepared_plain_name(*source)? else { return None; };
+                    let (axis, actual) = roots.lookup(binding)?;
+                    if actual != ty { return None; }
+                    let (min,max) = super::super::typecheck::integer_bounds(ty)?;
+                    let steps = steps.iter().map(|(reflected, amount)|
+                        IntegerAffineTransform::unit(*reflected,amount.clone())).collect::<Vec<_>>();
+                    let mut composed = IntegerAffineTransform::unit(false,BigInt::from(0));
+                    for step in &steps { composed = step.compose(&composed); }
+                    for row in &cursor.path.0 {
+                        let original = row.get(axis)?;
+                        let mut values = Rc::clone(original);
+                        for step in &steps {
+                            step.fits(&values,&min,&max)?;
+                            values = Rc::new(step.apply(&values,false));
+                        }
+                        charge_call_work(roots.ordinary_local_work.get_or_insert(0),
+                            original.interval_count().saturating_mul(steps.len()).saturating_add(1))?;
+                    }
+                    return Some(Atom::Affine(axis,Rc::new(composed)));
+                }
                 CheckerIntegerCallArgument::Literal(value) => value.clone(),
                 CheckerIntegerCallArgument::ExactBoolean(Some(value)) if *ty == ScalarType::Bool =>
                     BigInt::from(u8::from(*value)),
@@ -497,10 +519,7 @@ pub(super) fn resume_plain_result_group<'a>(
         if *actual != ty { return None; }
         use super::super::checker_project::PlainResultAtom;
         match source {
-            PlainResultAtom::Formal(index) => match arguments.get(*index)? {
-                Atom::Axis(axis) => Some(Atom::Axis(*axis)),
-                Atom::Literal(value) => Some(Atom::Literal(value.clone())),
-            },
+            PlainResultAtom::Formal(index) => arguments.get(*index).cloned(),
             PlainResultAtom::Literal(value) => Some(Atom::Literal(value.clone())),
         }
     }).collect::<Option<Vec<_>>>();
@@ -519,6 +538,10 @@ pub(super) fn resume_plain_result_group<'a>(
             IntegerResultGroup::Branch { formal, operator, bound, condition, then_block, else_block } => {
                 let (passing, failing) = match arguments.get(*formal)? {
                     Atom::Axis(axis) => path.split_axis(*axis, operator, bound)?,
+                    Atom::Affine(axis, transform) => {
+                        let (relation,bound) = transform.pull_back_cut(IntegerRelation::from_operator(operator)?,bound);
+                        path.split_coordinate(*axis, |values| Some(values.split_relation(relation,&bound)))?
+                    },
                     Atom::Literal(value) => {
                         let (yes, _) = IntegerSet::singleton(value).split(operator, bound)?;
                         if yes.is_empty() { (IntegerInputs::default(), path) }
@@ -560,6 +583,11 @@ pub(super) fn resume_plain_result_group<'a>(
             for output in outputs.iter().filter(|_| destinations.is_none()) {
                 match output {
                     Atom::Axis(axis) => row.append_alias(*axis, Rc::clone(row.get(*axis)?)),
+                    Atom::Affine(axis, transform) => {
+                        let plan = row.prepare_affine(*axis,row.get(*axis)?,transform,
+                            roots.ordinary_local_work.get_or_insert(0))?;
+                        row.append_affine(plan);
+                    }
                     Atom::Literal(value) => row.cells.push(Rc::new(IntegerSet::singleton(value))),
                 }
             }
@@ -572,6 +600,7 @@ pub(super) fn resume_plain_result_group<'a>(
             for (&axis, output) in destinations.iter().zip(&outputs) {
                 changes[axis] = Some(match output {
                     Atom::Axis(old) => ParallelScalarSource::Copy(*old),
+                    Atom::Affine(old, transform) => ParallelScalarSource::Affine(*old,Rc::clone(transform)),
                     Atom::Literal(value) => ParallelScalarSource::Literal(Rc::new(IntegerSet::singleton(value))),
                 });
             }
@@ -582,6 +611,7 @@ pub(super) fn resume_plain_result_group<'a>(
     if destinations.is_none() {
         for (binding, ty) in &group.bindings { roots.add(binding, ty); }
     }
+    if cursor.path.0.iter().any(|row| row.affine.is_some()) { roots.affine_work.get_or_insert(0); }
     roots.ordinary_comparison_work.get_or_insert(0);
     Some(selected)
 }

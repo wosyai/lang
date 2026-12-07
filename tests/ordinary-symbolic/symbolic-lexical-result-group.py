@@ -141,3 +141,53 @@ unit(i8) audit = fn(input) {{
             proc = subprocess.run([cli,"check",*quota],cwd=root,capture_output=True,timeout=20)
             assert (proc.returncode,proc.stdout,proc.stderr) == (195,b"",expected), (target,quota,proc)
 print("6 exact nested structural path budget checks passed")
+
+
+# Arguments are exact typed relations, not detached domains. Qualify the
+# affine expression by the enclosing ordinary branch; positive outputs
+# remain tied to that original input after renaming two destinations.
+count = 0
+with tempfile.TemporaryDirectory(prefix="dev3-affine-group-") as directory:
+    root = Path(directory)
+    (root / "src").mkdir()
+    sample = root / "src/main.w"
+    for target, assigned, offset, reached in product(
+        ("native", "wasm-wasip1"), (False, True), (1, -1), (None, 3, -4)
+    ):
+        (root / "wosy.toml").write_text(manifest.format(output=target), encoding="utf-8")
+        argument = "input + 2" if offset == 1 else "2 - input"
+        receiver = ("i8 first = 0; i8 second = 0; first, second = " if assigned
+                    else "i8 first, i8 second = ")
+        sample.write_text(f"""%%start
+(i8, i8)(i8) pair = fn(value) {{ if (value > 0) {{ value, 1 }} else {{ 0, value }} }};
+unit(i8) audit = fn(input) {{
+    if (input > -120 && input < 120) {{
+        {receiver}pair({argument});
+        core.require(second <= first, {report(194, "MIXED-SHIFT")});
+        core.require(first <= 0, {report(195, "SHIFTED", "first")});
+    }};
+}};
+{"audit(" + str(reached) + ");" if reached is not None else ""}
+%%end""",encoding="utf-8")
+        out = root / ".wosy/outputs/check"
+        for scope, quota in product(((), ("--main-flow-only",), ("--declared-package",)),
+                                    ((), ("--max-errors", "2"), ("--all-errors",))):
+            proc = subprocess.run([cli, "check", *scope, *quota], cwd=root, capture_output=True, timeout=20)
+            files = {p.name: p.read_bytes() for p in out.glob("*.json")}
+            if reached is None and scope == ("--main-flow-only",):
+                expected = (0,b"",b"",{})
+            elif reached is None:
+                positive = b'{"type":{"kind":"i8"},"value":{"kind":"range","minimum":1,"maximum":121}}\n'
+                expected = (195,b"",b"SHIFTED",{"sample.json":positive})
+            else:
+                point = offset * reached + 2
+                positive = f'{{"type":{{"kind":"i8"}},"value":{point}}}\n'.encode()
+                expected = ((195,b"",b"SHIFTED",{"sample.json":positive}) if point > 0
+                            else (0,b"",b"",{}))
+            assert (proc.returncode, proc.stdout, proc.stderr, files) == expected, (
+                target, assigned, offset, reached, scope, quota, proc, files
+            )
+            for p in out.glob("*.json"):
+                p.unlink()
+            count += 1
+print(f"{count} exact affine input grouped receipts")
