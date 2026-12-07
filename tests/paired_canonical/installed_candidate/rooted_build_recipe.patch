@@ -8738,7 +8738,7 @@ index 17d97ab..2426405 100644
      }
  }
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..7aacbdf 100644
+index df9c9fd..cfc69eb 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
 @@ -1,4 +1,4 @@
@@ -9326,10 +9326,10 @@ index df9c9fd..7aacbdf 100644
 +            }
 +            session.retain_typed_project_completion(target, profile, observation, image, llvm).await?
 +                .ok_or("typed project completion lost its active source lease")?;
-+            // A freshly compiled projection is saved once as a canonical
-+            // graph body. Historical local artifact files do not own the
-+            // graph and are unnecessary for later authenticated lookup.
-+            if !result.compiler_partition_receipt().reused() {
++            // Save the verified projection once as a canonical graph body.
++            // This also backfills an exact pre-graph result. Historical
++            // artifact files never own the graph or gate future lookup.
++            if !result.compiler_partition_receipt().graph_restored() {
 +                session.retain_typed_project_llvm(
 +                    target.to_owned(), profile.to_owned(), observation.clone(), result.partition().to_vec(), llvm,
 +                ).await?.ok_or("typed project LLVM lost its active source lease")?;
@@ -9355,16 +9355,19 @@ index df9c9fd..7aacbdf 100644
          eprintln!("incremental build reused compiler LLVM for {}", selected.acknowledged.selection().root.hex());
      }
      let verified = if selected_comptime {
-@@ -399,7 +838,7 @@ fn publish_generation(
+@@ -399,7 +838,10 @@ fn publish_generation(
      {
          return Err("workspace changed during incremental build".into());
      }
 -    if let Some(partition) = comptime_partition {
 +    if let Some(partition) = comptime_partition.filter(|_| explicit_fixture()) {
++        if partition.graph_restored() {
++            eprintln!("typed compiler LLVM restored from canonical SurrealKV graph");
++        }
          eprintln!("incremental build {} compiler LLVM after {} current comptime (LLVM {} us; evaluator tools {} us; final builder {} us)",
              if partition.reused() { "reused" } else { "compiled" },
              if partition.evaluator_reused() { "reusing" } else { "executing" }, partition.llvm_elapsed().as_micros(),
-@@ -456,9 +895,11 @@ fn selected_source(
+@@ -456,9 +898,11 @@ fn selected_source(
              store.close().await?;
              cut = observed?;
          }
@@ -10697,7 +10700,7 @@ index dbdd1a0..816330f 100644
 +    }
 +}
 diff --git a/crates/wosy-cli/src/source_state/diagnostic_report.rs b/crates/wosy-cli/src/source_state/diagnostic_report.rs
-index 07db628..f57d79a 100644
+index 07db628..b1b89b3 100644
 --- a/crates/wosy-cli/src/source_state/diagnostic_report.rs
 +++ b/crates/wosy-cli/src/source_state/diagnostic_report.rs
 @@ -20,7 +20,7 @@ use wosy_protocol::{
@@ -10727,7 +10730,23 @@ index 07db628..f57d79a 100644
      #[cfg(target_os = "linux")]
      pub fn verified_executable_partition(&self) -> Option<crate::artifact_inputs::VerifiedCompilerPartition> {
          let digest = self.executable_partition_digest?.hex();
-@@ -182,6 +186,7 @@ impl SelectedPairOrdinaryInputs {
+@@ -162,6 +166,7 @@ pub struct SelectedPairOrdinaryInputs {
+ pub struct SelectedComptimePartitionReceipt {
+     verified: crate::artifact_inputs::VerifiedCompilerPartition,
+     reused: bool,
++    graph_restored: bool,
+     evaluator_reused: bool,
+     tool_elapsed: Duration,
+     llvm_elapsed: Duration,
+@@ -171,6 +176,7 @@ pub struct SelectedComptimePartitionReceipt {
+ impl SelectedComptimePartitionReceipt {
+     pub fn verified(&self) -> &crate::artifact_inputs::VerifiedCompilerPartition { &self.verified }
+     pub fn reused(&self) -> bool { self.reused }
++    pub fn graph_restored(&self) -> bool { self.graph_restored }
+     pub fn evaluator_reused(&self) -> bool { self.evaluator_reused }
+     pub fn tools_elapsed(&self) -> Duration { self.tool_elapsed }
+     pub fn llvm_elapsed(&self) -> Duration { self.llvm_elapsed }
+@@ -182,6 +188,7 @@ impl SelectedPairOrdinaryInputs {
      pub fn result_root(&self) -> wosy_protocol::ComptimeResultRoot { self.result_root }
      pub fn inputs(&self) -> &PendingBuilderInputs { &self.inputs }
      pub fn partition(&self) -> &[u8] { &self.partition }
@@ -10735,7 +10754,7 @@ index 07db628..f57d79a 100644
      pub fn runtime(&self) -> &'static str { self.runtime }
      pub fn into_builder_inputs(self) -> (
          AcknowledgedSourceGeneration, PendingBuilderInputs, Vec<u8>, &'static str, SelectedComptimePartitionReceipt,
-@@ -238,6 +243,7 @@ enum OrdinaryLlvmMode {
+@@ -238,6 +245,7 @@ enum OrdinaryLlvmMode {
      Projection,
      KnownBuilderInputs,
      KnownExecutableBuilderInputs,
@@ -10743,7 +10762,7 @@ index 07db628..f57d79a 100644
  }
 
  impl SqliteSourceState {
-@@ -495,6 +501,21 @@ impl SqliteSourceState {
+@@ -495,6 +503,21 @@ impl SqliteSourceState {
              expected_peer, output, open, OrdinaryLlvmMode::KnownExecutableBuilderInputs).await
      }
 
@@ -10765,7 +10784,7 @@ index 07db628..f57d79a 100644
      async fn live_builder_inputs<Open, Opening, Stream>(
          &mut self, target: &str, profile: &str, timeout: Duration, max_authored_source_bytes: usize,
          max_partition_bytes: usize, expected_peer: &AuthorizedOrdinaryBuilderPeer, output: PathBuf, open: Open, mode: OrdinaryLlvmMode,
-@@ -542,6 +563,7 @@ impl SqliteSourceState {
+@@ -542,6 +565,7 @@ impl SqliteSourceState {
              OrdinaryLlvmMode::Projection => (ORDINARY_LLVM_PROJECTION_VERSION, true),
              OrdinaryLlvmMode::KnownBuilderInputs => (ORDINARY_LLVM_BUILDER_INPUT_VERSION, false),
              OrdinaryLlvmMode::KnownExecutableBuilderInputs => (ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION, false),
@@ -10773,7 +10792,7 @@ index 07db628..f57d79a 100644
          };
          let answer = self.exchange_for_capture(&captured, deadline, open, allow_replay,
              |capture| capture.ordinary_llvm_request(version),
-@@ -709,12 +731,20 @@ fn bind_builder_inputs(
+@@ -709,12 +733,20 @@ fn bind_builder_inputs(
          || blake3::hash(runtime.as_bytes()).as_bytes() != &witness.runtime_digest.0 {
          return Err("ordinary builder inputs have a different compiler/runtime identity".into());
      }
@@ -10797,10 +10816,14 @@ index 07db628..f57d79a 100644
          #[cfg(target_os = "linux")]
          profile: projection.profile,
          #[cfg(all(target_os = "linux", feature = "native-diagnostics"))]
-@@ -851,6 +881,35 @@ fn prepare_comptime_builder_inputs(
-         compiler_partition_receipt: SelectedComptimePartitionReceipt { verified, reused, evaluator_reused, tool_elapsed, llvm_elapsed: llvm_started.elapsed() } }))
- }
-
+@@ -848,7 +880,36 @@ fn prepare_comptime_builder_inputs(
+     let verified = crate::artifact_inputs::VerifiedCompilerPartition::issued(source.clone(), profile, digest.clone(), key);
+     inputs.manifest.identity.llvm_input_identity = digest;
+     Ok(Some(SelectedPairOrdinaryInputs { source, result_root, inputs, partition, runtime,
+-        compiler_partition_receipt: SelectedComptimePartitionReceipt { verified, reused, evaluator_reused, tool_elapsed, llvm_elapsed: llvm_started.elapsed() } }))
++        compiler_partition_receipt: SelectedComptimePartitionReceipt { verified, reused, graph_restored: false, evaluator_reused, tool_elapsed, llvm_elapsed: llvm_started.elapsed() } }))
++}
++
 +#[cfg(target_os = "linux")]
 +fn retained_typed_graph_llvm(
 +    client: &SqliteSourceState, source: &AcknowledgedSourceGeneration, target: &str, profile: &str,
@@ -10828,12 +10851,10 @@ index 07db628..f57d79a 100644
 +    })?;
 +    if !source.is_current(client)? { return Ok(None); }
 +    Ok(retained.map(|(digest, body)| (body, digest.hex())))
-+}
-+
+ }
+
  #[cfg(target_os = "linux")]
- impl SqliteSourceState {
-     /// Execute only the acknowledged selected plan and prepare its ordinary
-@@ -861,7 +920,6 @@ impl SqliteSourceState {
+@@ -861,7 +922,6 @@ impl SqliteSourceState {
          &mut self, expected: &AcknowledgedSourceGeneration, target: &str, profile: &str, private_parent: &Path, output: &Path, budget: SelectedPairToolBudget,
      ) -> Result<Option<SelectedPairOrdinaryInputs>> {
          use crate::source_preparation::{prepare_wasip1_comptime_inputs, Wasip1ComptimeInputSelection};
@@ -10841,7 +10862,7 @@ index 07db628..f57d79a 100644
          use wosy_syntax::ComptimeCst;
          let deadline = budget.timeout.map(|value| diagnostic_deadline(value)).transpose()?;
          let Ok(initial) = self.capture_live(target, profile, deadline, usize::MAX, true)? else {
-@@ -880,18 +938,15 @@ impl SqliteSourceState {
+@@ -880,18 +940,15 @@ impl SqliteSourceState {
          let Some(expected) = observed.source.iter().find(|observation| {
              Path::new(&observation.source.project) == self.project && observation.source.path == entry
          }) else { return Ok(None); };
@@ -10867,7 +10888,7 @@ index 07db628..f57d79a 100644
              .map(|site| site.id.text().to_owned()).collect();
          if sites.is_empty() { return Ok(None); }
          let unique: std::collections::BTreeSet<_> = sites.iter().collect();
-@@ -946,8 +1001,9 @@ impl SqliteSourceState {
+@@ -946,8 +1003,9 @@ impl SqliteSourceState {
          let started = Instant::now();
          let mut inputs = pending_builder_inputs(&observed.configuration, observed.configuration_identity,
              target, profile, artifact, config, observed.source, String::new(), output)?;
@@ -10879,7 +10900,7 @@ index 07db628..f57d79a 100644
          let mut observations = completed.iter().map(|terminal| terminal.observation.clone());
          let mut observation = observations.next().expect("one or more distinct typed sites");
          if observations.any(|other| {
-@@ -966,24 +1022,35 @@ impl SqliteSourceState {
+@@ -966,24 +1024,35 @@ impl SqliteSourceState {
              return Ok(None);
          }
          observation.result_root = result_root.identity().0;
@@ -10916,14 +10937,14 @@ index 07db628..f57d79a 100644
          });
          let retained = (|| -> Result<Option<_>> {
              let Some(key) = key else { return Ok(None); };
-+            if let Some(durable) = retained_typed_graph_llvm(self, &source, target, profile, &observation)? {
++            if let Some((body, digest)) = retained_typed_graph_llvm(self, &source, target, profile, &observation)? {
 +                return Ok((wosy_daemon::current_compiler_runtime_fingerprint() == compiler_runtime)
-+                    .then_some(durable));
++                    .then_some((body, digest, true)));
 +            }
              let store = output.join("incremental");
              let admit = |selected: wosy_project::SelectedArtifactGeneration| -> Result<Option<_>> {
                  let previous = selected.manifest();
-@@ -991,7 +1058,10 @@ impl SqliteSourceState {
+@@ -991,12 +1060,15 @@ impl SqliteSourceState {
                      return Ok(None);
                  }
                  let Some(prior) = previous.comptime.as_ref() else { return Ok(None); };
@@ -10935,7 +10956,40 @@ index 07db628..f57d79a 100644
                      return Ok(None);
                  }
                  let Some(bytes) = selected.retained_compiler_partition(&key)? else { return Ok(None); };
-@@ -1240,6 +1310,125 @@ impl SqliteSourceState {
+                 Ok((wosy_daemon::current_compiler_runtime_fingerprint() == compiler_runtime)
+-                    .then_some((bytes, previous.identity.llvm_input_identity.clone())))
++                    .then_some((bytes, previous.identity.llvm_input_identity.clone(), false)))
+             };
+             if let Some(selected) = open_optional_compiler_generation(
+                 wosy_project::SelectedArtifactGeneration::open(&store),
+@@ -1013,7 +1085,7 @@ impl SqliteSourceState {
+             }
+         })()?;
+         let reused = retained.is_some();
+-        let (partition, digest) = if let Some(partition) = retained {
++        let (partition, digest, graph_restored) = if let Some(partition) = retained {
+             partition
+         } else {
+             let terminals: Vec<_> = pairs.iter().zip(&completed).map(|(pair, terminal)| {
+@@ -1025,7 +1097,7 @@ impl SqliteSourceState {
+             let mut partition = Vec::new();
+             compiled.write_text(&mut partition)?;
+             let digest = blake3::hash(&partition).to_hex().to_string();
+-            (partition, digest)
++            (partition, digest, false)
+         };
+         if !observations_are_current()? || !current.captured.is_current(self)? { return Ok(None); }
+         let key = key.filter(|_| wosy_daemon::current_compiler_runtime_fingerprint() == compiler_runtime);
+@@ -1035,7 +1107,7 @@ impl SqliteSourceState {
+         inputs.manifest.identity.llvm_input_identity.clone_from(&digest);
+         let verified = crate::artifact_inputs::VerifiedCompilerPartition::issued(source.clone(), profile, digest, key);
+         Ok(Some(SelectedPairOrdinaryInputs { source, result_root, inputs, partition, runtime,
+-            compiler_partition_receipt: SelectedComptimePartitionReceipt { verified, reused, evaluator_reused: false, tool_elapsed, llvm_elapsed: started.elapsed() } }))
++            compiler_partition_receipt: SelectedComptimePartitionReceipt { verified, reused, graph_restored, evaluator_reused: false, tool_elapsed, llvm_elapsed: started.elapsed() } }))
+     }
+
+     pub async fn prepare_selected_pair_ordinary_inputs(
+@@ -1240,6 +1312,125 @@ impl SqliteSourceState {
              &selected.target, profile, artifact, config, observed.source, partition.to_owned(), output)?))
      }
 
@@ -11061,7 +11115,7 @@ index 07db628..f57d79a 100644
      /// Reobserve exact ordinary inputs while the caller holds its artifact
      /// writer reservation. This does not exclude non-participating editors.
      pub fn revalidate_ordinary_build_inputs(
-@@ -1602,7 +1791,7 @@ main_artifact = "main"
+@@ -1602,7 +1793,7 @@ main_artifact = "main"
          fs::write(&inputs.manifest.executable, b"storage-only fixture bytes").unwrap();
          (AcknowledgedOrdinaryBuilderInputs {
              source: captured.source, project: observed.project, paths, inputs,
@@ -11319,7 +11373,7 @@ index 31ce44b..26e89d3 100644
          drop(worker);
          Arc::into_inner(store).unwrap().close().await.unwrap();
 diff --git a/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs b/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs
-index 7edddfa..9528f3b 100644
+index 7edddfa..c282dbc 100644
 --- a/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs
 +++ b/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs
 @@ -59,8 +59,17 @@ Level0 layer0 = {{ .value = seed ^ 0; }};").unwrap();
@@ -11350,7 +11404,16 @@ index 7edddfa..9528f3b 100644
              .current_dir(&root.0).env("WOSY_INCREMENTAL", "1")
              .env("WOSY_QUEUE_FIXTURE_LEADER", if leader { "1" } else { "0" })
              .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
-@@ -395,6 +404,23 @@ fn ordinary_frontdoor_reuses_typed_compiler_partition_across_exact_rollbacks() {
+@@ -385,6 +394,8 @@ fn ordinary_frontdoor_reuses_typed_compiler_partition_across_exact_rollbacks() {
+         let diagnostics = String::from_utf8_lossy(&built.stderr);
+         let compiler = if reused { "reused" } else { "compiled" };
+         assert!(diagnostics.contains(&format!("{compiler} compiler LLVM after executing current comptime")), "{diagnostics}");
++        assert_eq!(diagnostics.contains("typed compiler LLVM restored from canonical SurrealKV graph"), reused,
++            "clean fixture reuses the graph rather than a generated artifact file: {diagnostics}");
+         let generation = wosy_project::SelectedArtifactGeneration::open(&store).unwrap().unwrap();
+         generation.verify_committed_builder_output().unwrap();
+         let ran = cli(&root.0, "run", true);
+@@ -395,6 +406,23 @@ fn ordinary_frontdoor_reuses_typed_compiler_partition_across_exact_rollbacks() {
      };
      check(7, false);
      check(7, true);
@@ -11374,7 +11437,7 @@ index 7edddfa..9528f3b 100644
      fs::write(&source, fixture_source(72, 13)).unwrap();
      assert!(!cli(&root.0, "run", true).status.success());
      check(13, false);
-@@ -407,8 +433,9 @@ fn ordinary_frontdoor_reuses_typed_compiler_partition_across_exact_rollbacks() {
+@@ -407,8 +435,9 @@ fn ordinary_frontdoor_reuses_typed_compiler_partition_across_exact_rollbacks() {
      check(19, true);
      fs::remove_file(external).unwrap();
      let current = check(7, true);
@@ -11386,7 +11449,7 @@ index 7edddfa..9528f3b 100644
      let expected = fs::read(&current).unwrap();
      for entry in fs::read_dir(&store).unwrap() {
          let path = entry.unwrap().path().join("partition.ll");
-@@ -418,9 +445,9 @@ fn ordinary_frontdoor_reuses_typed_compiler_partition_across_exact_rollbacks() {
+@@ -418,9 +447,9 @@ fn ordinary_frontdoor_reuses_typed_compiler_partition_across_exact_rollbacks() {
              fs::write(path, changed).unwrap();
          }
      }
