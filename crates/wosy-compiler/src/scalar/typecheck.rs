@@ -7645,7 +7645,6 @@ impl<'tree> StaticUseAnalyzer<'tree> {
                     let mut prior = Vec::with_capacity(arm.bindings.len());
                     for (name, span) in &arm.bindings {
                         prior.push((name.as_str(), self.visible.insert(name, *span)));
-                        self.declarations.push(*span);
                     }
                     self.block(&arm.body);
                     for (name, previous) in prior.into_iter().rev() {
