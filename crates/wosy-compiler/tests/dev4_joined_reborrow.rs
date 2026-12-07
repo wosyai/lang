@@ -2310,3 +2310,30 @@ if (inspect(true) != 7 || inspect(false) != 10) { core.system_panic(); };
     assert_ne!(exact_conflict, valid);
     check(&exact_conflict, Expected::LiveConflict);
 }
+
+#[test]
+fn identical_formal_from_each_projected_branch_keeps_the_loan_precise() {
+    let valid = r#"%%start
+(bool, *u8)(*u8, bool) describe = fn(view, enabled) {
+    !enabled,
+    if (enabled) { view } else { view }
+};
+u8(bool) inspect = fn(choose) {
+    u8 first = 7;
+    u8 second = 9;
+    *!u8 parent = null;
+    if (choose) { parent = &!first; } else { parent = &!second; };
+    *u8 child = &(*parent);
+    bool inverted, *u8 echoed = describe(child, choose);
+    u8 value = *echoed;
+    first = 3;
+    if (!inverted && first == 3) { value } else { value + 1 }
+};
+if (inspect(true) != 7 || inspect(false) != 10) { core.system_panic(); };
+%%end"#;
+    check_case(valid, Expected::Valid, Some("WOSY_JOINED_BRANCH_PROJECTED_IR_DIR"));
+    let live = valid.replace("    u8 value = *echoed;\n    first = 3;",
+        "    first = 3;\n    u8 value = *echoed;");
+    assert_ne!(live, valid);
+    check(&live, Expected::LiveConflict);
+}

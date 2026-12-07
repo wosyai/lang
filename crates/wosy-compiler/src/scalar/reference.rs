@@ -16559,6 +16559,52 @@ fn exact_ranked_scalar_reader_edge(
     Some(*declaration_span)
 }
 
+// Prove one checked output refers to the same formal along every reached
+// arm. A branch condition is an independent typed computation, not a new
+// loan, and each arm is checked against its exact lowered occurrence.
+fn exact_borrowed_formal_output(
+    expression: &ScalarExpression,
+    output: OccurrenceOrdinal,
+    structure: &OccurrenceStructure,
+    parameter: &ParameterSlot,
+    ordinary_formals: &[&ParameterSlot],
+    formal_name: &impl Fn(OccurrenceOrdinal, ByteSpan) -> bool,
+) -> Option<()> {
+    let mut pending = vec![(expression, output)];
+    while let Some((expression, output)) = pending.pop() {
+        if structure.checked_types.expressions.get(&output) != Some(&parameter.ty) {
+            return None;
+        }
+        match expression {
+            ScalarExpression::Name { .. } if formal_name(output, parameter.span) => (),
+            ScalarExpression::If { condition, then_branch, else_branch, .. } => {
+                let parent = OccurrenceParent::Expression(output);
+                let OccurrenceNode::Expression(guard) = *structure.edges.get(&(parent, OccurrenceEdge::Condition))?
+                    else { return None };
+                if structure.checked_types.expressions.get(&guard) != Some(&ScalarType::Bool) {
+                    return None;
+                }
+                exact_joined_scalar_reader(
+                    condition, guard, structure, &[], ordinary_formals, None, formal_name,
+                )?;
+                for (arm, edge) in [(then_branch, OccurrenceEdge::ThenBranch), (else_branch, OccurrenceEdge::ElseBranch)] {
+                    if arm.unsafe_context { return None; }
+                    let [ScalarBlockItem::Expression(result)] = arm.items.as_slice() else { return None };
+                    let OccurrenceNode::Block(block) = *structure.edges.get(&(parent, edge))?
+                        else { return None };
+                    let OccurrenceNode::Expression(value) = *structure.edges.get(&(
+                        OccurrenceParent::Block(block),
+                        OccurrenceEdge::FinalOutput { item: 0, output: 0 },
+                    ))? else { return None };
+                    pending.push((result, value));
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
 impl SharedScalarReadEffect {
     fn prepare(
         source: &SourceIdentity, function: &ScalarFunction, calls: &FunctionCallSites,
@@ -16606,9 +16652,9 @@ impl SharedScalarReadEffect {
                     return None;
                 }
                 if position == checked {
-                    if !matches!(expression, ScalarExpression::Name { .. })
-                        || !formal_name(output, parameter.span)
-                    { return None; }
+                    exact_borrowed_formal_output(
+                        expression, output, structure, parameter, &ordinary_formals, &formal_name,
+                    )?;
                 } else {
                     // No loan-bearing input, unknown call, or write can be used
                     // to compute an independent result under this certificate.
