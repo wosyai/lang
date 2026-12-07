@@ -18529,7 +18529,7 @@ fn run_private_named_after_startup(
         }
     }
     let mut needs_qualified_catalog = named_definitions.iter().any(|(source, ..)| owner.reached_foreign_catalog(source));
-    if scope == ScalarCheckerScope::CurrentPackage && expected.is_none() && !has_dormant && !needs_qualified_catalog {
+    if qualified && scope == ScalarCheckerScope::CurrentPackage && expected.is_none() && !has_dormant && !needs_qualified_catalog {
         for (source, _, definition, query, _) in &named_definitions {
             let selected = owner.resolve_selected_proof(definition, *query)?;
             // An ordinary imported callable contributes its body even if its
