@@ -1578,9 +1578,13 @@ fn validate_assignment_target_distinctness_in_module(
                     "duplicate assignment target",
                     target.target_span,
                 ));
-            } else if place_contains_dynamic_index(&target.place)
-                || place_contains_dynamic_index(&previous.place)
-            {
+             } else if !assignment_places_known_distinct(&target.place, &previous.place, |left, right| {
+                let resolve = |name: &str| module.namespace_bindings.iter().find(|item| item.binding == name);
+                match (resolve(left), resolve(right)) {
+                    (Some(left), Some(right)) => left.target == right.target,
+                    _ => left == right,
+                }
+            }) {
                 diagnostics.push(module_diagnostic(
                     module,
                     "B0002",
@@ -8324,9 +8328,7 @@ fn validate_assignment_target_distinctness(
                     "duplicate assignment target",
                     target.target_span,
                 ));
-            } else if place_contains_dynamic_index(&target.place)
-                || place_contains_dynamic_index(&previous.place)
-            {
+             } else if !assignment_places_known_distinct(&target.place, &previous.place, |left, right| left == right) {
                 diagnostics.push(diagnostic(
                     program,
                     "B0002",
@@ -8338,15 +8340,65 @@ fn validate_assignment_target_distinctness(
     }
 }
 
-fn place_contains_dynamic_index(place: &ScalarPlace) -> bool {
-    match place {
-        ScalarPlace::Name { .. } | ScalarPlace::Dereference { .. } => false,
-        ScalarPlace::Field { base, .. } => place_contains_dynamic_index(base),
-        ScalarPlace::Index { base, index, .. } => {
-            place_contains_dynamic_index(base)
-                || !matches!(index.as_ref(), ScalarExpression::Integer { .. })
+fn assignment_places_known_distinct(
+    left: &ScalarPlace,
+    right: &ScalarPlace,
+    same_named_root: impl Fn(&str, &str) -> bool,
+) -> bool {
+    enum Selector<'a> {
+        Field(&'a ScalarFieldReference),
+        Index(&'a ScalarExpression),
+    }
+    fn path<'a>(mut place: &'a ScalarPlace, selectors: &mut Vec<Selector<'a>>) -> &'a ScalarPlace {
+        loop {
+            match place {
+                ScalarPlace::Field { base, field, .. } => {
+                    selectors.push(Selector::Field(field));
+                    place = base;
+                }
+                ScalarPlace::Index { base, index, .. } => {
+                    selectors.push(Selector::Index(index));
+                    place = base;
+                }
+                root => return root,
+            }
         }
     }
+    let mut lhs = Vec::new();
+    let mut rhs = Vec::new();
+    let left_root = path(left, &mut lhs);
+    let right_root = path(right, &mut rhs);
+    match (left_root, right_root) {
+        (ScalarPlace::Name { name: left, .. }, ScalarPlace::Name { name: right, .. }) => {
+            if !same_named_root(left, right) {
+                return true;
+            }
+        }
+        (ScalarPlace::Dereference { pointer: left, .. }, ScalarPlace::Dereference { pointer: right, .. })
+            if matches!((left.as_ref(), right.as_ref()), (ScalarExpression::Name { name: left, .. }, ScalarExpression::Name { name: right, .. }) if left == right) => {}
+        // Without a proof about storage reached through pointers, differing
+        // expressions (including a direct place versus a pointer) are not evidence.
+        _ => return false,
+    }
+    for (left, right) in lhs.into_iter().rev().zip(rhs.into_iter().rev()) {
+        match (left, right) {
+            (Selector::Field(ScalarFieldReference::Resolved(left)),
+             Selector::Field(ScalarFieldReference::Resolved(right))) => {
+                if left != right { return true; }
+            }
+            (Selector::Field(ScalarFieldReference::Unresolved { name: left, .. }),
+             Selector::Field(ScalarFieldReference::Unresolved { name: right, .. })) => {
+                if left != right { return true; }
+            }
+            (Selector::Index(ScalarExpression::Integer { value: left, .. }),
+             Selector::Index(ScalarExpression::Integer { value: right, .. })) if left != right => return true,
+            (Selector::Index(left), Selector::Index(right))
+                if scalar_expression_identity(left) == scalar_expression_identity(right) => {}
+            _ => return false,
+        }
+    }
+    // An identical path or an ancestor/descendant pair overlaps.
+    false
 }
 
 pub(super) fn expression_type(

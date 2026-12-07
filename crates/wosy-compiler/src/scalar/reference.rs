@@ -1284,18 +1284,22 @@ impl<'a> ReferenceFlowBuilder<'a> {
             || matches!(ty, ScalarType::Enum(id) if self.enums.iter().find(|shape| &shape.id == id)
                 .is_some_and(|shape| shape.variants.iter().all(|variant|
                     variant.payload.iter().all(aggregate::ordinary_value))));
-        let targets = assignment.targets.iter().map(|target| {
-            let ScalarPlace::Name { name, .. } = &target.place else { return Err(unsupported()); };
-            let id = self.names.get(name).cloned().ok_or_else(unsupported)?;
-            let ty = self.binding_types.get(&id).ok_or_else(unsupported)?;
+        for (position, target) in assignment.targets.iter().enumerate() {
+            let ordinal = self.place_ordinal(parent, OccurrenceEdge::AssignmentExpressionDestination(position));
+            let ty = self.call_sites.structure.checked_types.places.get(&ordinal)
+                .or_else(|| match &target.place {
+                    ScalarPlace::Name { name, .. } => self.names.get(name)
+                        .and_then(|id| self.binding_types.get(id)),
+                    _ => None,
+                }).ok_or_else(unsupported)?;
             if !scalar(ty) && !matches!(ty, ScalarType::Struct(type_id)
                 if self.structs.iter().find(|shape| &shape.id == type_id)
                     .is_some_and(|shape| shape.fields.iter().all(|field| scalar(&field.ty))))
+                && !matches!(ty, ScalarType::Array { element, .. } if scalar(element))
             {
                 return Err(unsupported());
             }
-            Ok((self.reference_place(&target.place, id, None), target.target_span))
-        }).collect::<Result<Vec<_>, _>>()?;
+        }
         let mut replacements = Vec::with_capacity(assignment.targets.len());
         for (position, rhs) in assignment.rhs().evaluations() {
             let ordinal = self.expression_ordinal(parent, OccurrenceEdge::AssignmentExpressionRhs(position));
@@ -1307,19 +1311,47 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let projection = self.project_call_output(replacements[0], position);
             replacements.push(projection);
         }
-        if targets.len() > replacements.len() {
+        if assignment.targets.len() > replacements.len() {
             return Err(unsupported());
         }
-        for (target, span) in &targets {
-            self.point(CfgPointKind::Read { binding: target.binding.clone() }, *span, scope, BTreeSet::new());
+        let mut destinations = Vec::with_capacity(assignment.targets.len());
+        for (position, target) in assignment.targets.iter().enumerate() {
+            let ordinal = self.place_ordinal(parent, OccurrenceEdge::AssignmentExpressionDestination(position));
+            let destination = if let ScalarPlace::Name { name, .. } = &target.place {
+                let id = self.names.get(name).cloned().or_else(|| {
+                    self.call_sites.structure.raw_module_places.get(&ordinal).map(module_binding)
+                }).ok_or_else(|| self.missing_context(target.target_span,
+                    ReferenceAnalysisErrorReason::MissingResolvedBinding))?;
+                ReferenceAssignmentDestination::Resolved(self.reference_place(&target.place, id, None))
+            } else {
+                self.assignment_destination(target, scope, ordinal)?
+            };
+            destinations.push(destination);
         }
-        for ((target, span), rhs_point) in targets.into_iter().zip(replacements) {
-            self.point(CfgPointKind::Assign {
-                target,
-                rhs_point,
-                previous_origins: BTreeSet::new(),
-                previous_loans: Vec::new(),
-            }, span, scope, BTreeSet::new());
+        for (target, saved) in assignment.targets.iter().zip(&destinations) {
+            let (pointer_point, candidates) = match saved {
+                ReferenceAssignmentDestination::Resolved(place) => (None, vec![place.clone()]),
+                ReferenceAssignmentDestination::Through(point) => (Some(*point), Vec::new()),
+                ReferenceAssignmentDestination::EvaluationOnly => (None, Vec::new()),
+                _ => unreachable!("assignment expression has only existing storage"),
+            };
+            self.point(CfgPointKind::ReadPlace {
+                place: target.place.clone(), pointer_point, candidates, reads_origin: false,
+            }, target.target_span, scope, BTreeSet::new());
+        }
+        for ((target, saved), rhs_point) in assignment.targets.iter().zip(destinations).zip(replacements) {
+            let operation = match saved {
+                ReferenceAssignmentDestination::Resolved(target) => CfgPointKind::Assign {
+                    target, rhs_point, previous_origins: BTreeSet::new(), previous_loans: Vec::new(),
+                },
+                ReferenceAssignmentDestination::Through(pointer_point) => CfgPointKind::AssignThrough {
+                    place: target.place.clone(), pointer_point, rhs_point,
+                    candidates: Vec::new(), previous_origins: BTreeSet::new(), previous_loans: Vec::new(),
+                },
+                ReferenceAssignmentDestination::EvaluationOnly => continue,
+                _ => unreachable!("assignment expression has only existing storage"),
+            };
+            self.point(operation, target.target_span, scope, BTreeSet::new());
         }
         Ok(ReferenceValue::Other)
     }

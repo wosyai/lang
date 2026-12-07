@@ -10395,3 +10395,44 @@ u64() inspect = fn {
         }
     }
 }
+
+#[test]
+fn preserves_evaluated_array_destination_and_two_previous_values() {
+    let text = "%%start
+u64() inspect = fn {
+    u64[2] items = [20, 30];
+    u64 index = 0;
+    u64 old_index, u64 old_item = (index, items[index] = 1, 99);
+    1000 * old_index + 100 * old_item + 10 * items[1] + items[0]
+};
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{layout:?}: {:?}", build.diagnostics());
+        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = emitted.expect("save the index and both old values before overwriting").to_text();
+            let index = llvm.find("assignment_index").expect("materialized indexed destination");
+            let capture = llvm.find("assignment_previous").expect("old-value capture");
+            assert!(index < capture, "{llvm}");
+        }
+    }
+}
+
+#[test]
+fn rejects_same_or_overlapping_previous_assignment_destinations() {
+    let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    for (targets, replacements, expected) in [
+        ("items[0], items[0]", "11, 12", "duplicate assignment target"),
+        ("items, items[0]", "[11, 12], 13", "assignment targets require a distinctness proof"),
+    ] {
+        let text = format!("%%start\nu64() inspect = fn {{ u64[2] items = [3, 8]; ({targets} = {replacements}); items[1] }};\n%%end");
+        let parsed = parse_source(source.clone(), text, &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        let prepared = prepare_scalar_project(vec![(declarations, Vec::new())], vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 });
+        let error = prepared.err().expect("reject overlapping places before lowering");
+        assert!(error.diagnostics.iter().any(|entry| entry.message.contains(expected)), "{:?}", error.diagnostics);
+    }
+}
