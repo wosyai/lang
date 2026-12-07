@@ -14194,9 +14194,18 @@ index 56bd171..daf28d9 100644
  }
 
 diff --git a/crates/wosy-project/src/lib.rs b/crates/wosy-project/src/lib.rs
-index 40c15b3..8356507 100644
+index 40c15b3..f02898d 100644
 --- a/crates/wosy-project/src/lib.rs
 +++ b/crates/wosy-project/src/lib.rs
+@@ -12,7 +12,7 @@ mod comptime_tools;
+ pub mod packages;
+ #[cfg(target_os = "linux")]
+ #[doc(hidden)]
+-pub use packages::{PreparedArtifactGeneration, SelectedArtifactGeneration, StagedArtifactGeneration, StagedOutput};
++pub use packages::{PreparedArtifactGeneration, SelectedArtifactGeneration, StagedArtifactGeneration, StagedArtifactRoster, StagedOutput};
+ pub use comptime_tools::{
+     declared_comptime_parameters, ComptimeBuildMountDeclaration, ComptimeMountAccess,
+     DeclaredComptimeParameter, ObservedClosedComptimeProfile, SelectedComptimeTools,
 @@ -322,6 +322,18 @@ pub fn load_reachable_source_graph(
      packages: &NamespacePackages<'_>,
      root: SourceNodeInput,
@@ -14515,8 +14524,154 @@ index 1f77394..d83194a 100644
      pub(super) fn open_absolute_directory(path: &Path) -> io::Result<File> {
          openat2(libc::AT_FDCWD, path, FILE_FLAGS | libc::O_DIRECTORY, NO_LINKS)
      }
+diff --git a/crates/wosy-project/src/packages/artifact_generation.rs b/crates/wosy-project/src/packages/artifact_generation.rs
+index 7f7dada..8ba429c 100644
+--- a/crates/wosy-project/src/packages/artifact_generation.rs
++++ b/crates/wosy-project/src/packages/artifact_generation.rs
+@@ -44,6 +44,141 @@ pub struct StagedArtifactGeneration {
+     builder_inputs: Option<HeldBuilderInputs>,
+ }
+
++const ROSTER_POINTER: &str = "current-artifact-roster.json";
++const MAX_ROSTER_POINTER_BYTES: u64 = 1 << 20;
++
++#[derive(serde::Deserialize, serde::Serialize)]
++#[serde(deny_unknown_fields)]
++struct ArtifactRosterPointer {
++    generation: PathBuf,
++    target: String,
++    profile: String,
++    source: [u8; 32],
++    members: std::collections::BTreeMap<String, PathBuf>,
++}
++
++fn one_name(path: &Path) -> bool {
++    let mut parts = path.components();
++    matches!(parts.next(), Some(std::path::Component::Normal(part)) if part == path.as_os_str())
++        && parts.next().is_none()
++}
++
++/// A generation-local directory outside the current read path. Publishing
++/// its members does not independently select any of them for Run.
++#[doc(hidden)]
++pub struct StagedArtifactRoster {
++    parent: GitDirectory,
++    parent_path: PathBuf,
++    writer: File,
++    generation: GitDirectory,
++    name: PathBuf,
++    committed: bool,
++}
++
++impl StagedArtifactRoster {
++    pub fn create(parent_path: &Path) -> io::Result<Self> {
++        let writer = open_parent(parent_path)?;
++        let parent = GitDirectory::new(writer.try_clone()?).map_err(io::Error::other)?;
++        let name = PathBuf::from(format!("roster-{}", uuid::Uuid::now_v7()));
++        parent.mkdir_private(&name)?;
++        let generation = parent.directory(&name).map_err(io::Error::other);
++        match generation {
++            Ok(Some(generation)) => Ok(Self { parent, parent_path: parent_path.to_owned(),
++                writer, generation, name, committed: false }),
++            _ => {
++                let _ = parent.remove_empty_directory(&name);
++                Err(io::Error::other("could not retain the new artifact roster directory"))
++            }
++        }
++    }
++
++    pub fn output_dir(&self) -> PathBuf { self.parent_path.join(&self.name) }
++
++    /// This short cut runs only under the caller's exact source reservation.
++    /// Individual successful outputs belong to an invisible generation;
++    /// the sole public switch happens after every requested member exists.
++    pub fn publish(mut self, target: &str, profile: &str, source: [u8; 32],
++        expected: &std::collections::BTreeSet<String>,
++        prepared: std::collections::BTreeMap<String, PreparedArtifactGeneration>,
++    ) -> io::Result<()> {
++        if target.is_empty() || profile.is_empty() || expected.is_empty() || !expected.iter().eq(prepared.keys()) {
++            return Err(io::Error::other("prepared artifact roster is incomplete"));
++        }
++        self.writer.lock()?;
++        let current_parent = GitDirectory::new(GitDirectory::open_absolute(&self.parent_path)?).map_err(io::Error::other)?;
++        if current_parent != self.parent || self.parent.directory(&self.name).map_err(io::Error::other)?.as_ref() != Some(&self.generation) {
++            return Err(io::Error::other("artifact roster directory was replaced"));
++        }
++        let directory = self.output_dir();
++        let mut members = std::collections::BTreeMap::new();
++        for (name, item) in prepared {
++            if !one_name(Path::new(&name))
++                || item.0.parent_path != directory.join(&name).join("incremental")
++            {
++                return Err(io::Error::other("artifact member is outside the held roster"));
++            }
++            let manifest = item.publish()?;
++            let relative = manifest.strip_prefix(&directory).map_err(io::Error::other)?;
++            members.insert(name, relative.to_owned());
++        }
++        let pointer = ArtifactRosterPointer { generation: self.name.clone(),
++            target: target.to_owned(), profile: profile.to_owned(), source, members };
++        let bytes = serde_json::to_vec(&pointer).map_err(io::Error::other)?;
++        if bytes.len() as u64 > MAX_ROSTER_POINTER_BYTES {
++            return Err(io::Error::other("artifact roster pointer exceeds its byte limit"));
++        }
++        let pending = self.name.with_extension("pending");
++        let pending_path = self.parent.descriptor_path()?.join(&pending);
++        let result = (|| {
++            let file = open_new(&pending_path)?;
++            fill_held(file, &bytes)?;
++            self.parent.rename(&pending, &self.parent, Path::new(ROSTER_POINTER))
++        })();
++        if result.is_err() { let _ = fs::remove_file(pending_path); }
++        result?;
++        self.committed = true;
++        Ok(())
++    }
++
++    /// Open the exact main or named variant indexed by the selected roster.
++    /// This is a stored generation claim, not live source or runner authority.
++    pub fn open_variant(parent_path: &Path, target: &str, profile: &str, variant: &str)
++        -> io::Result<Option<([u8; 32], SelectedArtifactGeneration)>>
++    {
++        if !one_name(Path::new(variant)) {
++            return Err(io::Error::other("invalid declared artifact name"));
++        }
++        let parent = GitDirectory::new(open_parent(parent_path)?).map_err(io::Error::other)?;
++        let Some(file) = parent.source(Path::new(ROSTER_POINTER)).map_err(io::Error::other)? else { return Ok(None); };
++        let mut bytes = Vec::new();
++        file.take(MAX_ROSTER_POINTER_BYTES + 1).read_to_end(&mut bytes)?;
++        if bytes.len() as u64 > MAX_ROSTER_POINTER_BYTES {
++            return Err(io::Error::other("artifact roster pointer exceeds its byte limit"));
++        }
++        let pointer: ArtifactRosterPointer = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
++        if pointer.target != target || pointer.profile != profile || !one_name(&pointer.generation) {
++            return Err(io::Error::other("artifact roster pointer belongs to another selection"));
++        }
++        let expected = pointer.members.get(variant).ok_or_else(|| io::Error::other("artifact variant was not published"))?;
++        let directory = parent_path.join(&pointer.generation);
++        let selected = SelectedArtifactGeneration::open(&directory.join(variant).join("incremental"))?
++            .ok_or_else(|| io::Error::other("selected roster member's generation is missing"))?;
++        if selected.manifest_path() != directory.join(expected) {
++            return Err(io::Error::other("selected roster member has a different manifest"));
++        }
++        Ok(Some((pointer.source, selected)))
++    }
++}
++
++impl Drop for StagedArtifactRoster {
++    fn drop(&mut self) {
++        if self.committed { return; }
++        if self.parent.directory(&self.name).ok().flatten().as_ref() == Some(&self.generation) {
++            if let Ok(parent) = self.parent.descriptor_path() { let _ = fs::remove_dir_all(parent.join(&self.name)); }
++        }
++    }
++}
++
+ /// A materialized manifest and pointer candidate, not yet visible as current.
+ #[doc(hidden)]
+ pub struct PreparedArtifactGeneration(StagedArtifactGeneration, StagedOutput);
 diff --git a/crates/wosy-project/src/packages.rs b/crates/wosy-project/src/packages.rs
-index 4dddf29..2846c94 100644
+index 4dddf29..00cd2f5 100644
 --- a/crates/wosy-project/src/packages.rs
 +++ b/crates/wosy-project/src/packages.rs
 @@ -7,6 +7,13 @@ use toml_edit::{Item, Table};
@@ -14538,7 +14693,7 @@ index 4dddf29..2846c94 100644
  pub use add::add_dependency;
  pub use anchored::GitDirectory;
 +#[cfg(target_os = "linux")]
-+pub use artifact_generation::{PreparedArtifactGeneration, SelectedArtifactGeneration, StagedArtifactGeneration, StagedOutput};
++pub use artifact_generation::{PreparedArtifactGeneration, SelectedArtifactGeneration, StagedArtifactGeneration, StagedArtifactRoster, StagedOutput};
 +#[cfg(target_os = "linux")]
 +pub use comptime_scratch::ComptimeScratch;
 +#[cfg(target_os = "linux")]
