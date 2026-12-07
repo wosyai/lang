@@ -3348,10 +3348,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..6d78053
+index 0000000..dceacc1
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,914 @@
+@@ -0,0 +1,930 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -4245,6 +4245,22 @@ index 0000000..6d78053
 +            assert_eq!(changed_builder["main"], restored["main"]);
 +            assert_ne!(changed_builder["secondary"].variant.selected_codegen, restored["secondary"].variant.selected_codegen);
 +            assert_eq!(changed_builder["secondary"].llvm, restored["secondary"].llvm);
++            if output == "wasm-wasip1" {
++                // Codegen inputs are scoped to this precise variant, unlike
++                // a builder-only change, which only moves the artifact key.
++                let export_change = format!(
++                    "{before_builder_change}\n[targets.app.artifacts.secondary.profiles.dev.exports]\nfixture_secondary = \"answer\"\n",
++                );
++                fs::write(root.join("wosy.toml"), &export_change).unwrap();
++                let selected = publish_build_source(&root, &annotation, &mut state, &reopened);
++                let after = named_artifacts(&root, selected.root, 16 << 20, &worker).unwrap();
++                assert_eq!(after["main"], restored["main"]);
++                assert_ne!(after["secondary"].variant.selected_codegen,
++                    restored["secondary"].variant.selected_codegen);
++                assert_ne!(after["secondary"].variant.llvm_digest, restored["secondary"].variant.llvm_digest);
++                assert!(std::str::from_utf8(&after["secondary"].llvm).unwrap().contains("fixture_secondary"));
++                assert!(!std::str::from_utf8(&after["main"].llvm).unwrap().contains("fixture_secondary"));
++            }
 +            fs::write(root.join("wosy.toml"), before_builder_change).unwrap();
 +            let edited = valid.replace("12", "13");
 +            let changed = publish_build_source(&root, &edited, &mut state, &reopened);
