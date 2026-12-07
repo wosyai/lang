@@ -440,7 +440,28 @@ struct PeerEffectBody<'a> {
 }
 type PeerPair = (usize, usize);
 
+// Stores to typed, direct scalar locals cannot modify a borrowed place or
+// rebind a loan. Operand evaluation is still constrained by the same
+// occurrence-order proof and every actual call must remain resolved.
+fn scalar_local_assignments_are_independent(
+    source: &SourceIdentity,
+    function: &ScalarFunction,
+    body: &FunctionCallSites,
+) -> bool {
+    body.assignments.values().all(|group| group.destinations().iter().all(|destination| {
+        let AssignmentReplacement::Resolved(ty) = &destination.replacement
+            else { return false; };
+        aggregate::ordinary_value(ty)
+            && body.structure.checked_types.places.get(&destination.destination) == Some(ty)
+            && matches!(body.prepared_direct_destination(destination.destination),
+                Some(DirectDestinationIdentity::Existing(binding))
+                    if binding.source == *source && binding.function_span == function.span
+                    && binding.kind == ReferenceBindingKind::Declared)
+    }))
+}
+
 fn eligible_peer_pairs(
+    source: &SourceIdentity,
     function: &ScalarFunction,
     body: &FunctionCallSites,
     effects: &PeerEffectBody<'_>,
@@ -448,7 +469,7 @@ fn eligible_peer_pairs(
 ) -> BTreeSet<PeerPair> {
     if effects.unresolved_effect
         || body.call_occurrences.len() != local_sites.len() + effects.calls.len()
-        || !body.assignments.is_empty()
+        || !scalar_local_assignments_are_independent(source, function, body)
         || !body.structure.blocks.get(body.structure.root.0).is_some_and(|root| root.span == function.body.span)
     {
         return BTreeSet::new();
@@ -632,8 +653,8 @@ pub(super) fn prepare_project_retirement(
     // all remaining closed-call requirements hold, including recursive SCCs.
     // An effect cannot be invented by a cycle with no actual release root.
     let mut compatible_peers: Vec<_> = bodies.iter().zip(&rows).zip(&effects)
-        .map(|(((_, _, _, function, body, _), row), effects)| eligible_peer_pairs(
-            function, body, effects, &row.formal_release_sites,
+        .map(|(((_, _, module, function, body, _), row), effects)| eligible_peer_pairs(
+            &module.source, function, body, effects, &row.formal_release_sites,
         )).collect();
     let mut pending: std::collections::VecDeque<_> = compatible_peers.iter().enumerate()
         .filter_map(|(body, pairs)| (!pairs.is_empty()).then_some(body)).collect();
