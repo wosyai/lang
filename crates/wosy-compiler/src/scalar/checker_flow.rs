@@ -11432,7 +11432,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             CheckerIntegerCallArgument::Literal(value) => Argument::Literal(value),
                             CheckerIntegerCallArgument::ContextualValue => return None,
                             #[cfg(feature = "internal-checker")]
-                            CheckerIntegerCallArgument::RankedSelfDescent | CheckerIntegerCallArgument::ExactBoolean | CheckerIntegerCallArgument::AffineLexical { .. } => return None,
+                            CheckerIntegerCallArgument::RankedSelfDescent | CheckerIntegerCallArgument::ExactBoolean(_) | CheckerIntegerCallArgument::AffineLexical { .. } => return None,
                             CheckerIntegerCallArgument::PlainName => {
                                 let PlainNameIdentity::Lexical(argument) = calls.prepared_plain_name(*ordinal)? else {
                                     return None;
@@ -11626,7 +11626,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     #[cfg(feature = "internal-checker")]
                     if origin.arguments.as_slice().is_empty()
                         || origin.arguments.as_slice().iter().any(|(_, argument)| matches!(argument,
-                            CheckerIntegerCallArgument::RankedSelfDescent | CheckerIntegerCallArgument::ExactBoolean | CheckerIntegerCallArgument::AffineLexical { .. }))
+                            CheckerIntegerCallArgument::RankedSelfDescent | CheckerIntegerCallArgument::ExactBoolean(_) | CheckerIntegerCallArgument::AffineLexical { .. }))
                     {
                         // Nullary, ranked and Bool typed origins are consumed
                         // only by the explicitly gated exact stack.
@@ -12719,6 +12719,9 @@ impl<'a> ExactCallCursor<'a> {
     pub(super) fn independent_product(calls: &'a FunctionCallSites, inputs: &[Rc<IntegerSet>], expected: &ScalarType) -> Option<Self> {
         let mut cursor = Self::with_row(calls, expected, IntegerRow::new(inputs.to_vec()), None)?;
         cursor.roots.independent_product = Some(inputs.to_vec());
+        if calls.boundary.parameters.iter().any(|p|p.ty==ScalarType::Bool) {
+            cursor.roots.ordinary_comparison_work=Some(0);
+        }
         cursor.named_pure_projection_leaf = true;
         Some(cursor)
     }

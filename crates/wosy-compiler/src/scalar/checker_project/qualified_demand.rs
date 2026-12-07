@@ -97,6 +97,7 @@ pub(super) fn qualified_boolean_condition<const TAIL: bool>(
     while let Some(node) = pending.pop() {
         match node {
             Bool::Constant(_) => {}
+            Bool::Binding(id) if allowed(id,&ScalarType::Bool) => {}
             Bool::Integer(integer) if allowed(&integer.binding, &integer.ty) => {}
             Bool::Lexical(comparison) if !comparison.contextual
                 && comparison.operands.iter().all(|operand| allowed(operand, &comparison.ty)) => {}
@@ -292,7 +293,8 @@ fn map_import_argument<'arg>(
     };
     Some(match argument {
         CheckerIntegerCallArgument::Literal(v)=>ArgumentSource::Literal(v),
-        CheckerIntegerCallArgument::PlainName=>ArgumentSource::Slot(slot(*site)?),
+        CheckerIntegerCallArgument::PlainName | CheckerIntegerCallArgument::ExactBoolean(None)=>ArgumentSource::Slot(slot(*site)?),
+        CheckerIntegerCallArgument::ExactBoolean(Some(v))=>ArgumentSource::Boolean(*v),
         CheckerIntegerCallArgument::AffineLexical {source,steps} =>
             ArgumentSource::Affine(slot(*source)?,steps.iter().map(|(r,k)|IntegerAffineTransform::unit(*r,k.clone())).collect()),
         _=>return None,
@@ -304,7 +306,7 @@ fn imported_proof_guard(
 ) -> Result<Option<Vec<IntegerSet>>,ProjectCheck> {
     if guard.always_rejects {return Ok(None);}
     if body.boundary.parameters.is_empty() && guard.arity==0 && guard.comparisons.is_empty()
-        && guard.domains.is_empty() && guard.boolean.iter().all(Option::is_none) {
+        && guard.domains.is_empty() && guard.boolean.is_empty() {
         return Ok(Some(Vec::new()));
     }
     guard.integer_rectangle(body,work).map(Some).ok_or(ProjectCheck::Unsupported)
@@ -320,6 +322,8 @@ fn capture_imported_rectangle<'a>(
 ) -> Result<ActualCallResult, ProjectCheck> {
     use super::super::checker_flow::{covers_all_named_pair_inputs, covers_all_partitioned_call_inputs};
     let (cursor,pair) = match supplied {
+        [_,..] if body.boundary.parameters.iter().any(|p|p.ty==ScalarType::Bool) =>
+            (ExactCallCursor::independent_product(body,supplied,result).ok_or(ProjectCheck::Unsupported)?,None),
         [first, ..] if repeated => {
             let mut cursor=ExactCallCursor::projected_coincident(body,Rc::clone(first),result)
                 .ok_or(ProjectCheck::Unsupported)?;
@@ -691,7 +695,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
         let Some((origins, conditional)) = scalar_return_origins(body, true) else { return Ok(None); };
         let caller = runtime.project.modules.get(target.0).ok_or(ProjectCheck::MissingRoot)?;
         let formals = body.boundary.checker_parameter_bindings.as_deref().ok_or(ProjectCheck::Unsupported)?;
-        if formals.is_empty() || formals.iter().zip(&body.boundary.parameters).any(|(_, input)| !is_integer_type(&input.ty)) {
+        if formals.is_empty() || formals.iter().zip(&body.boundary.parameters).any(|(_, input)| !is_integer_type(&input.ty) && input.ty != ScalarType::Bool) {
             return Ok(None);
         }
         if !origins.iter().any(|(callee, ..)| runtime.project.modules.get(callee.0)
@@ -789,7 +793,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
             let consumed: HashSet<_> = leaves.iter().flat_map(|&(_, _, origin, ..)| origin.arguments.as_slice())
                 .filter_map(|(expression, argument)| {
                     let site = match argument {
-                        CheckerIntegerCallArgument::PlainName => *expression,
+                        CheckerIntegerCallArgument::PlainName | CheckerIntegerCallArgument::ExactBoolean(None) => *expression,
                         CheckerIntegerCallArgument::AffineLexical { source, .. } => *source,
                         _ => return None,
                     };
@@ -807,8 +811,9 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                 let mut distinct_formals = HashSet::new();
                 let mut correlated_arguments = false;
                 for (expression, argument) in arguments {
+                    if matches!(argument,CheckerIntegerCallArgument::ExactBoolean(_)) {has_inline_affine=true;}
                     let domain = match argument {
-                        CheckerIntegerCallArgument::PlainName | CheckerIntegerCallArgument::AffineLexical {..} => {
+                        CheckerIntegerCallArgument::PlainName | CheckerIntegerCallArgument::ExactBoolean(None) | CheckerIntegerCallArgument::AffineLexical {..} => {
                             let (site, transform) = match argument {
                                 CheckerIntegerCallArgument::AffineLexical {source, steps} => {
                                     has_inline_affine = true;
@@ -843,6 +848,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                             }
                         },
                         CheckerIntegerCallArgument::Literal(value) => Rc::new(IntegerSet::singleton(value)),
+                        CheckerIntegerCallArgument::ExactBoolean(Some(value))=>Rc::new(IntegerSet::singleton(&BigInt::from(u8::from(*value)))),
                         _ => return Err(ProjectCheck::Unsupported),
                     };
                     supplied.push(domain);

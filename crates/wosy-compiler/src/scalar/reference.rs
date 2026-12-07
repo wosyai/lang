@@ -6272,7 +6272,7 @@ pub(super) enum CheckerIntegerCallArgument {
     #[cfg(feature = "internal-checker")]
     AffineLexical { source: OccurrenceOrdinal, steps: Box<[(bool, BigInt)]> },
     #[cfg(feature = "internal-checker")]
-    ExactBoolean,
+    ExactBoolean(Option<bool>),
 }
 
 #[cfg(feature = "internal-checker")]
@@ -10816,8 +10816,11 @@ impl StructuralWalker<'_, '_> {
             if self.structure.checked_types.expressions.get(argument)? != parameter { return None; }
             #[cfg(feature = "internal-checker")]
             if *parameter == ScalarType::Bool {
-                return matches!(expression, ScalarExpression::Name { .. } | ScalarExpression::Boolean { .. })
-                    .then_some((*argument, CheckerIntegerCallArgument::ExactBoolean));
+                return Some((*argument,CheckerIntegerCallArgument::ExactBoolean(match expression {
+                    ScalarExpression::Name{..}=>None,
+                    ScalarExpression::Boolean{value,..}=>Some(*value),
+                    _=>return None,
+                })));
             }
             if !is_integer_type(parameter) { return None; }
             let origin = match expression {
@@ -10845,7 +10848,7 @@ impl StructuralWalker<'_, '_> {
             #[cfg(feature = "internal-checker")]
             (expressions, parameters) if expressions.len() == parameters.len()
                 && parameters.len() >= 3
-                && parameters.iter().all(is_integer_type) =>
+                && parameters.iter().all(|ty|is_integer_type(ty)||*ty==ScalarType::Bool) =>
             {
                 let WalkMode::Callable(walk) = &self.mode else { return None; };
                 let source = walk.target_resolver.source;
@@ -10862,7 +10865,8 @@ impl StructuralWalker<'_, '_> {
                     let site = describe(i, argument, ty)?;
                     match &site.1 {
                         CheckerIntegerCallArgument::Literal(value) if super::typecheck::integer_literal_fits_type(value, ty) => Some(site),
-                        CheckerIntegerCallArgument::PlainName | CheckerIntegerCallArgument::AffineLexical {..} => Some(site),
+                        CheckerIntegerCallArgument::PlainName | CheckerIntegerCallArgument::AffineLexical {..}
+                        | CheckerIntegerCallArgument::ExactBoolean(_) => Some(site),
                         _ => None,
                     }
                 }).collect::<Option<Box<[_]>>>()?;

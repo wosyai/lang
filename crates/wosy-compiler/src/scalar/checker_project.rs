@@ -11666,11 +11666,9 @@ impl<'a> SelectedSymbolicProof<'a, '_> {
                     domains[guard.slot] = domains[guard.slot].keep_relation(guard.relation, guard.bound);
                 }
             }
-            for (slot, guard) in case.guard.boolean.iter().enumerate() {
-                if let Some(value) = guard {
-                    if bool_axis != Some(slot) || clipped[slot] { return Err(ProjectCheck::Unsupported); }
-                    domains[slot] = IntegerSet::singleton(&BigInt::from(u8::from(*value)));
-                }
+            for &(slot,value) in &case.guard.boolean {
+                if bool_axis != Some(slot) || clipped[slot] { return Err(ProjectCheck::Unsupported); }
+                domains[slot] = IntegerSet::singleton(&BigInt::from(u8::from(value)));
             }
             plans.push((case, goal, domains, shows, citation, following_show));
         }
@@ -12145,7 +12143,7 @@ impl SelectedSymbolicProof<'_, '_> {
                         let Some((provider, import)) = index.ranked_scalar_return_import(target, calls)? else { return Ok(None); };
                         let (active, reusable) = self.check_ranked_scalar_import(first, calls, function, source, effects, &mut [Some(import)])?;
                         if reusable && !first.guard.always_rejects && first.guard.domains.is_empty()
-                            && first.guard.boolean.iter().all(Option::is_none) && first.guard.arity == 1
+                            && first.guard.boolean.is_empty() && first.guard.arity == 1
                             && first.relation == IntegerRelation::from_operator(&BinaryOperator::Equal)
                             && first.filter.iter().all(|guard| matches!(guard, CheckerPredicate::Integer(_) | CheckerPredicate::Boolean(true)))
                             && calls.callable_escapes.is_empty() && calls.structure.module_storage_uses.is_empty()
@@ -13025,7 +13023,8 @@ impl<'a> MainFlowProofCase<'a> {
             // Bare owner-bound scalar claims carry each checked formal
             // separately. The evaluated call decides whether independent
             // rectangles or a shared symbolic axis are actually available.
-            checked_scalar_guard_slots_with_arity::<false>(body, filter, false, false, body.boundary.parameters.len())
+            checked_scalar_guard_slots_with_arity::<false>(body, filter,
+                body.boundary.parameters.iter().any(|p|p.ty==ScalarType::Bool), false, body.boundary.parameters.len())
         } else { checked_scalar_guard_slots::<false>(body, filter, named_mixed, false) }
             .ok_or(ProjectCheck::Unsupported)?;
         let goal = child(&child(plan.proof, SyntaxKind::ProofEnsures)?, SyntaxKind::Expression)?;
@@ -14820,7 +14819,7 @@ fn import_entry_catalog_plan(plan: &PlannedModuleProof<'_>) -> bool {
         && match plan.typed.body.boundary.parameters.as_slice() {
             [input] => &input.ty == plan.typed.result_type && is_integer_type(&input.ty),
             inputs @ [_, _, ..] => is_integer_type(plan.typed.result_type)
-                && inputs.iter().all(|input| is_integer_type(&input.ty))
+                && inputs.iter().all(|input| is_integer_type(&input.ty)||input.ty==ScalarType::Bool)
                 && (plan.typed.body.call_occurrences.is_empty() || scalar_return_origins(plan.typed.body, true).is_some()),
             [] => false,
         }
@@ -20852,7 +20851,7 @@ fn valid_arbitrary_proof_body(body: &FunctionCallSites) -> bool {
 struct CheckedIntegerGuardSlots<'a> {
     arity: usize,
     always_rejects: bool,
-    boolean: [Option<bool>; 2],
+    boolean: Vec<(usize,bool)>,
     comparisons: Vec<ImportedEntryGuard<'a>>,
     domains: Vec<(usize, &'a IntegerSet)>,
 }
@@ -20875,13 +20874,19 @@ impl<'a> CheckedIntegerGuardSlots<'a> {
     fn integer_rectangle(&self, body: &FunctionCallSites, work: &mut usize) -> Option<Vec<IntegerSet>> {
         use super::checker_flow::charge_call_work;
         let parameters = &body.boundary.parameters;
-        if self.arity == 0 || self.arity != parameters.len() || self.boolean.iter().any(Option::is_some) {
+        if self.arity == 0 || self.arity != parameters.len() {
             return None;
         }
         let mut domains = vec![IntegerSet::default(); self.arity];
         if self.always_rejects { return Some(domains); }
         for (slot, parameter) in domains.iter_mut().zip(parameters) {
-            *slot = IntegerSet::from_type(&parameter.ty)?;
+            *slot = if parameter.ty==ScalarType::Bool {
+                IntegerSet::closed_interval(0.into(),1.into())?
+            } else {IntegerSet::from_type(&parameter.ty)?};
+        }
+        for &(index,value) in &self.boolean {
+            if parameters.get(index)?.ty!=ScalarType::Bool{return None;}
+            *domains.get_mut(index)?=IntegerSet::singleton(&BigInt::from(u8::from(value)));
         }
         for &(index, actual) in &self.domains {
             let slot = domains.get_mut(index)?;
@@ -20911,9 +20916,9 @@ impl<'a> CheckedIntegerGuardSlots<'a> {
 
     fn accepts(&self, arguments: &[&BigInt]) -> bool {
         self.arity == arguments.len() && !self.always_rejects
-            && self.boolean.iter().enumerate().all(|(slot, required)| required.is_none_or(|required| {
+            && self.boolean.iter().all(|&(slot,required)| {
                 arguments.get(slot).and_then(|value| super::checker_flow::bool_result_lane(value)) == Some(usize::from(required))
-            }))
+            })
             && self.domains.iter().all(|(slot, values)| arguments.get(*slot).is_some_and(|argument| values.contains(argument)))
             && self.comparisons.iter().all(|comparison| {
                 arguments.get(comparison.slot).is_some_and(|argument| comparison.relation.accepts((*argument).cmp(comparison.bound)))
@@ -20957,8 +20962,7 @@ fn checked_scalar_guard_slots_with_arity<'a, const ALLOW_DOMAIN: bool>(
     {
         return None;
     }
-    if named_mixed && filter.len() > 2 { return None; }
-    let mut guard = CheckedIntegerGuardSlots { arity: parameters.len(), always_rejects: false, boolean: [None; 2], comparisons: Vec::new(), domains: Vec::new() };
+    let mut guard = CheckedIntegerGuardSlots { arity: parameters.len(), always_rejects: false, boolean: Vec::new(), comparisons: Vec::new(), domains: Vec::new() };
     for predicate in filter {
         match predicate {
             CheckerPredicate::Boolean(value) => guard.always_rejects |= !value,
@@ -20966,8 +20970,11 @@ fn checked_scalar_guard_slots_with_arity<'a, const ALLOW_DOMAIN: bool>(
                 if !named_mixed { return None; }
                 let slot = bindings.iter().position(|known| known == binding)?;
                 if parameters[slot].ty != ScalarType::Bool { return None; }
-                guard.always_rejects |= guard.boolean[slot].is_some_and(|old| old != *value);
-                guard.boolean[slot] = Some(*value);
+                if let Some((_,old))=guard.boolean.iter().find(|(index,_)|*index==slot) {
+                    guard.always_rejects |= old!=value;
+                } else {
+                    guard.boolean.push((slot,*value));
+                }
             }
             CheckerPredicate::DirectiveDisjunction { .. } | CheckerPredicate::ProofReflexiveBranch(_) => return None,
             CheckerPredicate::EntryDomain { binding, values } => {
@@ -23213,11 +23220,12 @@ fn typed_proof_postcondition<'a, const AUDIT_INDUCTION: bool, const DEFER_OUTPUT
                             // and check this goal on the exact imported row.
                             let parameters = &body.boundary.parameters;
                             let closed_integer_provider = parameters.iter().any(|input| input.ty == result.ty)
-                                && parameters.iter().all(|input| is_integer_type(&input.ty))
+                                && parameters.iter().all(|input| is_integer_type(&input.ty) || input.ty==ScalarType::Bool)
                                 && body.call_occurrences.is_empty() && body.checker_pure_calling_frame();
-                            closed_integer_provider || (matches!(parameters.as_slice(), [input] if input.ty == result.ty)
-                                && scalar_return_origins(body, true).is_some_and(|(origins, _)|
-                                    origins.iter().any(|(target, _, _, _)| target.0 != owner)))
+                            closed_integer_provider || (parameters.iter().any(|input|input.ty==result.ty)
+                                && parameters.iter().all(|input|is_integer_type(&input.ty)||input.ty==ScalarType::Bool)
+                                && scalar_return_origins(body,true).is_some_and(|(origins,_)|
+                                    origins.iter().any(|(target,_,_,_)|target.0!=owner)))
                         })))
             {
                 checked_affine_old_output(&ensures, output, &input_names, body, &result.ty)
@@ -23693,7 +23701,7 @@ fn proof_input_condition<const VERIFY_LITERAL_FIT: bool>(
         }
     }
     #[cfg(feature = "internal-checker")]
-    if !VERIFY_LITERAL_FIT && named_exact_mixed_pair(&body.boundary.parameters, |entry| &entry.ty) {
+    if !VERIFY_LITERAL_FIT && body.boundary.parameters.iter().any(|entry|entry.ty==ScalarType::Bool) {
         if let ScalarExpression::Name { name, .. } = expression {
             if let Some(slot) = inputs.iter().position(|input| input == name) {
                 if body.boundary.parameters.get(slot).is_some_and(|entry| entry.ty == ScalarType::Bool) {
@@ -37915,7 +37923,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         let occurrence = *topology.call_targets.keys().next().unwrap();
         let mut observer = MainFlowProofObserver::new((0, 0), (MainFlowProofCase {
             proof_source: &app, owner: &app, definition: ByteSpan::new(0, 0), proof: span, goal: span, filter: &[],
-            guard: CheckedIntegerGuardSlots { arity: 1, always_rejects: false, boolean: [None; 2], comparisons: Vec::new(), domains: Vec::new() },
+            guard: CheckedIntegerGuardSlots { arity: 1, always_rejects: false, boolean: Vec::new(), comparisons: Vec::new(), domains: Vec::new() },
             relation: IntegerRelation::from_operator(&BinaryOperator::LessEqual), bound: MainFlowProofBound::Literal(&bound),
             qualified_leaf: false, literal_leaf: None,
         }, None));

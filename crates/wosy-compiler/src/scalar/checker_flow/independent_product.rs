@@ -227,11 +227,12 @@ pub(in super::super) struct ProductComposition {
     entry: Vec<Rc<IntegerSet>>,
     lanes: Vec<ProductLane>,
 }
-pub(in super::super) enum ArgumentSource<'a> { Slot(usize), Literal(&'a BigInt), Affine(usize, Vec<IntegerAffineTransform>) }
+pub(in super::super) enum ArgumentSource<'a> { Slot(usize), Literal(&'a BigInt), Boolean(bool), Affine(usize, Vec<IntegerAffineTransform>) }
 fn argument_expression(arg: &ArgumentSource<'_>, bindings: &[IntegerPairPartitionOutput]) -> Option<IntegerPairPartitionOutput> {
     match arg {
         ArgumentSource::Literal(n) => Some(IntegerPairPartitionOutput::Singleton(Rc::new(IntegerSet::singleton(n)))),
         ArgumentSource::Slot(slot) => bindings.get(*slot).cloned(),
+        ArgumentSource::Boolean(v)=>Some(IntegerPairPartitionOutput::Singleton(Rc::new(IntegerSet::singleton(&BigInt::from(u8::from(*v)))))),
         ArgumentSource::Affine(slot,steps) => steps.iter().try_fold(bindings.get(*slot)?.clone(), |expression,t|transform_expression(&expression,t)),
     }
 }
@@ -526,7 +527,7 @@ impl ProductComposition {
                 let mut stack = vec![root];
                 while let Some(expr)=stack.pop() {
                     match expr {
-                        Bool::Constant(_) | Bool::Integer(_) => (),
+                        Bool::Constant(_) | Bool::Integer(_) | Bool::Binding(_) => (),
                         Bool::Lexical(p) if !p.contextual => (),
                         Bool::And(pair) | Bool::Or(pair) => stack.extend(pair.iter()),
                         Bool::Not(next) => stack.push(next),
@@ -575,6 +576,9 @@ impl ProductComposition {
                 _ => (),
             }
             let (left,right,relation) = match predicate {
+                Bool::Binding(id)=>(bindings.get(*slots.get(id)?)?.clone(),
+                    IntegerPairPartitionOutput::Singleton(Rc::new(IntegerSet::singleton(&BigInt::from(1u8)))),
+                    IntegerRelation::from_operator(&BinaryOperator::Equal)?),
                 Bool::Integer(p) => (bindings.get(*slots.get(&p.binding)?)?.clone(),
                     IntegerPairPartitionOutput::Singleton(Rc::new(IntegerSet::singleton(&p.bound))),IntegerRelation::from_operator(&p.operator)?),
                 Bool::Lexical(p) if !p.contextual => (
@@ -949,7 +953,7 @@ fn ensure_expression_type(
     expression:&IntegerPairPartitionOutput, domains:&[Rc<IntegerSet>], cuts:&[difference::DifferenceCut],
     ty:&ScalarType, work:&mut usize,
 ) -> Option<()> {
-    let (lo,hi)=super::super::typecheck::integer_bounds(ty)?;
+    let (lo,hi)=if *ty==ScalarType::Bool {(0.into(),1.into())} else {super::super::typecheck::integer_bounds(ty)?};
     let fits=match expression {
         IntegerPairPartitionOutput::Singleton(n) => {
             let n=n.singleton_value()?;

@@ -7687,3 +7687,44 @@ fn independent_derived_import_arguments_keep_the_sources_of_both_derived_values(
         }
     }
 }
+
+#[test]
+fn imported_integer_products_preserve_boolean_arguments_at_their_actual_positions() {
+    let provider=r#"%%start
+        i16(i16,bool,i16,bool,i16) obtain = fn(a,ready,b,allowed,value) {
+            if (ready && allowed && a > 0 && b > 0) { value } else { 9 }
+        };
+        proof provider_gate for obtain(a,ready,b,allowed,value) -> (out)
+            where (ready && allowed && a > 0 && b > 0) ensures (out == core.old(value)) {}
+    %%end"#;
+    let caller=r#"%%start
+        depmod = namespace dep "main.w";
+        i16(bool,i16,i16,i16,bool) wrap = fn(ready,x,y,z,allowed) {
+            i16 selected = depmod.obtain(x,ready,y,allowed,z);
+            selected
+        };
+        proof caller_gate for wrap(ready,x,y,z,allowed) -> (out)
+            where (ready && allowed && x > 0 && y > 0 && z <= 4) ensures (out == core.old(z)) {}
+    %%end"#;
+    for layout in ["native","wasm-wasip1"] {
+        let project=Fixture::new();
+        project.package("dep",layout,"dev","",provider);
+        project.package("",layout,"dev","[dependencies.dep]\npath=\"dep\"",caller);
+        for flags in [&["--declared-package"][..], &["--declared-package","--all-errors"]] {
+            for (source,lib,blame) in [
+                (caller.to_owned(),provider.to_owned(),None),
+                (caller.replace("ready && allowed && x","ready && x"),provider.to_owned(),Some("caller_gate")),
+                (caller.to_owned(),provider.replace("out == core.old(value)","out == core.old(b)"),Some("provider_gate")),
+            ] {
+                fs::write(project.0.join("src/main.w"),source).unwrap();
+                fs::write(project.0.join("dep/src/main.w"),lib).unwrap();
+                let result=project.run(flags);
+                if let Some(blame)=blame {
+                    let diagnostic=String::from_utf8_lossy(&result.stderr);
+                    assert_eq!(result.status.code(),Some(1),"{result:?}");
+                    assert!(diagnostic.contains(blame) && diagnostic.contains("proof obligation failed"),"{diagnostic}");
+                }else{assert_terminal(&result,0,b"",b"");}
+            }
+        }
+    }
+}
