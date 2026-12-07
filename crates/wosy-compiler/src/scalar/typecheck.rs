@@ -7361,7 +7361,8 @@ pub(super) fn validate(
                         continue;
                     };
                     let multi_result_tail =
-                        outputs.outputs.len() > 1 && function.body.tail_conditional().is_some();
+                        outputs.outputs.len() > 1 && (function.body.tail_conditional().is_some()
+                            || function.body.tail_match().is_some());
                     let arity_mismatch = function.parameters.len() != parameters.len();
                     let inherited_overload_tail_order = is_overload && multi_result_tail;
                     if arity_mismatch && inherited_overload_tail_order {
@@ -7389,7 +7390,8 @@ pub(super) fn validate(
                     }
                     if outputs.outputs.len() > 1 && !function.body.final_output_values.is_empty() {
                         let tail = function.body.tail_conditional();
-                        let unsafe_context = tail.is_some() && function.body.unsafe_context;
+                        let unsafe_context = (tail.is_some() || function.body.tail_match().is_some())
+                                && function.body.unsafe_context;
                         if function.body.items.len() != function.body.final_output_values.len() {
                             check_final_output_prefix(
                                 &function.body,
