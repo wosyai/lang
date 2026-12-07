@@ -152,7 +152,7 @@ proof unchanged for same(entry) -> (out) ensures (out == core.old(entry)) {}
 
 
 
-def proof_reuse(binary, incumbent, *, boolean=False):
+def proof_reuse(binary, incumbent, *, boolean=False, floating=False):
     """Witness actual Dev3 evaluation/restoration in independent processes."""
     main = """%%start
 a = namespace app "a.w";
@@ -175,6 +175,11 @@ core.require(d == 21 && b.value == 6 && c.value == 13, {
         old_a = "%%start\nbool value = 5 > 7;\n%%end\n"
         new_a = old_a.replace("5 > 7", "155 > 7")
         source_b = "%%start\nbool value = 2 < 4;\n%%end\n"
+    if floating:
+        assert boolean
+        old_a = "%%start\nf64 threshold_input = 5.0;\nbool value = threshold_input > 7.0;\n%%end\n"
+        new_a = old_a.replace("5.0", "155.0")
+        source_b = "%%start\nf32 sample = 2.0;\nbool value = sample < 4.0;\n%%end\n"
     for profile in ("dev", "wasm"):
         with tempfile.TemporaryDirectory(prefix="wosy-installed-query-") as tmp:
             tmp = Path(tmp)
@@ -370,10 +375,12 @@ if __name__ == "__main__":
         observed = sys.argv[sys.argv.index("--observe-reuse-bin") + 1]
         proof_reuse(observed, sys.argv[2])
         proof_reuse(observed, sys.argv[2], boolean=True)
+        proof_reuse(observed, sys.argv[2], boolean=True, floating=True)
         standard_command_lifecycle(sys.argv[1], sys.argv[2])
     elif "--observe-reuse" in sys.argv[3:]:
         proof_reuse(sys.argv[1], sys.argv[2])
         proof_reuse(sys.argv[1], sys.argv[2], boolean=True)
+        proof_reuse(sys.argv[1], sys.argv[2], boolean=True, floating=True)
     malformed_parity(sys.argv[1], sys.argv[2])
     standard_command_parity(sys.argv[1], sys.argv[2])
     print("installed Check custody, diagnostic parity and requested public lifecycle tests passed")

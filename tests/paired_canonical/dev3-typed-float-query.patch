@@ -1,0 +1,52 @@
+--- a/crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs
++++ b/crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs
+@@ -4,7 +4,8 @@
+ use super::{BigInt, BinaryOperator, ByteSpan, HashMap, InitializerValue, ObservedExactValue,
+     QualifiedStartupReads, Rc, RefCell, ScalarTargetLayout, ScalarType, SourceIdentity,
+     is_integer_type, integer_literal_fits_type};
+-use crate::scalar::checker_directive::{InitializerIntegerOperand as ComparisonOperand, InitializerLogic as Logic,
++use crate::scalar::checker_directive::{InitializerFloatOperand as FloatOperand,
++    InitializerIntegerOperand as ComparisonOperand, InitializerLogic as Logic,
+     InitializerPredicate as Predicate, StartupIntegerOperand as Operand, StartupIntegerStep as Step};
+ use num_bigint::Sign;
+ use std::cell::Cell;
+@@ -192,6 +193,39 @@
+                     }
+                 }
+             }
++            Predicate::FloatComparison { relation, operands } => {
++                use std::cmp::Ordering::{Equal, Greater, Less};
++                use super::ranked_float::Atom;
++                h.update(&[5, u8::from(relation.accepts(Less)), u8::from(relation.accepts(Equal)),
++                    u8::from(relation.accepts(Greater))]);
++                for operand in operands.iter() {
++                    let atom = match operand {
++                        FloatOperand::Literal(value) => { h.update(&[1]); *value }
++                        FloatOperand::Storage(span) => {
++                            let InitializerValue::PassiveFloat { _atom } = storage.get(span)? else { return None; };
++                            h.update(&[2]);
++                            *_atom
++                        }
++                        FloatOperand::Qualified(slot) => {
++                            h.update(&[3]);
++                            hash_owner(h, &slot.declaration.source);
++                            match reads.observed(slot)? {
++                                ObservedExactValue::F32(value) => Atom::Single(value.0),
++                                ObservedExactValue::F64(value) => Atom::Double(value),
++                                _ => return None,
++                            }
++                        }
++                        FloatOperand::Lexical(_) => return None,
++                    };
++                    // The query does not compare or canonicalize float values:
++                    // the original evaluator handles ordering and unsupported
++                    // atoms. Equality of raw typed inputs alone permits reuse.
++                    match atom {
++                        Atom::Single(bits) => { h.update(&[32]).update(&bits.to_le_bytes()); }
++                        Atom::Double(bits) => { h.update(&[64]).update(&bits.to_le_bytes()); }
++                    }
++                }
++            }
+             _ => return None,
+         }
+         Some(())
