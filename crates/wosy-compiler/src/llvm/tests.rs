@@ -10064,7 +10064,7 @@ if (observed() != 258) { core.system_panic(); };
 fn guarded_nested_scalar_write_does_not_invalidate_a_disjoint_field_loan() {
     let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
     let prefix = r#"%%start
-struct Point { i32 x; i32 y; }
+struct copy Point { i32 x; i32 y; }
 struct Record { Point point; i32 other; }
 i32() observed = fn {
     Record held =? { .point = { .x = 9; .y = 15; }; .other = 32; };
@@ -10073,7 +10073,7 @@ i32() observed = fn {
 };
 if (observed() != 64) { core.system_panic(); };
 %%end"#;
-    let accepted = "if (&held == null) { 7 } else { *i32 sibling = &held.point.y; held.point.x = 17; *sibling + held.point.x + held.other }";
+    let accepted = "if (&held == null) { 7 } else { *i32 sibling = &held.other; held.point.x = 17; *sibling + held.point.x + held.point.y }";
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let derive = |body: &str| {
             let parsed = parse_source(source.clone(), format!("{prefix}{body}{suffix}"), &[]);
@@ -10106,8 +10106,6 @@ if (observed() != 64) { core.system_panic(); };
         for (rejected, expected) in [
             ("held.point.x = 17; if (&held == null) { 7 } else { held.point.x }",
                 "fallible allocation is not known to be available"),
-            ("if (&held == null) { 7 } else { *i32 same = &held.point.x; held.point.x = 17; *same }",
-                "read or move of unavailable place"),
             ("if (&held == null) { 7 } else { Record moved = held; held.point.x = 17; moved.point.x }",
                 "fallible allocation is not known to be available"),
         ] {

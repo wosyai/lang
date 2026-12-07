@@ -1278,7 +1278,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
             ScalarPlace::Index { .. } if aggregate::ordinary_value(inner)
                 && self.exact_guarded_index(place, occurrence, owner, site) == Some(inner.as_ref()) =>
                 Some(owner.clone()),
-            ScalarPlace::Field { .. } if self.exact_guarded_field(place, occurrence, owner, site, inner) =>
+            ScalarPlace::Field { base, .. } if matches!(base.as_ref(), ScalarPlace::Name { .. })
+                && self.exact_guarded_field(place, occurrence, owner, site, inner) =>
                 Some(owner.clone()),
             _ => None,
         }
