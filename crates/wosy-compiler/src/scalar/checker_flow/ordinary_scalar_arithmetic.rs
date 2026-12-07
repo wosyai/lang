@@ -162,14 +162,28 @@ fn envelope(tape: &ExactIntegerTree<'_>, inputs: &[(BigInt, BigInt)]) -> Option<
     let mut stack = Vec::new();
     for step in &tape.steps {
         match *step {
-            Literal(value) => stack.push((value.clone(), value.clone())),
-            Axis(slot) => stack.push(inputs.get(slot)?.clone()),
+            Literal(value) => stack.push((value.clone(), value.clone(), None)),
+            Axis(slot) => {
+                let (low, high) = inputs.get(slot)?.clone();
+                stack.push((low, high, Some(slot)));
+            }
             Operation(operation, layout) => {
-                let (rl, rh) = stack.pop()?;
-                let (ll, lh) = stack.pop()?;
+                let (rl, rh, right_axis) = stack.pop()?;
+                let (ll, lh, left_axis) = stack.pop()?;
+                // Equal domains do not imply equal values. This case uses
+                // the same checked lexical slot in both original operands.
+                let same_value = left_axis.is_some() && left_axis == right_axis;
                 let (low, high) = match operation {
                     Add => (ll + rl, lh + rh),
+                    Subtract if same_value => (BigInt::default(), BigInt::default()),
                     Subtract => (ll - rh, lh - rl),
+                    Multiply if same_value => {
+                        let first = &ll * &ll;
+                        let last = &lh * &lh;
+                        let zero = BigInt::default();
+                        let low = if ll <= zero && lh >= zero { &zero } else { (&first).min(&last) };
+                        (low.clone(), first.max(last))
+                    }
                     Multiply => {
                         let corners = [&ll * &rl, &ll * &rh, &lh * &rl, &lh * &rh];
                         (corners.iter().min()?.clone(), corners.iter().max()?.clone())
@@ -178,11 +192,11 @@ fn envelope(tape: &ExactIntegerTree<'_>, inputs: &[(BigInt, BigInt)]) -> Option<
                 };
                 let (_, min, max, _) = tape.layouts.get(layout)?;
                 if &low < min || &high > max { return None; }
-                stack.push((low, high));
+                stack.push((low, high, None));
             }
             Convert(_) => return None,
         }
     }
     if stack.len() != 1 { return None; }
-    stack.pop()
+    stack.pop().map(|(low, high, _)| (low, high))
 }
