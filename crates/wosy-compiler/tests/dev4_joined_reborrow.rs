@@ -3080,3 +3080,53 @@ prepare_tree(2, false, false);
         }
     }
 }
+
+#[test]
+fn imported_retirement_keeps_the_shared_owner_across_the_declared_boundary() {
+    let source = |path: &str| SourceIdentity::new(
+        "project".into(), "package".into(), path.into(), "r1".into(),
+    );
+    let app = source("src/main.w");
+    let callee = source("src/retire.w");
+    let library = r#"%%start
+unit(*u8, *u8, bool) retire = fn(left, right, choose) {
+    if (choose) { core.free(left); } else { core.free(right); };
+};
+%%end"#;
+    let program = r#"%%start
+selected = namespace package "src/retire.w";
+unit(u64, bool) run = fn(count, choose) {
+    u8[count] values;
+    values[0] = 7;
+    *u8 view = &values[0];
+    selected.retire(view, view, choose);
+};
+run(2, true);
+run(2, false);
+%%end"#;
+    let declarations = |identity: &SourceIdentity, text: &str| {
+        let parsed = parse_source(identity.clone(), text.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{identity:?}: {:?}", parsed.diagnostics);
+        derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
+    };
+    for (target, target_layout) in [
+        ("native64", ScalarTargetLayout::NATIVE64),
+        ("wasm32", ScalarTargetLayout::WASM32),
+    ] {
+        let root = declarations(&app, program);
+        let namespace = root.namespaces().next().expect("selected retirement provider");
+        let bindings = vec![ScalarNamespaceBinding {
+            binding: namespace.binding.clone(), target: callee.clone(), span: namespace.span,
+        }];
+        let typed = prepare_scalar_project(
+            vec![(root, bindings), (declarations(&callee, library), vec![])],
+            vec![app.clone(), callee.clone()], ScalarPreparationInputs { target_layout },
+        ).expect("typed cross-module program");
+        let build = analyze_scalar_build(&typed);
+        assert!(build.diagnostics().is_empty(), "{target}: {:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).expect("imported choice retirement").to_text();
+        if let Some(out) = std::env::var_os("WOSY_IMPORTED_FORMAL_PAIR_IR_DIR") {
+            std::fs::write(std::path::PathBuf::from(out).join(format!("{target}-project.ll")), ir).unwrap();
+        }
+    }
+}
