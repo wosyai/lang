@@ -4,7 +4,7 @@ use super::*;
 
 #[derive(Clone)]
 pub(super) struct DifferenceCut {
-    /// `to - from <= limit`.
+    /// `sign(to) * to - sign(from) * from <= limit`.
     pub(super) from: usize,
     pub(super) to: usize,
     pub(super) limit: BigInt,
@@ -162,7 +162,7 @@ fn difference_paths_preserve_cycles_and_discrete_interval_gaps() {
 fn signed_paths_round_integer_halves_and_produce_an_exact_point() {
     let d = Rc::new(IntegerSet::closed_interval((-100).into(),100.into()).unwrap());
     let domain = [Rc::clone(&d),d];
-    let sum = |positive,limit:i64| DifferenceCut {from:1,to:0,limit:limit.into(),from_positive:!positive,to_positive:positive};
+    let sum = |positive:bool,limit:i64| DifferenceCut {from:1,to:0,limit:limit.into(),from_positive:!positive,to_positive:positive};
     let equality = [
         DifferenceCut {from:0,to:1,limit:0.into(),from_positive:true,to_positive:true},
         DifferenceCut {from:1,to:0,limit:0.into(),from_positive:true,to_positive:true},
