@@ -363,7 +363,9 @@ def verify_lifecycle(path):
     command(path, "run")
     expect_warm(path)
     dependency.write_bytes(original)
-    expect_cold(path)
+    # The exact original compiler inputs already have a verified partition.
+    # Selecting the reverted sources still advances the client generation.
+    expect_warm(path)
     c = generation(path)
     assert c[0] == a[0] and c[1] > b[1]
     assert partition(current(path)) == partition(old)
@@ -393,7 +395,8 @@ def verify_lifecycle(path):
     command(path, "run")
     (path / "dependency-moved").rename(path / "dependency")
     manifest.write_text(original_manifest)
-    expect_cold(path)
+    # The original resolved identity likewise admits its historical partition.
+    expect_warm(path)
     e = generation(path)
     assert e[0] == c[0] and e[1] > d[1]
     assert current(path)["identity"]["configuration_identity"] == prior_identity
