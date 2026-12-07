@@ -2882,6 +2882,23 @@ u64 answer = operations[3]();
     }
 
     #[test]
+    fn designated_struct_fields_accept_base_spec_delimiters() {
+        for initializer in ["{ .first = 1, .second = 2, }", "{ .first = 1, .second = 2 }"] {
+            let text = format!("%%start\nstruct Row {{ u32 first; u32 second; }}\nRow row = {initializer};\n%%end");
+            let result = parse(identity(), text.clone().into(), &[]);
+            assert!(result.is_valid(), "{:?}", result.errors);
+            assert_eq!(result.reconstruct(), text);
+            let literal = result.root.descendants()
+                .find(|node| node.kind() == SyntaxKind::StructLiteral).unwrap();
+            assert_eq!(literal.children()
+                .filter(|node| node.kind() == SyntaxKind::StructLiteralField).count(), 2);
+        }
+
+        let missing_separator = "%%start\nRow row = { .first = 1 .second = 2 };\n%%end";
+        assert!(!parse(identity(), missing_separator.into(), &[]).is_valid());
+    }
+
+    #[test]
     fn enum_construction_distinguishes_local_and_qualified_variant_names() {
         let text = "%%start
  Result a = Result::ok(1);
