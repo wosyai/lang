@@ -16443,7 +16443,8 @@ fn witness_history_directives_mode(body: &FunctionCallSites, compound: bool, boo
     body.structure.checker_directives.iter().all(|(site, directive)| matches!(directive.operation,
         CheckerOperation::Require | CheckerOperation::Narrow)
         && (matches!(directive.predicate, Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))
-            || (compound && (body.structure.checker_ordinary_booleans.get(site).is_some_and(|tree|
+            || (compound && (matches!(directive.predicate, Some(CheckerPredicate::DirectiveDisjunction { .. }))
+                || body.structure.checker_ordinary_booleans.get(site).is_some_and(|tree|
                     super::checker_flow::call_free_history_boolean(tree)
                     || (directive.operation == CheckerOperation::Require
                         && (super::checker_flow::single_lexical_requirement(tree).is_some()

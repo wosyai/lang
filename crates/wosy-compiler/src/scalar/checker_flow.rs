@@ -9679,7 +9679,6 @@ fn project_callable_compound_directive<'a>(
                     &mut work, Some((calls, *condition, tracker)))?
             }
         } else {
-            if require || !roots.allow_snapshot_history { return None; }
             let predicate = calls.structure.checker_directives.get(&site)?.predicate.as_ref()?;
             // The existing shared history meter also covers each retained
             // original operand event; no other domain operation intervenes.
@@ -10276,7 +10275,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     if COLLECT && matches!(directive.predicate, Some(CheckerPredicate::DirectiveDisjunction { .. })) {
                         let predicate = directive.predicate.as_ref()?;
                         let snapshot_narrow = roots.allow_snapshot_history && directive.operation == CheckerOperation::Narrow;
-                        if snapshot_narrow && roots.callable_history.is_some() {
+                        if roots.callable_history.is_some() {
                             project_callable_compound_directive(calls, roots, &mut path, expression, None, directive.operation, failures)?;
                             continue;
                         }
