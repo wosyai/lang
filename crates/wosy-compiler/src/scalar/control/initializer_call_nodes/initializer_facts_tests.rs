@@ -568,3 +568,33 @@ data[0] = 2;
         assert_ne!(observed_across_revisions[0], observed_across_revisions[1]);
     }
 }
+
+#[test]
+fn callable_value_and_invocation_keep_distinct_initializer_declarations() {
+    let text = "%%start\nu8() original = fn { 11 };\nu8() alias = original;\nu8 observed = alias();\n%%end";
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("p".into(), "app".into(), "callable.w".into(), "r1".into());
+        let prepared = prepare_scalar_project(
+            vec![(declarations(&source, text), Vec::new())],
+            vec![source.clone()],
+            ScalarPreparationInputs { target_layout },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let items = &prepared.project().modules[0].items;
+        let [ScalarItem::Function(original), ScalarItem::Binding(alias), ScalarItem::Binding(observed)] = items.as_slice() else {
+            panic!("callable declaration, stored alias, and call result");
+        };
+        let region = prepared.initialization_region(0).unwrap();
+        let nodes = InitializerCallNodes::bind(region, items).unwrap();
+        assert_eq!(
+            nodes.named_module_value(&alias.value),
+            Some(SourceSpan::new(source.clone(), original.name_span)),
+        );
+        assert_eq!(
+            nodes.target(&observed.value).unwrap(),
+            &ModuleInitializationCallTarget::CallableBinding(SourceSpan::new(source.clone(), alias.name_span)),
+        );
+        let (parameters, outputs) = nodes.indirect_signature(&observed.value).unwrap();
+        assert!(parameters.is_empty());
+        assert_eq!(outputs.outputs.first().map(|output| &output.ty), Some(&ScalarType::U8));
+    }
+}

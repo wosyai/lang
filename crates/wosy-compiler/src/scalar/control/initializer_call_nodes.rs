@@ -19,6 +19,7 @@ pub(crate) struct InitializerCallNodes<'a> {
     targets: HashMap<*const ScalarExpression, (usize, &'a ModuleInitializationCallTarget)>,
     members: HashMap<*const ScalarExpression, BoundInitializerMember<'a>>,
     call_signatures: HashMap<*const ScalarExpression, &'a CheckedCallSignature>,
+    names: HashMap<*const ScalarExpression, &'a InitializationName>,
     float_types: HashMap<*const ScalarExpression, &'a ScalarType>,
     match_outputs: HashMap<*const ScalarExpression, &'a [ScalarType]>,
     integer_conversion_sources: HashMap<*const ScalarExpression, &'a ScalarType>,
@@ -34,6 +35,15 @@ pub(crate) struct BoundInitializerMember<'a> {
 }
 
 impl<'a> InitializerCallNodes<'a> {
+    pub(crate) fn named_module_value(&self, expression: &ScalarExpression) -> Option<SourceSpan> {
+        let InitializationName::Storage(InitializationStorage::Module(span)) =
+            self.names.get(&std::ptr::from_ref(expression)).copied()?
+        else {
+            return None;
+        };
+        Some(SourceSpan::new(self.source.clone(), *span))
+    }
+
     pub(crate) fn indirect_signature(
         &self, expression: &ScalarExpression,
     ) -> Option<(&'a [ScalarType], &'a ScalarOutputSequence)> {
@@ -64,6 +74,7 @@ impl<'a> InitializerCallNodes<'a> {
             targets: HashMap::with_capacity(topology.calls.len()),
             members: HashMap::with_capacity(topology.identities.members.len()),
             call_signatures: HashMap::new(),
+            names: HashMap::new(),
             float_types: HashMap::new(),
             match_outputs: HashMap::new(),
             integer_conversion_sources: HashMap::new(),
@@ -130,6 +141,9 @@ impl<'a> InitializerCallNodes<'a> {
         };
         let mut bind_type = |ordinal, expression: &'a ScalarExpression| {
             use super::super::BinaryOperator;
+            if let Some(identity) = topology.identities.names.get(&ordinal) {
+                nodes.names.insert(std::ptr::from_ref(expression), identity);
+            }
             if matches!(expression, ScalarExpression::Match { .. }) {
                 if let Some(row) = topology.structure.conditional_output_projections.get(&ordinal) {
                     nodes.match_outputs.insert(std::ptr::from_ref(expression), &row.types);
