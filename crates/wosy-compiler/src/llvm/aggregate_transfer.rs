@@ -3036,7 +3036,9 @@ pub(super) fn retire_nominal_formal<'ctx>(
     {
         return Err("nominal formal release differs from its prepared backing".into());
     }
-    state.aggregate.as_mut().expect("nominal formal release frame").inputs.remove(&slot);
+    // Proven sibling release sites share the incoming LLVM parameter,
+    // not runtime state. The ownership planner excludes this slot from
+    // automatic retirement and proves no path can reach two sites.
     declare_core_runtime(context, state.module);
     let free = state.module.get_function(CORE_FREE_SYMBOL).ok_or("missing nominal formal release runtime")?;
     state.builder.build_call(free, &[base.into()], "guarded_nominal_formal_release").map_err(builder_error)?;

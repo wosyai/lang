@@ -33,6 +33,7 @@ pub(super) struct AggregateFlowFacts {
     pub(super) receipt_loan_forwarding: BTreeMap<CfgPointId, Vec<CfgPointId>>,
     pub(super) raw_formals: BTreeMap<usize, ReferenceBindingId>,
     pub(super) raw_calls: BTreeMap<CfgPointId, (Vec<usize>, bool)>,
+    pub(super) nominal_release_addresses: BTreeMap<CfgPointId, usize>,
     pub(super) read_consumers: BTreeSet<CfgPointId>,
     pub(super) read_fields: BTreeMap<usize, ScalarStructFieldId>,
     pub(super) read_calls: BTreeMap<CfgPointId, ReadCall>,
@@ -1747,6 +1748,11 @@ impl AggregateFlowFacts {
         }
     }
 
+    fn exact_nominal_release_address(&self, point: CfgPointId, value: Option<&Value>) -> bool {
+        matches!(value, Some(Value::View(OwnerSource::Formal(slot)))
+            if self.nominal_release_addresses.get(&point) == Some(slot))
+    }
+
     pub(super) fn tracks_read_sources(&self) -> bool {
         !self.formals.is_empty() || !self.raw_formals.is_empty()
     }
@@ -2295,6 +2301,12 @@ impl AggregateFlowFacts {
                 }
                 result.account_raw(id, value);
             }
+            CfgPointKind::Release { target: ReleaseTarget::Checked { address_point: pointer, .. } }
+                if self.exact_nominal_release_address(*pointer, state.values.get(pointer)) =>
+            {
+                // The loan transfer checks this exact target; the closed
+                // planner must still prove original backing for every caller.
+            }
             CfgPointKind::AssignThrough { pointer_point: pointer, .. }
             | CfgPointKind::Invalidate { address_point: pointer, .. }
             | CfgPointKind::Release { target: ReleaseTarget::Checked { address_point: pointer, .. } } => {
@@ -2656,6 +2668,12 @@ impl AggregateFlowFacts {
                     let mut offset = None;
                     for (slot, argument) in argument_points.iter().enumerate() {
                         let value = state.values.get(argument);
+                        if slot == 0 && argument_points.len() == 1
+                            && matches!(target, ResolvedCallTarget::Core(CoreOperationId::Free))
+                            && self.exact_nominal_release_address(*argument, value)
+                        {
+                            continue;
+                        }
                         if let (0, Some(&(checked_argument, ordinal)), Some(Value::ReceiptLoan { call, root })) =
                             (slot, self.receipt_loan_read_calls.get(&id), value)
                         {
@@ -5854,24 +5872,26 @@ fn plain_guarded_call_argument(
                 if place.binding == *binding && owner == binding && place.projections.is_empty())
 }
 
-fn nominal_release_dominates_returns(cfg: &ScalarReferenceCfg, release: CfgPointId) -> bool {
+fn nominal_releases_cover_returns(cfg: &ScalarReferenceCfg, sites: &BTreeSet<CfgPointId>) -> bool {
     let Some(entry) = cfg.points.first() else { return false; };
-    let mut pending = vec![entry.id];
+    let mut pending = vec![(entry.id, false)];
     let mut visited = BTreeSet::new();
-    let mut reachable = false;
-    while let Some(point) = pending.pop() {
-        if point == release {
-            reachable = true;
-            continue;
+    let mut reached = BTreeSet::new();
+    while let Some((point, mut released)) = pending.pop() {
+        if !visited.insert((point, released)) { continue; }
+        let Some(node) = cfg.points.get(point.0) else { return false; };
+        if sites.contains(&point) {
+            if released { return false; }
+            reached.insert(point);
+            released = true;
         }
-        if !visited.insert(point) { continue; }
-        let Some(point) = cfg.points.get(point.0) else { return false; };
-        if matches!(point.kind, CfgPointKind::Return | CfgPointKind::ReturnOutput { .. }) {
-            return false;
-        }
-        pending.extend(point.successors.iter().copied());
+        if (node.successors.is_empty()
+            || matches!(node.kind, CfgPointKind::Return | CfgPointKind::ReturnOutput { .. }))
+            && !released
+        { return false; }
+        pending.extend(node.successors.iter().copied().map(|next| (next, released)));
     }
-    reachable
+    !reached.is_empty() && &reached == sites
 }
 
 fn target_body(
@@ -11710,15 +11730,18 @@ fn closed_aggregates<'a>(
             guarded_nominal_owner_formals.entry(callee).or_default().insert(slot);
         }
         let explicit = if required_nominal_releases.remove(&(callee, slot)) {
-            let mut explicit = facts.nominal_formal_releases.iter().filter(|(_, (formal, _))| *formal == slot);
-            let (&site, (_, binding)) = explicit.next().ok_or("missing prepared nominal formal release")?;
-            if explicit.next().is_some() || !guarded_nominal || mixed
-                || !nominal_release_dominates_returns(body.cfg, site)
-            {
+            let explicit = facts.nominal_formal_releases.iter().filter(|(_, (formal, _))| *formal == slot);
+            let sites = explicit.clone().map(|(site, _)| *site).collect();
+            if !guarded_nominal || mixed || !nominal_releases_cover_returns(body.cfg, &sites) {
                 return Err(format!("nominal formal release must retire the original backing exactly once in {:?}", body.source));
             }
-            let span = body.cfg.points.get(site.0).ok_or("missing prepared nominal release point")?.source_span.range;
-            nominal_formal_releases.entry(callee).or_default().insert((span.start, span.end), (slot, binding.declaration_span));
+            let plan = nominal_formal_releases.entry(callee).or_default();
+            for (&site, (_, binding)) in explicit {
+                let span = body.cfg.points.get(site.0).ok_or("missing prepared nominal release point")?.source_span.range;
+                if plan.insert((span.start, span.end), (slot, binding.declaration_span)).is_some() {
+                    return Err("duplicate prepared nominal release occurrence".into());
+                }
+            }
             true
         } else {
             false

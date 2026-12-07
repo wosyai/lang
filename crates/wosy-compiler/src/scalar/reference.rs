@@ -2865,6 +2865,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 Some((slot, binding.clone()))
                             })();
                             if let Some(site) = nominal_formal {
+                                self.aggregate_facts.nominal_release_addresses.insert(address_point, site.0);
                                 self.proof_points.nominal_formal_releases.insert(release, site);
                             }
                         }

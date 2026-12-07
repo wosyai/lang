@@ -535,7 +535,11 @@ def check_source(cli, target, name, source, reject=False,
             (project / "src" / filename).write_text(body)
         build = subprocess.run([cli, "build", target], cwd=project, text=True, capture_output=True)
         if reject:
-            ok = (build.returncode == 1 and "B0003" in build.stderr
+            # The whole-program owning-formal planner emits this precise
+            # rejection after typed diagnostics, but still before emission.
+            ownership_gate = (diagnostic == "checked nominal formal release has no proved owning caller"
+                              and build.stderr.strip() == f"wosy: {diagnostic}")
+            ok = (build.returncode == 1 and ("B0003" in build.stderr or ownership_gate)
                   and diagnostic in build.stderr
                   and "unexpected artifact builder invocation" not in build.stderr
                   and not any(p.is_file() for p in (project / ".wosy/artifacts").rglob("*")))
@@ -923,7 +927,17 @@ if __name__ == "__main__":
         ("plain caller cannot release unowned nominal storage through a callee", """
             Cell plain = { .value = 5; };
             dispose_owned_cell(plain)
-        """, None, dispose_owned_cell, "nominal formal release"),
+        """, None, dispose_owned_cell, "checked nominal formal release has no proved owning caller"),
+        ("selected callee releases the owner in either branch exactly once", """
+            Cell guarded =? { .value = 7; };
+            if (&guarded == null) { 0 } else { dispose_by_branch(guarded, flag) }
+        """, (7, 7), """
+            u8(Cell, bool) dispose_by_branch = fn(item, choice) {
+                u8 answer = item.value;
+                if (choice) { core.free(&item); } else { core.free(&item); };
+                answer
+            };
+        """),
     ])
     update_owned_cell = """
         Cell(Cell) update_owned_cell = fn(item) {
