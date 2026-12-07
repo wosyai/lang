@@ -106,10 +106,10 @@ index 1fc5539..32bf780 100644
      check_target, CheckPublicationError, ConfiguredCheckLoadError, InternalCheckStatus,
      PlannedCheckEffect, PlannedCheckPublication,
 diff --git a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
-index 8d3e53e..c527128 100644
+index 8d3e53e..1634573 100644
 --- a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
 +++ b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
-@@ -71,6 +71,24 @@ impl ExecutedOrdinaryGeneration {
+@@ -71,6 +71,25 @@ impl ExecutedOrdinaryGeneration {
          Ok(Self { source, inputs, prepared, builder_elapsed })
      }
 
@@ -124,7 +124,8 @@ index 8d3e53e..c527128 100644
 +    ) -> Result<Self, String> {
 +        let input = roster.variants().get(name).ok_or("declared compiler variant is absent")?;
 +        let identity = &inputs.manifest.identity;
-+        if identity.artifact_identity != input.variant.artifact || identity.output != input.variant.output {
++        let expected_variant = format!("{}:{profile}:{}", source.selection().target, input.variant.artifact);
++        if identity.artifact_identity != expected_variant || identity.output != input.variant.output {
 +            return Err("literal builder input is not the verified artifact variant".into());
 +        }
 +        let verified = VerifiedCompilerPartition::from_declared_roster(roster, &source, profile, name)?;
@@ -134,7 +135,7 @@ index 8d3e53e..c527128 100644
      pub fn builder_elapsed(&self) -> Duration { self.builder_elapsed }
 
      pub(crate) fn into_selected_parts(self)
-@@ -151,6 +169,22 @@ impl VerifiedCompilerPartition {
+@@ -151,6 +170,22 @@ impl VerifiedCompilerPartition {
          Self { source, profile: profile.to_owned(), digest, key, retained: None }
      }
 
@@ -5962,7 +5963,7 @@ index 17d97ab..2426405 100644
      }
  }
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..47aad88 100644
+index df9c9fd..07e3374 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
 @@ -1,4 +1,4 @@
@@ -6175,7 +6176,7 @@ index df9c9fd..47aad88 100644
              eprintln!("incremental Build reused acknowledged authored CST for {restored} files in {target}");
          }
          Ok(partition)
-@@ -157,6 +222,90 @@ pub(super) fn build(
+@@ -157,6 +222,93 @@ pub(super) fn build(
      Ok(())
  }
 
@@ -6244,6 +6245,9 @@ index df9c9fd..47aad88 100644
 +    if relative.as_os_str().is_empty() || relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
 +        return Err("declared output is not a canonical directory within its workspace".into());
 +    }
++    if generation_dir.canonicalize().map_err(|e| e.to_string())? != generation_dir {
++        return Err("declared output cannot be reached through an alias".into());
++    }
 +    require_private_directory(generation_dir)?;
 +    let mut outputs = BTreeMap::new();
 +    for (name, mut builder) in plan.builders {
@@ -6266,7 +6270,7 @@ index df9c9fd..47aad88 100644
  struct SelectedOrdinarySource {
      state: SqliteSourceState,
      acknowledged: AcknowledgedSourceGeneration,
-@@ -382,7 +531,7 @@ fn publish_generation(
+@@ -382,7 +534,7 @@ fn publish_generation(
          return if warm && !selected_comptime { Ok(false) }
              else { Err("workspace changed before incremental build".into()) };
      }
@@ -6275,7 +6279,7 @@ index df9c9fd..47aad88 100644
          eprintln!("incremental build reused compiler LLVM for {}", selected.acknowledged.selection().root.hex());
      }
      let verified = if selected_comptime {
-@@ -399,7 +548,7 @@ fn publish_generation(
+@@ -399,7 +551,7 @@ fn publish_generation(
      {
          return Err("workspace changed during incremental build".into());
      }
@@ -6284,7 +6288,7 @@ index df9c9fd..47aad88 100644
          eprintln!("incremental build {} compiler LLVM after {} current comptime (LLVM {} us; evaluator tools {} us; final builder {} us)",
              if partition.reused() { "reused" } else { "compiled" },
              if partition.evaluator_reused() { "reusing" } else { "executing" }, partition.llvm_elapsed().as_micros(),
-@@ -456,9 +605,11 @@ fn selected_source(
+@@ -456,9 +608,11 @@ fn selected_source(
              store.close().await?;
              cut = observed?;
          }
@@ -6679,7 +6683,7 @@ index 0000000..99d4d99
 +}
 diff --git a/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
-index 0000000..864ca60
+index 0000000..219d946
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_builder_client.rs
 @@ -0,0 +1,290 @@
@@ -6952,13 +6956,13 @@ index 0000000..864ca60
 +
 +/// Authenticated delivery plus literal builder planning for every declared
 +/// variant. No output has been produced or selected at this stage.
-+pub(super) struct DeclaredBuildPlan {
-+    pub(super) source: wosy_cli::source_state::AcknowledgedSourceGeneration,
-+    pub(super) compiler: super::declared_artifact_delivery::VerifiedDeclaredArtifacts,
-+    pub(super) builders: std::collections::BTreeMap<String, wosy_cli::artifact_inputs::PendingBuilderInputs>,
++pub(crate) struct DeclaredBuildPlan {
++    pub(crate) source: wosy_cli::source_state::AcknowledgedSourceGeneration,
++    pub(crate) compiler: super::declared_artifact_delivery::VerifiedDeclaredArtifacts,
++    pub(crate) builders: std::collections::BTreeMap<String, wosy_cli::artifact_inputs::PendingBuilderInputs>,
 +}
 +
-+pub(super) async fn plan_declared(
++pub(crate) async fn plan_declared(
 +    state: &mut SqliteSourceState, root: &std::path::Path, target: &str, profile: &str,
 +    output: &std::path::Path, max_bytes: usize,
 +) -> Result<DeclaredBuildPlan> {
