@@ -1280,6 +1280,20 @@ impl<'a> ReferenceFlowBuilder<'a> {
         })
     }
 
+    fn assignment_previous_is_plain(&self, ty: &ScalarType) -> bool {
+        match ty {
+            ScalarType::Unit | ScalarType::RawPointer(_) => true,
+            ScalarType::Struct(id) => self.structs.iter().find(|item| &item.id == id)
+                .is_some_and(|shape| shape.fields.iter().all(|field|
+                    self.assignment_previous_is_plain(&field.ty))),
+            ScalarType::Enum(id) => self.enums.iter().find(|item| &item.id == id)
+                .is_some_and(|shape| shape.variants.iter().all(|variant|
+                    variant.payload.iter().all(|payload| self.assignment_previous_is_plain(payload)))),
+            ScalarType::Array { element, .. } => self.assignment_previous_is_plain(element),
+            _ => aggregate::ordinary_value(ty),
+        }
+    }
+
     fn ordinary_previous_assignment(
         &mut self,
         assignment: &ScalarAssignment,
@@ -1289,10 +1303,6 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let parent = OccurrenceParent::Expression(ordinal);
         let unsupported = || self.missing_context(assignment.span,
             ReferenceAnalysisErrorReason::AssignmentValueOwnershipNotImplemented);
-        let scalar = |ty: &ScalarType| aggregate::ordinary_value(ty)
-            || matches!(ty, ScalarType::Enum(id) if self.enums.iter().find(|shape| &shape.id == id)
-                .is_some_and(|shape| shape.variants.iter().all(|variant|
-                    variant.payload.iter().all(aggregate::ordinary_value))));
         for (position, target) in assignment.targets.iter().enumerate() {
             let ordinal = self.place_ordinal(parent, OccurrenceEdge::AssignmentExpressionDestination(position));
             let ty = self.call_sites.structure.checked_types.places.get(&ordinal)
@@ -1301,10 +1311,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         .and_then(|id| self.binding_types.get(id)),
                     _ => None,
                 }).ok_or_else(unsupported)?;
-            if !scalar(ty) && !matches!(ty, ScalarType::Struct(type_id)
-                if self.structs.iter().find(|shape| &shape.id == type_id)
-                    .is_some_and(|shape| shape.fields.iter().all(|field| scalar(&field.ty))))
-                && !matches!(ty, ScalarType::Array { element, .. } if scalar(element))
+            if !self.assignment_previous_is_plain(ty)
             {
                 return Err(unsupported());
             }
