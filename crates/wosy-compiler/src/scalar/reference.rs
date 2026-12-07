@@ -1358,6 +1358,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
             }, target.target_span, scope, BTreeSet::new()));
         }
         self.assignment_previous_outputs.insert(ordinal, captured);
+        let capture = (assignment.targets.len() > 1).then(|| self.point(
+            CfgPointKind::CaptureAssignmentPrevious { writes: Vec::new() },
+            assignment.span, scope, BTreeSet::new(),
+        ));
         for ((target, saved), rhs_point) in assignment.targets.iter().zip(destinations).zip(replacements) {
             let operation = match saved {
                 ReferenceAssignmentDestination::Resolved(target) => CfgPointKind::Assign {
@@ -1370,7 +1374,12 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 ReferenceAssignmentDestination::EvaluationOnly => continue,
                 _ => unreachable!("assignment expression has only existing storage"),
             };
-            self.point(operation, target.target_span, scope, BTreeSet::new());
+            let write = self.point(operation, target.target_span, scope, BTreeSet::new());
+            if let Some(capture) = capture {
+                let CfgPointKind::CaptureAssignmentPrevious { writes } = &mut self.cfg.points[capture.0].kind
+                    else { unreachable!("assignment capture node"); };
+                writes.push(write);
+            }
         }
         Ok(ReferenceValue::Other)
     }
@@ -5320,26 +5329,33 @@ fn transfer_reference_facts(
                     .retain(|known| &known.place.binding != binding);
             }
             if let CfgPointKind::CaptureAssignmentPrevious { writes } = &point.kind {
+                let mut seen: Vec<Vec<ReferencePlaceId>> = Vec::with_capacity(writes.len());
                 for write in writes {
-                    let origins = match &original_points[write.0].kind {
-                        CfgPointKind::Assign { target, .. } => {
-                            previous_place_origins(&state, &cfg.facts, target)
-                        }
-                        CfgPointKind::AssignThrough {
-                            place,
-                            pointer_point,
-                            ..
-                        } => {
-                            let candidates = match state.point_values.get(*pointer_point) {
-                                Some(origins) => {
-                                    assignment_pointer_candidates(place, origins, &cfg.facts)
-                                }
-                                None => Vec::new(),
-                            };
-                            previous_candidate_origins(&state, &cfg.facts, &candidates)
+                    let (origins, places) = match &original_points[write.0].kind {
+                        CfgPointKind::Assign { target, .. } => (
+                            previous_place_origins(&state, &cfg.facts, target),
+                            vec![target.clone()],
+                        ),
+                        CfgPointKind::AssignThrough { place, pointer_point, .. } => {
+                            let candidates = state.point_values.get(*pointer_point)
+                                .map(|origins| assignment_pointer_candidates(place, origins, &cfg.facts))
+                                .unwrap_or_default();
+                            (
+                                previous_candidate_origins(&state, &cfg.facts, &candidates),
+                                candidates.into_iter().map(|candidate| candidate.place).collect(),
+                            )
                         }
                         _ => unreachable!("captured operation is an assignment install"),
                     };
+                    if seen.iter().any(|other| places.is_empty() || other.is_empty()
+                        || other.iter().any(|prior| places.iter().any(|place| reference_places_overlap(prior, place))))
+                    {
+                        errors.push(ReferenceAnalysisError::ConflictingPlace {
+                            source_span: original_points[write.0].source_span.clone(),
+                            origins: Vec::new(),
+                        });
+                    }
+                    seen.push(places);
                     state.assignment_previous.insert(*write, origins);
                 }
             }
