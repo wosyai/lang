@@ -309,9 +309,21 @@ def verify_layout_switch(root):
     assert len(read_ledger(root, "build-ledger")) == 5
     print(json.dumps({"same_profile_layout_switch": "Native64 to Wasm32 and back", "actual_builders": 5}))
 
-with tempfile.TemporaryDirectory(prefix="wosy-accounted-tool-inputs-") as directory:
-    root = Path(directory)
-    for layout, output in (("native", "native"), ("wasm", "wasm-wasip1")):
-        verify(root / layout, layout, output)
-    verify_exports(root / "exports")
-    verify_layout_switch(root / "layout-switch")
+CASES = {
+    "native": lambda root: verify(root, "native", "native"),
+    "wasm": lambda root: verify(root, "wasm", "wasm-wasip1"),
+    "exports": verify_exports,
+    "layout-switch": verify_layout_switch,
+}
+
+
+if __name__ == "__main__":
+    # Omitted case selection preserves the full matrix. Cases own separate
+    # temporary projects and can be retried independently after build refusal.
+    selected = sys.argv[2:] or list(CASES)
+    if any(case not in CASES for case in selected):
+        raise SystemExit("usage: ordinary_incremental_tool_inputs.py WOSY [native|wasm|exports|layout-switch ...]")
+    with tempfile.TemporaryDirectory(prefix="wosy-accounted-tool-inputs-") as directory:
+        root = Path(directory)
+        for case in dict.fromkeys(selected):
+            CASES[case](root / case)
