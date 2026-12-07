@@ -46,17 +46,17 @@
                      self.first_error.replace(Some("invalid Check query response".into()));
 @@ -179,14 +196,34 @@
          }
- 
+
          fn save(&self, id: [u8; 32], dependencies: &[[u8; 32]], proof: &[u8]) {
 -            self.expect_recorded(Request::Save { query: Query { id, dependencies }, proof });
 +            self.expect_recorded(Request::Save { query: Query::legacy(id, dependencies), proof, scalar_fact: None });
          }
- 
+
          fn restored(&self, id: [u8; 32], dependencies: &[[u8; 32]]) {
 -            self.expect_recorded(Request::Restore { query: Query { id, dependencies } });
 +            self.expect_recorded(Request::Restore { query: Query::legacy(id, dependencies) });
          }
- 
+
          fn evaluated(&self, _id: [u8; 32], _dependencies: &[[u8; 32]]) {}
 +        fn accepts_typed_scalar_inputs(&self) -> bool { true }
 +        fn load_typed(&self, id: [u8; 32], dependencies: &[wosy_compiler::CheckMemoDependency]) -> Option<Vec<u8>> {
@@ -84,14 +84,14 @@
 --- a/crates/wosy-compiler/src/lib.rs
 +++ b/crates/wosy-compiler/src/lib.rs
 @@ -36,7 +36,7 @@
- 
+
  #[cfg(feature = "internal-checker")]
  #[doc(hidden)]
 -pub use scalar::{check_loaded_scalar_module_proof_call, check_loaded_scalar_ordered_proof_contexts, check_loaded_scalar_ordered_local_proof_contexts, prepare_loaded_scalar_ordered_local_proof_contexts, PreparedScalarOrderedCheck, ScalarCheckQueryStore, ScalarCheckQueryWork, PreparedStartupAuthoredCheck, StartupAuthoredContinuation, StartupAuthoredCompletion, MainFlowProofReceipt, ContextualProofDiagnostic, MainFlowProofDiagnostic, MainFlowProofInvocation, ScalarCheckerProofLiteral, SymbolicProofDiagnostic, ScalarCheckerIeeeEntry, ScalarCheckerIeeeValue, ScalarOrderedEntryEvidence, check_loaded_scalar_module_proof_selections, check_loaded_scalar_module_proofs, check_scalar_module_proof, check_scalar_module_proofs, ScalarProofDeclarations, ScalarProofCallOutcome, check_scalar_package, check_scalar_package_with_dormant_sources, check_scalar_package_ordered_with_dormant_sources, ScalarOrderedCheckerOutcome, ScalarOrderedCheckerFailure, ScalarProofModuleInput, ScalarModuleProofOutcome, ScalarCheckerFailure, ScalarCheckerIntegerWitness, ScalarCheckerOperation, ScalarCheckerOutcome, ScalarCheckerScope, ScalarCheckerTextFile, CheckedOutputTargets};
 +pub use scalar::{check_loaded_scalar_module_proof_call, check_loaded_scalar_ordered_proof_contexts, check_loaded_scalar_ordered_local_proof_contexts, prepare_loaded_scalar_ordered_local_proof_contexts, PreparedScalarOrderedCheck, CheckMemoDependency, ProducedCheckScalar, ScalarCheckQueryStore, ScalarCheckQueryWork, PreparedStartupAuthoredCheck, StartupAuthoredContinuation, StartupAuthoredCompletion, MainFlowProofReceipt, ContextualProofDiagnostic, MainFlowProofDiagnostic, MainFlowProofInvocation, ScalarCheckerProofLiteral, SymbolicProofDiagnostic, ScalarCheckerIeeeEntry, ScalarCheckerIeeeValue, ScalarOrderedEntryEvidence, check_loaded_scalar_module_proof_selections, check_loaded_scalar_module_proofs, check_scalar_module_proof, check_scalar_module_proofs, ScalarProofDeclarations, ScalarProofCallOutcome, check_scalar_package, check_scalar_package_with_dormant_sources, check_scalar_package_ordered_with_dormant_sources, ScalarOrderedCheckerOutcome, ScalarOrderedCheckerFailure, ScalarProofModuleInput, ScalarModuleProofOutcome, ScalarCheckerFailure, ScalarCheckerIntegerWitness, ScalarCheckerOperation, ScalarCheckerOutcome, ScalarCheckerScope, ScalarCheckerTextFile, CheckedOutputTargets};
- 
+
  mod llvm;
- 
+
 --- a/crates/wosy-compiler/src/scalar.rs
 +++ b/crates/wosy-compiler/src/scalar.rs
 @@ -4306,7 +4306,7 @@
@@ -112,14 +112,14 @@
 -pub use incremental_query::{ScalarCheckQueryStore, ScalarCheckQueryWork};
 +pub use incremental_query::{CheckMemoDependency, ProducedCheckScalar, ScalarCheckQueryStore, ScalarCheckQueryWork};
  use std::{borrow::Cow, cell::RefCell, rc::Rc, collections::{HashMap, HashSet}};
- 
+
  use num_bigint::BigInt;
 --- a/crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs
 +++ b/crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs
 @@ -10,6 +10,20 @@
  use num_bigint::Sign;
  use std::cell::Cell;
- 
+
 +#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]
 +#[serde(rename_all = "snake_case")]
 +pub enum ProducedCheckScalar {
@@ -157,7 +157,7 @@
 +        self.evaluated(query, &deps.iter().map(|dep| dep.producer).collect::<Vec<_>>())
 +    }
  }
- 
+
  #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 @@ -53,20 +82,20 @@
          let Some((key, dependencies)) = self.identity(source, layout, name, ty, tape, storage, reads)
@@ -195,7 +195,7 @@
 +        self.hash_dependencies(&mut h, &mut dependencies);
          self.restore_or_evaluate_boolean(*h.finalize().as_bytes(), &dependencies, evaluate)
      }
- 
+
 -    fn restore_or_evaluate_boolean(&self, key: [u8; 32], dependencies: &[[u8; 32]],
 +    fn restore_or_evaluate_boolean(&self, key: [u8; 32], dependencies: &[CheckMemoDependency],
          evaluate: impl FnOnce() -> Option<bool>,
@@ -239,7 +239,7 @@
 +        self.hash_dependencies(&mut h, &mut dependencies);
          Some((*h.finalize().as_bytes(), dependencies))
      }
- 
+
      fn boolean_atom(
 -        &self, h: &mut blake3::Hasher, dependencies: &mut Vec<[u8;32]>, source: &SourceIdentity,
 +        &self, h: &mut blake3::Hasher, dependencies: &mut Vec<CheckMemoDependency>, source: &SourceIdentity,
@@ -274,7 +274,7 @@
 @@ -261,16 +285,43 @@
          Some(())
      }
- 
+
 -    fn integer_support(&self, source: &SourceIdentity, at: ByteSpan, value: &BigInt) -> Option<[u8;32]> {
 +    fn dependency(&self, producer: [u8; 32], scalar: ProducedCheckScalar) -> CheckMemoDependency {
 +        CheckMemoDependency { producer, scalar: self.store.accepts_typed_scalar_inputs().then_some(scalar) }
@@ -308,7 +308,7 @@
 +            .filter(|(_, recorded)| recorded == value)
 +            .and_then(|(key, _)| Some(self.dependency(*key, scalar_integer(ty, value)?)))
      }
- 
+
      fn identity(
          &self, source: &SourceIdentity, layout: ScalarTargetLayout, name: &str,
          ty: &ScalarType, tape: &[Step], storage: &HashMap<ByteSpan, InitializerValue<'_>>,
@@ -344,7 +344,7 @@
 @@ -357,6 +407,24 @@
      })
  }
- 
+
 +fn scalar_integer(ty: &ScalarType, value: &BigInt) -> Option<ProducedCheckScalar> {
 +    if !integer_literal_fits_type(value, ty) { return None; }
 +    let kind = integer_type(ty)?;
