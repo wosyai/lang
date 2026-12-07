@@ -24,29 +24,41 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
     calls: &'a FunctionCallSites,
     expected: &'a ScalarType,
     domains: &[IntegerSet],
+    classes: &[usize],
     relation: IntegerRelation,
     bound: &BigInt,
 ) -> Option<Option<SymbolicLiteralFailure<'a>>> {
     let recipe = ordered_recipe(calls, expected)?;
     let parameters = &calls.boundary.parameters;
     let bindings = calls.boundary.checker_parameter_bindings.as_deref()?;
-    if domains.len() != parameters.len() || bindings.len() != domains.len() { return None; }
+    if domains.len() != parameters.len() || bindings.len() != domains.len() || classes.len() != domains.len() { return None; }
     let mut axes = Vec::with_capacity(domains.len());
     let mut hulls = Vec::with_capacity(domains.len());
     let mut segments = Vec::with_capacity(domains.len());
     let mut work = 0;
-    for ((domain, parameter), binding) in domains.iter().zip(parameters).zip(bindings) {
+    let mut dimension_at = Vec::with_capacity(domains.len());
+    for (slot, (((domain, parameter), binding), &class)) in domains.iter().zip(parameters).zip(bindings).zip(classes).enumerate() {
+        axes.push((binding, &parameter.ty));
+        if class < slot {
+            dimension_at.push(*dimension_at.get(class)?);
+            continue;
+        }
+        if class != slot { return None; }
+        dimension_at.push(segments.len());
         charge_call_work(&mut work, domain.interval_count().saturating_add(1))?;
         let intervals: Vec<_> = domain.intervals().collect();
         // An empty guard belongs to the caller, which distinguishes an
         // inapplicable theorem from an established fact.
         hulls.push((intervals.first()?.0.clone(), intervals.last()?.1.clone()));
         segments.push(intervals);
-        axes.push((binding, &parameter.ty));
     }
     let cost = recipe.terms.iter().try_fold(0usize, |cost, term| cost.checked_add(term.steps.len()))?;
     charge_call_work(&mut work, cost)?;
-    if recipe.range(&hulls).is_some_and(|(low, high)| relation.accepts_closed(&low, &high, bound)) {
+    let range = |recipe: &Recipe<'_>, hulls: &[(BigInt, BigInt)]| {
+        let original = dimension_at.iter().map(|dimension| hulls[*dimension].clone()).collect::<Vec<_>>();
+        recipe.range(&original, classes)
+    };
+    if range(&recipe, &hulls).is_some_and(|(low, high)| relation.accepts_closed(&low, &high, bound)) {
         return Some(None);
     }
     // Each axis is a normalized union of disjoint typed intervals. Their
@@ -61,13 +73,15 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
             region /= part.len();
             *hull = (low.clone(), high.clone());
         }
-        if recipe.range(&hulls).is_some_and(|(low, high)| relation.accepts_closed(&low, &high, bound)) {
+        if range(&recipe, &hulls).is_some_and(|(low, high)| relation.accepts_closed(&low, &high, bound)) {
             continue;
         }
         charge_call_work(&mut work, count.checked_mul(cost.checked_add(hulls.len())?)?)?;
         for corner in 0..count {
-            let point: Vec<_> = hulls.iter().enumerate().map(|(axis, (low, high))|
-                if (corner >> axis) & 1 == 0 { low } else { high }).collect();
+            let point: Vec<_> = dimension_at.iter().map(|&axis| {
+                let (low, high) = &hulls[axis];
+                if (corner >> axis) & 1 == 0 { low } else { high }
+            }).collect();
             let row = exact_integer_entry_row(&point);
             if let Some(returned) = recipe.exact(&row).filter(|value| !relation.accepts(value.cmp(bound))) {
                 return Some(Some(SymbolicLiteralFailure {
@@ -89,11 +103,11 @@ struct Recipe<'a> {
 }
 
 impl Recipe<'_> {
-    fn range(&self, inputs: &[(BigInt, BigInt)]) -> Option<(BigInt, BigInt)> {
+    fn range(&self, inputs: &[(BigInt, BigInt)], classes: &[usize]) -> Option<(BigInt, BigInt)> {
         let mut environment = inputs.to_vec();
         let (returned, initializers) = self.terms.split_last()?;
-        for term in initializers { environment.push(envelope(term, &environment)?); }
-        envelope(returned, &environment)
+        for term in initializers { environment.push(envelope(term, &environment, classes)?); }
+        envelope(returned, &environment, classes)
     }
 
     fn exact(&self, entry: &IntegerRow) -> Option<BigInt> {
@@ -156,7 +170,9 @@ fn ordered_recipe<'a>(body: &'a FunctionCallSites, expected: &'a ScalarType) -> 
     Some(Recipe { terms, output: slot.span })
 }
 
-fn envelope(tape: &ExactIntegerTree<'_>, inputs: &[(BigInt, BigInt)]) -> Option<(BigInt, BigInt)> {
+fn envelope(
+    tape: &ExactIntegerTree<'_>, inputs: &[(BigInt, BigInt)], classes: &[usize],
+) -> Option<(BigInt, BigInt)> {
     use BinaryOperator::*;
     use ExactIntegerTreeStep::*;
     let mut stack = Vec::new();
@@ -165,7 +181,7 @@ fn envelope(tape: &ExactIntegerTree<'_>, inputs: &[(BigInt, BigInt)]) -> Option<
             Literal(value) => stack.push((value.clone(), value.clone(), None)),
             Axis(slot) => {
                 let (low, high) = inputs.get(slot)?.clone();
-                stack.push((low, high, Some(slot)));
+                stack.push((low, high, Some(classes.get(slot).copied().unwrap_or(slot))));
             }
             Operation(operation, layout) => {
                 let (rl, rh, right_axis) = stack.pop()?;

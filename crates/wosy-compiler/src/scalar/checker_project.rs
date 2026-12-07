@@ -12350,7 +12350,7 @@ impl SelectedSymbolicProof<'_, '_> {
                 let exact = proofs.clone().map(|proof| {
                     let [result] = calls.boundary.results.as_slice() else { return None; };
                     super::checker_flow::charge_call_work(&mut work, 1)?;
-                    let domains = proof.guard.integer_rectangle(calls, &mut work)?;
+                    let (domains, classes) = proof.guard.arithmetic_integer_axes(calls, &mut work)?;
                     let relation = proof.relation().ok()?;
                     let bound = proof.bound.literal()?;
                     if domains.iter().any(IntegerSet::is_empty) {
@@ -12364,7 +12364,7 @@ impl SelectedSymbolicProof<'_, '_> {
                         return verified_recipe.then_some(None);
                     }
                     let mut failure = super::checker_flow::ordinary_scalar_arithmetic::prove_rectangle(
-                        exact_body, &result.ty, &domains, relation, bound,
+                        exact_body, &result.ty, &domains, &classes, relation, bound,
                     )?;
                     verified_recipe = true;
                     applicable = true;
@@ -12386,6 +12386,9 @@ impl SelectedSymbolicProof<'_, '_> {
                     }
                     return Ok(Some(applicable));
                 }
+            }
+            if std::iter::once(first).chain(rest).any(|proof| !proof.guard.entry_equalities.is_empty()) {
+                return Err(ProjectCheck::Unsupported);
             }
         }
         Ok(None)
@@ -12486,7 +12489,8 @@ impl SelectedSymbolicProof<'_, '_> {
             return self.verify_calling_producer(target, calls, function, source, effects, runtime);
         }
         let tautological = |proof: &MainFlowProofCase<'_>| !proof.guard.always_rejects
-            && proof.guard.comparisons.is_empty() && proof.guard.domains.is_empty();
+            && proof.guard.comparisons.is_empty() && proof.guard.domains.is_empty()
+            && proof.guard.entry_equalities.is_empty();
         if !calls.allocation_length_calls.is_empty() || !calls.assignments.is_empty()
         {
             return Err(ProjectCheck::Unsupported);
@@ -13344,8 +13348,10 @@ impl<'a> MainFlowProofCase<'a> {
             // Bare owner-bound scalar claims carry each checked formal
             // separately. The evaluated call decides whether independent
             // rectangles or a shared symbolic axis are actually available.
-            checked_scalar_guard_slots_with_arity::<false>(body, filter,
-                body.boundary.parameters.iter().any(|p|p.ty==ScalarType::Bool), false, body.boundary.parameters.len())
+            let pure_arithmetic = super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(body, plan.typed.result_type);
+            checked_scalar_guard_slots_with_constraints::<false>(body, filter,
+                body.boundary.parameters.iter().any(|p|p.ty==ScalarType::Bool), false,
+                body.boundary.parameters.len(), pure_arithmetic)
         } else { checked_scalar_guard_slots::<false>(body, filter, named_mixed, false) }
             .ok_or(ProjectCheck::Unsupported)?;
         let goal = child(&child(plan.proof, SyntaxKind::ProofEnsures)?, SyntaxKind::Expression)?;
@@ -13398,7 +13404,7 @@ impl<'a> SymbolicSummaryIssuer<'a> {
     ) -> Option<Self> {
         if scope == ScalarCheckerScope::MainFlowOnly || authored.is_some() || proof.qualified_leaf
             || proof.literal_leaf.is_some() || proof.result_pair().is_some() || proof.guard.always_rejects
-            || !proof.guard.domains.is_empty()
+            || !proof.guard.domains.is_empty() || !proof.guard.entry_equalities.is_empty()
         {
             return None;
         }
@@ -20159,7 +20165,8 @@ impl Hash for ExactGuardGroup<'_> {
                     binding.hash(state);
                     value.hash(state);
                 }
-                CheckerPredicate::DirectiveDisjunction { .. } | CheckerPredicate::ProofReflexiveBranch(_) => {}
+                CheckerPredicate::DirectiveDisjunction { .. } | CheckerPredicate::ProofReflexiveBranch(_)
+                | CheckerPredicate::ProofEntryEquality { .. } => {}
                 CheckerPredicate::EntryDomain { binding, values } => {
                     binding.hash(state);
                     values.hash(state);
@@ -21836,11 +21843,13 @@ struct CheckedIntegerGuardSlots<'a> {
     boolean: Vec<(usize,bool)>,
     comparisons: Vec<ImportedEntryGuard<'a>>,
     domains: Vec<(usize, &'a IntegerSet)>,
+    entry_equalities: Vec<(usize, usize)>,
 }
 
 #[cfg(feature = "internal-checker")]
 impl<'a> CheckedIntegerGuardSlots<'a> {
     fn single_domain(&self) -> Option<Option<(usize, &'a IntegerSet)>> {
+        if !self.entry_equalities.is_empty() { return None; }
         match self.domains.as_slice() {
             [] => Some(None),
             [only] => Some(Some(*only)),
@@ -21849,11 +21858,47 @@ impl<'a> CheckedIntegerGuardSlots<'a> {
     }
 
     fn domain_work(&self) -> Option<usize> {
-        self.domains.iter().try_fold(0usize, |cost, (_, domain)|
+        self.domains.iter().try_fold(self.entry_equalities.len(), |cost, (_, domain)|
             cost.checked_add(1)?.checked_add(domain.interval_count()))
     }
 
     fn integer_rectangle(&self, body: &FunctionCallSites, work: &mut usize) -> Option<Vec<IntegerSet>> {
+        if !self.entry_equalities.is_empty() { return None; }
+        self.independent_integer_axes(body, work)
+    }
+
+    fn arithmetic_integer_axes(
+        &self, body: &FunctionCallSites, work: &mut usize,
+    ) -> Option<(Vec<IntegerSet>, Vec<usize>)> {
+        use super::checker_flow::charge_call_work;
+        let mut domains = self.independent_integer_axes(body, work)?;
+        let mut classes: Vec<_> = (0..domains.len()).collect();
+        for &(left, right) in &self.entry_equalities {
+            let left = *classes.get(left)?;
+            let right = *classes.get(right)?;
+            if left == right { continue; }
+            let root = left.min(right);
+            let member = left.max(right);
+            charge_call_work(work, classes.len().checked_add(domains[root].interval_count())?
+                .checked_add(domains[member].interval_count())?)?;
+            match domains[root].intersection(&domains[member]) {
+                IntegerIntersection::Empty => domains[root] = IntegerSet::default(),
+                IntegerIntersection::Changed(domain) => domains[root] = domain,
+                IntegerIntersection::Unchanged => {}
+            }
+            for id in &mut classes {
+                if *id == member { *id = root; }
+            }
+        }
+        // Original binders still have independent names even where one
+        // admitted integer coordinate supplies several original values.
+        for (slot, root) in classes.iter().copied().enumerate() {
+            if slot != root { domains[slot] = domains[root].clone(); }
+        }
+        Some((domains, classes))
+    }
+
+    fn independent_integer_axes(&self, body: &FunctionCallSites, work: &mut usize) -> Option<Vec<IntegerSet>> {
         use super::checker_flow::charge_call_work;
         let parameters = &body.boundary.parameters;
         if self.arity == 0 || self.arity != parameters.len() {
@@ -21898,6 +21943,7 @@ impl<'a> CheckedIntegerGuardSlots<'a> {
 
     fn accepts(&self, arguments: &[&BigInt]) -> bool {
         self.arity == arguments.len() && !self.always_rejects
+            && self.entry_equalities.iter().all(|(left, right)| arguments.get(*left) == arguments.get(*right))
             && self.boolean.iter().all(|&(slot,required)| {
                 arguments.get(slot).and_then(|value| super::checker_flow::bool_result_lane(value)) == Some(usize::from(required))
             })
@@ -21936,6 +21982,16 @@ fn checked_scalar_guard_slots<'a, const ALLOW_DOMAIN: bool>(
 fn checked_scalar_guard_slots_with_arity<'a, const ALLOW_DOMAIN: bool>(
     body: &FunctionCallSites, filter: &'a [CheckerPredicate], named_mixed: bool, allow_nullary: bool, max_arity: usize,
 ) -> Option<CheckedIntegerGuardSlots<'a>> {
+    checked_scalar_guard_slots_with_constraints::<ALLOW_DOMAIN>(
+        body, filter, named_mixed, allow_nullary, max_arity, false,
+    )
+}
+
+#[cfg(feature = "internal-checker")]
+fn checked_scalar_guard_slots_with_constraints<'a, const ALLOW_DOMAIN: bool>(
+    body: &FunctionCallSites, filter: &'a [CheckerPredicate], named_mixed: bool,
+    allow_nullary: bool, max_arity: usize, allow_equality: bool,
+) -> Option<CheckedIntegerGuardSlots<'a>> {
     let parameters = body.boundary.parameters.as_slice();
     let bindings = body.boundary.checker_parameter_bindings.as_deref()?;
     if (!(1..=max_arity).contains(&parameters.len()) && !(allow_nullary && parameters.is_empty()))
@@ -21944,7 +22000,7 @@ fn checked_scalar_guard_slots_with_arity<'a, const ALLOW_DOMAIN: bool>(
     {
         return None;
     }
-    let mut guard = CheckedIntegerGuardSlots { arity: parameters.len(), always_rejects: false, boolean: Vec::new(), comparisons: Vec::new(), domains: Vec::new() };
+    let mut guard = CheckedIntegerGuardSlots { arity: parameters.len(), always_rejects: false, boolean: Vec::new(), comparisons: Vec::new(), domains: Vec::new(), entry_equalities: Vec::new() };
     for predicate in filter {
         match predicate {
             CheckerPredicate::Boolean(value) => guard.always_rejects |= !value,
@@ -21957,6 +22013,13 @@ fn checked_scalar_guard_slots_with_arity<'a, const ALLOW_DOMAIN: bool>(
                 } else {
                     guard.boolean.push((slot,*value));
                 }
+            }
+            CheckerPredicate::ProofEntryEquality { left, right, ty } => {
+                if !allow_equality || !is_integer_type(ty) { return None; }
+                let left = bindings.iter().position(|binding| binding == left)?;
+                let right = bindings.iter().position(|binding| binding == right)?;
+                if &parameters.get(left)?.ty != ty || &parameters.get(right)?.ty != ty { return None; }
+                guard.entry_equalities.push((left, right));
             }
             CheckerPredicate::DirectiveDisjunction { .. } | CheckerPredicate::ProofReflexiveBranch(_) => return None,
             CheckerPredicate::EntryDomain { binding, values } => {
@@ -24324,7 +24387,8 @@ fn issue_return_bound(
         match condition {
             CheckerPredicate::Boolean(value) => Some(VerifiedEntryGuard::Boolean(*value)),
             CheckerPredicate::NamedBoolEntry { .. } | CheckerPredicate::EntryDomain { .. }
-            | CheckerPredicate::DirectiveDisjunction { .. } | CheckerPredicate::ProofReflexiveBranch(_) => None,
+            | CheckerPredicate::DirectiveDisjunction { .. } | CheckerPredicate::ProofReflexiveBranch(_)
+            | CheckerPredicate::ProofEntryEquality { .. } => None,
             CheckerPredicate::Integer(predicate) => {
                 let slot = body.boundary.checker_parameter_bindings.as_deref()?
                     .iter().position(|binding| *binding == predicate.binding)?;
@@ -24569,10 +24633,41 @@ fn proof_entry_filters(
             ScalarExpression::Binary { operator, .. }
                 if allow_domain && matches!(operator, BinaryOperator::Or | BinaryOperator::And) =>
                 filters.push(proof_input_domain(expression, inputs, body, negated)?),
-            _ => filters.push(proof_input_condition::<false>(expression, inputs, body, negated)?),
+            _ => {
+                #[cfg(feature = "internal-checker")]
+                if !negated {
+                    if let Some(equal) = typed_arithmetic_entry_equality(expression, inputs, body) {
+                        filters.push(equal);
+                        continue;
+                    }
+                }
+                filters.push(proof_input_condition::<false>(expression, inputs, body, negated)?);
+            }
         }
     }
     Ok(filters)
+}
+
+#[cfg(feature = "internal-checker")]
+fn typed_arithmetic_entry_equality(
+    expression: &ScalarExpression, inputs: &[String], body: &FunctionCallSites,
+) -> Option<CheckerPredicate> {
+    let ScalarExpression::Binary { operator: BinaryOperator::Equal, left, right, .. } = expression
+        else { return None; };
+    let (ScalarExpression::Name { name: left, .. }, ScalarExpression::Name { name: right, .. }) =
+        (left.as_ref(), right.as_ref()) else { return None; };
+    let [output] = body.boundary.results.as_slice() else { return None; };
+    if !super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(body, &output.ty) {
+        return None;
+    }
+    let left = inputs.iter().position(|name| name == left)?;
+    let right = inputs.iter().position(|name| name == right)?;
+    let ty = &body.boundary.parameters.get(left)?.ty;
+    if !is_integer_type(ty) || ty != &body.boundary.parameters.get(right)?.ty { return None; }
+    let formals = body.boundary.checker_parameter_bindings.as_deref()?;
+    Some(CheckerPredicate::ProofEntryEquality {
+        left: formals.get(left)?.clone(), right: formals.get(right)?.clone(), ty: ty.clone(),
+    })
 }
 
 fn proof_input_domain(
@@ -39085,7 +39180,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         let occurrence = *topology.call_targets.keys().next().unwrap();
         let mut observer = MainFlowProofObserver::new((0, 0), (MainFlowProofCase {
             proof_source: &app, owner: &app, definition: ByteSpan::new(0, 0), proof: span, goal: span, filter: &[],
-            guard: CheckedIntegerGuardSlots { arity: 1, always_rejects: false, boolean: Vec::new(), comparisons: Vec::new(), domains: Vec::new() },
+            guard: CheckedIntegerGuardSlots { arity: 1, always_rejects: false, boolean: Vec::new(), comparisons: Vec::new(), domains: Vec::new(), entry_equalities: Vec::new() },
             relation: IntegerRelation::from_operator(&BinaryOperator::LessEqual), bound: MainFlowProofBound::Literal(&bound),
             qualified_leaf: false, literal_leaf: None,
         }, None));

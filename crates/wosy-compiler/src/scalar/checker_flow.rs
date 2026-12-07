@@ -26,6 +26,8 @@ pub(super) enum CheckerPredicate {
     NamedBoolEntry { binding: ReferenceBindingId, value: bool },
     #[cfg_attr(not(feature = "internal-checker"), allow(dead_code))]
     ProofReflexiveBranch(bool),
+    #[cfg_attr(not(feature = "internal-checker"), allow(dead_code))]
+    ProofEntryEquality { left: ReferenceBindingId, right: ReferenceBindingId, ty: ScalarType },
     Integer(IntegerPredicate),
     EntryDomain { binding: ReferenceBindingId, values: IntegerSet },
     DirectiveDisjunction {
@@ -3162,7 +3164,7 @@ impl IntegerInputs {
             }
             CheckerPredicate::Integer(predicate) => predicate,
             CheckerPredicate::NamedBoolEntry { .. } | CheckerPredicate::EntryDomain { .. }
-            | CheckerPredicate::DirectiveDisjunction { .. } | CheckerPredicate::ProofReflexiveBranch(_) => return None,
+            | CheckerPredicate::DirectiveDisjunction { .. } | CheckerPredicate::ProofReflexiveBranch(_) | CheckerPredicate::ProofEntryEquality { .. } => return None,
         };
         let (index, ty) = roots.lookup(&predicate.binding)?;
         if ty != &predicate.ty {
@@ -3236,7 +3238,7 @@ impl IntegerInputs {
             CheckerPredicate::Boolean(false) => return Some(Self(self.0.clone())),
             CheckerPredicate::Integer(predicate) => predicate,
             CheckerPredicate::NamedBoolEntry { .. } | CheckerPredicate::EntryDomain { .. }
-            | CheckerPredicate::DirectiveDisjunction { .. } | CheckerPredicate::ProofReflexiveBranch(_) => return None,
+            | CheckerPredicate::DirectiveDisjunction { .. } | CheckerPredicate::ProofReflexiveBranch(_) | CheckerPredicate::ProofEntryEquality { .. } => return None,
         };
         let (index, ty) = roots.lookup(&predicate.binding)?;
         if ty != &predicate.ty {
@@ -4239,7 +4241,7 @@ impl IntegerReturningPath<'_> {
             CheckerPredicate::Boolean(true) => (self.state, IntegerInputs::default()),
             CheckerPredicate::Boolean(false) => (IntegerInputs::default(), self.state),
             CheckerPredicate::NamedBoolEntry { .. } | CheckerPredicate::EntryDomain { .. }
-            | CheckerPredicate::DirectiveDisjunction { .. } | CheckerPredicate::ProofReflexiveBranch(_) => return None,
+            | CheckerPredicate::DirectiveDisjunction { .. } | CheckerPredicate::ProofReflexiveBranch(_) | CheckerPredicate::ProofEntryEquality { .. } => return None,
             CheckerPredicate::Integer(predicate) => {
                 let index = self.axes.iter().position(|binding| **binding == predicate.binding)?;
                 self.state.split_equal_axis(index, &predicate.operator, &predicate.bound)?
@@ -8741,7 +8743,7 @@ fn run_integer_callable<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool,
                 CheckerPredicate::Boolean(true) => {}
                 CheckerPredicate::Boolean(false) => return Some(Ok(ProofCoverage::NoApplicableInputs)),
                 CheckerPredicate::NamedBoolEntry { .. } | CheckerPredicate::DirectiveDisjunction { .. }
-                | CheckerPredicate::ProofReflexiveBranch(_) => return None,
+                | CheckerPredicate::ProofReflexiveBranch(_) | CheckerPredicate::ProofEntryEquality { .. } => return None,
                 CheckerPredicate::EntryDomain { binding, values } => {
                     let (axis, _) = roots.lookup(binding)?;
                     match row[axis].intersection(values) {
