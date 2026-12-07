@@ -51,13 +51,24 @@ if [[ -n ${WOSY_BUILD_SLOT:-} ]]; then slot=("$WOSY_BUILD_SLOT"); shared_slot=ye
     done
   }
   trap discard_archive_images EXIT
-  cd "$dev6"
-  cargo build --offline --locked --release -p wosy-cli --bin wosy-main-flow-owner
-  ln "$CARGO_TARGET_DIR/release/wosy-main-flow-owner" "$stage/libexec/wosy-main-flow-owner"
+  build_image() {
+    local source=$1 name=$2 destination=$3 compiler=$4 log=$5
+    shift 5
+    cd "$source"
+    if [[ $compiler == yes ]]; then
+      # Cargo shares relative dep-info in this target. Do not let another
+      # worktrees cache entry qualify as this source, or clean its outputs.
+      touch -- "$source/crates/wosy-compiler/src/lib.rs"
+    fi
+    cargo build --offline --locked -p wosy-cli --bin "$name" --message-format=json-render-diagnostics "$@" >"$log"
+    local image
+    image=$(python3 "$scripts/verify_cargo_image.py" "$log" "$source" "$name" "$compiler")
+    ln -- "$image" "$destination"
+  }
+  build_image "$dev6" wosy-main-flow-owner "$stage/libexec/wosy-main-flow-owner" yes "$stage/owner.json" --release
   cd "$stage/sources"
   unset WOSY_INSTALLED_MAIN_FLOW_OWNER_BLAKE3
-  cargo build --offline --locked -p wosy-cli --bin wosy
-  ln "$CARGO_TARGET_DIR/debug/wosy" "$stage/incumbent"
+  build_image "$stage/sources" wosy "$stage/incumbent" yes "$stage/incumbent.json"
   export GIT_CEILING_DIRECTORIES="$stage"
   before=$(git hash-object crates/wosy-cli/src/installed_main_flow.rs)
   git apply --check "$scripts/dev3-installed-v3.patch"
@@ -68,14 +79,14 @@ if [[ -n ${WOSY_BUILD_SLOT:-} ]]; then slot=("$WOSY_BUILD_SLOT"); shared_slot=ye
   digest=$("${WOSY_B3SUM:-b3sum}" "$stage/libexec/wosy-main-flow-owner")
   export WOSY_INSTALLED_MAIN_FLOW_OWNER_BLAKE3=${digest%% *}
   [[ "$WOSY_INSTALLED_MAIN_FLOW_OWNER_BLAKE3" =~ ^[a-f0-9]{64}$ ]]
-  cargo build --offline --locked -p wosy-cli --bin wosy
-  ln "$CARGO_TARGET_DIR/debug/wosy" "$stage/bin/wosy"
+  build_image "$stage/sources" wosy "$stage/bin/wosy" yes "$stage/paired.json"
   # Keep the real package binary above uninstrumented. An independently
   # linked test binary observes only the receipt after owner commit.
   ln "$stage/libexec/wosy-main-flow-owner" "$stage/observed/libexec/wosy-main-flow-owner"
   python3 "$scripts/stage_receipt_observer.py" "$stage/sources"
-  cargo build --offline --locked -p wosy-cli --bin wosy
-  ln "$CARGO_TARGET_DIR/debug/wosy" "$stage/observed/bin/wosy"
+  # This last image differs only in its instrumented CLI source and
+  # follows the verified paired compiler within the same held build slot.
+  build_image "$stage/sources" wosy "$stage/observed/bin/wosy" no "$stage/observed.json"
   ! cmp -s "$stage/bin/wosy" "$stage/observed/bin/wosy"
 
 ' bash "$stage" "$dev6" "$scripts" "$shared_slot"
