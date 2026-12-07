@@ -58,7 +58,10 @@ if [[ -n ${WOSY_BUILD_SLOT:-} ]]; then slot=("$WOSY_BUILD_SLOT"); shared_slot=ye
     if [[ $compiler == yes ]]; then
       # Cargo shares relative dep-info in this target. Do not let another
       # worktrees cache entry qualify as this source, or clean its outputs.
-      touch -- "$source/crates/wosy-compiler/src/lib.rs"
+      local entry
+      for entry in "$source"/crates/wosy-*/src/lib.rs "$source"/stdlib/src/release_component.rs; do
+        [[ ! -f $entry ]] || touch -- "$entry"
+      done
     fi
     cargo build --offline --locked -p wosy-cli --bin "$name" --message-format=json-render-diagnostics "$@" >"$log"
     local image

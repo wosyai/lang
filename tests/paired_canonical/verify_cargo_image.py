@@ -19,8 +19,17 @@ def verified_image(log, source, target, require_compiler):
     binary = only_artifact("wosy-cli", target)
     if binary["fresh"] or not binary["executable"]:
         raise ValueError(f"Cargo did not freshly emit {target} for {source}")
-    if require_compiler and only_artifact("wosy-compiler", "wosy_compiler")["fresh"]:
-        raise ValueError(f"Cargo did not compile the selected compiler at {source}")
+    for crate in ("wosy-compiler", "wosy-project", "wosy-syntax"):
+        only_artifact(crate, crate.replace("-", "_"))
+    for row in artifacts:
+        if not row["package_id"].startswith("path+"):
+            continue
+        manifest = Path(row["manifest_path"])
+        entry = Path(row["target"]["src_path"])
+        if not manifest.is_relative_to(source) or not entry.is_relative_to(source):
+            raise ValueError(f"Cargo selected a foreign local crate: {manifest}")
+        if require_compiler and row["fresh"]:
+            raise ValueError(f"Cargo did not compile local artifact {row['target']['name']} at {manifest}")
     output = Path(binary["executable"])
     if not output.is_file():
         raise ValueError(f"the selected Cargo executable does not exist: {output}")
