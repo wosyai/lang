@@ -3723,7 +3723,7 @@ fn try_observed_projected_storage_call(
     // Retain the original until success. A pending, refuted or private-only
     // route may have made tentative writes but publishes none of them.
     let mut current = Rc::new(storage.clone());
-    let result = super::checker_flow::drive_finite_history(target, &work, &observed, Some((&mut current, &mut record_return)), &prefix, Some(&read_field), Some(&read_array), Some(&math_call), Some(&scalar_getter), Some(&provider_call), Some(&provider_units), Some(&frontiers),
+    let result = super::checker_flow::drive_finite_history(target, &work, &observed, false, Some((&mut current, &mut record_return)), &prefix, Some(&read_field), Some(&read_array), Some(&math_call), Some(&scalar_getter), Some(&provider_call), Some(&provider_units), Some(&frontiers),
         body_of, |parent, _, site, _| admitted.get(&(parent, site)).copied()
             .map(super::checker_flow::FiniteHistoryCall::Direct), |_, _, _| None);
     if selected_requirement.get() { return Err(ProjectCheck::StartupAuthoredLimitReached); }
@@ -16132,6 +16132,10 @@ fn plan_closed_authored_roots(
             callable_roots.push((module, item));
             continue;
         }
+        if allow_startup_scalars && closed_independent_integer_graph(project, calls, (module, item), body, &mut history_work).is_some() {
+            callable_roots.push((module, item));
+            continue;
+        }
         if owns_independent_linked_read(project, body) {
             // Route planning certifies identity and shape only. Both output
             // policies still execute the same typed activation.
@@ -17476,6 +17480,34 @@ fn projected_scalar_history_children(
     }).collect()
 }
 
+/// Plan typed edges of an independent root. The root has no output
+/// consumer, but the bound child calls do and must produce real partitions.
+#[cfg(feature = "internal-checker")]
+fn closed_independent_integer_graph(
+    project: &ScalarProject, calls: &ProjectCallSiteResults, target: PreparedCallable,
+    body: &FunctionCallSites, work: &mut usize,
+) -> Option<()> {
+    let owner = &project.modules.get(target.0)?.source;
+    if body.call_occurrences.is_empty() || !closed_startup_integer_chain_frame(body, owner)
+        || body.structure.has_ordinary_contextual_places()
+        || body.structure.checker_has_bool_contextual_declaration
+    { return None; }
+    let bound = body.structure.checker_integer_call_locals.values()
+        .map(|local| local.call).collect::<HashSet<_>>();
+    if bound.len() != body.call_occurrences.len() { return None; }
+    super::checker_flow::charge_call_work(work, body.occurrences.len().saturating_add(bound.len()))?;
+    let mut completed = HashSet::new();
+    for site in &body.call_occurrences {
+        if !bound.contains(&site.ordinal) { return None; }
+        let signature = body.checked_call_signatures.get(&site.ordinal)?;
+        let child = symbolic_history_call_target(project, calls, target.0, target.1, body, site.ordinal, signature)?;
+        if child.0 != target.0 { return None; }
+        plan_finite_projected_history(project, calls, child, &mut completed, work, None)?;
+        if completed.contains(&target) { return None; }
+    }
+    Some(())
+}
+
 #[cfg(feature = "internal-checker")]
 fn completed_history_namespace(project: &ScalarProject, caller: usize, provider: usize, visits: &[InitializationVisit]) -> bool {
     let (Some(caller_module), Some(provider_module)) = (project.modules.get(caller), project.modules.get(provider))
@@ -17564,7 +17596,11 @@ struct ClosedAuthoredHistories<'run> {
 #[cfg(feature = "internal-checker")]
 impl ClosedAuthoredHistories<'_> {
     fn visit_unit(&self, root: PreparedCallable) -> Option<super::checker_flow::CallableHistoryCompletion> {
-        super::checker_flow::drive_finite_history(root, self.work, self.observed, None, &[], None, None, None, None, None, None, None, |target| self.calls.function_body(target.0, target.1, None),
+        self.visit(root, false)
+    }
+
+    fn visit(&self, root: PreparedCallable, discard_root_scalar: bool) -> Option<super::checker_flow::CallableHistoryCompletion> {
+        super::checker_flow::drive_finite_history(root, self.work, self.observed, discard_root_scalar, None, &[], None, None, None, None, None, None, None, |target| self.calls.function_body(target.0, target.1, None),
             |parent, body, site, signature| {
                 use super::checker_flow::FiniteHistoryCall;
                 if let Some(route) = self.callbacks.and_then(|graph| graph.callback_route(parent,site)) {
@@ -18240,6 +18276,13 @@ fn collect_unreached_authored_paths(
         } else if proof_free_ranks && closed_independent_integer_leaf(body) {
             super::checker_flow::search_independent_integer_leaf(body, &work,
                 |failure, steps| record((ordinal,item), failure, &[], steps))
+        } else if proof_free_ranks && {
+            let mut planning_work = work.get();
+            let planned = closed_independent_integer_graph(project, calls, (ordinal, item), body, &mut planning_work).is_some();
+            if planned { work.set(planning_work); }
+            planned
+        } {
+            graph.visit((ordinal, item), true)
         } else if proof_free_ranks && closed_independent_boolean_root(body) {
             // This declaration has no receiving call, but its return paths
             // and obligations must still be traced from unrestricted arguments.

@@ -99,7 +99,7 @@ impl<'a> Machine<'a> {
 enum Outcome<'a> { Park(ExactCallEffect<'a>), Return(CallableHistoryCall) }
 
 pub(in super::super) fn drive_finite_history<'p>(
-    root: Target, work: &Cell<usize>, observed: &Cell<bool>,
+    root: Target, work: &Cell<usize>, observed: &Cell<bool>, discard_root_scalar: bool,
     mut actual_storage: Option<(&mut Rc<ProjectedStorage>, &mut dyn FnMut(Vec<CallableHistoryStep>) -> Option<()>)>,
     observed_prefix: &[(&'p ReferenceBindingId, &'p ScalarType, super::super::checker_project::ObservedExactValue)],
     field_read: Option<&dyn Fn(&ProjectedStorage, &FloatFieldCell) -> Option<projected_f32::ExactF32>>,
@@ -124,7 +124,17 @@ pub(in super::super) fn drive_finite_history<'p>(
         row.storage = Some(Rc::clone(storage));
         Some(CallableHistoryEntry(row))
     } else { None };
-    let mut machine = Machine::enter(body, &histories, entry, actual_storage.is_none(), field_read, array_read, math_call, scalar_getter, provider_call)?;
+    let mut machine = if discard_root_scalar {
+        let [result] = body.boundary.results.as_slice() else { return None; };
+        if !is_integer_type(&result.ty) || entry.is_some() || actual_storage.is_some() { return None; }
+        histories.borrow().charge(body.occurrences.len().saturating_add(body.boundary.parameters.len()))?;
+        let mut cursor = ExactCallCursor::arbitrary_root(body, &result.ty)?;
+        cursor.roots.callable_history = Some(&histories);
+        if body.structure.checker_has_extended_scalar_local { cursor.allow_extended_scalar_locals(); }
+        Machine::Scalar { cursor, inputs: Vec::new() }
+    } else {
+        Machine::enter(body, &histories, entry, actual_storage.is_none(), field_read, array_read, math_call, scalar_getter, provider_call)?
+    };
     if !observed_prefix.is_empty() {
         if actual_storage.is_none() { return None; }
         let Machine::Unit { roots, block } = &mut machine else { return None; };
@@ -333,7 +343,10 @@ pub(in super::super) fn drive_finite_history<'p>(
                 let arithmetic = inputs.len() == 1 && body.checker_pure_calling_frame()
                     && body.call_occurrences.is_empty() && body.structure.module_storage_uses.is_empty();
                 let boolean = cursor.tail == Some(&ScalarType::Bool);
-                let progress = if boolean {
+                let independent = cursor.discards_symbolic_integer_return();
+                let progress = if independent {
+                    cursor.advance::<true>(body, Some(&mut apply), false, true, false, true, &mut sink)
+                } else if boolean {
                     cursor.advance::<true>(body, None, false, false, false, true, &mut sink)
                 } else {
                     cursor.advance::<false>(body, Some(&mut apply), false, arithmetic, arithmetic, false, &mut sink)
@@ -342,7 +355,14 @@ pub(in super::super) fn drive_finite_history<'p>(
                 if histories.borrow().stopped { return Some(CallableHistoryCompletion::LimitReached); }
                 match progress? {
                     ExactCallProgress::Pending(effect) => Outcome::Park(effect),
-                    ExactCallProgress::Done { active, result } if boolean || !active => {
+                    ExactCallProgress::Done { active, result: ActualCallResult::Unit | ActualCallResult::EmptyUnit }
+                        if independent && target == root => {
+                        if !ready.is_empty() || cursor.roots.ready_history_call.is_some()
+                            || !cursor.roots.ready_unit_arguments.is_empty()
+                            || cursor.roots.ready_callback_argument_offset != 0 { return None; }
+                        return Some(CallableHistoryCompletion::Exhausted(observed.get() || active));
+                    }
+                    ExactCallProgress::Done { active, result } if !independent && (boolean || !active) => {
                         observed.set(observed.get() || active);
                         let Machine::Scalar { cursor, inputs } = stack.pop()?.machine else { return None; };
                         if !ready.is_empty() { return None; }
