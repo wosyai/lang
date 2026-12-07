@@ -188,99 +188,76 @@ fn compute_copy_policies(
     for (index, enumeration) in enums.iter().enumerate() {
         enum_indices.entry(&enumeration.id).or_insert(index);
     }
-    let mut struct_policies = structs
-        .iter()
-        .map(|item| item.copy_policy)
-        .collect::<Vec<_>>();
-    let mut enum_policies = enums
-        .iter()
-        .map(|item| {
-            if item.copy_modifier_span.is_some() {
-                CopyPolicy::Copy
-            } else {
-                item.copy_policy
-            }
-        })
-        .collect::<Vec<_>>();
-    if structs.iter().any(|structure| {
-        structure.copy_modifier_span.is_some() && structure.copy_policy != CopyPolicy::Copy
-    }) {
-        let mut dependents = vec![Vec::new(); structs.len()];
-        let mut pending_counts = vec![0; structs.len()];
-        let mut unknown_fields = vec![false; structs.len()];
-        let mut ready = Vec::new();
-        let mut dependencies = Vec::new();
-        let generic_parameters = BTreeSet::new();
-        for (index, structure) in structs.iter().enumerate() {
-            if structure.copy_modifier_span.is_none() || struct_policies[index] == CopyPolicy::Copy
-            {
-                continue;
-            }
-            dependencies.clear();
-            let mut blocked = struct_policies[index] != CopyPolicy::Move;
-            for field in &structure.fields {
-                let mut dependency = None;
-                let policy = copy_policy_with(
-                    &field.ty,
-                    &generic_parameters,
-                    &mut |id| {
-                        let ordinal = *struct_indices.get(&id)?;
-                        let policy = struct_policies[ordinal];
-                        if policy == CopyPolicy::Move
-                            && structs[ordinal].copy_modifier_span.is_some()
-                        {
-                            dependency = Some(ordinal);
-                        }
-                        Some(policy)
-                    },
-                    &mut |id| enum_indices.get(&id).map(|&index| enum_policies[index]),
-                );
-                if let Some(dependency) = dependency {
-                    dependencies.push(dependency);
+    let split = structs.len();
+    let count = split + enums.len();
+    let mut policies: Vec<_> = structs.iter().map(|item| item.copy_policy)
+        .chain(enums.iter().map(|item| item.copy_policy)).collect();
+    let modifier = |index: usize| {
+        if index < split { structs[index].copy_modifier_span }
+        else { enums[index - split].copy_modifier_span }
+    };
+    let mut dependents = vec![Vec::new(); count];
+    let mut pending = vec![0; count];
+    let mut unknown = vec![false; count];
+    let mut ready = Vec::new();
+    let generic_parameters = BTreeSet::new();
+    for index in 0..count {
+        if modifier(index).is_none() || policies[index] != CopyPolicy::Move { continue; }
+        let (fields, variants): (&[ScalarStructField], &[ScalarEnumVariant]) = if index < split {
+            (&structs[index].fields, &[])
+        } else {
+            (&[], &enums[index - split].variants)
+        };
+        let types = fields.iter().map(|field| &field.ty)
+            .chain(variants.iter().flat_map(|variant| &variant.payload));
+        let mut requires = Vec::new();
+        let mut blocked = false;
+        for ty in types {
+            let mut leaf = ty;
+            while let ScalarType::Array { element, .. } = leaf { leaf = element; }
+            let dependency = match leaf {
+                ScalarType::Struct(id) => struct_indices.get(id).copied(),
+                ScalarType::Enum(id) => enum_indices.get(id).map(|ordinal| split + ordinal),
+                _ => None,
+            };
+            if let Some(dependency) = dependency {
+                if policies[dependency] == CopyPolicy::Copy { continue; }
+                if modifier(dependency).is_some() && policies[dependency] == CopyPolicy::Move {
+                    requires.push(dependency);
                 } else {
-                    blocked |= policy != Ok(CopyPolicy::Copy);
-                    unknown_fields[index] |= policy.is_err();
+                    blocked = true;
                 }
-            }
-            if blocked {
-                continue;
-            }
-            pending_counts[index] = dependencies.len();
-            for &dependency in &dependencies {
-                dependents[dependency].push(index);
-            }
-            if dependencies.is_empty() {
-                ready.push(index);
+            } else {
+                let policy = copy_policy_with(leaf, &generic_parameters, &mut |_| None, &mut |_| None);
+                unknown[index] |= policy.is_err();
+                blocked |= policy != Ok(CopyPolicy::Copy);
             }
         }
-        while let Some(index) = ready.pop() {
-            struct_policies[index] = CopyPolicy::Copy;
-            for &dependent in &dependents[index] {
-                pending_counts[dependent] -= 1;
-                if pending_counts[dependent] == 0 {
-                    ready.push(dependent);
-                }
-            }
-        }
-        for (index, structure) in structs.iter().enumerate() {
-            if let Some(span) = structure.copy_modifier_span {
-                if struct_policies[index] == CopyPolicy::Copy || unknown_fields[index] {
-                    continue;
-                }
-                diagnostics.push(super::Diagnostic {
-                    code: "B0003".to_owned(),
-                    severity: super::DiagnosticSeverity::Error,
-                    message: "copy declaration contains a move-only member".to_owned(),
-                    labels: vec![super::DiagnosticLabel {
-                        kind: super::DiagnosticLabelKind::Primary,
-                        span: SourceSpan::new(structure.id.source.clone(), span),
-                        message: "copy declaration contains a move-only member".to_owned(),
-                    }],
-                    notes: Vec::new(),
-                });
-            }
+        if blocked { continue; }
+        pending[index] = requires.len();
+        for dependency in requires { dependents[dependency].push(index); }
+        if pending[index] == 0 { ready.push(index); }
+    }
+    while let Some(index) = ready.pop() {
+        policies[index] = CopyPolicy::Copy;
+        for &dependent in &dependents[index] {
+            pending[dependent] -= 1;
+            if pending[dependent] == 0 { ready.push(dependent); }
         }
     }
+    for index in 0..count {
+        let Some(span) = modifier(index) else { continue; };
+        if policies[index] == CopyPolicy::Copy || unknown[index] { continue; }
+        let source = if index < split { &structs[index].id.source } else { &enums[index - split].id.source };
+        let message = "copy declaration contains a move-only member";
+        diagnostics.push(Diagnostic {
+            code: "B0003".into(), severity: DiagnosticSeverity::Error, message: message.into(),
+            labels: vec![DiagnosticLabel { kind: DiagnosticLabelKind::Primary,
+                span: SourceSpan::new(source.clone(), span), message: message.into() }], notes: Vec::new(),
+        });
+    }
+    let mut enum_policies = policies.split_off(split);
+    let mut struct_policies = policies;
     if project_copyback {
         for (index, structure) in structs.iter().enumerate() {
             struct_policies[index] = struct_policies[struct_indices[&&structure.id]];

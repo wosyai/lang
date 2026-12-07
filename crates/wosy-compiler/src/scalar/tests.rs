@@ -11156,3 +11156,21 @@ fn enum_constructor_retains_qualified_nominal_name_and_ordered_expressions() {
         [ScalarExpression::Integer { value: left, .. }, ScalarExpression::Integer { value: right, .. }]
             if left == &BigInt::from(3) && right == &BigInt::from(7)));
 }
+
+#[test]
+fn enum_copy_policy_validates_payloads_and_propagates_through_records() {
+    let parsed = parse_source(source(), "%%start
+enum copy Rejected { val(u8[]); }
+enum copy Allowed { val(u8); }
+struct copy Wrapper { Allowed tag; }
+%%end".into(), &[]);
+    let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+    let allowed_id = declarations.enums[1].id.clone();
+    declarations.structs[0].fields[0].ty = ScalarType::Enum(allowed_id);
+    let mut diagnostics = Vec::new();
+    resolve_copy_policies(&mut declarations.structs, &mut declarations.enums, &mut diagnostics);
+    assert_eq!(declarations.enums[0].copy_policy, CopyPolicy::Move);
+    assert_eq!(declarations.enums[1].copy_policy, CopyPolicy::Copy);
+    assert_eq!(declarations.structs[0].copy_policy, CopyPolicy::Copy);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+}
