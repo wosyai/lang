@@ -16445,7 +16445,7 @@ index 40c15b3..6086383 100644
          .expect("artifact manifest serialization");
          assert_eq!(
 diff --git a/crates/wosy-project/src/packages/anchored.rs b/crates/wosy-project/src/packages/anchored.rs
-index 1f77394..941b642 100644
+index 1f77394..c14bda5 100644
 --- a/crates/wosy-project/src/packages/anchored.rs
 +++ b/crates/wosy-project/src/packages/anchored.rs
 @@ -20,6 +20,11 @@ impl PartialEq for GitDirectory {
@@ -16471,7 +16471,20 @@ index 1f77394..941b642 100644
      pub(super) fn remove_empty_directory(&self, name: &Path) -> io::Result<()> {
          one_component(name)?;
          platform::remove_directory(&self.file, name)
-@@ -227,7 +236,6 @@ mod platform {
+@@ -160,6 +169,12 @@ impl GitDirectory {
+         platform::rename(&self.file, from, &into.file, name, false)
+     }
+
++    pub(super) fn replace(&self, from: &Path, into: &Self, name: &Path) -> io::Result<()> {
++        one_component(from)?;
++        one_component(name)?;
++        platform::replace(&self.file, from, &into.file, name)
++    }
++
+     pub(super) fn exchange(&self, from: &Path, into: &Self, name: &Path) -> io::Result<()> {
+         one_component(from)?;
+         one_component(name)?;
+@@ -227,7 +242,6 @@ mod platform {
          }
      }
 
@@ -16479,8 +16492,31 @@ index 1f77394..941b642 100644
      pub(super) fn open_absolute_directory(path: &Path) -> io::Result<File> {
          openat2(libc::AT_FDCWD, path, FILE_FLAGS | libc::O_DIRECTORY, NO_LINKS)
      }
+@@ -301,6 +315,14 @@ mod platform {
+         if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+     }
+
++    pub(super) fn replace(from: &File, path: &Path, into: &File, name: &Path) -> io::Result<()> {
++        let path = c_path(path)?;
++        let name = c_path(name)?;
++        // SAFETY: both directory descriptors and NUL-terminated names are valid.
++        let result = unsafe { libc::renameat(from.as_raw_fd(), path.as_ptr(), into.as_raw_fd(), name.as_ptr()) };
++        if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
++    }
++
+     pub(super) fn rename(from: &File, path: &Path, into: &File, name: &Path, exchange: bool) -> io::Result<()> {
+         let path = c_path(path)?;
+         let name = c_path(name)?;
+@@ -329,6 +351,7 @@ mod platform {
+     pub(super) fn remove_directory(_: &File, _: &Path) -> io::Result<()> { unsupported() }
+     pub(super) fn descriptor_path(_: &File) -> io::Result<PathBuf> { unsupported() }
+     pub(super) fn inherit_in(_: &File, _: &mut Command) -> io::Result<()> { unsupported() }
++    pub(super) fn replace(_: &File, _: &Path, _: &File, _: &Path) -> io::Result<()> { unsupported() }
+     pub(super) fn rename(_: &File, _: &Path, _: &File, _: &Path, _: bool) -> io::Result<()> { unsupported() }
+ }
+
 diff --git a/crates/wosy-project/src/packages/artifact_generation.rs b/crates/wosy-project/src/packages/artifact_generation.rs
-index 7f7dada..467ef00 100644
+index 7f7dada..754f15d 100644
 --- a/crates/wosy-project/src/packages/artifact_generation.rs
 +++ b/crates/wosy-project/src/packages/artifact_generation.rs
 @@ -44,6 +44,225 @@ pub struct StagedArtifactGeneration {
@@ -16679,7 +16715,7 @@ index 7f7dada..467ef00 100644
 +            return Err(io::Error::other("prepared roster directory was replaced"));
 +        }
 +        self.pointer.verify_at(&stage.parent, &self.pending)?;
-+        stage.parent.rename(&self.pending, &stage.parent, Path::new(ROSTER_POINTER))?;
++        stage.parent.replace(&self.pending, &stage.parent, Path::new(ROSTER_POINTER))?;
 +        // An error durably acknowledging the rename must not remove
 +        // a generation already visible to readers.
 +        stage.committed = true;
