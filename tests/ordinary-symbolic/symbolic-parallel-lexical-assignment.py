@@ -134,6 +134,10 @@ cases = (
     ("disjoint-values-share-one-structural-path", nonzero_paths, 194, b"BOTH", b"BOTH", {}, {}),
     ("simultaneous-booleans-keep-old-destination", boolean_values, 196, b"NEGATIVE", b"POSITIVE",
         {"branch.json": interval(-128,0)}, {"state.json": interval(1,127)}),
+    ("direct-symbolic-comparison", boolean_values.replace(
+        "if (input > 0) { false } else { true }", "input <= 0"),
+        196, b"NEGATIVE", b"POSITIVE",
+        {"branch.json": interval(-128,0)}, {"state.json": interval(1,127)}),
     ("symbolic-directives-in-value-arm", effectful_symbolic, 191, b"ARM", b"NEGATIVE",
         {"arm.json": interval(4,127)}, {"branch.json": interval(-128,0)}),
     ("symbolic-arm-lexicals-project-to-parent", arm_scoped_coordinates, 191, b"ARM", b"NEGATIVE",

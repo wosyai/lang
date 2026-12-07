@@ -14664,12 +14664,13 @@ fn ordinary_parallel_assignment<'a>(
     for &(_, ty, rhs) in &members {
         if lanes.is_empty() { break; }
         if !matches!(calls.conditionals.get(&rhs), Some(ConditionalRegion::Value { .. })) {
-            let value = lexical_parallel_operand(calls, roots, ty, rhs)?;
-            for (_, sources) in &mut lanes {
-                charge_call_work(roots.ordinary_local_work.get_or_insert(0), 1)?;
-                sources.push(value.clone());
+            if let Some(value) = lexical_parallel_operand(calls, roots, ty, rhs) {
+                for (_, sources) in &mut lanes {
+                    charge_call_work(roots.ordinary_local_work.get_or_insert(0), 1)?;
+                    sources.push(value.clone());
+                }
+                continue;
             }
-            continue;
         }
         let mut selected = Vec::new();
         for (path, sources) in lanes {
@@ -14732,11 +14733,12 @@ fn ordinary_parallel_assignment<'a>(
                     }
                     continue;
                 }
-                let value = lexical_parallel_operand(calls, roots, ty, expression)?;
-                charge_call_work(roots.ordinary_local_work.get_or_insert(0), sources.len().saturating_add(1))?;
-                let mut extended = sources.clone();
-                extended.push(value);
-                selected.push((lane, extended));
+                for (output, operand) in ordinary_parallel_leaf(calls, roots, ty, expression, lane)? {
+                    charge_call_work(roots.ordinary_local_work.get_or_insert(0), sources.len().saturating_add(1))?;
+                    let mut extended = sources.clone();
+                    extended.push(operand);
+                    selected.push((output, extended));
+                }
             }
         }
         lanes = selected;
@@ -14753,6 +14755,38 @@ fn ordinary_parallel_assignment<'a>(
         joined.0.append(&mut updated.0);
     }
     Some(joined)
+}
+
+#[cfg(feature = "internal-checker")]
+fn ordinary_parallel_leaf(
+    calls: &FunctionCallSites, roots: &mut IntegerRoots<'_>, ty: &ScalarType,
+    expression: OccurrenceOrdinal, lane: IntegerInputs,
+) -> Option<Vec<(IntegerInputs, ParallelScalarSource)>> {
+    if let Some(source) = lexical_parallel_operand(calls, roots, ty, expression) {
+        return Some(vec![(lane, source)]);
+    }
+    let structure = &calls.structure;
+    if *ty != ScalarType::Bool || structure.checked_types.expressions.get(&expression) != Some(ty)
+        || structure.checker_contextual_occurrences.contains(&expression)
+    {
+        return None;
+    }
+    // Capture the Boolean produced by this RHS without changing any
+    // destinations. Preserve real short-circuit decisions, but do not
+    // introduce a branch event solely to encode a Boolean value.
+    let [no, yes] = if let Some(partitions) = lane.callable_compound_branch(calls, expression, roots, [true, true])? {
+        partitions
+    } else if let Some(partitions) = lane.ordinary_predicate_at(structure, expression, roots, [true, true])? {
+        partitions
+    } else {
+        let predicate = structure.checker_simple_bool_values.get(&expression)?;
+        let (yes, no, _) = lane.split(roots, predicate)?;
+        [no, yes]
+    };
+    Some([(no, 0u8), (yes, 1u8)].into_iter().filter_map(|(path, value)| {
+        (!path.is_unreachable()).then(|| (path,
+            ParallelScalarSource::Literal(Rc::new(IntegerSet::singleton(&BigInt::from(value))))))
+    }).collect())
 }
 
 #[cfg(feature = "internal-checker")]
