@@ -10000,6 +10000,7 @@ i32() observed = fn {
 };
 if (observed() != 258) { core.system_panic(); };
 %%end"#;
+    let mut rejected_cases = Vec::new();
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let parsed = parse_source(source.clone(), text.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -10050,9 +10051,13 @@ if (observed() != 258) { core.system_panic(); };
             let parsed = parse_source(source.clone(), rejected, &[]);
             assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
             let rejected = crate::derive_scalar_program_with_layout(&parsed.result, layout);
-            assert!(rejected.diagnostics.iter().any(|item| item.message == diagnostic), "{:?}", rejected.diagnostics);
+            if !rejected.diagnostics.iter().any(|item| item.message == diagnostic) {
+                rejected_cases.push((layout, replacement, diagnostic,
+                    rejected.diagnostics.iter().map(|item| item.message.to_string()).collect::<Vec<_>>()));
+            }
         }
     }
+    assert!(rejected_cases.is_empty(), "{rejected_cases:#?}");
 }
 
 #[test]
