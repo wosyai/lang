@@ -3040,6 +3040,5 @@ unit(u64, bool) prepare_value = fn(count, choose) {
 prepare_value(2, true);
 prepare_value(2, false);
 %%end"#;
-    check_case(program, Expected::Valid,
-        std::env::var("WOSY_EXCLUSIVE_FORMAL_PAIR_IR_DIR").ok().as_deref());
+    check_case(program, Expected::Valid, Some("WOSY_EXCLUSIVE_FORMAL_PAIR_IR_DIR"));
 }
