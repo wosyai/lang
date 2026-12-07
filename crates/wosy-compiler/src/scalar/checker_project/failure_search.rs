@@ -56,6 +56,41 @@ struct FailurePath {
 
 pub(super) enum Admission { Duplicate, Selected, SelectedAndStop }
 
+/// Selects a structural, already-authenticated diagnostic path. Route planners
+/// and proof continuation determine whether another observation is needed; the
+/// budget itself neither selects routes nor evaluates proof expressions.
+struct AuthoredPathBudget {
+    remaining: usize,
+    selected: HashSet<FailurePath>,
+    #[cfg(test)]
+    selected_in_order: Vec<Vec<PathStep>>,
+}
+
+impl AuthoredPathBudget {
+    fn new(remaining: usize) -> Self {
+        Self { remaining, selected: HashSet::new(),
+            #[cfg(test)]
+            selected_in_order: Vec::new(),
+        }
+    }
+
+    fn is_pristine(&self, cap: NonZeroUsize) -> bool {
+        self.remaining == cap.get() && self.selected.is_empty()
+    }
+
+    fn admit(&mut self, path: FailurePath) -> Option<Admission> {
+        if self.remaining == 0 { return None; }
+        #[cfg(test)]
+        let observed = path.steps.clone();
+        if !self.selected.insert(path) { return Some(Admission::Duplicate); }
+        #[cfg(test)]
+        self.selected_in_order.push(observed);
+        self.remaining -= 1;
+        Some(if self.remaining == 0 { Admission::SelectedAndStop } else { Admission::Selected })
+    }
+}
+
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum StartupProofRole { Bare, Ranked, Aggregate, Cited }
 
@@ -123,11 +158,8 @@ pub(super) struct MixedContextStartup {
 pub(in super::super) type SharedStartupTrace = std::rc::Rc<std::cell::RefCell<StartUpSearch>>;
 
 pub(in super::super) struct StartUpSearch {
-    remaining: usize,
+    budget: AuthoredPathBudget,
     prefix: Vec<PathStep>,
-    selected: HashSet<FailurePath>,
-    #[cfg(test)]
-    selected_in_order: Vec<Vec<PathStep>>,
     work: usize,
     #[cfg(test)]
     pub(super) plain_history_frames: usize,
@@ -161,9 +193,7 @@ impl StartUpSearch {
     }
 
     fn with_budget(root: &SourceIdentity, remaining: usize, finish_dormant_startup: bool) -> Self {
-        Self { remaining, prefix: vec![PathStep::Startup(root.clone())], selected: HashSet::new(),
-            #[cfg(test)]
-            selected_in_order: Vec::new(),
+        Self { budget: AuthoredPathBudget::new(remaining), prefix: vec![PathStep::Startup(root.clone())],
             work: 0, invalid: false,
             #[cfg(test)]
             plain_history_frames: 0, proof_free_scalar_initializers: false, has_bare_startup: false, multi_scalar_bare: HashSet::new(), forwarding_bare: HashSet::new(), named_cross_source: false, named_observations: Vec::new(), required_sites: HashMap::new(), retain_after_cutoff: false, finish_dormant_startup, metered_frames: false, cited_routes: HashMap::new(),
@@ -203,7 +233,7 @@ impl StartUpSearch {
 
     pub(super) fn admit(&mut self, directive: SourceSpan) -> Option<Admission> {
         super::super::checker_flow::charge_call_work(&mut self.work, self.prefix.len().saturating_add(1))?;
-        self.select(FailurePath { steps: self.prefix.clone(), directive })
+        self.budget.admit(FailurePath { steps: self.prefix.clone(), directive })
     }
 
     pub(super) fn admit_observed_startup_call(
@@ -215,7 +245,7 @@ impl StartUpSearch {
         let mut steps = self.prefix.clone();
         steps.push(PathStep::Call(call.clone()));
         steps.push(PathStep::ObservedPrefix(history));
-        self.select(FailurePath {steps, directive})
+        self.budget.admit(FailurePath {steps, directive})
     }
 
     pub(super) fn admit_concrete_initializer(&mut self, call:&SourceSpan, position:usize,
@@ -223,7 +253,7 @@ impl StartUpSearch {
         super::super::checker_flow::charge_call_work(&mut self.work,self.prefix.len().checked_add(1)?)?;
         let mut steps=self.prefix.clone();
         steps.push(PathStep::ConcreteInitializerRefutation {call:call.clone(),position});
-        self.select(FailurePath {steps,directive})
+        self.budget.admit(FailurePath {steps,directive})
     }
 
     pub(super) fn admit_callable(
@@ -258,7 +288,7 @@ impl StartUpSearch {
                 CallableHistoryStep::ObservedFloatTrace(_) => return None,
             });
         }
-        self.select(FailurePath { steps, directive })
+        self.budget.admit(FailurePath { steps, directive })
     }
 
     pub(super) fn admit_independent_ranked_callable(
@@ -275,7 +305,7 @@ impl StartUpSearch {
         let steps=vec![PathStep::CallableRoot(declaration),PathStep::IndependentlyRankedPrefix {
             prefix:Rc::clone(&plan.prefix),depth,
         }];
-        self.select(FailurePath {steps,directive})
+        self.budget.admit(FailurePath {steps,directive})
     }
 
     pub(super) fn admit_observed_callable(
@@ -288,7 +318,7 @@ impl StartUpSearch {
         if declaration.source != directive.source { return None; }
         super::super::checker_flow::charge_call_work(&mut self.work, history.physical_cost.checked_add(2)?)?;
         let steps = vec![PathStep::CallableRoot(declaration), PathStep::ObservedPrefix(history)];
-        self.select(FailurePath { steps, directive })
+        self.budget.admit(FailurePath { steps, directive })
     }
 
     pub(super) fn admit_checked_occurrence(
@@ -306,35 +336,23 @@ impl StartUpSearch {
             _ => return None,
         }
         super::super::checker_flow::charge_call_work(&mut self.work, steps.len().checked_add(1)?)?;
-        self.select(FailurePath { steps, directive })
-    }
-
-    fn select(&mut self, path: FailurePath) -> Option<Admission> {
-        if self.remaining == 0 { return None; }
-        #[cfg(test)]
-        let observed = path.steps.clone();
-        if !self.selected.insert(path) { return Some(Admission::Duplicate); }
-        #[cfg(test)]
-        self.selected_in_order.push(observed);
-        self.remaining -= 1;
-        Some(if self.remaining == 0 { Admission::SelectedAndStop } else { Admission::Selected })
+        self.budget.admit(FailurePath { steps, directive })
     }
 
     // The ordinary post-startup transport can represent this exact search
     // state. Refuse any history or proof mode not represented by the codec.
     pub(super) fn checkpoint_work(&self, root: &SourceIdentity, cap: NonZeroUsize) -> Option<usize> {
         let Self {
-            remaining, prefix, selected, work, invalid, proof_free_scalar_initializers,
+            budget, prefix, work, invalid, proof_free_scalar_initializers,
             has_bare_startup, multi_scalar_bare, forwarding_bare, named_cross_source, named_observations,
             required_sites, retain_after_cutoff, finish_dormant_startup, metered_frames,
             cited_routes, pointee_route, contextual_roster, mixed_context, ranked_target,
             ranked_observations, wide_rank_recipe, wide_rank_observations, pending_wide_forward,
-            #[cfg(test)] selected_in_order: _,
             #[cfg(test)] plain_history_frames: _,
             #[cfg(test)] ranked_entries: _,
         } = self;
-        (*remaining == cap.get() && matches!(prefix.as_slice(), [PathStep::Startup(source)] if source == root)
-            && selected.is_empty() && !invalid && *proof_free_scalar_initializers
+        (budget.is_pristine(cap) && matches!(prefix.as_slice(), [PathStep::Startup(source)] if source == root)
+            && !invalid && *proof_free_scalar_initializers
             && !has_bare_startup && multi_scalar_bare.is_empty() && forwarding_bare.is_empty() && !named_cross_source
             && named_observations.is_empty() && required_sites.is_empty()
             && !retain_after_cutoff && !finish_dormant_startup && !metered_frames
@@ -351,7 +369,7 @@ impl StartUpSearch {
         Some(search)
     }
 
-    pub(super) fn remaining(&self) -> usize { self.remaining }
+    pub(super) fn remaining(&self) -> usize { self.budget.remaining }
     pub(super) fn invalidate(&mut self) { self.invalid = true; }
     pub(super) fn enroll_proof_sites(&mut self, target: PreparedCallable, role: StartupProofRole, sites: &[OccurrenceOrdinal]) -> Option<()> {
         let Some(PathStep::Startup(root)) = self.prefix.first() else { return None; };
@@ -427,7 +445,7 @@ impl StartUpSearch {
     pub(in super::super) fn admits_typed_ordinary_startup(&self) -> bool { self.proof_free_scalar_initializers }
 
     pub(in super::super) fn proof_only_continuation(&self) -> bool {
-        !self.invalid && self.remaining == 0
+        !self.invalid && self.budget.remaining == 0
             && (self.finish_dormant_startup
                 || self.contextual_roster.as_ref().is_some_and(|roster| !roster.pending.is_empty())
                 || self.mixed_context.as_ref().is_some_and(|route| !route.finished)
@@ -436,7 +454,7 @@ impl StartUpSearch {
     }
 
     pub(in super::super) fn cannot_continue(&self) -> bool {
-        self.invalid || (self.remaining == 0 && !self.proof_only_continuation())
+        self.invalid || (self.budget.remaining == 0 && !self.proof_only_continuation())
     }
     pub(super) fn invalid(&self) -> bool { self.invalid }
 
@@ -445,12 +463,12 @@ impl StartUpSearch {
 
     #[cfg(test)]
     pub(super) fn selected_steps(&self) -> impl ExactSizeIterator<Item = &[PathStep]> {
-        self.selected_in_order.iter().map(Vec::as_slice)
+        self.budget.selected_in_order.iter().map(Vec::as_slice)
     }
 
     #[cfg(test)]
     pub(super) fn call_paths(&self) -> Vec<Vec<SourceSpan>> {
-        self.selected.iter().map(|path| path.steps.iter().filter_map(|step| match step {
+        self.budget.selected.iter().map(|path| path.steps.iter().filter_map(|step| match step {
             PathStep::Call(site) => Some(site.clone()),
             _ => None,
         }).collect()).collect()
@@ -462,7 +480,7 @@ impl StartUpSearch {
     #[cfg(test)]
     pub(super) fn selected_calls_at(&self, sites: &[&SourceSpan]) -> Vec<Vec<SourceSpan>> {
         use super::ordered_float_prefix::ObservedStep;
-        self.selected_in_order.iter().map(|path| {
+        self.budget.selected_in_order.iter().map(|path| {
             let mut calls = Vec::new();
             for step in path {
                 match step {
@@ -500,12 +518,12 @@ impl StartUpSearch {
 
     #[cfg(test)]
     pub(super) fn contains_match_arm(&self, site: &SourceSpan) -> bool {
-        self.selected.iter().any(|path| path.steps.contains(&PathStep::MatchArm(site.clone())))
+        self.budget.selected.iter().any(|path| path.steps.contains(&PathStep::MatchArm(site.clone())))
     }
 
     #[cfg(test)]
     pub(super) fn contains_return(&self, site: &SourceSpan) -> bool {
-        self.selected.iter().any(|path| path.steps.iter().any(|step| match step {
+        self.budget.selected.iter().any(|path| path.steps.iter().any(|step| match step {
             PathStep::Return(actual) => actual == site,
             PathStep::ObservedPrefix(trace) => trace.root.iter().chain(trace.segments.iter().flatten()).any(|event|
                 matches!(event, super::ordered_float_prefix::ObservedStep::Call { site: actual, .. } if actual == site)),
@@ -515,12 +533,41 @@ impl StartUpSearch {
 
     #[cfg(test)]
     pub(super) fn contains_branch(&self, condition: SourceSpan, accepted: bool) -> bool {
-        self.selected.iter().any(|path| path.steps.iter().any(|step| match step {
+        self.budget.selected.iter().any(|path| path.steps.iter().any(|step| match step {
             PathStep::Branch { condition: actual, accepted: decision } => actual == &condition && *decision == accepted,
             PathStep::ObservedPrefix(trace) => trace.root.iter().chain(trace.segments.iter().flatten()).any(|event|
                 matches!(event, super::ordered_float_prefix::ObservedStep::Branch { site: actual, accepted: decision }
                     if actual == &condition && *decision == accepted)),
             _ => false,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wosy_syntax::ByteSpan;
+
+    #[test]
+    fn authored_quota_counts_occurrences_not_repeated_observations() {
+        let owner = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "revision".into());
+        let at = |start| SourceSpan::new(owner.clone(), ByteSpan::new(start, start + 1));
+        let source_call = |site| FailurePath {
+            steps: vec![PathStep::Startup(owner.clone()), PathStep::Call(at(site))],
+            directive: at(10),
+        };
+        let cap = NonZeroUsize::new(2).unwrap();
+        let mut budget = AuthoredPathBudget::new(cap.get());
+        assert!(budget.is_pristine(cap));
+        assert!(matches!(budget.admit(source_call(1)), Some(Admission::Selected)));
+        assert!(!budget.is_pristine(cap));
+        assert!(matches!(budget.admit(source_call(1)), Some(Admission::Duplicate)));
+        assert_eq!(budget.remaining, 1);
+        assert!(matches!(budget.admit(source_call(2)), Some(Admission::SelectedAndStop)));
+        assert!(budget.admit(source_call(3)).is_none());
+        assert_eq!(budget.selected_in_order.len(), 2);
+        assert!(matches!(&budget.selected_in_order[0][1], PathStep::Call(site) if site == &at(1)));
+        assert!(matches!(&budget.selected_in_order[1][1], PathStep::Call(site) if site == &at(2)));
+        assert!(AuthoredPathBudget::new(0).admit(source_call(1)).is_none());
     }
 }
