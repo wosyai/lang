@@ -226,7 +226,7 @@ impl<'proof, 'run, 'case> Job<'proof, 'run, 'case> {
         let case = self.case;
         if !is_integer_type(&parameter.ty)
             || case.guard.always_rejects || !case.guard.domains.is_empty() || case.guard.arity != 1
-            || case.guard.boolean.iter().any(Option::is_some)
+            || !case.guard.boolean.is_empty()
             || case.relation != IntegerRelation::from_operator(&BinaryOperator::Equal)
             || !case.filter.iter().all(|guard| matches!(guard, CheckerPredicate::Integer(_) | CheckerPredicate::Boolean(true)))
             || !self.body.callable_escapes.is_empty() || !self.body.structure.module_storage_uses.is_empty()
