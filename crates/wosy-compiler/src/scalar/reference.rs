@@ -6307,6 +6307,7 @@ struct CallResolutionModule<'a> {
     items: &'a [ScalarItem],
     namespace_bindings: &'a [ScalarNamespaceBinding],
     structs: &'a [ScalarStruct],
+    inferred_storage: Option<&'a InferredModuleStorage>,
 }
 
 impl<'a> CallResolutionModule<'a> {
@@ -6316,6 +6317,7 @@ impl<'a> CallResolutionModule<'a> {
             items: &program.items,
             namespace_bindings: &[],
             structs: &program.structs,
+            inferred_storage: None,
         }
     }
 
@@ -6325,6 +6327,7 @@ impl<'a> CallResolutionModule<'a> {
             items: &module.items,
             namespace_bindings: &module.namespace_bindings,
             structs: &module.structs,
+            inferred_storage: Some(&module.inferred_storage),
         }
     }
 }
@@ -6342,6 +6345,7 @@ struct CallDeclarationHeaders<'a> {
     bindings: HashMap<&'a str, CallBindingHeader<'a>>,
     externs: HashMap<&'a str, HashMap<&'a str, &'a ScalarExternFunction>>,
     value_tokens: HashMap<&'a str, ByteSpan>,
+    inferred_tokens: HashSet<&'a str>,
 }
 
 struct CallBindingHeader<'a> {
@@ -6445,6 +6449,15 @@ impl<'a> CallDeclarationIndex<'a> {
                     ScalarItem::Executable(_) => {}
                 }
             }
+            for (name, (span, ty)) in module.inferred_storage.into_iter().flatten() {
+                headers.inferred_tokens.insert(name);
+                headers.value_tokens.insert(name, *span);
+                headers.bindings.insert(name, CallBindingHeader {
+                    span: *span,
+                    ty,
+                    module_member: !is_module_private_name(name),
+                });
+            }
             index.modules.entry(module.source).or_insert(headers);
             for structure in module.structs {
                 index.structs.entry(&structure.id).or_insert(structure);
@@ -6496,6 +6509,11 @@ impl<'a> CallDeclarationIndex<'a> {
         self.modules.get(source)?.value_tokens.get(name).copied()
     }
 
+    fn explicit_initializer_token(&self, source: &SourceIdentity, name: &str) -> Option<ByteSpan> {
+        let headers = self.modules.get(source)?;
+        (!headers.inferred_tokens.contains(name)).then(|| headers.value_tokens.get(name).copied()).flatten()
+    }
+
     fn has_value(&self, source: &SourceIdentity, name: &str) -> bool {
         self.modules.get(source).is_some_and(|headers| {
             headers.bindings.contains_key(name) || headers.functions.contains_key(name)
@@ -6545,6 +6563,7 @@ fn resolve_program_call_sites_impl(
 pub(super) struct ModuleCallSites {
     functions: BTreeMap<usize, FunctionCallSites>,
     pub(super) initialization: ModuleInitializationRegion,
+    module_inferred_names: BTreeSet<String>,
 }
 
 impl ModuleCallSites {
@@ -7112,7 +7131,7 @@ fn initializer_storage(
         })
     } else {
         declarations
-            .value_token(source, name)
+            .explicit_initializer_token(source, name)
             .map(InitializationStorage::Module)
     }
 }
@@ -8717,6 +8736,8 @@ fn resolve_module_call_sites(
     let calls = ModuleCallSites {
         functions,
         initialization,
+        module_inferred_names: declarations.modules.get(source).into_iter()
+            .flat_map(|headers| &headers.inferred_tokens).map(|name| name.to_string()).collect(),
     };
     if select_executable_calls {
         occurrence_obligations::validate_module(&calls)?;
@@ -9047,6 +9068,7 @@ fn derive_module_reference_origins(
             ScalarItem::Extern(extern_decl) => Some(extern_decl.binding.clone()),
             ScalarItem::Executable(_) => None,
         })
+        .chain(call_sites.module_inferred_names.iter().cloned())
         .collect::<HashSet<_>>();
     let mut errors = Vec::new();
     let mut updates = Vec::new();

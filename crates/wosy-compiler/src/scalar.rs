@@ -2231,6 +2231,10 @@ pub struct ScalarInitializationNode {
     pub span: ByteSpan,
 }
 
+// Produced by type checking direct initializer assignments only. The source
+// span is the declaration identity used by callable and storage analysis.
+pub(crate) type InferredModuleStorage = BTreeMap<String, (ByteSpan, ScalarType)>;
+
 #[cfg_attr(not(test), derive(Clone))]
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ScalarModule {
@@ -2245,6 +2249,8 @@ pub struct ScalarModule {
     pub layouts: ScalarTargetLayouts,
     #[serde(skip)]
     pub resolved_assignment_outputs: ScalarAssignmentTyping,
+    #[serde(skip)]
+    pub(crate) inferred_storage: InferredModuleStorage,
 }
 
 impl ScalarModule {
@@ -2284,6 +2290,7 @@ impl ScalarModule {
             target_layout: ScalarTargetLayout::WASM32,
             layouts: ScalarTargetLayouts::new(ScalarTargetLayout::WASM32),
             resolved_assignment_outputs: ScalarAssignmentTyping::default(),
+            inferred_storage: InferredModuleStorage::new(),
         }
     }
 
@@ -2677,6 +2684,84 @@ fn collect_scalar_diagnostics(
     (strings, invalid_projection)
 }
 
+fn infer_module_storage_headers(
+    project: &mut ScalarProject,
+    declarations: &ScalarDeclarationEnvironment,
+    overloads: &ScalarOverloadEnvironment,
+    owners: &[ScalarAssignmentOwners],
+) -> Vec<InferredModuleStorage> {
+    let mut result: Vec<_> = (0..project.modules.len()).map(|_| InferredModuleStorage::new()).collect();
+    if !project.modules.iter().any(|m| m.items.iter().any(|item|
+        matches!(item, ScalarItem::Executable(ScalarBlockItem::Assignment(_)))))
+    {
+        return result;
+    }
+    let ordinals: HashMap<_, _> = project.modules.iter()
+        .enumerate().map(|(ordinal, module)| (module.source.clone(), ordinal)).collect();
+    let ordered: Vec<_> = project.initialization_order.iter()
+        .filter_map(|source| ordinals.get(source).copied()).collect();
+    for ordinal in ordered {
+        if !project.modules[ordinal].items.iter().any(|item|
+            matches!(item, ScalarItem::Executable(ScalarBlockItem::Assignment(_))))
+        {
+            continue;
+        }
+        let mut scope = declaration_scope_for_inferred_storage(&project.modules[ordinal].items);
+        let (modules, mut items) = split_module_typing(&mut project.modules);
+        let module = &modules[ordinal];
+        let overload = overloads.typing(ordinal);
+        let names = module_nominal_types(module);
+        for item in items[ordinal].iter_mut() {
+            let ScalarItem::Executable(ScalarBlockItem::Assignment(assignment)) = item else { continue; };
+            let incoming: Vec<_> = assignment.targets.iter().filter_map(|target| {
+                match &target.place {
+                    ScalarPlace::Name { name, span } if target.receiver.is_none() && !scope.contains_key(name) =>
+                        Some((name.clone(), *span)),
+                    _ => None,
+                }
+            }).collect();
+            if incoming.is_empty() { continue; }
+            resolve_module_item_places(item, module, &modules, &names, &scope,
+                declarations, ordinal, &overload, &owners[ordinal]);
+            let ScalarItem::Executable(ScalarBlockItem::Assignment(assignment)) = item else { unreachable!() };
+            let visible: BTreeSet<_> = scope.keys().cloned().collect();
+            let folded: BTreeMap<_, _> = scope.keys()
+                .map(|name| (name.to_ascii_lowercase(), (name.clone(), ByteSpan::new(0, 0))))
+                .collect();
+            let mut inference = ScalarInferenceBuilder::new(&owners[ordinal]);
+            let _ = typecheck::assignment_type_in_module(assignment, &mut scope,
+                &visible, &folded, module, &modules, &mut Vec::new(), false,
+                &overload, &mut inference, false);
+            for (name, span) in incoming {
+                if let Some(ty) = scope.get(&name).filter(|ty| !matches!(ty, ScalarType::Error)) {
+                    result[ordinal].insert(name, (span, ty.clone()));
+                }
+            }
+        }
+        // Expose only already typed dependency modules to the next initializer.
+        project.modules[ordinal].inferred_storage = result[ordinal].clone();
+    }
+    result
+}
+
+fn declaration_scope_for_inferred_storage(items: &[ScalarItem]) -> BTreeMap<String, ScalarType> {
+    let mut scope = BTreeMap::new();
+    for item in items {
+        match item {
+            ScalarItem::Binding(binding) => {
+                for receiver in &binding.receivers {
+                    scope.insert(receiver.name.clone(), receiver.ty.clone());
+                }
+            }
+            ScalarItem::Function(function) => { scope.insert(function.name.clone(), function.signature.clone()); }
+            ScalarItem::Namespace(namespace) => { scope.insert(namespace.binding.clone(), ScalarType::Unit); }
+            ScalarItem::Extern(group) => { scope.insert(group.binding.clone(), ScalarType::Unit); }
+            ScalarItem::Executable(_) => {}
+        }
+    }
+    scope
+}
+
 #[cfg(test)]
 fn typecheck_scalar_project(project: ScalarProject) -> ScalarProjectValidation {
     typecheck_scalar_project_with_occurrences(project).0
@@ -2689,6 +2774,7 @@ fn typecheck_scalar_project_with_occurrences(
     let mut diagnostics = Vec::new();
     for module in &mut project.modules {
         module.resolved_assignment_outputs = ScalarAssignmentTyping::default();
+        module.inferred_storage.clear();
         module.layouts = ScalarTargetLayouts::new(module.target_layout);
     }
     let resolution_declarations = declarations::resolve_project_types(&mut project.modules);
@@ -2729,6 +2815,12 @@ fn typecheck_scalar_project_with_occurrences(
         .iter()
         .map(|module| ScalarAssignmentOwners::new(&module.items))
         .collect::<Vec<_>>();
+    // Infer module storage after the module's namespace dependencies have
+    // obtained stable types, without changing the project/module ordinals.
+    let root_typings = infer_module_storage_headers(&mut project, &resolution_declarations, &overloads, &owners);
+    for (module, storage) in project.modules.iter_mut().zip(root_typings) {
+        module.inferred_storage = storage;
+    }
     let (modules, mut module_items) = split_module_typing(&mut project.modules);
     let mut inferences = Vec::with_capacity(modules.len());
     for (ordinal, module) in modules.iter().enumerate() {
@@ -2870,6 +2962,11 @@ fn typecheck_scalar_project_with_occurrences(
         let mut startup_types = declarations.clone();
         let mut startup_names = declaration_names.clone();
         let mut startup_folded = folded_declarations.clone();
+        for (name, (span, ty)) in module.inferred_storage {
+            declaration_names.insert(name.clone());
+            folded_declarations.insert(name.to_ascii_lowercase(), (name.clone(), *span));
+            declarations.insert(name.clone(), ty.clone());
+        }
         let nominal_types = module_nominal_types(module);
         for item in items.iter_mut() {
             // An earlier initializer can infer a structure or enum. Resolve

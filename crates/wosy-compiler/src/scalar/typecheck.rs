@@ -24,6 +24,7 @@ impl ScalarProgramTyping<'_> {
 pub(super) struct ScalarModuleTyping<'a> {
     pub source: &'a SourceIdentity,
     pub members: &'a BTreeMap<String, ScalarType>,
+    pub inferred_storage: &'a InferredModuleStorage,
     pub namespace_bindings: &'a [ScalarNamespaceBinding],
     pub structs: &'a [ScalarStruct],
     pub enums: &'a [ScalarEnum],
@@ -40,6 +41,7 @@ pub(super) fn split_module_typing(
                 ScalarModuleTyping {
                     source: &module.source,
                     members: &module.members,
+                    inferred_storage: &module.inferred_storage,
                     namespace_bindings: &module.namespace_bindings,
                     structs: &module.structs,
                     enums: &module.enums,
@@ -49,6 +51,15 @@ pub(super) fn split_module_typing(
             )
         })
         .unzip()
+}
+
+impl<'a> ScalarModuleTyping<'a> {
+    fn member_type(&self, name: &str) -> Option<&'a ScalarType> {
+        self.members.get(name).or_else(|| {
+            (!is_module_private_name(name)).then(|| self.inferred_storage.get(name))
+                .flatten().map(|(_, ty)| ty)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -271,7 +282,7 @@ fn call_output_sequence_in_module(
                     .iter()
                     .find(|candidate| candidate.source == &namespace.target)?;
                 (
-                    Some(target.members.get(name)?),
+                    Some(target.member_type(name)?),
                     target,
                     overloads.imported(&target.source),
                 )
@@ -1703,7 +1714,7 @@ fn assignment_target_type_in_module(
                 ));
                 return Some(ScalarType::Error);
             };
-            let Some(expected) = target_module.members.get(&target.target).cloned() else {
+            let Some(expected) = target_module.member_type(&target.target).cloned() else {
                 diagnostics.push(unknown_member_diagnostic(
                     module,
                     target.target_span,
@@ -4022,7 +4033,7 @@ fn check_expression_type_in_module(
                 diagnostics.push(module_diagnostic(module, "B0001", "unknown name", *span));
                 return ScalarType::Error;
             };
-            let Some(member) = target.members.get(name) else {
+            let Some(member) = target.member_type(name) else {
                 diagnostics.push(unknown_member_diagnostic(
                     module,
                     *name_span,
@@ -4564,7 +4575,7 @@ fn check_expression_type_in_module(
                             ));
                             return ScalarType::Error;
                         };
-                        let Some(callable) = target.members.get(name) else {
+                        let Some(callable) = target.member_type(name) else {
                             diagnostics.push(unknown_member_diagnostic(
                                 module,
                                 *name_span,

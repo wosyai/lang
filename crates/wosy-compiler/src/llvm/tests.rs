@@ -11280,3 +11280,31 @@ u8(u8) change = fn(value) {
         }
     }
 }
+
+#[test]
+fn inferred_initializer_receivers_are_persistent_module_storage_for_callables() {
+    let text = "%%start
+struct Cell { u8 value; }
+Cell seed = { .value = 41; };
+current = seed;
+u8() inspect = fn { current.value };
+unit() increment = fn { current.value = current.value + 1; };
+if (inspect() != 41) { core.system_panic(); };
+increment();
+if (inspect() != 42 || current.value != 42) { core.system_panic(); };
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        let module = &prepared.project().modules[0];
+        for (name, rendered) in [
+            ("current".to_owned(), emit_scalar_build_single_module_llvm(&checked)),
+            (project_global_name(&module.source, "current"), emit_scalar_build_project_llvm(&checked)),
+        ] {
+            let llvm = rendered.expect("persistent initializer binding").to_text();
+            assert_eq!(llvm.matches(&format!("@{name} = internal global")).count(), 1, "{llvm}");
+            assert!(llvm.matches(&format!("@{name}")).count() >= 4, "{llvm}");
+        }
+    }
+}

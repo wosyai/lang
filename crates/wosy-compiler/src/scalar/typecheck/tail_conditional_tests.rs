@@ -40,6 +40,7 @@ fn assert_conditional_types(
     let module = ScalarModuleTyping {
         source: &source,
         members: &scope,
+        inferred_storage: &BTreeMap::new(),
         namespace_bindings: &[],
         structs: &[],
         enums: &[],

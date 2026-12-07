@@ -394,6 +394,7 @@ fn emit_scalar_llvm_with_metadata(
     emit_single_module_llvm(
         &program.source,
         &program.items,
+        &crate::scalar::InferredModuleStorage::new(),
         prepared.initialization_region(),
         &program.structs,
         &program.layouts,
@@ -577,6 +578,7 @@ fn emit_scalar_build_single_module_with_metadata(
     emit_single_module_llvm(
         &module.source,
         &module.items,
+        &module.inferred_storage,
         initialization_region,
         &module.structs,
         &module.layouts,
@@ -606,6 +608,7 @@ fn configure_pointer_layout(module: &Module<'_>, target: ScalarTargetLayout) -> 
 fn emit_single_module_llvm<'a>(
     source: &'a wosy_syntax::SourceIdentity,
     items: &'a [ScalarItem],
+    inferred_storage: &crate::scalar::InferredModuleStorage,
     initialization_region: &'a ModuleInitializationRegion,
     structs: &[ScalarStruct],
     layouts: &ScalarTargetLayouts,
@@ -639,6 +642,11 @@ fn emit_single_module_llvm<'a>(
     let structs = structs.iter().collect::<Vec<_>>();
     let inline_results = InlineResultShapes::new(&structs);
     let mut globals = BTreeMap::new();
+    for (name, (_, ty)) in inferred_storage {
+        if let Some(storage) = declare_inferred_global(&context, &module, name, ty, &layouts, target_layout)? {
+            globals.insert(name.clone(), storage);
+        }
+    }
     for item in items {
         if let ScalarItem::Binding(binding) = item {
             for (name, ty) in binding_receivers(binding).iter() {
@@ -1091,6 +1099,12 @@ fn emit_project_llvm<'a>(
     let mut declarations = Vec::new();
     let mut definitions = Vec::new();
     for &(module_ordinal, source_module) in &ordered_modules {
+        for (name, (_, ty)) in &source_module.inferred_storage {
+            let symbol = project_global_name(&source_module.source, name);
+            if let Some(storage) = declare_inferred_global(&context, &module, &symbol, ty, &layouts, target_layout)? {
+                globals.insert(symbol, storage);
+            }
+        }
         for (item_ordinal, item) in source_module.items.iter().enumerate() {
             if let ScalarItem::Binding(binding) = item {
                 if prepared_render {
@@ -4197,6 +4211,27 @@ fn stage_joined_assignment_owners<'ctx>(
     Ok(owners)
 }
 
+fn declare_inferred_global<'ctx>(
+    context: &'ctx Context,
+    module: &Module<'ctx>,
+    symbol: &str,
+    ty: &ScalarType,
+    layouts: &crate::scalar::layout::ScalarLayoutIndex<'_>,
+    target_layout: ScalarTargetLayout,
+) -> Result<Option<GlobalStorage<'ctx>>, String> {
+    if *ty == ScalarType::Unit {
+        return Ok(None);
+    }
+    let (llvm_ty, alignment) = storage_type_and_alignment(context, ty, layouts, target_layout)?;
+    let global = module.add_global(llvm_ty, None, symbol);
+    if let Some(alignment) = storage_alignment(alignment)? {
+        global.set_alignment(alignment);
+    }
+    global.set_linkage(Linkage::Internal);
+    global.set_initializer(&llvm_ty.const_zero());
+    Ok(Some((global, ty.clone())))
+}
+
 fn retain_assignment_destination<'ctx>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, '_>,
@@ -4209,6 +4244,17 @@ fn retain_assignment_destination<'ctx>(
     }
     match &target.place {
         crate::ScalarPlace::Name { name, .. } => {
+            if state.initializer_nodes
+                .and_then(|nodes| nodes.introduced_module_place(&target.place))
+                .is_some()
+            {
+                if let Some((global, _)) = state.globals.get(name) {
+                    return Ok(AssignmentDestination::NewStorage {
+                        name: name.clone(),
+                        slot: global.as_pointer_value(),
+                    });
+                }
+            }
             match state.storage.get(name).map(|(slot, _)| *slot).or_else(|| {
                 state
                     .globals
@@ -6080,6 +6126,19 @@ fn project_module_names<'ctx, 'module>(
             if let Some(global) = globals.get(&project_global_name(&module.source, name)) {
                 names.globals.0.insert(name, global);
             }
+        }
+    }
+    for (name, (_, ty)) in &module.inferred_storage {
+        if *ty == ScalarType::Unit {
+            names.unit_values.insert(name);
+        }
+        if !name.starts_with('_') {
+            names.members.insert(name, MemberName { ty, unsigned: matches!(
+                ty, ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 | ScalarType::U128
+            )});
+        }
+        if let Some(global) = globals.get(&project_global_name(&module.source, name)) {
+            names.globals.0.insert(name, global);
         }
     }
     names

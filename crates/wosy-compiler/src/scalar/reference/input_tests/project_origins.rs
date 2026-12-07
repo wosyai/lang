@@ -487,6 +487,7 @@ fn actual_empty_module_keeps_its_successful_ordinal_slot() {
     assert_eq!(
         calls.modules,
         vec![Ok(ModuleCallSites {
+            module_inferred_names: BTreeSet::new(),
             functions: BTreeMap::new(),
             initialization: ModuleInitializationRegion {
                 source: modules[0].source.clone(),
