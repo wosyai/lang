@@ -1302,7 +1302,7 @@ fn check_package_symbolic_roots<const COLLECT: bool, const ENTRY_EVIDENCE: bool,
         if let Some(selected) = module_roots(ordinal, module)? {
             if !completed {
                 #[cfg(feature = "internal-checker")]
-                if COLLECT && !Proof::ENABLED && visits[ordinal] == InitializationVisit::Started {
+                if COLLECT && !Proof::ENABLED {
                     let pending = selected.into_iter()
                         .filter(|&item| !reached.contains(&(ordinal, item)))
                         .collect::<HashSet<_>>();
@@ -18693,11 +18693,11 @@ fn collect_unreached_authored_paths(
         let expected = if ordinal < count { InitializationVisit::Completed } else { InitializationVisit::Unseen };
         let body = calls.function_body(ordinal, item, None).ok_or(ProjectCheck::Unsupported)?;
         let actual_visit = initialization.visits.get(ordinal);
-        // An empty initialized lane leaves its open namespace frames
-        // Started. Stateless declarations still enter independently
-        // under package scopes, but a Started frame cannot supply values.
+        // An empty startup lane leaves open namespaces Started and can
+        // leave later imports Unseen. Stateless declarations still have
+        // package roots, but neither kind of namespace supplies values.
         let pruned_independent = expected == InitializationVisit::Completed
-            && actual_visit == Some(&InitializationVisit::Started)
+            && matches!(actual_visit, Some(InitializationVisit::Started | InitializationVisit::Unseen))
             && proof_free_ranks
             && pruned_startup_independent_frame(project, calls, (ordinal, item), body);
         if actual_visit != Some(&expected) && !pruned_independent {

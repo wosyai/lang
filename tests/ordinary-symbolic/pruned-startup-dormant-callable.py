@@ -156,3 +156,42 @@ with tempfile.TemporaryDirectory(prefix="dev3-pruned-startup-dormant-") as path:
                         generated.unlink()
                     count += 1
 print(f"{count} exact pruned startup / dormant callable checks passed")
+
+# The imported namespace has both startup work and a stateless declaration.
+# Reaching the declaration independently must not evaluate startup work.
+with tempfile.TemporaryDirectory(prefix="dev3-pruned-module-") as path:
+    root = Path(path)
+    src = root / "src"
+    src.mkdir()
+    import_decl = 'n = namespace app "aux.w";'
+    stop = f'core.narrow(false, {report(194, "FIRST-PRUNE")});'
+    (src / "aux.w").write_text(
+        f"%%start\ncore.require(false, {report(196, 'IMPORT-ACTION')});\n{unit_dormant}\n%%end")
+    count = 0
+    for target in ("native", "wasm-wasip1"):
+        (root / "wosy.toml").write_text(manifest.format(output=target))
+        for frame, startup in (
+            (import_decl, [(196, b"IMPORT-ACTION", {})]),
+            (f"{import_decl}\n{stop}", [(196, b"IMPORT-ACTION", {}), (194, b"FIRST-PRUNE", {})]),
+            (f"{stop}\n{import_decl}", [(194, b"FIRST-PRUNE", {})]),
+        ):
+            (src / "main.w").write_text(f"%%start\n{frame}\n%%end")
+            for scope in ((), ("--main-flow-only",), ("--declared-package",), ("--dependencies",)):
+                for quota, limit in (((), 1), (("--max-errors", "2"), 2), (("--all-errors",), None)):
+                    paths = startup if scope == ("--main-flow-only",) else (
+                        startup + [(195, b"DORMANT", {"leaf.json": leaf})]
+                    )
+                    paths = paths[:limit]
+                    expected_files = {name: data for _, _, files in paths for name, data in files.items()}
+                    result = subprocess.run([cli, "check", *scope, *quota], cwd=root,
+                                            capture_output=True, timeout=20)
+                    output = root / ".wosy/outputs/check"
+                    observed = {p.name: p.read_bytes() for p in output.glob("*.json")}
+                    expected = (paths[0][0], b"", b"".join(label for _, label, _ in paths), expected_files)
+                    assert (result.returncode, result.stdout, result.stderr, observed) == expected, (
+                        target, frame, scope, quota, result, observed, expected
+                    )
+                    for generated in output.glob("*.json"):
+                        generated.unlink()
+                    count += 1
+print(f"{count} exact pruned import / dormant module checks passed")
