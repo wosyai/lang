@@ -6,7 +6,7 @@ use wosy_syntax::{ByteSpan, SourceIdentity, SourceSpan};
 pub(super) struct InitializerSymbols {
     functions: HashMap<SourceIdentity, HashMap<ByteSpan, (String, String)>>,
     externs: HashMap<SourceSpan, String>,
-    callable_bindings: std::collections::HashSet<SourceSpan>,
+    callable_bindings: HashMap<SourceSpan, String>,
 }
 
 impl InitializerSymbols {
@@ -38,14 +38,18 @@ impl InitializerSymbols {
     ) {
         if matches!(binding.declared_type, ScalarType::Callable { .. }) {
             self.callable_bindings
-                .insert(SourceSpan::new(source.clone(), binding.name_span));
+                .insert(SourceSpan::new(source.clone(), binding.name_span), binding.name.clone());
         }
         for receiver in binding.receivers.iter().skip(1) {
             if matches!(receiver.ty, ScalarType::Callable { .. }) {
                 self.callable_bindings
-                    .insert(SourceSpan::new(source.clone(), receiver.name_span));
+                    .insert(SourceSpan::new(source.clone(), receiver.name_span), receiver.name.clone());
             }
         }
+    }
+
+    fn callable_binding_name(&self, declaration: &SourceSpan) -> Option<&str> {
+        self.callable_bindings.get(declaration).map(String::as_str)
     }
 
     fn function_entry(&self, declaration: &SourceSpan) -> Result<&(String, String), String> {
@@ -197,6 +201,33 @@ impl PreparedCall<'_> {
 }
 
 impl<'ctx, 'module> EmitState<'ctx, 'module> {
+    /// Return the exact named implementation only for an authenticated module
+    /// declaration, not a mutable alias or a lexical binding of identical text.
+    pub(super) fn prepared_named_callable_source(
+        &self,
+        expression: &ScalarExpression,
+    ) -> Option<&'module str> {
+        use crate::scalar::control::PlainNameIdentity;
+        if !self.prepared_render {
+            return None;
+        }
+        let identity = if let Some(nodes) = self.body_call_nodes {
+            match nodes.plain_name(expression)? {
+                PlainNameIdentity::ModuleValue(declaration) => Cow::Borrowed(declaration),
+                PlainNameIdentity::Lexical(_) | PlainNameIdentity::Null => return None,
+            }
+        } else if let Some(nodes) = self.initializer_nodes {
+            Cow::Owned(nodes.named_module_value(expression)?)
+        } else {
+            return None;
+        };
+        let symbols: &'module InitializerSymbols = self.initializer_symbols?;
+        if symbols.callable_binding_name(identity.as_ref()).is_some() {
+            return None;
+        }
+        symbols.function_entry(identity.as_ref()).ok().map(|(_, symbol)| symbol.as_str())
+    }
+
     pub(super) fn has_prepared_calls(&self) -> bool {
         self.prepared_render && (self.initializer_nodes.is_some() || self.body_call_nodes.is_some())
     }
@@ -218,7 +249,7 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
                     concrete,
                 } => {
                     let declaration = SourceSpan::new(source.clone(), *declaration_span);
-                    if self.symbols().callable_bindings.contains(&declaration) {
+                    if self.symbols().callable_bindings.contains_key(&declaration) {
                         PreparedCall::Indirect(IndirectCall::Body {
                             target,
                             signature: nodes.indirect_signature(expression),
