@@ -10614,3 +10614,31 @@ u8() inspect = fn {
         }
     }
 }
+
+#[test]
+fn previous_checked_fields_use_their_proved_borrowed_origins() {
+    let text = "%%start
+struct Lanes { *u8 left; *u8 right; }
+u8() inspect = fn {
+    u8 first_value = 3;
+    u8 second_value = 8;
+    u8 next_left = 4;
+    u8 next_right = 7;
+    Lanes slots = { .left = &first_value; .right = &second_value; };
+    *u8 first, *u8 second = (slots.left, slots.right = &next_left, &next_right);
+    *u8 now_left = slots.left;
+    *u8 now_right = slots.right;
+    *first + 2 * *second + 4 * *now_left + *now_right
+};
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{layout:?}: {:?}", build.diagnostics());
+        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = emitted.expect("read borrowed checked references from the saved field locations").to_text();
+            assert!(llvm.contains("assignment_previous"));
+            assert!(llvm.contains("insertvalue { ptr, ptr }"));
+        }
+    }
+}

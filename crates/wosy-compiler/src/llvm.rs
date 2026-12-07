@@ -208,6 +208,7 @@ struct EmitState<'ctx, 'module> {
     runtime_array_owners: BTreeMap<String, bool>,
     assignment_array_receipts: HashMap<(u32, u32, usize), bool>,
     assignment_checked_receipts: HashMap<(u32, u32, usize), Option<inkwell::values::IntValue<'ctx>>>,
+    projected_previous_borrowed: BTreeSet<(u32, u32)>,
     runtime_array_allocations: BTreeMap<String, bool>,
     runtime_array_live: BTreeMap<String, PointerValue<'ctx>>,
     mutable_runtime_allocations: BTreeSet<(u32, u32)>,
@@ -2487,6 +2488,7 @@ fn emit_function<'ctx, 'module>(
         runtime_array_owners: BTreeMap::new(),
         assignment_array_receipts: HashMap::new(),
         assignment_checked_receipts: HashMap::new(),
+        projected_previous_borrowed: projected_previous_borrowed(reference_cfg),
         runtime_array_allocations: BTreeMap::new(),
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations: mutable_runtime_allocations(reference_cfg),
@@ -2663,6 +2665,7 @@ fn emit_main<'ctx, 'module>(
         runtime_array_owners: BTreeMap::new(),
         assignment_array_receipts: HashMap::new(),
         assignment_checked_receipts: HashMap::new(),
+        projected_previous_borrowed: BTreeSet::new(),
         runtime_array_allocations: BTreeMap::new(),
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations: BTreeSet::new(),
@@ -2811,6 +2814,7 @@ fn emit_project_function<'ctx, 'module>(
         runtime_array_owners: BTreeMap::new(),
         assignment_array_receipts: HashMap::new(),
         assignment_checked_receipts: HashMap::new(),
+        projected_previous_borrowed: projected_previous_borrowed(reference_cfg),
         runtime_array_allocations: BTreeMap::new(),
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations: mutable_runtime_allocations(reference_cfg),
@@ -3013,6 +3017,7 @@ fn emit_project_main<'ctx, 'module>(
         runtime_array_owners: BTreeMap::new(),
         assignment_array_receipts: HashMap::new(),
         assignment_checked_receipts: HashMap::new(),
+        projected_previous_borrowed: BTreeSet::new(),
         runtime_array_allocations: BTreeMap::new(),
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations: BTreeSet::new(),
@@ -4187,6 +4192,23 @@ fn install_assignment_destination<'ctx>(
     }
 }
 
+fn projected_previous_borrowed(reference_cfg: &ScalarReferenceCfg) -> BTreeSet<(u32, u32)> {
+    reference_cfg.points.iter().filter_map(|point| {
+        if !matches!(point.kind, CfgPointKind::ReadPlace { reads_origin: true, .. }) {
+            return None;
+        }
+        let origins = point.possible_origins.as_ref().filter(|origins| !origins.is_empty())?;
+        let borrowed = origins.iter().all(|origin| match &reference_cfg.facts[origin.0] {
+            ReferenceOrigin::BorrowedFrom { .. } | ReferenceOrigin::ModuleStorage { .. }
+            | ReferenceOrigin::Null { .. } => true,
+            ReferenceOrigin::Fresh { loan, .. } =>
+                !matches!(loan.origin_place.binding.kind, ReferenceBindingKind::CallOutput { .. }),
+            ReferenceOrigin::Invalid { .. } => false,
+        });
+        borrowed.then_some((point.source_span.range.start, point.source_span.range.end))
+    }).collect()
+}
+
 fn capture_previous_assignment_outputs<'ctx>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, '_>,
@@ -4213,17 +4235,21 @@ fn capture_previous_assignment_outputs<'ctx>(
             if matches!(staged.ty, ScalarType::CheckedReference { .. })
                 && matches!(destination, AssignmentDestination::Existing(_))
             {
-                let crate::ScalarPlace::Name { name, .. } = &target.place else {
-                    return Err("checked previous result needs a resolved owning storage route".into());
-                };
-                let owner = if let Some((slot, _)) = state.joined_return_bindings.get(name) {
-                    Some(state.builder.build_load(context.bool_type(), *slot, "assignment_previous_checked_owner")
-                        .map_err(builder_error)?.into_int_value())
-                } else if state.automatic_return_result_owners.remove(name).is_some() {
-                    Some(state.checked_owner_flags.remove(name)
-                        .unwrap_or_else(|| context.bool_type().const_int(1, false)))
-                } else {
-                    None
+                let owner = match &target.place {
+                    crate::ScalarPlace::Name { name, .. } => {
+                        if let Some((slot, _)) = state.joined_return_bindings.get(name) {
+                            Some(state.builder.build_load(context.bool_type(), *slot, "assignment_previous_checked_owner")
+                                .map_err(builder_error)?.into_int_value())
+                        } else if state.automatic_return_result_owners.remove(name).is_some() {
+                            Some(state.checked_owner_flags.remove(name)
+                                .unwrap_or_else(|| context.bool_type().const_int(1, false)))
+                        } else {
+                            None
+                        }
+                    }
+                    _ if state.projected_previous_borrowed.contains(&(target.target_span.start, target.target_span.end))
+                        && staged.checked_replacement_owner.is_none() => None,
+                    _ => return Err("previous checked field has no validated ownership receipt".into()),
                 };
                 state.assignment_checked_receipts.insert((assignment.span.start, assignment.span.end, saved.len()), owner);
             }
