@@ -12,7 +12,8 @@ import time
 
 COMPILER = Path(sys.argv[1]).resolve()
 WASM_START = Path(__file__).parent / "fixtures/build/shared_stdlib_local_dependency/project/scripts/start.ll"
-DEFAULT_ENV = {k: v for k, v in os.environ.items() if k != "WOSY_INCREMENTAL"}
+DEFAULT_ENV = {k: v for k, v in os.environ.items()
+    if k not in {"WOSY_INCREMENTAL", "WOSY_TEST_BUILDER_INPUT"}}
 OPT_IN_ENV = {**DEFAULT_ENV, "WOSY_INCREMENTAL": "1"}
 BUILD_SLOT = os.environ.get("WOSY_BUILD_SLOT")
 CAPACITY_REJECTION = re.compile(r"Shared build needs [0-9]+ MiB free; found [0-9]+ MiB\.\n")
@@ -120,14 +121,15 @@ def read_ledger(root, name):
     path = root / name
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
-def invoke(root, command, profile="dev", opt_in=True, status=0):
+def invoke(root, command, profile="dev", opt_in=True, status=0, environment=None):
     started = time.perf_counter_ns()
     argv = [COMPILER, command, "app", "--profile", profile]
     reserved_build = command == "build" and BUILD_SLOT is not None
     if reserved_build:
         argv.insert(0, BUILD_SLOT)
+    effective_env = {**(OPT_IN_ENV if opt_in else DEFAULT_ENV), **(environment or {})}
     for attempt in range(8):
-        proc = subprocess.run(argv, cwd=root, env=OPT_IN_ENV if opt_in else DEFAULT_ENV,
+        proc = subprocess.run(argv, cwd=root, env=effective_env,
             capture_output=True, text=True, timeout=240 if reserved_build else 45)
         if not (reserved_build and proc.returncode == 73 and not proc.stdout
                 and CAPACITY_REJECTION.fullmatch(proc.stderr) and attempt < 7):
@@ -145,9 +147,9 @@ def artifact(root, profile="dev"):
     digest = hashlib.sha256(binary.with_name("partition.ll").read_bytes()).hexdigest()
     return current, digest
 
-def build(root, expected_reuse, profile="dev"):
+def build(root, expected_reuse, profile="dev", environment=None):
     calls = len(read_ledger(root, "build-ledger"))
-    message, elapsed = invoke(root, "build", profile)
+    message, elapsed = invoke(root, "build", profile, environment=environment)
     assert ("reused compiler LLVM" in message) == expected_reuse, message
     assert ("owned compiler process" in message) != expected_reuse, message
     current, digest = artifact(root, profile)
@@ -221,6 +223,16 @@ def verify(root, layout, output):
     assert transitive_digest == same_digest and actual[1] == "-O2"
     assert transitive["identity"] == same_label["identity"]
     require_runner(root, "runner-v2", "beta")
+    # A variable can also select a different file with the same argument
+    # vector, manifest, recipe and authored source. Compare actual execution.
+    alternate = root / "alternate-tool-input.txt"
+    alternate.write_text("-O3\n")
+    redirected, redirected_digest, redirected_ms, actual = build(root, True,
+        environment={"WOSY_TEST_BUILDER_INPUT": alternate.name})
+    assert redirected_digest == digest and actual[1] == "-O3"
+    assert redirected["identity"] == transitive["identity"]
+    assert redirected["executable"] != transitive["executable"]
+    require_runner(root, "runner-v2", "beta")
     (root / "tool-input.txt").write_text("")
 
     _, profile_digest, _, _ = build(root, False, "verify")
@@ -245,11 +257,11 @@ def verify(root, layout, output):
     _, grammar_digest, _, _ = build(root, False)
     assert grammar_digest == digest
     require_runner(root, "runner-v2", "beta")
-    assert len(read_ledger(root, "build-ledger")) == 13
-    print(json.dumps({"layout": layout, "status": "passed", "actual_builders": 13,
+    assert len(read_ledger(root, "build-ledger")) == 14
+    print(json.dumps({"layout": layout, "status": "passed", "actual_builders": 14,
         "default_source_state_untouched": True, "elapsed_ms": {"cold": cold_ms, "warm": warm_ms,
         "runner_config_edit": runner_ms, "toolchain_label_edit": toolchain_ms,
-        "builder_args_edit": builder_ms, "builder_same_path_edit": same_label_ms, "transitive_tool_input_edit": transitive_ms, "real_run": run_ms}}))
+        "builder_args_edit": builder_ms, "builder_same_path_edit": same_label_ms, "transitive_tool_input_edit": transitive_ms, "builder_environment_edit": redirected_ms, "real_run": run_ms}}))
 
 def setup_exports(root):
     setup(root, "wasm-export", "wasm-wasip1")
