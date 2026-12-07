@@ -620,6 +620,10 @@ fn direct_exclusive_release_pair(
     if proved_releases != release_sites.len() || actuals.len() != 2 { return None; }
 
     let PlainNameFacts::Prepared(names) = &body.plain_names else { return None; };
+    let parents = shared_peer_parents(body);
+    let choices: HashMap<_, _> = release_sites.keys().copied().map(|site|
+        (site, peer_control_choices(body.structure.root, site, &parents))
+    ).collect();
     for (&slot, arguments) in &actuals {
         let formal = body.boundary.parameters.get(slot)?;
         if !is_shared_scalar(&formal.ty) || formal_has_named_place(body, function, formal) {
@@ -629,7 +633,13 @@ fn direct_exclusive_release_pair(
             identity, PlainNameIdentity::Lexical(binding)
                 if is_root_formal(binding, function, formal.span),
         ).then_some(occurrence)).collect::<BTreeSet<_>>();
-        if uses != *arguments { return None; }
+        if !arguments.is_subset(&uses) { return None; }
+        let ScalarType::CheckedReference { inner, .. } = &formal.ty else { return None; };
+        if !uses.difference(arguments).all(|&read| choices.iter().all(|(&release, branch)| {
+            read_precedes_peer_effect(body, &parents, read, inner, release, branch.as_ref())
+        })) {
+            return None;
+        }
     }
     let mut slots = actuals.into_keys();
     Some((slots.next()?, slots.next()?))
@@ -774,15 +784,16 @@ pub(super) fn prepare_project_retirement(
             }
         }
     }
+    let exclusive_release_pairs: Vec<_> = bodies.iter().zip(&rows)
+        .map(|((_, _, _, function, body, _), row)|
+            direct_exclusive_release_pair(function, body, &row.formal_release_sites))
+        .collect();
     for (call, occurrence) in calls.iter().zip(occurrences) {
         let effects = &demand[call.callee];
         if !effects.is_empty() {
             rows[call.caller].direct_calls.insert(occurrence, effects.clone());
             let mut peers = compatible_peers[call.callee].clone();
-            let (_, _, _, function, body, _) = bodies[call.callee];
-            if let Some((a, b)) = direct_exclusive_release_pair(
-                function, body, &rows[call.callee].formal_release_sites,
-            ) {
+            if let Some((a, b)) = exclusive_release_pairs[call.callee] {
                 peers.extend([(a, b), (b, a)]);
             }
             if !peers.is_empty() {
