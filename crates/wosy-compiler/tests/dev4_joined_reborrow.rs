@@ -25,6 +25,7 @@ enum Expected {
     LiveSiblingIndexConflict,
     LiveAcrossIndependentJoinedFamilies,
     LiveAcrossSecondJoinedFamily,
+    LiveAcrossDirectReaderArgument,
     LiveSelectedIndexConflict,
     LiveDescendantConflict,
     LiveFamilyConflict,
@@ -90,6 +91,14 @@ fn check_case(text: &str, expected: Expected, witness_dir: Option<&str>) {
                         && d.labels.first().is_some_and(|label| label.span.range.start == mutation)
                         && d.labels.iter().skip(1).any(|label|
                             matches!(label.span.range.start, start if start == current || start == predecessor))),
+                        "{target}/{route}: {diagnostics:?}");
+                }
+                Expected::LiveAcrossDirectReaderArgument => {
+                    let mutation = text.find("direct_owner = 19;").unwrap() as u32;
+                    let loan = text.find("&direct_owner").unwrap() as u32;
+                    assert!(diagnostics.iter().any(|d| d.code == "B0003"
+                        && d.labels.first().is_some_and(|label| label.span.range.start == mutation)
+                        && d.labels.iter().skip(1).any(|label| label.span.range.start == loan)),
                         "{target}/{route}: {diagnostics:?}");
                 }
                 Expected::LiveSiblingIndexConflict => {
@@ -1556,4 +1565,42 @@ if (selected(2, true) != 137 || selected(2, false) != 119) { core.system_panic()
     let duplicate = program.replace("unsafe { core.free(second); };", "unsafe { core.free(first); };");
     assert_ne!(program, duplicate);
     check(&duplicate, Expected::Declined);
+}
+
+#[test]
+fn checked_reader_mixes_a_joined_and_a_direct_shared_argument_in_either_order() {
+    let program = r#"%%start
+i32(*i32,*i32) combine = fn(lhs, rhs) { *lhs + 10 * *rhs };
+i32(bool) inspect = fn(choose) {
+    i32 first_left = 7;
+    i32 first_right = 9;
+    i32 direct_owner = 13;
+    *!i32 first = null;
+    if (choose) { first = &!first_left; } else { first = &!first_right; };
+    *i32 child = &(*first);
+    *i32 direct = &direct_owner;
+    i32 seen = combine(child, direct);
+    first_left = 17;
+    direct_owner = 19;
+    seen
+};
+if (inspect(true) != 137 || inspect(false) != 139) { core.system_panic(); };
+%%end"#;
+    let reversed = program.replace("combine(child, direct)", "combine(direct, child)")
+        .replace("!= 137", "!= 83").replace("!= 139", "!= 103");
+    check_case(program, Expected::Valid, Some("WOSY_JOINED_MIXED_READER_IR_DIR"));
+    check_case(&reversed, Expected::Valid, Some("WOSY_JOINED_REVERSED_MIXED_READER_IR_DIR"));
+    for (program, invocation) in [(program, "combine(child, direct)"), (reversed.as_str(), "combine(direct, child)")] {
+        for (write, expected) in [
+            ("first_left = 17;", Expected::LiveAcrossIndependentJoinedFamilies),
+            ("direct_owner = 19;", Expected::LiveAcrossDirectReaderArgument),
+        ] {
+            let overlap = program.replace(&format!("    {write}\n"), "").replace(
+                &format!("    i32 seen = {invocation};"),
+                &format!("    {write}\n    i32 seen = {invocation};"),
+            );
+            assert_ne!(program, overlap);
+            check(&overlap, expected);
+        }
+    }
 }

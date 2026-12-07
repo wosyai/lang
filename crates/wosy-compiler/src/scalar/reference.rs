@@ -12318,6 +12318,29 @@ impl JoinedLoanFamily<'_> {
     }
 }
 
+/// The ordinary side of a mixed reader call must still carry one exact live
+/// shared loan. This case authorizes a direct lexical borrow only: derived or
+/// abstract ordinary origins do not inherit authority from the joined argument.
+fn live_direct_shared_call_origin(
+    facts: &[ReferenceOrigin],
+    state: &ReferenceEdgeState,
+    holder: &ReferenceBindingId,
+    read: CfgPointId,
+) -> Option<ReferenceOriginId> {
+    let values = state.point_values.get(read)?;
+    let origin = *values.first().filter(|_| values.len() == 1)?;
+    if !exact_live_reborrow_holder(state, holder, origin) {
+        return None;
+    }
+    let ReferenceOrigin::Fresh { loan, .. } = facts.get(origin.0)? else { return None; };
+    let owner = &loan.origin_place;
+    (loan.mode == ScalarReferenceMutability::Shared && loan.parent.is_none()
+        && owner.projections.is_empty() && joined_direct_lexical_place(owner)
+        && !state.released.contains(&owner.binding) && !state.invalidated.contains(&owner.binding)
+        && !state.uninitialized.contains(&owner.binding) && !unavailable_place(state, owner))
+        .then_some(origin)
+}
+
 fn joined_direct_lexical_place(place: &ReferencePlaceId) -> bool {
     // Match the resolved loan path to the exact written place from leaf to
     // root. Do not infer a disjointness claim from an unresolved or dynamic
@@ -13732,13 +13755,10 @@ fn transfer_reference_facts(
         } else { &[] };
         let joined_calls = joined_call_arguments.iter().filter_map(|&(_, argument)| {
             let CfgPointKind::Read { binding } = &original_points[argument.0].kind else { return None; };
-            joined_families.iter().find_map(|family| {
-                let issuance = *family.shape.holders.get(binding)?;
-                matches!(original_points[issuance.0].kind, CfgPointKind::ReborrowThrough {
-                    mode: ScalarReferenceMutability::Shared, ..
-                }).then_some((family, binding, argument))
-            })
+            let family = joined_families.iter().find(|family| family.shape.holders.contains_key(binding));
+            Some((family, binding, argument))
         }).collect::<Vec<_>>();
+        let uses_joined_call = joined_calls.iter().any(|(family, ..)| family.is_some());
         let joined_write = joined_families.iter().find_map(|family| {
             if !matches!(initial_point.kind, CfgPointKind::Move { .. }) { return None; }
             let index = cfg.exclusive_scalar_write_moves.binary_search_by_key(&id, |&(moved, _, _)| moved).ok()?;
@@ -13860,15 +13880,23 @@ fn transfer_reference_facts(
                 }
                 _ => None,
             };
-            if !joined_calls.is_empty() && joined_calls.len() != joined_call_arguments.len() {
+            if uses_joined_call && joined_calls.len() != joined_call_arguments.len() {
                 errors.push(ReferenceAnalysisError::MissingContext {
                     source_span: initial_point.source_span.clone(),
                     reason: ReferenceAnalysisErrorReason::MissingRequiredDereferenceOrigin,
                 });
             }
-            for &(family, holder, argument) in &joined_calls {
-                let valid = family.live_authorized_origin(original_points, cfg.facts, &state, holder, argument)
-                    .and_then(|origin| match cfg.facts.get(origin.0)? {
+            for &(family, holder, argument) in joined_calls.iter().filter(|_| uses_joined_call) {
+                let origin = match family {
+                    Some(family) => {
+                        let issuance = family.shape.holders[holder];
+                        matches!(original_points[issuance.0].kind, CfgPointKind::ReborrowThrough {
+                            mode: ScalarReferenceMutability::Shared, ..
+                        }).then(|| family.live_authorized_origin(original_points, cfg.facts, &state, holder, argument)).flatten()
+                    }
+                    None => live_direct_shared_call_origin(cfg.facts, &state, holder, argument),
+                };
+                let valid = origin.and_then(|origin| match cfg.facts.get(origin.0)? {
                         ReferenceOrigin::Fresh { loan, .. } => Some(loan),
                         _ => None,
                     });
@@ -15266,7 +15294,7 @@ fn transfer_reference_facts(
                     };
                     Some(BTreeSet::from([child]))
                 }
-                CfgPointKind::Call { .. } if !joined_calls.is_empty() => None,
+                CfgPointKind::Call { .. } if uses_joined_call => None,
                 CfgPointKind::Evaluate(_)
                 | CfgPointKind::Borrow { .. }
                 | CfgPointKind::Call { .. } => 'value: {
