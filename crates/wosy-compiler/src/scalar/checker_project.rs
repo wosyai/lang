@@ -7623,10 +7623,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             && closed_exact_integer_self_history(self.calls,frame.body);
                         let local_scalar = trace.borrow().proof_free_scalar_initializers
                             && frame.source == child.source && !std::ptr::eq(frame.body, child.body)
-                            && matches!(call, ExactCallEffect::Scalar { binding: Some(_), ty, .. } if is_integer_type(ty))
-                            && (closed_pure_integer_chain_frame(frame.body, frame.source)
-                                || (frame.plain_unit_frame && closed_actual_unit_with_scalar_history_frame(frame.body)))
-                            && closed_pure_integer_chain_frame(child.body, child.source);
+                            && closed_local_startup_scalar_edge(frame.body, frame.source,
+                                frame.plain_unit_frame, child.body, call);
                         if local_scalar && frame.plain_unit_frame {
                             trace.borrow_mut().charge_plain_history_frame(child.body).ok_or(ProjectCheck::Unsupported)?;
                         }
@@ -7801,10 +7799,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             && self.enrolled_citation_helper(&trace_state, collection, parent.body, effect.occurrence(), target);
                         let local_scalar = trace_state.proof_free_scalar_initializers
                             && parent.source == completed.source && !std::ptr::eq(parent.body, completed.body)
-                            && matches!(effect, ExactCallEffect::Scalar { binding: Some(_), ty, .. } if is_integer_type(ty))
-                            && (closed_pure_integer_chain_frame(parent.body, parent.source)
-                                || (parent.plain_unit_frame && closed_actual_unit_with_scalar_history_frame(parent.body)))
-                            && closed_pure_integer_chain_frame(completed.body, completed.source);
+                            && closed_local_startup_scalar_edge(parent.body, parent.source,
+                                parent.plain_unit_frame, completed.body, effect);
                         let eligible_return = if plain_unit_return {
                             matches!(&result, ActualCallResult::Unit)
                                 || (is_linked_access_source(completed.source) && matches!(&result, ActualCallResult::ProjectedUnit(_)))
@@ -17012,6 +17008,31 @@ fn closed_actual_unit_with_scalar_history_frame(body: &FunctionCallSites) -> boo
 }
 
 #[cfg(feature = "internal-checker")]
+fn has_bound_startup_bool_return(body: &FunctionCallSites, call: OccurrenceOrdinal) -> bool {
+    use super::reference::CheckerOrdinaryScalarLocalKind;
+    body.structure.checker_ordinary_scalar_locals.values().any(|local|
+        matches!(local.kind, CheckerOrdinaryScalarLocalKind::BoolCall(site) if site == call))
+}
+
+/// The original direct site has already passed argument and target
+/// authentication. This admits only a typed bound result in that live trace.
+#[cfg(feature = "internal-checker")]
+fn closed_local_startup_scalar_edge(
+    parent: &FunctionCallSites, source: &SourceIdentity, plain_unit: bool,
+    child: &FunctionCallSites, effect: ExactCallEffect<'_>,
+) -> bool {
+    let ExactCallEffect::Scalar { binding: Some(_), ty, .. } = effect else { return false; };
+    let reached_unit = plain_unit && closed_actual_unit_with_scalar_history_frame(parent);
+    if is_integer_type(ty) {
+        (reached_unit || closed_pure_integer_chain_frame(parent, source))
+            && closed_pure_integer_chain_frame(child, source)
+    } else {
+        *ty == ScalarType::Bool && reached_unit && has_bound_startup_bool_return(parent, effect.occurrence())
+            && child.checker_pure_calling_frame() && closed_startup_scalar_history(child)
+    }
+}
+
+#[cfg(feature = "internal-checker")]
 fn closed_actual_unit_history_shape(body: &FunctionCallSites, bound_scalar: bool) -> bool {
     if closed_array_extent_history(body) { return true; }
     !body.structure.has_ordinary_contextual_places()
@@ -17025,8 +17046,9 @@ fn closed_actual_unit_history_shape(body: &FunctionCallSites, bound_scalar: bool
                         signature.parameters.is_empty() && signature.outputs.outputs.is_empty(),
                     Some(ResolvedCallTarget::ModuleCallable { concrete: ConcreteCallSelection::Declaration, .. }) =>
                         matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit
-                            || (bound_scalar && is_integer_type(&output.ty)
-                                && body.structure.checker_integer_call_locals.values().any(|local|local.call==site.ordinal))),
+                            || (bound_scalar && ((is_integer_type(&output.ty)
+                                && body.structure.checker_integer_call_locals.values().any(|local|local.call==site.ordinal))
+                                || (output.ty == ScalarType::Bool && has_bound_startup_bool_return(body, site.ordinal))))),
                     _ => matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit),
                 }
             }))
