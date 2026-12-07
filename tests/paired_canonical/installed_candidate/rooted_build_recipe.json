@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "1cdb997c5ebfa74049b260376d039bcf9c38bc61",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "6fb5a410cde2efa82553132826fc924a301d692baa0c10d45d9b00bfdadb794d",
+  "patch_sha256": "65adee101ee4f8b10e234e734fc29b2bb6f69426db74032c032495bc0e8991c3",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -302,7 +302,7 @@
       "path": "crates/wosy-cli/src/declared_artifact_delivery.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "6c04f5eb3e73beedb00cf25c132b470988905a96795101fd36296301e75bc307"
+      "sha256": "8089798ad9533d9fd6e983744b99c2fe5ca28ea073c6fdabeb9acb89d1a48a3b"
     },
     {
       "path": "crates/wosy-cli/src/diagnostic_output.rs",
@@ -350,7 +350,7 @@
       "path": "crates/wosy-cli/src/installed_main_flow.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "2fb5ac70212539655615a7ec03f8bab3e1e1418a3bdefd7ee0df492a01d78eff"
+      "sha256": "89259b1393cefef9c01146efcd21ad036c60dac5f58b171423e6bec6c4998652"
     },
     {
       "path": "crates/wosy-cli/src/lib.rs",
@@ -1592,7 +1592,7 @@
       "path": "crates/wosy-daemon/src/lib.rs",
       "base": "dev6",
       "base_sha256": "ee3d44de5a13b6567f7df42563d2391e92e60736f0e569e674b0784df328a6dc",
-      "sha256": "9facc4849346f2343a0cf56eddda3a05d7e632a311948be7faa952c5e8f637cd"
+      "sha256": "f30f4309995f2f51dc379b9e1c1eb6fd4dbd498545c6834294444c41d3bfd723"
     },
     {
       "path": "crates/wosy-daemon/src/main_flow_check.rs",
@@ -1664,7 +1664,7 @@
       "path": "crates/wosy-daemon/src/rooted_llvm.rs",
       "base": "dev6",
       "base_sha256": "9f3d81d4fe7c15a2e9af4ac45e25fb42708e127088f3897243e06ae5353282b0",
-      "sha256": "d809778b12276897ac37a97e7db493d8f6a23dd7a470447a7d27775ae5794d3f"
+      "sha256": "6e2e8ccdd4321584a6ebe84f02cdeb9e4a3f9b3c5d8e90380f32cb3c26c254ec"
     },
     {
       "path": "crates/wosy-daemon/src/rooted_llvm_receipts.rs",
