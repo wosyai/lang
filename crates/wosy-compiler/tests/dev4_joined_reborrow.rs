@@ -2598,6 +2598,11 @@ u8(*u8, *u8) forward_again = fn(releaser, reader) {
 };
 u8(u64) prepare_value"#,
     ).replace("    read_then_release(view, view)", "    forward_again(view, view)");
+    let forwarded_early = forwarded.replace(
+        "    forward_reversed(reader, releaser)\n",
+        "    u8 seen = *reader;\n    seen + forward_reversed(reader, releaser) - 7\n",
+    );
+    assert_ne!(forwarded_early, forwarded);
     let forwarded_late = forwarded.replace(
         "    forward_reversed(reader, releaser)
 ",
@@ -2658,6 +2663,16 @@ if (prepare_value(2,true) != 19 || prepare_value(2,false) != 7) { core.system_pa
         let single = emit_scalar_build_single_module_llvm(&result).expect("forwarded shared peer standalone").to_text();
         let project = emit_scalar_build_project_llvm(&result).expect("forwarded shared peer project").to_text();
         if let Some(out) = std::env::var_os("WOSY_CHECKED_PEER_FORWARDED_RELEASE_IR_DIR") {
+            for (route, ir) in [("standalone", single), ("project", project)] {
+                std::fs::write(std::path::PathBuf::from(&out).join(format!("{target}-{route}.ll")), ir).unwrap();
+            }
+        }
+        let forwarded_early = prepare(&forwarded_early);
+        let result = analyze_scalar_build(&forwarded_early);
+        assert!(result.diagnostics().is_empty(), "{target}: {:?}", result.diagnostics());
+        let single = emit_scalar_build_single_module_llvm(&result).expect("early peer read through forwarder").to_text();
+        let project = emit_scalar_build_project_llvm(&result).expect("early peer read through project forwarder").to_text();
+        if let Some(out) = std::env::var_os("WOSY_CHECKED_EARLY_PEER_FORWARDED_RELEASE_IR_DIR") {
             for (route, ir) in [("standalone", single), ("project", project)] {
                 std::fs::write(std::path::PathBuf::from(&out).join(format!("{target}-{route}.ll")), ir).unwrap();
             }

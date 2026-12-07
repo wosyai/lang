@@ -326,6 +326,62 @@ fn formal_has_named_place(body: &FunctionCallSites, function: &ScalarFunction, s
     }
 }
 
+type PeerParents = HashMap<OccurrenceParent, Option<(OccurrenceParent, OccurrenceEdge)>>;
+
+fn shared_peer_parents(calls: &FunctionCallSites) -> PeerParents {
+    let mut parents = HashMap::new();
+    for (&(parent, edge), node) in &calls.structure.edges {
+        let node = match node {
+            OccurrenceNode::Expression(id) => OccurrenceParent::Expression(*id),
+            OccurrenceNode::Place(id) => OccurrenceParent::Place(*id),
+            OccurrenceNode::Block(id) => OccurrenceParent::Block(*id),
+        };
+        if parents.insert(node, Some((parent, edge))).is_some() {
+            parents.insert(node, None);
+        }
+    }
+    parents
+}
+
+fn read_precedes_peer_effect(
+    calls: &FunctionCallSites,
+    parents: &PeerParents,
+    read: OccurrenceOrdinal,
+    inner: &ScalarType,
+    effect: OccurrenceOrdinal,
+    effect_choices: Option<&HashMap<OccurrenceOrdinal, bool>>,
+) -> bool {
+    let Some(Some((OccurrenceParent::Place(place), OccurrenceEdge::DereferencePointer))) =
+        parents.get(&OccurrenceParent::Expression(read))
+        else { return false; };
+    let Some(Some((OccurrenceParent::Expression(result), OccurrenceEdge::ExpressionPlace))) =
+        parents.get(&OccurrenceParent::Place(*place))
+        else { return false; };
+    if calls.structure.checked_types.expressions.get(result) != Some(inner)
+        || calls.structure.checked_types.places.get(place) != Some(inner)
+    {
+        return false;
+    }
+    let Some(read_site) = calls.occurrences.get(result.0) else { return false; };
+    let Some(effect_site) = calls.occurrences.get(effect.0) else { return false; };
+    if read_site.span.end <= effect_site.span.start {
+        return true;
+    }
+    // An argument is evaluated before the callee can perform its effect.
+    // The callers of this helper exclude any opaque additional call effects.
+    let mut node = OccurrenceParent::Expression(*result);
+    let mut visited = HashSet::new();
+    while visited.insert(node) {
+        let Some(Some((parent, edge))) = parents.get(&node).copied() else { break; };
+        if parent == OccurrenceParent::Expression(effect) {
+            return matches!(edge, OccurrenceEdge::CallArgument(_));
+        }
+        node = parent;
+    }
+    effect_choices.is_some_and(|choices| peer_control_choices(calls.structure.root, *result, parents)
+        .is_some_and(|reads| choices.iter().any(|(condition, path)| reads.get(condition).is_some_and(|other| other != path))))
+}
+
 // A closed cross-formal contract: a shared peer's ordinary read must be
 // before the exact release or on an authored edge exclusive with it. No
 // other call may hide a use, and no symbolic branch equivalence is assumed.
@@ -353,17 +409,7 @@ fn consumed_shared_peers(
         releases_by_slot.entry(formal).or_default().push(release);
     }
     let PlainNameFacts::Prepared(names) = &calls.plain_names else { return BTreeSet::new(); };
-    let mut parents = HashMap::new();
-    for (&(parent, edge), node) in &calls.structure.edges {
-        let node = match node {
-            OccurrenceNode::Expression(id) => OccurrenceParent::Expression(*id),
-            OccurrenceNode::Place(id) => OccurrenceParent::Place(*id),
-            OccurrenceNode::Block(id) => OccurrenceParent::Block(*id),
-        };
-        if parents.insert(node, Some((parent, edge))).is_some() {
-            parents.insert(node, None);
-        }
-    }
+    let parents = shared_peer_parents(calls);
     let release_choices: HashMap<_, _> = release_sites.keys().map(|&release| {
         (release, peer_control_choices(calls.structure.root, release, &parents))
     }).collect();
@@ -383,27 +429,9 @@ fn consumed_shared_peers(
             let ScalarType::CheckedReference { inner, .. } = &peer.ty else { continue; };
             let exact_uses = names.iter().filter(|(_, identity)| matches!(identity, PlainNameIdentity::Lexical(binding)
                 if is_root_formal(binding, function, peer.span))).all(|(read, _)| {
-                let Some(Some((OccurrenceParent::Place(place), OccurrenceEdge::DereferencePointer))) =
-                    parents.get(&OccurrenceParent::Expression(*read))
-                    else { return false; };
-                let Some(Some((OccurrenceParent::Expression(result), OccurrenceEdge::ExpressionPlace))) =
-                    parents.get(&OccurrenceParent::Place(*place))
-                    else { return false; };
-                if calls.structure.checked_types.expressions.get(result) != Some(inner.as_ref())
-                    || calls.structure.checked_types.places.get(place) != Some(inner.as_ref())
-                {
-                    return false;
-                }
-                let Some(read_site) = calls.occurrences.get(result.0) else { return false; };
-                let read_choices = peer_control_choices(calls.structure.root, *result, &parents);
-                releases.iter().all(|release| {
-                    read_site.span.end <= calls.occurrences[release.0].span.start
-                        || release_choices[release].as_ref().is_some_and(|choices| {
-                            read_choices.as_ref().is_some_and(|reads| {
-                                choices.iter().any(|(condition, path)| reads.get(condition).is_some_and(|other| other != path))
-                            })
-                        })
-                })
+                releases.iter().all(|release| read_precedes_peer_effect(
+                    calls, &parents, *read, inner, *release, release_choices[release].as_ref(),
+                ))
             });
             if exact_uses { compatible.insert((releasing, peer.ordinal)); }
         }
@@ -430,19 +458,24 @@ fn forwarded_shared_peers(
         Some(OccurrenceNode::Expression(value)) => Some(*value),
         _ => None,
     };
-    let exact_parameter = |slot: usize, edge: OccurrenceOrdinal| {
+    let parents = shared_peer_parents(body);
+    let forwarded_choices = peer_control_choices(body.structure.root, occurrence, &parents);
+    let exact_parameter = |slot: usize, edge: OccurrenceOrdinal, permit_read: bool| {
         let param = body.boundary.parameters.get(slot)?;
         if !is_shared_scalar(&param.ty) || formal_has_named_place(body, function, param) { return None; }
+        let ScalarType::CheckedReference { inner, .. } = &param.ty else { return None; };
         let is_param = |name: &PlainNameIdentity| matches!(name, PlainNameIdentity::Lexical(binding)
             if is_root_formal(binding, function, param.span));
         if !names.get(&edge).is_some_and(is_param) { return None; }
-        names.iter().all(|(id, name)| *id == edge || !is_param(name)).then_some(slot)
+        names.iter().all(|(id, name)| *id == edge || !is_param(name) || (permit_read
+            && read_precedes_peer_effect(body, &parents, *id, inner, occurrence, forwarded_choices.as_ref())))
+            .then_some(slot)
     };
     callee_peers.iter().filter_map(|&(released, reader)| {
         let mut released_slots = call.arguments.get(released)?.iter();
         let mut reader_slots = call.arguments.get(reader)?.iter();
-        let released = exact_parameter(*released_slots.next()?, argument(released)?)?;
-        let reader = exact_parameter(*reader_slots.next()?, argument(reader)?)?;
+        let released = exact_parameter(*released_slots.next()?, argument(released)?, false)?;
+        let reader = exact_parameter(*reader_slots.next()?, argument(reader)?, true)?;
         if released == reader || released_slots.next().is_some() || reader_slots.next().is_some() {
             return None;
         }
