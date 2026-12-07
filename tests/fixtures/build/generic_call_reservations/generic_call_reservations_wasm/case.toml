@@ -556,3 +556,24 @@ source = "../core-integer-generic-non-integer.w"
 command = ["wosy", "build", "app"]
 exit = 1
 stderr_contains = ["specialized core arithmetic requires a concrete integer type"]
+
+[[steps]]
+source = "../core-float-rounding.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../core-float-rounding.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../core-float-rounding-invalid-type.w"
+command = ["wosy", "build", "app"]
+exit = 1
+
+[[assert]]
+source = "../core-float-rounding-invalid-type.w"
+command = ["wosy", "build", "app"]
+exit = 1
+stderr_contains = ["requires an f32 or f64 operand"]

@@ -321,6 +321,9 @@ pub(super) fn emit_expression<'ctx, 'module>(
                 return emit_core_system_panic(context, state, arguments);
             }
             if receiver == Some("core") {
+                if let Some(intrinsic) = CoreOperationId::from_name(name).and_then(CoreOperationId::float_rounding_intrinsic) {
+                    return emit_core_float_rounding(context, state, arguments, intrinsic, ExpressionPath::Single);
+                }
                 if let Some(operator) = CoreOperationId::from_name(name).and_then(CoreOperationId::integer_arithmetic) {
                     return emit_core_integer_arithmetic(context, state, &operator, type_arguments,
                         arguments, None);
@@ -711,6 +714,9 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
                 return emit_core_system_panic(context, state, arguments);
             }
             if receiver == Some("core") {
+                if let Some(intrinsic) = CoreOperationId::from_name(name).and_then(CoreOperationId::float_rounding_intrinsic) {
+                    return emit_core_float_rounding(context, state, arguments, intrinsic, ExpressionPath::Project { module, modules });
+                }
                 if let Some(operator) = CoreOperationId::from_name(name).and_then(CoreOperationId::integer_arithmetic) {
                     return emit_core_integer_arithmetic(context, state, &operator, type_arguments,
                         arguments, Some(ProjectCallScope { module, modules }));
@@ -956,6 +962,9 @@ fn initializer_core_name(operation: CoreOperationId) -> &'static str {
         MulWrapping => "mul_wrapping",
         DivTrunc => "div_trunc",
         Rem => "rem",
+        FloatFloor => "float_floor",
+        FloatCeil => "float_ceil",
+        FloatRoundNearest => "float_round_nearest",
     }
 }
 
@@ -2244,6 +2253,106 @@ fn float_type<'ctx>(
         ScalarType::F64 => Ok(context.f64_type()),
         _ => Err("expected floating-point type".to_owned()),
     }
+}
+
+fn emit_core_float_rounding<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    arguments: &[ScalarExpression],
+    intrinsic: &str,
+    path: ExpressionPath<'_>,
+) -> Result<EmitValue<'ctx>, String> {
+    let [operand] = arguments else {
+        return Err("checked core float rounding lost its operand".into());
+    };
+    let BasicValueEnum::FloatValue(value) = take_basic(path.emit(context, state, operand)?)? else {
+        return Err("checked core float rounding did not produce a float".into());
+    };
+    if state.target_layout == ScalarTargetLayout::NATIVE64 {
+        return emit_native_float_rounding(context, state, value, intrinsic);
+    }
+    let function = inkwell::intrinsics::Intrinsic::find(intrinsic)
+        .and_then(|function| function.get_declaration(state.module, &[value.get_type().into()]))
+        .ok_or_else(|| format!("LLVM rounding intrinsic is unavailable: {intrinsic}"))?;
+    state.builder.build_call(function, &[value.into()], "round")
+        .map_err(builder_error)?.try_as_basic_value().basic()
+        .map(EmitValue::Basic)
+        .ok_or_else(|| format!("LLVM rounding intrinsic has no result: {intrinsic}"))
+}
+
+// Native builders need not link libm or assume SSE4.1. Convert only values
+// whose fraction can be nonzero, then restore the sign of a zero result.
+fn emit_native_float_rounding<'ctx>(
+    context: &'ctx Context,
+    state: &EmitState<'ctx, '_>,
+    value: inkwell::values::FloatValue<'ctx>,
+    intrinsic: &str,
+) -> Result<EmitValue<'ctx>, String> {
+    let builder = &state.builder;
+    let float = value.get_type();
+    let (bit_type, integral_at, sign_bit) = if float == context.f32_type() {
+        (context.i32_type(), 8_388_608.0, 1u64 << 31)
+    } else {
+        (context.i64_type(), 4_503_599_627_370_496.0, 1u64 << 63)
+    };
+    let number = |value| float.const_float(value);
+    let select = |condition, yes, no, name| builder.build_select(condition, yes, no, name)
+        .map(|result| result.into_float_value()).map_err(builder_error);
+    let compare = |predicate, left, right, name| builder.build_float_compare(predicate, left, right, name)
+        .map_err(builder_error);
+    let and = |left, right, name| builder.build_and(left, right, name).map_err(builder_error);
+    let or = |left, right, name| builder.build_or(left, right, name).map_err(builder_error);
+    let fits = and(
+        compare(FloatPredicate::OGT, value, number(-integral_at), "round_above_minimum")?,
+        compare(FloatPredicate::OLT, value, number(integral_at), "round_below_maximum")?,
+        "round_may_have_fraction",
+    )?;
+    let effective = select(fits, value, number(0.0), "round_convertible_input")?;
+    let truncated = builder.build_float_to_signed_int(effective, context.i64_type(), "round_integer")
+        .map_err(builder_error)?;
+    let integral = builder.build_signed_int_to_float(truncated, float, "round_integral")
+        .map_err(builder_error)?;
+    let up = || builder.build_float_add(integral, number(1.0), "round_up").map_err(builder_error);
+    let down = || builder.build_float_sub(integral, number(1.0), "round_down").map_err(builder_error);
+    let rounded = match intrinsic {
+        "llvm.floor" => select(
+            compare(FloatPredicate::OLT, effective, integral, "round_has_negative_fraction")?,
+            down()?, integral, "round_floor",
+        )?,
+        "llvm.ceil" => select(
+            compare(FloatPredicate::OGT, effective, integral, "round_has_positive_fraction")?,
+            up()?, integral, "round_ceil",
+        )?,
+        "llvm.roundeven" => {
+            let fraction = builder.build_float_sub(effective, integral, "round_fraction").map_err(builder_error)?;
+            let parity = and(truncated, context.i64_type().const_int(1, false), "round_parity")?;
+            let odd = builder.build_int_compare(IntPredicate::NE, parity, context.i64_type().const_zero(), "round_odd")
+                .map_err(builder_error)?;
+            let increment = or(
+                compare(FloatPredicate::OGT, fraction, number(0.5), "round_above_half")?,
+                and(compare(FloatPredicate::OEQ, fraction, number(0.5), "round_positive_tie")?, odd, "round_positive_odd")?,
+                "round_increment",
+            )?;
+            let decrement = or(
+                compare(FloatPredicate::OLT, fraction, number(-0.5), "round_below_half")?,
+                and(compare(FloatPredicate::OEQ, fraction, number(-0.5), "round_negative_tie")?, odd, "round_negative_odd")?,
+                "round_decrement",
+            )?;
+            let adjusted = select(increment, up()?, integral, "round_positive_adjustment")?;
+            select(decrement, down()?, adjusted, "round_nearest_even")?
+        }
+        _ => return Err(format!("unexpected native rounding operation: {intrinsic}")),
+    };
+    let bitcast = |input: inkwell::values::FloatValue<'ctx>, name| {
+        builder.build_bit_cast(input, bit_type, name).map(|value| value.into_int_value()).map_err(builder_error)
+    };
+    let sign = and(bitcast(value, "round_input_bits")?, bit_type.const_int(sign_bit, false), "round_original_sign")?;
+    let bits = builder.build_select(
+        compare(FloatPredicate::OEQ, rounded, number(0.0), "round_is_zero")?,
+        sign, bitcast(rounded, "round_result_bits")?, "round_signed_bits",
+    ).map_err(builder_error)?.into_int_value();
+    let signed = builder.build_bit_cast(bits, float, "round_signed_zero").map_err(builder_error)?.into_float_value();
+    Ok(EmitValue::Basic(select(fits, signed, value, "round_result")?.into()))
 }
 
 fn emit_core_integer_arithmetic<'ctx, 'module>(

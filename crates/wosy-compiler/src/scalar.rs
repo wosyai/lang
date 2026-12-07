@@ -425,9 +425,21 @@ pub enum CoreOperationId {
     MulWrapping,
     DivTrunc,
     Rem,
+    FloatFloor,
+    FloatCeil,
+    FloatRoundNearest,
 }
 
 impl CoreOperationId {
+    pub(crate) fn float_rounding_intrinsic(self) -> Option<&'static str> {
+        Some(match self {
+            Self::FloatFloor => "llvm.floor",
+            Self::FloatCeil => "llvm.ceil",
+            Self::FloatRoundNearest => "llvm.roundeven",
+            _ => return None,
+        })
+    }
+
     pub(crate) fn integer_arithmetic(self) -> Option<BinaryOperator> {
         Some(match self {
             Self::AddWrapping => BinaryOperator::Add,
@@ -466,6 +478,9 @@ impl CoreOperationId {
             "mul_wrapping" => Self::MulWrapping,
             "div_trunc" => Self::DivTrunc,
             "rem" => Self::Rem,
+            "float_floor" => Self::FloatFloor,
+            "float_ceil" => Self::FloatCeil,
+            "float_round_nearest" => Self::FloatRoundNearest,
             _ => return None,
         })
     }

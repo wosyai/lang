@@ -3651,6 +3651,55 @@ fn type_core_raw_memory(
     result
 }
 
+fn type_core_float_rounding(
+    expression: &ScalarExpression,
+    expected: Option<&ScalarType>,
+    scope: &BTreeMap<String, ScalarType>,
+    names: &BTreeSet<String>,
+    folded_names: &BTreeMap<String, (String, ByteSpan)>,
+    typing: TailConditionalTyping<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+    unsafe_context: bool,
+    overloads: &ScalarTypingView<'_>,
+    inference: &mut ScalarInferenceBuilder<'_>,
+) -> Option<ScalarType> {
+    let ScalarExpression::Call { receiver, name, type_arguments, arguments, span, .. } = expression else {
+        return None;
+    };
+    if receiver.as_deref() != Some("core")
+        || CoreOperationId::from_name(name).and_then(CoreOperationId::float_rounding_intrinsic).is_none() {
+        return None;
+    }
+    let [operand] = arguments.as_slice() else {
+        diagnostics.push(typing.diagnostic("B0004",
+            &format!("core.{name} requires one floating-point operand"), *span));
+        return Some(ScalarType::Error);
+    };
+    if !type_arguments.is_empty() {
+        diagnostics.push(typing.diagnostic("B0004",
+            &format!("core.{name} does not accept type arguments"), type_arguments[0].span));
+        return Some(ScalarType::Error);
+    }
+    let expected = expected.filter(|ty| is_float_type(ty));
+    let diagnostics_before = diagnostics.len();
+    let actual = typing.expression_type(operand, expected, scope, names, folded_names,
+        diagnostics, unsafe_context, overloads, inference);
+    if is_error_type(&actual) {
+        if diagnostics.len() == diagnostics_before {
+            diagnostics.push(typing.diagnostic("B0003",
+                &format!("core.{name} needs an f32 or f64 operand context"), expression_span(operand)));
+        }
+        return Some(ScalarType::Error);
+    }
+    if !is_float_type(&actual) {
+        diagnostics.push(typing.diagnostic("B0003",
+            &format!("core.{name} requires an f32 or f64 operand"), expression_span(operand)));
+        return Some(ScalarType::Error);
+    }
+    inference.record_core_call_signature(expression, vec![actual.clone()], &actual, *span);
+    Some(actual)
+}
+
 fn type_core_integer_arithmetic(
     expression: &ScalarExpression,
     operation: &str,
@@ -4810,6 +4859,11 @@ fn check_expression_type_in_module(
                     inference,
                 );
             }
+            if let Some(ty) = type_core_float_rounding(expression, None, scope, visible_names, folded_names,
+                TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference)
+            {
+                return ty;
+            }
             if receiver.as_deref() == Some("core")
                 && CoreOperationId::from_name(name).and_then(CoreOperationId::integer_arithmetic).is_some()
             {
@@ -5369,6 +5423,11 @@ fn check_expression_type_in_module_expected(
 
     if expected.is_some_and(is_error_type) {
         return ScalarType::Error;
+    }
+    if let Some(ty) = type_core_float_rounding(expression, expected, scope, visible_names, folded_names,
+        TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference)
+    {
+        return ty;
     }
     if let ScalarExpression::Call {
         receiver,
@@ -9834,6 +9893,11 @@ fn check_expression_type(
                     inference,
                 );
             }
+            if let Some(ty) = type_core_float_rounding(expression, None, scope, visible_names, folded_names,
+                TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference)
+            {
+                return ty;
+            }
             if receiver.as_deref() == Some("core")
                 && CoreOperationId::from_name(name).and_then(CoreOperationId::integer_arithmetic).is_some()
             {
@@ -10564,6 +10628,11 @@ fn check_expression_type_expected(
         && matches!(expected, ScalarType::Struct(id) if program.local_utf8_id() == Some(id))
     {
         return expected.clone();
+    }
+    if let Some(ty) = type_core_float_rounding(expression, Some(expected), scope, visible_names, folded_names,
+        TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference)
+    {
+        return ty;
     }
     if let ScalarExpression::Call {
         receiver: None,
