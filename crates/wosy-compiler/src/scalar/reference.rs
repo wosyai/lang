@@ -4137,11 +4137,24 @@ fn reference_read_reachable(
 }
 
 fn loan_borrows_place(loan: &ReferenceLoanId, place: &ReferencePlaceId) -> bool {
-    reference_places_overlap(&available_place(&loan.origin_place), place)
-        || loan
-            .parent
-            .as_ref()
-            .is_some_and(|parent| loan_borrows_place(parent, place))
+    let origin = available_place(&loan.origin_place);
+    if reference_places_overlap(&origin, place) {
+        return true;
+    }
+    // A field reborrow retains the parent lifetime, not authority over the
+    // sibling fields of the same active variant.
+    if origin.binding == place.binding {
+        let differing = origin.projections.iter().zip(&place.projections)
+            .find(|(left, right)| left != right);
+        if matches!(differing,
+            Some((ReferencePlaceProjection::EnumPayload { enumeration: le, variant: lv, position: lp },
+                  ReferencePlaceProjection::EnumPayload { enumeration: re, variant: rv, position: rp }))
+                if le == re && lv == rv && lp != rp)
+        {
+            return false;
+        }
+    }
+    loan.parent.as_ref().is_some_and(|parent| loan_borrows_place(parent, place))
 }
 
 fn conflicting_live_loan(
