@@ -2846,6 +2846,23 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         }
                         if let Some(owner) = guarded_release {
                             self.proof_points.guarded_releases.insert(release, owner);
+                        } else {
+                            let nominal_formal = (|| {
+                                if self.independent_checked_query || !self.generic_parameters.is_empty()
+                                    || !matches!(arguments.as_slice(), [ScalarExpression::CheckedAddress {
+                                        mutability: ScalarReferenceMutability::Shared, place: ScalarPlace::Name { .. }, ..
+                                    }])
+                                { return None; }
+                                let input = self.cfg.points.get(address_point.0)?;
+                                let CfgPointKind::Borrow { place, loan } = &input.kind else { return None; };
+                                if loan.parent.is_some() || !place.projections.is_empty() { return None; }
+                                let (&slot, binding) = self.aggregate_facts.formals.iter()
+                                    .find(|(_, owner)| **owner == place.binding)?;
+                                Some((slot, binding.clone()))
+                            })();
+                            if let Some(site) = nominal_formal {
+                                self.proof_points.nominal_formal_releases.insert(release, site);
+                            }
                         }
                         if self.joined_local_reborrow {
                             self.proof_points.joined_checked_releases.push(release);
@@ -12000,6 +12017,7 @@ struct ReferenceTransferCfg<'a> {
     guarded_runtime_moves: Option<&'a BTreeMap<CfgPointId, GuardedRuntimeMove>>,
     guarded_owning_inputs: Option<&'a BTreeMap<CfgPointId, GuardedOwningInput>>,
     guarded_releases: Option<&'a BTreeMap<CfgPointId, ReferenceBindingId>>,
+    nominal_formal_releases: Option<&'a BTreeMap<CfgPointId, (usize, ReferenceBindingId)>>,
     indexed_release_origins: Option<BTreeMap<CfgPointId, ReferenceOriginId>>,
     indexed_root_release_origins: Option<BTreeMap<CfgPointId, ReferenceOriginId>>,
     checked_binding_initializers: &'a [(CfgPointId, CfgPointId)],
@@ -12059,6 +12077,8 @@ impl<'a> ReferenceTransferCfg<'a> {
             guarded_runtime_moves: proof.map(|proof| &proof.guarded_runtime_moves).filter(|moves| !moves.is_empty()),
             guarded_owning_inputs: proof.map(|proof| &proof.guarded_owning_inputs).filter(|inputs| !inputs.is_empty()),
             guarded_releases: proof.map(|proof| &proof.guarded_releases).filter(|releases| !releases.is_empty()),
+            nominal_formal_releases: proof.map(|proof| &proof.nominal_formal_releases)
+                .filter(|releases| !releases.is_empty()),
             indexed_release_origins: proof.filter(|proof| !proof.indexed_owner_releases.is_empty()).map(|proof|
                 proof.indexed_owner_releases.values().filter_map(|release|
                     proof.indexed_owner_borrows.get(&release.address).map(|borrow| (release.release, borrow.origin))
@@ -14846,8 +14866,13 @@ fn transfer_reference_facts(
                         });
                         let requires_incoming_owner = cfg.checked_retirement.as_ref()
                             .is_some_and(|retirement| retirement.formal_sites.contains_key(&id));
+                        let nominal_formal = cfg.nominal_formal_releases.and_then(|sites| sites.get(&id))
+                            .is_some_and(|(_, expected)| expected == binding && matches!(candidates.as_slice(), [candidate]
+                                if candidate.place == *selection && candidate.loan.origin_place == candidate.place
+                                    && selection.projections.is_empty()));
                         if (requires_incoming_owner && !formal_owner)
-                            || (!guarded && !exact_indexed_root && !formal_owner && !cfg.allocations.contains(binding))
+                            || (!guarded && !exact_indexed_root && !formal_owner
+                                && !nominal_formal && !cfg.allocations.contains(binding))
                         {
                             errors.push(ReferenceAnalysisError::MissingContext {
                                 source_span: address_span.clone(),
@@ -22700,6 +22725,7 @@ fn derive_function_specialized_copy_policies<'a>(
                     guarded_runtime_moves: Some(&template_result.proof_points.guarded_runtime_moves).filter(|moves| !moves.is_empty()),
                     guarded_owning_inputs: None,
                     guarded_releases: Some(&template_result.proof_points.guarded_releases).filter(|releases| !releases.is_empty()),
+                    nominal_formal_releases: None,
                     indexed_release_origins: None,
                     indexed_root_release_origins: None,
                     checked_binding_initializers: &template_result.proof_points.checked_binding_initializers,
@@ -23956,6 +23982,7 @@ fn build_function_reference_cfg(
             &builder.aggregate_facts, &builder.cfg, call_sites, &builder.source, function.name_span,
         );
     aggregate.array_calls = builder.aggregate_facts.array_calls;
+    aggregate.nominal_formal_releases = std::mem::take(&mut builder.proof_points.nominal_formal_releases);
     aggregate.checked_result_origins = builder.checked_result_origins;
     if builder.aggregate_facts.calls.len() >= 2 {
         let structure = &call_sites.structure;

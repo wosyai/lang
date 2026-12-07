@@ -141,6 +141,7 @@ pub(crate) struct CallablePointFacts {
     pub(super) guarded_runtime_receivers: HashSet<super::ReferenceBindingId>,
     pub(super) guarded_runtime_moves: BTreeMap<super::CfgPointId, super::reference::GuardedRuntimeMove>,
     pub(super) guarded_owning_inputs: BTreeMap<super::CfgPointId, super::reference::GuardedOwningInput>,
+    pub(super) nominal_formal_releases: BTreeMap<super::CfgPointId, (usize, super::ReferenceBindingId)>,
     pub(super) guarded_releases: BTreeMap<super::CfgPointId, super::ReferenceBindingId>,
     pub(super) guarded_allocation_scopes: HashMap<usize, GuardedAllocationScope>,
     pub(super) checked_null_branches: BTreeMap<super::CfgPointId, Vec<(super::ReferenceBindingId, bool)>>,

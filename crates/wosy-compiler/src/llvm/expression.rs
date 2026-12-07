@@ -1586,6 +1586,11 @@ fn emit_core_invalidation<'ctx, 'module>(
             return Ok(EmitValue::Unit);
         }
     }
+    if operation == CoreOperationId::Free && super::aggregate_transfer::retire_nominal_formal(
+        context, state, span, arguments, &candidates)?
+    {
+        return Ok(EmitValue::Unit);
+    }
     if operation == CoreOperationId::Free
         && ownership::release_guarded_owner_at(context, state, span, arguments, &candidates)?
     {

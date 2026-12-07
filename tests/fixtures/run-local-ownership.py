@@ -906,6 +906,23 @@ if __name__ == "__main__":
             }
         """, None, read_owned_cell),
     ])
+    dispose_owned_cell = """
+        u8(Cell) dispose_owned_cell = fn(item) {
+            u8 value = item.value;
+            core.free(&item);
+            value
+        };
+    """
+    cases.extend([
+        ("selected callee explicitly releases the original guarded backing", """
+            Cell guarded =? { .value = 7; };
+            if (&guarded == null) { 0 } else { dispose_owned_cell(guarded) }
+        """, (7, 7), dispose_owned_cell),
+        ("plain caller cannot release unowned nominal storage through a callee", """
+            Cell plain = { .value = 5; };
+            dispose_owned_cell(plain)
+        """, None, dispose_owned_cell, "nominal formal release"),
+    ])
     identity_cell = "Cell(Cell) relay_cell = fn(value) { value };"
     cases.extend([
         ("known guarded nominal owner moves through a same-owner relay", """

@@ -3015,6 +3015,34 @@ pub(super) fn release_scope<'ctx>(
     Ok(())
 }
 
+pub(super) fn retire_nominal_formal<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    span: wosy_syntax::ByteSpan,
+    arguments: &[ScalarExpression],
+    candidates: &[crate::scalar::InvalidationCandidate],
+) -> Result<bool, String> {
+    let Some(aggregate) = state.aggregate.as_ref() else { return Ok(false); };
+    let Some(&(slot, formal)) = aggregate.plan.nominal_formal_releases.get(&(span.start, span.end))
+        else { return Ok(false); };
+    let [ScalarExpression::CheckedAddress { place: place @ ScalarPlace::Name { name, .. }, .. }] = arguments
+        else { return Err("nominal formal release lost its checked address".into()); };
+    let [candidate] = candidates else { return Err("nominal formal release lost its exact origin".into()); };
+    let base = *aggregate.inputs.get(&slot).ok_or("nominal formal backing already retired")?;
+    if candidate.place.binding.declaration_span != formal
+        || !candidate.place.projections.is_empty()
+        || state.body_call_nodes.and_then(|nodes| nodes.lexical_place_declaration(place)) != Some(formal)
+        || !matches!(state.storage.get(name), Some((pointer, ScalarType::Struct(_))) if *pointer == base)
+    {
+        return Err("nominal formal release differs from its prepared backing".into());
+    }
+    state.aggregate.as_mut().expect("nominal formal release frame").inputs.remove(&slot);
+    declare_core_runtime(context, state.module);
+    let free = state.module.get_function(CORE_FREE_SYMBOL).ok_or("missing nominal formal release runtime")?;
+    state.builder.build_call(free, &[base.into()], "guarded_nominal_formal_release").map_err(builder_error)?;
+    Ok(true)
+}
+
 pub(super) fn forwarded_mixed_return(state: &EmitState<'_, '_>) -> bool {
     state.aggregate.as_ref().is_some_and(|aggregate|
         matches!(aggregate.plan.returning, Some(ClosedReturn::Forward { .. }))

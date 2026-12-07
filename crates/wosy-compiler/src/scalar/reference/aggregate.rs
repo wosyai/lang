@@ -1372,6 +1372,7 @@ pub(super) type OrdinaryArrayReceiver = (
 
 #[derive(Default)]
 pub(super) struct AggregateFlowResult {
+    pub(super) nominal_formal_releases: BTreeMap<CfgPointId, (usize, ReferenceBindingId)>,
     pub(super) exclusive_join_moves: BTreeMap<CfgPointId, ExclusiveCheckedJoin>,
     selected_mixed: Option<LocalReceiptChoice>,
     pub(super) local_choice_reader_calls: BTreeMap<CfgPointId, (CfgPointId, OccurrenceOrdinal)>,
@@ -3579,6 +3580,7 @@ pub(crate) struct ClosedBody {
     // Exact source formal slot -> mixed (plain or owning) admission.
     pub(crate) inputs: BTreeMap<usize, bool>,
     pub(crate) guarded_nominal_owner_formals: BTreeSet<usize>,
+    pub(crate) nominal_formal_releases: BTreeMap<(u32, u32), (usize, ByteSpan)>,
     // Checked primary call occurrence -> exact destination place occurrence.
     pub(crate) same_array_rebinds: BTreeMap<usize, usize>,
     pub(crate) fresh_array_recommits: BTreeMap<usize, ClosedFreshRecommit>,
@@ -5742,6 +5744,26 @@ impl Body<'_> {
         let lane = self.mixed_result_lanes().map(|lanes| lanes.owner);
         self.facts.into_iter().flat_map(move |facts| facts.return_owners(self.cfg, lane))
     }
+}
+
+fn nominal_release_dominates_returns(cfg: &ScalarReferenceCfg, release: CfgPointId) -> bool {
+    let Some(entry) = cfg.points.first() else { return false; };
+    let mut pending = vec![entry.id];
+    let mut visited = BTreeSet::new();
+    let mut reachable = false;
+    while let Some(point) = pending.pop() {
+        if point == release {
+            reachable = true;
+            continue;
+        }
+        if !visited.insert(point) { continue; }
+        let Some(point) = cfg.points.get(point.0) else { return false; };
+        if matches!(point.kind, CfgPointKind::Return | CfgPointKind::ReturnOutput { .. }) {
+            return false;
+        }
+        pending.extend(point.successors.iter().copied());
+    }
+    reachable
 }
 
 fn target_body(
@@ -10313,6 +10335,7 @@ fn closed_aggregates<'a>(
     let mut modes = BTreeMap::<(BodyKey, usize), (bool, bool)>::new();
     let mut seed_targets = BTreeMap::<BodyKey, BTreeSet<(BodyKey, usize)>>::new();
     let mut guarded_inputs = BTreeMap::new();
+    let mut required_nominal_releases = BTreeSet::new();
     let mut input_users = BTreeMap::<(BodyKey, usize), Vec<(BodyKey, CfgPointId, usize, ArgumentProvenance, &BTreeSet<Option<InputOrigin>>) >>::new();
     let mut array_callsites = Vec::new();
     let mut literal_array_callers = Vec::new();
@@ -10352,6 +10375,8 @@ fn closed_aggregates<'a>(
             }
         }
         if let Some(facts) = body.facts {
+            required_nominal_releases.extend(facts.nominal_formal_releases.values()
+                .map(|(slot, _)| (key, *slot)));
             // Borrow only completed caller proofs during this existing pass.
             // BTreeMap order preserves enrollment precedence at finalization.
             widened_owning_receives.extend(facts.widened_owning_receives.iter()
@@ -11119,6 +11144,9 @@ fn closed_aggregates<'a>(
                 }
             }
         }
+        if !required_nominal_releases.is_empty() {
+            return Err("checked nominal formal release has no proved owning caller".into());
+        }
         return finalize_cohorts(result);
     }
 
@@ -11268,6 +11296,7 @@ fn closed_aggregates<'a>(
         }
     }
     let mut guarded_nominal_owner_formals = BTreeMap::<BodyKey, BTreeSet<usize>>::new();
+    let mut nominal_formal_releases = BTreeMap::<BodyKey, BTreeMap<(u32, u32), (usize, ByteSpan)>>::new();
     let mut input_plans = BTreeMap::<BodyKey, BTreeMap<usize, (Option<(CfgPointId, usize)>, bool)>>::new();
     let mut input_calls = BTreeMap::<BodyKey, BTreeMap<usize, ClosedInputArguments>>::new();
     // A single direct transfer needs no join. Up to two terminal transfers may
@@ -11531,6 +11560,20 @@ fn closed_aggregates<'a>(
             }
             guarded_nominal_owner_formals.entry(callee).or_default().insert(slot);
         }
+        let explicit = if required_nominal_releases.remove(&(callee, slot)) {
+            let mut explicit = facts.nominal_formal_releases.iter().filter(|(_, (formal, _))| *formal == slot);
+            let (&site, (_, binding)) = explicit.next().ok_or("missing prepared nominal formal release")?;
+            if explicit.next().is_some() || !guarded_nominal || mixed
+                || !nominal_release_dominates_returns(body.cfg, site)
+            {
+                return Err(format!("nominal formal release must retire the original backing exactly once in {:?}", body.source));
+            }
+            let span = body.cfg.points.get(site.0).ok_or("missing prepared nominal release point")?.source_span.range;
+            nominal_formal_releases.entry(callee).or_default().insert((span.start, span.end), (slot, binding.declaration_span));
+            true
+        } else {
+            false
+        };
         for (caller, consumer, ordinal, moved, origins) in users {
             if multiple {
                 let caller_body = &bodies[&caller];
@@ -11664,9 +11707,12 @@ fn closed_aggregates<'a>(
                 }
             }
         }
-        if input_plans.entry(callee).or_default().insert(slot, (release, mixed)).is_some() {
+        if input_plans.entry(callee).or_default().insert(slot, (if explicit { None } else { release }, mixed)).is_some() {
             return Err(format!("duplicate aggregate owning formal in {:?} at slot {slot}", body.source));
         }
+    }
+    if !required_nominal_releases.is_empty() {
+        return Err("checked nominal formal release has no proved owning caller".into());
     }
     if !guarded_inputs.is_empty() {
         return Err("guarded owned argument has no validated transfer route".into());
@@ -11910,6 +11956,9 @@ fn closed_aggregates<'a>(
         plan.input_calls = input_calls.remove(&key).unwrap_or_default();
         if let Some(formals) = guarded_nominal_owner_formals.remove(&key) {
             plan.guarded_nominal_owner_formals = formals;
+        }
+        if let Some(sites) = nominal_formal_releases.remove(&key) {
+            plan.nominal_formal_releases = sites;
         }
         if let Some(inputs) = input_plans.get(&key) {
             for (&slot, &(release, mixed)) in inputs {
