@@ -1407,53 +1407,9 @@ fn assignment_match_types(
             Box::new(module.enums.iter().chain(modules.iter().flat_map(|entry| entry.enums))),
     };
     let actual = check_match_arm_sequences(ty, enums, arms, *span, scope, names, folded_names,
-        typing, diagnostics, |block, types, names, folded, diagnostics| {
-            let mut scope = BlockLexicalScope::new(types, names, folded);
-            let unsafe_context = unsafe_context || block.unsafe_context;
-            let final_start = block.items.len() - block.final_output_values.len();
-            for item in &block.items[..final_start] {
-                match item {
-                    ScalarBlockItem::Expression(
-                        expression @ (ScalarExpression::If { .. } | ScalarExpression::UnitIf { .. }),
-                    ) => typing.expression_type(expression, Some(&ScalarType::Unit), &scope.types,
-                        &scope.names, &scope.folded_names, diagnostics, unsafe_context, overloads, inference),
-                    _ => scope.item_type(item, typing, diagnostics, unsafe_context, overloads, inference),
-                };
-            }
-            if block.final_output_values.is_empty() {
-                return vec![ScalarType::Unit];
-            }
-            let mut outputs = Vec::new();
-            for (value, _) in block.final_expressions() {
-                let offset = outputs.len();
-                if matches!(value, ScalarExpression::Match { .. }) {
-                    outputs.extend(assignment_match_types(value, expected.get(offset..).unwrap_or_default(),
-                        &scope.types, &scope.names, &scope.folded_names, typing, diagnostics,
-                        unsafe_context, overloads, inference));
-                    continue;
-                }
-                let context = expected.get(offset).and_then(Option::as_ref);
-                let actual = typing.expression_type(value, context, &scope.types, &scope.names,
-                    &scope.folded_names, diagnostics, unsafe_context, overloads, inference);
-                let lanes = inference.assignment_result(value)
-                    .or_else(|| inference.checked_non_core_call_outputs(value));
-                let actual_types = lanes.map(|lanes| lanes.outputs.iter().map(|out| out.ty.clone()).collect())
-                    .unwrap_or_else(|| vec![actual]);
-                for ty in actual_types {
-                    let ty = match expected.get(outputs.len()).and_then(Option::as_ref) {
-                        Some(context) => {
-                            typing.expect_type(context, &ty, expression_span(value), diagnostics);
-                            // Storage follows the validated receiver representation, e.g.
-                            // a fixed literal initializing an owning runtime array.
-                            context.clone()
-                        }
-                        None => ty,
-                    };
-                    outputs.push(ty);
-                }
-            }
-            outputs
-        });
+        typing, diagnostics, |block, types, names, folded, diagnostics|
+            assignment_match_arm_types(block, expected, types, names, folded, typing,
+                diagnostics, unsafe_context, overloads, inference));
     if let Some(first) = actual.first() {
         inference.record_expression_type(expression, first, true);
     }
@@ -1461,6 +1417,87 @@ fn assignment_match_types(
         inference.record_tail_conditional_outputs(expression, &actual);
     }
     actual
+}
+
+fn assignment_match_arm_types(
+    block: &ScalarBlock,
+    expected: &[Option<ScalarType>],
+    types: &BTreeMap<String, ScalarType>,
+    names: &BTreeSet<String>,
+    folded: &BTreeMap<String, (String, ByteSpan)>,
+    typing: TailConditionalTyping<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+    unsafe_context: bool,
+    overloads: &ScalarTypingView<'_>,
+    inference: &mut ScalarInferenceBuilder<'_>,
+) -> Vec<ScalarType> {
+    let mut scope = BlockLexicalScope::new(types, names, folded);
+    let unsafe_context = unsafe_context || block.unsafe_context;
+    let final_start = block.items.len() - block.final_output_values.len();
+    for item in &block.items[..final_start] {
+        match item {
+            ScalarBlockItem::Expression(
+                expression @ (ScalarExpression::If { .. } | ScalarExpression::UnitIf { .. }),
+            ) => typing.expression_type(expression, Some(&ScalarType::Unit), &scope.types,
+                &scope.names, &scope.folded_names, diagnostics, unsafe_context, overloads, inference),
+            _ => scope.item_type(item, typing, diagnostics, unsafe_context, overloads, inference),
+        };
+    }
+    if block.final_output_values.is_empty() {
+        return vec![ScalarType::Unit];
+    }
+    let mut outputs = Vec::new();
+    for (value, _) in block.final_expressions() {
+        let offset = outputs.len();
+        if matches!(value, ScalarExpression::Match { .. }) {
+            outputs.extend(assignment_match_types(value, expected.get(offset..).unwrap_or_default(),
+                &scope.types, &scope.names, &scope.folded_names, typing, diagnostics,
+                unsafe_context, overloads, inference));
+            continue;
+        }
+        if let ScalarExpression::If { condition, then_branch, else_branch, span } = value {
+            let before = diagnostics.len();
+            let condition_ty = typing.expression_type(condition, Some(&ScalarType::Bool), &scope.types,
+                &scope.names, &scope.folded_names, diagnostics, unsafe_context, overloads, inference);
+            typing.expect_type(&ScalarType::Bool, &condition_ty, *span, diagnostics);
+            let context = expected.get(offset..).unwrap_or_default();
+            let first = assignment_match_arm_types(then_branch, context, &scope.types, &scope.names,
+                &scope.folded_names, typing, diagnostics, unsafe_context, overloads, inference);
+            let second = assignment_match_arm_types(else_branch, context, &scope.types, &scope.names,
+                &scope.folded_names, typing, diagnostics, unsafe_context, overloads, inference);
+            if !match_output_sequences_equal(&first, &second) {
+                diagnostics.push(typing.diagnostic("B0003", "conditional branches must return the same sequence of types", *span));
+            }
+            if let Some(first) = first.first() {
+                inference.record_expression_type(value, first, true);
+            }
+            if first.len() > 1 && before == diagnostics.len() {
+                inference.record_tail_conditional_outputs(value, &first);
+            }
+            outputs.extend(first);
+            continue;
+        }
+        let context = expected.get(offset).and_then(Option::as_ref);
+        let actual = typing.expression_type(value, context, &scope.types, &scope.names,
+            &scope.folded_names, diagnostics, unsafe_context, overloads, inference);
+        let lanes = inference.assignment_result(value)
+            .or_else(|| inference.checked_non_core_call_outputs(value));
+        let actual_types = lanes.map(|lanes| lanes.outputs.iter().map(|out| out.ty.clone()).collect())
+            .unwrap_or_else(|| vec![actual]);
+        for ty in actual_types {
+            let ty = match expected.get(outputs.len()).and_then(Option::as_ref) {
+                Some(context) => {
+                    typing.expect_type(context, &ty, expression_span(value), diagnostics);
+                    // Storage follows the validated receiver representation, e.g.
+                    // a fixed literal initializing an owning runtime array.
+                    context.clone()
+                }
+                None => ty,
+            };
+            outputs.push(ty);
+        }
+    }
+    outputs
 }
 
 fn assignment_type_in_module(
