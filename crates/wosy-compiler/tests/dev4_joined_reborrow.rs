@@ -2194,3 +2194,93 @@ if (inspect(true) != 7 || inspect(false) != 10) { core.system_panic(); };
     assert_ne!(direct, program);
     check(&direct, Expected::Valid);
 }
+
+#[test]
+fn imported_projected_return_uses_the_exact_declared_producer() {
+    let app = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    let relay = SourceIdentity::new("project".into(), "package".into(), "src/relay.w".into(), "r1".into());
+    let decoy = SourceIdentity::new("project".into(), "package".into(), "src/decoy.w".into(), "r1".into());
+    let certified = "%%start\n(bool, *u8)(*u8, bool) pass = fn(view, enabled) { enabled, view };\n%%end";
+    let uncertified = certified.replace("{ enabled, view }",
+        "{ if (!enabled) { core.system_panic(); }; enabled, view }");
+    let program = r#"%%start
+relay = namespace package "src/relay.w";
+u8(bool) inspect = fn(choose) {
+    u8 first = 7;
+    u8 second = 9;
+    *!u8 parent = null;
+    if (choose) { parent = &!first; } else { parent = &!second; };
+    *u8 child = &(*parent);
+    bool flag, *u8 echoed = relay.pass(child, choose);
+    u8 value = *echoed;
+    first = 3;
+    if (flag && first == 3) { value } else { value + 1 }
+};
+if (inspect(true) != 7 || inspect(false) != 10) { core.system_panic(); };
+%%end"#;
+    let live = program.replace("    u8 value = *echoed;\n    first = 3;",
+        "    first = 3;\n    u8 value = *echoed;");
+    assert_ne!(live, program);
+    let declarations = |source: &SourceIdentity, text: &str| {
+        let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
+    };
+    for (target, target_layout) in [("native64", ScalarTargetLayout::NATIVE64), ("wasm32", ScalarTargetLayout::WASM32)] {
+        let prepare = |main: &str, chosen: &str, unchosen: &str| {
+            let root = declarations(&app, main);
+            let namespace = root.namespaces().next().unwrap();
+            let bindings = vec![ScalarNamespaceBinding { binding: namespace.binding.clone(),
+                target: relay.clone(), span: namespace.span }];
+            prepare_scalar_project(vec![(root, bindings),
+                (declarations(&relay, chosen), vec![]), (declarations(&decoy, unchosen), vec![])],
+                vec![app.clone(), relay.clone(), decoy.clone()], ScalarPreparationInputs { target_layout }).unwrap()
+        };
+        let prepared = prepare(program, certified, uncertified);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{target}: {:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).expect("imported projected reference LLVM").to_text();
+        if let Some(out) = std::env::var_os("WOSY_JOINED_IMPORTED_PROJECTED_IR_DIR") {
+            let path = std::path::PathBuf::from(out).join(format!("{target}-project.ll"));
+            std::fs::write(path, ir).unwrap();
+        }
+        let prepared = prepare(program, &uncertified, certified);
+        let build = analyze_scalar_build(&prepared);
+        let reborrow = program.find("&(*parent)").unwrap() as u32;
+        assert!(build.diagnostics().iter().any(|d| d.code == "B0003" && d.labels.first()
+            .is_some_and(|label| label.span.range.start == reborrow)), "{target}: {:?}", build.diagnostics());
+        let prepared = prepare(&live, certified, &uncertified);
+        let build = analyze_scalar_build(&prepared);
+        let write = live.find("first = 3").unwrap() as u32;
+        assert!(build.diagnostics().iter().any(|d| d.code == "B0003"
+            && d.labels.first().is_some_and(|label| label.span.range.start == write)
+            && d.labels.iter().skip(1).any(|label| label.span.range.start == reborrow)),
+            "{target}: {:?}", build.diagnostics());
+    }
+}
+
+#[test]
+fn projected_checked_return_preserves_the_selected_allocation_release_endpoint() {
+    let program = r#"%%start
+(bool, *u8)(*u8, bool) pass = fn(view, enabled) { enabled, view };
+u8(u64, bool) observe = fn(count, choose) {
+    u8[count] first;
+    u8[count] second;
+    first[0] = 7;
+    second[0] = 9;
+    *!u8 parent = null;
+    if (choose) { parent = &!first[0]; } else { parent = &!second[0]; };
+    *u8 child = &(*parent);
+    bool flag, *u8 echoed = pass(child, choose);
+    u8 observed = *echoed;
+    unsafe { core.free(parent); };
+    if (flag) { observed } else { observed + 1 }
+};
+if (observe(2, true) != 7 || observe(2, false) != 10) { core.system_panic(); };
+%%end"#;
+    check_case(program, Expected::Valid, Some("WOSY_JOINED_ALLOCATED_PROJECTED_IR_DIR"));
+    let too_early = program.replace("    u8 observed = *echoed;\n    unsafe { core.free(parent); };",
+        "    unsafe { core.free(parent); };\n    u8 observed = *echoed;");
+    assert_ne!(program, too_early);
+    check(&too_early, Expected::Declined);
+}
