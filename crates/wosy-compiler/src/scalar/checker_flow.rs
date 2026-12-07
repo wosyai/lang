@@ -2698,6 +2698,8 @@ struct IntegerRoots<'a> {
     #[cfg(feature = "internal-checker")]
     projected_scalar_local_write: bool,
     #[cfg(feature = "internal-checker")]
+    parallel_value_arm: Option<BlockOrdinal>,
+    #[cfg(feature = "internal-checker")]
     allow_ordinary_contextual_places: bool,
     #[cfg(feature = "internal-checker")]
     allow_exact_contextual_bool: bool,
@@ -11610,10 +11612,25 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     }
                 }
                 #[cfg(feature = "internal-checker")]
-                if roots.projected_scalar_local_write
-                    || (COLLECT && !USE_IMPORTED_BOUND && roots.allow_extended_scalar_locals
-                        && private_scalar_value_arm_assignment(calls, group))
-                {
+                if COLLECT && !USE_IMPORTED_BOUND && roots.parallel_value_arm == Some(group.block) {
+                    let (binding, ty, rhs) = scalar_value_arm_assignment(calls, group)?;
+                    if let Some(value) = calls.structure.checker_integer_literals.get(&rhs) {
+                        let (destination, actual) = roots.lookup(binding)?;
+                        if actual != ty || destination < roots.parameters { return None; }
+                        let work = roots.ordinary_local_work.get_or_insert(0);
+                        let width = roots.axes.len();
+                        charge_call_work(work, width.saturating_add(1))?;
+                        let mut changes = vec![None; width];
+                        changes[destination] = Some(ParallelScalarSource::Literal(Rc::new(IntegerSet::singleton(value))));
+                        path = path.parallel_overwrite(&changes, work)?;
+                    } else {
+                        let write = projected_scalar_local_write(calls, group)?;
+                        path = apply_projected_scalar_local_write(calls, roots, path, write)?;
+                    }
+                    continue;
+                }
+                #[cfg(feature = "internal-checker")]
+                if roots.projected_scalar_local_write {
                     if let Some(write) = projected_scalar_local_write(calls, group) {
                         path = apply_projected_scalar_local_write(calls, roots, path, write)?;
                         continue;
@@ -14701,11 +14718,14 @@ fn ordinary_parallel_assignment<'a>(
                             // does not replace it. The ordinary cursor must
                             // see the actual authored prefix before any RHS
                             // result is selected.
-                            for (output, operand) in ordinary_parallel_scalar_arm(calls, roots, arm, ty, lane, failures)? {
-                                charge_call_work(roots.ordinary_local_work.get_or_insert(0), sources.len().saturating_add(1))?;
-                                let mut extended = sources.clone();
-                                extended.push(operand);
-                                selected.push((output, extended));
+                            charge_call_work(roots.ordinary_local_work.get_or_insert(0), sources.len().saturating_add(1))?;
+                            for (state, captured) in freeze_parallel_rhs_before_arm(calls, roots, arm, lane, sources.clone())? {
+                                for (output, operand) in ordinary_parallel_scalar_arm(calls, roots, arm, ty, state, &captured, failures)? {
+                                    charge_call_work(roots.ordinary_local_work.get_or_insert(0), captured.len().saturating_add(1))?;
+                                    let mut extended = captured.clone();
+                                    extended.push(operand);
+                                    selected.push((output, extended));
+                                }
                             }
                             continue;
                         }
@@ -14834,19 +14854,18 @@ fn ordinary_parallel_leaf(
     }).collect())
 }
 
-/// A reached RHS may update storage introduced inside its own arm, but
-/// never an enclosing source coordinate while the group is evaluating.
+/// A typed lexical scalar write which is physically in a value arm.
 #[cfg(feature = "internal-checker")]
-pub(super) fn private_scalar_value_arm_assignment(calls: &FunctionCallSites, position: BlockPosition) -> bool {
+pub(super) fn scalar_value_arm_assignment(calls: &FunctionCallSites, position: BlockPosition)
+    -> Option<(&ReferenceBindingId, &ScalarType, OccurrenceOrdinal)>
+{
     if !calls.conditionals.values().any(|conditional| matches!(conditional,
         ConditionalRegion::Value { then_block, else_block, .. }
             if *then_block == position.block || *else_block == position.block))
     {
-        return false;
+        return None;
     }
-    let Some((binding, ty, rhs, destination)) = checked_scalar_assignment(calls, position) else {
-        return false;
-    };
+    let (binding, ty, rhs, destination) = checked_scalar_assignment(calls, position)?;
     let structure = &calls.structure;
     if !is_integer_type(ty) || structure.checked_types.expressions.get(&rhs) != Some(ty)
         || structure.checker_contextual_occurrences.contains(&destination)
@@ -14854,8 +14873,14 @@ pub(super) fn private_scalar_value_arm_assignment(calls: &FunctionCallSites, pos
         || !(structure.checker_integer_literals.contains_key(&rhs)
             || matches!(calls.prepared_plain_name(rhs), Some(PlainNameIdentity::Lexical(_))))
     {
-        return false;
+        return None;
     }
+    Some((binding, ty, rhs))
+}
+
+#[cfg(feature = "internal-checker")]
+fn private_value_arm_binding(calls: &FunctionCallSites, position: BlockPosition, binding: &ReferenceBindingId) -> bool {
+    let structure = &calls.structure;
     structure.blocks.get(position.block.0).is_some_and(|block| block.items.iter()
         .take_while(|item| item.position < position.item)
         .any(|item| matches!(item.kind, BlockItemKind::Binding(_))
@@ -14864,10 +14889,85 @@ pub(super) fn private_scalar_value_arm_assignment(calls: &FunctionCallSites, pos
                     .is_some_and(|local| &local.binding == binding))))
 }
 
+/// Preserve already evaluated operands across a reached later arm which
+/// changes their lexical origin. Only an exact literal or a surviving
+/// pre-state representative can carry a captured value forward.
+#[cfg(feature = "internal-checker")]
+fn freeze_parallel_rhs_before_arm(
+    calls: &FunctionCallSites, roots: &mut IntegerRoots<'_>, arm: BlockOrdinal,
+    lane: IntegerInputs, captured: Vec<ParallelScalarSource>,
+) -> Option<Vec<(IntegerInputs, Vec<ParallelScalarSource>)>> {
+    if captured.is_empty() { return Some(vec![(lane, captured)]); }
+    let width = roots.axes.len();
+    let items = &calls.structure.blocks.get(arm.0)?.items;
+    charge_call_work(roots.ordinary_local_work.get_or_insert(0), items.len().saturating_add(1))?;
+    let mut written = HashSet::new();
+    for item in items {
+        if let BlockItemKind::Assignment { group } = item.kind {
+            let (binding, _, _) = scalar_value_arm_assignment(calls, group)?;
+            if let Some((axis, _)) = roots.lookup(binding) { written.insert(axis); }
+        }
+    }
+    {
+        let affected = |source: &ParallelScalarSource| match source {
+            ParallelScalarSource::Copy(axis) | ParallelScalarSource::Affine(axis, _) => written.contains(axis),
+            ParallelScalarSource::Literal(_) => false,
+        };
+        if !captured.iter().any(affected) { return Some(vec![(lane, captured)]); }
+        let work = roots.ordinary_local_work.get_or_insert(0);
+        let mut output = Vec::new();
+        for row in lane.0 {
+            if row.len() != width || row.entry.is_some() { return None; }
+            let mut saved = Vec::with_capacity(captured.len());
+            charge_call_work(work, captured.len().saturating_add(1))?;
+            for source in &captured {
+                let (axis, outer_transform) = match source {
+                    ParallelScalarSource::Copy(axis) if written.contains(axis) => (*axis, None),
+                    ParallelScalarSource::Affine(axis, transform) if written.contains(axis) => (*axis, Some(transform)),
+                    _ => { saved.push(source.clone()); continue; }
+                };
+                if let Some(exact) = row.get(axis)?.singleton_value() {
+                    let value = outer_transform.map_or_else(|| exact.clone(), |map| map.apply_point(exact));
+                    saved.push(ParallelScalarSource::Literal(Rc::new(IntegerSet::singleton(&value))));
+                    continue;
+                }
+                let origin = row.canonical_axis(axis);
+                let affine = row.affine.as_deref();
+                let equality_cost = (usize::BITS - row.equal_axes().len().leading_zeros()) as usize;
+                let affine_cost = affine.map_or(0, |class|
+                    (usize::BITS - class.members.len().leading_zeros()) as usize);
+                charge_call_work(work, width.saturating_mul(
+                    equality_cost.saturating_add(affine_cost.saturating_mul(2)).saturating_add(4)))?;
+                let (other, relation) = (0..width).filter(|other| !written.contains(other)).find_map(|other| {
+                    let candidate = row.canonical_axis(other);
+                    if candidate == origin {
+                        Some((other, None))
+                    } else {
+                        Some((other, Some(affine?.between(candidate, origin)?)))
+                    }
+                })?;
+                let value = match (outer_transform, relation) {
+                    (None, None) => ParallelScalarSource::Copy(other),
+                    (None, Some(map)) => ParallelScalarSource::Affine(other, map),
+                    (Some(map), None) => ParallelScalarSource::Affine(other, Rc::clone(map)),
+                    (Some(outer), Some(inner)) => {
+                        let map = outer.compose(&inner);
+                        if map.identity_everywhere() { ParallelScalarSource::Copy(other) }
+                        else { ParallelScalarSource::Affine(other, Rc::new(map)) }
+                    }
+                };
+                saved.push(value);
+            }
+            output.push((IntegerInputs(vec![row]), saved));
+        }
+        Some(output)
+    }
+}
+
 #[cfg(feature = "internal-checker")]
 fn ordinary_parallel_scalar_arm<'a>(
     calls: &'a FunctionCallSites, roots: &mut IntegerRoots<'a>, arm: BlockOrdinal, ty: &'a ScalarType,
-    lane: IntegerInputs, failures: &mut Option<&mut IntegerFailureCollection<'a, '_>>,
+    lane: IntegerInputs, earlier: &[ParallelScalarSource], failures: &mut Option<&mut IntegerFailureCollection<'a, '_>>,
 ) -> Option<Vec<(IntegerInputs, ParallelScalarSource)>> {
     let structure = &calls.structure;
     let region = structure.blocks.get(arm.0)?;
@@ -14879,7 +14979,19 @@ fn ordinary_parallel_scalar_arm<'a>(
         })) != Some(&OccurrenceNode::Expression(slot.expression))
         || !prefix.iter().all(|item| match &item.kind {
             BlockItemKind::Evaluation { expression } => structure.checker_directives.contains_key(expression),
-            BlockItemKind::Assignment { group } => private_scalar_value_arm_assignment(calls, *group),
+            BlockItemKind::Assignment { group } => scalar_value_arm_assignment(calls, *group)
+                .is_some_and(|(binding, ty, _)| {
+                    if private_value_arm_binding(calls, *group, binding) { return true; }
+                    // A prior operand with a deferred lexical origin denotes
+                    // its already captured value. Do not move that origin
+                    // until a separate internal temporary can represent it.
+                    roots.lookup(binding).is_some_and(|(axis, actual)| axis >= roots.parameters
+                        && actual == ty && !earlier.iter().any(|saved| match saved {
+                            ParallelScalarSource::Copy(origin) | ParallelScalarSource::Affine(origin, _) =>
+                                *origin == axis,
+                            ParallelScalarSource::Literal(_) => false,
+                        }))
+                }),
             BlockItemKind::Binding(binding) => match (binding.receivers(), &binding.initialization) {
                 ([receiver], BindingInitialization::Outputs(outputs))
                     if receiver.contextual_storage.is_none() && outputs.secondary.is_empty()
@@ -14903,8 +15015,11 @@ fn ordinary_parallel_scalar_arm<'a>(
     let mut cursor = IntegerBlockCursor::new(arm, depth, lane);
     let mut capture_work = 0;
     let mut imports: &mut [Option<ImportedLocal<'a>>] = &mut [];
+    let previous_arm = roots.parallel_value_arm.replace(arm);
     let result = drive_integer_block::<false, true, _, false>(calls, roots, &mut cursor,
-        Some(ty), Some(&mut output), &mut None, failures, &mut imports, (), false, Some(&mut capture_work), None, None)?;
+        Some(ty), Some(&mut output), &mut None, failures, &mut imports, (), false, Some(&mut capture_work), None, None);
+    roots.parallel_value_arm = previous_arm;
+    let result = result?;
     charge_call_work(roots.ordinary_local_work.get_or_insert(0), capture_work)?;
     match result {
         IntegerControl::Returned => {},

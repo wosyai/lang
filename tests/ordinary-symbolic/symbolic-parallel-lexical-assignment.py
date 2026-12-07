@@ -209,7 +209,55 @@ arm_local_copy_write = f"""%%start
         }};
     }};
 %%end"""
+outward_value_arm_write = f"""%%start
+    unit(i8) audit = fn(input) {{
+        i8 first = 2;
+        i8 second = 4;
+        first, second = if (input > 0) {{
+            first = 7;
+            first
+        }} else {{ 5 }}, first;
+        if (input > 0) {{
+            core.require(first == 7, {report(195,"BAD-FIRST")});
+            core.require(second != 7, {report(196,"RHS-SIDE-EFFECT",("branch.json","second"))});
+        }} else {{
+            core.require(second == 2, {report(197,"SIDE-EFFECT-ESCAPED-ELSE")});
+        }};
+    }};
+%%end"""
+prior_singleton_before_clobber = outward_value_arm_write.replace(
+    "first, second = if (input > 0) {\n            first = 7;\n            first\n        } else { 5 }, first;",
+    "first, second = first, if (input > 0) {\n            first = 7;\n            first\n        } else { 5 };"
+).replace("first == 7", "first == 2").replace("second == 2", "second == 5")
+prior_alias_before_clobber = f"""%%start
+    unit(i8) audit = fn(input) {{
+        i8 first = input;
+        i8 second = 4;
+        first, second = first, if (input > 0) {{
+            first = 7;
+            first
+        }} else {{ 5 }};
+        if (input > 0) {{
+            core.require(second == 7, {report(195,"BAD-LATER-RHS")});
+            core.require(first <= 3, {report(196,"CAPTURED-ALIAS",("branch.json","first"))});
+        }} else {{
+            core.require(second == 5, {report(197,"BAD-ELSE")});
+        }};
+    }};
+%%end"""
 cases = (
+    ("captured-singleton-before-outer-clobber", prior_singleton_before_clobber,
+        196, b"RHS-SIDE-EFFECT", b"", {"branch.json": b'{"type":{"kind":"i8"},"value":7}\n'}, {}),
+    ("captured-alias-before-outer-clobber", prior_alias_before_clobber,
+        196, b"CAPTURED-ALIAS", b"", {"branch.json": interval(4,127)}, {}),
+    ("captured-literal-precedes-outward-write", outward_value_arm_write.replace(
+        "first, second = if (input > 0) {\n            first = 7;\n            first\n        } else { 5 }, first;",
+        "first, second = 9, if (input > 0) {\n            first = 7;\n            first\n        } else { 5 };")
+        .replace("first == 7","first == 9").replace("second == 2","second == 5"),
+        196, b"RHS-SIDE-EFFECT", b"",
+        {"branch.json": b'{"type":{"kind":"i8"},"value":7}\n'}, {}),
+    ("outer-write-before-any-capture-observed-by-later-rhs", outward_value_arm_write, 196, b"RHS-SIDE-EFFECT", b"",
+        {"branch.json": b'{"type":{"kind":"i8"},"value":7}\n'}, {}),
     ("private-symbolic-copy-written-in-value-arm", arm_local_copy_write, 196, b"LOCAL-COPY", b"",
         {"branch.json": interval(4,127)}, {}),
     ("affine-reflected-origin", affine_reflect, 196, b"REFLECTED", b"",

@@ -17583,7 +17583,7 @@ fn closed_conditional_scalar_unit(body: &FunctionCallSites) -> bool {
     let has_parallel_write = body.assignments.values().any(|assignment| assignment.destinations().len() > 1);
     let symbolic_writes = has_parallel_write && body.assignments.keys().all(|&(block, item)| {
         let position = super::control::BlockPosition { block, item };
-        super::checker_flow::private_scalar_value_arm_assignment(body, position)
+        super::checker_flow::scalar_value_arm_assignment(body, position).is_some()
         || super::checker_flow::exact_lexical_scalar_assignment_members(body, position)
             .is_some_and(|members| members.len() > 1 && members.into_iter().all(|(_, ty, expr, _)| {
             matches!(body.prepared_plain_name(expr), Some(super::reference::PlainNameIdentity::Lexical(_)))
