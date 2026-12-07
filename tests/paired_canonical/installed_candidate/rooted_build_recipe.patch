@@ -793,10 +793,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..82e0eab
+index 0000000..d66f737
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,748 @@
+@@ -0,0 +1,781 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -1150,9 +1150,26 @@ index 0000000..82e0eab
 +    project: &Path, inputs: &[DependencyArtifactVariant<'_>],
 +    cas: &super::objects::ArtifactObjects, store: &wosy_daemon::SourceStore,
 +) -> Result<Vec<Option<SelectedLockedArtifact>>> {
++    select_catalogue_roster_in(project, inputs, cas, store, None)
++}
++
++pub(super) fn select_catalogue_roster_for_selected_source(
++    selected: &wosy_protocol::BuildSourceSelection, inputs: &[DependencyArtifactVariant<'_>],
++    cas: &super::objects::ArtifactObjects, store: &wosy_daemon::SourceStore,
++) -> Result<Vec<Option<SelectedLockedArtifact>>> {
++    select_catalogue_roster_in(Path::new(&selected.project), inputs, cas, store, Some(selected))
++}
++
++fn select_catalogue_roster_in(
++    project: &Path, inputs: &[DependencyArtifactVariant<'_>],
++    cas: &super::objects::ArtifactObjects, store: &wosy_daemon::SourceStore,
++    source: Option<&wosy_protocol::BuildSourceSelection>,
++) -> Result<Vec<Option<SelectedLockedArtifact>>> {
++    let mut locks = BTreeMap::new();
 +    let mut authorities = BTreeMap::new();
 +    for (dependency, (base, manifest)) in observe_locked_git_roster(project, inputs.iter().map(|input| input.dependency))? {
 +        if let Some(authority) = LockedArtifactAuthority::from_observed_manifest(base.revision(), manifest)? {
++            locks.insert(dependency, base.locked().clone());
 +            authorities.insert(dependency, authority);
 +        }
 +    }
@@ -1165,7 +1182,12 @@ index 0000000..82e0eab
 +        requests.push((key, authority.revision.as_str(), authority.keys.keys().map(String::as_str).collect()));
 +    }
 +    let mut selected = std::iter::repeat_with(|| None).take(inputs.len()).collect::<Vec<_>>();
-+    let offers = store.artifact_roster_candidates(&requests)?;
++    if requests.is_empty() { return Ok(selected); }
++    let offers = match source {
++        Some(source) => store.locked_artifact_roster_candidates_at_source(source,
++            &locks.iter().map(|(&name, identity)| (name, identity)).collect::<Vec<_>>(), &requests)?,
++        None => store.artifact_roster_candidates(&requests)?,
++    };
 +    for (position, offers) in slots.into_iter().zip(offers) {
 +        let input = &inputs[position];
 +        let authority = authorities.get(input.dependency).expect("request created from selected lock");
@@ -1499,6 +1521,17 @@ index 0000000..82e0eab
 +        let graph = runtime.block_on(async { wosy_daemon::SourceStore::open(&graph_path, 1 << 20) }).unwrap();
 +        assert_eq!(select_catalogue_artifact(&consumer, "leaf", &roots, &codegen, &cas, &graph)
 +            .unwrap().unwrap().image.digest, digest);
++        let rooted_variants = [
++            DependencyArtifactVariant { dependency: "leaf", roots: &roots, codegen: &codegen },
++            DependencyArtifactVariant { dependency: "leaf", roots: &other_roots, codegen: &other_codegen },
++        ];
++        let rooted = select_catalogue_roster_for_selected_source(&selected, &rooted_variants, &cas, &graph).unwrap();
++        assert_eq!(rooted.iter().map(|variant| variant.as_ref().map(|selected| selected.image.digest)).collect::<Vec<_>>(),
++            vec![Some(digest), Some(other_digest)]);
++        let wrong_scope = wosy_protocol::BuildSourceSelection {
++            target: "not-selected".into(), ..selected.clone()
++        };
++        assert!(select_catalogue_roster_for_selected_source(&wrong_scope, &rooted_variants, &cas, &graph).is_err());
 +        let (missing_roots, mut missing_codegen) = inputs();
 +        missing_codegen.profile = "unbuilt".into();
 +        let twig = LockedArtifactAuthority::read(&consumer, "twig").unwrap().unwrap();
@@ -15212,10 +15245,10 @@ index 4b59835..369ae84 100644
      let parsed = parse_source(source.clone(), text.into(), &[]);
 diff --git a/crates/wosy-daemon/src/artifact_catalogue.rs b/crates/wosy-daemon/src/artifact_catalogue.rs
 new file mode 100644
-index 0000000..de3f5c0
+index 0000000..55960e3
 --- /dev/null
 +++ b/crates/wosy-daemon/src/artifact_catalogue.rs
-@@ -0,0 +1,303 @@
+@@ -0,0 +1,326 @@
 +//! The durable index for candidate artifact metadata. This is deliberately
 +//! not an authorization boundary: a candidate pinned to a key does not
 +//! constitute signature, binary, or source-retention admission.
@@ -15431,8 +15464,31 @@ index 0000000..de3f5c0
 +        &self, requests: &[(NodeId, &'a str, Vec<&'a str>)],
 +    ) -> Result<Vec<Vec<ArtifactCatalogueOffer>>> {
 +        let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
++        Self::artifact_roster_candidates_in(&tx, requests)
++    }
++
++    /// Look up untrusted envelopes under the exact immutable selected
++    /// lock and one catalogue snapshot, while holding the selected source.
++    #[doc(hidden)]
++    pub fn locked_artifact_roster_candidates_at_source<'a>(
++        &self, selected: &BuildSourceSelection,
++        authorities: &[(&str, &wosy_project::packages::LockedInputId)],
++        requests: &[(NodeId, &'a str, Vec<&'a str>)],
++    ) -> Result<Vec<Vec<ArtifactCatalogueOffer>>> {
++        if authorities.is_empty() {
++            return Err("signed artifact lookup requires a rooted dependency authority".into());
++        }
++        let (tx, _read) = self.begin_source_read(selected.root)?
++            .ok_or("accepted artifact requires an already published source")?;
++        require_selected_locks(&tx, selected, authorities)?;
++        Self::artifact_roster_candidates_in(&tx, requests)
++    }
++
++    fn artifact_roster_candidates_in<'a>(
++        tx: &Transaction, requests: &[(NodeId, &'a str, Vec<&'a str>)],
++    ) -> Result<Vec<Vec<ArtifactCatalogueOffer>>> {
 +        requests.iter().map(|(artifact, revision, signers)|
-+            Self::artifact_candidates_in(&tx, *artifact, revision, signers.iter().copied())
++            Self::artifact_candidates_in(tx, *artifact, revision, signers.iter().copied())
 +        ).collect()
 +    }
 +
