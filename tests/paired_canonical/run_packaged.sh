@@ -48,7 +48,17 @@ if [[ -n ${WOSY_BUILD_SLOT:-} ]]; then slot=("$WOSY_BUILD_SLOT"); shared_slot=ye
     # Cargo output links that are identical to an already pinned test image.
     # Dependencies, other executable inodes and the ordinary companion
     # build are untouched. The three test pins drain outside the build slot.
-    local image
+    local image owner
+    owner="$stage/libexec/wosy-main-flow-owner"
+    if [[ -f "$owner" ]]; then
+      # Both the uninstrumented and observed stages still hold this inode
+      # during acceptance; its Cargo aliases should not survive the run.
+      if [[ "$CARGO_TARGET_DIR/release/wosy-main-flow-owner" -ef "$owner" ]]; then
+        rm -- "$CARGO_TARGET_DIR/release/wosy-main-flow-owner"
+      fi
+      find "$CARGO_TARGET_DIR/release/deps" -maxdepth 1 -type f -name "wosy_main_flow_owner-*" \
+        -samefile "$owner" -delete
+    fi
     for image in "$stage/incumbent" "$stage/bin/wosy" "$stage/observed/bin/wosy"; do
       [[ -f $image ]] || continue
       if [[ "$CARGO_TARGET_DIR/debug/wosy" -ef "$image" ]]; then

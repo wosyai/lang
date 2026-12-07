@@ -564,7 +564,11 @@ startup();
             entry.write_text(program.replace("[INPUT]", "false"))
             initial = invoke(binary, warm, profile, flags)
             assert initial == (0, b"", b"", {}), (profile, flags, initial)
-            assert (warm / ".wosy/incremental-daemon").is_dir()
+            # The installed trust exchange is currently selected only by
+            # --main-flow-only --all-errors. Also keep diagnostic-quota
+            # parity in the unchanged one-error frontdoor without counting
+            # it as an evaluation that used the companion or SurrealKV.
+            assert (warm / ".wosy/incremental-daemon").is_dir() == all_errors
             for project in (cold, reference):
                 fixture(project, "true", single=True).write_text(program.replace("[INPUT]", "true"))
             entry.write_text(program.replace("[INPUT]", "true"))
