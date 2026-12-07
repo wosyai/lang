@@ -12811,7 +12811,7 @@ index 0da7fd3..1b39692 100644
          image: NodeId, selected: super::rooted_llvm::NamedArtifactSourceInput, order: &RootedOrder,
      ) -> Self {
 diff --git a/crates/wosy-daemon/src/source_proposal.rs b/crates/wosy-daemon/src/source_proposal.rs
-index 56bd171..dfcf6b5 100644
+index 56bd171..daf28d9 100644
 --- a/crates/wosy-daemon/src/source_proposal.rs
 +++ b/crates/wosy-daemon/src/source_proposal.rs
 @@ -327,7 +327,7 @@ pub(super) fn ordered_closed_input_key(
@@ -12865,15 +12865,97 @@ index 56bd171..dfcf6b5 100644
      compiler_image: NodeId,
      id: &'a str,
      target: &'a str,
-@@ -563,7 +566,7 @@ fn decode_owned_concrete_results(
+@@ -541,7 +544,9 @@ fn decode_owned_concrete_results(
+     selected: OwnedConcreteComptimeScope<'_>, evaluators: &[wosy_compiler::BoundedStartupWasip1Evaluator],
+     expected: &[PreparedPairEvaluatorShape], executed: &wosy_project::packages::OwnedLocalComptimeExecution,
+ ) -> Result<PairDecodedResults> {
+-    use wosy_protocol::{ComptimeResultRoot, ComptimeValue};
++    use wosy_protocol::{BuildSourceSelection, ComptimeValue};
++    use wosy_protocol::comptime_activation::{ComptimeActivation, ComptimeSubmission, ComptimeTerminal,
++        ComptimeTerminalBinding};
+     let observed = executed.observed();
+     let executions = executed.pairs();
+     let attempt = executed.attempt();
+@@ -563,36 +568,61 @@ fn decode_owned_concrete_results(
 
      let (_, builder) = tools.builder();
      let (_, runner) = tools.runner();
 -    let inputs = concrete_comptime_input_roster(selected.authored_cst, selected.id, selected.compiler_image,
 +    let inputs = concrete_comptime_input_roster(selected.site_source, selected.id, selected.compiler_image,
          selected.target, selected.profile, observed, expected)?;
-     let mut results = Vec::with_capacity(executions.len());
-     let mut values = Vec::with_capacity(executions.len());
+-    let mut results = Vec::with_capacity(executions.len());
+-    let mut values = Vec::with_capacity(executions.len());
+-    let mut modules = Vec::with_capacity(executions.len());
+-    let mut observed_evaluators = Vec::with_capacity(executions.len());
+-    let mut evidence = Vec::with_capacity(executions.len());
+-    for (((expected, evaluator), receipt), inputs) in expected.iter().zip(evaluators).zip(executions).zip(inputs) {
+-        if expected.fragment_ir.0 != *receipt.ir().as_bytes()
++    let operation_sequence = u64::try_from(selected.generation)?;
++    let mut keys = Vec::with_capacity(inputs.len());
++    let mut roster = Vec::with_capacity(inputs.len());
++    let mut terminals = Vec::with_capacity(inputs.len());
++    for (ordinal, ((shape, receipt), owned)) in expected.iter().zip(executions).zip(&inputs).enumerate() {
++        if shape.fragment_ir.0 != *receipt.ir().as_bytes()
+             || !matches_owned_comptime_tool(observed.project(), receipt.builder(), &builder.command, &builder.args, 3)
+             || !matches_owned_comptime_tool(observed.project(), receipt.runner(), &runner.command, &runner.args, 1)
+         {
+             return Err("owned comptime terminal differs from the selected evaluator or invocation".into());
+         }
+-        let decoded = evaluator.parse_stdout(receipt.runner().stdout(), selected.max_stdout)
++        let name = match shape.result_type {
++            wosy_compiler::ScalarType::Bool => "bool",
++            wosy_compiler::ScalarType::I32 => "i32",
++            wosy_compiler::ScalarType::U32 => "u32",
++            _ => return Err("owned comptime selected an unsupported result shape".into()),
++        };
++        let key = owned.clone().key()?;
++        keys.push(key);
++        roster.push(ComptimeTerminalBinding { key: key.identity(), fragment_ir: shape.fragment_ir,
++            result_shape: comptime_digest("Wosy resolved comptime scalar type v1", &name)? });
++        terminals.push(ComptimeTerminal { ordinal, fragment_ir: shape.fragment_ir,
++            stdout: receipt.runner().stdout().to_vec() });
++    }
++    let activation = ComptimeActivation {
++        source: BuildSourceSelection {
++            root: selected.root, project: selected.project.to_str().ok_or("non-UTF-8 project identity")?.to_owned(),
++            target: selected.target.to_owned(),
++        },
++        profile: selected.profile.to_owned(), configuration: selected.configuration_inputs,
++        authored_cst: selected.authored_cst, evaluator_image: selected.compiler_image,
++        operation_sequence, roster,
++    };
++    let submission = ComptimeSubmission { activation: activation.identity()?, terminals };
++    let mut values = Vec::with_capacity(executions.len());
++    let mut modules = Vec::with_capacity(executions.len());
++    let mut observed_evaluators = Vec::with_capacity(executions.len());
++    let mut evidence = Vec::with_capacity(executions.len());
++    let (root, members) = activation.finish(submission, &keys, |ordinal, key, bound_type, stdout| {
++        let receipt = &executions[ordinal];
++        let decoded = evaluators[ordinal].parse_stdout(stdout, selected.max_stdout)
+             .map_err(|error| format!("owned comptime stdout failed typed decoding: {error:?}"))?;
+-        let (type_name, value) = canonical_comptime_scalar(&expected.result_type, &decoded)?;
+-        let key = inputs.clone().key()?;
++        let (type_name, value) = canonical_comptime_scalar(&expected[ordinal].result_type, &decoded)?;
+         let resolved_type = comptime_digest("Wosy resolved comptime scalar type v1", &type_name)?;
++        if resolved_type != bound_type { return Err("owned comptime result changed type".into()); }
+         let result = key.identify_result(resolved_type, &ComptimeValue::Scalar(value.clone()))?;
+         observed_evaluators.push(evaluator_observation(key, result, receipt, selected.id, resolved_type, value.clone()));
+-        evidence.push(OwnedComptimeMemberEvidence { inputs, resolved_type, value,
+-            stdout: receipt.runner().stdout().to_vec() });
+-        results.push(result);
++        evidence.push(OwnedComptimeMemberEvidence { inputs: inputs[ordinal].clone(), resolved_type, value,
++            stdout: stdout.to_vec() });
+         values.push(decoded);
+         modules.push(NodeId(*receipt.module().as_bytes()));
+-    }
+-    let (root, members) = ComptimeResultRoot::identify_with_members(
+-        selected.root, selected.target, selected.profile, results,
+-    )?;
++        Ok(result)
++    })?;
+     Ok(PairDecodedResults { root, members, values, modules, observed_evaluators, evidence })
+ }
+
 diff --git a/crates/wosy-project/src/lib.rs b/crates/wosy-project/src/lib.rs
 index 40c15b3..8356507 100644
 --- a/crates/wosy-project/src/lib.rs

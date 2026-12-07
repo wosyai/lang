@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "1cdb997c5ebfa74049b260376d039bcf9c38bc61",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "cf6c6284aeb2b9026f2b2972d5e20993b3270b2e0c5053593347fd1aed54bb74",
+  "patch_sha256": "50b6c7d3790c45107203a65b933b75abc9c52d896b296f2f13f3ed6a48eb4b33",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -1688,7 +1688,7 @@
       "path": "crates/wosy-daemon/src/source_proposal.rs",
       "base": "dev6",
       "base_sha256": "e650ae8b402bfae94718e89c28f9400fec728895eb87e710549b28358a822442",
-      "sha256": "27d0ddec78a0c27ea072a566f504ddedf4f44021ed085280893666d2a2b8f47b"
+      "sha256": "5159bfade5dbad2a5785fb7d329d8a19b858ddb2fcd468efd1dfaf2c602391f6"
     },
     {
       "path": "crates/wosy-daemon/src/source_reconciliation.rs",
