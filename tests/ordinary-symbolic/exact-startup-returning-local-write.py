@@ -85,6 +85,8 @@ sequential = nested.replace(
     "i8 received = revise(entry);\n        i8 next = revise(received);\n        next",
 )
 
+sequential_computed = sequential.replace("current\n    }", "current + 1\n    }").replace("saved != 7", "saved != 9")
+
 cases = (
     ("unreached-effect", conditional,
         (196, b"PRIOR", {}), (196, b"PRIORUNCHANGED-OLDRETURNED-SELECTED",
@@ -93,6 +95,8 @@ cases = (
     ("tail-local-write", tail_forward,
         (188, b"REVISED", nested_files), (188, b"REVISEDAFTER-WRITE", nested_files)),
     ("sequential-local-continuations", sequential,
+        (188, b"REVISED", {}), (188, b"REVISEDREVISEDAFTER-WRITE", {})),
+    ("sequential-computed-returns", sequential_computed,
         (188, b"REVISED", {}), (188, b"REVISEDREVISEDAFTER-WRITE", {})),
     ("nested-local-write", nested,
         (188, b"REVISED", nested_files), (188, b"REVISEDAFTER-WRITE", nested_files)),

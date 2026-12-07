@@ -5292,6 +5292,8 @@ struct IntegerPairReturnPartition {
 }
 
 enum ComputedIntegerReturn {
+    #[cfg(feature = "internal-checker")]
+    Exact(BigInt),
     Projected(IntegerReturnPartition, Option<usize>),
     Pair(IntegerPairReturnPartition),
     #[cfg(feature = "internal-checker")]
@@ -11136,6 +11138,28 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         let [left, right] = operands.map(|operand| {
                             (structure.checker_integer_literals.get(&operand), axis(operand))
                         });
+                        if roots.exact_returning_local_writes && roots.projected_entry_axis.is_none()
+                            && !roots.named_pair_rectangles && roots.independent_product.is_none()
+                        {
+                            // A reached lexical rewrite owns one concrete row. Resolve
+                            // operands from that row, never from the original tuple.
+                            let [row] = path.0.as_slice() else { return None; };
+                            if row.affine.is_some() || row.entry.is_some() || at != 0 || !target.is_empty() {
+                                return None;
+                            }
+                            if operands.iter().any(|operand| structure.checked_types.expressions.get(operand) != Some(ty)
+                                || structure.checker_contextual_occurrences.contains(operand)) { return None; }
+                            let ComputedRowInteger::Singleton(value) =
+                                compute_row_integer_operation(row, operation, left, right, &min, &max)?
+                            else { return None; };
+                            if let Some((source, trace)) = &roots.startup_trace {
+                                trace.try_borrow_mut().ok()?.append(super::checker_project::failure_search::PathStep::Output(
+                                    wosy_syntax::SourceSpan::new((*source).clone(), slot.span)))?;
+                            }
+                            target.push((at, ComputedIntegerReturn::Exact(value)));
+                            path = IntegerInputs::default();
+                            continue;
+                        }
                         for row in &path.0 {
                             if roots.named_pair_rectangles {
                                 row.require_named_pair_entry(roots.named_pair_bool_axis, work)?;
@@ -13526,12 +13550,17 @@ impl<'a> ExactCallCursor<'a> {
         let projected_return = self.projected_slot.is_some() || self.projected_pair.is_some();
         #[cfg(feature = "internal-checker")]
         let projected_return = projected_return || self.roots.independent_product.is_some();
+        #[cfg(feature = "internal-checker")]
+        let exact_mutated_return = self.roots.exact_returning_local_writes && !projected_return
+            && self.discarded_return.is_none() && COLLECT;
+        #[cfg(not(feature = "internal-checker"))]
+        let exact_mutated_return = false;
         let control = drive_integer_block::<false, COLLECT, _, true>(
             calls, &mut self.roots, &mut self.block, self.tail, returns, &mut handle_call,
             &mut Some(&mut failures), &mut imports, (), suspend_integer,
-            projected_return.then_some(&mut self.return_capture_work),
-            (allow_ordinary_computed_returns && suspend_integer && self.tail.is_some_and(is_integer_type)
-                && projected_return)
+            (projected_return || exact_mutated_return).then_some(&mut self.return_capture_work),
+            (suspend_integer && self.tail.is_some_and(is_integer_type)
+                && ((allow_ordinary_computed_returns && projected_return) || exact_mutated_return))
                 .then_some(&mut self.computed_returns),
             self.discarded_return.as_mut(),
         )?;
@@ -13664,6 +13693,12 @@ impl<'a> ExactCallCursor<'a> {
                     pieces.push(piece);
                 }
                 ActualCallResult::PartitionedInteger(pieces)
+            }
+            #[cfg(feature = "internal-checker")]
+            (Some(_), IntegerControl::Returned) if exact_mutated_return && !self.computed_returns.is_empty() => {
+                let [(0, ComputedIntegerReturn::Exact(value))] = self.computed_returns.as_slice() else { return None; };
+                if !self.returned.is_empty() { return None; }
+                ActualCallResult::Integer(value.clone())
             }
             (Some(_), IntegerControl::Returned) => {
                 let [path] = self.returned.as_slice() else { return None; };
