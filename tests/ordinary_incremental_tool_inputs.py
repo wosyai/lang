@@ -279,16 +279,19 @@ def verify_layout_switch(root):
     path.write_text(saved.replace('"native"', '"wasm"').replace('output = "wasm"', 'output = "wasm-wasip1"'))
     expect_stale(root)
     wasm, wasm_digest, _, _ = build(root, False)
-    # The scalar program has no pointer-sized operation. Equal raw bytes
-    # still don't make the other compiler-facing layout reusable.
-    assert wasm_digest == native_digest and Path(wasm["executable"]).read_bytes().startswith(b"\x00asm")
+    # A layout change is a miss whether the compiler emits identical LLVM
+    # or includes target-specific metadata in the partition. Test the actual
+    # selected executable and the next warm hit, not incidental LLVM bytes
+    # across different layouts.
+    assert Path(wasm["executable"]).read_bytes().startswith(b"\x00asm")
     require_runner(root, "runner-v1", "alpha")
     assert build(root, True)[1] == wasm_digest
     path.write_text(saved)
     expect_stale(root)
     # The layout transition was a miss. Returning to Native64 is a hit.
-    _, restored_digest, _, _ = build(root, True)
-    assert restored_digest == native_digest and first.read_bytes() == native_bytes
+    restored, restored_digest, _, _ = build(root, True)
+    assert restored_digest == native_digest
+    assert Path(restored["executable"]).read_bytes() == native_bytes
     require_runner(root, "runner-v1", "alpha")
     assert len(read_ledger(root, "build-ledger")) == 5
     print(json.dumps({"same_profile_layout_switch": "Native64 to Wasm32 and back", "actual_builders": 5}))
