@@ -7823,14 +7823,18 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             && parent.source == completed.source && !std::ptr::eq(parent.body, completed.body)
                             && closed_local_startup_scalar_edge(parent.body, parent.source,
                                 parent.plain_unit_frame, completed.body, effect);
-                        if local_scalar && matches!(effect, ExactCallEffect::Scalar {
-                            binding: Some(_), ty: ScalarType::Bool, ..
-                        }) && matches!(&result, ActualCallResult::EmptyScalar)
-                            && (Self::exact_boolean_narrow_body_has_supported_shape(completed.body)
-                                || closed_startup_bool_chain_frame(completed.body, completed.source))
+                        let exact_scalar_pruned = match effect {
+                            ExactCallEffect::Scalar { binding: Some(_), ty: ScalarType::Bool, .. } =>
+                                Self::exact_boolean_narrow_body_has_supported_shape(completed.body)
+                                    || closed_startup_bool_chain_frame(completed.body, completed.source),
+                            ExactCallEffect::Scalar { binding: Some(_), ty, .. } if is_integer_type(ty) =>
+                                self.exact_integer_narrow_shape(completed.body, ty, collection.is_some()),
+                            _ => false,
+                        };
+                        if local_scalar && matches!(&result, ActualCallResult::EmptyScalar) && exact_scalar_pruned
                         {
                             // The verified Narrow cut the exact child row.
-                            // No Boolean return, binding or following branch exists.
+                            // No scalar return, binding or following branch exists.
                             drop(trace_state);
                             parent.cursor.resume(effect, caller_axis, result).ok_or(ProjectCheck::Unsupported)?;
                             continue;
@@ -17204,8 +17208,10 @@ fn closed_local_startup_scalar_edge(
     let ExactCallEffect::Scalar { binding, ty, .. } = effect else { return false; };
     let reached_unit = plain_unit && closed_actual_unit_with_scalar_history_frame(parent);
     if is_integer_type(ty) {
-        binding.is_some() && (reached_unit || closed_pure_integer_chain_frame(parent, source))
-            && closed_pure_integer_chain_frame(child, source)
+        binding.is_some()
+            && ((reached_unit && closed_startup_scalar_history(child))
+                || ((reached_unit || closed_pure_integer_chain_frame(parent, source))
+                    && closed_pure_integer_chain_frame(child, source)))
     } else {
         *ty == ScalarType::Bool && (reached_unit || closed_startup_bool_chain_frame(parent, source))
             && (if binding.is_some() { has_bound_startup_bool_return(parent, effect.occurrence()) }
