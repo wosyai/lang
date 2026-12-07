@@ -510,10 +510,10 @@ index dfe6ec2..44c0276 100644
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/objects.rs b/crates/wosy-cli/src/artifact_reuse/objects.rs
 new file mode 100644
-index 0000000..a74a4c3
+index 0000000..79dac58
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/objects.rs
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,245 @@
 +//! Candidate CAS admission for bytes whose exact artifact inputs and signer
 +//! have already been checked. This module neither selects nor runs an artifact.
 +use std::{
@@ -591,11 +591,38 @@ index 0000000..a74a4c3
 +    /// descriptors. A symlink in an intermediate directory is not an
 +    /// implicit source of otherwise signature-valid cache bytes.
 +    pub(super) fn open_project(project: &Path) -> io::Result<Self> {
-+        use rustix::fs::{open, openat, Mode, OFlags};
++        Self::project_directory(project, false)
++    }
++
++    /// Called only once the entire incoming roster and its exact source
++    /// lock have verified. This is the same directory that Build reads.
++    pub(super) fn provision_project(project: &Path) -> io::Result<Self> {
++        Self::project_directory(project, true)
++    }
++
++    fn project_directory(project: &Path, provision: bool) -> io::Result<Self> {
++        use rustix::fs::{mkdirat, openat, openat2, Mode, OFlags, ResolveFlags, CWD};
 +        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-+        let mut current = File::from(open(project, flags, Mode::empty())?);
++        let mut current = File::from(openat2(CWD, project, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS)?);
++        let owner = rustix::process::geteuid().as_raw();
 +        for name in [".wosy", "cas", "artifacts"] {
-+            current = File::from(openat(&current, name, flags, Mode::empty())?);
++            let child = match openat(&current, name, flags, Mode::empty()) {
++                Err(rustix::io::Errno::NOENT) if provision => {
++                    match mkdirat(&current, name, Mode::RUSR | Mode::WUSR | Mode::XUSR) {
++                        Ok(()) | Err(rustix::io::Errno::EXIST) => {},
++                        Err(error) => return Err(error.into()),
++                    }
++                    openat(&current, name, flags, Mode::empty())?
++                }
++                outcome => outcome?,
++            };
++            let child = File::from(child);
++            let metadata = child.metadata()?;
++            if metadata.uid() != owner || metadata.permissions().mode() & 0o022 != 0 {
++                return Err(io::Error::other("artifact CAS path contains a writable or unowned ancestor"));
++            }
++            if provision { current.sync_all()?; }
++            current = child;
 +        }
 +        Self::owned_directory(current)
 +    }
@@ -849,10 +876,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..c62737e
+index 0000000..dc3d0b2
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,1053 @@
+@@ -0,0 +1,1059 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -1229,7 +1256,7 @@ index 0000000..c62737e
 +    project: &Path, inputs: &[IncomingDependencyArtifact<'_>],
 +    cas: &super::objects::ArtifactObjects, store: &wosy_daemon::SourceStore,
 +) -> Result<Option<Vec<SelectedLockedArtifact>>> {
-+    record_catalogue_roster_in(project, inputs, cas, store, None).await
++    record_catalogue_roster_in(project, inputs, Some(cas), store, None).await
 +}
 +
 +/// Do not replace snapshot provenance with a newer worktree lock even
@@ -1237,14 +1264,14 @@ index 0000000..c62737e
 +/// inputs must match the authored root used to obtain codegen identities.
 +pub(super) async fn record_catalogue_roster_for_selected_source(
 +    selected: &wosy_protocol::BuildSourceSelection,
-+    inputs: &[IncomingDependencyArtifact<'_>], cas: &super::objects::ArtifactObjects,
++    inputs: &[IncomingDependencyArtifact<'_>],
 +    store: &wosy_daemon::SourceStore,
 +) -> Result<Option<Vec<SelectedLockedArtifact>>> {
-+    record_catalogue_roster_in(Path::new(&selected.project), inputs, cas, store, Some(selected)).await
++    record_catalogue_roster_in(Path::new(&selected.project), inputs, None, store, Some(selected)).await
 +}
 +
 +async fn record_catalogue_roster_in(
-+    project: &Path, inputs: &[IncomingDependencyArtifact<'_>], cas: &super::objects::ArtifactObjects,
++    project: &Path, inputs: &[IncomingDependencyArtifact<'_>], cas: Option<&super::objects::ArtifactObjects>,
 +    store: &wosy_daemon::SourceStore, source: Option<&wosy_protocol::BuildSourceSelection>,
 +) -> Result<Option<Vec<SelectedLockedArtifact>>> {
 +    let mut locks = BTreeMap::new();
@@ -1282,6 +1309,12 @@ index 0000000..c62737e
 +    if let Some(source) = source.filter(|_| !verified.is_empty()) {
 +        store.verify_locked_artifact_source(source, &observed_locks)?;
 +    }
++    if verified.is_empty() { return Ok(Some(Vec::new())); }
++    let local_cas;
++    let cas = match cas {
++        Some(cas) => cas,
++        None => { local_cas = super::objects::ArtifactObjects::provision_project(project)?; &local_cas },
++    };
 +    let mut selected = Vec::with_capacity(verified.len());
 +    for (input, digest) in verified {
 +        let object = cas.admit(input.bytes, digest, input.offer.binary_length)?;
@@ -1678,8 +1711,13 @@ index 0000000..c62737e
 +        let after_edit = state.replay("app", crate::source_state::ReplaySource::Selected).unwrap().unwrap().source;
 +        assert_eq!(graph.plan_source_retention(newer.root, &[selected.root], &[], 20_000)
 +            .unwrap().candidate_roots, 1);
++        let default_cache = consumer.join(".wosy/cas/artifacts");
++        assert!(runtime.block_on(record_catalogue_roster_for_selected_source(
++            &selected, &roster_input(b"wrong payload"), &graph)).unwrap().is_none());
++        assert!(!default_cache.exists(), "unauthenticated roster must not create project CAS");
 +        assert_eq!(runtime.block_on(record_catalogue_roster_for_selected_source(
-+            &selected, &roster_input(other_binary), &cas, &graph)).unwrap().unwrap().len(), 2);
++            &selected, &roster_input(other_binary), &graph)).unwrap().unwrap().len(), 2);
++        assert!(default_cache.join(digest.to_hex().as_str()).is_file());
 +        assert_eq!(graph.plan_source_retention(newer.root, &[selected.root], &[], 20_000)
 +            .unwrap().candidate_roots, 0, "the authenticated signed outputs must protect their authored closure");
 +        runtime.block_on(graph.close()).unwrap();
@@ -1810,13 +1848,6 @@ index 0000000..c62737e
 +        };
 +        assert!(current.select(vec![("main".into(), vec![offer.clone()])]).unwrap().is_empty(),
 +            "optional corrupt bytes must leave this source variant for its ordinary builder");
-+        let standard_cache = consumer.join(".wosy/cas/artifacts");
-+        std::fs::create_dir_all(standard_cache.parent().unwrap()).unwrap();
-+        std::fs::create_dir(&standard_cache).unwrap();
-+        std::fs::set_permissions(&standard_cache, std::fs::Permissions::from_mode(0o700)).unwrap();
-+        let standard = super::super::objects::ArtifactObjects::open_project(&consumer).unwrap();
-+        standard.admit(binary.as_slice(), digest, binary.len() as u64).unwrap();
-+
 +        let build_root = consumer.join("build-tool-fixture");
 +        std::fs::write(&build_root, b"fixture-selected-codegen").unwrap();
 +        std::fs::set_permissions(&build_root, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1856,6 +1887,8 @@ index 0000000..c62737e
 +        std::os::unix::fs::symlink(consumer.join(".wosy"), alias.join(".wosy")).unwrap();
 +        assert!(super::super::objects::ArtifactObjects::open_project(&alias).is_err(),
 +            "an intermediate symlink must not select a different workspace's cache");
++        assert!(super::super::objects::ArtifactObjects::provision_project(&alias).is_err(),
++            "receiving a roster cannot follow an intermediate symlink either");
 +        let wrong_scope = wosy_protocol::BuildSourceSelection {
 +            target: "not-selected".into(), ..selected.clone()
 +        };
@@ -10840,15 +10873,20 @@ index 31ce44b..26e89d3 100644
          drop(worker);
          Arc::into_inner(store).unwrap().close().await.unwrap();
 diff --git a/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs b/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs
-index 7edddfa..728d99b 100644
+index 7edddfa..426de48 100644
 --- a/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs
 +++ b/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs
-@@ -60,7 +60,12 @@ Level0 layer0 = {{ .value = seed ^ 0; }};").unwrap();
+@@ -59,8 +59,17 @@ Level0 layer0 = {{ .value = seed ^ 0; }};").unwrap();
+     text
  }
 
++fn compiler_binary() -> std::ffi::OsString {
++    std::env::var_os("WOSY_TEST_TYPED_COMPILER").unwrap_or_else(|| env!("CARGO_BIN_EXE_wosy").into())
++}
++
  fn cli(root: &Path, command: &str, opted_in: bool) -> Output {
 -    let mut process = Command::new(env!("CARGO_BIN_EXE_wosy"));
-+    let compiler = env!("CARGO_BIN_EXE_wosy");
++    let compiler = compiler_binary();
 +    let slot = (command == "build").then(|| std::env::var_os("WOSY_TEST_WASI_BUILD_SLOT")).flatten();
 +    let mut process = match slot {
 +        Some(slot) => { let mut process = Command::new(slot); process.arg(compiler); process }
@@ -10857,7 +10895,16 @@ index 7edddfa..728d99b 100644
      process.current_dir(root).args([command, "app", "--profile", "dev"]).env_remove("WOSY_INCREMENTAL");
      if opted_in { process.env("WOSY_INCREMENTAL", "1"); }
      process.output().unwrap()
-@@ -395,6 +400,23 @@ fn ordinary_frontdoor_reuses_typed_compiler_partition_across_exact_rollbacks() {
+@@ -227,7 +236,7 @@ sys.exit(subprocess.run(["wasmtime", "run", "-C", "cache=n", record["executable"
+     drop(coordinator);
+
+     let build = |leader: bool| {
+-        Command::new(env!("CARGO_BIN_EXE_wosy")).args(["build", "app", "--profile", "dev"])
++        Command::new(compiler_binary()).args(["build", "app", "--profile", "dev"])
+             .current_dir(&root.0).env("WOSY_INCREMENTAL", "1")
+             .env("WOSY_QUEUE_FIXTURE_LEADER", if leader { "1" } else { "0" })
+             .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+@@ -395,6 +404,23 @@ fn ordinary_frontdoor_reuses_typed_compiler_partition_across_exact_rollbacks() {
      };
      check(7, false);
      check(7, true);
@@ -10881,7 +10928,7 @@ index 7edddfa..728d99b 100644
      fs::write(&source, fixture_source(72, 13)).unwrap();
      assert!(!cli(&root.0, "run", true).status.success());
      check(13, false);
-@@ -420,7 +442,7 @@ fn ordinary_frontdoor_reuses_typed_compiler_partition_across_exact_rollbacks() {
+@@ -420,7 +446,7 @@ fn ordinary_frontdoor_reuses_typed_compiler_partition_across_exact_rollbacks() {
      }
      check(7, false);
      for file in ["evaluator-builds", "final-builds"] {
