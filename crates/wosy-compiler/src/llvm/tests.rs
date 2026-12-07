@@ -10434,10 +10434,13 @@ if (value != 0) { u8 value = seed; if (value == 0) { core.system_panic(); }; };"
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
             let declarations = crate::derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-            let error = crate::prepare_scalar_project(
+            let error = match crate::prepare_scalar_project(
                 vec![(declarations, vec![])], vec![source.clone()],
                 crate::ScalarPreparationInputs { target_layout },
-            ).expect_err("an inferred name cannot be redeclared in a visible scope");
+            ) {
+                Ok(_) => panic!("an inferred name cannot be redeclared in a visible scope"),
+                Err(error) => error,
+            };
             assert!(error.diagnostics.iter().any(|value| value.code == diagnostic),
                 "{:?}: {:?}", target_layout, error.diagnostics);
         }
