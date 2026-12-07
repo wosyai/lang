@@ -59,12 +59,20 @@ two_paths = f"""%%start
         core.require(selected != 5, {report(194,"BOTH")});
     }};
 %%end"""
+nested_paths = two_paths.replace(
+    "if (input > 0) { 5 } else { 5 }",
+    "if (input > 0) { if (input < 0) { 7 } else { 5 } } else { 5 }",
+).replace(
+    "core.require(selected != 5,",
+    f"core.require(selected == 5, {report(196,'IMPOSSIBLE-ARM')});\n        core.require(selected != 5,",
+)
 cases = (
     ("plain-symbolic-writes", plain, 191, b"POSITIVE", b"NEGATIVE",
         {"state.json": interval(1,127)}, {"branch.json": interval(-128,0)}),
     ("correlated-symbolic-writes", positive_partial, 191, b"POSITIVE", b"NEGATIVE",
         {"state.json": interval(1,127)}, {"branch.json": interval(-128,0)}),
     ("equal-values-retain-structural-branches", two_paths, 194, b"BOTH", b"BOTH", {}, {}),
+    ("nested-conditional-keeps-only-real-branches", nested_paths, 194, b"BOTH", b"BOTH", {}, {}),
 )
 
 count=0

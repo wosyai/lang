@@ -14667,17 +14667,31 @@ fn ordinary_parallel_assignment(
         }
         let mut selected = Vec::new();
         for (path, sources) in lanes {
-            let ConditionalRegion::Value { condition, .. } = calls.conditionals.get(&rhs)? else { return None; };
-            for (branch, (mut lane, arm)) in ordinary_scalar_conditional_lanes(calls, roots, path, rhs, false)?.into_iter().enumerate() {
-                if lane.is_unreachable() { continue; }
-                // Execute a pure typed leaf only. A block containing
-                // observable statements needs the ordinary block cursor.
-                if let Some(history) = roots.callable_history {
-                    let at = calls.occurrences.get(condition.0)?.span;
-                    history.borrow_mut().append_rows(&mut lane, at, branch == 0)?;
+            // Traverse each reached nested value arm in source order. Push
+            // children in reverse so the selected then-arm is visited first.
+            // Sources are old binding identities, not values captured before
+            // a nested decision can refine them.
+            let mut pending = vec![(path, rhs, None::<(OccurrenceOrdinal, bool)>)];
+            while let Some((mut lane, expression, decision)) = pending.pop() {
+                if let Some((condition, accepted)) = decision {
+                    if let Some(history) = roots.callable_history {
+                        let at = calls.occurrences.get(condition.0)?.span;
+                        history.borrow_mut().append_rows(&mut lane, at, accepted)?;
+                    }
                 }
-                let leaf = checked_conditional_scalar_leaf(&calls.structure, arm)?;
-                let value = lexical_parallel_operand(calls, roots, ty, leaf)?;
+                if let Some(ConditionalRegion::Value { condition, .. }) = calls.conditionals.get(&expression) {
+                    let branches = ordinary_scalar_conditional_lanes(calls, roots, lane, expression, false)?;
+                    for (branch, (child, arm)) in branches.into_iter().enumerate().rev() {
+                        if child.is_unreachable() { continue; }
+                        // Blocks with statements require the ordinary
+                        // block cursor, never this pure-leaf transfer.
+                        let leaf = checked_conditional_scalar_leaf(&calls.structure, arm)?;
+                        charge_call_work(roots.ordinary_local_work.get_or_insert(0), 1)?;
+                        pending.push((child, leaf, Some((*condition, branch == 0))));
+                    }
+                    continue;
+                }
+                let value = lexical_parallel_operand(calls, roots, ty, expression)?;
                 charge_call_work(roots.ordinary_local_work.get_or_insert(0), sources.len().saturating_add(1))?;
                 let mut extended = sources.clone();
                 extended.push(value);
