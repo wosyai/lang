@@ -318,16 +318,18 @@ impl SourceStore {
         Ok(result)
     }
 
-    /// A framed projection is a no-publication route. Even
-    /// newly parsed grammar evidence is not installed by this request.
+    /// No framed route publishes durable evidence. Only the owned ordinary
+    /// compiler may retain verified grammar in its process-local store, for
+    /// the exact authored-snapshot eligibility check after disconnect.
     pub(super) fn project_framed_ll(
         &self, lease: &SourceLease, profile: String, limits: BaseCstAdmissionLimits,
-        output_bytes: usize, builder_inputs: bool, executable: bool, check_active: impl Fn() -> Result<()>,
+        output_bytes: usize, builder_inputs: bool, executable: bool, retain_owned_grammar: bool, check_active: impl Fn() -> Result<()>,
     ) -> Result<(RootedLlvmProjection, Option<OrdinaryLlvmBuilderWitness>)> {
         let grant = lease.grant();
         let (tx, _read) = self.begin_leased_source(grant, Mode::ReadOnly)?
             .ok_or(BuildRequestRejection::Expired)?;
         let identity = if executable { RootedLlvmIdentity::Executable } else { RootedLlvmIdentity::Authored };
+        let mut evidence = ProjectionEvidence::default();
         let (answer, builder) = match self.plan_scalar_with_receipts(&tx, grant.root, profile, limits, identity, ExecutableReceiptPolicy::ComparisonOnly)? {
             ScalarPlanning::Unsupported(reason) => (RootedLlvmProjection::Unsupported(reason), None),
             ScalarPlanning::Ready(mut plan) => {
@@ -344,10 +346,17 @@ impl SourceStore {
                         runtime_digest: NodeId(*blake3::hash(runtime.as_bytes()).as_bytes()),
                     })
                 } else { None };
-                (self.project_planned_ll(&tx, plan, limits, output_bytes, None, &mut ProjectionEvidence::default())?, witness)
+                (self.project_planned_ll(&tx, plan, limits, output_bytes, None, &mut evidence)?, witness)
             }
         };
-        lease.finish_current(check_active).ok_or(BuildRequestRejection::Expired)??;
+        // Keep the same memo-before-lease lock order as finish_llvm_evidence.
+        let grammar_memo = (retain_owned_grammar && matches!(answer, RootedLlvmProjection::Emitted(_))
+            && !evidence.grammar.is_empty()).then(|| self.grammar_receipts.admission());
+        lease.finish_current(|| {
+            check_active()?;
+            if let Some(mut memo) = grammar_memo { memo.accept(evidence.grammar); }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        }).ok_or(BuildRequestRejection::Expired)??;
         Ok((answer, builder))
     }
 
@@ -724,6 +733,41 @@ mod tests {
             cst_depth: 1024, authored_bytes: 8 << 20,
         };
         (path, selected, limits)
+    }
+
+    #[test]
+    #[ignore = "requires a disposable published project source fixture"]
+    fn only_owned_ordinary_framed_projection_retains_grammar() {
+        let (path, selected, limits) = fixture_source();
+        tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
+            let store = SourceStore::open(&path, 8 << 20).unwrap();
+            let lease = store.lease_build_source(selected.clone(), Duration::from_secs(30)).unwrap().unwrap();
+            let view = store.snapshot(selected.root).unwrap().unwrap();
+            let project = |keep, cancelled| store.project_framed_ll(
+                &lease, "dev".into(), limits, 2 << 20, false, false, keep,
+                || if cancelled { Err(BuildRequestRejection::Expired.into()) } else { Ok(()) },
+            );
+            let assert_absent = || {
+                assert!(!view.files.is_empty());
+                assert!(view.files.values().all(|file| store.grammar_receipts.authored_comptime(file).is_none()));
+            };
+            assert_absent();
+            assert!(project(true, true).is_err());
+            assert_absent();
+            let (RootedLlvmProjection::Emitted(comparison), _) = project(false, false).unwrap()
+                else { panic!("fixture must project LLVM"); };
+            assert_eq!(comparison.grammar_reparsed_files, comparison.grammar_verified_files);
+            assert_absent();
+            let (RootedLlvmProjection::Emitted(owned), _) = project(true, false).unwrap()
+                else { panic!("owned compiler must project LLVM"); };
+            assert_eq!(comparison.bytes, owned.bytes);
+            assert_eq!(owned.grammar_verified_files, view.files.len());
+            assert!(view.files.values().all(|file| store.grammar_receipts.authored_comptime(file) == Some(false)));
+            assert!(store.ordinary_view_has_no_comptime(&view).unwrap());
+            drop(view);
+            lease.release();
+            store.close().await.unwrap();
+        });
     }
 
     #[test]

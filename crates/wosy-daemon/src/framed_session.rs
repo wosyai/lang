@@ -448,6 +448,7 @@ async fn drive<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             Operation::OrdinaryLlvm(scope, version, profile) => session.project_ordinary_llvm_framed(
                 profile, scope.limits, scope.bytes, version != ORDINARY_LLVM_PROJECTION_VERSION,
                 version == ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION,
+                scope.require_completed_projection,
             ).await.map(|(projection, witness)| Completed::OrdinaryLlvm(version, projection, witness)),
         }
     };

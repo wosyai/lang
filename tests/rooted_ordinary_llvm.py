@@ -184,10 +184,12 @@ with tempfile.TemporaryDirectory() as temporary:
     assert (a["result"]["parsed"], a["result"]["reused"]) == (files, 0)
     root_a = acknowledge(a)
     if daemon_tests:
-        subprocess.run([daemon_tests, "rooted_llvm::tests::closed_projection_cannot_install_grammar_or_llvm",
-                        "--exact", "--ignored"], env={**os.environ, "WOSY_TEST_IMAGE_STORE": str(catalog),
-                          "WOSY_TEST_LLVM_PROJECT": str(project), "WOSY_TEST_IMAGE_ROOT": root_a},
-                       check=True, timeout=30)
+        for test in ("closed_projection_cannot_install_grammar_or_llvm",
+                     "only_owned_ordinary_framed_projection_retains_grammar"):
+            subprocess.run([daemon_tests, f"rooted_llvm::tests::{test}", "--exact", "--ignored"],
+                           env={**os.environ, "WOSY_TEST_IMAGE_STORE": str(catalog),
+                                "WOSY_TEST_LLVM_PROJECT": str(project), "WOSY_TEST_IMAGE_ROOT": root_a},
+                           check=True, timeout=30)
     assert not (project / ".wosy/artifacts").exists()
     assert projection("dev", control="wrong-project")["kind"] == "scope-refused"
     assert projection("not-configured")["answer"] == {"kind": "profile-not-selected"}
