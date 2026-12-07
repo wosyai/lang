@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "1cdb997c5ebfa74049b260376d039bcf9c38bc61",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "a31ef2d1c5f72f5c7f7ad3f5d30eb2b16644ff54ed8833631aeb4ab2f33f91e5",
+  "patch_sha256": "45f969b4fbf7fa215110dc95944149a727c0c057d7e19a35098b2108dbfb3231",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -1670,7 +1670,7 @@
       "path": "crates/wosy-daemon/src/rooted_llvm.rs",
       "base": "dev6",
       "base_sha256": "9f3d81d4fe7c15a2e9af4ac45e25fb42708e127088f3897243e06ae5353282b0",
-      "sha256": "f72e0468500ab30a4d1523180972755b8e47e2a7f6c7247819cedff91afbc973"
+      "sha256": "a281454f18241f8279d9222d595581672ed4a46ecdf3c3b57e09debe763b52bf"
     },
     {
       "path": "crates/wosy-daemon/src/rooted_llvm_receipts.rs",
