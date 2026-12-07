@@ -82,6 +82,6 @@ for output in ('native','wasm-wasip1'):
                         result=subprocess.run([cli,'check',scope,*flags],cwd=root,capture_output=True,text=True,timeout=15)
                         expected = (44, 'CHILD') if wrong and scope == '--declared-package' else (0, '')
                         assert (result.returncode, result.stderr) == expected and not result.stdout, (label, output, wrong, scope, flags, expected, result)
-                    print("PASS", label, output, wrong, scope, flags, flush=True)
+                        print("PASS", label, output, wrong, scope, flags, flush=True)
                         assert not (root / '.wosy/artifacts').exists(), 'Check must not build'
     
