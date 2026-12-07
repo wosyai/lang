@@ -122,7 +122,7 @@
          if waiting_for_selection { let _=channel.write_all(b"\"cancel\"\n"); }
 @@ -83,7 +95,7 @@
 
- 
+
  #[cfg(target_os="linux")]
 -fn canonical_exchange(root:&std::path::Path,target:Option<&str>,profile:&str,channel:&mut std::os::unix::net::UnixStream,waiting_for_selection:&mut bool)->Result<u8,String> {
 +fn canonical_exchange(root:&std::path::Path,target:Option<&str>,profile:&str,demand:CheckDemand,channel:&mut std::os::unix::net::UnixStream,waiting_for_selection:&mut bool)->Result<u8,String> {
