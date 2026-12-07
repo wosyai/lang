@@ -7538,6 +7538,23 @@ fn independent_derived_import_arguments_keep_the_sources_of_both_derived_values(
                     assert!(diagnostic.contains("select_claim") && diagnostic.contains("proof obligation failed"),"{diagnostic}");
                 }
             }
+            let repeated_app = correlated.replace("            selected",
+                "            i16 same = depmod.coincident(selected,selected,selected);\n            same")
+                .replace("out == core.old(x) + 1", "out >= 4");
+            let repeated_provider = provider.replace("if (b > 0)", "if (b > 1)").replace("%%end", r#"
+                i16(i16,i16,i16) coincident = fn(a,b,c) {
+                    if (a == 3) { if (b == 3) { 7 } else { c } } else { c }
+                };
+                proof repeated_claim for coincident(a,b,c) -> (out) ensures (out == core.old(c)) {}
+            %%end"#);
+            fs::write(project.0.join("src/main.w"),&repeated_app).unwrap();
+            fs::write(project.0.join("dep/src/main.w"),&repeated_provider).unwrap();
+            assert_terminal(&project.run(flags),0,b"",b"");
+            fs::write(project.0.join("dep/src/main.w"),repeated_provider.replace("a == 3","a == 4").replace("b == 3","b == 4")).unwrap();
+            let result=project.run(flags);
+            assert_eq!(result.status.code(),Some(1),"{result:?}");
+            let diagnostic=String::from_utf8_lossy(&result.stderr);
+            assert!(diagnostic.contains("repeated_claim") && diagnostic.contains("proof obligation failed"),"{diagnostic}");
             fs::write(project.0.join("dep/src/main.w"),provider).unwrap();
 
         }

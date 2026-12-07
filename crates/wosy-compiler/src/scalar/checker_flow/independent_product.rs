@@ -346,7 +346,16 @@ impl ProductComposition {
                     IntegerPartitionOutput::InputAlias => IntegerPairPartitionOutput::InputAlias(0),
                     IntegerPartitionOutput::InputAffine(t) => IntegerPairPartitionOutput::InputAffine(0, Rc::clone(t)),
                 };
-                if let Some(failure) = visit(p.span, std::slice::from_ref(&p.input), &output)? {
+                let inputs = if args.len() > 1 {
+                    // The coincident cursor uses one original axis for all
+                    // its formals; preserve their arity in the witness.
+                    if !args.windows(2).all(|pair| matches!((&pair[0], &pair[1]),
+                        (ArgumentSource::Slot(a), ArgumentSource::Slot(b)) if a == b)) { return None; }
+                    Cow::Owned(vec![Rc::clone(&p.input); args.len()])
+                } else {
+                    Cow::Borrowed(std::slice::from_ref(&p.input))
+                };
+                if let Some(failure) = visit(p.span, &inputs, &output)? {
                     return Some(Some(failure));
                 }
             },

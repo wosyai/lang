@@ -676,7 +676,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                     }.ok_or(ProjectCheck::Unsupported)?;
                     if !verdict.applicable { return Err(ProjectCheck::Unsupported); }
                     if let Some(failure) = verdict.failure {
-                        let failure = if correlated_arguments && !repeated {
+                        let failure = if correlated_arguments {
                             let (plan, slots, _) = compose(&returns, &mut self.qualified.work)
                                 .ok_or(ProjectCheck::Unsupported)?;
                             let args = arguments.iter().map(|(site, arg)| match arg {
@@ -691,11 +691,12 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                                 }
                                 _ => None,
                             }).collect::<Option<Vec<_>>>().ok_or(ProjectCheck::Unsupported)?;
-                            let Some(reached_failure) = plan.verify_reached(&actual, &args, provider_body, &domain, goal, &mut self.qualified.work)
+                            let guards = if repeated { Cow::Owned(vec![domain[0].clone(); args.len()]) }
+                                else { Cow::Borrowed(domain.as_slice()) };
+                            let Some(reached_failure) = plan.verify_reached(&actual, &args, provider_body, &guards, goal, &mut self.qualified.work)
                                 .ok_or(ProjectCheck::Unsupported)? else { continue; };
                             reached_failure
-                        } else if correlated_arguments { return Err(ProjectCheck::Unsupported); }
-                        else { failure };
+                        } else { failure };
                         let work = domain.iter().fold(1usize, |count, cell| count.saturating_add(cell.interval_count()));
                         charge_call_work(&mut self.qualified.work, work).ok_or(ProjectCheck::Unsupported)?;
                         if self.qualified.reported_import_failures.insert((provider, claim.proof, domain)) {
