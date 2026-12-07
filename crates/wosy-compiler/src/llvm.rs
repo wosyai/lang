@@ -2067,10 +2067,12 @@ fn store_binding_outputs<'ctx, 'module>(
             position,
         )?;
     }
-    if let EmitValue::Aggregate { outputs, .. } = &value {
-        for (position, ty) in outputs.iter().enumerate().skip(receivers.len()) {
-            let previous = extract_output(state, &value, position)?;
-            release_discarded_assignment_output(context, state, &binding.value, position, ty, previous)?;
+    if matches!(&binding.value, ScalarExpression::Assignment(_)) {
+        if let EmitValue::Aggregate { outputs, .. } = &value {
+            for (position, ty) in outputs.iter().enumerate().skip(receivers.len()) {
+                let previous = extract_output(state, &value, position)?;
+                release_discarded_assignment_output(context, state, &binding.value, position, ty, previous)?;
+            }
         }
     }
     Ok(())
@@ -4129,36 +4131,17 @@ fn install_assignment_destination<'ctx>(
     }
 }
 
-fn emit_assignment<'ctx, 'module>(
+fn capture_previous_assignment_outputs<'ctx>(
     context: &'ctx Context,
-    state: &mut EmitState<'ctx, 'module>,
+    state: &mut EmitState<'ctx, '_>,
     assignment: &ScalarAssignment,
+    values: &[AssignmentValue<'ctx>],
+    destinations: &[AssignmentDestination<'ctx>],
     capture_result: bool,
-) -> Result<EmitValue<'ctx>, String> {
-    let expected = assignment
-        .targets
-        .iter()
-        .map(|target| assignment_target_type(state, target))
-        .collect::<Vec<_>>();
-    let mut values = materialize_assignment_values(
-        context,
-        state,
-        &assignment.values,
-        |position| expected.get(position).and_then(Option::as_ref),
-        |state, value, expected| match expected {
-            Some(ty) => emit_typed_expression(context, state, value, ty),
-            None => emit_expression(context, state, value),
-        },
-    )?;
-    let destinations = assignment
-        .targets
-        .iter()
-        .zip(&values)
-        .map(|(target, value)| retain_assignment_destination(context, state, target, &value.ty, None))
-        .collect::<Result<Vec<_>, String>>()?;
+) -> Result<Vec<(ScalarType, EmitValue<'ctx>)>, String> {
     let mut saved = Vec::new();
     if capture_result {
-        for ((target, staged), destination) in assignment.targets.iter().zip(&values).zip(&destinations) {
+        for ((target, staged), destination) in assignment.targets.iter().zip(values).zip(destinations) {
             if matches!(staged.ty, ScalarType::RuntimeArray { .. })
                 && matches!(destination, AssignmentDestination::Existing(_))
             {
@@ -4190,6 +4173,39 @@ fn emit_assignment<'ctx, 'module>(
             saved.push((staged.ty.clone(), value));
         }
     }
+    Ok(saved)
+}
+
+fn emit_assignment<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    assignment: &ScalarAssignment,
+    capture_result: bool,
+) -> Result<EmitValue<'ctx>, String> {
+    let expected = assignment
+        .targets
+        .iter()
+        .map(|target| assignment_target_type(state, target))
+        .collect::<Vec<_>>();
+    let mut values = materialize_assignment_values(
+        context,
+        state,
+        &assignment.values,
+        |position| expected.get(position).and_then(Option::as_ref),
+        |state, value, expected| match expected {
+            Some(ty) => emit_typed_expression(context, state, value, ty),
+            None => emit_expression(context, state, value),
+        },
+    )?;
+    let destinations = assignment
+        .targets
+        .iter()
+        .zip(&values)
+        .map(|(target, value)| retain_assignment_destination(context, state, target, &value.ty, None))
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut saved = capture_previous_assignment_outputs(
+        context, state, assignment, &values, &destinations, capture_result,
+    )?;
     let mut previous = assignment
         .targets
         .iter()
@@ -4315,40 +4331,9 @@ fn emit_project_assignment<'ctx, 'module>(
             }
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let mut saved = Vec::new();
-    if capture_result {
-        for ((target, staged), destination) in assignment.targets.iter().zip(&values).zip(&destinations) {
-            if matches!(staged.ty, ScalarType::RuntimeArray { .. })
-                && matches!(destination, AssignmentDestination::Existing(_))
-            {
-                let owns = match &target.place {
-                    crate::ScalarPlace::Name { name, .. } => state.runtime_array_owners.get(name).copied()
-                        .or_else(|| state.globals.contains_key(name).then_some(true))
-                        .ok_or_else(|| format!("missing previous array owner for {name}"))?,
-                    crate::ScalarPlace::Field { .. } => true,
-                    _ => return Err("previous array owner needs a resolved owning storage route".into()),
-                };
-                state.assignment_array_receipts.insert((assignment.span.start, assignment.span.end, saved.len()), owns);
-            }
-            let value = match destination {
-                AssignmentDestination::Unit => EmitValue::Unit,
-                AssignmentDestination::Existing(pointer) => {
-                    if memory::uses_address_value(&staged.ty, state.layouts) {
-                        let snapshot = entry_storage_alloca(context, state, &staged.ty, "assignment_previous")?;
-                        // A previous-value observation is a read. The old
-                        // destination is still intact until every snapshot is saved.
-                        memory::copy_fixed_aggregate(context, state, snapshot, *pointer, &staged.ty)?;
-                        EmitValue::Basic(snapshot.into())
-                    } else {
-                        let ty = memory::basic_type(context, &staged.ty, state.target_layout)?;
-                        EmitValue::Basic(state.builder.build_load(ty, *pointer, "assignment_previous").map_err(builder_error)?)
-                    }
-                }
-                AssignmentDestination::NewStorage { .. } => continue,
-            };
-            saved.push((staged.ty.clone(), value));
-        }
-    }
+    let mut saved = capture_previous_assignment_outputs(
+        context, state, assignment, &values, &destinations, capture_result,
+    )?;
     let mut previous = assignment
         .targets
         .iter()
