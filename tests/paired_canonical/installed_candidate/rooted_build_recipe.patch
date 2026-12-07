@@ -94,10 +94,10 @@ index 6a1a461..5771ca2 100644
  tokio = { version = "1", features = ["io-std", "macros", "rt-multi-thread", "time"] }
 diff --git a/crates/wosy-cli/src/artifact_reuse/objects.rs b/crates/wosy-cli/src/artifact_reuse/objects.rs
 new file mode 100644
-index 0000000..3273c65
+index 0000000..e04b115
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/objects.rs
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,197 @@
 +//! Candidate CAS admission for bytes whose exact artifact inputs and signer
 +//! have already been checked. This module neither selects nor runs an artifact.
 +use std::{
@@ -122,6 +122,45 @@ index 0000000..3273c65
 +
 +impl ArtifactObject {
 +    pub(super) fn owned_file(&self) -> &File { &self.file }
++}
++
++/// A verified in-memory file held for one selected Run. No persistent
++/// output is introduced. Even another writer to the CAS pathname cannot
++/// change the bytes subsequently read from this lease.
++pub(super) struct ImmutableArtifactImage {
++    file: File,
++    pub(super) digest: blake3::Hash,
++}
++
++impl ImmutableArtifactImage {
++    pub(super) fn file(&self) -> &File { &self.file }
++}
++
++impl ArtifactObject {
++    pub(super) fn seal_for_run(&self) -> io::Result<ImmutableArtifactImage> {
++        use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags, SealFlags};
++        use std::{io::Seek, os::unix::fs::FileExt};
++        let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
++        let mut selected = File::from(memfd_create("wosy-selected-artifact", flags)?);
++        let mut observed = blake3::Hasher::new();
++        let mut offset = 0;
++        let mut buffer = [0u8; 32 * 1024];
++        while offset < self.length {
++            let amount = (self.length - offset).min(buffer.len() as u64) as usize;
++            let bytes = &mut buffer[..amount];
++            self.file.read_exact_at(bytes, offset)?;
++            observed.update(bytes);
++            selected.write_all(bytes)?;
++            offset += amount as u64;
++        }
++        if observed.finalize() != self.digest || self.file.metadata()?.len() != self.length {
++            return Err(io::Error::other("selected artifact no longer matches its verified content"));
++        }
++        selected.set_permissions(Permissions::from_mode(0o500))?;
++        fcntl_add_seals(&selected, SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL)?;
++        selected.rewind()?;
++        Ok(ImmutableArtifactImage { file: selected, digest: self.digest })
++    }
 +}
 +
 +impl ArtifactObjects {
@@ -246,6 +285,14 @@ index 0000000..3273c65
 +        use std::os::unix::fs::MetadataExt;
 +        assert_eq!(other.owned_file().metadata().unwrap().ino(), held.owned_file().metadata().unwrap().ino());
 +        assert_eq!(other.owned_file().metadata().unwrap().permissions().mode() & 0o222, 0);
++        let sealed = held.seal_for_run().unwrap();
++        assert_eq!(sealed.digest, digest);
++        let mut same_descriptor = sealed.file().try_clone().unwrap();
++        assert!(same_descriptor.write_all(b"cannot change").is_err());
++        let mut actual = Vec::new();
++        same_descriptor.read_to_end(&mut actual).unwrap();
++        assert_eq!(actual, b"emitted artifact");
++
 +    }
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/openssl.rs b/crates/wosy-cli/src/artifact_reuse/openssl.rs
@@ -365,10 +412,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..04a4401
+index 0000000..a9c5585
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,160 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -460,6 +507,30 @@ index 0000000..04a4401
 +        return Err("artifact bytes were not admitted under their exact locked authority".into());
 +    }
 +    Ok(Some(held))
++}
++
++/// Variant-specific signed selection, holding the verified bytes rather
++/// than reopening a filename at execution. The caller's already selected
++/// Run plan owns runner, arguments and mounts; none can select another blob.
++pub(super) struct SelectedLockedArtifact {
++    pub(super) variant: super::ArtifactKey,
++    pub(super) image: super::objects::ImmutableArtifactImage,
++}
++
++pub(super) fn select_locked_artifact(
++    project: &Path, dependency: &str,
++    roots: &ArtifactRoots, codegen: &ArtifactCodegen,
++    candidate: SignedClaim<'_>, digest: blake3::Hash, length: u64,
++    payload: impl std::io::Read, cas: &super::objects::ArtifactObjects,
++) -> Result<Option<SelectedLockedArtifact>> {
++    let Some(object) = admit_locked_artifact(project, dependency, roots, codegen, candidate,
++        digest, length, payload, cas)? else { return Ok(None); };
++    let variant = super::ArtifactKey::from_selected_inputs(roots, codegen)?;
++    let image = object.seal_for_run()?;
++    if image.digest != digest {
++        return Err("selected Run unexpectedly differs from its signed artifact".into());
++    }
++    Ok(Some(SelectedLockedArtifact { variant, image }))
 +}
 +
 +#[cfg(test)]
