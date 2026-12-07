@@ -9171,7 +9171,7 @@ u64() observe = fn { Bundle received = _make_bundle(); received.selected.score }
 }
 
 #[test]
-fn ordinary_result_transport_declines_legacy_source_and_aggregate_forwarding() {
+fn ordinary_result_transport_uses_inline_value_when_destination_passing_is_unproven() {
     let pair = "struct Pair { u8 tag; u64 total; }";
     for body in [
         "Pair() old_make = fn { Pair item = { .tag = 7; .total = 19; }; item }; Pair() _make = fn { old_make() }; u64() verify = fn { Pair value = _make(); value.total };",
@@ -9188,8 +9188,9 @@ fn ordinary_result_transport_declines_legacy_source_and_aggregate_forwarding() {
                 ("_make".to_owned(), emit_scalar_build_single_module_llvm(&checked).unwrap().to_text()),
                 (project_function_name(source, "_make"), emit_scalar_build_project_llvm(&checked).unwrap().to_text()),
             ] {
-                let legacy = format!("define ptr @{producer}(");
-                assert!(llvm.contains(&legacy), "{llvm}");
+                let value = format!("[16 x i8] @{producer}(");
+                assert!(llvm.contains(&value), "{llvm}");
+                assert!(!llvm.contains("ret ptr"), "{llvm}");
                 assert!(!llvm.contains("ordinary_result_destination"), "{llvm}");
             }
         }
