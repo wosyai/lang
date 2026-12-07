@@ -25658,8 +25658,8 @@ mod tests {
                     let bare = trace.named_observations.into_iter().next().unwrap();
                     let rank = trace.ranked_observations.into_iter().next().unwrap();
                     let snippet = |site: wosy_syntax::SourceSpan| &crossed[site.range.start as usize..site.range.end as usize];
-                    assert_eq!((snippet(bare.site), bare.argument, bare.returned), ("echo(7)", 7.into(), 7.into()));
-                    assert_eq!((snippet(rank.site), rank.argument, rank.returned), ("descend(8)", 8.into(), 4.into()));
+                    assert_eq!((snippet(bare.site), bare.arguments, bare.returned), ("echo(7)", vec![7.into()], 7.into()));
+                    assert_eq!((snippet(rank.site), rank.arguments, rank.returned), ("descend(8)", vec![8.into()], 4.into()));
                     let unsearched_suffix = crossed.replace("core.require(recursed == 5", "core.require(false || true");
                     let (_, end) = prepare(&unsearched_suffix).search_startup_with_invoked_bare_and_reached_rank(NonZeroUsize::MIN).unwrap();
                     assert_eq!(end, StartupAuthoredCompletion::LimitReached);
