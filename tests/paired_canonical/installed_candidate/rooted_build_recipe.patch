@@ -13398,8 +13398,143 @@ index 942cdb6..e662584 100644
 +        assert_eq!(canonical_check_modules(incorrect, texts).unwrap_err(), "startup imports a dormant-only source");
 +    }
 +}
+diff --git a/crates/wosy-protocol/src/comptime_activation.rs b/crates/wosy-protocol/src/comptime_activation.rs
+new file mode 100644
+index 0000000..f455aa1
+--- /dev/null
++++ b/crates/wosy-protocol/src/comptime_activation.rs
+@@ -0,0 +1,129 @@
++//! Root-bound declaration of the exact terminal roster of a selected
++//! compile-time evaluation. This type is data, not permission to execute,
++//! select a source, or supply compiler facts.
++use std::collections::BTreeMap;
++use serde::{Deserialize, Serialize};
++use crate::{BuildSourceSelection, ComptimeKey, ComptimeResult, ComptimeResultRoot, NodeId};
++
++#[derive(Clone, Debug, Eq, PartialEq)]
++pub struct ComptimeActivation {
++    pub source: BuildSourceSelection,
++    pub profile: String,
++    pub configuration: NodeId,
++    pub authored_cst: NodeId,
++    pub evaluator_image: NodeId,
++    pub operation_sequence: u64,
++    /// One item per exact selected evaluator specialization, ordered as in
++    /// the selected compiler input plan. This is not a client-supplied set.
++    pub roster: Vec<ComptimeTerminalBinding>,
++}
++
++#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct ComptimeTerminalBinding {
++    pub key: NodeId,
++    pub fragment_ir: NodeId,
++    pub result_shape: NodeId,
++}
++
++#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct ComptimeTerminal {
++    pub ordinal: usize,
++    pub fragment_ir: NodeId,
++    pub stdout: Vec<u8>,
++}
++
++#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct ComptimeSubmission {
++    pub activation: NodeId,
++    pub terminals: Vec<ComptimeTerminal>,
++}
++
++impl ComptimeActivation {
++    pub fn identity(&self) -> Result<NodeId, serde_json::Error> {
++        let mut hash = blake3::Hasher::new_derive_key("Wosy selected comptime activation v1");
++        serde_json::to_writer(
++            &mut hash,
++            &(
++                self.source.root, &self.source.project, &self.source.target,
++                &self.profile, self.configuration, self.authored_cst,
++                self.evaluator_image, self.operation_sequence, &self.roster,
++            ),
++        )?;
++        Ok(NodeId(*hash.finalize().as_bytes()))
++    }
++
++    /// Only an installed owner holding the actual activation and keys may
++    /// call this after authenticating its peer and checking the live lease.
++    /// The typed parser callback is the owning compiler plan, never a call
++    /// selected by the terminal. The callback recomputes the actual result.
++    pub fn finish(
++        &self, pending: ComptimeSubmission, keys: &[ComptimeKey],
++        mut derive: impl FnMut(
++            usize, ComptimeKey, NodeId, &[u8],
++        ) -> Result<ComptimeResult, Box<dyn std::error::Error + Send + Sync>>,
++    ) -> Result<(ComptimeResultRoot, NodeId), Box<dyn std::error::Error + Send + Sync>> {
++        if pending.activation != self.identity()? || self.profile.is_empty()
++            || self.roster.is_empty() || pending.terminals.len() != self.roster.len()
++            || keys.len() != self.roster.len()
++        {
++            return Err("compile-time terminals belong to a different or incomplete activation".into());
++        }
++        let mut by_ordinal = BTreeMap::new();
++        for terminal in pending.terminals {
++            let binding = self.roster.get(terminal.ordinal).ok_or("unselected evaluator terminal")?;
++            if binding.fragment_ir != terminal.fragment_ir || by_ordinal.insert(terminal.ordinal, terminal).is_some() {
++                return Err("selected evaluator terminal has a different IR or duplicate ordinal".into());
++            }
++        }
++        let mut results = Vec::with_capacity(keys.len());
++        for (ordinal, (binding, key)) in self.roster.iter().zip(keys.iter().copied()).enumerate() {
++            if key.identity() != binding.key { return Err("resolver keys differ from the selected compiler plan".into()); }
++            let terminal = by_ordinal.remove(&ordinal).ok_or("missing selected evaluator terminal")?;
++            let result = derive(ordinal, key, binding.result_shape, &terminal.stdout)?;
++            if result.key_identity() != key.identity() { return Err("typed result differs from its selected evaluator".into()); }
++            results.push(result);
++        }
++        Ok(ComptimeResultRoot::identify_with_members(self.source.root, &self.source.target, &self.profile, results)?)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{ComptimeInputs, ComptimeScalarValue, ComptimeValue};
++    fn id(value: u8) -> NodeId { NodeId([value; 32]) }
++
++    #[test]
++    fn a_distinct_authored_root_needs_a_new_activation_even_when_member_keys_match() {
++        let owned = ComptimeInputs {
++            fragment_ir: id(3), function: id(4), specialization: id(5), concrete_values: Vec::new(),
++            target: "app".into(), profile: "dev".into(), compiler_image: id(6), builder: id(7),
++            runner: id(8), toolchain: id(9), params: id(10), permissions: id(11), watches: Vec::new(),
++        }.key().unwrap();
++        let mut active = ComptimeActivation {
++            source: BuildSourceSelection { project: "/project".into(), target: "app".into(), root: id(2) },
++            profile: "dev".into(), configuration: id(17), authored_cst: id(18),
++            evaluator_image: id(6), operation_sequence: 1,
++            roster: vec![ComptimeTerminalBinding { key: owned.identity(), fragment_ir: id(3), result_shape: id(12) }],
++        };
++        let make = |activation, fragment_ir| ComptimeSubmission {
++            activation, terminals: vec![ComptimeTerminal { ordinal: 0, fragment_ir, stdout: b"true\n".to_vec() }],
++        };
++        let parse = |_: usize, key: ComptimeKey, shape: NodeId, bytes: &[u8]| {
++            if bytes != b"true\n" { return Err("not the expected typed terminal".into()); }
++            Ok(key.identify_result(shape, &ComptimeValue::Scalar(ComptimeScalarValue::Bool(true)))?)
++        };
++        let prior = active.identity().unwrap();
++        let first = active.finish(make(prior, id(3)), &[owned], parse).unwrap();
++        assert!(active.finish(make(prior, id(99)), &[owned], parse).is_err());
++        active.source.root = id(98);
++        assert!(active.finish(make(prior, id(3)), &[owned], parse).is_err());
++        let next = active.identity().unwrap();
++        let second = active.finish(make(next, id(3)), &[owned], parse).unwrap();
++        assert_ne!(first.0, second.0);
++        assert_eq!(first.1, second.1);
++    }
++}
 diff --git a/crates/wosy-protocol/src/comptime_result.rs b/crates/wosy-protocol/src/comptime_result.rs
-index a7c2a89..3a77ca2 100644
+index a7c2a89..85a5681 100644
 --- a/crates/wosy-protocol/src/comptime_result.rs
 +++ b/crates/wosy-protocol/src/comptime_result.rs
 @@ -57,6 +57,16 @@ fn identify(domain: &str, value: &impl Serialize) -> Result<NodeId, serde_json::
@@ -13419,7 +13554,15 @@ index a7c2a89..3a77ca2 100644
  impl ComptimeInputs {
      pub fn key(mut self) -> Result<ComptimeKey, ComptimeIdentityError> {
          self.watches.sort_unstable_by_key(|watch| watch.input);
-@@ -220,6 +230,30 @@ mod tests {
+@@ -112,6 +122,7 @@ impl ComptimeKey {
+
+ impl ComptimeResult {
+     pub fn identity(self) -> NodeId { self.identity }
++    pub(crate) fn key_identity(self) -> NodeId { self.key.identity() }
+ }
+
+ impl ComptimeResultRoot {
+@@ -220,6 +231,30 @@ mod tests {
          }
      }
 
@@ -13450,7 +13593,7 @@ index a7c2a89..3a77ca2 100644
      #[test]
      fn exact_watch_and_tool_inputs_are_in_the_key() {
          let first = inputs().key().unwrap();
-@@ -291,3 +325,23 @@ mod tests {
+@@ -291,3 +326,23 @@ mod tests {
              Err(ComptimeIdentityError::ForeignTargetOrProfile)));
      }
  }
@@ -13475,19 +13618,20 @@ index a7c2a89..3a77ca2 100644
 +    }
 +}
 diff --git a/crates/wosy-protocol/src/lib.rs b/crates/wosy-protocol/src/lib.rs
-index acc34ef..21811e4 100644
+index acc34ef..88f01c5 100644
 --- a/crates/wosy-protocol/src/lib.rs
 +++ b/crates/wosy-protocol/src/lib.rs
-@@ -7,7 +7,7 @@ use wosy_project::{ArtifactProfile, ByteSpan, PackageRelativePath, SourceIdentit
+@@ -7,7 +7,8 @@ use wosy_project::{ArtifactProfile, ByteSpan, PackageRelativePath, SourceIdentit
  mod semantic_snapshot;
  pub use semantic_snapshot::{SemanticSnapshotChildren, SemanticSnapshotRoot, SemanticSnapshotScope};
  mod comptime_result;
 -pub use comptime_result::{verify_observed_artifact_scalar, ComptimeIdentityError, ComptimeInputs, ComptimeKey, ComptimeResult, ComptimeResultRoot, ComptimeScalarValue, ComptimeValue, ComptimeWatchIdentity};
++pub mod comptime_activation;
 +pub use comptime_result::{authored_comptime_function, verify_observed_artifact_scalar, ComptimeIdentityError, ComptimeInputs, ComptimeKey, ComptimeResult, ComptimeResultRoot, ComptimeScalarValue, ComptimeValue, ComptimeWatchIdentity};
 
  mod source_delta;
  pub use source_delta::{
-@@ -23,7 +23,7 @@ pub use build_diagnostics::{
+@@ -23,7 +24,7 @@ pub use build_diagnostics::{
      BuildDiagnosticResponse, BuildSourceSelection, BuildSessionCommand, BuildSessionCommandId,
      BuildSessionRefusal, BuildSessionReply, BuildSessionRequest, BuildSessionResponse, OrdinaryLlvmBuilderWitness, OrdinaryLlvmProjection,
      BASE_DECLARATION_PROJECTION_VERSION, BUILD_DIAGNOSTIC_VERSION, BUILD_RECONCILIATION_VERSION,
@@ -13496,7 +13640,7 @@ index acc34ef..21811e4 100644
  };
  #[cfg(all(target_os = "linux", feature = "native-diagnostics"))]
  pub mod native_diagnostics;
-@@ -108,6 +108,11 @@ pub enum Kind {
+@@ -108,6 +109,11 @@ pub enum Kind {
      SemanticCheckQuery,
      SemanticCheckScalarFact,
      SemanticCheckQueryWithFact,
@@ -13508,7 +13652,7 @@ index acc34ef..21811e4 100644
  }
 
  impl Kind {
-@@ -119,6 +124,7 @@ impl Kind {
+@@ -119,6 +125,7 @@ impl Kind {
              BaseDeclarations, ModuleDeclarations, BuildDiagnosticReceipt, SavedBuildDiagnostic,
              SemanticSnapshot, SemanticComptime, SemanticBuild, SemanticCheck, SemanticCheckPartial, SemanticCheckModulePartial,
              SemanticCheckQuery, SemanticCheckScalarFact, SemanticCheckQueryWithFact,
