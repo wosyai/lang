@@ -2032,6 +2032,20 @@ fn release_discarded_assignment_output<'ctx>(
     Ok(())
 }
 
+fn evaluate_scalar_assignment_output<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    expression: &ScalarExpression,
+    value: EmitValue<'ctx>,
+) -> Result<EmitValue<'ctx>, String> {
+    let EmitValue::Aggregate { outputs, .. } = &value else { return Ok(value); };
+    for (position, ty) in outputs.iter().enumerate().skip(1) {
+        let discarded = extract_output(state, &value, position)?;
+        release_discarded_assignment_output(context, state, expression, position, ty, discarded)?;
+    }
+    extract_output(state, &value, 0)
+}
+
 fn store_binding_outputs<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -4252,6 +4266,7 @@ fn emit_assignment<'ctx, 'module>(
         &assignment.values,
         |position| expected.get(position).and_then(Option::as_ref),
         |state, value, expected| match expected {
+            _ if matches!(value, ScalarExpression::Assignment(_)) => emit_expression(context, state, value),
             Some(ty) => emit_typed_expression(context, state, value, ty),
             None => emit_expression(context, state, value),
         },
@@ -4379,6 +4394,7 @@ fn emit_project_assignment<'ctx, 'module>(
         &assignment.values,
         |position| expected.get(position).and_then(|(ty, _)| ty.as_ref()),
         |state, value, expected| match expected {
+            _ if matches!(value, ScalarExpression::Assignment(_)) => emit_project_expression(context, state, value, module, modules),
             Some(ty) => emit_project_typed_expression(context, state, value, ty, module, modules),
             None => emit_project_expression(context, state, value, module, modules),
         },
@@ -5217,14 +5233,7 @@ fn emit_project_block_item<'ctx, 'module>(
                 install_local_runtime_array(context, state, binding, receiver, element, length)?;
                 return Ok(EmitValue::Unit);
             }
-            let value = emit_project_typed_expression(
-                context,
-                state,
-                &binding.value,
-                &binding.declared_type,
-                module,
-                modules,
-            )?;
+            let value = emit_project_binding_value(context, state, binding, module, modules)?;
             store_binding_outputs(context, state, binding, value)?;
             Ok(EmitValue::Unit)
         }

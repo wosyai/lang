@@ -899,6 +899,10 @@ pub(super) fn emit_typed_expression<'ctx, 'module>(
     expected: &ScalarType,
 ) -> Result<EmitValue<'ctx>, String> {
     match (expression, expected) {
+        (ScalarExpression::Assignment(_), _) => {
+            let value = emit_expression(context, state, expression)?;
+            super::evaluate_scalar_assignment_output(context, state, expression, value)
+        }
         (ScalarExpression::Match { .. }, _) => super::expression::emit_contextual_match(
             context, state, expression, expected, ExpressionPath::Single),
         (ScalarExpression::Name { name, .. }, ScalarType::RuntimeArray { .. }) => {

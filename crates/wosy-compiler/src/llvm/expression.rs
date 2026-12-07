@@ -360,6 +360,10 @@ pub(super) fn emit_project_typed_expression<'ctx, 'module>(
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
     match expression {
+        ScalarExpression::Assignment(_) => {
+            let value = emit_project_expression(context, state, expression, module, modules)?;
+            super::evaluate_scalar_assignment_output(context, state, expression, value)
+        }
         ScalarExpression::Match { .. } => emit_contextual_match(context, state, expression, expected,
             ExpressionPath::Project { module, modules }),
         ScalarExpression::Name { name, .. }
@@ -2457,12 +2461,15 @@ impl ExpressionPath<'_> {
         state: &mut EmitState<'ctx, 'module>,
         expression: &ScalarExpression,
     ) -> Result<EmitValue<'ctx>, String> {
-        match self {
+        let value = match self {
             Self::Single => emit_expression(context, state, expression),
             Self::Project { module, modules } => {
                 emit_project_expression(context, state, expression, module, modules)
             }
-        }
+        }?;
+        if matches!(expression, ScalarExpression::Assignment(_)) {
+            super::evaluate_scalar_assignment_output(context, state, expression, value)
+        } else { Ok(value) }
     }
 
     fn emit_block<'ctx, 'module>(
