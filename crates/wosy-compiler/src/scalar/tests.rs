@@ -11174,3 +11174,25 @@ struct copy Wrapper { Allowed tag; }
     assert_eq!(declarations.structs[0].copy_policy, CopyPolicy::Copy);
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
 }
+
+#[test]
+fn real_enum_typing_rejects_incomplete_matches_and_wrong_constructor_arity() {
+    for (text, expected) in [
+        ("%%start\nenum Data { a(u8); b; }\nu8(Data) read = fn(data) { match (data) { a(value) { value } } };\n%%end",
+         "match must cover every enum variant"),
+        ("%%start\nenum Data { a(u8,u8); }\nData() make = fn { Data::a(1) };\n%%end",
+         "enum constructor argument count does not match the variant payload"),
+    ] {
+        let source = source();
+        let parsed = parse_source(source.clone(), text.into(), &[]);
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let mut declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+            declarations.clear_enum_development_gate_for_internal_test();
+            let result = crate::prepare_scalar_project(vec![(declarations, Vec::new())],
+                vec![source.clone()], crate::ScalarPreparationInputs { target_layout });
+            let rejection = result.err().expect("must reject an invalid enum program");
+            assert!(rejection.diagnostics.iter().any(|item| item.message == expected),
+                "{target_layout:?}: {:?}", rejection.diagnostics);
+        }
+    }
+}
