@@ -8609,9 +8609,12 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && matches!(expected, ScalarType::Array { .. })
                 && self.observer.watches_fixed_array(target) && proof_site.is_some()
                 && body.checker_pure_calling_frame();
+            let qualified_rectangle = caller != &owner.source && search.binary_bare.contains(&target)
+                && search.allows_qualified_scalar_proof(caller, call, target)
+                && super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(body, expected);
             let matches_named = pending == Some(&(target, Bare)) && is_integer_type(expected)
                 && (signature.parameters.len() == 1
-                    || (caller == &owner.source && search.binary_bare.contains(&target)
+                    || ((caller == &owner.source || qualified_rectangle) && search.binary_bare.contains(&target)
                         && matches!(signature.parameters.as_slice(), [first, second] if is_integer_type(first) && is_integer_type(second))))
                 && ordered.scalar_initializer.is_some();
             let plain_scalar_wrapper = search.proof_free_scalar_initializers && caller == &owner.source
@@ -8683,7 +8686,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && (body.checker_named_route_frame() || scoped_context);
             let cross_proof = matches_aggregate || matches_ranked
                 || (matches_named && search.allows_qualified_scalar_proof(caller, call, target)
-                    && qualified_integer_proof_leaf(body, expected));
+                    && (qualified_integer_proof_leaf(body, expected) || qualified_rectangle));
             let cross_authorized = caller != &owner.source && if cross_proof {
                 // Both exact proof routes still consume the canonical typed site
                 // below; no ordinary observer capability is granted.
@@ -19249,7 +19252,7 @@ fn run_private_named_after_startup(
         // The rectangle recipe verifies each original operation. Dormant
         // obligations use the rectangle; reached obligations consume only
         // observations from the ordinary capped startup trace.
-        let rectangular_bound = automatic_relations && plan.proof_source == root
+        let rectangular_bound = automatic_relations && ordinals.contains_key(plan.proof_source)
             && matches!(body.boundary.parameters.as_slice(), [first, second]
                 if is_integer_type(&first.ty) && is_integer_type(&second.ty))
             && plan.has_no_authored_steps()
@@ -19366,7 +19369,7 @@ fn run_private_named_after_startup(
             return Err(ProjectCheck::Unsupported);
         }
         reached_scalar_relation |= (ordinary_relations || (automatic_relations && plan.proof_source == root)
-            || qualified_unary_relation(plan))
+            || qualified_unary_relation(plan) || binary_bare.contains(&plan.target))
             && (shared_bare_targets.contains(&plan.target)
                 || !matches!(&plan.typed.goal, TypedProofGoal::Literal { operator: BinaryOperator::Equal, .. }));
         if enrolled.insert(plan.target) {
