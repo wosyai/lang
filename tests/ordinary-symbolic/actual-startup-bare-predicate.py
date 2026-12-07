@@ -38,6 +38,8 @@ check(ENTRY);
 CASES = (
     ('narrow-pass', 'narrow', '3', (0, ''), (0, '')),
     ('narrow-failure-removes-continuation', 'narrow', '5', (145, 'PREDICATE'), (145, 'PREDICATE')),
+    ('require-pass', 'require', '3', (0, ''), (0, '')),
+    ('require-failure-keeps-continuation', 'require', '5', (145, 'PREDICATE'), (145, 'PREDICATECONTINUED')),
 )
 for output in ('native', 'wasm-wasip1'):
     with tempfile.TemporaryDirectory(prefix='dev3-actual-bare-predicate-') as directory:
