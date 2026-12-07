@@ -4939,10 +4939,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..f534267
+index 0000000..f5d2b95
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1562 @@
+@@ -0,0 +1,1581 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -6422,6 +6422,9 @@ index 0000000..f534267
 +                    assert_eq!(retained.manifest().executable, expected);
 +                    assert!(retained.manifest_path().starts_with(new_directory.join(name)));
 +                }
++                let (_, held_third) = wosy_project::StagedArtifactRoster::open_variant(
++                    &store, "app", "dev", "third", &extended).unwrap().unwrap();
++                let old_third = held_third.manifest().executable.clone();
 +                // Removing a variant does not select the old roster for Run.
 +                // It publishes an exact new selection, retaining its outputs.
 +                fs::write(&manifest_path, changed_builder).unwrap();
@@ -6435,6 +6438,22 @@ index 0000000..f534267
 +                    assert_eq!(root, reduced.root.0);
 +                    assert_eq!(retained.manifest().executable, expected);
 +                }
++                let ongoing = wosy_project::StagedArtifactRoster::create(&store).unwrap();
++                let unmarked = store.join("roster-01831234-1234-7000-8000-123456789abc");
++                fs::DirBuilder::new().mode(0o700).create(&unmarked).unwrap();
++                fs::write(unmarked.join("unowned-by-build"), b"untouched").unwrap();
++                wosy_project::StagedArtifactRoster::prune_unselected(
++                    &store, "app", "dev", &names).unwrap();
++                assert!(ongoing.output_dir().exists(), "a live producer remains reserved");
++                assert!(unmarked.join("unowned-by-build").is_file(), "unknown directories are not storage-owned");
++                assert!(old_third.is_file(), "the old reader may still start its selected program");
++                held_third.verify_committed_builder_output().unwrap();
++                drop(held_third);
++                assert!(wosy_project::StagedArtifactRoster::prune_unselected(
++                    &store, "app", "dev", &names).unwrap() > 0);
++                assert!(!new_directory.exists(), "no current variant refers to the removed generation");
++                assert!(main.manifest().executable.is_file() && secondary.manifest().executable.is_file(),
++                    "reused physical binaries remain protected by the new roster");
 +                assert_eq!(&*transferred.borrow(), &[
 +                    vec![String::from("main"), String::from("secondary")],
 +                    vec![String::from("main")], vec![],
@@ -8116,7 +8135,7 @@ index 17d97ab..2426405 100644
      }
  }
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..4a1e268 100644
+index df9c9fd..1541d63 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
 @@ -1,4 +1,4 @@
@@ -8329,7 +8348,7 @@ index df9c9fd..4a1e268 100644
              eprintln!("incremental Build reused acknowledged authored CST for {restored} files in {target}");
          }
          Ok(partition)
-@@ -157,6 +222,301 @@ pub(super) fn build(
+@@ -157,6 +222,316 @@ pub(super) fn build(
      Ok(())
  }
 
@@ -8384,9 +8403,24 @@ index df9c9fd..4a1e268 100644
 +        &mut state, root, target, profile, &output, usize::MAX,
 +    )).map_err(|e| e.to_string())?;
 +    match plan {
-+        Some(plan) => complete_declared_plan(root, &mut state, profile, roster, plan),
-+        None => Ok(()), // The verified current roster was kept without receiving LLVM bytes.
++        Some(plan) => complete_declared_plan(root, &mut state, profile, roster, plan)?,
++        None => drop(roster), // The verified current roster was kept without receiving LLVM bytes.
 +    }
++    // Publish and release the source selection before filesystem cleanup.
++    // A cleanup error does not invalidate the successful Build, and is
++    // visible rather than claiming the disk space was recovered.
++    let reclaim = || -> Result<usize, String> {
++        let config = ProjectConfiguration::load(root)?;
++        let (target_config, _, _, _) = config.artifact_profile(target, profile)?;
++        let members = target_config.artifacts.iter()
++            .filter(|(_, item)| item.profiles.contains_key(profile)).map(|(name, _)| name.clone()).collect();
++        wosy_project::StagedArtifactRoster::prune_unselected(&store, target, profile, &members)
++            .map_err(|error| error.to_string())
++    };
++    if let Err(error) = reclaim() {
++        eprintln!("build: current artifact selected; could not reclaim unused roster files: {error}");
++    }
++    Ok(())
 +}
 +
 +#[cfg(all(feature = "internal-checker", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
@@ -8631,7 +8665,7 @@ index df9c9fd..4a1e268 100644
  struct SelectedOrdinarySource {
      state: SqliteSourceState,
      acknowledged: AcknowledgedSourceGeneration,
-@@ -382,7 +742,7 @@ fn publish_generation(
+@@ -382,7 +757,7 @@ fn publish_generation(
          return if warm && !selected_comptime { Ok(false) }
              else { Err("workspace changed before incremental build".into()) };
      }
@@ -8640,7 +8674,7 @@ index df9c9fd..4a1e268 100644
          eprintln!("incremental build reused compiler LLVM for {}", selected.acknowledged.selection().root.hex());
      }
      let verified = if selected_comptime {
-@@ -399,7 +759,7 @@ fn publish_generation(
+@@ -399,7 +774,7 @@ fn publish_generation(
      {
          return Err("workspace changed during incremental build".into());
      }
@@ -8649,7 +8683,7 @@ index df9c9fd..4a1e268 100644
          eprintln!("incremental build {} compiler LLVM after {} current comptime (LLVM {} us; evaluator tools {} us; final builder {} us)",
              if partition.reused() { "reused" } else { "compiled" },
              if partition.evaluator_reused() { "reusing" } else { "executing" }, partition.llvm_elapsed().as_micros(),
-@@ -456,9 +816,11 @@ fn selected_source(
+@@ -456,9 +831,11 @@ fn selected_source(
              store.close().await?;
              cut = observed?;
          }
@@ -17665,14 +17699,32 @@ index 1f77394..c14bda5 100644
  }
 
 diff --git a/crates/wosy-project/src/packages/artifact_generation.rs b/crates/wosy-project/src/packages/artifact_generation.rs
-index 7f7dada..9966697 100644
+index 7f7dada..8ea4cb9 100644
 --- a/crates/wosy-project/src/packages/artifact_generation.rs
 +++ b/crates/wosy-project/src/packages/artifact_generation.rs
-@@ -44,9 +44,356 @@ pub struct StagedArtifactGeneration {
+@@ -44,9 +44,509 @@ pub struct StagedArtifactGeneration {
      builder_inputs: Option<HeldBuilderInputs>,
  }
 
 +const ROSTER_POINTER: &str = "current-artifact-roster.json";
++const MANAGED_ROSTER: &str = "managed-roster-v1";
++const MANAGED_BYTES: &[u8] = b"WOSY named artifact roster v1\n";
++
++fn canonical_generation(name: &Path, prefix: &str) -> bool {
++    one_name(name) && name.to_str().is_some_and(|text| {
++        text.strip_prefix(prefix).and_then(|id| uuid::Uuid::parse_str(id).ok())
++            .is_some_and(|id| id.get_version_num() == 7 && text == format!("{prefix}{id}"))
++    })
++}
++
++fn roster_member_root(store: &Path, binary: &Path) -> io::Result<PathBuf> {
++    match binary.strip_prefix(store).ok().and_then(|path| path.components().next()) {
++        Some(std::path::Component::Normal(name)) if canonical_generation(Path::new(name), "roster-") =>
++            Ok(store.join(name)),
++        _ => Err(io::Error::other("invalid retained artifact roster root")),
++    }
++}
++
 +
 +fn roster_pointer_limit(target: &str, profile: &str, expected: &std::collections::BTreeSet<String>) -> io::Result<u64> {
 +    let encoded = |value: &str| -> io::Result<u64> {
@@ -17731,6 +17783,19 @@ index 7f7dada..9966697 100644
 +    output.parent().map(Path::to_owned).ok_or_else(invalid)
 +}
 +
++fn roster_member_path(key: &str, manifest: &Path) -> bool {
++    use std::path::Component::Normal;
++    let mut pieces = manifest.components();
++    one_name(Path::new(key))
++        && pieces.next() == Some(Normal(std::ffi::OsStr::new(key)))
++        && pieces.next() == Some(Normal(std::ffi::OsStr::new("incremental")))
++        && matches!(pieces.next(), Some(Normal(name)) if canonical_generation(Path::new(name), "build-"))
++        && pieces.next() == Some(Normal(std::ffi::OsStr::new(MANIFEST)))
++        && pieces.next().is_none()
++        && !manifest.components().any(|piece| matches!(piece,
++            std::path::Component::CurDir | std::path::Component::ParentDir))
++}
++
 +/// A generation-local directory outside the current read path. Publishing
 +/// its members does not independently select any of them for Run.
 +#[doc(hidden)]
@@ -17739,6 +17804,7 @@ index 7f7dada..9966697 100644
 +    parent_path: PathBuf,
 +    writer: File,
 +    generation: GitDirectory,
++    _generation_writer: File,
 +    name: PathBuf,
 +    committed: bool,
 +}
@@ -17755,21 +17821,135 @@ index 7f7dada..9966697 100644
 +impl StagedArtifactRoster {
 +    pub fn create(parent_path: &Path) -> io::Result<Self> {
 +        let writer = open_parent(parent_path)?;
++        writer.lock_shared()?;
 +        let parent = GitDirectory::new(writer.try_clone()?).map_err(io::Error::other)?;
 +        let name = PathBuf::from(format!("roster-{}", uuid::Uuid::now_v7()));
 +        parent.mkdir_private(&name)?;
-+        let generation = parent.directory(&name).map_err(io::Error::other);
-+        match generation {
-+            Ok(Some(generation)) => Ok(Self { parent, parent_path: parent_path.to_owned(),
-+                writer, generation, name, committed: false }),
-+            _ => {
++        let result = (|| -> io::Result<_> {
++            let lease = parent.open(&name).map_err(io::Error::other)?
++                .ok_or_else(|| io::Error::other("new artifact roster directory disappeared"))?;
++            require_private(&lease.metadata()?)?;
++            lease.lock()?;
++            let generation = GitDirectory::new(lease.try_clone()?).map_err(io::Error::other)?;
++            if parent.directory(&name).map_err(io::Error::other)?.as_ref() != Some(&generation) {
++                return Err(io::Error::other("new artifact roster directory changed"));
++            }
++            let marker = generation.descriptor_path()?.join(MANAGED_ROSTER);
++            write_new(&marker, MANAGED_BYTES)?;
++            writer.unlock()?;
++            Ok((lease, generation))
++        })();
++        match result {
++            Ok((_generation_writer, generation)) => Ok(Self { parent, parent_path: parent_path.to_owned(),
++                writer, generation, _generation_writer, name, committed: false }),
++            Err(error) => {
++                if let Ok(path) = parent.descriptor_path() {
++                    let _ = fs::remove_file(path.join(&name).join(MANAGED_ROSTER));
++                }
 +                let _ = parent.remove_empty_directory(&name);
-+                Err(io::Error::other("could not retain the new artifact roster directory"))
++                Err(error)
 +            }
 +        }
 +    }
 +
 +    pub fn output_dir(&self) -> PathBuf { self.parent_path.join(&self.name) }
++
++    /// Retire generated roster directories with no current reference and
++    /// no reader or producer lease. Never sweep arbitrary files or an
++    /// unmarked store from an earlier release. A crash after retirement can
++    /// leave a private disposable directory for the next successful sweep.
++    #[doc(hidden)]
++    pub fn prune_unselected(
++        parent_path: &Path, target: &str, profile: &str,
++        expected: &std::collections::BTreeSet<String>,
++    ) -> io::Result<usize> {
++        let guard = open_parent(parent_path)?;
++        guard.lock()?;
++        let parent = GitDirectory::new(guard.try_clone()?).map_err(io::Error::other)?;
++        let Some(pointer) = parent.source(Path::new(ROSTER_POINTER)).map_err(io::Error::other)? else {
++            return Ok(0);
++        };
++        let limit = roster_pointer_limit(target, profile, expected)?;
++        let mut bytes = Vec::new();
++        pointer.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
++        if bytes.len() as u64 > limit {
++            return Err(io::Error::other("artifact roster pointer exceeds its byte limit"));
++        }
++        let pointer: ArtifactRosterPointer = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
++        if pointer.target != target || pointer.profile != profile
++            || !canonical_generation(&pointer.generation, "roster-")
++            || !pointer.members.keys().eq(expected.iter())
++            || serde_json::to_vec(&pointer).map_err(io::Error::other)? != bytes
++        {
++            return Err(io::Error::other("cannot reclaim without an exact current artifact roster"));
++        }
++        let mut protected = std::collections::BTreeSet::from([pointer.generation.clone()]);
++        let current = parent.directory(&pointer.generation).map_err(io::Error::other)?
++            .ok_or_else(|| io::Error::other("cannot reclaim without the current artifact directory"))?;
++        for (name, path) in pointer.members {
++            if !roster_member_path(&name, &path) {
++                return Err(io::Error::other("cannot reclaim with an invalid current member path"));
++            }
++            let file = current.source(&path).map_err(io::Error::other)?
++                .ok_or_else(|| io::Error::other("cannot reclaim without the current member manifest"))?;
++            let mut bytes = Vec::new();
++            read_manifest_file(file, &mut bytes, ManifestLink::Retained)?;
++            let manifest: ArtifactManifest = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
++            roster_binary_directory(parent_path, &name, &manifest.executable)?;
++            let folder = roster_member_root(parent_path, &manifest.executable)?;
++            protected.insert(folder.strip_prefix(parent_path).map_err(io::Error::other)?.to_owned());
++        }
++
++        let mut retired = Vec::new();
++        for name in parent.entries()? {
++            let name = PathBuf::from(name);
++            let former = canonical_generation(&name, "roster-");
++            if (!former && !canonical_generation(&name, "reclaim-")) || protected.contains(&name) {
++                continue;
++            }
++            let Some(lease) = parent.open(&name).map_err(io::Error::other)? else { continue; };
++            if require_private(&lease.metadata()?).is_err() { continue; }
++            match lease.try_lock() {
++                Ok(()) => (),
++                Err(std::fs::TryLockError::WouldBlock) => continue,
++                Err(std::fs::TryLockError::Error(error)) => return Err(error),
++            }
++            let owned = GitDirectory::new(lease.try_clone()?).map_err(io::Error::other)?;
++            let Some(marker) = owned.source(Path::new(MANAGED_ROSTER)).map_err(io::Error::other)? else {
++                continue;
++            };
++            let meta = marker.metadata()?;
++            if meta.uid() != owner() || meta.nlink() != 1 || meta.len() != MANAGED_BYTES.len() as u64 {
++                continue;
++            }
++            let mut marker = marker;
++            let mut contents = [0; MANAGED_BYTES.len()];
++            marker.read_exact(&mut contents)?;
++            if contents.as_slice() != MANAGED_BYTES
++                || parent.directory(&name).map_err(io::Error::other)?.as_ref() != Some(&owned)
++            { continue; }
++            let name = if former {
++                let destination = PathBuf::from(format!("reclaim-{}", uuid::Uuid::now_v7()));
++                parent.rename(&name, &parent, &destination)?;
++                destination
++            } else { name };
++            retired.push((name, lease, owned));
++        }
++        if retired.is_empty() { return Ok(0); }
++        parent.sync()?;
++        // Preserve cooperative per-generation custody through the deletion
++        // while letting readers use the current roster immediately.
++        guard.unlock()?;
++        let base = parent.descriptor_path()?;
++        for (name, _lease, owned) in &retired {
++            if parent.directory(name).map_err(io::Error::other)?.as_ref() != Some(owned) {
++                return Err(io::Error::other("retired artifact directory changed"));
++            }
++            fs::remove_dir_all(base.join(name))?;
++        }
++        parent.sync()?;
++        Ok(retired.len())
++    }
 +
 +    /// Flush successful outputs into an invisible generation. The final
 +    /// authored-source reservation does not have to cover this I/O.
@@ -17857,7 +18037,9 @@ index 7f7dada..9966697 100644
 +        if !one_name(Path::new(variant)) || !expected_members.contains(variant) {
 +            return Err(io::Error::other("invalid declared artifact name"));
 +        }
-+        let parent = GitDirectory::new(open_parent(parent_path)?).map_err(io::Error::other)?;
++        let parent_read = open_parent(parent_path)?;
++        parent_read.lock_shared()?;
++        let parent = GitDirectory::new(parent_read.try_clone()?).map_err(io::Error::other)?;
 +        let Some(file) = parent.source(Path::new(ROSTER_POINTER)).map_err(io::Error::other)? else { return Ok(None); };
 +        let mut bytes = Vec::new();
 +        let limit = roster_pointer_limit(target, profile, expected_members)?;
@@ -17888,16 +18070,7 @@ index 7f7dada..9966697 100644
 +            return Err(io::Error::other("selected artifact roster generation is missing"));
 +        };
 +        for (key, manifest) in &pointer.members {
-+            let mut pieces = manifest.components();
-+            use std::path::Component::Normal;
-+            if !one_name(Path::new(key))
-+                || pieces.next() != Some(Normal(std::ffi::OsStr::new(key)))
-+                || pieces.next() != Some(Normal(std::ffi::OsStr::new("incremental")))
-+                || !matches!(pieces.next(), Some(Normal(name)) if name.to_str().and_then(|name| name.strip_prefix("build-"))
-+                    .and_then(|id| uuid::Uuid::parse_str(id).ok()).is_some())
-+                || pieces.next() != Some(Normal(std::ffi::OsStr::new(MANIFEST)))
-+                || pieces.next().is_some()
-+            {
++            if !roster_member_path(key, manifest) {
 +                return Err(io::Error::other("selected artifact roster has an invalid member path"));
 +            }
 +            if held.source(manifest).map_err(io::Error::other)?.is_none() {
@@ -17910,6 +18083,11 @@ index 7f7dada..9966697 100644
 +            return Err(io::Error::other("artifact variant was not published"));
 +        };
 +        let directory = parent_path.join(&pointer.generation);
++        let manifest_generation = open_parent(&directory)?;
++        manifest_generation.lock_shared()?;
++        if GitDirectory::new(manifest_generation.try_clone()?).map_err(io::Error::other)? != held {
++            return Err(io::Error::other("selected outer artifact directory changed"));
++        }
 +        let manifest_path = directory.join(expected);
 +        let member_path = manifest_path.parent().ok_or_else(|| io::Error::other("missing selected member directory"))?;
 +        let member = GitDirectory::new(open_parent(member_path)?).map_err(io::Error::other)?;
@@ -17945,8 +18123,16 @@ index 7f7dada..9966697 100644
 +            }
 +            Some(binary)
 +        };
++        let binary_generation = binary.as_deref().map(|path| -> io::Result<File> {
++            let root = roster_member_root(parent_path, path)?;
++            let lease = open_parent(&root)?;
++            lease.lock_shared()?;
++            Ok(lease)
++        }).transpose()?;
 +        let selected = SelectedArtifactGeneration {
 +            _directory: member,
++            _roster_manifest: Some(manifest_generation),
++            roster_binary: binary_generation,
 +            retained_binary: binary,
 +            manifest_path,
 +            manifest,
@@ -18010,6 +18196,7 @@ index 7f7dada..9966697 100644
 +struct RetainedBinary {
 +    directory: GitDirectory,
 +    path: PathBuf,
++    _outer: File,
 +    _reservation: File,
 +}
 +
@@ -18026,15 +18213,17 @@ index 7f7dada..9966697 100644
 
  /// Holds the actual completed output inode, not an open-by-name promise.
  #[doc(hidden)]
-@@ -114,6 +461,7 @@ impl StagedOutput {
+@@ -114,6 +614,9 @@ impl StagedOutput {
  #[doc(hidden)]
  pub struct SelectedArtifactGeneration {
      _directory: GitDirectory,
++    _roster_manifest: Option<File>,
++    roster_binary: Option<File>,
 +    retained_binary: Option<PathBuf>,
      manifest_path: PathBuf,
      manifest: ArtifactManifest,
      manifest_digest: blake3::Hash,
-@@ -127,6 +475,8 @@ pub struct SelectedArtifactGeneration {
+@@ -127,6 +630,8 @@ pub struct SelectedArtifactGeneration {
  pub struct HeldSelectedArtifactRun<'a> {
      selected: &'a SelectedArtifactGeneration,
      _reservation: File,
@@ -18043,16 +18232,16 @@ index 7f7dada..9966697 100644
  }
 
  impl HeldSelectedArtifactRun<'_> {
-@@ -196,7 +546,7 @@ impl SelectedArtifactGeneration {
+@@ -196,7 +701,7 @@ impl SelectedArtifactGeneration {
          }
          if generation.read(&mut buffer[..1])? != 0 { return Err(differs()); }
          Ok(Some((Self {
 -            _directory: directory,
-+            _directory: directory, retained_binary: None,
++            _directory: directory, retained_binary: None, _roster_manifest: None, roster_binary: None,
              manifest_path: parent_path.join(name).join(MANIFEST),
              manifest, manifest_digest: blake3::hash(&bytes),
          }, bytes)))
-@@ -240,7 +590,11 @@ impl SelectedArtifactGeneration {
+@@ -240,7 +745,11 @@ impl SelectedArtifactGeneration {
          receipt.read_exact(&mut bytes)?;
          if &bytes[..32] != key.as_bytes() || bytes[32..] != expected.digest { return Ok(None); }
          // Verify the output and committed generation manifest under shared custody.
@@ -18065,7 +18254,7 @@ index 7f7dada..9966697 100644
      }
 
      /// A persisted receipt without owned output custody cannot authorize reuse.
-@@ -259,12 +613,26 @@ impl SelectedArtifactGeneration {
+@@ -259,12 +768,26 @@ impl SelectedArtifactGeneration {
          let lock = GitDirectory::open_absolute(directory)?;
          lock.lock_shared()?;
          self.require_generation_directory(lock.try_clone()?)?;
@@ -18098,7 +18287,7 @@ index 7f7dada..9966697 100644
      }
 
      fn generation_directory_path(&self) -> io::Result<&Path> {
-@@ -283,9 +651,14 @@ impl SelectedArtifactGeneration {
+@@ -283,9 +806,14 @@ impl SelectedArtifactGeneration {
      /// generation. Older generations have no assertion to verify. This
      /// does not lock an external runner against unrelated namespace writes.
      pub fn verify_committed_builder_output(&self) -> io::Result<()> {
@@ -18116,7 +18305,7 @@ index 7f7dada..9966697 100644
          let meta = file.metadata()?;
          if !meta.is_file() || meta.uid() != owner() || meta.nlink() != 1 || expected.bytes != meta.len() {
              return Err(io::Error::other("committed builder output custody changed"));
-@@ -294,7 +667,11 @@ impl SelectedArtifactGeneration {
+@@ -294,7 +822,11 @@ impl SelectedArtifactGeneration {
          if output.committed_observation()?.ne(expected) {
              return Err(io::Error::other("committed builder output bytes changed"));
          }
@@ -18129,7 +18318,7 @@ index 7f7dada..9966697 100644
          let current = self.require_generation_directory(GitDirectory::open_absolute(self.generation_directory_path()?)?)?;
          let manifest = current.source(Path::new(MANIFEST)).map_err(io::Error::other)?
              .ok_or_else(|| io::Error::other("committed builder manifest is missing"))?;
-@@ -453,6 +830,24 @@ impl StagedArtifactGeneration {
+@@ -453,6 +985,24 @@ impl StagedArtifactGeneration {
          Ok(())
      }
 
@@ -18154,7 +18343,7 @@ index 7f7dada..9966697 100644
      pub fn capture_output(&self) -> io::Result<StagedOutput> {
          let file = self.dir.source(Path::new(OUTPUT)).map_err(io::Error::other)?
              .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "artifact generation has no executable"))?;
-@@ -469,15 +864,53 @@ impl StagedArtifactGeneration {
+@@ -469,15 +1019,56 @@ impl StagedArtifactGeneration {
      }
 
      /// Carry the completed output descriptor through pointer preparation.
@@ -18183,6 +18372,9 @@ index 7f7dada..9966697 100644
 +            return Err(io::Error::other("cached builder receipt lacks held binary bytes"));
 +        };
 +        let reservation = held._binary_reservation.unwrap_or(held._reservation);
++        let outer = previous.roster_binary.as_ref().or(previous._roster_manifest.as_ref())
++            .ok_or_else(|| io::Error::other("cached roster output lacks an outer reservation"))?
++            .try_clone()?;
 +        manifest.executable = previous.manifest.executable.clone();
 +        manifest.committed_builder_output = output.observation.clone();
 +        let mut receipt = [0; 64];
@@ -18191,7 +18383,7 @@ index 7f7dada..9966697 100644
 +        write_new(&self.descriptor.join(CACHE_RECEIPT), &receipt)?;
 +        self.recorded_cache_receipt = true;
 +        self.prepare_with_binary(manifest, output, Some(RetainedBinary {
-+            directory, path, _reservation: reservation,
++            directory, path, _outer: outer, _reservation: reservation,
 +        })).map(Some)
 +    }
 +
@@ -18211,7 +18403,7 @@ index 7f7dada..9966697 100644
          if output.observation != manifest.committed_builder_output {
              return Err(io::Error::other("artifact manifest does not match the held builder observation"));
          }
-@@ -504,7 +937,7 @@ impl StagedArtifactGeneration {
+@@ -504,7 +1095,7 @@ impl StagedArtifactGeneration {
          self.pending_pointer = Some(pointer);
          let pointer = fill_held(file, &bytes)?;
          self.publication = Some(HeldPublication { manifest, pointer });
@@ -18220,7 +18412,7 @@ index 7f7dada..9966697 100644
      }
  }
 
-@@ -552,6 +985,17 @@ impl PreparedArtifactGeneration {
+@@ -552,6 +1143,17 @@ impl PreparedArtifactGeneration {
      /// around this short cut. Return the specific generation manifest, not
      /// the mutable current path. Atomic replacement, not crash durability.
      pub fn publish(self) -> io::Result<PathBuf> {
@@ -18238,7 +18430,7 @@ index 7f7dada..9966697 100644
          let mut stage = self.0;
          let current_parent = GitDirectory::new(GitDirectory::open_absolute(&stage.parent_path)?)
              .map_err(io::Error::other)?;
-@@ -568,12 +1012,28 @@ impl PreparedArtifactGeneration {
+@@ -568,12 +1170,28 @@ impl PreparedArtifactGeneration {
              .map_err(|error| io::Error::other(format!("prepared generation manifest changed: {error}")))?;
          publication.pointer.verify_at(&stage.parent, &stage.name.with_extension("manifest"))
              .map_err(|error| io::Error::other(format!("prepared generation pointer changed: {error}")))?;
@@ -18270,7 +18462,7 @@ index 7f7dada..9966697 100644
      }
  }
 
-@@ -704,6 +1164,7 @@ mod tests {
+@@ -704,6 +1322,7 @@ mod tests {
              source_observations: Vec::new(),
              comptime: None,
              committed_builder_output: None,
