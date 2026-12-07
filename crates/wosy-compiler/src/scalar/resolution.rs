@@ -1257,6 +1257,7 @@ fn resolve_scoped_type_in_project(
     }
 }
 
+#[cfg(test)]
 pub(super) fn resolve_module_places(
     items: &mut [ScalarItem],
     module: &ScalarModuleTyping<'_>,
@@ -1266,22 +1267,6 @@ pub(super) fn resolve_module_places(
     overloads: &ScalarTypingView<'_>,
     owners: &ScalarAssignmentOwners,
 ) {
-    let names = module
-        .structs
-        .iter()
-        .map(|structure| {
-            (
-                structure.name.clone(),
-                ScalarType::Struct(structure.id.clone()),
-            )
-        })
-        .chain(module.enums.iter().map(|enumeration| {
-            (
-                enumeration.name.clone(),
-                ScalarType::Enum(enumeration.id.clone()),
-            )
-        }))
-        .collect::<BTreeMap<_, _>>();
     let bindings = items
         .iter()
         .filter_map(|item| match item {
@@ -1294,81 +1279,72 @@ pub(super) fn resolve_module_places(
             _ => None,
         })
         .collect::<BTreeMap<_, _>>();
+    let names = module_nominal_types(module);
     for item in items {
-        match item {
-            ScalarItem::Binding(binding) => {
+        resolve_module_item_places(
+            item, module, modules, &names, &bindings, declarations,
+            current_module, overloads, owners,
+        );
+    }
+}
+
+pub(super) fn module_nominal_types(module: &ScalarModuleTyping<'_>) -> BTreeMap<String, ScalarType> {
+    module.structs.iter().map(|structure| {
+        (structure.name.clone(), ScalarType::Struct(structure.id.clone()))
+    }).chain(module.enums.iter().map(|enumeration| {
+        (enumeration.name.clone(), ScalarType::Enum(enumeration.id.clone()))
+    })).collect()
+}
+
+pub(super) fn resolve_module_item_places(
+    item: &mut ScalarItem,
+    module: &ScalarModuleTyping<'_>,
+    modules: &[ScalarModuleTyping<'_>],
+    names: &BTreeMap<String, ScalarType>,
+    scope: &BTreeMap<String, ScalarType>,
+    declarations: &ScalarDeclarationEnvironment,
+    current_module: usize,
+    overloads: &ScalarTypingView<'_>,
+    owners: &ScalarAssignmentOwners,
+) {
+    match item {
+        ScalarItem::Binding(binding) => {
+            resolve_expression_module_places(
+                &mut binding.value, scope, module, modules, names, false,
+                declarations, current_module, overloads, owners,
+            );
+            for initializer in secondary_binding_initializers_mut(binding) {
                 resolve_expression_module_places(
-                    &mut binding.value,
-                    &bindings,
-                    module,
-                    modules,
-                    &names,
-                    false,
-                    declarations,
-                    current_module,
-                    overloads,
-                    owners,
-                );
-                for initializer in secondary_binding_initializers_mut(binding) {
-                    resolve_expression_module_places(
-                        initializer,
-                        &bindings,
-                        module,
-                        modules,
-                        &names,
-                        false,
-                        declarations,
-                        current_module,
-                        overloads,
-                        owners,
-                    );
-                }
-            }
-            ScalarItem::Function(function) => {
-                for function in authored_bodies(function) {
-                    let mut scope = bindings.clone();
-                    if let ScalarType::Callable { parameters, .. } = &function.signature {
-                        for (name, ty) in function.parameters.iter().zip(parameters) {
-                            scope.insert(name.clone(), ty.clone());
-                        }
-                    }
-                    resolve_block_module_places(
-                        &mut function.body,
-                        &mut scope,
-                        module,
-                        modules,
-                        &names,
-                        false,
-                        declarations,
-                        current_module,
-                        overloads,
-                        owners,
-                    );
-                }
-            }
-            ScalarItem::Executable(item) => {
-                let mut scope = bindings.clone();
-                resolve_item_module_places(
-                    item,
-                    &mut scope,
-                    module,
-                    modules,
-                    &names,
-                    false,
-                    declarations,
-                    current_module,
-                    overloads,
-                    owners,
+                    initializer, scope, module, modules, names, false,
+                    declarations, current_module, overloads, owners,
                 );
             }
-            ScalarItem::Extern(_) | ScalarItem::Namespace(_) => {}
         }
+        ScalarItem::Function(function) => {
+            for function in authored_bodies(function) {
+                let mut scope = scope.clone();
+                if let ScalarType::Callable { parameters, .. } = &function.signature {
+                    for (name, ty) in function.parameters.iter().zip(parameters) {
+                        scope.insert(name.clone(), ty.clone());
+                    }
+                }
+                resolve_block_module_places(
+                    &mut function.body, &mut scope, module, modules, names, false,
+                    declarations, current_module, overloads, owners,
+                );
+            }
+        }
+        ScalarItem::Executable(item) => resolve_item_module_places(
+            item, scope, module, modules, names, false,
+            declarations, current_module, overloads, owners,
+        ),
+        ScalarItem::Extern(_) | ScalarItem::Namespace(_) => {}
     }
 }
 
 fn resolve_item_module_places(
     item: &mut ScalarBlockItem,
-    scope: &mut BTreeMap<String, ScalarType>,
+    scope: &BTreeMap<String, ScalarType>,
     module: &ScalarModuleTyping<'_>,
     modules: &[ScalarModuleTyping<'_>],
     names: &BTreeMap<String, ScalarType>,
@@ -1405,9 +1381,6 @@ fn resolve_item_module_places(
                     overloads,
                     owners,
                 );
-            }
-            for receiver in &binding.receivers {
-                scope.insert(receiver.name.clone(), receiver.ty.clone());
             }
         }
         ScalarBlockItem::Expression(expression) => resolve_expression_module_places(
@@ -1493,6 +1466,11 @@ fn resolve_block_module_places(
             overloads,
             owners,
         );
+        if let ScalarBlockItem::LocalBinding(binding) = item {
+            for receiver in &binding.receivers {
+                scope.insert(receiver.name.clone(), receiver.ty.clone());
+            }
+        }
     }
     for output in &mut block.final_output_values {
         resolve_expression_module_places(

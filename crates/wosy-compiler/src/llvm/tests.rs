@@ -10376,6 +10376,41 @@ if (first != 8 || second != 3) { core.system_panic(); };
 }
 
 #[test]
+fn inferred_startup_record_receivers_can_be_assigned_through_fields() {
+    let source = SourceIdentity::new(
+        "project".into(), "package".into(), "src/main.w".into(), "r1".into(),
+    );
+    let text = "%%start
+struct Cell { u8 value; }
+Cell left = { .value = 3; }; Cell right = { .value = 8; };
+Cell next_left = { .value = 4; }; Cell next_right = { .value = 7; };
+first, second = (left, right = next_left, next_right);
+first.value, second.value = 5, 6;
+if (first.value != 5 || second.value != 6) { core.system_panic(); };
+%%end";
+    let parsed = crate::parse_source(source.clone(), text.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let declarations = crate::derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        let project = crate::prepare_scalar_project(
+            vec![(declarations, vec![])],
+            vec![source.clone()],
+            crate::ScalarPreparationInputs { target_layout },
+        ).unwrap_or_else(|error| panic!("resolve inferred places: {:?}", error.diagnostics));
+        let build = analyze_scalar_build(&project);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for emitted in [
+            emit_scalar_build_single_module_llvm(&build),
+            emit_scalar_build_project_llvm(&build),
+        ] {
+            let llvm = emitted.expect("retain canonical inferred record places").to_text();
+            assert!(llvm.contains("store i8 5"));
+            assert!(llvm.contains("store i8 6"));
+        }
+    }
+}
+
+#[test]
 fn match_executes_all_ordered_results_but_delivers_only_the_receiver_prefix() {
     let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
     let text = "%%start

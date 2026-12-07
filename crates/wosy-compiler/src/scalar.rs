@@ -2562,7 +2562,7 @@ pub use layout::ScalarTargetLayouts;
 use layout::{resolve_program_struct_layouts, resolve_project_struct_layouts};
 mod resolution;
 use resolution::{
-    enum_member_in_module, resolve_module_places, resolve_module_types_in_project,
+    enum_member_in_module, module_nominal_types, resolve_module_item_places, resolve_module_types_in_project,
     resolve_program_places, resolve_program_types,
 };
 mod typecheck;
@@ -2691,7 +2691,7 @@ fn typecheck_scalar_project_with_occurrences(
         module.resolved_assignment_outputs = ScalarAssignmentTyping::default();
         module.layouts = ScalarTargetLayouts::new(module.target_layout);
     }
-    let declarations = declarations::resolve_project_types(&mut project.modules);
+    let resolution_declarations = declarations::resolve_project_types(&mut project.modules);
     resolve_project_struct_layouts(&mut project, &mut diagnostics);
     let (struct_policies, enum_policies) = compute_copy_policies(
         &project
@@ -2730,21 +2730,9 @@ fn typecheck_scalar_project_with_occurrences(
         .map(|module| ScalarAssignmentOwners::new(&module.items))
         .collect::<Vec<_>>();
     let (modules, mut module_items) = split_module_typing(&mut project.modules);
-    for (ordinal, items) in module_items.iter_mut().enumerate() {
-        resolve_module_places(
-            items,
-            &modules[ordinal],
-            &modules,
-            &declarations,
-            ordinal,
-            &overloads.typing(ordinal),
-            &owners[ordinal],
-        );
-    }
-    drop(declarations);
     let mut inferences = Vec::with_capacity(modules.len());
     for (ordinal, module) in modules.iter().enumerate() {
-        let items: &[ScalarItem] = module_items[ordinal];
+        let items: &mut [ScalarItem] = module_items[ordinal];
         let overloads = overloads.typing(ordinal);
         let mut inference = ScalarInferenceBuilder::for_validation(&owners[ordinal]);
         validate_unit_if_positions_in_module(items, module.source, &mut diagnostics);
@@ -2776,7 +2764,7 @@ fn typecheck_scalar_project_with_occurrences(
                 }
             }
         }
-        for item in items {
+        for item in items.iter() {
             let (name, span, ty) = match item {
                 ScalarItem::Namespace(namespace) => {
                     validate_identifier_style(
@@ -2872,7 +2860,7 @@ fn typecheck_scalar_project_with_occurrences(
                 }
             }
         }
-        for item in items {
+        for item in items.iter() {
             if let ScalarItem::Extern(extern_decl) = item {
                 validate_extern(&module.source, extern_decl, &mut diagnostics);
             }
@@ -2882,7 +2870,20 @@ fn typecheck_scalar_project_with_occurrences(
         let mut startup_types = declarations.clone();
         let mut startup_names = declaration_names.clone();
         let mut startup_folded = folded_declarations.clone();
-        for item in items {
+        let nominal_types = module_nominal_types(module);
+        for item in items.iter_mut() {
+            // An earlier initializer can infer a structure or enum. Resolve
+            // this item's places with those canonical types, not the static
+            // header alone.
+            let place_types = if matches!(item, ScalarItem::Function(_)) {
+                &declarations
+            } else {
+                &startup_types
+            };
+            resolve_module_item_places(
+                item, module, &modules, &nominal_types, place_types,
+                &resolution_declarations, ordinal, &overloads, &owners[ordinal],
+            );
             inference.set_validation_root(item);
             match item {
                 ScalarItem::Namespace(_) | ScalarItem::Extern(_) => {}
