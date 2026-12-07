@@ -162,7 +162,7 @@ index 0000000..035cfc9
 +    }
 +}
 diff --git a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
-index 8d3e53e..d5582e7 100644
+index 8d3e53e..93b818f 100644
 --- a/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
 +++ b/crates/wosy-cli/src/artifact_inputs/ordinary_generation.rs
 @@ -12,15 +12,25 @@ pub struct ExecutedOrdinaryGeneration {
@@ -202,7 +202,7 @@ index 8d3e53e..d5582e7 100644
          stage.materialize_owned_builder_inputs(partition, runtime.as_bytes(), &pending).map_err(|error| error.to_string())?;
          let started = Instant::now();
          invoke_configured_builder(project, &paths, &inputs)?;
-@@ -67,8 +77,40 @@ impl ExecutedOrdinaryGeneration {
+@@ -67,8 +77,41 @@ impl ExecutedOrdinaryGeneration {
                  return Err("verified compiler partition did not match the staged bytes".into());
              }
          }
@@ -240,11 +240,12 @@ index 8d3e53e..d5582e7 100644
 +        {
 +            return Err(format!("builder entry changed before executing declared variant {name:?}"));
 +        }
-+        Self::execute_observing_entry(project, stage, inputs, Some(&input.llvm), profile, source, &verified, direct_builder_entry, local_cache_key)
++        let llvm = input.llvm.as_deref().ok_or("named LLVM body was omitted because an exact local binary was retained")?;
++        Self::execute_observing_entry(project, stage, inputs, Some(llvm), profile, source, &verified, direct_builder_entry, local_cache_key)
      }
 
      pub fn builder_elapsed(&self) -> Duration { self.builder_elapsed }
-@@ -80,6 +122,51 @@ impl ExecutedOrdinaryGeneration {
+@@ -80,6 +123,51 @@ impl ExecutedOrdinaryGeneration {
      }
  }
 
@@ -296,7 +297,7 @@ index 8d3e53e..d5582e7 100644
  /// Exact rooted no-comptime compiler projection. It is not evidence that
  /// a particular LLVM partition was produced until comparison or readback.
  pub struct OrdinaryCompilerCut {
-@@ -151,6 +238,22 @@ impl VerifiedCompilerPartition {
+@@ -151,6 +239,22 @@ impl VerifiedCompilerPartition {
          Self { source, profile: profile.to_owned(), digest, key, retained: None }
      }
 
@@ -4070,10 +4071,10 @@ index 0000000..5b66da3
 +}
 diff --git a/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
 new file mode 100644
-index 0000000..71c3219
+index 0000000..3a944c3
 --- /dev/null
 +++ b/crates/wosy-cli/src/declared_artifact_delivery.rs
-@@ -0,0 +1,633 @@
+@@ -0,0 +1,679 @@
 +//! The daemon's entire selected roster. An artifact index is not a binary
 +//! cache receipt: execution needs an independently verified variant result.
 +use std::{collections::BTreeMap, io};
@@ -4116,7 +4117,9 @@ index 0000000..71c3219
 +#[derive(Debug, Eq, PartialEq)]
 +pub struct ArtifactInput {
 +    pub variant: Variant,
-+    pub llvm: Vec<u8>,
++    /// Absent only for an independently retained named executable that
++    /// the requester excluded from its authenticated body demand.
++    pub llvm: Option<Vec<u8>>,
 +}
 +
 +/// A complete frame and payload bound to an expected compiler image and
@@ -4374,7 +4377,8 @@ index 0000000..71c3219
 +        require_end(wire).await?;
 +        return Ok(DeclaredArtifactDelivery::ReplayRequired);
 +    }
-+    Ok(DeclaredArtifactDelivery::Selected(read_body(wire, header).await?))
++    let names = header.variants.iter().map(|(name, _)| name.clone()).collect();
++    Ok(DeclaredArtifactDelivery::Selected(read_body(wire, header, names).await?))
 +}
 +
 +async fn read_header(
@@ -4413,19 +4417,29 @@ index 0000000..71c3219
 +    Ok(())
 +}
 +
-+async fn read_body(wire: &mut (impl AsyncRead + Unpin), header: Header) -> Result<VerifiedDeclaredArtifacts> {
++async fn read_body(
++    wire: &mut (impl AsyncRead + Unpin), header: Header, demanded: Vec<String>,
++) -> Result<VerifiedDeclaredArtifacts> {
 +    let root = header.root;
 +    let profile = header.profile;
++    let mut selected = demanded.iter().map(String::as_str).peekable();
 +    let mut accepted = BTreeMap::new();
 +    for (key, variant) in header.variants {
-+        let mut llvm = Vec::new();
-+        llvm.try_reserve_exact(variant.llvm_length)?;
-+        (&mut *wire).take(variant.llvm_length.try_into()?).read_to_end(&mut llvm).await?;
-+        if llvm.len() != variant.llvm_length || blake3::hash(&llvm).as_bytes() != &variant.llvm_digest.0 {
-+            return Err("received corrupt or truncated artifact LLVM".into());
-+        }
++        let llvm = if selected.peek().copied() == Some(key.as_str()) {
++            selected.next();
++            let mut llvm = Vec::new();
++            llvm.try_reserve_exact(variant.llvm_length)?;
++            (&mut *wire).take(variant.llvm_length.try_into()?).read_to_end(&mut llvm).await?;
++            if llvm.len() != variant.llvm_length || blake3::hash(&llvm).as_bytes() != &variant.llvm_digest.0 {
++                return Err("received corrupt or truncated artifact LLVM".into());
++            }
++            Some(llvm)
++        } else {
++            None
++        };
 +        accepted.insert(key, ArtifactInput { variant, llvm });
 +    }
++    if selected.next().is_some() { return Err("artifact body request was not consumed".into()); }
 +    require_end(wire).await?;
 +    Ok(VerifiedDeclaredArtifacts { root, profile, variants: accepted })
 +}
@@ -4465,9 +4479,34 @@ index 0000000..71c3219
 +    NoBodiesRequested,
 +}
 +
++/// Keeping the exact current roster and preparing a new roster with zero
++/// LLVM transfers are different: a new runner still needs new metadata.
++#[derive(Deserialize, Serialize)]
++#[serde(rename_all = "snake_case")]
++pub enum ArtifactBodyRequest {
++    KeepCurrent,
++    Build(Vec<String>),
++}
++
++impl DeclaredArtifactSummary {
++    pub fn all_bodies(&self) -> ArtifactBodyRequest {
++        ArtifactBodyRequest::Build(self.selected_variants().map(|(name, _)| name.to_owned()).collect())
++    }
++}
++
 +#[derive(Deserialize, Serialize)]
 +#[serde(deny_unknown_fields)]
-+struct BodyDemand { root: NodeId, sequence: u64, send_bodies: bool }
++struct BodyDemand { root: NodeId, sequence: u64, request: ArtifactBodyRequest }
++
++fn validate_requested_variants(header: &Header, keys: &[String]) -> Result<()> {
++    let mut roster = header.variants.iter().map(|(name, _)| name);
++    for key in keys {
++        if !roster.any(|candidate| candidate == key) {
++            return Err("artifact body demand is not an ordered subset of the selected variants".into());
++        }
++    }
++    Ok(())
++}
 +
 +pub async fn send_with_body_demand(
 +    wire: &mut (impl AsyncRead + AsyncWrite + Unpin),
@@ -4486,8 +4525,12 @@ index 0000000..71c3219
 +        if (demand.root, demand.sequence) != (header.root, header.sequence) {
 +            return Err("artifact body demand differs from its activation".into());
 +        }
-+        if demand.send_bodies {
++        if let ArtifactBodyRequest::Build(names) = demand.request {
++            validate_requested_variants(header, &names)?;
++            let mut selected = names.iter().peekable();
 +            for (key, variant) in &header.variants {
++                if selected.peek().copied() != Some(key) { continue; }
++                selected.next();
 +                let llvm = bodies.get(key).ok_or("selected artifact has no LLVM payload")?;
 +                if llvm.len() != variant.llvm_length || blake3::hash(llvm).as_bytes() != &variant.llvm_digest.0 {
 +                    return Err("artifact LLVM differs from its selected receipt".into());
@@ -4503,7 +4546,7 @@ index 0000000..71c3219
 +pub async fn read_with_body_demand(
 +    wire: &mut (impl AsyncRead + AsyncWrite + Unpin),
 +    root: NodeId, profile: &str, sequence: u64, expected_image: NodeId, max_bytes: usize,
-+    require_bodies: impl FnOnce(&DeclaredArtifactSummary) -> Result<bool>,
++    demand: impl FnOnce(&DeclaredArtifactSummary) -> Result<ArtifactBodyRequest>,
 +) -> Result<DemandedArtifactDelivery> {
 +    let header = read_header(wire, root, profile, sequence, expected_image, max_bytes).await?;
 +    if header.replay_required {
@@ -4511,13 +4554,17 @@ index 0000000..71c3219
 +        return Ok(DemandedArtifactDelivery::ReplayRequired);
 +    }
 +    let summary = DeclaredArtifactSummary { header };
-+    let send_bodies = require_bodies(&summary)?;
-+    let fmt = encode_session_frame(&BodyDemand { root, sequence, send_bodies })?;
++    let request = demand(&summary)?;
++    if let ArtifactBodyRequest::Build(keys) = &request {
++        validate_requested_variants(&summary.header, keys)?;
++    }
++    let message = BodyDemand { root, sequence, request };
++    let fmt = encode_session_frame(&message)?;
 +    if !write_encoded_session_frame(wire, &fmt, || true).await? {
 +        return Err("artifact body demand delivery interrupted".into());
 +    }
-+    if send_bodies {
-+        return Ok(DemandedArtifactDelivery::Selected(read_body(wire, summary.header).await?));
++    if let ArtifactBodyRequest::Build(keys) = message.request {
++        return Ok(DemandedArtifactDelivery::Selected(read_body(wire, summary.header, keys).await?));
 +    }
 +    require_end(wire).await?;
 +    Ok(DemandedArtifactDelivery::NoBodiesRequested)
@@ -4584,7 +4631,7 @@ index 0000000..71c3219
 +            ]),
 +        };
 +        let node = NodeId([3; 32]);
-+        let input = |artifact: &str, output: &str| ArtifactInput { llvm: Vec::new(), variant: Variant {
++        let input = |artifact: &str, output: &str| ArtifactInput { llvm: None, variant: Variant {
 +            artifact: artifact.into(), output: output.into(),
 +            package_sources: node, dependency_routes: node, locked_inputs_and_patches: node,
 +            selected_codegen: node, compiler_image: node, retained_partition: Some(node), comptime_absent: true, llvm_digest: node, llvm_length: 0,
@@ -4638,12 +4685,12 @@ index 0000000..71c3219
 +                read_with_body_demand(&mut requester, root, "dev", 9, root, payload.len(), |summary| {
 +                    assert_eq!(summary.root(), root);
 +                    assert_eq!(summary.selected_variants().count(), 1);
-+                    Ok(demand)
++                    Ok(if demand { summary.all_bodies() } else { ArtifactBodyRequest::KeepCurrent })
 +                })
 +            );
 +            served.unwrap();
 +            match received.unwrap() {
-+                DemandedArtifactDelivery::Selected(data) if demand => assert_eq!(data.variants()["main"].llvm, payload),
++                DemandedArtifactDelivery::Selected(data) if demand => assert_eq!(data.variants()["main"].llvm.as_deref(), Some(payload.as_slice())),
 +                DemandedArtifactDelivery::NoBodiesRequested if !demand => {}
 +                _ => panic!("wrong artifact delivery for requested body selection"),
 +            }
@@ -4670,7 +4717,7 @@ index 0000000..71c3219
 +        let DeclaredArtifactDelivery::Selected(result) =
 +            read(&mut &bytes[..], root, "dev", 7, root, total).await.unwrap()
 +        else { panic!("a complete roster cannot request replay"); };
-+        assert_eq!(result.variants()["view"].llvm, payload);
++        assert_eq!(result.variants()["view"].llvm.as_deref(), Some(payload.as_slice()));
 +        assert!(read(&mut &bytes[..], root, "dev", 7, root, total - 1).await.is_err());
 +        assert!(read(&mut &bytes[..], root, "dev", 6, root, total).await.is_err());
 +        assert!(read(&mut &bytes[..], root, "dev", 7, NodeId([18; 32]), total).await.is_err());
@@ -4754,10 +4801,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..bf5a3a4
+index 0000000..4184c47
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1506 @@
+@@ -0,0 +1,1520 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -5282,7 +5329,8 @@ index 0000000..bf5a3a4
 +    ) -> Result<super::declared_artifact_delivery::DeclaredArtifactDelivery,
 +        Box<dyn std::error::Error + Send + Sync>> {
 +        use super::declared_artifact_delivery::{DeclaredArtifactDelivery, DemandedArtifactDelivery};
-+        match named_artifact_demand_exchange(root, selection, budget, worker, |_| Ok(true))? {
++        match 
++            named_artifact_demand_exchange(root, selection, budget, worker, |summary| Ok(summary.all_bodies()))? {
 +            DemandedArtifactDelivery::ReplayRequired => Ok(DeclaredArtifactDelivery::ReplayRequired),
 +            DemandedArtifactDelivery::Selected(roster) => Ok(DeclaredArtifactDelivery::Selected(roster)),
 +            DemandedArtifactDelivery::NoBodiesRequested => Err("requested LLVM body was omitted".into()),
@@ -5292,7 +5340,7 @@ index 0000000..bf5a3a4
 +    fn named_artifact_demand_exchange(
 +        root: &Path, selection: wosy_protocol::NodeId, budget: usize, worker: &Arc<SourceStorageWorker>,
 +        demand: impl FnOnce(&super::declared_artifact_delivery::DeclaredArtifactSummary)
-+            -> Result<bool, Box<dyn std::error::Error + Send + Sync>>,
++            -> Result<super::declared_artifact_delivery::ArtifactBodyRequest, Box<dyn std::error::Error + Send + Sync>>,
 +    ) -> Result<super::declared_artifact_delivery::DemandedArtifactDelivery,
 +        Box<dyn std::error::Error + Send + Sync>> {
 +        use wosy_daemon::BaseCstAdmissionLimits;
@@ -5706,8 +5754,8 @@ index 0000000..bf5a3a4
 +            runtime.block_on(Arc::try_unwrap(empty).ok().unwrap().close()).unwrap();
 +            let cold_named = named_artifacts(&root, selected.root, 16 << 20, &worker).unwrap();
 +            assert_eq!(cold_named.variants().len(), 2);
-+            assert!(!cold_named.variants()["main"].llvm.is_empty());
-+            assert!(!cold_named.variants()["secondary"].llvm.is_empty());
++            assert!(!cold_named.variants()["main"].llvm.as_ref().unwrap().is_empty());
++            assert!(!cold_named.variants()["secondary"].llvm.as_ref().unwrap().is_empty());
 +            let cold_compiler_inputs = cold_named.observed_no_comptime_artifact_roots("main").unwrap();
 +            assert_eq!(cold_compiler_inputs.partitioned_ir,
 +                cold_named.variants()["main"].variant.retained_partition.unwrap().hex());
@@ -5817,7 +5865,7 @@ index 0000000..bf5a3a4
 +            assert_eq!(current.selection().root, builder_selection.root);
 +            let verified = wosy_cli::artifact_inputs::VerifiedCompilerPartition::from_declared_roster(
 +                &changed_builder, &current, "dev", "secondary").unwrap();
-+            assert_eq!(verified.digest(), blake3::hash(&changed_builder.variants()["secondary"].llvm).to_hex().as_str());
++            assert_eq!(verified.digest(), blake3::hash(changed_builder.variants()["secondary"].llvm.as_deref().unwrap()).to_hex().as_str());
 +            assert!(wosy_cli::artifact_inputs::VerifiedCompilerPartition::from_declared_roster(
 +                &changed_builder, &current, "dev", "undeclared").is_err());
 +            let outputs = root.join(".wosy/artifacts/app/dev");
@@ -5830,7 +5878,7 @@ index 0000000..bf5a3a4
 +            assert_eq!(builders["secondary"].builder.toolchain_identity, "other-builder");
 +            assert_eq!(builders["secondary"].manifest.executable, outputs.join("secondary/main"));
 +            assert_eq!(builders["secondary"].manifest.identity.llvm_input_identity,
-+                blake3::hash(&changed_builder.variants()["secondary"].llvm).to_hex().to_string());
++                blake3::hash(changed_builder.variants()["secondary"].llvm.as_deref().unwrap()).to_hex().to_string());
 +            let config = wosy_project::ProjectConfiguration::load(&root).unwrap();
 +            let main_key_inputs = changed_builder.observed_no_comptime_named_inputs(
 +                "main", &current, &config, &builders["main"]).unwrap().unwrap();
@@ -5895,8 +5943,8 @@ index 0000000..bf5a3a4
 +                assert_ne!(after.variants()["secondary"].variant.llvm_digest, restored.variants()["secondary"].variant.llvm_digest);
 +                assert_ne!(after.variants()["secondary"].variant.retained_partition,
 +                    restored.variants()["secondary"].variant.retained_partition);
-+                assert!(std::str::from_utf8(&after.variants()["secondary"].llvm).unwrap().contains("fixture_secondary"));
-+                assert!(!std::str::from_utf8(&after.variants()["main"].llvm).unwrap().contains("fixture_secondary"));
++                assert!(std::str::from_utf8(after.variants()["secondary"].llvm.as_deref().unwrap()).unwrap().contains("fixture_secondary"));
++                assert!(!std::str::from_utf8(after.variants()["main"].llvm.as_deref().unwrap()).unwrap().contains("fixture_secondary"));
 +            }
 +            fs::write(root.join("wosy.toml"), before_builder_change).unwrap();
 +            let edited = valid.replace("12", "13");
@@ -5971,13 +6019,14 @@ index 0000000..bf5a3a4
 +            let store = root.join("named-roster-qualification");
 +            fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
 +            let hot_omissions = std::cell::Cell::new(0_u32);
++            let transferred = std::cell::RefCell::new(Vec::new());
 +            let qualify = |state: &mut SqliteSourceState, root_id: wosy_protocol::NodeId| {
 +                let roster = wosy_project::StagedArtifactRoster::create(&store).unwrap();
 +                let directory = roster.output_dir();
 +                let source = state.capture_acknowledged_source("app").unwrap().unwrap();
 +                assert_eq!(source.selection().root, root_id);
 +                let mut planned = None;
-+                use super::declared_artifact_delivery::DemandedArtifactDelivery;
++                use super::declared_artifact_delivery::{ArtifactBodyRequest, DemandedArtifactDelivery};
 +                let compiler = named_artifact_demand_exchange(&root, root_id, 16 << 20, &worker, |summary| {
 +                    let configuration = wosy_project::ProjectConfiguration::load(&root)?;
 +                    summary.check_configuration("app", &configuration.targets["app"])?;
@@ -5990,11 +6039,18 @@ index 0000000..bf5a3a4
 +                        |name, configuration, pending| summary.observed_no_comptime_named_inputs(
 +                            name, &source, configuration, pending),
 +                    )?;
++                    let demand = if same { ArtifactBodyRequest::KeepCurrent } else {
++                        crate::ordinary_incremental::choose_declared_bodies(
++                            &root, "dev", &directory, &source, &builders, summary,
++                        )?
++                    };
 +                    planned = Some(builders);
-+                    Ok(!same)
++                    Ok(demand)
 +                }).unwrap();
 +                let result = match compiler {
 +                    DemandedArtifactDelivery::Selected(compiler) => {
++                        transferred.borrow_mut().push(compiler.variants().iter().filter_map(|(key, body)|
++                            body.llvm.as_ref().map(|_| key.clone())).collect::<Vec<_>>());
 +                        let plan = super::retained_builder_client::DeclaredBuildPlan { source, compiler, builders: planned.unwrap() };
 +                        crate::ordinary_incremental::complete_declared_plan(&root, state, "dev", roster, plan)
 +                    }
@@ -6199,6 +6255,11 @@ index 0000000..bf5a3a4
 +                    assert_eq!(root, reduced.root.0);
 +                    assert_eq!(retained.manifest().executable, expected);
 +                }
++                assert_eq!(&*transferred.borrow(), &[
++                    vec![String::from("main"), String::from("secondary")],
++                    vec![String::from("main")], vec![],
++                    vec![String::from("secondary")], vec![String::from("third")], vec![],
++                ], "retained variants send no LLVM payload, including new Run selections");
 +            }
 +            let before = fs::read(store.join("current-artifact-roster.json")).unwrap();
 +            // Restarting a reader must not silently accept a partial roster.
@@ -7875,7 +7936,7 @@ index 17d97ab..2426405 100644
      }
  }
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..9857e0d 100644
+index df9c9fd..4a1e268 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
 @@ -1,4 +1,4 @@
@@ -8088,7 +8149,7 @@ index df9c9fd..9857e0d 100644
              eprintln!("incremental Build reused acknowledged authored CST for {restored} files in {target}");
          }
          Ok(partition)
-@@ -157,6 +222,272 @@ pub(super) fn build(
+@@ -157,6 +222,301 @@ pub(super) fn build(
      Ok(())
  }
 
@@ -8237,6 +8298,35 @@ index df9c9fd..9857e0d 100644
 +        source == selected.root.0 && member.manifest_path() == first.manifest_path()))
 +}
 +
++/// Request LLVM exactly where no independently verified binary can
++/// satisfy this target's current code-generation inputs. The current Run
++/// plan is published later even when the list of requested bodies is empty.
++#[cfg(all(feature = "internal-checker", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
++pub(crate) fn choose_declared_bodies(
++    root: &Path, profile: &str, directory: &Path, source: &AcknowledgedSourceGeneration,
++    builders: &BTreeMap<String, PendingBuilderInputs>, summary: &wosy_cli::declared_artifact_delivery::DeclaredArtifactSummary,
++) -> Result<wosy_cli::declared_artifact_delivery::ArtifactBodyRequest, String> {
++    use wosy_cli::{artifact_reuse::ArtifactKey, declared_artifact_delivery::ArtifactBodyRequest};
++    let store = directory.parent().ok_or("staged artifact roster has no parent")?;
++    let names = builders.keys().cloned().collect();
++    let configuration = ProjectConfiguration::load(root).map_err(|error| error.to_string())?;
++    let mut demanded = Vec::new();
++    for (name, builder) in builders {
++        let retained = (|| -> Result<bool, String> {
++            let Some(observed) = summary.observed_no_comptime_named_inputs(name, source, &configuration, builder)
++                .map_err(|error| error.to_string())? else { return Ok(false); };
++            let Some(codegen) = observed.codegen_with_observed_entry() else { return Ok(false); };
++            let key = ArtifactKey::from_selected_inputs(&observed.roots, &codegen).map_err(|error| error.to_string())?;
++            let Some((_, selected)) = wosy_project::StagedArtifactRoster::open_variant_for_build(
++                store, &source.selection().target, profile, name, &names,
++            ).map_err(|error| error.to_string())? else { return Ok(false); };
++            selected.matches_cache_receipt(key.digest()).map_err(|error| error.to_string())
++        })()?;
++        if !retained { demanded.push(name.to_owned()); }
++    }
++    Ok(ArtifactBodyRequest::Build(demanded))
++}
++
 +#[cfg(all(feature = "internal-checker", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
 +pub(super) fn select_for_declared_run(
 +    root: &Path, target: &str, profile: &str, configuration: &ProjectConfiguration,
@@ -8361,7 +8451,7 @@ index df9c9fd..9857e0d 100644
  struct SelectedOrdinarySource {
      state: SqliteSourceState,
      acknowledged: AcknowledgedSourceGeneration,
-@@ -382,7 +713,7 @@ fn publish_generation(
+@@ -382,7 +742,7 @@ fn publish_generation(
          return if warm && !selected_comptime { Ok(false) }
              else { Err("workspace changed before incremental build".into()) };
      }
@@ -8370,7 +8460,7 @@ index df9c9fd..9857e0d 100644
          eprintln!("incremental build reused compiler LLVM for {}", selected.acknowledged.selection().root.hex());
      }
      let verified = if selected_comptime {
-@@ -399,7 +730,7 @@ fn publish_generation(
+@@ -399,7 +759,7 @@ fn publish_generation(
      {
          return Err("workspace changed during incremental build".into());
      }
@@ -8379,7 +8469,7 @@ index df9c9fd..9857e0d 100644
          eprintln!("incremental build {} compiler LLVM after {} current comptime (LLVM {} us; evaluator tools {} us; final builder {} us)",
              if partition.reused() { "reused" } else { "compiled" },
              if partition.evaluator_reused() { "reusing" } else { "executing" }, partition.llvm_elapsed().as_micros(),
-@@ -456,9 +787,11 @@ fn selected_source(
+@@ -456,9 +816,11 @@ fn selected_source(
              store.close().await?;
              cut = observed?;
          }
@@ -8778,10 +8868,10 @@ index 0000000..f30225e
 +}
 diff --git a/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
-index 0000000..cd71e31
+index 0000000..f521bdb
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_builder_client.rs
-@@ -0,0 +1,315 @@
+@@ -0,0 +1,321 @@
 +use std::{fs::File, future::Future, path::PathBuf, time::Duration};
 +use tokio::io::{AsyncRead, AsyncWrite};
 +use wosy_cli::source_state::{
@@ -9034,7 +9124,8 @@ index 0000000..cd71e31
 +    lifetime: Duration,
 +    sequence: u64,
 +    max_bytes: usize,
-+    require_bodies: impl FnOnce(&super::declared_artifact_delivery::DeclaredArtifactSummary) -> Result<bool>,
++    demand: impl FnOnce(&super::declared_artifact_delivery::DeclaredArtifactSummary)
++        -> Result<super::declared_artifact_delivery::ArtifactBodyRequest>,
 +) -> Result<super::declared_artifact_delivery::DemandedArtifactDelivery> {
 +    tokio::time::timeout(lifetime, async {
 +        use std::io::{Seek, SeekFrom};
@@ -9044,7 +9135,7 @@ index 0000000..cd71e31
 +        let root = selected.root;
 +        let mut stream = activate(owner, selected, profile, lifetime, sequence, BuildCommand::DeclaredInputs { max_bytes }).await?;
 +        super::declared_artifact_delivery::read_with_body_demand(
-+            &mut stream, root, profile, sequence, image, max_bytes, require_bodies,
++            &mut stream, root, profile, sequence, image, max_bytes, demand,
 +        ).await
 +    }).await?
 +}
@@ -9062,7 +9153,7 @@ index 0000000..cd71e31
 +    output: &std::path::Path, max_bytes: usize,
 +) -> Result<Option<DeclaredBuildPlan>> {
 +    let lifetime = Duration::from_secs(120);
-+    use super::declared_artifact_delivery::DemandedArtifactDelivery;
++    use super::declared_artifact_delivery::{ArtifactBodyRequest, DemandedArtifactDelivery};
 +    let (owner, source, mut sequence) = prepare_source(state, root, target, profile, lifetime).await?;
 +    let (config, _) = wosy_project::ProjectConfiguration::load_with_manifest(root)?;
 +    let (target_config, _, _, _) = config.artifact_profile(target, profile)?;
@@ -9080,8 +9171,13 @@ index 0000000..cd71e31
 +                    root, state, profile, output, &source, &builders, &digests,
 +                    |name, configuration, pending| summary.observed_no_comptime_named_inputs(name, &source, configuration, pending),
 +                )?;
++                let demand = if unchanged { ArtifactBodyRequest::KeepCurrent } else {
++                    crate::ordinary_incremental::choose_declared_bodies(
++                        root, profile, output, &source, &builders, summary,
++                    )?
++                };
 +                planned_builders = Some(builders);
-+                Ok(!unchanged)
++                Ok(demand)
 +            }).await? {
 +            DemandedArtifactDelivery::Selected(roster) => break roster,
 +            DemandedArtifactDelivery::NoBodiesRequested => return Ok(None),
