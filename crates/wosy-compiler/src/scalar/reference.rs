@@ -8319,6 +8319,14 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                     self.aggregate_facts.receipt_scalar_field_writes.insert(
                                         install, (evaluation.expression, slot.destination),
                                     );
+                                    // This exact field write already uses the ordinary emitter.
+                                    // Authorize the guarded backing only on a proven-present edge.
+                                    if self.proof_points.fallible_allocation_bindings.as_ref()
+                                        .and_then(|sites| sites.get(&target.binding))
+                                        .is_some_and(|site| matches!(&site.ty, ScalarType::Struct(id) if *id == field.structure))
+                                    {
+                                        self.proof_points.guarded_scalar_field_stores.insert(install);
+                                    }
                                 }
                             }
                         }
@@ -11517,6 +11525,7 @@ struct ReferenceTransferCfg<'a> {
     checked_null_branches: Option<&'a BTreeMap<CfgPointId, Vec<(ReferenceBindingId, bool)>>>,
     guarded_allocation_edges: Option<&'a BTreeMap<CfgPointId, super::control::GuardedAllocationEdge>>,
     guarded_indexed_stores: Option<&'a HashSet<CfgPointId>>,
+    guarded_scalar_field_stores: Option<&'a HashSet<CfgPointId>>,
     guarded_runtime_moves: Option<&'a BTreeMap<CfgPointId, GuardedRuntimeMove>>,
     guarded_releases: Option<&'a BTreeMap<CfgPointId, ReferenceBindingId>>,
     indexed_release_origins: Option<BTreeMap<CfgPointId, ReferenceOriginId>>,
@@ -11572,6 +11581,7 @@ impl<'a> ReferenceTransferCfg<'a> {
             checked_null_branches: proof.map(|proof| &proof.checked_null_branches),
             guarded_allocation_edges: proof.map(|proof| &proof.guarded_allocation_edges),
             guarded_indexed_stores: proof.map(|proof| &proof.guarded_indexed_stores),
+            guarded_scalar_field_stores: proof.map(|proof| &proof.guarded_scalar_field_stores),
             guarded_runtime_moves: proof.map(|proof| &proof.guarded_runtime_moves).filter(|moves| !moves.is_empty()),
             guarded_releases: proof.map(|proof| &proof.guarded_releases).filter(|releases| !releases.is_empty()),
             indexed_release_origins: proof.filter(|proof| !proof.indexed_owner_releases.is_empty()).map(|proof|
@@ -14818,7 +14828,9 @@ fn transfer_reference_facts(
                         || state.invalidated.contains(&target.binding);
                     let checked_indexed_store = site.has_indexed_extent()
                         && cfg.guarded_indexed_stores.is_some_and(|stores| stores.contains(&id));
-                    let error = if checked_indexed_store {
+                    let checked_scalar_field_store = cfg.guarded_scalar_field_stores
+                        .is_some_and(|stores| stores.contains(&id));
+                    let error = if checked_indexed_store || checked_scalar_field_store {
                         unavailable.then_some(ReferenceAnalysisErrorReason::UnavailableFallibleAllocation)
                     } else {
                         guarded_allocation_overwrite_error(
@@ -21659,6 +21671,7 @@ fn derive_function_specialized_copy_policies<'a>(
                     checked_null_branches: Some(&template_result.proof_points.checked_null_branches),
                     guarded_allocation_edges: Some(&template_result.proof_points.guarded_allocation_edges),
                     guarded_indexed_stores: Some(&template_result.proof_points.guarded_indexed_stores),
+                    guarded_scalar_field_stores: Some(&template_result.proof_points.guarded_scalar_field_stores),
                     guarded_runtime_moves: Some(&template_result.proof_points.guarded_runtime_moves).filter(|moves| !moves.is_empty()),
                     guarded_releases: Some(&template_result.proof_points.guarded_releases).filter(|releases| !releases.is_empty()),
                     indexed_release_origins: None,

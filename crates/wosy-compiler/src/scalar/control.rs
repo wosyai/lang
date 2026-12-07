@@ -135,6 +135,7 @@ pub(crate) struct CallablePointFacts {
     pub(super) fallible_aliases: HashMap<super::ReferenceBindingId, super::ReferenceBindingId>,
     pub(super) fallible_alias_accesses: Vec<(OccurrenceOrdinal, super::ReferenceBindingId)>,
     pub(super) guarded_indexed_stores: HashSet<super::CfgPointId>,
+    pub(super) guarded_scalar_field_stores: HashSet<super::CfgPointId>,
     pub(super) guarded_runtime_receivers: HashSet<super::ReferenceBindingId>,
     pub(super) guarded_runtime_moves: BTreeMap<super::CfgPointId, super::reference::GuardedRuntimeMove>,
     pub(super) guarded_releases: BTreeMap<super::CfgPointId, super::ReferenceBindingId>,
