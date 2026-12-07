@@ -313,8 +313,13 @@ pub(in super::super) fn drive_finite_history<'p>(
                     _ => return None,
                 }
             }
-            Machine::Scalar { cursor, .. } => {
-                match cursor.advance::<false>(body, Some(&mut apply), false, false, false, false, &mut sink)? {
+            Machine::Scalar { cursor, inputs } => {
+                // A closed unary provider may return an affine expression
+                // from its own typed branch. Do not lift this to a second
+                // independent input axis or permit an unauthenticated call.
+                let arithmetic = inputs.len() == 1 && body.checker_pure_calling_frame()
+                    && body.call_occurrences.is_empty() && body.structure.module_storage_uses.is_empty();
+                match cursor.advance::<false>(body, Some(&mut apply), false, arithmetic, arithmetic, false, &mut sink)? {
                     ExactCallProgress::Pending(effect) => Outcome::Park(effect),
                     ExactCallProgress::Done { active: false, result } => {
                         let Machine::Scalar { cursor, inputs } = stack.pop()?.machine else { return None; };

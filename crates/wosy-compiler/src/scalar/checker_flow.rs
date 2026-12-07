@@ -4654,18 +4654,15 @@ fn finish_closed_scalar_history(
     let tracker = histories.borrow();
     let rows = || cursor.returned.iter().flat_map(|returned|
         returned.state.0.iter().map(move |row| (returned.span, row)));
-    // This route only admits original return rows, not independently
-    // computed or synthetic receipts.
+    // Every receipt must carry an original row's branch history, including
+    // a typed arithmetic return computed from that very row.
     let result = match (result, inputs.as_slice()) {
         (ActualCallResult::PartitionedInteger(pieces), [entry]) => {
             if !unary_partitions_cover(&pieces, entry, &mut receipt_work)? { return None; }
             work.set(receipt_work);
-            let steps = rows().zip(&pieces).map(|((span, row), piece)| {
-                tracker.charge(1)?;
-                if span != piece.span || !Rc::ptr_eq(row.entry_domain(0), &piece.input) { return None; }
-                tracker.retained(row.callable_history)
-            }).collect::<Option<Vec<_>>>()?;
-            if steps.len() != pieces.len() { return None; }
+            if cursor.unary_receipt_history.len() != pieces.len() { return None; }
+            let steps = cursor.unary_receipt_history.iter().map(|&node| tracker.retained(node))
+                .collect::<Option<Vec<_>>>()?;
             CallableHistoryCall::ScalarPartitions(pieces, steps)
         }
         (ActualCallResult::PartitionedIntegerPair(pair), [left, right]) => {
@@ -5213,7 +5210,7 @@ struct IntegerPairReturnPartition {
 }
 
 enum ComputedIntegerReturn {
-    Projected(IntegerReturnPartition),
+    Projected(IntegerReturnPartition, Option<usize>),
     Pair(IntegerPairReturnPartition),
     #[cfg(feature = "internal-checker")]
     Product(ProductPiece),
@@ -10932,7 +10929,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                         ComputedProjectedValue::Identity(_) => IntegerPartitionOutput::InputAlias,
                                         ComputedProjectedValue::Affine(_, transform) => IntegerPartitionOutput::InputAffine(transform),
                                     },
-                                })
+                                }, roots.callable_history.as_ref().map(|_| row.callable_history))
                             } else if roots.independent_product.is_some() {
                                 ComputedIntegerReturn::Product(ProductPiece::computed(row, roots.parameters, slot.span, value, work)?)
                             } else {
@@ -12597,6 +12594,8 @@ pub(super) struct ExactCallCursor<'a> {
     discarded_return: Option<bool>,
     returned: Vec<IntegerReturningPath<'a>>,
     computed_returns: Vec<(usize, ComputedIntegerReturn)>,
+    #[cfg(feature = "internal-checker")]
+    unary_receipt_history: Vec<usize>,
     return_capture_work: usize,
     projected_slot: Option<usize>,
     projected_pair: Option<[usize; 2]>,
@@ -12892,7 +12891,10 @@ impl<'a> ExactCallCursor<'a> {
             named_affine_partition: false,
             #[cfg(feature = "internal-checker")]
             named_pure_projection_leaf: false,
-            discarded_return: None, returned: Vec::new(), computed_returns: Vec::new(), return_capture_work: 0, projected_slot, projected_pair })
+            discarded_return: None, returned: Vec::new(), computed_returns: Vec::new(),
+            #[cfg(feature = "internal-checker")]
+            unary_receipt_history: Vec::new(),
+            return_capture_work: 0, projected_slot, projected_pair })
     }
 
     #[cfg(feature = "internal-checker")]
@@ -13385,7 +13387,11 @@ impl<'a> ExactCallCursor<'a> {
                 let mut computed = self.computed_returns.drain(..).peekable();
                 for (index, path) in self.returned.iter().enumerate() {
                     while computed.peek().is_some_and(|(at, _)| *at == index) {
-                        let ComputedIntegerReturn::Projected(piece) = computed.next()?.1 else { return None; };
+                        let ComputedIntegerReturn::Projected(piece, history) = computed.next()?.1 else { return None; };
+                        #[cfg(feature = "internal-checker")]
+                        if self.roots.callable_history.is_some() { self.unary_receipt_history.push(history?); }
+                        #[cfg(not(feature = "internal-checker"))]
+                        let _ = history;
                         pieces.push(piece);
                     }
                     let alias = match path.value {
@@ -13411,11 +13417,17 @@ impl<'a> ExactCallCursor<'a> {
                         } else {
                             IntegerPartitionOutput::Singleton(Rc::clone(constant.as_ref()?))
                         };
+                        #[cfg(feature = "internal-checker")]
+                        if self.roots.callable_history.is_some() { self.unary_receipt_history.push(row.callable_history); }
                         pieces.push(IntegerReturnPartition { span: path.span, input, output });
                     }
                 }
                 for (_, piece) in computed {
-                    let ComputedIntegerReturn::Projected(piece) = piece else { return None; };
+                    let ComputedIntegerReturn::Projected(piece, history) = piece else { return None; };
+                    #[cfg(feature = "internal-checker")]
+                    if self.roots.callable_history.is_some() { self.unary_receipt_history.push(history?); }
+                    #[cfg(not(feature = "internal-checker"))]
+                    let _ = history;
                     pieces.push(piece);
                 }
                 ActualCallResult::PartitionedInteger(pieces)
