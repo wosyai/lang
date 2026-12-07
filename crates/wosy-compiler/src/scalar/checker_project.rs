@@ -17016,7 +17016,8 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
                 Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))
                 || body.structure.checker_ordinary_booleans.get(condition)
                     .is_some_and(super::checker_flow::call_free_history_boolean)
-                || (actual && super::checker_flow::exact_startup_ordinary_atom(&body.structure, *condition))
+                || (actual && (super::checker_flow::exact_startup_ordinary_atom(&body.structure, *condition)
+                    || body.structure.checker_ordinary_call_guards.contains_key(condition)))
         })
         && (witness_history_directives(body, true) || (actual
             && body.structure.checker_directives.iter().all(|(site, directive)|
@@ -17055,6 +17056,31 @@ fn has_bound_startup_bool_return(body: &FunctionCallSites, call: OccurrenceOrdin
         matches!(local.kind, CheckerOrdinaryScalarLocalKind::BoolCall(site) if site == call))
 }
 
+#[cfg(feature = "internal-checker")]
+fn is_authored_unit_guard_call(body: &FunctionCallSites, site: OccurrenceOrdinal) -> bool {
+    use super::reference::CheckerOrdinaryBoolean as B;
+    body.conditionals.iter().any(|(expression, region)| {
+        let condition = match region {
+            ConditionalRegion::Unit { condition, .. } => condition,
+            ConditionalRegion::Value { condition, .. }
+                if body.structure.checked_types.expressions.get(expression) == Some(&ScalarType::Unit) => condition,
+            _ => return false,
+        };
+        if !body.structure.checker_ordinary_call_guards.contains_key(condition) { return false; }
+        let Some(tree) = body.structure.checker_ordinary_booleans.get(condition) else { return false; };
+        let mut pending = vec![tree];
+        while let Some(node) = pending.pop() {
+            match node {
+                B::Call(call) if *call == site => return true,
+                B::Not(inner) => pending.push(inner),
+                B::And(nodes) | B::Or(nodes) => pending.extend(nodes.iter()),
+                _ => {}
+            }
+        }
+        false
+    })
+}
+
 /// The original direct site has already passed argument and target
 /// authentication. This admits only a typed bound result in that live trace.
 #[cfg(feature = "internal-checker")]
@@ -17062,13 +17088,15 @@ fn closed_local_startup_scalar_edge(
     parent: &FunctionCallSites, source: &SourceIdentity, plain_unit: bool,
     child: &FunctionCallSites, effect: ExactCallEffect<'_>,
 ) -> bool {
-    let ExactCallEffect::Scalar { binding: Some(_), ty, .. } = effect else { return false; };
+    let ExactCallEffect::Scalar { binding, ty, .. } = effect else { return false; };
     let reached_unit = plain_unit && closed_actual_unit_with_scalar_history_frame(parent);
     if is_integer_type(ty) {
-        (reached_unit || closed_pure_integer_chain_frame(parent, source))
+        binding.is_some() && (reached_unit || closed_pure_integer_chain_frame(parent, source))
             && closed_pure_integer_chain_frame(child, source)
     } else {
-        *ty == ScalarType::Bool && reached_unit && has_bound_startup_bool_return(parent, effect.occurrence())
+        *ty == ScalarType::Bool && reached_unit
+            && (if binding.is_some() { has_bound_startup_bool_return(parent, effect.occurrence()) }
+                else { is_authored_unit_guard_call(parent, effect.occurrence()) })
             && closed_startup_scalar_history(child)
     }
 }
@@ -17089,7 +17117,8 @@ fn closed_actual_unit_history_shape(body: &FunctionCallSites, bound_scalar: bool
                         matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit
                             || (bound_scalar && ((is_integer_type(&output.ty)
                                 && body.structure.checker_integer_call_locals.values().any(|local|local.call==site.ordinal))
-                                || (output.ty == ScalarType::Bool && has_bound_startup_bool_return(body, site.ordinal))))),
+                                || (output.ty == ScalarType::Bool && (has_bound_startup_bool_return(body, site.ordinal)
+                                    || is_authored_unit_guard_call(body, site.ordinal)))))),
                     _ => matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit),
                 }
             }))

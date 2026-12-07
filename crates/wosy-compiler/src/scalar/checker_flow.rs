@@ -10728,6 +10728,9 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         _ => return None,
                     };
                     #[cfg(feature = "internal-checker")]
+                    let observed_call_guard = evaluated_guard.0.is_some()
+                        && structure.checker_ordinary_call_guards.contains_key(condition);
+                    #[cfg(feature = "internal-checker")]
                     let ordinary = {
                         let comparison = if let Some(projected) = path.observed_boolean_guard(calls, *condition, roots)? {
                             Some(projected)
@@ -10775,7 +10778,8 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         let ordinary_exact_guard = trace.borrow().admits_typed_ordinary_startup()
                             && (matches!(structure.checker_ordinary_booleans.get(condition),
                                 Some(super::reference::CheckerOrdinaryBoolean::Binding(_)))
-                                || structure.checker_ordinary_integer_comparisons.contains_key(condition));
+                                || structure.checker_ordinary_integer_comparisons.contains_key(condition)
+                                || observed_call_guard);
                         if evaluated_guard.1.is_some()
                             || !(ordinary_exact_guard || matches!(structure.checker_branches.get(condition),
                                 Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_))))
