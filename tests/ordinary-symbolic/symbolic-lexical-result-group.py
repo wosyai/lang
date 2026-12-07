@@ -230,7 +230,17 @@ unit(i8) audit = fn(input) {{
                                     ((),("--max-errors","2"),("--all-errors",))):
             proc=subprocess.run([cli,"check",*scope,*quota],cwd=root,
                                 capture_output=True,timeout=20)
-            expected = ((0,b"",b"") if reached == 2 or (reached is None and scope == ("--main-flow-only",)) else
-                (190,b"",b"INNER" if not quota or directive=="narrow" else b"INNERRETURNED-NEGATIVE"))
+            if reached == 2 or (reached is None and
+                (scope == ("--main-flow-only",) or directive == "narrow")):
+                expected = (0,b"",b"")
+            elif directive == "narrow" or not quota:
+                expected = (190,b"",b"INNER")
+            elif reached is None:
+                # Both independently entered provider and unused caller
+                # roots observe the directive through different histories.
+                expected = (190,b"",b"INNERINNER" if quota == ("--max-errors","2")
+                            else b"INNERINNERRETURNED-NEGATIVE")
+            else:
+                expected = (190,b"",b"INNERRETURNED-NEGATIVE")
             assert (proc.returncode,proc.stdout,proc.stderr) == expected, (target,directive,assigned,reached,scope,quota,proc)
 print("216 exact grouped callee obligation checks passed")
