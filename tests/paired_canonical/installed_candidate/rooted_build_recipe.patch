@@ -10473,7 +10473,7 @@ index 08efbcc..e2e5843 100644
          current.delta.nodes.retain(|id, _| closure.nodes.contains(id));
          Ok(Self { current, files, usage: closure.usage(), limits })
 diff --git a/crates/wosy-cli/src/source_state/current_view.rs b/crates/wosy-cli/src/source_state/current_view.rs
-index dbdd1a0..9336170 100644
+index dbdd1a0..816330f 100644
 --- a/crates/wosy-cli/src/source_state/current_view.rs
 +++ b/crates/wosy-cli/src/source_state/current_view.rs
 @@ -49,6 +49,24 @@ impl AcknowledgedSourceGeneration {
@@ -10546,7 +10546,7 @@ index dbdd1a0..9336170 100644
  }
 
  fn read_authored_entry(
-@@ -187,3 +205,127 @@ impl Write for BoundedJson {
+@@ -187,3 +205,149 @@ impl Write for BoundedJson {
 
      fn flush(&mut self) -> io::Result<()> { Ok(()) }
  }
@@ -10587,6 +10587,8 @@ index dbdd1a0..9336170 100644
 +run_runner = "local"
 +[targets.app.profiles.dev]
 +main_artifact = "main"
++comptime_builder = "local"
++comptime_runner = "local"
 +"#).unwrap();
 +        let mut client = SqliteSourceState::open(&scratch, ClientSourceLimits { nodes: 100_000, encoded_bytes: 8 << 20 }).unwrap();
 +        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
@@ -10617,14 +10619,13 @@ index dbdd1a0..9336170 100644
 +        let owner = std::sync::Arc::new(store);
 +        let (cfg, manifest) = wosy_project::ProjectConfiguration::load_with_manifest(&scratch).unwrap();
 +        let configuration = crate::source_preparation::source_configuration_inputs(manifest.raw(), &cfg.resolved_packages).unwrap();
-+        let complete = |name: &str| {
++        let complete = |name: &str, root: NodeId, configuration: NodeId, runner: NodeId| {
 +            let positive = ComptimeInputs {
 +                fragment_ir: id(1), function: id(2), specialization: id(3), concrete_values: Vec::new(),
 +                target: "app".into(), profile: name.to_owned(), compiler_image: id(4), builder: id(5),
-+                runner: id(6), toolchain: id(7), params: id(8), permissions: id(9), watches: Vec::new(),
++                runner, toolchain: id(7), params: id(8), permissions: id(9), watches: Vec::new(),
 +            }.key().unwrap();
 +            let typed = positive.identify_typed_stdout(id(66), id(67)).unwrap();
-+            let root = old.selection().root;
 +            let receipt = ComptimeResultRoot::identify(root, "app", name, [typed]).unwrap();
 +            wosy_project::ArtifactComptimeObservation {
 +                source_root: root.0, result_root: receipt.identity().0, configuration_inputs: configuration.0,
@@ -10641,7 +10642,7 @@ index dbdd1a0..9336170 100644
 +                let one = std::num::NonZeroUsize::MIN;
 +                let worker = wosy_daemon::SourceStorageWorker::new(owner.clone(), rt.handle().clone(), one, one, one).unwrap();
 +                let lease = worker.open_process_comptime(old.selection().clone()).await.unwrap().unwrap();
-+                let exact = complete("dev");
++                let exact = complete("dev", old.selection().root, configuration, id(6));
 +                let body = b"typed graph LLVM test body".to_vec();
 +                let digest = NodeId(*blake3::hash(&body).as_bytes());
 +                assert_eq!(lease.retained_typed_project_llvm("app".into(), "dev".into(), exact.clone(), 1024)
@@ -10654,10 +10655,10 @@ index dbdd1a0..9336170 100644
 +                let mut broken = exact;
 +                broken.observed_evaluators[0].terminal = id(68).0;
 +                assert!(lease.retain_typed_project_completion("app", "dev", &broken, id(4), id(12)).await.is_err());
-+                let mut wrong_configuration = complete("dev");
++                let mut wrong_configuration = complete("dev", old.selection().root, configuration, id(6));
 +                wrong_configuration.configuration_inputs = id(99).0;
 +                assert!(lease.retain_typed_project_completion("app", "dev", &wrong_configuration, id(4), id(12)).await.is_err());
-+                let wrong_profile = complete("other");
++                let wrong_profile = complete("other", old.selection().root, configuration, id(6));
 +                assert!(lease.retain_typed_project_completion("app", "other", &wrong_profile, id(4), id(12)).await.is_err());
 +                drop(lease);
 +                drop(worker);
@@ -10668,6 +10669,27 @@ index dbdd1a0..9336170 100644
 +            }
 +            unreachable!("test restarts the retained owner once")
 +        });
++        let config_path = scratch.join("wosy.toml");
++        let text = std::fs::read_to_string(&config_path).unwrap();
++        let alternate = text.replace("run_runner = \"local\"", "run_runner = \"alternate\"")
++            .replace("comptime_runner = \"local\"", "comptime_runner = \"alternate\"")
++            + "\n[runners.alternate]\ncommand = [\"not-run\"]\n";
++        std::fs::write(&config_path, alternate).unwrap();
++        let renamed = select("first", &mut client, &store);
++        assert_ne!(old.selection().root, renamed.selection().root);
++        let (cfg, manifest) = wosy_project::ProjectConfiguration::load_with_manifest(&scratch).unwrap();
++        let renamed_configuration = crate::source_preparation::source_configuration_inputs(manifest.raw(), &cfg.resolved_packages).unwrap();
++        assert_ne!(configuration, renamed_configuration);
++        let store = std::sync::Arc::new(store);
++        rt.block_on(async {
++            let one = std::num::NonZeroUsize::MIN;
++            let worker = wosy_daemon::SourceStorageWorker::new(store.clone(), rt.handle().clone(), one, one, one).unwrap();
++            let lease = worker.open_process_comptime(renamed.selection().clone()).await.unwrap().unwrap();
++            let renamed_receipt = complete("dev", renamed.selection().root, renamed_configuration, id(66));
++            let llvm = lease.retained_typed_project_llvm("app".into(), "dev".into(), renamed_receipt, 1024).await.unwrap().unwrap();
++            assert_eq!(llvm.1, b"typed graph LLVM test body", "equal freshly decoded values and renamed runners must not invalidate typed LLVM");
++        });
++        let store = std::sync::Arc::into_inner(store).expect("fixture dropped its selected store");
 +        let new = select("second", &mut client, &store);
 +        assert!(old.selected_entry_cst(&mut client, budget()).unwrap().is_none());
 +        assert_eq!(sites(new.selected_entry_cst(&mut client, budget()).unwrap().unwrap().1), ["second"]);
