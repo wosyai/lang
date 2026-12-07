@@ -3348,10 +3348,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..ef07f04
+index 0000000..35f0836
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,821 @@
+@@ -0,0 +1,860 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -3792,6 +3792,39 @@ index 0000000..ef07f04
 +        })
 +    }
 +
++    /// In-process integration of the shared graph, declared output budget,
++    /// owner delivery and consumer validation, not a deployment socket test.
++    fn named_artifacts(
++        root: &Path, selection: wosy_protocol::NodeId, budget: usize,
++        worker: &Arc<SourceStorageWorker>,
++    ) -> Result<std::collections::BTreeMap<String, super::declared_artifact_delivery::ArtifactInput>,
++        Box<dyn std::error::Error + Send + Sync>> {
++        use wosy_daemon::BaseCstAdmissionLimits;
++        let runtime = tokio::runtime::Handle::current();
++        runtime.block_on(async {
++            let (mut reader, mut writer) = tokio::io::duplex(64 << 10);
++            let owner = async move {
++                crate::retained_build_exchange::select_declared_inputs(
++                    root, "app", "dev", crate::retained_build_exchange::SelectedBuildOwner {
++                        source_root: selection, deadline_budget: std::time::Duration::from_secs(20),
++                        operation_sequence: 7, artifact_byte_budget: Some(budget),
++                    }, BaseCstAdmissionLimits {
++                        records: 100_000, record_bytes: 16 << 20, graph_edges: 100_000,
++                        expanded_record_bytes: 16 << 20, cst_occurrences: 100_000,
++                        cst_depth: 1024, authored_bytes: 1 << 20,
++                    }, worker, &mut writer,
++                ).await
++            };
++            let client = super::declared_artifact_delivery::read(&mut reader, selection, "dev", 7, budget);
++            let (owner, received) = tokio::join!(owner, client);
++            owner?;
++            let received = received?;
++            let (config, _) = wosy_project::ProjectConfiguration::load_with_manifest(root)?;
++            super::declared_artifact_delivery::check_selected_variants(&received, &config.targets["app"], "dev")?;
++            Ok(received)
++        })
++    }
++
 +    /// An already connected local channel tests the shared graph and real
 +    /// compiler, not whether deployment permits opening filesystem sockets.
 +    #[test]
@@ -4138,6 +4171,9 @@ index 0000000..ef07f04
 +            let cold = read(&mut state, &worker);
 +            assert_eq!(cold.0, selected.root);
 +            assert!(!cold.3, "a cold graph must derive its partition");
++            let cold_named = named_artifacts(&root, selected.root, 16 << 20, &worker).unwrap();
++            assert!(!cold_named["main"].llvm.is_empty());
++            assert!(named_artifacts(&root, selected.root, 0, &worker).is_err());
 +            assert_eq!(read(&mut state, &worker), (cold.0, cold.1, cold.2, true));
 +            drop(worker);
 +            runtime.block_on(Arc::try_unwrap(store).ok().unwrap().close()).unwrap();
@@ -4155,6 +4191,9 @@ index 0000000..ef07f04
 +                "editing a declared typed comment must preserve compiler inputs");
 +            drop((before_shape, after_shape));
 +            assert_eq!(read(&mut state, &worker), (comment_selection.root, cold.1, cold.2, true));
++            let restored = named_artifacts(&root, comment_selection.root, 16 << 20, &worker).unwrap();
++            assert_eq!(restored["main"].llvm, cold_named["main"].llvm);
++            assert_eq!(restored["main"].variant.llvm_digest, cold_named["main"].variant.llvm_digest);
 +            let edited = valid.replace("12", "13");
 +            let changed = publish_build_source(&root, &edited, &mut state, &reopened);
 +            let recomputed = read(&mut state, &worker);
