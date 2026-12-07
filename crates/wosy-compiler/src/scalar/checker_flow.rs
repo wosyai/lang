@@ -5817,6 +5817,23 @@ fn verify_integer_product_return<'a,'p>(
                 *cells.get_mut(*output)? = Rc::new(IntegerSet::singleton(&source));
                 returned
             }
+            (PartitionedProofGoal::EntryAffineComparison { slot, transform, relation }, actual)
+                if match actual {
+                        IntegerPairPartitionOutput::Singleton(_) => true,
+                        IntegerPairPartitionOutput::InputAlias(axis) | IntegerPairPartitionOutput::InputAffine(axis, _) => *axis == slot,
+                    } =>
+            {
+                let actual = match actual {
+                    IntegerPairPartitionOutput::Singleton(values) => AxisProofValue::Literal(values.singleton_value()?),
+                    IntegerPairPartitionOutput::InputAlias(_) => AxisProofValue::Identity,
+                    IntegerPairPartitionOutput::InputAffine(_, actual) => AxisProofValue::Affine(actual),
+                };
+                let cell = cells.get_mut(slot)?;
+                let Some((violating, returned)) = rejected_entry_relation(cell, actual, relation, transform, work)?
+                    else { continue; };
+                *cell = violating;
+                returned
+            }
             (PartitionedProofGoal::EntryAffineComparison { slot, transform, relation }, actual) => {
                 let expected = IntegerPairPartitionOutput::InputAffine(slot,Rc::clone(transform));
                 let Some(point) = independent_product::refuting_point(&cells, actual, relation, &expected, work)?
