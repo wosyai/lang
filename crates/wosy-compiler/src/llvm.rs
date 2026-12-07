@@ -2409,14 +2409,24 @@ fn runtime_array_assignment_provenance(
             let target = state
                 .prepared_call(expression)?
                 .expect("prepared call node");
-            RuntimeArrayAssignmentProvenance {
-                result: target
-                    .symbol()
+            let result = if let PreparedCall::Indirect(call) = &target {
+                let (_, outputs) = call.signature()
+                    .ok_or("indirect array result lacks its prepared signature")?;
+                if !outputs.outputs.get(output)
+                    .is_some_and(|output| matches!(output.ty, ScalarType::RuntimeArray { .. }))
+                {
+                    return Err("indirect array result lacks its exact owning output lane".into());
+                }
+                // A runtime array result is owned by value in the ordinary
+                // calling convention, including a returned moved formal.
+                RuntimeArrayResultProvenance::FreshCall
+            } else {
+                target.symbol()
                     .and_then(|target| state.runtime_array_results.get(target))
                     .copied()
-                    .unwrap_or(RuntimeArrayResultProvenance::FreshCall),
-                source_name: None,
-            }
+                    .unwrap_or(RuntimeArrayResultProvenance::FreshCall)
+            };
+            RuntimeArrayAssignmentProvenance { result, source_name: None }
         }
         ScalarExpression::Call {
             receiver,
