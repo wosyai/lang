@@ -1,10 +1,17 @@
 use super::*;
 use inkwell::values::BasicValue;
+use super::ownership::CallableOutputOwner;
 
 // This is the ordinary by-value convention for calls with no ownership
 // sidecars or captured environment. Materialization and invocation must
 // calculate the same complete LLVM shape from the exact checked signature.
-fn ordinary_entry_type<'ctx>(
+fn checked_lanes(outputs: &crate::ScalarOutputSequence) -> BTreeSet<usize> {
+    outputs.outputs.iter().enumerate()
+        .filter_map(|(index, output)| matches!(output.ty, ScalarType::CheckedReference { .. }).then_some(index))
+        .collect()
+}
+
+pub(super) fn ordinary_entry_type<'ctx>(
     context: &'ctx Context,
     state: &EmitState<'ctx, '_>,
     signature: &ScalarType,
@@ -59,6 +66,7 @@ fn ordinary_entry_type<'ctx>(
             // A dynamic array is by value here: its descriptor and ownership
             // are transferred by the same route as a direct authored call.
             ScalarType::RuntimeArray { element, .. } => fixed_passive(state, element, &mut Vec::new()),
+            ScalarType::CheckedReference { .. } => true,
             ScalarType::Callable { parameters, outputs } =>
                 parameters.iter().all(|ty| ordinary_value(state, ty))
                     && outputs.outputs.iter().all(|output| ordinary_value(state, &output.ty)),
@@ -76,7 +84,7 @@ fn ordinary_entry_type<'ctx>(
     let inline = InlineResultShapes::new(state.structs)
         .result_type(context, signature, state.layouts, state.target_layout)?;
     let bare = authored_function_type(
-        context, signature, state.target_layout, state.layouts, inline, 0,
+        context, signature, state.target_layout, state.layouts, inline, checked_lanes(outputs).len(),
     )?;
     Ok((bare, inline))
 }
@@ -99,9 +107,28 @@ pub(super) fn named<'ctx>(
         .ok_or_else(|| format!("missing authenticated LLVM callable {symbol}"))?;
     let signature = state.signatures.get(symbol)
         .ok_or_else(|| format!("missing authored callable signature {symbol}"))?;
-    let (bare, _) = ordinary_entry_type(context, state, signature)?;
-    if concrete.get_type() != bare {
-        return Err(format!("callable {symbol} has no ordinary value entry signature"));
+    let ScalarType::Callable { parameters, outputs } = signature else {
+        return Err("named callable has no complete signature".into());
+    };
+    let (bare, inline) = ordinary_entry_type(context, state, signature)?;
+    let checked = checked_lanes(outputs);
+    let authorities = state.dynamic_owner_outputs.get(symbol);
+    let dynamic = authorities.map_or_else(BTreeSet::new, |entry| entry.dynamic.clone());
+    if !dynamic.is_subset(&checked) {
+        return Err(format!("callable {symbol} has an unexpected direct owner slot"));
+    }
+    for output in &checked {
+        let proof = authorities.and_then(|entry| entry.checked.get(output))
+            .ok_or_else(|| format!("callable {symbol} has no ownership proof for output {output}"))?;
+        if (*proof == CallableOutputOwner::Dynamic) != dynamic.contains(output) {
+            return Err(format!("callable {symbol} has a mismatched dynamic owner slot"));
+        }
+    }
+    let direct = authored_function_type(
+        context, signature, state.target_layout, state.layouts, inline, dynamic.len(),
+    )?;
+    if concrete.get_type() != direct {
+        return Err(format!("callable {symbol} has no compatible direct entry signature"));
     }
     let shape = with_environment(context, bare);
     let adapter_name = encoded_llvm_name("wosy_callable_entry", [symbol]);
@@ -115,11 +142,25 @@ pub(super) fn named<'ctx>(
         let builder = context.create_builder();
         let block = context.append_basic_block(entry, "entry");
         builder.position_at_end(block);
-        let arguments: Vec<BasicMetadataValueEnum<'ctx>> = entry.get_param_iter()
-            .take(bare.count_param_types() as usize)
-            .map(Into::into)
-            .collect();
+        let mut arguments: Vec<BasicMetadataValueEnum<'ctx>> = entry.get_param_iter()
+            .take(parameters.len()).map(Into::into).collect();
+        let mut static_owners = Vec::new();
+        for (position, output) in checked.iter().enumerate() {
+            let index = u32::try_from(parameters.len() + position)
+                .map_err(|_| "normal owner parameter index is too large")?;
+            let slot = entry.get_nth_param(index)
+                .ok_or_else(|| "missing normalized ownership slot".to_owned())?.into_pointer_value();
+            match authorities.expect("all lanes proven").checked[output] {
+                CallableOutputOwner::Dynamic => arguments.push(slot.into()),
+                CallableOutputOwner::Owned => static_owners.push((slot, true)),
+                CallableOutputOwner::Borrowed => static_owners.push((slot, false)),
+            }
+        }
         let call = builder.build_call(concrete, &arguments, "").map_err(builder_error)?;
+        for (slot, owned) in static_owners {
+            builder.build_store(slot, context.bool_type().const_int(u64::from(owned), false))
+                .map_err(builder_error)?;
+        }
         let returned = call.try_as_basic_value().basic();
         builder.build_return(returned.as_ref().map(|value| value as &dyn BasicValue<'ctx>))
             .map_err(builder_error)?;
@@ -137,6 +178,7 @@ pub(super) fn invoke<'ctx, 'module>(
     state: &mut EmitState<'ctx, 'module>,
     location: PointerValue<'ctx>,
     checked_signature: &ScalarType,
+    span: wosy_syntax::ByteSpan,
     arguments: &[ScalarExpression],
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<EmitValue<'ctx>, String> {
@@ -147,6 +189,13 @@ pub(super) fn invoke<'ctx, 'module>(
         return Err("indirect LLVM call arity differs from its checked signature".into());
     }
     let (bare, inline) = ordinary_entry_type(context, state, checked_signature)?;
+    let sidecars = checked_lanes(outputs);
+    for output in &sidecars {
+        let key = (span.start, span.end, *output);
+        if !state.indirect_checked_returns.contains(&key) || !state.checked_call_owners.contains_key(&key) {
+            return Err(format!("indirect checked result {output} has no finalized origin proof"));
+        }
+    }
     let descriptor = state.builder.build_load(memory::callable_descriptor_type(context), location, "callable")
         .map_err(builder_error)?.into_struct_value();
     let code = state.builder.build_extract_value(descriptor, 0, "callable_code")
@@ -157,9 +206,11 @@ pub(super) fn invoke<'ctx, 'module>(
     let mut values = expression::emit_contextual_arguments(context, state, arguments, parameters, project)?
         .into_iter().map(take_basic).map(|value| value.map(Into::into))
         .collect::<Result<Vec<BasicMetadataValueEnum<'ctx>>, _>>()?;
+    let slots = expression::stage_checked_return_sidecars(context, state, &sidecars, &mut values)?;
     values.push(env.into());
     let result = state.builder.build_indirect_call(with_environment(context, bare), code, &values, "")
         .map_err(builder_error)?.try_as_basic_value();
+    expression::publish_checked_return_sidecars(context, state, slots)?;
     if let Some(BasicTypeEnum::ArrayType(expected)) = inline {
         let (ValueKind::Basic(BasicValueEnum::ArrayValue(bytes)), [output]) =
             (result, outputs.outputs.as_slice()) else {

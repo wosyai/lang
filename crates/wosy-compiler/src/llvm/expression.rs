@@ -257,6 +257,7 @@ pub(super) fn emit_expression<'ctx, 'module>(
                         context,
                         state,
                         target,
+                        *span,
                         receiver.as_deref(),
                         name,
                         arguments,
@@ -599,6 +600,7 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
                         context,
                         state,
                         target,
+                        *span,
                         receiver.as_deref(),
                         name,
                         arguments,
@@ -871,6 +873,7 @@ fn emit_prepared_call<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     selected: &PreparedCall<'_>,
+    span: wosy_syntax::ByteSpan,
     receiver: Option<&str>,
     name: &str,
     arguments: &[ScalarExpression],
@@ -884,7 +887,7 @@ fn emit_prepared_call<'ctx, 'module>(
             if !crate::scalar::scalar_type_equal(&actual, &expected) {
                 return Err("indirect callable storage differs from the exact checked signature".into());
             }
-            return callable_value::invoke(context, state, address, &expected, arguments, project);
+            return callable_value::invoke(context, state, address, &expected, span, arguments, project);
         }
     }
     let Some(target) = selected.symbol() else {
@@ -2322,6 +2325,7 @@ fn emit_call_values<'ctx, 'module>(
         state
             .dynamic_owner_outputs
             .get(name)
+            .map(|proven| &proven.dynamic)
             .ok_or_else(|| format!("missing owner signature for {name}"))?
     } else {
         &BTreeSet::new()

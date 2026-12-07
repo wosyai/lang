@@ -11788,3 +11788,41 @@ if (exercise() != 11) { core.system_panic(); };
         }
     }
 }
+
+#[test]
+fn named_checked_callables_publish_exact_owner_slots_through_the_value_entry() {
+    let source = r#"%%start
+struct copy Sample {
+    i32 mark;
+}
+*Sample(bool, *Sample) select = fn(make_new, supplied) {
+    if (make_new) {
+        Sample fresh = { .mark = 61; };
+        &fresh
+    } else {
+        supplied
+    }
+};
+i32(bool, i32) execute = fn(use_fresh, previous) {
+    Sample existing = { .mark = previous; };
+    *Sample(bool, *Sample) descriptor = select;
+    *Sample selected = descriptor(use_fresh, &existing);
+    i32 observed = (*selected).mark;
+    if (existing.mark != previous) { core.system_panic(); };
+    observed
+};
+if (execute(false, 22) != 22 || execute(true, 24) != 61) { core.system_panic(); };
+%%end"#;
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{layout:?}: {:?}", build.diagnostics());
+        for artifact in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let ir = artifact.expect("carry the same checked ownership contract through a callable descriptor").to_text();
+            let call = ir.lines().find(|line| line.contains("call ptr %callable_code")).expect("indirect checked call");
+            assert!(call.contains("%checked_return_owner_0"), "{ir}");
+            assert!(call.contains("%callable_context"), "{ir}");
+            assert!(ir.lines().any(|line| line.contains("%checked_return_owned_0") && line.contains("load i1")), "{ir}");
+        }
+    }
+}

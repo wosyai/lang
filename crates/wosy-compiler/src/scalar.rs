@@ -630,6 +630,9 @@ pub struct ScalarReferenceCfg {
     pub specialized_policies: Vec<SpecializedCopyPolicy>,
     #[serde(skip)]
     pub(crate) primary_call_points: HashMap<reference::OccurrenceOrdinal, CfgPointId>,
+    // Lexical call ownership is authoritative only with complete prepared providers.
+    #[serde(skip)]
+    pub(crate) indirect_checked_returns: BTreeSet<CfgPointId>,
 }
 
 impl PartialEq for ScalarReferenceCfg {
@@ -3793,6 +3796,7 @@ fn derive_function(node: &CstNode) -> ScalarFunction {
         overload_arms: Vec::new(),
         reference_cfg: ScalarReferenceCfg {
             primary_call_points: HashMap::new(),
+            indirect_checked_returns: BTreeSet::new(),
             facts: Vec::new(),
             points: Vec::new(),
             initial_points: Vec::new(),
@@ -3895,6 +3899,7 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
                 overload_arms: Vec::new(),
                 reference_cfg: ScalarReferenceCfg {
                     primary_call_points: HashMap::new(),
+                    indirect_checked_returns: BTreeSet::new(),
                     facts: Vec::new(),
                     points: Vec::new(),
                     initial_points: Vec::new(),
@@ -3923,6 +3928,7 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
         overload_arms: arms,
         reference_cfg: ScalarReferenceCfg {
             primary_call_points: HashMap::new(),
+            indirect_checked_returns: BTreeSet::new(),
             facts: Vec::new(),
             points: Vec::new(),
             initial_points: Vec::new(),

@@ -764,6 +764,7 @@ impl Clone for ScalarReferenceCfg {
             allocations: self.allocations.clone(),
             specialized_policies: self.specialized_policies.clone(),
             primary_call_points: self.primary_call_points.clone(),
+            indirect_checked_returns: self.indirect_checked_returns.clone(),
         }
     }
 }

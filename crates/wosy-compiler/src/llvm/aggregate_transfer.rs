@@ -545,7 +545,7 @@ fn emit_checked_backing_call<'ctx, 'module>(
     let Some(ScalarType::Callable { parameters, outputs }) = state.signatures.get(symbol) else {
         return Err("missing checked backing signature".into());
     };
-    let flags = state.dynamic_owner_outputs.get(symbol).ok_or_else(|| "missing checked backing owner outputs".to_owned())?;
+    let flags = state.dynamic_owner_outputs.get(symbol).map(|owners| &owners.dynamic).ok_or_else(|| "missing checked backing owner outputs".to_owned())?;
     if arguments.len() != parameters.len() || function.count_params() as usize != arguments.len() + flags.len() + 1 {
         return Err("invalid private checked backing call arity".into());
     }
@@ -664,7 +664,7 @@ pub(super) fn emit_value_field_receiver<'ctx, 'module>(
                 if matches!(outputs.outputs.as_slice(), [output]
                     if matches!(&output.ty, ScalarType::Struct(id) if id == owner)));
         if !matches_owner || target.get_linkage() == Linkage::Internal
-            || state.dynamic_owner_outputs.get(symbol).is_some_and(|owners| !owners.is_empty())
+            || state.dynamic_owner_outputs.get(symbol).map(|owners| &owners.dynamic).is_some_and(|owners| !owners.is_empty())
             || !target.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) {
             return Err("call result has no proven caller-owned storage for field projection".to_owned());
         }
@@ -726,7 +726,7 @@ fn emit_ordinary_result_call<'ctx, 'module>(
         || function.count_params() as usize != parameters.len() + 1
         || function.get_type().get_return_type().is_some()
         || function.get_linkage() != Linkage::Internal
-        || state.dynamic_owner_outputs.get(symbol).is_some_and(|owners| !owners.is_empty())
+        || state.dynamic_owner_outputs.get(symbol).map(|owners| &owners.dynamic).is_some_and(|owners| !owners.is_empty())
     {
         return Err("invalid ordinary aggregate destination call ABI".into());
     }
@@ -772,7 +772,7 @@ fn emit_selected_call<'ctx, 'module>(
     };
     let empty_outputs = BTreeSet::new();
     let owner_outputs = if input.is_some() {
-        state.dynamic_owner_outputs.get(symbol)
+        state.dynamic_owner_outputs.get(symbol).map(|owners| &owners.dynamic)
             .ok_or_else(|| format!("missing owner signature for {symbol}"))?
     } else {
         &empty_outputs

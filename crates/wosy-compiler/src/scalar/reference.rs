@@ -19,6 +19,7 @@ use super::*;
 
 pub(crate) mod aggregate;
 pub(super) mod self_tail;
+mod callable_provenance;
 
 #[cfg(test)]
 mod input_tests;
@@ -272,6 +273,43 @@ impl ReferenceOriginIndex {
     }
 }
 
+// Exact CFG receipt for a dynamic callable fetch. The final Call point
+// dominates no earlier argument side effects; proof consumes the state at
+// the authored selection point, not the slot's state after those arguments.
+#[derive(Clone, Debug, PartialEq)]
+struct IndirectSelectionReceipt {
+    before_arguments: CfgPointId,
+    target: ResolvedCallTarget,
+}
+
+#[derive(Default)]
+pub(super) struct IndirectSelectionReceipts {
+    primary_calls: HashMap<CfgPointId, IndirectSelectionReceipt>,
+    projected_calls: HashMap<CfgPointId, CfgPointId>,
+    materialized_providers: HashMap<CfgPointId, callable_provenance::CallableProvider>,
+    slot_initializers: HashMap<CfgPointId, CfgPointId>,
+    value_sources: HashMap<CfgPointId, Vec<CfgPointId>>,
+}
+
+impl IndirectSelectionReceipts {
+    fn observe(&mut self, call: CfgPointId, receipt: IndirectSelectionReceipt) {
+        assert!(receipt.before_arguments.0 < call.0, "callee selected before call operands");
+        assert!(
+            matches!(&receipt.target,
+                ResolvedCallTarget::LocalCallable(_) | ResolvedCallTarget::CallableField { .. }),
+            "dynamic selection receipt requires an exact callable slot or field"
+        );
+        assert!(self.primary_calls.insert(call, receipt).is_none());
+    }
+
+    fn register_projection(&mut self, projection: CfgPointId, primary: CfgPointId) {
+        if self.primary_calls.contains_key(&primary) {
+            assert!(primary.0 < projection.0, "a projection consumes an earlier call");
+            assert!(self.projected_calls.insert(projection, primary).is_none());
+        }
+    }
+}
+
 pub(super) struct ReferenceFlowBuilder<'a> {
     capture_call_points: bool,
     aggregate_facts: aggregate::AggregateFlowFacts,
@@ -399,6 +437,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             origin_index: ReferenceOriginIndex::default(),
             cfg: ScalarReferenceCfg {
                 primary_call_points: HashMap::new(),
+                indirect_checked_returns: BTreeSet::new(),
                 facts: Vec::new(),
                 points: Vec::new(),
                 initial_points: Vec::new(),
@@ -961,6 +1000,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         scope: ReferenceScopeId,
         region: &ConditionalRegion,
         projected_origins: bool,
+        callable_result: bool,
     ) -> Result<ReferenceValue, ReferenceAnalysisError> {
         let [then_arm, else_arm] = self.conditional_branches(
             condition,
@@ -994,6 +1034,13 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 else_arm.result.output_points.as_slice(),
             ) {
                 self.aggregate_facts.receipt_loan_forwarding.insert(join, vec![*then_point, *else_point]);
+            }
+        }
+        if callable_result {
+            if let ([then_point], [else_point]) =
+                (then_arm.result.output_points.as_slice(), else_arm.result.output_points.as_slice())
+            {
+                self.proof_points.indirect_selections.value_sources.insert(join, vec![*then_point, *else_point]);
             }
         }
         self.cfg.points[then_arm.end.0].successors.push(join);
@@ -1150,6 +1197,15 @@ impl<'a> ReferenceFlowBuilder<'a> {
     ) -> Result<ReferenceValue, ReferenceAnalysisError> {
         let before = self.cursor;
         let value = self.evaluate_expression(expression, scope, ordinal, projected_origins)?;
+        if self.cursor != before {
+            if let (Some(point), Some(provider)) = (
+                self.cursor,
+                self.call_sites.structure.callable_providers.get(&ordinal),
+            ) {
+                self.proof_points.indirect_selections.materialized_providers
+                    .insert(point, provider.clone());
+            }
+        }
         if self.capture_call_points && self.cursor != before {
             if let Some(point) = self.cursor {
                 self.proof_points.evaluations.insert(ordinal, point);
@@ -1557,6 +1613,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     scope,
                     region,
                     projected_origins,
+                    matches!(calls.structure.checked_types.expressions.get(&ordinal), Some(ScalarType::Callable { .. })),
                 )
             }
             ScalarExpression::UnitIf {
@@ -1570,7 +1627,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     "expected unit conditional at {ordinal:?} in {:?}",
                     self.source
                 );
-                self.conditional(condition, then_branch, None, span, scope, region, false)
+                self.conditional(condition, then_branch, None, span, scope, region, false, false)
             }
             ScalarExpression::Block(block) => {
                 let result = self.block_result(block, self.block_ordinal(parent, OccurrenceEdge::BlockBody), false)?;
@@ -1598,6 +1655,13 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         ReferenceValue::Other
                     }
                 };
+                if matches!(calls.structure.checked_types.expressions.get(&ordinal), Some(ScalarType::Callable { .. })) {
+                    if let [output] = result.output_points.as_slice() {
+                        self.proof_points.indirect_selections.value_sources.insert(
+                            self.cursor.expect("evaluated callable block"), vec![*output],
+                        );
+                    }
+                }
                 if !matches!(value, ReferenceValue::Other) {
                     if let [output] = result.output_points.as_slice() {
                         self.aggregate_facts.receipt_loan_forwarding.insert(
@@ -1609,6 +1673,16 @@ impl<'a> ReferenceFlowBuilder<'a> {
             }
             ScalarExpression::Call { arguments, .. } => {
                 let target = self.call_target(expression, ordinal)?;
+                let selected = if matches!(&target,
+                    ResolvedCallTarget::LocalCallable(_) | ResolvedCallTarget::CallableField { .. })
+                {
+                    self.cursor.map(|before_arguments| IndirectSelectionReceipt {
+                        before_arguments,
+                        target: target.clone(),
+                    })
+                } else {
+                    None
+                };
                 let mut address = None;
                 let mut checked_release_address = None;
                 let mut named_release_binding = None;
@@ -1858,6 +1932,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 }) && signature.is_some_and(|signature|
                     aggregate::neutral_array_signature(&signature.parameters, &signature.outputs));
                 let id = self.point_with_origins(call, span, scope, cast_origins.clone());
+                if let Some(receipt) = selected {
+                    self.proof_points.indirect_selections.observe(id, receipt);
+                }
                 if let Some((moved, binding)) = array_argument.filter(|_| array_call) {
                     self.aggregate_facts.array_calls.insert(id, (ordinal, moved, binding));
                     if neutral_array_call {
@@ -3251,6 +3328,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             argument_points: argument_points.clone(),
         };
         let projection = self.point_with_origins(kind, point.source_span.range, point.scope, None);
+        self.proof_points.indirect_selections.register_projection(projection, producer);
         if self.aggregate_facts.neutral_array_calls.contains(&producer) {
             self.aggregate_facts.neutral_array_projections.insert(projection, producer);
         }
@@ -3381,6 +3459,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let bind = self.cursor.expect("existing binding definition point");
         if let CfgPointKind::Bind { binding } = &self.cfg.points[bind.0].kind {
             if let Some(ty) = self.binding_types.get(binding) {
+                if !allocation && matches!(ty, ScalarType::Callable { .. }) {
+                    if let Some(initializer) = initializer {
+                        self.proof_points.indirect_selections.slot_initializers.insert(bind, initializer);
+                    }
+                }
                 if self.independent_checked_query && !allocation && initializer.is_some() && aggregate::ordinary_value(ty) {
                     self.checked_scalar_storage.insert(binding.clone());
                 }
@@ -6714,6 +6797,7 @@ pub(super) struct ModuleStorageInstall {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct OccurrenceStructure {
+    callable_providers: HashMap<OccurrenceOrdinal, callable_provenance::CallableProvider>,
     pub(super) root: BlockOrdinal,
     pub(super) blocks: Vec<BlockRegion>,
     pub(super) edges: HashMap<(OccurrenceParent, OccurrenceEdge), OccurrenceNode>,
@@ -6737,6 +6821,7 @@ pub(super) struct OccurrenceStructure {
 
 impl OccurrenceStructure {
     fn new(span: ByteSpan) -> Self {
+            callable_providers: HashMap::new(),
         Self {
             root: BlockOrdinal(0),
             blocks: vec![BlockRegion::new(span, Vec::new())],
@@ -7434,6 +7519,19 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                     }
                     Self::storage_use(&mut self.structure, resolver.declarations, &target.source,
                         name, ordinal, ModuleStorageRole::value(parent, edge));
+                    if matches!(self.structure.checked_types.expressions.get(&ordinal), Some(ScalarType::Callable { .. }))
+                        && matches!(
+                            resolver.declarations.callable(resolver.source, None, name),
+                            Some(CallDeclaration::Function(source, span, CallFunctionKind::Ordinary, _))
+                                if source == &target.source && span == target.range
+                        )
+                    {
+                        self.structure.callable_providers.insert(ordinal,
+                            callable_provenance::CallableProvider::Declared {
+                                declaration: target.clone(),
+                                selection: ConcreteCallSelection::Declaration,
+                            });
+                    }
                 }
                 identities.insert(ordinal, identity);
             }
@@ -7484,7 +7582,24 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                     };
                     if typed_callable {
                         if let Some(span) = resolver.declarations.value_token(target, name) {
-                            self.callable_escapes.insert(SourceSpan::new(target.clone(), span));
+                            let declaration = SourceSpan::new(target.clone(), span);
+                            self.callable_escapes.insert(declaration.clone());
+                            // A qualified mutable callable slot is not an
+                            // authored definition. Prove the exact referenced
+                            // declaration in its package/path before tracking
+                            // this value as one of the possible targets.
+                            if matches!(
+                                resolver.declarations.callable(target, None, name),
+                                Some(CallDeclaration::Function(source, declared, CallFunctionKind::Ordinary, _))
+                                    if source == target && declared == span
+                            ) {
+                                self.structure.callable_providers.insert(ordinal,
+                                    callable_provenance::CallableProvider::Declared {
+                                        declaration,
+                                        selection: ConcreteCallSelection::Declaration,
+                                    },
+                                );
+                            }
                         }
                     }
                     Self::storage_use(&mut self.structure, resolver.declarations, target, name,
@@ -9400,9 +9515,39 @@ impl<'a> ReferenceOutputContracts<'a> {
     }
 }
 
+// Unify origins only when *each* reaching descriptor has its whole
+// output contract for this result position. Ordinary argument points in
+// this caller will instantiate those contracts during the familiar replay.
+fn indirect_output_origins(
+    providers: &callable_provenance::ProviderSet,
+    contracts: &ReferenceOutputContracts<'_>,
+    output: usize,
+    argument_count: usize,
+) -> Option<Vec<ReferenceOrigin>> {
+    let mut facts = Vec::new();
+    for provider in providers.known()? {
+        let callable_provenance::CallableProvider::Declared { declaration, selection } = provider;
+        let (contract, true) = contracts.find(&declaration.source, declaration.range, selection, output)?
+        else { return None };
+        if contract.origins.is_empty() {
+            return None;
+        }
+        for origin in &contract.origins {
+            if matches!(origin, ReferenceOrigin::BorrowedFrom { parameter, .. } if *parameter >= argument_count) {
+                return None;
+            }
+            if !facts.contains(origin) {
+                facts.push(origin.clone());
+            }
+        }
+    }
+    (!facts.is_empty()).then_some(facts)
+}
+
 #[derive(Default)]
 struct ReferenceContractReplay {
     module_calls: Vec<CfgPointId>,
+    indirect_calls: HashMap<CfgPointId, callable_provenance::ProviderSet>,
     errors: Vec<ReferenceAnalysisError>,
     #[cfg(test)]
     transfers: usize,
@@ -9492,6 +9637,7 @@ fn transfer_function_output_contracts<'a>(
                     ..
                 }).then_some(point.id)
             }).collect(),
+            indirect_calls: std::mem::take(&mut result.indirect_providers),
             ..ReferenceContractReplay::default()
         });
     }
@@ -9526,6 +9672,19 @@ fn transfer_function_output_contracts<'a>(
             }
         }
     }
+    let mut indirect_inputs = Vec::new();
+    for (&id, providers) in &replay.indirect_calls {
+        let CfgPointKind::Call { output, argument_points, .. } =
+            &result.cfg.initial_points[id.0].kind
+        else { unreachable!("recorded indirect call point"); };
+        let current = indirect_output_origins(providers, contracts, *output, argument_points.len());
+        if !changed {
+            changed = current != indirect_output_origins(providers, previous, *output, argument_points.len());
+        }
+        if let Some(origins) = current {
+            indirect_inputs.push((id, origins));
+        }
+    }
     if !result.cfg.initial_points.is_empty() && changed {
         let cfg = &mut result.cfg;
         if cfg.points.len() == cfg.initial_points.len() {
@@ -9555,16 +9714,30 @@ fn transfer_function_output_contracts<'a>(
                 .then_some(ScalarDescriptorReplay { candidate: marker.as_ref(), passive: result.aggregate.passive_descriptor_read.as_deref().filter(|_| marker.validate_backing),
                     invalid: false, exited: false })
         });
+        let mut indirect_overlay;
+        let selected_inputs = if indirect_inputs.is_empty() {
+            &*inputs
+        } else {
+            indirect_overlay = inputs.clone();
+            for (point, origins) in &indirect_inputs {
+                indirect_overlay.insert(*point, origins.as_slice());
+            }
+            &indirect_overlay
+        };
         let transferred = transfer_reference_facts(
             (&mut result.cfg).into(),
             &BTreeMap::new(),
-            inputs,
+            selected_inputs,
             None,
             descriptor.as_mut(),
         );
         #[cfg(test)]
         {
             replay.transfers += 1;
+        }
+        result.cfg.indirect_checked_returns.clear();
+        if transferred.is_empty() {
+            result.cfg.indirect_checked_returns.extend(indirect_inputs.iter().map(|(point, _)| *point));
         }
         result.aggregate.checked_producer_authoritative = transferred.is_empty()
             && !result.aggregate.checked_producer_sources.is_empty()
@@ -9901,6 +10074,7 @@ impl CheckedContractReturn {
 struct FunctionReferenceResult {
     cfg: ScalarReferenceCfg,
     checked_contract_returns: Vec<CheckedContractReturn>,
+    indirect_providers: HashMap<CfgPointId, callable_provenance::ProviderSet>,
     proof_points: CallablePointFacts,
     aggregate: aggregate::AggregateFlowResult,
     arms: Vec<FunctionReferenceResult>,
@@ -9980,7 +10154,11 @@ fn derive_function_reference_result(
     let (cfg, current_errors, proof_points, aggregate) =
         build_function_reference_cfg(builder, function, errors.len() == entry_errors);
     errors.extend(current_errors);
+    let indirect_providers = callable_provenance::selected_local_providers(
+        source, function.span, &cfg, &proof_points, &HashSet::new(),
+    );
     FunctionReferenceResult {
+        indirect_providers,
         checked_contract_returns: CheckedContractReturn::collect(&function.signature, &cfg.initial_points),
         cfg,
         arms,
@@ -10211,4 +10389,138 @@ fn build_function_reference_cfg(
     aggregate.read_formals = builder.aggregate_facts.raw_formals.into_keys().collect();
     aggregate.read_formal_fields = builder.aggregate_facts.read_fields;
     (builder.cfg, errors, builder.proof_points, aggregate)
+}
+
+#[cfg(test)]
+mod indirect_selection_capture_order {
+    use super::*;
+
+    #[test]
+    fn callable_slot_selection_precedes_argument_assignment() {
+        let text = include_str!("reference/input_tests/indirect_selection_snapshot.w");
+        let source = SourceIdentity::new(
+            "project".into(), "package".into(), "indirect-selection.w".into(), "r1".into(),
+        );
+        let parsed = crate::parse_source(source.clone(), text.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let declarations = super::super::derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        let (validated, typing) = super::super::typecheck_scalar_program_with_occurrences(
+            declarations, super::super::ScalarTargetLayout::NATIVE64,
+        );
+        assert!(validated.diagnostics.is_empty(), "{:?}", validated.diagnostics);
+        let mut module_names = HashSet::new();
+        let mut exercise = None;
+        for (index, item) in validated.program.items.iter().enumerate() {
+            if let ScalarItem::Function(function) = item {
+                module_names.insert(function.name.clone());
+                if function.name == "exercise" {
+                    exercise = Some((index, function));
+                }
+            }
+        }
+        let (index, function) = exercise.expect("authored test function");
+        let tree = resolve_program_call_sites_with_occurrences(&validated.program, typing).unwrap();
+        let sites = tree.function_body(index, None).unwrap();
+        let mut errors = Vec::new();
+        let result = derive_function_reference_result(
+            &source, function, &module_names, sites,
+            &validated.program.structs, &validated.program.enums, true, &mut errors,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let points = &result.cfg.initial_points;
+        let [first, second]: [&ReferenceFlowPoint; 2] = points.iter().filter(|point| {
+            matches!(&point.kind, CfgPointKind::Call {
+                expression: ScalarExpression::Call { name, .. },
+                target: ResolvedCallTarget::LocalCallable(_), output: 0, ..
+            } if name == "slot")
+        }).collect::<Vec<_>>().try_into().expect("two dynamic calls of the slot");
+        let selection = &result.proof_points.indirect_selections.primary_calls;
+        let before = &selection[&first.id];
+        let after = &selection[&second.id];
+        assert_eq!(before.target, after.target, "the same slot is fetched twice");
+        let ResolvedCallTarget::LocalCallable(binding) = &before.target else { panic!("typed slot"); };
+        let install = points.iter().find(|point| matches!(&point.kind,
+            CfgPointKind::Assign { target, .. } if &target.binding == binding
+        )).expect("argument assigns a replacement to the same slot");
+        assert!(before.before_arguments.0 < install.id.0);
+        assert!(install.id.0 < first.id.0);
+        assert!(first.id.0 <= after.before_arguments.0);
+        assert!(after.before_arguments.0 < second.id.0);
+        let selected = callable_provenance::selected_local_providers(
+            &source, function.span, &result.cfg, &result.proof_points, &HashSet::new(),
+        );
+        let provider = |index| {
+            let ScalarItem::Function(target) = &validated.program.items[index] else { panic!("function"); };
+            callable_provenance::CallableProvider::Declared {
+                declaration: SourceSpan::new(source.clone(), target.name_span),
+                selection: ConcreteCallSelection::Declaration,
+            }
+        };
+        assert_eq!(selected.get(&first.id).and_then(|set| set.known()), Some([provider(0)].as_slice()),
+            "argument execution may not change the target already selected for the first call");
+        assert_eq!(selected.get(&second.id).and_then(|set| set.known()), Some([provider(1)].as_slice()),
+            "the next call selects the descriptor stored along both argument paths");
+        let captured = HashSet::from([binding.clone()]);
+        assert!(callable_provenance::selected_local_providers(
+            &source, function.span, &result.cfg, &result.proof_points, &captured,
+        ).is_empty(), "this analysis must not certify callable slots shared with closures");
+    }
+}
+
+#[cfg(test)]
+mod indirect_reference_contract_replay {
+    use super::*;
+
+    #[test]
+    fn fully_known_alternatives_contribute_each_formal_origin_at_the_call() {
+        let text = "%%start
+*i32(*i32, *i32) select_first = fn(one, two) {
+    if (*two == 3) { one } else { one }
+};
+*i32(*i32, *i32) select_second = fn(three, four) {
+    if (*three == 7) { four } else { four }
+};
+i32(bool) exercise = fn(side) {
+    i32 first_input = 7;
+    i32 second_input = 3;
+    *i32(*i32, *i32) route = if (side) { select_first } else { select_second };
+    *i32 selected = route(&first_input, &second_input);
+    *selected
+};
+
+i32 result = exercise(false);
+if (result != 3) { core.system_panic(); };
+%%end";
+        for target in [super::super::ScalarTargetLayout::NATIVE64, super::super::ScalarTargetLayout::WASM32] {
+            let source = SourceIdentity::new("p".into(), "pkg".into(), "root.w".into(), "v1".into());
+            let parsed = crate::parse_source(source, text.into(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let declarations = super::super::derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+            let (validated, typing) = super::super::typecheck_scalar_program_with_occurrences(declarations, target);
+            assert!(validated.diagnostics.is_empty(), "{:?}", validated.diagnostics);
+            let tree = resolve_program_call_sites_with_occurrences(&validated.program, typing).unwrap();
+            let (computed, errors) = derive_and_converge_program_references(&validated.program, &tree);
+            assert!(errors.is_empty(), "{errors:?}");
+            let (_, function) = computed.iter().find(|(index, _)| {
+                matches!(&validated.program.items[*index],
+                    ScalarItem::Function(function) if function.name == "exercise")
+            }).expect("exercise function");
+            let result = function.cfg.points.iter().find(|point| {
+                matches!(&point.kind, CfgPointKind::Call {
+                    target: ResolvedCallTarget::LocalCallable(_), expression: ScalarExpression::Call { name, .. }, ..
+                } if name == "route")
+            }).expect("authored indirect call");
+            assert!(function.cfg.indirect_checked_returns.contains(&result.id),
+                "only complete provider evidence should publish an indirect output");
+            let names = result.possible_origins.as_ref().expect("complete union").iter()
+                .map(|origin| match &function.cfg.facts[origin.0] {
+                    ReferenceOrigin::Fresh { loan, .. } => match &loan.origin_place.place {
+                        ScalarPlace::Name { name, .. } => name.as_str(),
+                        other => panic!("unexpected argument place {other:?}"),
+                    },
+                    other => panic!("expected actual local argument, got {other:?}"),
+                }).collect::<BTreeSet<_>>();
+            assert_eq!(names, BTreeSet::from(["first_input", "second_input"]));
+        }
+    }
 }

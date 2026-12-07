@@ -232,6 +232,61 @@ pub(super) fn dynamic_return_outputs(
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CallableOutputOwner {
+    Borrowed,
+    Owned,
+    Dynamic,
+}
+
+#[derive(Default)]
+pub(super) struct CallableReturnOwners {
+    pub(super) dynamic: BTreeSet<usize>,
+    // Nothing is inferred from a lack of hidden parameters. Static
+    // flags need the same explicit proof of the checked return's origin.
+    pub(super) checked: BTreeMap<usize, CallableOutputOwner>,
+}
+
+pub(super) fn callable_return_owners(
+    function: &ScalarFunction,
+    cfg: &ScalarReferenceCfg,
+) -> CallableReturnOwners {
+    let dynamic = dynamic_return_outputs(function.span, cfg);
+    let mut proven = BTreeMap::<usize, (bool, bool, bool)>::new();
+    for point in &cfg.points {
+        let CfgPointKind::ReturnOutput { output, checked: true, .. } = point.kind
+        else { continue };
+        let (fresh, borrowed, malformed) = proven.entry(output).or_default();
+        let Some(origins) = point.possible_origins.as_ref().filter(|origins| !origins.is_empty()) else {
+            *malformed = true;
+            continue;
+        };
+        for origin in origins {
+            match &cfg.facts[origin.0] {
+                ReferenceOrigin::Fresh { .. } => *fresh = true,
+                ReferenceOrigin::BorrowedFrom { .. } | ReferenceOrigin::ModuleStorage { .. } => *borrowed = true,
+                ReferenceOrigin::Null { .. } => (),
+                ReferenceOrigin::Invalid { .. } => *malformed = true,
+            }
+        }
+    }
+    let checked = proven.into_iter().filter_map(|(output, (fresh, borrowed, malformed))| {
+        use CallableOutputOwner as Owner;
+        if malformed { return None; }
+        let owner = if dynamic.contains(&output) {
+            Owner::Dynamic
+        } else {
+            match (fresh, borrowed) {
+                (true, true) => return None,
+                (true, false) => Owner::Owned,
+                (false, _) => Owner::Borrowed,
+            }
+        };
+        Some((output, owner))
+    }).collect();
+    CallableReturnOwners { dynamic, checked }
+}
+
 pub(super) fn joined_return_binding_types(
     function: &ScalarFunction,
     branches: &ReturnBranches,
@@ -542,6 +597,15 @@ fn exact_named_call_return<'a>(
 
 #[cfg(test)]
 mod tests;
+
+pub(super) fn indirect_checked_returns(cfg: &ScalarReferenceCfg) -> BTreeSet<(u32, u32, usize)> {
+    cfg.indirect_checked_returns.iter().filter_map(|point| {
+        let CfgPointKind::Call { expression: ScalarExpression::Call { span, .. }, output, .. } =
+            &cfg.points.get(point.0)?.kind
+        else { return None; };
+        Some((span.start, span.end, *output))
+    }).collect()
+}
 
 pub(super) fn checked_call_owners(
     reference_cfg: &ScalarReferenceCfg,
