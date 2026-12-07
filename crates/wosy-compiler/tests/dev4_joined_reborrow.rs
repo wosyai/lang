@@ -1944,8 +1944,11 @@ if (inspect(true) != 72472 || inspect(false) != 91572) { core.system_panic(); };
 %%end
 "#;
     check_case(program, Expected::Valid, Some("WOSY_JOINED_PARTIAL_REINITIALIZE_IR_DIR"));
-    for missing in ["    first.right = replacement_one;\n", "    second.right = replacement_two;\n"] {
-        let partial_reinitialization = program.replace(missing, "");
+    for (assignment, keep_used) in [
+        ("first.right = replacement_one;", "replacement_one.value;"),
+        ("second.right = replacement_two;", "replacement_two.value;"),
+    ] {
+        let partial_reinitialization = program.replace(assignment, keep_used);
         assert_ne!(program, partial_reinitialization);
         check(&partial_reinitialization, Expected::Declined);
     }
