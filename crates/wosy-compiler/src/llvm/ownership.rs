@@ -1194,9 +1194,6 @@ impl<'ctx> GuardedScalarSites<'ctx> {
         let mut aliases = HashMap::new();
         let mut releases = HashMap::new();
         for (index, proof) in proofs.iter().enumerate() {
-            for span in proof.releases() {
-                if releases.insert((span.start, span.end), index).is_some() { return None; }
-            }
             let declaration = proof.binding().declaration_span;
             if declarations.insert((declaration.start, declaration.end), index).is_some() { return None; }
             for guard in proof.guards() {
@@ -1206,15 +1203,19 @@ impl<'ctx> GuardedScalarSites<'ctx> {
                 if aliases.insert(alias, index).is_some() { return None; }
             }
         }
+        let live_sources = proofs.iter().flat_map(|proof|
+            proof.runtime_moves().iter().map(|receipt| &receipt.source)
+                .chain(proof.releases().iter().map(|(binding, _)| binding))
+        ).map(|binding| {
+            let span = binding.declaration_span;
+            (span.start, span.end)
+        }).collect::<BTreeSet<_>>();
         let mut sites = proofs.iter().map(|proof| GuardedScalarSite {
             scope: proof.binding().block_span, ty: proof.ty().clone(),
             runtime_literal_length: proof.runtime_literal_length(),
-            runtime_returned: proof.runtime_returned(), movable: !proof.runtime_moves().is_empty() || !proof.releases().is_empty(),
+            runtime_returned: proof.runtime_returned(),
+            movable: live_sources.contains(&(proof.binding().declaration_span.start, proof.binding().declaration_span.end)),
         }).collect::<Vec<_>>();
-        let moved_sources = proofs.iter().flat_map(|proof| proof.runtime_moves()).map(|receipt| {
-            let span = receipt.source.declaration_span;
-            (span.start, span.end)
-        }).collect::<BTreeSet<_>>();
         let mut runtime_moves = HashMap::new();
         for proof in proofs {
             for receipt in proof.runtime_moves() {
@@ -1229,7 +1230,14 @@ impl<'ctx> GuardedScalarSites<'ctx> {
                 { return None; }
                 sites.push(GuardedScalarSite { scope: receipt.target.block_span, ty: receipt.target_ty.clone(),
                     runtime_literal_length: None, runtime_returned: matches!(&receipt.target_ty, ScalarType::RuntimeArray { .. }),
-                    movable: moved_sources.contains(&declaration) });
+                    movable: live_sources.contains(&declaration) });
+            }
+        }
+        for proof in proofs {
+            for (owner, span) in proof.releases() {
+                let decl = owner.declaration_span;
+                let &index = declarations.get(&(decl.start, decl.end))?;
+                if releases.insert((span.start, span.end), index).is_some() { return None; }
             }
         }
         let mut runtime_replacements = HashMap::new();

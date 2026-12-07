@@ -384,7 +384,7 @@ pub(crate) struct GuardedScalarAllocation {
     guards: Box<[GuardedScalarBranch]>,
     alias_accesses: Box<[usize]>,
     runtime_moves: Box<[GuardedRuntimeMove]>,
-    releases: Box<[ByteSpan]>,
+    releases: Box<[(ReferenceBindingId, ByteSpan)]>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -398,7 +398,7 @@ impl GuardedScalarAllocation {
     pub(crate) fn binding(&self) -> &ReferenceBindingId { &self.binding }
     pub(crate) fn ty(&self) -> &ScalarType { &self.ty }
     pub(crate) fn runtime_moves(&self) -> &[GuardedRuntimeMove] { &self.runtime_moves }
-    pub(crate) fn releases(&self) -> &[ByteSpan] { &self.releases }
+    pub(crate) fn releases(&self) -> &[(ReferenceBindingId, ByteSpan)] { &self.releases }
     pub(crate) fn runtime_returned(&self) -> bool { self.runtime_returned }
     pub(crate) fn runtime_literal_length(&self) -> Option<u64> { self.runtime_literal_length }
     #[cfg(test)]
@@ -2448,8 +2448,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     let argument = self.expression_ordinal(parent, OccurrenceEdge::CallArgument(0));
                     let place = self.place_ordinal(OccurrenceParent::Expression(argument), OccurrenceEdge::ExpressionPlace);
                     let PreparedPlaceRoot::Lexical(binding) = self.prepared_place_root(place, *span).ok().flatten()? else { return None; };
-                    self.proof_points.fallible_allocation_bindings.as_ref()?.get(binding)?;
-                    Some(binding.clone())
+                    let original = self.proof_points.fallible_allocation_bindings.as_ref()
+                        .is_some_and(|sites| sites.contains_key(binding));
+                    let installed = self.proof_points.guarded_runtime_receivers.contains(binding)
+                        && matches!(self.binding_types.get(binding), Some(ScalarType::Struct(_)));
+                    (original || installed).then(|| binding.clone())
                 })();
                 let mut borrowed_extent_formal = None;
                 let mut aggregate_arguments = BTreeMap::new();
@@ -22867,15 +22870,14 @@ fn seal_guarded_scalar_allocations(
         { return None; }
         moves_by_owner.entry(root).or_default().push(receipt.clone());
     }
-    let mut releases_by_owner = HashMap::<&ReferenceBindingId, Vec<ByteSpan>>::new();
+    let mut releases_by_owner = HashMap::<&ReferenceBindingId, Vec<(ReferenceBindingId, ByteSpan)>>::new();
     for (point, binding) in &points.guarded_releases {
+        let root = if bindings.contains_key(binding) { binding } else { installed_records.get(binding)?.0 };
         let release = cfg.points.get(point.0)?;
         let CfgPointKind::Release { target: ReleaseTarget::Checked { candidates, .. } } = &release.kind else { return None; };
         let [candidate] = candidates.as_slice() else { return None; };
-        if &candidate.place.binding != binding || !candidate.place.projections.is_empty()
-            || !bindings.contains_key(binding)
-        { return None; }
-        releases_by_owner.entry(binding).or_default().push(release.source_span.range);
+        if &candidate.place.binding != binding || !candidate.place.projections.is_empty() { return None; }
+        releases_by_owner.entry(root).or_default().push((binding.clone(), release.source_span.range));
     }
     owners.into_iter().map(|(binding, mut guards, mut accesses)| {
         let declared = bindings.get(binding)?;
