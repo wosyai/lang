@@ -18528,8 +18528,22 @@ fn run_private_named_after_startup(
             named_definitions.push((proof_source, is_provider, definition, catalog.first_query + index, name));
         }
     }
+    let mut needs_qualified_catalog = named_definitions.iter().any(|(source, ..)| owner.reached_foreign_catalog(source));
+    if scope == ScalarCheckerScope::CurrentPackage && expected.is_none() && !has_dormant && !needs_qualified_catalog {
+        for (source, _, definition, query, _) in &named_definitions {
+            let selected = owner.resolve_selected_proof(definition, *query)?;
+            // An ordinary imported callable contributes its body even if its
+            // package declares no proof. Route by the typed call identities,
+            // not by the incidental presence of a foreign proof catalog.
+            needs_qualified_catalog = scalar_return_origins(selected.body, true).is_some_and(|(origins,_)|
+                origins.iter().any(|(target,..)| project.modules.get(target.0).is_some_and(|callee|
+                    (callee.source.project != source.project || callee.source.package != source.package)
+                        && owner.reached_foreign_catalog(&callee.source))));
+            if needs_qualified_catalog { break; }
+        }
+    }
     if scope == ScalarCheckerScope::CurrentPackage && expected.is_none() && !has_dormant
-        && named_definitions.iter().any(|(source, ..)| owner.reached_foreign_catalog(source))
+        && needs_qualified_catalog
         && !package_obligation_roots(&owner.prepared, scope, startup_count, root)?.0
         && (0..startup_count).all(|ordinal| {
             calls.initialization_region(ordinal).is_some_and(|region|
