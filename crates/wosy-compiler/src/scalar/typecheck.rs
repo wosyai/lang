@@ -1779,6 +1779,36 @@ fn assignment_match_arm_types(
     outputs
 }
 
+/// Each RHS supplies an ordered segment of destination values. When another
+/// RHS follows, this call may use only the prefix belonging to it, never the
+/// next operand's destinations. Uniform declared arity makes that prefix known
+/// without choosing an overload arm first.
+fn assignment_call_receivers(
+    value: &ScalarExpression,
+    source: &SourceIdentity,
+    overloads: &ScalarTypingView<'_>,
+    remaining: &[Option<ScalarType>],
+    last: bool,
+) -> Option<Vec<Option<ScalarType>>> {
+    let ScalarExpression::Call { receiver, name, .. } = value else { return None; };
+    if remaining.len() < 2 {
+        return None;
+    }
+    let overload = overloads.for_call(source, receiver.as_deref(), name)?;
+    if last {
+        return Some(remaining.to_vec());
+    }
+    let mut arities = overload.arms.iter().map(|arm| match &arm.signature {
+        ScalarType::Callable { outputs, .. } => Some(outputs.outputs.len()),
+        _ => None,
+    });
+    let arity = arities.next()??;
+    if arity < 2 || !arities.all(|candidate| candidate == Some(arity)) {
+        return None;
+    }
+    Some(remaining[..arity.min(remaining.len())].to_vec())
+}
+
 pub(super) fn assignment_type_in_module(
     assignment: &ScalarAssignment,
     scope: &mut BTreeMap<String, ScalarType>,
@@ -1834,7 +1864,8 @@ pub(super) fn assignment_type_in_module(
     let outputs = assignment
         .values
         .iter()
-        .map(|value| {
+        .enumerate()
+        .map(|(operand, value)| {
             if matches!(value, ScalarExpression::Match { .. }) {
                 let types = assignment_match_types(value, expected.get(position..).unwrap_or_default(),
                     scope, visible_names, folded_names, TailConditionalTyping::Module { module, modules }, diagnostics,
@@ -1856,13 +1887,14 @@ pub(super) fn assignment_type_in_module(
                 overloads,
                 inference,
             );
-            let actual = if assignment.values.len() == 1
-                && expected.len() > 1
-                && matches!(value, ScalarExpression::Call { .. })
-            {
-                inference.with_call_receivers(value, expected.clone(), false, type_value)
-            } else {
-                type_value(inference)
+            let receivers = assignment_call_receivers(
+                value, &module.source, overloads,
+                expected.get(position..).unwrap_or_default(),
+                operand + 1 == assignment.values.len(),
+            );
+            let actual = match receivers {
+                Some(receivers) => inference.with_call_receivers(value, receivers, false, type_value),
+                None => type_value(inference),
             };
             let sequence = match inference.assignment_result(value)
                 .or_else(|| inference.checked_non_core_call_outputs(value))
@@ -8830,7 +8862,8 @@ pub(super) fn assignment_type(
     let outputs = assignment
         .values
         .iter()
-        .map(|value| {
+        .enumerate()
+        .map(|(operand, value)| {
             if matches!(value, ScalarExpression::Match { .. }) {
                 let types = assignment_match_types(value, expected.get(position..).unwrap_or_default(),
                     scope, visible_names, folded_names, TailConditionalTyping::Program(program), diagnostics,
@@ -8864,13 +8897,14 @@ pub(super) fn assignment_type(
                     inference,
                 ),
             };
-            let actual = if assignment.values.len() == 1
-                && expected.len() > 1
-                && matches!(value, ScalarExpression::Call { .. })
-            {
-                inference.with_call_receivers(value, expected.clone(), false, type_value)
-            } else {
-                type_value(inference)
+            let receivers = assignment_call_receivers(
+                value, &program.source, overloads,
+                expected.get(position..).unwrap_or_default(),
+                operand + 1 == assignment.values.len(),
+            );
+            let actual = match receivers {
+                Some(receivers) => inference.with_call_receivers(value, receivers, false, type_value),
+                None => type_value(inference),
             };
             let sequence = match inference.assignment_result(value)
                 .or_else(|| inference.checked_non_core_call_outputs(value))
