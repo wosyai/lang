@@ -14812,7 +14812,10 @@ fn transfer_reference_facts(
                             &state,
                             id,
                             &place,
-                            LoanAccess::Through(candidate.origin),
+                            // A checked move also needs exclusive place access. Compare
+                            // the selected loan's descendant paths without freezing their
+                            // common ancestor, just as for an assignment through it.
+                            LoanAccess::WriteThrough(candidate, None),
                         ));
                         if !origins.is_empty() {
                             errors.push(ReferenceAnalysisError::ConflictingPlace {

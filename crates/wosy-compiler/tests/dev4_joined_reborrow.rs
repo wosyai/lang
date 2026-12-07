@@ -1886,3 +1886,33 @@ if (inspect(true) != 20 || inspect(false) != 7) { core.system_panic(); };
         check(&early, expected);
     }
 }
+
+#[test]
+fn selected_exclusive_parent_moves_disjoint_noncopy_field() {
+    const PROGRAM: &str = r#"%%start
+struct Cell { i32 value; }
+struct Board { i32 left; Cell right; }
+i32(bool) inspect = fn(choose) {
+    Cell right_one = { .value = 24; };
+    Cell right_two = { .value = 15; };
+    Board first = { .left = 7; .right = right_one; };
+    Board second = { .left = 9; .right = right_two; };
+    *!Board parent = null;
+    if (choose) { parent = &!first; } else { parent = &!second; };
+    *i32 child = &(*parent).left;
+    Cell taken = (*parent).right;
+    i32 seen = *child + 10 * taken.value;
+    seen
+};
+if (inspect(true) != 247 || inspect(false) != 159) { core.system_panic(); };
+%%end
+"#;
+    check_case(PROGRAM, Expected::Valid, Some("WOSY_JOINED_PARTIAL_MOVE_IR_DIR"));
+    let overlapping = PROGRAM.replace("Cell taken = (*parent).right", "Board whole = *parent; Cell taken = whole.right");
+    check(&overlapping, Expected::Declined);
+    let unauthorized = PROGRAM.replace("Cell taken = (*parent).right", "Cell taken = first.right");
+    check(&unauthorized, Expected::Declined);
+    let repeated = PROGRAM.replace("    seen\n", "    Cell moved_again = (*parent).right; seen + moved_again.value\n");
+    assert_ne!(repeated, PROGRAM);
+    check(&repeated, Expected::Declined);
+}
