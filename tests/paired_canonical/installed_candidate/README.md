@@ -109,3 +109,19 @@ client. Nothing in the standard installation starts a new daemon yet.
     WOSY_BUILD_SLOT=/path/to/with-linux-build-slot bash run_global_candidate.sh \
       global_daemon_recipe.json /path/to/dev3-git /path/to/dev6-git \
       /path/to/shared-target /path/to/staging-parent debug
+
+### Rooted Build protocol candidate
+
+`rooted_build_recipe.json` restores the same selection and source for both
+installed images, including rooted Build inputs, sparse/complete
+publication exchanges, and an IPC-independent shared-graph test.
+The candidate does **not** switch ordinary Build or Run to a different
+production path. The package's standalone filesystem-socket preflight
+remains a separate gate; an inherited socket-pair test does not replace it.
+
+After composing this recipe, compile the existing `wosy` test harness
+with `installed-cache-fixture` through the build lane. Run the resulting
+executable outside the lane with
+`--exact installed_main_flow::retained_graph_test::same_graph_accepts_authored_and_check_sessions_for_distinct_projects`.
+The test verifies the real shared graph implementation with isolated
+Native64 and WASM32 projects, not Unix pathname socket deployment.
