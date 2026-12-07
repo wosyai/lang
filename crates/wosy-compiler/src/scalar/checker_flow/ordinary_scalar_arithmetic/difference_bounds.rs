@@ -53,7 +53,7 @@ impl DifferenceBounds {
 
     pub(super) fn difference(&self, first: usize, second: usize) -> Option<(BigInt, BigInt)> {
         if first >= self.constant || second >= self.constant { return None; }
-        Some((-self.greatest.get(second)?.get(first)?, self.greatest.get(first)?.get(second)?.clone()))
+        Some((-self.greatest.get(second)?.get(first)?.clone(), self.greatest.get(first)?.get(second)?.clone()))
     }
 
     // Normalize one shortest-path potential vector to the fixed zero
