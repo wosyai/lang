@@ -256,7 +256,7 @@ with tempfile.TemporaryDirectory(prefix="dev3-group-two-formal-obligations-") as
                                           (None,(-1,2),(2,-1),(2,3))):
         (root/"wosy.toml").write_text(manifest.format(output=target),encoding="utf-8")
         args="left, left" if aliased else "left, right"
-        relation="second == first" if aliased else "second > 0"
+        relation="second == first && right == right" if aliased else "second > 0"
         reached_source="" if reached is None else f"audit({reached[0]}, {reached[1]});"
         (root/"src/main.w").write_text(f"""%%start
 (i8,i8,i8)(i8,i8) pair = fn(a,b) {{
