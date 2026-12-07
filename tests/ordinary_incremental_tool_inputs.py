@@ -13,7 +13,7 @@ import time
 COMPILER = Path(sys.argv[1]).resolve()
 WASM_START = Path(__file__).parent / "fixtures/build/shared_stdlib_local_dependency/project/scripts/start.ll"
 DEFAULT_ENV = {k: v for k, v in os.environ.items()
-    if k not in {"WOSY_INCREMENTAL", "WOSY_TEST_BUILDER_INPUT"}}
+    if k not in {"WOSY_INCREMENTAL", "WOSY_TEST_BUILDER_INPUT", "WOSY_TEST_BUILDER_LIVE_EDIT"}}
 OPT_IN_ENV = {**DEFAULT_ENV, "WOSY_INCREMENTAL": "1"}
 BUILD_SLOT = os.environ.get("WOSY_BUILD_SLOT")
 CAPACITY_REJECTION = re.compile(r"Shared build needs [0-9]+ MiB free; found [0-9]+ MiB\.\n")
@@ -53,6 +53,14 @@ else:
 with Path("build-ledger").open("a", encoding="utf-8") as ledger:
     print(json.dumps([version, optimize, manifest["identity"]["builder_toolchain_identity"],
         (time.perf_counter_ns() - started) / 1e6]), file=ledger)
+# Synchronous fixture action: make the live workspace change only after
+# the real builder has produced its new binary, before ordinary publication.
+live_edit = os.getenv("WOSY_TEST_BUILDER_LIVE_EDIT")
+if live_edit == "source":
+    Path("main.w").write_text(Path("main.w").read_text().replace("34", "45"))
+if live_edit == "runner":
+    toml = Path("wosy.toml")
+    toml.write_text(toml.read_text().replace('"alpha"', '"late-runner"'))
 '''
 
 RUN_RECIPE = '''import json
@@ -321,11 +329,39 @@ def verify_layout_switch(root):
     assert len(read_ledger(root, "build-ledger")) == 5
     print(json.dumps({"same_profile_layout_switch": "Native64 to Wasm32 and back", "actual_builders": 5}))
 
+def verify_live_publication(root, layout, output):
+    setup(root, layout, output)
+    selected, _, _, _ = build(root, False)
+    image = Path(selected["executable"])
+    binary = image.read_bytes()
+    pointer = root / ".wosy/artifacts/app/dev/main/incremental/artifact-manifest.json"
+    before = pointer.read_bytes()
+    generations = set(pointer.parent.iterdir())
+    for mode, filename in (("source", "main.w"), ("runner", "wosy.toml")):
+        changed = root / filename
+        exact = changed.read_bytes()
+        starts = len(read_ledger(root, "build-ledger"))
+        diagnostic, _ = invoke(root, "build", status=1,
+            environment={"WOSY_TEST_BUILDER_LIVE_EDIT": mode})
+        assert "workspace changed during incremental build" in diagnostic, diagnostic
+        assert len(read_ledger(root, "build-ledger")) == starts + 1
+        assert changed.read_bytes() != exact, mode
+        assert pointer.read_bytes() == before and set(pointer.parent.iterdir()) == generations
+        assert image.read_bytes() == binary
+        expect_stale(root)
+        changed.write_bytes(exact)
+        require_runner(root, "runner-v1", "alpha")
+    print(json.dumps({"layout": layout, "live_publication": "source and runner changes refused after real builder succeeds",
+        "actual_builders": len(read_ledger(root, "build-ledger"))}))
+
+
 CASES = {
     "native": lambda root: verify(root, "native", "native"),
     "wasm": lambda root: verify(root, "wasm", "wasm-wasip1"),
     "exports": verify_exports,
     "layout-switch": verify_layout_switch,
+    "publish-native": lambda root: verify_live_publication(root, "native", "native"),
+    "publish-wasm": lambda root: verify_live_publication(root, "wasm", "wasm-wasip1"),
 }
 
 
@@ -334,7 +370,7 @@ if __name__ == "__main__":
     # temporary projects and can be retried independently after build refusal.
     selected = sys.argv[2:] or list(CASES)
     if any(case not in CASES for case in selected):
-        raise SystemExit("usage: ordinary_incremental_tool_inputs.py WOSY [native|wasm|exports|layout-switch ...]")
+        raise SystemExit(f"usage: ordinary_incremental_tool_inputs.py WOSY [{'|'.join(CASES)} ...]")
     with tempfile.TemporaryDirectory(prefix="wosy-accounted-tool-inputs-") as directory:
         root = Path(directory)
         for case in dict.fromkeys(selected):
