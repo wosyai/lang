@@ -278,6 +278,12 @@ cases = (
         "i8 forwarded = forward(input);\n        first, second = forwarded, first;",
         "first, second = forward(input), first;"),
         196, b"CALL-RHS", b"", {"branch.json": interval(1,127)}, {}),
+    ("symbolic-call-in-second-rhs-keeps-first-sample", ordinary_call_rhs.replace(
+        "i8 forwarded = forward(input);\n        first, second = forwarded, first;",
+        "first, second = second, forward(input);",
+    ).replace("second == 2", "first == 4").replace("first <= 0", "second <= 0")
+        .replace(".state = first", ".state = second"),
+        196, b"CALL-RHS", b"", {"branch.json": interval(1,127)}, {}),
     ("direct-affine-call-in-simultaneous-rhs", affine_bound_call.replace(
         "i8 forwarded = advance(input);\n        first, second = forwarded, input;",
         "first, second = advance(input), input;"),
