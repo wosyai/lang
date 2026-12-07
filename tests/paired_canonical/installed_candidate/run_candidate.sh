@@ -76,4 +76,4 @@ python3 "$scripts/compose_source.py" "$recipe" "$dev3" "$dev6" "$source_dir"
 env -u WOSY_INCREMENTAL WOSY_TEST_ALL_ERRORS=1 \
   python3 -u "$scripts/independent_cst_witness.py" "$stage/bin/wosy"
 env -u WOSY_INCREMENTAL python3 -u "$scripts/parse_check_seed.py" "$stage/bin/wosy"
-env -u WOSY_INCREMENTAL python3 -u "$scripts/annotation_query_reuse.py" "$stage/bin/wosy"
+env -u WOSY_INCREMENTAL python3 -u "$scripts/package_annotation_query_reuse.py" "$stage/bin/wosy"
