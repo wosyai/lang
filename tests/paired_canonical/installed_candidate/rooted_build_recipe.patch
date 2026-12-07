@@ -3436,10 +3436,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..cdc40aa
+index 0000000..00c9a6e
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,991 @@
+@@ -0,0 +1,1042 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -4213,6 +4213,7 @@ index 0000000..cdc40aa
 +    #[test]
 +    fn same_retained_graph_builds_exact_llvm_for_edited_workspaces() {
 +        use wosy_cli::{source_recovery::ClientSourceLimits, source_state::{SqliteSourceState, AcknowledgedOrdinaryLlvm}};
++        use std::os::unix::fs::DirBuilderExt;
 +        let temp = super::local_daemon_socket::TestScratch::new().unwrap();
 +        let directory = temp.path().join("graph");
 +        fs::create_dir(&directory).unwrap();
@@ -4423,6 +4424,56 @@ index 0000000..cdc40aa
 +            }
 +            assert!(!root.join(".wosy/incremental-daemon").exists());
 +            assert!(!root.join(".wosy/artifacts/app/dev/main/incremental/artifact-manifest.json").exists());
++
++            use std::os::unix::fs::PermissionsExt;
++            let builder = root.join("fixture-builder");
++            fs::write(&builder, "#!/bin/sh\nset -eu\ntest -s \"$1\"\ntest -s \"$3\"\nprintf '#!/bin/sh\\nexit 0\\n' > \"$2/main\"\nchmod 700 \"$2/main\"\n").unwrap();
++            fs::set_permissions(&builder, fs::Permissions::from_mode(0o700)).unwrap();
++            let manifest_path = root.join("wosy.toml");
++            let fixture_manifest = fs::read_to_string(&manifest_path).unwrap()
++                .replacen("command = [\"never\"]", &format!("command = [\"{}\"]", builder.display()), 1);
++            fs::write(&manifest_path, &fixture_manifest).unwrap();
++            let selection = publish_build_source(&root, &edited, &mut state, &reopened);
++            let store = root.join("named-roster-qualification");
++            fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
++            let qualify = |state: &mut SqliteSourceState, root_id: wosy_protocol::NodeId| {
++                let roster = wosy_project::StagedArtifactRoster::create(&store).unwrap();
++                let directory = roster.output_dir();
++                let source = state.capture_acknowledged_source("app").unwrap().unwrap();
++                assert_eq!(source.selection().root, root_id);
++                let compiler = named_artifacts(&root, root_id, 16 << 20, &worker).unwrap();
++                let digests = compiler.variants().iter().map(|(key, input)| (key.clone(), input.variant.llvm_digest)).collect();
++                let builders = state.prepare_retained_named_inputs(&source, "dev", &digests, &directory, timeout)
++                    .unwrap().unwrap();
++                let plan = super::retained_builder_client::DeclaredBuildPlan { source, compiler, builders };
++                let result = crate::ordinary_incremental::complete_declared_plan(&root, state, "dev", roster, plan);
++                (result, directory)
++            };
++            let names = std::collections::BTreeSet::from(["main".into(), "secondary".into()]);
++            assert!(wosy_project::StagedArtifactRoster::open_variant(&store, "app", "dev", "main", &names)
++                .unwrap().is_none());
++            let (result, directory) = qualify(&mut state, selection.root);
++            result.unwrap();
++            for name in &names {
++                let (committed_root, member) = wosy_project::StagedArtifactRoster::open_variant(
++                    &store, "app", "dev", name, &names).unwrap().unwrap();
++                assert_eq!(committed_root, selection.root.0);
++                assert!(member.manifest_path().starts_with(directory.join(name)));
++                member.verify_committed_builder_output().unwrap();
++            }
++            let before = fs::read(store.join("current-artifact-roster.json")).unwrap();
++            let invalid_builder = fixture_manifest
++                .replace("[runners.never]", "[builders.reject]\ncommand = [\"/bin/false\"]\nargs = []\ntoolchain_identity = \"reject-only-fixture\"\n[runners.never]");
++            let secondary = invalid_builder.rfind("builder = \"never\"").unwrap();
++            let invalid_builder = format!("{}{}{}", &invalid_builder[..secondary], "builder = \"reject\"",
++                &invalid_builder[secondary + "builder = \"never\"".len()..]);
++            fs::write(&manifest_path, invalid_builder).unwrap();
++            let refused = publish_build_source(&root, &edited, &mut state, &reopened);
++            let (result, failed_generation) = qualify(&mut state, refused.root);
++            assert!(result.is_err());
++            assert!(!failed_generation.exists());
++            assert_eq!(fs::read(store.join("current-artifact-roster.json")).unwrap(), before);
++
 +            // The already completed closure borrows the worker; no later
 +            // use may race closing its graph owner.
 +            drop(worker);
@@ -6010,7 +6061,7 @@ index 17d97ab..2426405 100644
      }
  }
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..526689d 100644
+index df9c9fd..1e61c0f 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
 @@ -1,4 +1,4 @@
@@ -6223,7 +6274,7 @@ index df9c9fd..526689d 100644
              eprintln!("incremental Build reused acknowledged authored CST for {restored} files in {target}");
          }
          Ok(partition)
-@@ -157,6 +222,134 @@ pub(super) fn build(
+@@ -157,6 +222,156 @@ pub(super) fn build(
      Ok(())
  }
 
@@ -6254,9 +6305,22 @@ index df9c9fd..526689d 100644
 +        .map_err(|e| e.to_string())?;
 +    let store = declared_store(root, target, profile)?;
 +    let namespace = store.parent().ok_or("installed artifact store has no namespace")?;
-+    fs::create_dir_all(namespace).map_err(|e| e.to_string())?;
-+    if namespace.canonicalize().map_err(|e| e.to_string())? != namespace {
-+        return Err("installed artifact namespace cannot be reached through an alias".into());
++    let mut current = root.to_owned();
++    for component in namespace.strip_prefix(root).map_err(|_| "artifact namespace is outside its workspace")?.components() {
++        let std::path::Component::Normal(component) = component else {
++            return Err("artifact namespace is not canonical".into());
++        };
++        current.push(component);
++        match fs::create_dir(&current) {
++            Ok(()) => {},
++            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
++            Err(error) => return Err(error.to_string()),
++        }
++        if !fs::symlink_metadata(&current).map_err(|error| error.to_string())?.is_dir()
++            || current.canonicalize().map_err(|error| error.to_string())? != current
++        {
++            return Err("installed artifact namespace cannot be reached through an alias".into());
++        }
 +    }
 +    private_directory(&store)?;
 +    let roster = wosy_project::StagedArtifactRoster::create(&store).map_err(|e| e.to_string())?;
@@ -6264,7 +6328,16 @@ index df9c9fd..526689d 100644
 +    let plan = session.block_on(crate::installed_main_flow::retained_builder_client::plan_declared(
 +        &mut state, root, target, profile, &output, 256 << 20,
 +    )).map_err(|e| e.to_string())?;
-+    let completed = execute_declared_plan(root, &mut state, profile, &output, plan)?;
++    complete_declared_plan(root, &mut state, profile, roster, plan)
++}
++
++#[cfg(all(feature = "internal-checker", feature = "installed-cache-fixture"))]
++pub(crate) fn complete_declared_plan(
++    root: &Path, state: &mut SqliteSourceState, profile: &str,
++    roster: wosy_project::StagedArtifactRoster,
++    plan: crate::installed_main_flow::retained_builder_client::DeclaredBuildPlan,
++) -> Result<(), String> {
++    let completed = execute_declared_plan(root, state, profile, &roster.output_dir(), plan)?;
 +    if !state.publish_retained_declared_generation(&completed.source, profile, &completed.digests,
 +        &completed.builders, roster, completed.outputs, Duration::from_secs(120))
 +        .map_err(|e| e.to_string())?
@@ -6358,7 +6431,7 @@ index df9c9fd..526689d 100644
  struct SelectedOrdinarySource {
      state: SqliteSourceState,
      acknowledged: AcknowledgedSourceGeneration,
-@@ -382,7 +575,7 @@ fn publish_generation(
+@@ -382,7 +597,7 @@ fn publish_generation(
          return if warm && !selected_comptime { Ok(false) }
              else { Err("workspace changed before incremental build".into()) };
      }
@@ -6367,7 +6440,7 @@ index df9c9fd..526689d 100644
          eprintln!("incremental build reused compiler LLVM for {}", selected.acknowledged.selection().root.hex());
      }
      let verified = if selected_comptime {
-@@ -399,7 +592,7 @@ fn publish_generation(
+@@ -399,7 +614,7 @@ fn publish_generation(
      {
          return Err("workspace changed during incremental build".into());
      }
@@ -6376,7 +6449,7 @@ index df9c9fd..526689d 100644
          eprintln!("incremental build {} compiler LLVM after {} current comptime (LLVM {} us; evaluator tools {} us; final builder {} us)",
              if partition.reused() { "reused" } else { "compiled" },
              if partition.evaluator_reused() { "reusing" } else { "executing" }, partition.llvm_elapsed().as_micros(),
-@@ -456,9 +649,11 @@ fn selected_source(
+@@ -456,9 +671,11 @@ fn selected_source(
              store.close().await?;
              cut = observed?;
          }
