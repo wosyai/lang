@@ -3095,10 +3095,10 @@ index 0000000..5b66da3
 +}
 diff --git a/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
 new file mode 100644
-index 0000000..6bf322f
+index 0000000..bc25c67
 --- /dev/null
 +++ b/crates/wosy-cli/src/declared_artifact_delivery.rs
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,202 @@
 +//! The daemon's entire selected roster. An artifact index is not a binary
 +//! cache receipt: execution needs an independently verified variant result.
 +use std::{collections::BTreeMap, io};
@@ -3229,6 +3229,44 @@ index 0000000..6bf322f
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++
++    #[test]
++    fn required_variants_are_independent_of_payload_and_exclude_other_profiles() {
++        use wosy_project::{ArtifactConfig, ArtifactProfile, TargetConfig, TargetProfile};
++        let profile = |output: &str| ArtifactProfile {
++            backend: "llvm".into(), output: output.into(), builder: "builder".into(),
++            run_runner: "runner".into(), exports: None,
++        };
++        let spec = |artifact: &str, selected: &str, output: &str| ArtifactConfig {
++            artifact: artifact.into(), profiles: BTreeMap::from([(selected.into(), profile(output))]),
++        };
++        let target = TargetConfig {
++            root: "src/main.w".into(), default_profile: None,
++            profiles: BTreeMap::from([("dev".into(), TargetProfile { main_artifact: "main".into() })]),
++            artifacts: BTreeMap::from([
++                ("main".into(), spec("Main", "dev", "native")),
++                ("view".into(), spec("View", "dev", "wasm-web")),
++                ("dormant".into(), spec("Dormant", "release", "native")),
++            ]),
++        };
++        let node = NodeId([3; 32]);
++        let input = |artifact: &str, output: &str| ArtifactInput { llvm: Vec::new(), variant: Variant {
++            artifact: artifact.into(), output: output.into(),
++            package_sources: node, dependency_routes: node, locked_inputs_and_patches: node,
++            selected_codegen: node, compiler_image: node, llvm_digest: node, llvm_length: 0,
++        }};
++        let mut received = BTreeMap::from([("main".into(), input("Main", "native"))]);
++        assert!(check_selected_variants(&received, &target, "dev").is_err());
++        received.insert("view".into(), input("View", "wasm-web"));
++        assert!(check_selected_variants(&received, &target, "dev").is_ok());
++        received.insert("dormant".into(), input("Dormant", "native"));
++        assert!(check_selected_variants(&received, &target, "dev").is_err());
++        received.remove("dormant");
++        received.insert("view".into(), input("View", "native"));
++        assert!(check_selected_variants(&received, &target, "dev").is_err());
++        received.remove("main");
++        assert!(check_selected_variants(&received, &target, "dev").is_err());
++    }
 +
 +    #[tokio::test]
 +    async fn roster_is_atomic_and_tied_to_activation_and_aggregate_budget() {
