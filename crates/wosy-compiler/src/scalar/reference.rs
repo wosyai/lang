@@ -14458,7 +14458,8 @@ fn transfer_reference_facts(
             if let CfgPointKind::Borrow { place, .. } = &point.kind {
                 if let Some(bindings) = cfg.fallible_allocation_bindings {
                     if bindings.get(&place.binding).is_some_and(|site| site.has_indexed_extent()
-                        || (matches!(&site.ty, ScalarType::Struct(_)) && is_lexical_field_path(&place.projections)))
+                        || (matches!(&site.ty, ScalarType::Struct(_)) && !place.projections.is_empty()
+                            && is_lexical_field_path(&place.projections)))
                     {
                         require_available_fallible_read(bindings, &state, &place.binding, point, false, &mut errors);
                     }
@@ -22697,17 +22698,21 @@ fn build_function_reference_cfg(
             )).cloned());
         }
         if !builder.has_joined_root_reborrow && !provisional.is_empty() {
-            // Preserve ordinary loan-conflict provenance for guarded indexed
-            // borrows; an overlapping live loan is not a failed null guard.
+            // Guarded holders are subject to the ordinary loan rules. Retain
+            // the exact conflicting projected loan rather than misdiagnosing
+            // the authored null guard when its backing is already present.
             let sites = builder.proof_points.fallible_allocation_bindings.as_ref();
-            let is_guarded_array = |owner| sites.and_then(|sites| sites.get(owner))
-                .is_some_and(|site| site.has_indexed_extent());
+            let is_guarded_projection = |place: &ReferencePlaceId| sites
+                .and_then(|sites| sites.get(&place.binding))
+                .is_some_and(|site| site.has_indexed_extent()
+                    || (matches!(&site.ty, ScalarType::Struct(_)) && !place.projections.is_empty()
+                        && is_lexical_field_path(&place.projections)));
             let moves = &builder.proof_points.guarded_runtime_moves;
-            if builder.proof_points.fallible_aliases.values().any(is_guarded_array) || !moves.is_empty() {
+            if !builder.proof_points.fallible_aliases.is_empty() || !moves.is_empty() {
                 let origins = builder.cfg.initial_points.iter().filter_map(|point|
-                    matches!(&point.kind, CfgPointKind::Borrow { place, .. } if is_guarded_array(&place.binding))
+                    matches!(&point.kind, CfgPointKind::Borrow { place, .. } if is_guarded_projection(place))
                         .then_some(&point.source_span)).chain(moves.values().filter_map(|receipt|
-                            builder.cfg.initial_points.get(receipt.moved.0).map(|point| &point.source_span)))
+                        builder.cfg.initial_points.get(receipt.moved.0).map(|point| &point.source_span)))
                     .collect::<HashSet<_>>();
                 let mut diagnosed = errors.iter().filter_map(|error|
                     matches!(error, ReferenceAnalysisError::ConflictingPlace { .. })
