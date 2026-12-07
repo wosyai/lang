@@ -1015,7 +1015,9 @@ cases.extend([
     ("exact-startup-real-integer-tail-transfers-result",real_integer_tail,230,b"BEFORE-TAILTAIL-CHILDAFTER-TAIL"),
     ("exact-startup-real-integer-tail-propagates-empty",real_integer_tail_empty,230,b"BEFORE-TAILTAIL-EMPTY"),
     ("exact-startup-real-integer-tail-ignores-unused-arm",real_integer_tail_inactive,232,b"AFTER-TAIL"),
-    ("exact-startup-real-integer-tail-rejects-reentry",real_integer_tail.replace("pick(entry)","forward(entry)"),2,b"unsupported analysis"),
+    ("exact-startup-real-integer-tail-rejects-reentry",real_integer_tail.replace("pick(entry)","forward(entry)")
+     .replace('core.require(entry != 3, ' + report(230,"BEFORE-TAIL"),
+              'core.require(entry == 3, ' + report(230,"BEFORE-TAIL")),2,b"unsupported analysis"),
 ])
 contextual_bool_scopes = f"""%%start
     unit() startup = fn {{
@@ -3870,6 +3872,19 @@ with tempfile.TemporaryDirectory(prefix="affine-calls-") as path:
                                           capture_output=True, timeout=20)
                     assert (full.returncode, full.stdout, full.stderr) == (code,b"",expected_stderr), full
                     expected_stderr = b"NULLARY-CALLEE"
+                elif name in ("exact-startup-real-integer-tail-transfers-result",
+                              "exact-startup-real-integer-tail-propagates-empty"):
+                    full = subprocess.run([cli,"check",scope,"--all-errors"], cwd=root,
+                                          capture_output=True, timeout=20)
+                    assert (full.returncode, full.stdout, full.stderr) == (code,b"",expected_stderr), full
+                    full_state = root / ".wosy/outputs/check/state.json"
+                    assert full_state.read_bytes() == authored_files[name]["state.json"]
+                    full_state.unlink()
+                    for directory in full_state.parents:
+                        if directory == root:
+                            break
+                        directory.rmdir()
+                    expected_stderr = b"BEFORE-TAIL"
                 res=subprocess.run([cli,"check",scope],cwd=root,capture_output=True,timeout=20)
                 print(target,scope,name,res.returncode,res.stdout,res.stderr,flush=True)
                 assert res.returncode==code,res
@@ -4106,6 +4121,9 @@ with tempfile.TemporaryDirectory(prefix="affine-calls-") as path:
                 else:
                     assert res.stderr==expected_stderr,res
                 files = authored_files.get(name, {}) if included else {}
+                if name in ("exact-startup-real-integer-tail-transfers-result",
+                            "exact-startup-real-integer-tail-propagates-empty"):
+                    files = {} # The first receipt ends the default quota before the child.
                 check_outputs = Path(".wosy/outputs/check")
                 expected_paths = {"src", "src/main.w", "wosy.toml"}
                 if name in namespace_children:
