@@ -1292,6 +1292,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 .is_some_and(|shape| shape.variants.iter().all(|variant|
                     variant.payload.iter().all(|payload| self.assignment_previous_is_plain(payload)))),
             ScalarType::Array { element, .. } => self.assignment_previous_is_plain(element),
+            ScalarType::Named { name, .. } => self.generic_parameters.contains(name),
             _ => aggregate::ordinary_value(ty),
         }
     }
