@@ -5799,6 +5799,61 @@ impl Body<'_> {
     }
 }
 
+fn inline_nominal_declarations(cfg: &ScalarReferenceCfg) -> HashSet<&ReferenceBindingId> {
+    let mut predecessors = vec![(None, false); cfg.points.len()];
+    let mut reassigned = HashSet::new();
+    for point in &cfg.points {
+        for successor in &point.successors {
+            if let Some((owner, multiple)) = predecessors.get_mut(successor.0) {
+                *multiple |= owner.replace(point).is_some();
+            }
+        }
+        match &point.kind {
+            CfgPointKind::Assign { target, .. } if target.projections.is_empty() => {
+                reassigned.insert(&target.binding);
+            }
+            CfgPointKind::AssignThrough { candidates, .. } => {
+                reassigned.extend(candidates.iter().filter(|candidate| candidate.place.projections.is_empty())
+                    .map(|candidate| &candidate.place.binding));
+            }
+            _ => {}
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut result = HashSet::new();
+    for point in &cfg.points {
+        let CfgPointKind::Bind { binding } = &point.kind else { continue; };
+        if !seen.insert(binding) {
+            result.remove(binding);
+            continue;
+        }
+        if !reassigned.contains(binding) && !cfg.allocations.contains(binding)
+            && predecessors.get(point.id.0).is_some_and(|(predecessor, multiple)| !multiple
+                && predecessor.is_some_and(|initializer|
+                    initializer.successors.as_slice() == [point.id]
+                        && matches!(&initializer.kind, CfgPointKind::Evaluate(ScalarExpression::StructLiteral { .. }))))
+        {
+            result.insert(binding);
+        }
+    }
+    result
+}
+
+fn plain_guarded_call_argument(
+    cfg: &ScalarReferenceCfg, declarations: &HashSet<&ReferenceBindingId>,
+    call: CfgPointId, slot: usize, moved: ArgumentProvenance,
+) -> bool {
+    let ArgumentProvenance::WholeMove(moved) = moved else { return false; };
+    let Some(point) = cfg.points.get(call.0) else { return false; };
+    let CfgPointKind::Call { argument_points, .. } = &point.kind else { return false; };
+    let Some(read) = argument_points.get(slot).and_then(|read| cfg.points.get(read.0)) else { return false; };
+    let CfgPointKind::Read { binding } = &read.kind else { return false; };
+    declarations.contains(binding) && read.successors.as_slice() == [moved]
+        && matches!(cfg.points.get(moved.0).map(|point| &point.kind),
+            Some(CfgPointKind::Move { place, owner, ty: ScalarType::Struct(_) })
+                if place.binding == *binding && owner == binding && place.projections.is_empty())
+}
+
 fn nominal_release_dominates_returns(cfg: &ScalarReferenceCfg, release: CfgPointId) -> bool {
     let Some(entry) = cfg.points.first() else { return false; };
     let mut pending = vec![entry.id];
@@ -11359,14 +11414,29 @@ fn closed_aggregates<'a>(
     }
     // An inline record is non-owning only for the selected guarded-nominal
     // convention. Do not widen any legacy aggregate/descriptor input lane.
+    let mut proved_plain_nominal_inputs = BTreeSet::new();
+    let mut inline_declarations = HashMap::new();
     for (&receiver @ (_, slot), users) in &input_users {
-        if users.iter().any(|&(caller, point, ordinal, _, _)|
+        if !users.iter().any(|&(caller, point, ordinal, _, _)|
             guarded_inputs.contains_key(&(caller, point, ordinal, slot)))
-            && users.iter().any(|(_, _, _, moved, origins)|
-                matches!(moved, ArgumentProvenance::WholeMove(_))
-                    && origins.len() == 1 && origins.contains(&Some(InputOrigin::InlineNominal)))
         {
-            modes.get_mut(&receiver).ok_or("guarded nominal call lost its owning formal")?.1 = true;
+            continue;
+        }
+        for &(caller, point, ordinal, moved, origins) in users {
+            let key = (caller, point, ordinal, slot);
+            if guarded_inputs.contains_key(&key) { continue; }
+            if origins.len() == 1 && (matches!(origins.iter().next(), Some(Some(InputOrigin::Plain(_))))
+                || (matches!(moved, ArgumentProvenance::WholeMove(_))
+                    && origins.contains(&Some(InputOrigin::InlineNominal))))
+                || ((origins.is_empty() || (origins.len() == 1 && origins.contains(&None)))
+                    && plain_guarded_call_argument(bodies[&caller].cfg,
+                        inline_declarations.entry(caller).or_insert_with(||
+                            inline_nominal_declarations(bodies[&caller].cfg)),
+                        point, slot, moved))
+            {
+                proved_plain_nominal_inputs.insert(key);
+                modes.get_mut(&receiver).ok_or("guarded nominal call lost its owning formal")?.1 = true;
+            }
         }
     }
     let mut guarded_nominal_owner_formals = BTreeMap::<BodyKey, BTreeSet<usize>>::new();
@@ -11625,14 +11695,20 @@ fn closed_aggregates<'a>(
         let guarded_nominal = users.iter().any(|&(caller, point, ordinal, _, _)|
             guarded_inputs.contains_key(&(caller, point, ordinal, slot)));
         if guarded_nominal {
-            if release.is_none() || multiple || initializer_users.contains_key(&(callee, slot))
-                || users.iter().any(|&(caller, point, ordinal, moved, origins)|
-                    !guarded_inputs.contains_key(&(caller, point, ordinal, slot))
-                    && !(origins.len() == 1 && (matches!(origins.iter().next(), Some(Some(InputOrigin::Plain(_))))
-                        || (matches!(moved, ArgumentProvenance::WholeMove(_))
-                            && origins.contains(&Some(InputOrigin::InlineNominal))))))
+            if release.is_none() {
+                return Err(format!("guarded nominal input has no terminal release proof in {:?}", body.source));
+            }
+            if multiple {
+                return Err(format!("guarded nominal input overlaps another owning formal in {:?}", body.source));
+            }
+            if initializer_users.contains_key(&(callee, slot)) {
+                return Err(format!("guarded nominal input has an unauthenticated initializer use in {:?}", body.source));
+            }
+            if let Some(&(caller, _, ordinal, _, _)) = users.iter().find(|&&(caller, point, ordinal, _, _)|
+                !guarded_inputs.contains_key(&(caller, point, ordinal, slot))
+                    && !proved_plain_nominal_inputs.contains(&(caller, point, ordinal, slot)))
             {
-                return Err(format!("guarded nominal input has no single terminal backing convention in {:?}", body.source));
+                return Err(format!("guarded nominal argument has no exact incoming inline declaration for call {ordinal} in {:?}", bodies[&caller].source));
             }
             guarded_nominal_owner_formals.entry(callee).or_default().insert(slot);
         }
@@ -11667,7 +11743,8 @@ fn closed_aggregates<'a>(
                 }
             }
             let guarded = guarded_inputs.remove(&(caller, consumer, ordinal, slot));
-            if origins.is_empty() && guarded.is_none() && !initializer_owned_formals.contains(&(callee, slot)) {
+            let guarded_plain = proved_plain_nominal_inputs.contains(&(caller, consumer, ordinal, slot));
+            if origins.is_empty() && guarded.is_none() && !guarded_plain && !initializer_owned_formals.contains(&(callee, slot)) {
                 continue;
             }
             let action = if let Some(guarded) = guarded {
@@ -11675,6 +11752,8 @@ fn closed_aggregates<'a>(
                     return Err(format!("guarded owned argument has no exact scalar-result ownership lane in {:?}", bodies[&caller].source));
                 }
                 ClosedInput::GuardedTransfer { argument: guarded.argument.0, owner: guarded.source.declaration_span }
+            } else if guarded_plain {
+                ClosedInput::GuardedPlain
             } else if let Some(&(owned_slot, receipt)) = local_choice_consumers.get(&(caller, consumer, ordinal)) {
                 if slot != owned_slot || mixed {
                     return Err(format!("local conditional owner requires an exact owning formal in {:?}", bodies[&caller].source));

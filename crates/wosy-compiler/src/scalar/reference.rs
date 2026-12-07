@@ -2848,16 +2848,20 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             self.proof_points.guarded_releases.insert(release, owner);
                         } else {
                             let nominal_formal = (|| {
-                                if self.independent_checked_query || !self.generic_parameters.is_empty()
-                                    || !matches!(arguments.as_slice(), [ScalarExpression::CheckedAddress {
-                                        mutability: ScalarReferenceMutability::Shared, place: ScalarPlace::Name { .. }, ..
-                                    }])
-                                { return None; }
-                                let input = self.cfg.points.get(address_point.0)?;
-                                let CfgPointKind::Borrow { place, loan } = &input.kind else { return None; };
-                                if loan.parent.is_some() || !place.projections.is_empty() { return None; }
+                                if self.independent_checked_query || !self.generic_parameters.is_empty() {
+                                    return None;
+                                }
+                                let [ScalarExpression::CheckedAddress {
+                                    mutability: ScalarReferenceMutability::Shared,
+                                    place: ScalarPlace::Name { span, .. }, ..
+                                }] = arguments.as_slice() else { return None; };
+                                let argument = self.expression_ordinal(parent, OccurrenceEdge::CallArgument(0));
+                                let place = self.place_ordinal(OccurrenceParent::Expression(argument),
+                                    OccurrenceEdge::ExpressionPlace);
+                                let PreparedPlaceRoot::Lexical(resolved) =
+                                    self.prepared_place_root(place, *span).ok().flatten()? else { return None; };
                                 let (&slot, binding) = self.aggregate_facts.formals.iter()
-                                    .find(|(_, owner)| **owner == place.binding)?;
+                                    .find(|(_, owner)| *owner == resolved)?;
                                 Some((slot, binding.clone()))
                             })();
                             if let Some(site) = nominal_formal {
@@ -14870,7 +14874,7 @@ fn transfer_reference_facts(
                             .is_some_and(|(_, expected)| expected == binding && matches!(candidates.as_slice(), [candidate]
                                 if candidate.place == *selection && candidate.loan.origin_place == candidate.place
                                     && selection.projections.is_empty()));
-                        if (requires_incoming_owner && !formal_owner)
+                        if (requires_incoming_owner && !formal_owner && !nominal_formal)
                             || (!guarded && !exact_indexed_root && !formal_owner
                                 && !nominal_formal && !cfg.allocations.contains(binding))
                         {
