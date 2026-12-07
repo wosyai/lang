@@ -369,7 +369,7 @@ impl CallableHistories<'_> {
 
 #[cfg(feature = "internal-checker")]
 #[derive(Clone, Copy)]
-pub(super) enum HistoryFrameEffects<'a> { None, ClosedBooleanRoot, ScopedContextualBoolean, Snapshot, LexicalContext, ClosedFloatRoot(&'a ClosedFloatPlan), MixedFloatGuards(&'a MixedGuardPlan) }
+pub(super) enum HistoryFrameEffects<'a> { None, ClosedBooleanRoot, ScopedContextualScalar, Snapshot, LexicalContext, ClosedFloatRoot(&'a ClosedFloatPlan), MixedFloatGuards(&'a MixedGuardPlan) }
 
 #[cfg(feature = "internal-checker")]
 #[derive(Default)]
@@ -450,10 +450,10 @@ impl<'a, const ORDINARY_LOCALS: bool> ScopedAuthoredReturn<'a> for TrackCallable
         plan.readonly_calls.get(index)
     }
     fn allows_context_history(self) -> bool {
-        matches!(self.1, HistoryFrameEffects::LexicalContext | HistoryFrameEffects::ScopedContextualBoolean)
+        matches!(self.1, HistoryFrameEffects::LexicalContext | HistoryFrameEffects::ScopedContextualScalar)
     }
     fn allows_extended_scalar_locals(self) -> bool {
-        matches!(self.1, HistoryFrameEffects::ScopedContextualBoolean)
+        matches!(self.1, HistoryFrameEffects::ScopedContextualScalar)
     }
     fn at(self, _: &FunctionCallSites, _: BlockOrdinal, _: FinalOutputSlot, _: &ScalarType,
         _: &IntegerRoots<'_>, _: &IntegerInputs) -> Option<&'a BigInt> { None }
@@ -4579,7 +4579,7 @@ pub(super) fn search_callable_history_frame(
         if allow_calls || capture_unit || ordinary_tail_type(calls, true) != Some(&ScalarType::Bool) { return None; }
         collect_integer_requirement_failures_in_scope(calls, entry, None, false, false,
             &mut sink, TrackCallableHistory::<true>(&histories, frame_effects))
-    } else if matches!(frame_effects, HistoryFrameEffects::ScopedContextualBoolean) {
+    } else if matches!(frame_effects, HistoryFrameEffects::ScopedContextualScalar) {
         if allow_calls || capture_unit || !calls.checker_returns_unit() { return None; }
         collect_integer_requirement_failures_in_scope(calls, entry, None, false, false,
             &mut sink, TrackCallableHistory::<true>(&histories, frame_effects))

@@ -8645,7 +8645,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             let matches_plain_snapshot = snapshot_candidate
                 && closed_snapshot_history(body, linked_fixed_snapshot);
             let scoped_context = search.proof_free_scalar_initializers && caller == &owner.source
-                && Observer::EXACT_CONTEXTUAL_BOOLEAN_UNIT && closed_scoped_contextual_boolean_frame(body);
+                && Observer::EXACT_CONTEXTUAL_BOOLEAN_UNIT
+                && (closed_scoped_contextual_boolean_frame(body) || closed_scoped_contextual_integer_counter(body));
             let plain_unit_tree = search.proof_free_scalar_initializers && *expected == ScalarType::Unit
                 && (!body.call_occurrences.is_empty() || !body.structure.checker_ordinary_directive_calls.is_empty()
                     || closed_startup_lexical_literal_writes(body)
@@ -16157,6 +16158,7 @@ fn plan_closed_authored_roots(
                     || closed_actual_unit_with_scalar_history_frame(body)
                     || closed_startup_bool_chain_frame(body, &source.source)
                     || closed_scoped_contextual_boolean_frame(body)
+                    || closed_scoped_contextual_integer_counter(body)
                     || (!owner.may_enter_independently((module, item))
                         && (closed_startup_scalar_history(body)
                             || closed_startup_integer_chain_frame(body, &source.source)))
@@ -17110,6 +17112,32 @@ fn closed_scoped_contextual_boolean_frame(body: &FunctionCallSites) -> bool {
                 && !directive.output.has_module_values
                 && directive.output.state_files.iter().all(|file| matches!((&file.selection, &file.ty),
                     (CheckerStateSelection::Binding(_), CheckerStateType::Scalar(ScalarType::Bool)))))
+}
+
+/// Enrollment does not claim that an update is defined. The ordinary
+/// typed walker must prove the actual or symbolic preimage and its bounds.
+#[cfg(feature = "internal-checker")]
+fn closed_scoped_contextual_integer_counter(body: &FunctionCallSites) -> bool {
+    use super::reference::CheckerContextualCounterOperand;
+    let structure = &body.structure;
+    body.checker_returns_unit() && body.contextual_formal().is_none()
+        && body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty))
+        && body.call_occurrences.is_empty() && structure.checker_direct_targets.is_empty()
+        && body.callable_escapes.is_empty() && body.arms.is_empty() && body.allocation_length_calls.is_empty()
+        && structure.module_storage_uses.is_empty() && structure.checker_selected_snapshots.is_empty()
+        && structure.checker_ordinary_directive_calls.is_empty()
+        && !structure.checker_has_bool_contextual_declaration
+        && !structure.checker_contextual_declarations.is_empty()
+        && !body.assignments.is_empty()
+        && structure.blocks.iter().all(|block| !block.unsafe_context)
+        && body.assignments.keys().all(|&(block, item)| {
+            super::checker_flow::checked_scalar_assignment(body, super::control::BlockPosition { block, item })
+                .is_some_and(|(_, ty, rhs, destination)| is_integer_type(ty)
+                    && structure.checker_contextual_occurrences.contains(&destination)
+                    && structure.checker_contextual_counter_updates.get(&(block, item)).is_some_and(|update|
+                        update.rhs == rhs && matches!(update.amount, CheckerContextualCounterOperand::Literal(_))))
+        })
+        && witness_history_directives(body, true)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -18153,12 +18181,14 @@ fn collect_unreached_authored_paths(
                 }
             }
         }
-        let result = if proof_free_ranks && closed_scoped_contextual_boolean_frame(body) {
+        let result = if proof_free_ranks
+            && (closed_scoped_contextual_boolean_frame(body) || closed_scoped_contextual_integer_counter(body))
+        {
             // An independent callable starts with unrestricted entries. Keep
             // lexical scope and overwritten values in its symbolic rows, and
             // use the same history sink for the user's selected quota.
             super::checker_flow::search_callable_history_frame(body, IntegerRequirementEntry::Arbitrary,
-                &work, None, false, super::checker_flow::HistoryFrameEffects::ScopedContextualBoolean, None,
+                &work, None, false, super::checker_flow::HistoryFrameEffects::ScopedContextualScalar, None,
                 |failure, steps| record((ordinal,item), failure, &[], steps))
                 .map(|(completion, _)| completion)
         } else if proof_free_ranks && closed_independent_boolean_root(body) {
