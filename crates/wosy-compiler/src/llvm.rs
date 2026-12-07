@@ -1825,19 +1825,6 @@ impl<'a> InlineResultShapes<'a> {
         }
     }
 
-    // Only inspect inline fields. Never follow a raw pointee type.
-    fn has_inline_raw_field(&self, decl: &ScalarStruct) -> bool {
-        fn nested(ty: &ScalarType, shape: &InlineResultShapes<'_>) -> bool {
-            match ty {
-                ScalarType::RawPointer(_) => true,
-                ScalarType::Array { element, length, .. } => *length != 0 && nested(element, shape),
-                ScalarType::Struct(id) => shape.definitions.get(id).is_some_and(|d| shape.has_inline_raw_field(d)),
-                _ => false,
-            }
-        }
-        decl.fields.iter().any(|field| nested(&field.ty, self))
-    }
-
     fn contains_runtime_array(&self, ty: &ScalarType) -> bool {
         match ty {
             ScalarType::RuntimeArray { .. } => true,
@@ -1869,11 +1856,10 @@ impl<'a> InlineResultShapes<'a> {
             return Ok(Some(storage_type(context, &output.ty, layouts, target_layout)?));
         }
         if decl.copy_policy != crate::scalar::CopyPolicy::Copy {
-            // A plain descriptor's pointer may remain valid after return; its
-            // record storage does not. Transfer the record bytes without
-            // following any pointer or granting source-level Copy.
-            let fixed = self.fixed_inline(&output.ty, &mut HashMap::new(), true);
-            return if fixed && self.has_inline_raw_field(decl) {
+            // Moving a plain fixed record out of the callee transfers its
+            // bytes, not the callee's storage address. This is independent of
+            // whether source assignments may copy that record.
+            return if self.fixed_inline(&output.ty, &mut HashMap::new(), true) {
                 Ok(Some(storage_type(context, &output.ty, layouts, target_layout)?))
             } else {
                 Ok(None)

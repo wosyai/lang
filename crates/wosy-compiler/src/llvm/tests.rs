@@ -11219,6 +11219,38 @@ u64(bool) inspect = fn(short) { count(make(short)) };
 }
 
 #[test]
+fn plain_move_record_result_outlives_producer_storage() {
+    let text = "%%start
+struct TextView { u8 first; u64 length; }
+TextView(bool) make = fn(short) {
+    if (short) {
+        TextView item = { .first = 102; .length = 5; };
+        item
+    } else {
+        TextView item = { .first = 102; .length = 12; };
+        item
+    }
+};
+u64(TextView) count = fn(text) { text.length };
+u64(bool) inspect = fn(short) { count(make(short)) };
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        for emitted in [
+            emit_scalar_build_single_module_llvm(&checked),
+            emit_scalar_build_project_llvm(&checked),
+        ] {
+            let llvm = emitted.expect("move the record out by value").to_text();
+            assert!(llvm.contains("inline_return_value"), "{llvm}");
+            assert!(llvm.contains("inline_result_storage"), "{llvm}");
+            assert!(!llvm.contains("ret ptr %if"), "{llvm}");
+        }
+    }
+}
+
+#[test]
 fn inferred_function_assignment_receivers_resolve_exact_nested_fields() {
     let text = "%%start
 struct Cell { u8 value; }
