@@ -10556,3 +10556,31 @@ u8() inspect = fn {
     assert!(diagnostics.iter().any(|entry| entry.message == "read or move of unavailable place"),
         "a move-only previous value cannot be recovered after the RHS takes it: {diagnostics:?}");
 }
+
+#[test]
+fn previous_record_results_cross_a_function_frame_as_value_bytes() {
+    let text = "%%start
+struct Cell { u8 value; }
+(Cell, Cell)() previous_pair = fn {
+    Cell left = { .value = 3; };
+    Cell right = { .value = 8; };
+    Cell next_left = { .value = 4; };
+    Cell next_right = { .value = 7; };
+    (left, right = next_left, next_right)
+};
+u8() inspect = fn {
+    Cell first, Cell second = previous_pair();
+    first.value + 2 * second.value
+};
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{layout:?}: {:?}", build.diagnostics());
+        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = emitted.expect("previous records are not stack addresses in authored multiple return values").to_text();
+            assert!(llvm.contains("ret { [1 x i8], [1 x i8] }"));
+            assert!(llvm.contains("aggregate_output_storage"));
+        }
+    }
+}

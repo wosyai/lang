@@ -325,7 +325,7 @@ pub(super) fn authored_aggregate_type<'ctx>(
     layouts: &crate::scalar::layout::ScalarLayoutIndex<'_>,
 ) -> Result<StructType<'ctx>, String> {
     let fields = outputs.outputs.iter().map(|output| {
-        if matches!(output.ty, ScalarType::Enum(_)) && uses_address_value(&output.ty, layouts) {
+        if uses_address_value(&output.ty, layouts) {
             storage_type(context, &output.ty, layouts, target_layout)
         } else {
             output_basic_type(context, &output.ty, target_layout)
@@ -1088,10 +1088,10 @@ pub(super) fn build_aggregate<'ctx, 'module>(
     for (index, (output, value)) in outputs.outputs.iter().zip(values).enumerate() {
         let value = if output.ty == ScalarType::Unit {
             context.i8_type().const_zero().into()
-        } else if matches!(output.ty, ScalarType::Enum(_)) && uses_address_value(&output.ty, state.layouts) {
+        } else if uses_address_value(&output.ty, state.layouts) {
             let slot = take_basic(value)?.into_pointer_value();
             let layout = storage_type(context, &output.ty, state.layouts, state.target_layout)?;
-            let bytes = state.builder.build_load(layout, slot, "inline_enum_output").map_err(builder_error)?;
+            let bytes = state.builder.build_load(layout, slot, "inline_aggregate_output").map_err(builder_error)?;
             runtime_array::clear_inline_owners(context, state, slot, &output.ty)?;
             bytes
         } else {
@@ -1129,22 +1129,14 @@ pub(super) fn extract_output<'ctx, 'module>(
     if *ty == ScalarType::Unit {
         return Ok(EmitValue::Unit);
     }
-    if let ScalarType::Enum(id) = ty {
-        if uses_address_value(ty, state.layouts) {
-            let alignment = state.layouts.enumeration(id).ok_or("missing enum output layout")?.layout.alignment;
-            let extracted = state.builder.build_extract_value(value, position as u32, "output")
-                .map_err(builder_error)?;
-            let slot = entry_alloca(state, extracted.get_type(), "enum_output_storage")?;
-            align_storage_alloca(slot, Some(alignment))?;
-            state.builder.build_store(slot, extracted).map_err(builder_error)?;
-            return Ok(EmitValue::Basic(slot.into()));
-        }
+    let extracted = state.builder.build_extract_value(value, position as u32, "output")
+        .map_err(builder_error)?;
+    if uses_address_value(ty, state.layouts) && extracted.is_array_value() {
+        let (_, alignment) = allocation_layout(ty, state.layouts, state.target_layout)?;
+        let slot = entry_alloca(state, extracted.get_type(), "aggregate_output_storage")?;
+        align_storage_alloca(slot, Some(alignment))?;
+        state.builder.build_store(slot, extracted).map_err(builder_error)?;
+        return Ok(EmitValue::Basic(slot.into()));
     }
-    Ok(EmitValue::Basic(
-        state
-            .builder
-            .build_extract_value(value, position as u32, "output")
-            .map_err(builder_error)?
-            .into(),
-    ))
+    Ok(EmitValue::Basic(extracted.into()))
 }
