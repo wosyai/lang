@@ -1,4 +1,4 @@
-"""Check an unchanged symbolic tuple passed to a pure arithmetic function."""
+"""One unchanged symbolic tuple can follow each exact original forwarding edge."""
 
 from pathlib import Path
 import subprocess
@@ -63,29 +63,36 @@ for layout in ("native", "wasm-wasip1"):
                 if boundary == "dependency":
                     (root / "dep/src/main.w").write_text(f"%%start\n{provider}%%end\n", encoding="utf-8")
                 prefix, call = context[boundary]
-                for cap in (maximum, maximum - 1):
-                    app.write_text(
-                        f"%%start\n{prefix}i32(i32,i32) wrap = fn(a,b) {{ i32 result = {call}(a,b); result }};\n"
-                        f"proof consumer_range for wrap(a,b) -> (out)\n"
-                        f"    where ({domain}) ensures (out <= {cap}) {{}}\n%%end\n",
-                        encoding="utf-8",
-                    )
-                    for scope in ((), ("--declared-package",), ("--main-flow-only",)):
-                        pair = []
-                        for quota in ((), ("--all-errors",)):
-                            proc = subprocess.run(
-                                [cli, "check", *scope, *quota], cwd=root,
-                                capture_output=True, text=True, timeout=15,
-                            )
-                            assert not list(root.rglob(".wosy/artifacts")), "Check must not build"
-                            pair.append((proc.returncode, proc.stdout, proc.stderr))
-                            count += 1
-                        assert pair[0] == pair[1], (layout, boundary, cap, scope, pair)
-                        code, out, diagnostics = pair[0]
-                        if cap == maximum or scope == ("--main-flow-only",):
-                            assert (code, out, diagnostics) == (0, "", ""), pair
-                        else:
-                            assert code == 1 and not out and "proof consumer_range" in diagnostics, pair
-                            assert f"symbolic call can return {maximum}" in diagnostics, pair
-                            assert "a = 100" in diagnostics and "b = 100" in diagnostics, pair
+                for relay in (False, True):
+                    forwarded_prefix, forwarded_call = prefix, call
+                    if relay:
+                        forwarded_prefix += (
+                            f"i32(i32,i32) middle = fn(m,n) {{ i32 forwarded = {call}(m,n); forwarded }};\n"
+                        )
+                        forwarded_call = "middle"
+                    for cap in (maximum, maximum - 1):
+                        app.write_text(
+                            f"%%start\n{forwarded_prefix}i32(i32,i32) wrap = fn(a,b) {{ i32 result = {forwarded_call}(a,b); result }};\n"
+                            f"proof consumer_range for wrap(a,b) -> (out)\n"
+                            f"    where ({domain}) ensures (out <= {cap}) {{}}\n%%end\n",
+                            encoding="utf-8",
+                        )
+                        for scope in ((), ("--declared-package",), ("--main-flow-only",)):
+                            pair = []
+                            for quota in ((), ("--all-errors",)):
+                                proc = subprocess.run(
+                                    [cli, "check", *scope, *quota], cwd=root,
+                                    capture_output=True, text=True, timeout=15,
+                                )
+                                assert not list(root.rglob(".wosy/artifacts")), "Check must not build"
+                                pair.append((proc.returncode, proc.stdout, proc.stderr))
+                                count += 1
+                            assert pair[0] == pair[1], (layout, boundary, relay, cap, scope, pair)
+                            code, out, diagnostics = pair[0]
+                            if cap == maximum or scope == ("--main-flow-only",):
+                                assert (code, out, diagnostics) == (0, "", ""), pair
+                            else:
+                                assert code == 1 and not out and "proof consumer_range" in diagnostics, pair
+                                assert f"symbolic call can return {maximum}" in diagnostics, pair
+                                assert "a = 100" in diagnostics and "b = 100" in diagnostics, pair
 print(f"PASS {count} ordinary symbolic arithmetic forwarding checks")
