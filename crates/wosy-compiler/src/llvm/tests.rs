@@ -10372,3 +10372,26 @@ fn enum_and_variant_names_obey_case_folding_in_their_own_namespaces() {
         assert!(error.diagnostics.iter().any(|entry| entry.code == "B0008"), "{:?}", error.diagnostics);
     }
 }
+
+#[test]
+fn captures_two_ordinary_assignment_destinations_before_any_write() {
+    let text = "%%start
+u64() inspect = fn {
+    u64 left = 3;
+    u64 right = 8;
+    u64 old_left, u64 old_right = (left, right = right, left);
+    1000 * old_left + 100 * old_right + 10 * left + right
+};
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{layout:?}: {:?}", build.diagnostics());
+        for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let llvm = emitted.expect("capture all old destinations into one ordered result").to_text();
+            assert!(llvm.contains("load i64, ptr %left"));
+            assert!(llvm.contains("load i64, ptr %right"));
+            assert!(llvm.contains("insertvalue { i64, i64 }"));
+        }
+    }
+}
