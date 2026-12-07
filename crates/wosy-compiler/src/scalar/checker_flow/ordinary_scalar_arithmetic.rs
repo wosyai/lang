@@ -3,6 +3,8 @@
 //! The envelope can prove a universal result. It cannot refute one unless an
 //! exact admitted tuple produces an actual disagreeing value.
 use super::*;
+mod difference_bounds;
+use difference_bounds::{Arc as OrderArc, DifferenceBounds};
 
 pub(in crate::scalar) fn has_checked_recipe(body: &FunctionCallSites, expected: &ScalarType) -> bool {
     ordered_recipe(body, expected).is_some()
@@ -25,9 +27,10 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
     expected: &'a ScalarType,
     domains: &[IntegerSet],
     classes: &[usize],
+    orders: &[(usize, IntegerRelation, usize)],
     relation: IntegerRelation,
     bound: &BigInt,
-) -> Option<Option<SymbolicLiteralFailure<'a>>> {
+) -> Option<(bool, Option<SymbolicLiteralFailure<'a>>)> {
     let recipe = ordered_recipe(calls, expected)?;
     let parameters = &calls.boundary.parameters;
     let bindings = calls.boundary.checker_parameter_bindings.as_deref()?;
@@ -54,17 +57,33 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
     }
     let cost = recipe.terms.iter().try_fold(0usize, |cost, term| cost.checked_add(term.steps.len()))?;
     charge_call_work(&mut work, cost)?;
-    let range = |recipe: &Recipe<'_>, hulls: &[(BigInt, BigInt)]| {
+    let range = |recipe: &Recipe<'_>, hulls: &[(BigInt, BigInt)], closed: Option<&DifferenceBounds>| {
+        if let Some(closed) = closed {
+            if let Some(bounds) = recipe.direct_difference(closed, &dimension_at) {
+                return Some(bounds);
+            }
+        }
         let original = dimension_at.iter().map(|dimension| hulls[*dimension].clone()).collect::<Vec<_>>();
         recipe.range(&original, classes)
     };
-    if range(&recipe, &hulls).is_some_and(|(low, high)| relation.accepts_closed(&low, &high, bound)) {
-        return Some(None);
+    if orders.is_empty() && range(&recipe, &hulls, None)
+        .is_some_and(|(low, high)| relation.accepts_closed(&low, &high, bound))
+    {
+        return Some((true, None));
     }
-    // Each axis is a normalized union of disjoint typed intervals. Their
-    // Cartesian product covers exactly the guard, without filling holes.
     let regions = segments.iter().try_fold(1usize, |n, part| n.checked_mul(part.len()))?;
+    let order_sets = expand_orders(orders, &dimension_at, &mut work)?;
     let point_work = cost.checked_add(domains.len())?;
+    let mut applicable = false;
+    let witness = |coordinates: &[&BigInt]| {
+        let point: Vec<_> = dimension_at.iter().map(|&axis| coordinates[axis]).collect();
+        let row = exact_integer_entry_row(&point);
+        recipe.exact(&row).map(|value| (value, row))
+    };
+    let rejected = |returned, row| SymbolicLiteralFailure {
+        output: recipe.output, returned, witness_outside_domain: false,
+        state: IntegerInputs(vec![row]), axes: axes.clone(),
+    };
     for mut region in 0..regions {
         charge_call_work(&mut work, point_work)?;
         for (hull, part) in hulls.iter_mut().zip(&segments) {
@@ -72,67 +91,115 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
             region /= part.len();
             *hull = (low.clone(), high.clone());
         }
-        if range(&recipe, &hulls).is_some_and(|(low, high)| relation.accepts_closed(&low, &high, bound)) {
-            continue;
-        }
-        let witness = |coordinates: &[&BigInt]| {
-            let point: Vec<_> = dimension_at.iter().map(|&axis| coordinates[axis]).collect();
-            let row = exact_integer_entry_row(&point);
-            recipe.exact(&row).map(|value| (value, row))
-        };
-        let rejected = |returned, row| SymbolicLiteralFailure {
-            output: recipe.output, returned, witness_outside_domain: false,
-            state: IntegerInputs(vec![row]), axes: axes.clone(),
-        };
-        // Extremes are inexpensive opportunities for a concrete witness,
-        // not a verdict about what happens in the interior.
-        let width = hulls.len();
-        for choice in 0..2usize.checked_mul(width.checked_add(1)?)? {
-            charge_call_work(&mut work, point_work)?;
-            let changed = choice % (width + 1);
-            let high_side = choice > width;
-            let coordinates: Vec<_> = hulls.iter().enumerate().map(|(axis, (low, high))|
-                if (changed == axis + 1) != high_side { high } else { low }).collect();
-            if let Some((value, row)) = witness(&coordinates).filter(|(value, _)| !relation.accepts(value.cmp(bound))) {
-                return Some(Some(rejected(value, row)));
-            }
-        }
-        // This is a partition of the admitted typed states, not a list of
-        // extra guesses about the range. Close a whole subregion when its
-        // envelope allows it; otherwise subdivide until an exact tuple.
-        let mut pending = vec![hulls.clone()];
-        while let Some(mut current) = pending.pop() {
-            charge_call_work(&mut work, point_work)?;
-            if range(&recipe, &current).is_some_and(|(low, high)| relation.accepts_closed(&low, &high, bound)) {
-                continue;
-            }
-            let middle: Vec<_> = current.iter().map(|(lo, hi)| lo + ((hi - lo) >> 1u8)).collect();
-            let coordinates = middle.iter().collect::<Vec<_>>();
-            let evaluated = if let Some((value, row)) = witness(&coordinates) {
-                if !relation.accepts(value.cmp(bound)) {
-                    return Some(Some(rejected(value, row)));
+        for arcs in &order_sets {
+            let mut pending = vec![(hulls.clone(), true)];
+            while let Some((current, initial)) = pending.pop() {
+                charge_call_work(&mut work, point_work)?;
+                let closed = if arcs.is_empty() {
+                    None
+                } else {
+                    let Some(closed) = DifferenceBounds::close(&current, arcs, &mut work)? else { continue; };
+                    Some(closed)
+                };
+                applicable = true;
+                let hulls = closed.as_ref().map_or(current, DifferenceBounds::hull);
+                if range(&recipe, &hulls, closed.as_ref())
+                    .is_some_and(|(low, high)| relation.accepts_closed(&low, &high, bound))
+                {
+                    continue;
                 }
-                true
-            } else { false };
-            let splitter = current.iter().enumerate()
-                .filter(|(_, (lo, hi))| lo < hi)
-                .map(|(axis, (lo, hi))| (axis, hi - lo))
-                .max_by(|left, right| left.1.cmp(&right.1)).map(|(axis, _)| axis);
-            if let Some(axis) = splitter {
-                let mut upper = current.clone();
-                upper[axis].0 = &middle[axis] + 1u8;
-                current[axis].1 = middle[axis].clone();
-                pending.push(upper);
-                pending.push(current);
-            } else if !evaluated {
-                // Failure to evaluate an original typed point is not proof
-                // that the point was unreachable or that the clause held.
-                return None;
+                if initial {
+                    if let Some(closed) = &closed {
+                        for pivot in 0..=hulls.len() {
+                            charge_call_work(&mut work, point_work)?;
+                            let actual = closed.sample(pivot)?;
+                            let coordinates = actual.iter().collect::<Vec<_>>();
+                            if let Some((value, row)) = witness(&coordinates).filter(|(value, _)| !relation.accepts(value.cmp(bound))) {
+                                return Some((true, Some(rejected(value, row))));
+                            }
+                        }
+                    } else {
+                        // These concrete extremes are useful first candidates
+                        // but never replace proof of the interior.
+                        let width = hulls.len();
+                        for choice in 0..2usize.checked_mul(width.checked_add(1)?)? {
+                            charge_call_work(&mut work, point_work)?;
+                            let changed = choice % (width + 1);
+                            let high_side = choice > width;
+                            let coordinates: Vec<_> = hulls.iter().enumerate().map(|(axis, (low, high))|
+                                if (changed == axis + 1) != high_side { high } else { low }).collect();
+                            if let Some((value, row)) = witness(&coordinates).filter(|(value, _)| !relation.accepts(value.cmp(bound))) {
+                                return Some((true, Some(rejected(value, row))));
+                            }
+                        }
+                    }
+                }
+                let middle: Vec<_> = hulls.iter().map(|(lo, hi)| lo + ((hi - lo) >> 1u8)).collect();
+                let coordinates = middle.iter().collect::<Vec<_>>();
+                let evaluated = arcs.iter().all(|arc|
+                    coordinates[arc.left] - coordinates[arc.right] <= BigInt::from(arc.limit))
+                    && if let Some((value, row)) = witness(&coordinates) {
+                        if !relation.accepts(value.cmp(bound)) {
+                            return Some((true, Some(rejected(value, row))));
+                        }
+                        true
+                    } else { false };
+                let splitter = hulls.iter().enumerate().filter(|(_, (lo, hi))| lo < hi)
+                    .map(|(axis, (lo, hi))| (axis, hi - lo))
+                    .max_by(|left, right| left.1.cmp(&right.1)).map(|(axis, _)| axis);
+                if let Some(axis) = splitter {
+                    let mut lower = hulls;
+                    let mut upper = lower.clone();
+                    upper[axis].0 = &middle[axis] + 1u8;
+                    lower[axis].1 = middle[axis].clone();
+                    pending.push((upper, false));
+                    pending.push((lower, false));
+                } else if !evaluated {
+                    // An unavailable original typed evaluation is not
+                    // evidence that an admitted point cannot return.
+                    return None;
+                }
             }
         }
     }
-    Some(None)
+    Some((applicable, None))
+
 }
+
+fn expand_orders(
+    orders: &[(usize, IntegerRelation, usize)], dimensions: &[usize], work: &mut usize,
+) -> Option<Vec<Vec<OrderArc>>> {
+    let mut result = vec![Vec::new()];
+    let less = IntegerRelation::from_operator(&BinaryOperator::Less)?;
+    let less_equal = IntegerRelation::from_operator(&BinaryOperator::LessEqual)?;
+    let greater = IntegerRelation::from_operator(&BinaryOperator::Greater)?;
+    let greater_equal = IntegerRelation::from_operator(&BinaryOperator::GreaterEqual)?;
+    let distinct = IntegerRelation::from_operator(&BinaryOperator::NotEqual)?;
+    for &(left, relation, right) in orders {
+        let left = *dimensions.get(left)?;
+        let right = *dimensions.get(right)?;
+        let forward = OrderArc { left, right, limit: -1 };
+        let reverse = OrderArc { left: right, right: left, limit: -1 };
+        charge_call_work(work, result.len())?;
+        if relation == distinct {
+            result = result.into_iter().flat_map(|mut forward_state| {
+                let mut reverse_state = forward_state.clone();
+                forward_state.push(forward);
+                reverse_state.push(reverse);
+                [forward_state, reverse_state]
+            }).collect();
+        } else {
+            let arc = if relation == less { forward }
+                else if relation == less_equal { OrderArc { limit: 0, ..forward } }
+                else if relation == greater { reverse }
+                else if relation == greater_equal { OrderArc { limit: 0, ..reverse } }
+                else { return None; };
+            for state in &mut result { state.push(arc); }
+        }
+    }
+    Some(result)
+}
+
 
 struct Recipe<'a> {
     terms: Vec<ExactIntegerTree<'a>>,
@@ -140,6 +207,18 @@ struct Recipe<'a> {
 }
 
 impl Recipe<'_> {
+    fn direct_difference(
+        &self, order: &DifferenceBounds, dimensions: &[usize],
+    ) -> Option<(BigInt, BigInt)> {
+        let [term] = self.terms.as_slice() else { return None; };
+        let [ExactIntegerTreeStep::Axis(first), ExactIntegerTreeStep::Axis(second),
+            ExactIntegerTreeStep::Operation(BinaryOperator::Subtract, layout)] = term.steps.as_slice()
+            else { return None; };
+        let (lower, upper) = order.difference(*dimensions.get(*first)?, *dimensions.get(*second)?)?;
+        let (_, min, max, _) = term.layouts.get(*layout)?;
+        (&lower >= min && &upper <= max).then_some((lower, upper))
+    }
+
     fn range(&self, inputs: &[(BigInt, BigInt)], classes: &[usize]) -> Option<(BigInt, BigInt)> {
         let mut identities = HashMap::new();
         let mut environment = inputs.iter().zip(classes).map(|((low, high), &axis)| {
