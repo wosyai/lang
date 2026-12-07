@@ -19,6 +19,7 @@ pub(crate) struct InitializerCallNodes<'a> {
     targets: HashMap<*const ScalarExpression, (usize, &'a ModuleInitializationCallTarget)>,
     members: HashMap<*const ScalarExpression, BoundInitializerMember<'a>>,
     float_types: HashMap<*const ScalarExpression, &'a ScalarType>,
+    match_outputs: HashMap<*const ScalarExpression, &'a [ScalarType]>,
     integer_conversion_sources: HashMap<*const ScalarExpression, &'a ScalarType>,
     ordered_comparison_operands: HashMap<*const ScalarExpression, &'a ScalarType>,
     items: PhantomData<&'a [ScalarItem]>,
@@ -31,6 +32,10 @@ pub(crate) struct BoundInitializerMember<'a> {
 }
 
 impl<'a> InitializerCallNodes<'a> {
+    pub(crate) fn checked_match_outputs(&self, expression: &ScalarExpression) -> Option<&'a [ScalarType]> {
+        self.match_outputs.get(&std::ptr::from_ref(expression)).copied()
+    }
+
     pub(super) fn bind(
         region: &'a ModuleInitializationRegion,
         items: &'a [ScalarItem],
@@ -46,6 +51,7 @@ impl<'a> InitializerCallNodes<'a> {
             targets: HashMap::with_capacity(topology.calls.len()),
             members: HashMap::with_capacity(topology.identities.members.len()),
             float_types: HashMap::new(),
+            match_outputs: HashMap::new(),
             integer_conversion_sources: HashMap::new(),
             ordered_comparison_operands: HashMap::new(),
             items: PhantomData,
@@ -102,6 +108,11 @@ impl<'a> InitializerCallNodes<'a> {
         };
         let mut bind_type = |ordinal, expression: &'a ScalarExpression| {
             use super::super::BinaryOperator;
+            if matches!(expression, ScalarExpression::Match { .. }) {
+                if let Some(row) = topology.structure.conditional_output_projections.get(&ordinal) {
+                    nodes.match_outputs.insert(std::ptr::from_ref(expression), &row.types);
+                }
+            }
             if let ScalarExpression::Binary { operator, left, .. } = expression {
                 if matches!(operator, BinaryOperator::Less | BinaryOperator::LessEqual
                     | BinaryOperator::Greater | BinaryOperator::GreaterEqual)
@@ -591,12 +602,6 @@ impl<'a> InitializerFacts<'a> {
             parameters: &signature.parameters,
             outputs: &signature.outputs.outputs,
         })
-    }
-
-    pub(crate) fn checked_match_outputs(&self, expression: &ScalarExpression) -> Option<&'a [ScalarType]> {
-        let ordinal = self.expression(expression).ok()?;
-        self.topology.structure.conditional_output_projections.get(&ordinal)
-            .map(|row| row.types.as_slice())
     }
 
     pub(crate) fn checked_expression_type(
