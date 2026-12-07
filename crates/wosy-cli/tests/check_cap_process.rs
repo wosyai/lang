@@ -7525,6 +7525,19 @@ fn independent_derived_import_arguments_keep_the_sources_of_both_derived_values(
             assert_eq!(result.status.code(),Some(1),"{result:?}");
             let diagnostic=String::from_utf8_lossy(&result.stderr);
             assert!(diagnostic.contains("select_claim") && diagnostic.contains("proof obligation failed"),"{diagnostic}");
+            for (relation, offset, succeeds) in [
+                (">", "1", true), ("<", "1", false), ("!=", "1", true), ("!=", "2", false),
+            ] {
+                fs::write(project.0.join("dep/src/main.w"),
+                    provider.replace("out == core.old(c)", &format!("out {relation} core.old(b) + {offset}"))).unwrap();
+                let result=project.run(flags);
+                if succeeds { assert_terminal(&result,0,b"",b""); }
+                else {
+                    let diagnostic=String::from_utf8_lossy(&result.stderr);
+                    assert_eq!(result.status.code(),Some(1),"{result:?}");
+                    assert!(diagnostic.contains("select_claim") && diagnostic.contains("proof obligation failed"),"{diagnostic}");
+                }
+            }
             fs::write(project.0.join("dep/src/main.w"),provider).unwrap();
 
         }

@@ -11644,7 +11644,7 @@ impl<'a> SelectedSymbolicProof<'a, '_> {
                         && case.relation == IntegerRelation::from_operator(&BinaryOperator::Equal) =>
                     PartitionedProofGoal::EntryEquality(slot),
                 MainFlowProofBound::EntryAffine { slot, transform } if !mixed =>
-                    PartitionedProofGoal::EntryAffineEquality { slot, transform },
+                    PartitionedProofGoal::EntryAffineComparison { slot, transform, relation: case.relation()? },
                 _ => return Err(ProjectCheck::Unsupported),
             };
             if case.proof_source != source || !case.guard.domains.is_empty()
@@ -11749,9 +11749,10 @@ impl<'a> SelectedSymbolicProof<'a, '_> {
                     if Some(relation) == IntegerRelation::from_operator(&BinaryOperator::Equal) =>
                     VerifiedSymbolicResult::Constant { bound, shared: std::cell::OnceCell::new() },
                 PartitionedProofGoal::EntryEquality(slot) => VerifiedSymbolicResult::EntryAlias(slot),
-                PartitionedProofGoal::EntryAffineEquality { slot, transform } =>
+                PartitionedProofGoal::EntryAffineComparison { slot, transform, relation }
+                    if Some(relation) == IntegerRelation::from_operator(&BinaryOperator::Equal) =>
                     VerifiedSymbolicResult::EntryAffine { slot, transform: Rc::clone(transform) },
-                PartitionedProofGoal::Literal(..) => {
+                PartitionedProofGoal::Literal(..) | PartitionedProofGoal::EntryAffineComparison {..} => {
                     if !reached.iter().all(|&(module, item)|
                         runtime.calls.function_body(module, item, None).is_some_and(summary_elision_safe))
                     {
@@ -11811,7 +11812,7 @@ impl<'a> SelectedSymbolicProof<'a, '_> {
         let (goal, summary) = match case.bound {
             MainFlowProofBound::Entry(0) => (PartitionedProofGoal::EntryEquality(0), VerifiedSymbolicResult::EntryAlias(0)),
             MainFlowProofBound::EntryAffine { slot: 0, transform } =>
-                (PartitionedProofGoal::EntryAffineEquality { slot: 0, transform },
+                (PartitionedProofGoal::EntryAffineComparison { slot: 0, transform, relation: case.relation()? },
                  VerifiedSymbolicResult::EntryAffine { slot: 0, transform: Rc::clone(transform) }),
             _ => return Err(ProjectCheck::Unsupported),
         };
@@ -11843,6 +11844,12 @@ impl<'a> SelectedSymbolicProof<'a, '_> {
         let checked = verify_partitioned_call_return(body, &returned, &domain, false, goal, Some(work))
             .ok_or(ProjectCheck::Unsupported)?;
         if !checked.applicable { return Err(ProjectCheck::Unsupported); }
+        let summary = if case.relation == IntegerRelation::from_operator(&BinaryOperator::Equal) {
+            summary
+        } else {
+            let ActualCallResult::PartitionedInteger(pieces) = returned else { return Err(ProjectCheck::Unsupported); };
+            VerifiedSymbolicResult::UnaryPartitions(pieces)
+        };
         Ok(Some((summary, checked.failure)))
     }
 
@@ -12412,7 +12419,7 @@ impl RectangularProofShow<'_> {
         match self {
             Self::Literal(relation, bound) => PartitionedProofGoal::Literal(*relation, bound),
             Self::Entry(slot) => PartitionedProofGoal::EntryEquality(*slot),
-            Self::Affine(slot, transform) => PartitionedProofGoal::EntryAffineEquality { slot: *slot, transform },
+            Self::Affine(slot, transform) => PartitionedProofGoal::EntryAffineComparison { slot: *slot, transform, relation: IntegerRelation::from_operator(&BinaryOperator::Equal).unwrap() },
         }
     }
 }

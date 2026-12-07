@@ -660,7 +660,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                         MainFlowProofBound::Entry(slot) if claim.relation == IntegerRelation::from_operator(&BinaryOperator::Equal) =>
                             PartitionedProofGoal::EntryEquality(slot),
                         MainFlowProofBound::EntryAffine { slot, transform } =>
-                            PartitionedProofGoal::EntryAffineEquality { slot, transform },
+                            PartitionedProofGoal::EntryAffineComparison { slot, transform, relation: claim.relation()? },
                         _ => return Err(ProjectCheck::Unsupported),
                     };
                     let verdict = match domain.as_slice() {
@@ -721,8 +721,8 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
             let eq = IntegerRelation::from_operator(&BinaryOperator::Equal);
             let composable_goal = match case.bound {
                 MainFlowProofBound::Entry(slot) if case.relation == eq => Some(PartitionedProofGoal::EntryEquality(slot)),
-                MainFlowProofBound::EntryAffine {slot,transform} if case.relation == eq =>
-                    Some(PartitionedProofGoal::EntryAffineEquality {slot,transform}),
+                MainFlowProofBound::EntryAffine {slot,transform} =>
+                    Some(PartitionedProofGoal::EntryAffineComparison {slot,transform,relation: case.relation()?}),
                 MainFlowProofBound::Literal(bound) => Some(PartitionedProofGoal::Literal(case.relation()?,bound)),
                 _ => None,
             };

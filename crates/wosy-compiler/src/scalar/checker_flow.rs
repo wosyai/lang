@@ -5407,7 +5407,7 @@ pub(super) struct PartitionedCallProof<'a> {
 pub(super) enum PartitionedProofGoal<'a> {
     Literal(IntegerRelation, &'a BigInt),
     EntryEquality(usize),
-    EntryAffineEquality { slot: usize, transform: &'a Rc<IntegerAffineTransform> },
+    EntryAffineComparison { slot: usize, transform: &'a Rc<IntegerAffineTransform>, relation: IntegerRelation },
 }
 
 #[cfg(feature = "internal-checker")]
@@ -5723,10 +5723,10 @@ fn verify_integer_product_return<'a,'p>(
     let parameters = &producer.boundary.parameters;
     if parameters.len() != guards.len() || bindings.len() != guards.len() { return None; }
     let [result] = producer.boundary.results.as_slice() else { return None; };
-    if let PartitionedProofGoal::EntryEquality(slot) | PartitionedProofGoal::EntryAffineEquality { slot, .. } = goal {
+    if let PartitionedProofGoal::EntryEquality(slot) | PartitionedProofGoal::EntryAffineComparison { slot, .. } = goal {
         if producer.boundary.parameters.get(slot)?.ty != result.ty { return None; }
     }
-    if let PartitionedProofGoal::EntryAffineEquality { slot, transform } = goal {
+    if let PartitionedProofGoal::EntryAffineComparison { slot, transform, .. } = goal {
         if guards.iter().any(IntegerSet::is_empty) {
             return Some(PartitionedCallProof { applicable: false, covers_guard: false, failure: None });
         }
@@ -5817,46 +5817,17 @@ fn verify_integer_product_return<'a,'p>(
                 *cells.get_mut(*output)? = Rc::new(IntegerSet::singleton(&source));
                 returned
             }
-            (PartitionedProofGoal::EntryAffineEquality { slot, transform },
-                IntegerPairPartitionOutput::InputAlias(other) | IntegerPairPartitionOutput::InputAffine(other, _))
-                if slot != *other =>
-            {
-                // Products have independent coordinates. Both maps are injective;
-                // at most one endpoint can match a fixed value on the other axis.
-                let (lo, hi) = cells.get(*other)?.extremes()?;
-                let (old_lo, old_hi) = cells.get(slot)?.extremes()?;
-                let eval = |n: &BigInt| match output {
-                    IntegerPairPartitionOutput::InputAffine(_, t) => t.apply_point(n),
-                    _ => n.clone(),
-                };
-                let (actual_point, old_point) = if eval(lo) != transform.apply_point(old_lo) {
-                    (lo, old_lo)
-                } else if old_lo != old_hi {
-                    (lo, old_hi)
-                } else if lo != hi {
-                    (hi, old_lo)
-                } else {
-                    continue;
-                };
-                let returned = eval(actual_point);
-                let actual_cell = Rc::new(IntegerSet::singleton(actual_point));
-                let old_cell = Rc::new(IntegerSet::singleton(old_point));
-                cells[*other] = actual_cell;
-                cells[slot] = old_cell;
-                returned
-            }
-            (PartitionedProofGoal::EntryAffineEquality { slot, transform }, actual) => {
-                let actual = match actual {
-                    IntegerPairPartitionOutput::Singleton(values) => AxisProofValue::Literal(values.singleton_value()?),
-                    IntegerPairPartitionOutput::InputAlias(axis) if *axis == slot => AxisProofValue::Identity,
-                    IntegerPairPartitionOutput::InputAffine(axis, actual) if *axis == slot => AxisProofValue::Affine(actual),
-                    _ => return None,
-                };
-                let cell = cells.get_mut(slot)?;
-                let Some((violating, returned)) = rejected_entry_relationship(cell, actual, transform, work)?
+            (PartitionedProofGoal::EntryAffineComparison { slot, transform, relation }, actual) => {
+                let expected = IntegerPairPartitionOutput::InputAffine(slot,Rc::clone(transform));
+                let Some(point) = independent_product::refuting_point(&cells, actual, relation, &expected, work)?
                     else { continue; };
-                *cell = violating;
-                returned
+                let value = match actual {
+                    IntegerPairPartitionOutput::Singleton(values) => values.singleton_value()?.clone(),
+                    IntegerPairPartitionOutput::InputAlias(axis) => point.get(*axis)?.clone(),
+                    IntegerPairPartitionOutput::InputAffine(axis, transform) => transform.apply_point(point.get(*axis)?),
+                };
+                cells = point.iter().map(|n| Rc::new(IntegerSet::singleton(n))).collect();
+                value
             }
         };
         return Some(PartitionedCallProof { applicable, covers_guard: false, failure: Some(SymbolicLiteralFailure {
@@ -6024,11 +5995,11 @@ fn verify_single_axis_call_return<'a>(
         || (!coincident && parameters.len() != 1)
         || parameters.iter().any(|other| other.ty != parameter.ty)
         || matches!(goal, PartitionedProofGoal::EntryEquality(slot)
-            | PartitionedProofGoal::EntryAffineEquality { slot, .. } if slot >= parameters.len())
+            | PartitionedProofGoal::EntryAffineComparison { slot, .. } if slot >= parameters.len())
     {
         return None;
     }
-    if let PartitionedProofGoal::EntryAffineEquality { transform, .. } = goal {
+    if let PartitionedProofGoal::EntryAffineComparison { transform, .. } = goal {
         if domain.is_empty() {
             return Some(PartitionedCallProof { applicable: false, covers_guard: false, failure: None });
         }
@@ -6058,14 +6029,14 @@ fn verify_single_axis_call_return<'a>(
         };
         applicable = true;
         let failure = match (&goal, &piece.output) {
-            (PartitionedProofGoal::EntryAffineEquality { transform, .. }, output) => {
+            (PartitionedProofGoal::EntryAffineComparison { transform, relation, .. }, output) => {
                 let actual = match output {
                     IntegerPartitionOutput::Singleton(values) => AxisProofValue::Literal(values.singleton_value()?),
                     IntegerPartitionOutput::InputAlias => AxisProofValue::Identity,
                     IntegerPartitionOutput::InputAffine(transform) => AxisProofValue::Affine(transform),
                 };
                 let meter = work.as_deref_mut().unwrap_or(&mut relational_work);
-                rejected_entry_relationship(&input, actual, transform, meter)?
+                rejected_entry_relation(&input, actual, *relation, transform, meter)?
                     .map(|(entries, value)| (entries, Cow::Owned(value)))
             }
             (PartitionedProofGoal::Literal(relation, bound), IntegerPartitionOutput::Singleton(output)) => {
@@ -6122,7 +6093,7 @@ fn verify_single_axis_call_return<'a>(
             }
         };
         if let Some((violating_inputs, value)) = failure {
-            let violating_inputs = if matches!(goal, PartitionedProofGoal::EntryEquality(_) | PartitionedProofGoal::EntryAffineEquality { .. }) {
+            let violating_inputs = if matches!(goal, PartitionedProofGoal::EntryEquality(_) | PartitionedProofGoal::EntryAffineComparison { .. }) {
                 Rc::new(IntegerSet::singleton(violating_inputs.extremes()?.0))
             } else {
                 violating_inputs

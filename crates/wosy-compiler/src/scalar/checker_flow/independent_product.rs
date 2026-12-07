@@ -295,9 +295,9 @@ impl ProductComposition {
                 };
                 let point = match goal {
                     PartitionedProofGoal::EntryEquality(axis) => unequal_point(&domains, &output, values.get(axis)?)?,
-                    PartitionedProofGoal::EntryAffineEquality {slot, transform} => {
+                    PartitionedProofGoal::EntryAffineComparison {slot, transform, relation} => {
                         let wanted = transform_expression(values.get(slot)?, transform)?;
-                        unequal_point(&domains, &output, &wanted)?
+                        refuting_point(&domains, &output, relation, &wanted, work)?
                     }
                     PartitionedProofGoal::Literal(relation, bound) => {
                         let wanted = match &output {
@@ -423,7 +423,68 @@ fn unequal_point(
     Some(None)
 }
 
-fn transform_expression(expr: &IntegerPairPartitionOutput, transform: &IntegerAffineTransform)
+pub(super) fn refuting_point(
+    inputs: &[Rc<IntegerSet>], left: &IntegerPairPartitionOutput, relation: IntegerRelation,
+    right: &IntegerPairPartitionOutput, work: &mut usize,
+) -> Option<Option<Vec<BigInt>>> {
+    use std::cmp::Ordering::{Equal, Less, Greater};
+    let rejected = relation.complement();
+    if rejected.accepts(Less) && rejected.accepts(Greater) && !rejected.accepts(Equal) {
+        return unequal_point(inputs, left, right);
+    }
+    let lhs = expression_axis(left);
+    let rhs = expression_axis(right);
+    let mut point = inputs.iter().map(|d| d.extremes().map(|(lo, _)| lo.clone())).collect::<Option<Vec<_>>>()?;
+    let identity = IntegerAffineTransform::unit(false, BigInt::default());
+    fn axis_transform<'a>(expr: &'a IntegerPairPartitionOutput, identity: &'a IntegerAffineTransform) -> Option<&'a IntegerAffineTransform> {
+        match expr {
+            IntegerPairPartitionOutput::InputAlias(_) => Some(identity),
+            IntegerPairPartitionOutput::InputAffine(_, t) => Some(t.as_ref()),
+            _ => None,
+        }
+    }
+    if let (Some(axis), Some(other)) = (lhs,rhs) {
+        if axis == other {
+            let actual = match left {
+                IntegerPairPartitionOutput::InputAffine(_, t) => AxisProofValue::Affine(t),
+                _ => AxisProofValue::Identity,
+            };
+            if let Some((bad,_)) = rejected_entry_relation(inputs.get(axis)?, actual, relation, axis_transform(right, &identity)?, work)? {
+                point[axis] = bad.extremes()?.0.clone();
+                return Some(Some(point));
+            }
+            return Some(None);
+        }
+    }
+    let image = |expr,d: Option<usize>| -> Option<IntegerSet> {
+        Some(match expr {
+            IntegerPairPartitionOutput::Singleton(v) => v.as_ref().clone(),
+            _ => axis_transform(expr, &identity)?.apply(inputs.get(d?)?, false),
+        })
+    };
+    let a = image(left,lhs)?;
+    let b = image(right,rhs)?;
+    let (amin,amax) = a.extremes()?;
+    let (bmin,bmax) = b.extremes()?;
+    let equal;
+    let (av,bv) = if rejected.accepts(Less) && amin < bmax {(amin,bmax)}
+        else if rejected.accepts(Greater) && amax > bmin {(amax,bmin)}
+        else if rejected.accepts(Equal) {
+            equal = match a.intersection(&b) {
+                IntegerIntersection::Empty => return Some(None),
+                IntegerIntersection::Changed(v) => v,
+                IntegerIntersection::Unchanged => a.clone(),
+            };
+            let n = equal.extremes()?.0;
+            (n,n)
+        } else {return Some(None);};
+    for (expr,axis,value) in [(left,lhs,av),(right,rhs,bv)] {
+        if let Some(axis) = axis { point[axis] = axis_transform(expr, &identity)?.inverse().apply_point(value); }
+    }
+    Some(Some(point))
+}
+
+pub(super) fn transform_expression(expr: &IntegerPairPartitionOutput, transform: &IntegerAffineTransform)
     -> Option<IntegerPairPartitionOutput> {
     Some(match expr {
         IntegerPairPartitionOutput::Singleton(value) => IntegerPairPartitionOutput::Singleton(
