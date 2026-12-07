@@ -17018,7 +17018,7 @@ impl ModuleCallSites {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct OccurrenceOrdinal(pub(super) usize);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
