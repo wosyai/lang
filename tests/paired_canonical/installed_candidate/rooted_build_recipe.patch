@@ -3434,9 +3434,18 @@ index 648189b..fc02d4b 100644
 +}
 +
 diff --git a/crates/wosy-cli/src/comptime_fragment/wasip1_pair.rs b/crates/wosy-cli/src/comptime_fragment/wasip1_pair.rs
-index f3583a2..73509ff 100644
+index f3583a2..6b99899 100644
 --- a/crates/wosy-cli/src/comptime_fragment/wasip1_pair.rs
 +++ b/crates/wosy-cli/src/comptime_fragment/wasip1_pair.rs
+@@ -125,7 +125,7 @@ impl StagedWasip1ToolPair {
+             observed_evaluators: vec![wosy_project::ObservedArtifactEvaluator {
+                 key: expected.key.identity().0, result: typed.identity().0,
+                 fragment_ir: *evaluated.ir().as_bytes(), module: *evaluated.module().as_bytes(),
+-                terminal: terminal.0, typed_scalar: None,
++                terminal: terminal.0, typed_result_shape: Some(expected.shape.0), typed_scalar: None,
+             }],
+         };
+         Ok(Some(CompletedWasip1TypedBuild { source: source.clone(), result: typed, execution: executed, observation }))
 @@ -185,7 +185,9 @@ fn typed_terminal_identity(
      }).collect::<Vec<_>>();
      let key = ComptimeInputs {
@@ -10326,7 +10335,7 @@ index 08efbcc..e2e5843 100644
          current.delta.nodes.retain(|id, _| closure.nodes.contains(id));
          Ok(Self { current, files, usage: closure.usage(), limits })
 diff --git a/crates/wosy-cli/src/source_state/diagnostic_report.rs b/crates/wosy-cli/src/source_state/diagnostic_report.rs
-index 07db628..4a5c5bd 100644
+index 07db628..0d22403 100644
 --- a/crates/wosy-cli/src/source_state/diagnostic_report.rs
 +++ b/crates/wosy-cli/src/source_state/diagnostic_report.rs
 @@ -20,7 +20,7 @@ use wosy_protocol::{
@@ -10424,13 +10433,13 @@ index 07db628..4a5c5bd 100644
              target, profile, artifact, config, observed.source, String::new(), output)?;
 -        let result_root = wosy_protocol::ComptimeResultRoot::identify(source.selection().root, target, profile,
 -            completed.iter().map(|terminal| terminal.result))?;
-+        let (result_root, typed_members) = wosy_protocol::ComptimeResultRoot::identify_with_members(
++        let result_root = wosy_protocol::ComptimeResultRoot::identify(
 +            source.selection().root, target, profile, completed.iter().map(|terminal| terminal.result),
 +        )?;
          let mut observations = completed.iter().map(|terminal| terminal.observation.clone());
          let mut observation = observations.next().expect("one or more distinct typed sites");
          if observations.any(|other| {
-@@ -966,18 +996,20 @@ impl SqliteSourceState {
+@@ -966,18 +996,22 @@ impl SqliteSourceState {
              return Ok(None);
          }
          observation.result_root = result_root.identity().0;
@@ -10440,38 +10449,40 @@ index 07db628..4a5c5bd 100644
 -        // The result root already commits the running compiler image
 -        // through each evaluator key; don't hash that executable again.
 +        // Fresh tools have already run. The compiler resumes from the
-+        // exact observed result members, declared source, backend/layout
-+        // and exports. A new Run plan or final builder declaration does
-+        // not change those inputs. Its current manifest still records and
-+        // revalidates the complete new authored and evaluator observation.
++        // ordered decoded values and types, current source, backend/layout
++        // and exports. Neither the executing tool identity nor a new Run
++        // plan is an LLVM operand. Full evaluator provenance is still
++        // checked independently and published on the new manifest.
++        let typed_values = observation.typed_codegen_members()
++            .ok_or("fresh typed comptime observation lacks its compiler-decoded result shapes")?;
          let compiler_runtime = wosy_daemon::current_compiler_runtime_fingerprint();
 +        let layout = config.target_layout()?;
          let key = compiler_runtime.and_then(|fingerprint| -> Option<blake3::Hash> {
 -            let mut hash = blake3::Hasher::new_derive_key("Wosy independent typed ordinary LLVM partition v1");
-+            let mut hash = blake3::Hasher::new_derive_key("Wosy observed typed ordinary LLVM partition v2");
++            let mut hash = blake3::Hasher::new_derive_key("Wosy decoded typed ordinary LLVM partition v3");
              serde_json::to_writer(&mut hash, &(
                  source.selection().project.as_str(), target, profile, fingerprint.0,
 -                &inputs.manifest.identity, &inputs.manifest.source_observations,
 -                observation.semantic_observation(), config.exports.as_ref(),
 +                (layout.pointer_size, layout.pointer_alignment),
 +                (&config.backend, &config.output, &config.exports),
-+                &inputs.manifest.source_observations, typed_members,
++                &inputs.manifest.source_observations, &typed_values,
                  blake3::hash(runtime.as_bytes()).as_bytes(),
              )).ok()?;
              Some(hash.finalize())
-@@ -991,7 +1023,10 @@ impl SqliteSourceState {
+@@ -991,7 +1025,10 @@ impl SqliteSourceState {
                      return Ok(None);
                  }
                  let Some(prior) = previous.comptime.as_ref() else { return Ok(None); };
 -                if prior.semantic_observation() != observation.semantic_observation() {
-+                if wosy_protocol::ComptimeResultRoot::comparable_observed_artifact_members(prior, target, profile)?
-+                    != Some(typed_members)
++                if !wosy_protocol::ComptimeResultRoot::matches_observed_artifact(prior, target, profile)?
++                    || prior.typed_codegen_members().as_ref() != Some(&typed_values)
 +                    || previous.source_observations != inputs.manifest.source_observations
 +                {
                      return Ok(None);
                  }
                  let Some(bytes) = selected.retained_compiler_partition(&key)? else { return Ok(None); };
-@@ -1240,6 +1275,125 @@ impl SqliteSourceState {
+@@ -1240,6 +1277,125 @@ impl SqliteSourceState {
              &selected.target, profile, artifact, config, observed.source, partition.to_owned(), output)?))
      }
 
@@ -10597,7 +10608,7 @@ index 07db628..4a5c5bd 100644
      /// Reobserve exact ordinary inputs while the caller holds its artifact
      /// writer reservation. This does not exclude non-participating editors.
      pub fn revalidate_ordinary_build_inputs(
-@@ -1602,7 +1756,7 @@ main_artifact = "main"
+@@ -1602,7 +1758,7 @@ main_artifact = "main"
          fs::write(&inputs.manifest.executable, b"storage-only fixture bytes").unwrap();
          (AcknowledgedOrdinaryBuilderInputs {
              source: captured.source, project: observed.project, paths, inputs,
@@ -10829,7 +10840,7 @@ index 31ce44b..26e89d3 100644
          drop(worker);
          Arc::into_inner(store).unwrap().close().await.unwrap();
 diff --git a/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs b/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs
-index 7edddfa..f1aac96 100644
+index 7edddfa..728d99b 100644
 --- a/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs
 +++ b/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs
 @@ -60,7 +60,12 @@ Level0 layer0 = {{ .value = seed ^ 0; }};").unwrap();
@@ -10846,7 +10857,7 @@ index 7edddfa..f1aac96 100644
      process.current_dir(root).args([command, "app", "--profile", "dev"]).env_remove("WOSY_INCREMENTAL");
      if opted_in { process.env("WOSY_INCREMENTAL", "1"); }
      process.output().unwrap()
-@@ -395,6 +400,16 @@ fn ordinary_frontdoor_reuses_typed_compiler_partition_across_exact_rollbacks() {
+@@ -395,6 +400,23 @@ fn ordinary_frontdoor_reuses_typed_compiler_partition_across_exact_rollbacks() {
      };
      check(7, false);
      check(7, true);
@@ -10854,16 +10865,23 @@ index 7edddfa..f1aac96 100644
 +    // their original inputs, but it still needs a fresh published manifest.
 +    let prior = wosy_project::SelectedArtifactGeneration::open(&store).unwrap().unwrap();
 +    let alias = MANIFEST.replace("run_runner = \"ordinary\"", "run_runner = \"alternate\"")
-+        + "\n[runners.alternate]\ncommand = [\"python3\", \"final.py\", \"run\"]\n";
++        .replace("comptime_runner = \"evaluator\"", "comptime_runner = \"alternate_evaluator\"")
++        + "\n[runners.alternate]\ncommand = [\"python3\", \"final.py\", \"run\"]\n"
++        + "\n[runners.alternate_evaluator]\ncommand = [\"python3\", \"evaluator.py\", \"run\"]\n";
 +    fs::write(root.0.join("wosy.toml"), alias).unwrap();
 +    check(7, true);
 +    let renamed = wosy_project::SelectedArtifactGeneration::open(&store).unwrap().unwrap();
 +    assert_ne!(prior.manifest_path(), renamed.manifest_path());
 +    assert_ne!(prior.manifest().identity.configuration_identity, renamed.manifest().identity.configuration_identity);
++    let before = prior.manifest().comptime.as_ref().unwrap();
++    let after = renamed.manifest().comptime.as_ref().unwrap();
++    assert_ne!(before.observed_evaluators[0].key, after.observed_evaluators[0].key,
++        "the runner identity is still part of evaluator provenance");
++    assert_eq!(before.typed_codegen_members(), after.typed_codegen_members());
      fs::write(&source, fixture_source(72, 13)).unwrap();
      assert!(!cli(&root.0, "run", true).status.success());
      check(13, false);
-@@ -420,7 +435,7 @@ fn ordinary_frontdoor_reuses_typed_compiler_partition_across_exact_rollbacks() {
+@@ -420,7 +442,7 @@ fn ordinary_frontdoor_reuses_typed_compiler_partition_across_exact_rollbacks() {
      }
      check(7, false);
      for file in ["evaluator-builds", "final-builds"] {
@@ -17997,7 +18015,7 @@ index 0da7fd3..70c8cbb 100644
      }
  }
 diff --git a/crates/wosy-daemon/src/source_proposal.rs b/crates/wosy-daemon/src/source_proposal.rs
-index 56bd171..daf28d9 100644
+index 56bd171..43121af 100644
 --- a/crates/wosy-daemon/src/source_proposal.rs
 +++ b/crates/wosy-daemon/src/source_proposal.rs
 @@ -327,7 +327,7 @@ pub(super) fn ordered_closed_input_key(
@@ -18009,6 +18027,24 @@ index 56bd171..daf28d9 100644
          specialization: comptime_digest("Wosy concrete comptime specialization v1", &Vec::<wosy_protocol::ComptimeScalarValue>::new())?,
          concrete_values: Vec::new(),
          target: plan.target().to_owned(), profile: plan.profile().to_owned(), compiler_image: plan.compiler_image(),
+@@ -376,7 +376,7 @@ pub(super) fn decode_ordered_closed_result(
+     Ok((result, decoded, wosy_project::ObservedArtifactEvaluator {
+         key: key.identity().0, result: result.identity().0, fragment_ir: *receipt.ir().as_bytes(),
+         module: *receipt.module().as_bytes(), terminal: *blake3::hash(stdout).as_bytes(),
+-        typed_scalar,
++        typed_result_shape: None, typed_scalar,
+     }))
+ }
+
+@@ -411,7 +411,7 @@ fn evaluator_observation(
+         fragment_ir: *receipt.ir().as_bytes(),
+         module: *receipt.module().as_bytes(),
+         terminal: *blake3::hash(receipt.runner().stdout()).as_bytes(),
+-        typed_scalar: Some(wosy_project::ObservedArtifactTypedScalar {
++        typed_result_shape: None, typed_scalar: Some(wosy_project::ObservedArtifactTypedScalar {
+             site: site.to_owned(), resolved_type: resolved_type.0, value,
+         }),
+     }
 @@ -458,6 +458,7 @@ pub(super) fn decode_owned_pair_results(
      let expected = pair_evaluator_shapes(plan).ok_or("incomplete selected evaluator plan")?;
      decode_owned_concrete_results(OwnedConcreteComptimeScope {
@@ -18143,103 +18179,125 @@ index 56bd171..daf28d9 100644
  }
 
 diff --git a/crates/wosy-project/src/lib.rs b/crates/wosy-project/src/lib.rs
-index 40c15b3..6086383 100644
+index 1a88b66..c81d3b4 100644
 --- a/crates/wosy-project/src/lib.rs
 +++ b/crates/wosy-project/src/lib.rs
-@@ -12,7 +12,7 @@ mod comptime_tools;
+@@ -2,13 +2,21 @@ use serde::{Deserialize, Serialize};
+ use std::borrow::Cow;
+ use std::collections::{BTreeMap, HashMap};
+ use std::fmt::Write as _;
+-use std::fs;
++use std::{fs, io};
+ use std::path::{Path, PathBuf};
+ use toml_edit::Item;
+ #[cfg(test)]
+ use toml_edit::DocumentMut;
+
++mod comptime_tools;
  pub mod packages;
- #[cfg(target_os = "linux")]
- #[doc(hidden)]
--pub use packages::{PreparedArtifactGeneration, SelectedArtifactGeneration, StagedArtifactGeneration, StagedOutput};
++#[cfg(target_os = "linux")]
++#[doc(hidden)]
 +pub use packages::{PreparedArtifactGeneration, PreparedArtifactRoster, SelectedArtifactGeneration, StagedArtifactGeneration, StagedArtifactRoster, StagedOutput};
- pub use comptime_tools::{
-     declared_comptime_parameters, ComptimeBuildMountDeclaration, ComptimeMountAccess,
-     DeclaredComptimeParameter, ObservedClosedComptimeProfile, SelectedComptimeTools,
-@@ -322,6 +322,18 @@ pub fn load_reachable_source_graph(
-     packages: &NamespacePackages<'_>,
-     root: SourceNodeInput,
-     available: Vec<SourceNodeInput>,
-+) -> Result<SourceGraph, GraphLoadError> {
-+    load_source_graph_with_dormant_roots(packages, root, available, &[])
++pub use comptime_tools::{
++    declared_comptime_parameters, ComptimeBuildMountDeclaration, ComptimeMountAccess,
++    DeclaredComptimeParameter, ObservedClosedComptimeProfile, SelectedComptimeTools,
++};
+
+ #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+ pub struct SourceIdentity {
+@@ -30,6 +38,23 @@ impl SourceIdentity {
+ #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+ pub struct ContentRevision(pub String);
+
++/// Open a local source for the bounded live comparison. Do not wait for
++/// stream endpoints at open or acquire a terminal; the caller must verify
++/// metadata on this same handle before reading. The ordinary resolver's
++/// path/symlink semantics are unchanged.
++pub fn open_live_source(path: &Path) -> io::Result<fs::File> {
++    #[cfg(target_os = "linux")]
++    {
++        use std::os::unix::fs::OpenOptionsExt;
++        fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path)
++    }
++    #[cfg(not(target_os = "linux"))]
++    {
++        let _ = path;
++        Err(io::Error::new(io::ErrorKind::Unsupported, "live source comparison requires Linux file open flags"))
++    }
 +}
 +
-+/// Put authenticated declared roots and their transitive namespace bindings in
-+/// the same identity table. Only the selected program root contributes to
-+/// startup order; merely declaring an unused source never executes it.
-+pub fn load_source_graph_with_dormant_roots(
-+    packages: &NamespacePackages<'_>,
-+    root: SourceNodeInput,
-+    available: Vec<SourceNodeInput>,
-+    dormant_roots: &[SourceIdentity],
- ) -> Result<SourceGraph, GraphLoadError> {
-     let root_key = source_key(&root.source);
-     let root_span = SourceSpan {
-@@ -350,6 +362,13 @@ pub fn load_reachable_source_graph(
-         &root_span,
-         &root_key.2,
-     )?;
-+    let startup_length = graph.initialization_order.len();
-+    for identity in dormant_roots {
-+        let key = source_key(identity);
-+        let incoming = SourceSpan { source: identity.clone(), range: ByteSpan::new(0, 0) };
-+        visit_source(packages, &key, &sources, &mut graph, &mut node_by_path, &mut stack, &incoming, &key.2)?;
-+    }
-+    graph.initialization_order.truncate(startup_length);
-     Ok(graph)
- }
-
-@@ -528,6 +547,8 @@ pub struct TargetProfile {
  #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
- pub struct TargetConfig {
-     pub root: PathBuf,
-+    #[serde(default, skip_serializing_if = "Option::is_none")]
-+    pub default_profile: Option<String>,
-     pub artifacts: std::collections::BTreeMap<String, ArtifactConfig>,
-     pub profiles: std::collections::BTreeMap<String, TargetProfile>,
+ pub struct SourceObservation {
+     pub source: SourceIdentity,
+@@ -274,10 +299,7 @@ impl<'a> NamespacePackages<'a> {
+             let (name, resolved) = self.dependencies.get_key_value(origin)?;
+             (name.as_str(), Some(resolved), Some(&resolved.identity.path))
+         };
+-        let path = match source_root.map(PackageRelativePath::as_path) {
+-            Some(root) => Cow::Owned(PackageRelativePath::new(root.join(path.as_path())).ok()?),
+-            _ => Cow::Borrowed(path),
+-        };
++        let path = namespace_module_path(source_root, path).ok()?;
+         Some(NamespaceModule {
+             package,
+             dependency,
+@@ -286,6 +308,16 @@ impl<'a> NamespacePackages<'a> {
+     }
  }
-@@ -549,21 +570,52 @@ pub struct ProjectConfiguration {
- /// The existing immutable manifest parse paired with project configuration.
- pub type ParsedProjectManifest = toml_edit::ImDocument<String>;
 
-+#[cfg(feature = "internal-checker")]
-+#[doc(hidden)]
-+pub struct DirectDependencyCheckTarget {
++pub fn namespace_module_path<'a>(
++    root: Option<&PackageRelativePath>,
++    path: &'a PackageRelativePath,
++) -> Result<Cow<'a, PackageRelativePath>, String> {
++    match root {
++        Some(root) => PackageRelativePath::new(root.as_path().join(path.as_path())).map(Cow::Owned),
++        None => Ok(Cow::Borrowed(path)),
++    }
++}
++
+ pub fn load_reachable_source_graph(
+     packages: &NamespacePackages<'_>,
+     root: SourceNodeInput,
+@@ -535,9 +567,16 @@ pub struct ProjectConfiguration {
+     pub resolved_packages: BTreeMap<String, ResolvedPackage>,
+ }
+
++/// The existing immutable manifest parse paired with project configuration.
++pub type ParsedProjectManifest = toml_edit::ImDocument<String>;
++
+ #[cfg(feature = "internal-checker")]
+ #[doc(hidden)]
+ pub struct DirectDependencyCheckTarget {
 +    pub owner_key: String,
 +    pub target: String,
 +    pub profile: String,
 +    pub manifest: ParsedProjectManifest,
-+    pub source_directory: PackageRelativePath,
-+    pub git_checkout: Option<packages::GitDirectory>,
-+    pub project: ProjectContext,
-+    pub configuration: ProjectConfiguration,
-+    pub layout: TargetLayout,
-+    pub opaque_artifact: bool,
-+    pub exports: Option<BTreeMap<String, String>>,
-+}
-+
- impl ProjectConfiguration {
-     pub fn load(root: &Path) -> Result<Self, String> {
+     pub source_directory: PackageRelativePath,
+     pub git_checkout: Option<packages::GitDirectory>,
+     pub project: ProjectContext,
+@@ -552,17 +591,31 @@ impl ProjectConfiguration {
          Self::load_with_manifest(root).map(|(configuration, _)| configuration)
      }
 
-     pub fn load_with_manifest(root: &Path) -> Result<(Self, ParsedProjectManifest), String> {
-+        let (configuration, document, _) = Self::load_snapshot(root, None, false)?;
-+        Ok((configuration, document))
-+    }
-+
-+    fn load_snapshot(
-+        root: &Path, selected: Option<&str>, capture_all: bool,
+-    pub fn load_with_manifest(root: &Path) -> Result<(Self, toml_edit::ImDocument<String>), String> {
++    pub fn load_with_manifest(root: &Path) -> Result<(Self, ParsedProjectManifest), String> {
+         let (configuration, document, _) = Self::load_snapshot(root, None, false)?;
+         Ok((configuration, document))
+     }
+
+     fn load_snapshot(
+         root: &Path, selected: Option<&str>, capture_all: bool,
+-    ) -> Result<(Self, toml_edit::ImDocument<String>, BTreeMap<String, packages::SelectedDependencyManifest>), String> {
 +    ) -> Result<(Self, ParsedProjectManifest, BTreeMap<String, packages::SelectedDependencyManifest>), String> {
          let snapshot = packages::ProjectSnapshot::reader(root)?;
          let document =
              toml_edit::ImDocument::parse(snapshot.manifest()?).map_err(|error| error.to_string())?;
--        Self::from_snapshot_manifest(root, &snapshot, document)
 +        Self::configure_snapshot(root, &snapshot, document, selected, capture_all)
-     }
-
-     fn from_snapshot_manifest(
-         root: &Path, snapshot: &packages::ProjectSnapshot, document: ParsedProjectManifest,
-     ) -> Result<(Self, ParsedProjectManifest), String> {
++    }
++
++    fn from_snapshot_manifest(
++        root: &Path, snapshot: &packages::ProjectSnapshot, document: ParsedProjectManifest,
++    ) -> Result<(Self, ParsedProjectManifest), String> {
 +        let (configuration, manifest, _) = Self::configure_snapshot(root, snapshot, document, None, false)?;
 +        Ok((configuration, manifest))
 +    }
@@ -18251,139 +18309,20 @@ index 40c15b3..6086383 100644
          let package = document
              .get("package")
              .and_then(Item::as_table)
-@@ -580,7 +632,29 @@ impl ProjectConfiguration {
-             })
-             .transpose()?;
-         let dependencies = project_dependencies(root, &package_name, &document)?;
--        let resolved_packages = packages::resolve_installed(snapshot, root, &package_name, &dependencies)?;
-+        if let Some(selected) = selected {
-+            let declaration = dependencies.get(selected)
-+                .ok_or_else(|| format!("direct dependency {selected} is missing"))?;
-+            if !matches!(declaration.source, DependencySource::Local { .. }) {
-+                return Err("checking a managed Git dependency as its own target is unsupported".to_owned());
-+            }
-+        }
-+        let (resolved_packages, selected) =
-+            packages::resolve_installed(snapshot, root, &package_name, &dependencies, selected, capture_all)?;
-+        let configuration = Self::configure(&document, module_source_root, dependencies, resolved_packages)?;
-+        Ok((configuration, document, selected))
-+    }
-+
-+    fn configure(
-+        document: &toml_edit::ImDocument<String>,
-+        module_source_root: Option<PackageRelativePath>,
-+        dependencies: BTreeMap<String, DependencyDeclaration>,
-+        resolved_packages: BTreeMap<String, ResolvedPackage>,
-+    ) -> Result<Self, String> {
-+        let package = document
-+            .get("package")
-+            .and_then(Item::as_table)
-+            .ok_or_else(|| "package is missing".to_owned())?;
-         let default_target = scalar_string(package, "default_target")?;
-         let builders = named_commands(document.get("builders"), "builder")?;
-         let runners = named_runners(document.get("runners"))?;
-@@ -598,29 +672,96 @@ impl ProjectConfiguration {
-                 .and_then(Item::as_value)
-                 .and_then(|value| value.as_str())
-                 .ok_or_else(|| format!("target {name} has no root"))?;
-+            let default_profile = table.get("default_profile").map(|item| {
-+                item.as_value().and_then(|value| value.as_str()).filter(|profile| !profile.is_empty())
-+                    .map(str::to_owned).ok_or_else(|| format!("target {name} default_profile must be a nonempty string"))
-+            }).transpose()?;
-             let artifacts = parse_artifacts(table.get("artifacts"))?;
-             let profiles = parse_target_profiles(table.get("profiles"))?;
-             targets.insert(
-                 name.to_owned(),
-                 TargetConfig {
-                     root: PathBuf::from(root),
-+                    default_profile,
-                     artifacts,
-                     profiles,
-                 },
-             );
+@@ -587,7 +640,7 @@ impl ProjectConfiguration {
+             }
          }
--        Ok((
--            Self {
--                default_target,
--                module_source_root,
--                builders,
--                runners,
--                targets,
--                dependencies,
--                resolved_packages,
--            },
--            document,
--        ))
-+        Ok(Self {
-+            default_target,
-+            module_source_root,
-+            builders,
-+            runners,
-+            targets,
-+            dependencies,
-+            resolved_packages,
-+        })
-+    }
-+
-+    #[cfg(feature = "internal-checker")]
-+    #[doc(hidden)]
-+    pub fn load_with_direct_dependency_check_target(
-+        root: &Path, dependency: &str, target: Option<&str>, profile: Option<&str>,
-+    ) -> Result<(Self, toml_edit::ImDocument<String>, DirectDependencyCheckTarget), String> {
-+        let (configuration, document, mut captured) = Self::load_snapshot(root, Some(dependency), false)?;
-+        let captured = captured.remove(dependency)
-+            .ok_or_else(|| format!("dependency {dependency} is not a resolved local package"))?;
-+        let selection = configuration.select_resolved_dependency(dependency, captured, target, profile)?;
-+        Ok((configuration, document, selection))
-+    }
-+
-+    #[cfg(feature = "internal-checker")]
-+    #[doc(hidden)]
-+    pub fn load_with_dependency_check_targets(
-+        root: &Path,
-+    ) -> Result<(Self, toml_edit::ImDocument<String>, Vec<DirectDependencyCheckTarget>), String> {
-+        let (configuration, document, mut captured) = Self::load_snapshot(root, None, true)?;
-+        let mut selections = Vec::with_capacity(configuration.resolved_packages.len());
-+        // Stable package order, exactly one independent selection per
-+        // authenticated installation even when several parents reach it.
-+        for dependency in configuration.resolved_packages.keys() {
-+            let child = captured.remove(dependency)
-+                .ok_or_else(|| format!("resolved dependency {dependency} has no captured manifest"))?;
-+            selections.push(configuration.select_resolved_dependency(dependency, child, None, None)
-+                .map_err(|error| format!("dependency {dependency}: {error}"))?);
-+        }
-+        if !captured.is_empty() { return Err("dependency manifest selection does not match resolved graph".to_owned()); }
-+        Ok((configuration, document, selections))
-+    }
-+
-+    #[cfg(feature = "internal-checker")]
-+    fn select_resolved_dependency(
-+        &self, dependency: &str, captured: packages::SelectedDependencyManifest, target: Option<&str>, profile: Option<&str>,
-+    ) -> Result<DirectDependencyCheckTarget, String> {
-+        let packages::SelectedDependencyManifest { root: child_root, document: child, dependencies } = captured;
-+        let resolved = self.resolved_packages.get(dependency)
-+            .ok_or_else(|| format!("direct dependency {dependency} is missing"))?;
-+        let source_directory = resolved.identity.path.clone();
-+        let mut resolved_packages = BTreeMap::new();
-+        let mut reached: Vec<_> = dependencies.keys().collect();
-+        while let Some(name) = reached.pop() {
-+            if let std::collections::btree_map::Entry::Vacant(binding) = resolved_packages.entry(name.clone()) {
-+                let package = self.resolved_packages.get(name)
-+                    .ok_or_else(|| format!("reachable dependency {name} is missing"))?;
-+                reached.extend(&package.dependencies);
-+                binding.insert(package.clone());
-+            }
-+        }
-+        let child_configuration = Self::configure(&child, Some(source_directory.clone()), dependencies, resolved_packages)?;
-+        let target = child_configuration.resolve_target(target)?;
-+        let project = ProjectContext::from_manifest(&child_root, &target, child.as_table())?;
-+        let profile = profile.or(child_configuration.target_config(&target)?.default_profile.as_deref())
-+            .ok_or_else(|| format!("target {target} has no declared default_profile"))?;
-+        let (_, _, artifact, _) = child_configuration.artifact_profile(&target, profile)?;
-+        let layout = artifact.target_layout()?;
-+        let exports = artifact.exports.clone();
-+        let git_checkout = self.git_package(dependency)?.map(|(_, checkout)| checkout.clone());
-+        let opaque_artifact=child_configuration.builders.contains_key(&artifact.builder);
+         let (resolved_packages, selected) =
+-            packages::resolve_installed(&snapshot, root, &package_name, &dependencies, selected, capture_all)?;
++            packages::resolve_installed(snapshot, root, &package_name, &dependencies, selected, capture_all)?;
+         let configuration = Self::configure(&document, module_source_root, dependencies, resolved_packages)?;
+         Ok((configuration, document, selected))
+     }
+@@ -705,7 +758,10 @@ impl ProjectConfiguration {
+         let exports = artifact.exports.clone();
+         let git_checkout = self.git_package(dependency)?.map(|(_, checkout)| checkout.clone());
+         let opaque_artifact=child_configuration.builders.contains_key(&artifact.builder);
+-        Ok(DirectDependencyCheckTarget { source_directory, git_checkout, project, configuration: child_configuration, layout, opaque_artifact, exports })
 +        Ok(DirectDependencyCheckTarget {
 +            owner_key: dependency.to_owned(), target, profile: profile.to_owned(), manifest: child,
 +            source_directory, git_checkout, project, configuration: child_configuration, layout, opaque_artifact, exports,
@@ -18391,33 +18330,165 @@ index 40c15b3..6086383 100644
      }
 
      pub fn git_package(&self, name: &str) -> Result<Option<(&ResolvedPackage, &packages::GitDirectory)>, String> {
-@@ -866,11 +1007,20 @@ fn load_dependency_package(
-     declaration: &DependencyDeclaration,
-     git_checkout: Option<packages::GitDirectory>,
-     inspected: Option<toml_edit::ImDocument<String>>,
-+) -> Result<(ResolvedPackage, BTreeMap<String, DependencyDeclaration>), DependencyResolutionError> {
-+    let document = dependency_document(&package_root, declaration, git_checkout.as_ref(), inspected)?;
-+    load_dependency_from_document(package_root, declaration, git_checkout, &document)
+@@ -730,6 +786,13 @@ impl ProjectConfiguration {
+             .ok_or_else(|| format!("target {target} is missing from wosy.toml"))
+     }
+
++    fn target_profile(&self, target: &str, profile: &str) -> Result<(&TargetConfig, &TargetProfile), String> {
++        let target_config = self.target_config(target)?;
++        let target_profile = target_config.profiles.get(profile)
++            .ok_or_else(|| format!("target {target} profile {profile} is missing"))?;
++        Ok((target_config, target_profile))
++    }
++
+     pub fn artifact_profile(
+         &self,
+         target: &str,
+@@ -743,11 +806,7 @@ impl ProjectConfiguration {
+         ),
+         String,
+     > {
+-        let target_config = self.target_config(target)?;
+-        let target_profile = target_config
+-            .profiles
+-            .get(profile)
+-            .ok_or_else(|| format!("target {target} profile {profile} is missing"))?;
++        let (target_config, target_profile) = self.target_profile(target, profile)?;
+         let artifact = target_config
+             .artifacts
+             .get(&target_profile.main_artifact)
+@@ -1218,11 +1277,138 @@ pub struct ArtifactIdentity {
+     pub builder_toolchain_identity: String,
+ }
+
++#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
++pub struct ArtifactComptimeSiteObservation {
++    pub site: String,
++    pub watches: Vec<packages::WatchedComptimeFile>,
 +}
 +
-+fn load_dependency_from_document(
-+    package_root: PathBuf,
-+    declaration: &DependencyDeclaration,
-+    git_checkout: Option<packages::GitDirectory>,
-+    document: &toml_edit::ImDocument<String>,
- ) -> Result<(ResolvedPackage, BTreeMap<String, DependencyDeclaration>), DependencyResolutionError> {
-     let name = &declaration.name;
-     let error = |message| dependency_manifest_error(declaration, message);
--    let document = dependency_document(&package_root, declaration, git_checkout.as_ref(), inspected)?;
--    let package_table = dependency_package_table(&document, declaration)?;
-+    let package_table = dependency_package_table(document, declaration)?;
-     let resolved_name = name.clone();
-     let source_root = package_table
-         .get("source_root")
-@@ -1237,6 +1387,10 @@ pub struct ArtifactManifest {
-     pub comptime: Option<ArtifactComptimeObservation>,
-     #[serde(default, skip_serializing_if = "Option::is_none")]
-     pub committed_builder_output: Option<CommittedBuilderOutput>,
++/// Signed and unsigned integers are kept distinct even when their bits
++/// describe the same number. Widths are supplied by the resolved type.
++#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum ComptimeScalarValue {
++    Bool(bool),
++    Signed { width: u16, value: i64 },
++    Unsigned { width: u16, value: u64 },
++}
++
++/// Exact scalar representation from owned terminal decoding. Legacy
++/// digest-only records can still be read, but cannot reconstruct a value.
++#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
++pub struct ObservedArtifactTypedScalar {
++    pub site: String,
++    pub resolved_type: [u8; 32],
++    pub value: ComptimeScalarValue,
++}
++
++/// Forensic metadata from one actually completed evaluator. These identities
++/// describe a past observation; neither this record nor an exact comparison
++/// of records grants permission to skip tools or rebuild a result root.
++#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
++pub struct ObservedArtifactEvaluator {
++    pub key: [u8; 32],
++    pub result: [u8; 32],
++    pub fragment_ir: [u8; 32],
++    pub module: [u8; 32],
++    pub terminal: [u8; 32],
++    /// Canonical compiler-owned shape of freshly decoded aggregate stdout.
++    /// Receipt provenance remains separately authenticated and committed.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub typed_result_shape: Option<[u8; 32]>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub typed_scalar: Option<ObservedArtifactTypedScalar>,
++}
++
++#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
++pub struct ArtifactComptimeObservation {
++    pub source_root: [u8; 32],
++    pub result_root: [u8; 32],
++    pub configuration_inputs: [u8; 32],
++    pub site: String,
++    pub watches: Vec<packages::WatchedComptimeFile>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub additional_sites: Vec<ArtifactComptimeSiteObservation>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub observed_evaluators: Vec<ObservedArtifactEvaluator>,
++}
++
++// Keep this field order and encoding equal to the legacy observation on
++// disk. These borrowed fields alone fed the compiler partition key.
++#[derive(Eq, PartialEq, Serialize)]
++struct SemanticComptimeObservation<'a> {
++    source_root: &'a [u8; 32],
++    result_root: &'a [u8; 32],
++    configuration_inputs: &'a [u8; 32],
++    site: &'a str,
++    watches: &'a [packages::WatchedComptimeFile],
++    #[serde(skip_serializing_if = "no_observed_sites")]
++    additional_sites: &'a [ArtifactComptimeSiteObservation],
++}
++
++fn no_observed_sites(sites: &[ArtifactComptimeSiteObservation]) -> bool { sites.is_empty() }
++
++impl ArtifactComptimeObservation {
++    /// Ordered ordinary aggregate values used by lowering. This is not
++    /// authority to skip a tool or accept an otherwise invalid observation.
++    #[doc(hidden)]
++    pub fn typed_codegen_members(&self) -> Option<Vec<(&str, [u8; 32], [u8; 32])>> {
++        if self.observed_evaluators.len() != self.additional_sites.len() + 1 {
++            return None;
++        }
++        std::iter::once(self.site.as_str())
++            .chain(self.additional_sites.iter().map(|site| site.site.as_str()))
++            .zip(&self.observed_evaluators)
++            .map(|(site, item)| Some((site, item.typed_result_shape?, item.terminal)))
++            .collect()
++    }
++
++    /// Exact legacy compiler-key inputs, without copying verification-only records.
++    #[doc(hidden)]
++    pub fn semantic_observation(&self) -> impl Eq + Serialize + '_ {
++        SemanticComptimeObservation {
++            source_root: &self.source_root,
++            result_root: &self.result_root,
++            configuration_inputs: &self.configuration_inputs,
++            site: &self.site,
++            watches: &self.watches,
++            additional_sites: &self.additional_sites,
++        }
++    }
++
++    #[cfg(target_os = "linux")]
++    pub fn matches_current(&self, project: &Path, target: &str, profile: &str) -> bool {
++        let (sites, expected): (Vec<_>, Vec<_>) = std::iter::once((self.site.as_str(), self.watches.as_slice()))
++            .chain(self.additional_sites.iter().map(|site| (site.site.as_str(), site.watches.as_slice())))
++            .unzip();
++        packages::observe_owned_local_comptime_watch_batch(project, target, profile, &sites,
++            packages::ComptimeWatchLimits { entries: usize::MAX, files: usize::MAX, content_bytes: u64::MAX },
++            self.configuration_inputs,
++        ).is_ok_and(|(_, current)| current.iter().map(Vec::as_slice).eq(expected))
++    }
++}
++
++/// Byte custody of the completed builder output, not a binary cache key
++/// or an attestation about the configured tool's hidden inputs.
++#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
++pub struct CommittedBuilderOutput {
++    pub bytes: u64,
++    pub digest: [u8; 32],
++}
++
+ #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+ pub struct ArtifactManifest {
+     pub identity: ArtifactIdentity,
+     pub executable: PathBuf,
+     pub source_observations: Vec<SourceObservation>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub comptime: Option<ArtifactComptimeObservation>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub committed_builder_output: Option<CommittedBuilderOutput>,
 +    /// Initial bytes of a directly observed, project-local builder entry.
 +    /// This is not an attestation of the whole toolchain or a cache key.
 +    #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -18425,53 +18496,91 @@ index 40c15b3..6086383 100644
  }
 
  pub fn load_artifact_manifest(path: &Path) -> Result<ArtifactManifest, String> {
-@@ -1270,6 +1424,7 @@ pub fn publish_artifact(
+@@ -1254,6 +1440,9 @@ pub fn publish_artifact(
+         identity,
+         executable,
          source_observations,
-         comptime: None,
-         committed_builder_output: None,
++        comptime: None,
++        committed_builder_output: None,
 +        direct_builder_entry: None,
      };
      let manifest_path = output_dir.join("artifact-manifest.json");
      let bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?;
-@@ -1369,6 +1524,34 @@ impl ProjectContext {
-         ))
+@@ -1282,6 +1471,10 @@ impl ProjectContext {
+
+     /// Root-only parsing does not load package bindings or build profiles.
+     pub fn load_parse_target(root: &Path, target: Option<&str>) -> Result<Self, String> {
++        Self::load_named_parse_target(root, target).map(|(_, project)| project)
++    }
++
++    pub fn load_named_parse_target(root: &Path, target: Option<&str>) -> Result<(String, Self), String> {
+         let path = root.join("wosy.toml");
+         let content = fs::read_to_string(&path)
+             .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+@@ -1294,7 +1487,8 @@ impl ProjectContext {
+                 scalar_string(package, "default_target")?
+             }
+         };
+-        Self::from_manifest(root, &selected, document.as_table())
++        let project = Self::from_manifest(root, &selected, document.as_table())?;
++        Ok((selected, project))
      }
 
-+    #[cfg(feature = "internal-checker")]
-+    #[doc(hidden)]
-+    pub fn read_package_identity(manifest: &Path) -> Result<String, String> {
-+        let content = fs::read_to_string(manifest).map_err(|error| error.to_string())?;
-+        Self::package_identity_from_text(content)
-+    }
-+
-+    #[cfg(feature = "internal-checker")]
-+    fn package_identity_from_text(content: String) -> Result<String, String> {
-+        let document = toml_edit::ImDocument::parse(content).map_err(|error| error.to_string())?;
-+        let package = document.get("package").and_then(Item::as_table)
-+            .ok_or_else(|| "package is missing from wosy.toml".to_owned())?;
-+        let name = scalar_string(package, "name")?;
-+        if name.is_empty() || name.trim() != name {
-+            return Err("package name must not be empty or padded".to_owned());
+     pub fn from_manifest(
+@@ -1395,6 +1589,47 @@ pub fn discover_root(start: &Path) -> Result<PathBuf, String> {
+
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn comptime_semantic_observation_preserves_legacy_key_encoding() {
++        let mut observation = super::ArtifactComptimeObservation {
++            source_root: [1; 32], result_root: [2; 32], configuration_inputs: [3; 32],
++            site: "zeta".into(), watches: Vec::new(), additional_sites: Vec::new(),
++            observed_evaluators: Vec::new(),
++        };
++        for multi_site in [false, true] {
++            if multi_site {
++                observation.additional_sites.push(super::ArtifactComptimeSiteObservation {
++                    site: "alpha".into(), watches: Vec::new(),
++                });
++            }
++            observation.observed_evaluators.clear();
++            let legacy = serde_json::to_vec(&observation).unwrap();
++            let recovered: super::ArtifactComptimeObservation = serde_json::from_slice(&legacy).unwrap();
++            assert!(recovered.observed_evaluators.is_empty());
++            observation.observed_evaluators.push(super::ObservedArtifactEvaluator {
++                key: [4; 32], result: [5; 32], fragment_ir: [6; 32], module: [7; 32], terminal: [8; 32], typed_result_shape: None, typed_scalar: None,
++            });
++            assert_eq!(serde_json::to_vec(&observation.semantic_observation()).unwrap(), legacy);
++            assert!(observation.semantic_observation() == recovered.semantic_observation());
++            let mut partial = serde_json::to_value(&observation).unwrap();
++            partial["observed_evaluators"] = serde_json::json!([]);
++            let partial: super::ArtifactComptimeObservation = serde_json::from_value(partial).unwrap();
++            assert!(partial.semantic_observation() == recovered.semantic_observation());
++            assert!(partial.observed_evaluators.is_empty());
++            let one_evaluator = observation.observed_evaluators[0].clone();
++            let mut second_evaluator = one_evaluator.clone();
++            second_evaluator.key[0] = 9;
++            observation.observed_evaluators.push(second_evaluator);
++            let mut partial = serde_json::to_value(&observation).unwrap();
++            partial["observed_evaluators"].as_array_mut().unwrap().pop();
++            let partial: super::ArtifactComptimeObservation = serde_json::from_value(partial).unwrap();
++            assert!(partial.semantic_observation() == recovered.semantic_observation());
++            assert_eq!(partial.observed_evaluators, [one_evaluator]);
++            assert_eq!(serde_json::from_slice::<super::ArtifactComptimeObservation>(
++                &serde_json::to_vec(&observation).unwrap()).unwrap(), observation);
 +        }
-+        Ok(name)
 +    }
 +
-+    #[cfg(feature = "internal-checker")]
-+    #[doc(hidden)]
-+    pub fn declared_package_source_root(document: &toml_edit::Table) -> Result<PackageRelativePath, String> {
-+        let table = document.get("package").and_then(Item::as_table)
-+            .ok_or_else(|| "package is missing from wosy.toml".to_owned())?;
-+        let path = scalar_string(table, "source_root")?;
-+        PackageRelativePath::new(path.into())
-+    }
-+
-     pub fn source_path(&self) -> PathBuf {
-         self.root.join(&self.source_root)
-     }
-@@ -1542,6 +1725,7 @@ mod tests {
+     use super::*;
+     use std::path::PathBuf;
+
+@@ -1506,6 +1741,9 @@ mod tests {
+             },
+             executable: PathBuf::from("main"),
              source_observations: observations,
-             comptime: None,
-         committed_builder_output: None,
++            comptime: None,
++        committed_builder_output: None,
 +        direct_builder_entry: None,
          })
          .expect("artifact manifest serialization");
@@ -19763,7 +19872,7 @@ index 0000000..f455aa1
 +    }
 +}
 diff --git a/crates/wosy-protocol/src/comptime_result.rs b/crates/wosy-protocol/src/comptime_result.rs
-index a7c2a89..fc5ccbb 100644
+index a7c2a89..a37d159 100644
 --- a/crates/wosy-protocol/src/comptime_result.rs
 +++ b/crates/wosy-protocol/src/comptime_result.rs
 @@ -57,6 +57,16 @@ fn identify(domain: &str, value: &impl Serialize) -> Result<NodeId, serde_json::
@@ -19849,14 +19958,14 @@ index a7c2a89..fc5ccbb 100644
 +
 +        let evaluator = |result: ComptimeResult| wosy_project::ObservedArtifactEvaluator {
 +            key: result.key_identity().0, result: result.identity().0,
-+            fragment_ir: [0; 32], module: [0; 32], terminal: [0; 32], typed_scalar: None,
++            fragment_ir: [0; 32], module: [0; 32], terminal: [0; 32], typed_result_shape: None, typed_scalar: None,
 +        };
 +        let mut recorded = wosy_project::ArtifactComptimeObservation {
 +            source_root: id(95).0, result_root: first.0.identity().0, configuration_inputs: [0; 32],
 +            site: "measure".into(), watches: Vec::new(), additional_sites: Vec::new(),
 +            observed_evaluators: vec![evaluator(b), evaluator(a)],
 +        };
-+        let readback = |observation| ComptimeResultRoot::comparable_observed_artifact_members(
++        let readback = |observation: &wosy_project::ArtifactComptimeObservation| ComptimeResultRoot::comparable_observed_artifact_members(
 +            observation, "app", "release").unwrap();
 +        assert_eq!(readback(&recorded), Some(first.1));
 +        recorded.source_root = id(96).0;
@@ -19870,6 +19979,15 @@ index a7c2a89..fc5ccbb 100644
      #[test]
      fn exact_watch_and_tool_inputs_are_in_the_key() {
          let first = inputs().key().unwrap();
+@@ -246,7 +310,7 @@ mod tests {
+         let record = wosy_project::ObservedArtifactEvaluator {
+             key: key.identity().0, result: result.identity().0, fragment_ir: id(1).0,
+             module: id(19).0, terminal: id(20).0,
+-            typed_scalar: Some(wosy_project::ObservedArtifactTypedScalar {
++            typed_result_shape: None, typed_scalar: Some(wosy_project::ObservedArtifactTypedScalar {
+                 resolved_type: id(15).0, site: "select".into(), value: scalar.clone(),
+             }),
+         };
 @@ -291,3 +355,23 @@ mod tests {
              Err(ComptimeIdentityError::ForeignTargetOrProfile)));
      }
