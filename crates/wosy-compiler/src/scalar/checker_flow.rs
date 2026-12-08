@@ -12099,7 +12099,11 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 }
                 if axis < roots.parameters && !preserve_entry {
                     #[cfg(feature = "internal-checker")]
-                    let has_blocking_alias = if structure.checker_selected_snapshots.is_empty() {
+                    let has_blocking_alias = if structure.checker_selected_snapshots.is_empty()
+                        && !(super::checker_project::closed_array_extent_history(calls)
+                            && roots.axes.iter().any(|(binding,_)|
+                                matches!(binding.kind, super::ReferenceBindingKind::CheckerSnapshotField(_))))
+                    {
                         path.axis_has_alias(axis)
                     } else {
                         // Hidden aliases preserve a construction-time capture,
@@ -12130,11 +12134,13 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     };
                     let immutable_extent = calls.assignments.is_empty()
                         && calls.call_occurrences.iter().all(|site| calls.array_extent_operand(site.ordinal).is_some());
+                    let capture_extent = !calls.assignments.is_empty()
+                        && super::checker_project::closed_array_extent_history(calls);
                     let mut computed = None;
                     if let Some(CheckerIntegerCallArgument::AffineLexical { source, steps }) =
                         structure.checker_runtime_array_affine_lengths.get(length)
                     {
-                        if !immutable_extent { return None; }
+                        if !immutable_extent && !capture_extent { return None; }
                         let PlainNameIdentity::Lexical(binding) = calls.prepared_plain_name(*source)? else { return None; };
                         let (axis,ty) = roots.lookup(binding)?;
                         if *ty != ScalarType::U64 { return None; }
@@ -12154,10 +12160,15 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         }
                         computed = Some(RuntimeArrayExtent::ImmutableAffine(axis,Rc::new(composed)));
                     }
+                    let capture = if capture_extent && literal.is_none()
+                        && (lexical.is_some() || computed.is_some())
+                    {
+                        Some((roots.axes.len(),structure.checker_runtime_array_captures.get(owner)?))
+                    } else { None };
                     for row in &mut path.0 {
-                        let extent = match (&literal, lexical, &computed) {
+                        let mut extent = match (&literal, lexical, &computed) {
                             (Some(value), _, _) => RuntimeArrayExtent::Observed(Rc::clone(value)),
-                            (None, Some(axis), None) if immutable_extent => {
+                            (None, Some(axis), None) if immutable_extent || capture_extent => {
                                 row.get(axis)?;
                                 RuntimeArrayExtent::ImmutableAxis(axis)
                             }
@@ -12169,8 +12180,30 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             (None,None,Some(extent)) => extent.clone(),
                             _ => return None,
                         };
+                        if let Some((hidden,_)) = capture {
+                            // Freeze the allocation's value at the real declaration.
+                            // Later scalar writes update the lexical binding, not
+                            // this stored alias to its previous value.
+                            if row.cells.len()!=hidden { return None; }
+                            match &extent {
+                                RuntimeArrayExtent::ImmutableAxis(axis) =>
+                                    row.append_alias(*axis,Rc::clone(row.get(*axis)?)),
+                                RuntimeArrayExtent::ImmutableAffine(axis,transform) => {
+                                    let work=roots.ordinary_local_work.get_or_insert(0);
+                                    let plan=row.prepare_affine(*axis,row.get(*axis)?,transform,work)?;
+                                    row.append_affine(plan);
+                                    roots.affine_work.get_or_insert(0);
+                                }
+                                _=>return None,
+                            }
+                            extent=RuntimeArrayExtent::ImmutableAxis(hidden);
+                        }
                         let extents = row.runtime_array_extents.get_or_insert_with(|| Rc::new(HashMap::new()));
                         if Rc::make_mut(extents).insert(owner.clone(), extent).is_some() { return None; }
+                    }
+                    if let Some((_,binding))=capture {
+                        roots.add(binding,&ScalarType::U64);
+                        roots.allow_ordinary_affine_overwrites=true;
                     }
                     continue;
                 }

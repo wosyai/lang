@@ -6513,6 +6513,8 @@ pub(super) struct OccurrenceStructure {
     #[cfg(feature = "internal-checker")]
     pub(super) checker_runtime_array_affine_lengths: HashMap<OccurrenceOrdinal, CheckerIntegerCallArgument>,
     #[cfg(feature = "internal-checker")]
+    pub(super) checker_runtime_array_captures: HashMap<ReferenceBindingId, ReferenceBindingId>,
+    #[cfg(feature = "internal-checker")]
     pub(super) checker_ordinary_directive_calls: HashMap<OccurrenceOrdinal, CheckerOrdinaryDirectiveCall>,
     #[cfg(feature = "internal-checker")]
     pub(super) checker_completed_return_comparisons: HashMap<OccurrenceOrdinal, CheckerCompletedReturnComparison>,
@@ -6780,6 +6782,8 @@ impl OccurrenceStructure {
             checker_runtime_array_lengths: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             checker_runtime_array_affine_lengths: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            checker_runtime_array_captures: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             checker_snapshot_locals: HashMap::new(),
             #[cfg(feature = "internal-checker")]
@@ -11305,6 +11309,9 @@ impl StructuralWalker<'_, '_> {
                             if length.position == 0 && length.ty == ScalarType::U64 {
                                 let resolver = callable.target_resolver;
                                 let id = lexical.reference_id(resolver.source, resolver.function_span);
+                                self.structure.checker_runtime_array_captures.insert(id.clone(),ReferenceBindingId {
+                                    kind: ReferenceBindingKind::CheckerSnapshotField(0), ..id.clone()
+                                });
                                 self.structure.checker_runtime_array_lengths
                                     .insert((position.block, position.item), (id, length.expression));
                             }

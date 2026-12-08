@@ -18028,7 +18028,8 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
 
 #[cfg(feature = "internal-checker")]
 pub(super) fn closed_array_extent_history(body: &FunctionCallSites) -> bool {
-    !body.structure.checker_runtime_array_lengths.is_empty() && body.checker_returns_unit() && body.assignments.is_empty()
+    !body.structure.checker_runtime_array_lengths.is_empty() && body.checker_returns_unit()
+        && (body.assignments.is_empty() || closed_startup_lexical_literal_writes(body))
         && body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty))
         && body.arms.is_empty() && body.allocation_length_calls.is_empty() && body.callable_escapes.is_empty()
         && !body.structure.has_ordinary_contextual_places() && body.structure.module_storage_uses.is_empty()
