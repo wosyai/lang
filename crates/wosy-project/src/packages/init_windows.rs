@@ -53,6 +53,83 @@ impl ScaffoldStage {
     }
 }
 
+// GetSecurityInfo returns a self-relative SECURITY_DESCRIPTOR. Comparing
+// offsets or unused ACL padding is not comparing access rules. Preserve owner,
+// group, all control flags, presence/null ACL distinctions, revision and the
+// full ordered ACEs. Only storage layout and unused backing bytes are ignored.
+#[derive(Debug, Eq, PartialEq)]
+struct DescriptorFingerprint<'a> {
+    revision: u8,
+    control: u16,
+    resource_manager_control: Option<u8>,
+    owner: Option<&'a [u8]>,
+    group: Option<&'a [u8]>,
+    sacl: Option<(u8, Vec<&'a [u8]>)>,
+    dacl: Option<(u8, Vec<&'a [u8]>)>,
+}
+
+fn descriptor_fingerprint(bytes: &[u8]) -> io::Result<DescriptorFingerprint<'_>> {
+    const SELF_RELATIVE: u16 = 0x8000;
+    const RESOURCE_MANAGER_CONTROL_VALID: u16 = 0x4000;
+    let invalid = || io::Error::other("invalid Windows self-relative security descriptor");
+    let control = read_u16(bytes, 2).ok_or_else(invalid)?;
+    if bytes.len() < 20 || bytes[0] != 1 || control & SELF_RELATIVE == 0 {
+        return Err(invalid());
+    }
+    let component = |at: usize| -> io::Result<Option<&[u8]>> {
+        let offset = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        if offset == 0 { return Ok(None); }
+        if offset < 20 || offset % 4 != 0 { return Err(invalid()); }
+        bytes.get(offset..).map(Some).ok_or_else(invalid)
+    };
+    let sid = |at: usize| -> io::Result<Option<&[u8]>> {
+        let Some(sid) = component(at)? else { return Ok(None) };
+        if sid.first() != Some(&1) { return Err(invalid()); }
+        let subauthorities = *sid.get(1).ok_or_else(invalid)? as usize;
+        sid.get(..8 + subauthorities * 4).map(Some).ok_or_else(invalid)
+    };
+    let acl = |at: usize| -> io::Result<Option<(u8, Vec<&[u8]>)>> {
+        let Some(acl) = component(at)? else { return Ok(None) };
+        let length = read_u16(acl, 2).ok_or_else(invalid)? as usize;
+        let count = read_u16(acl, 4).ok_or_else(invalid)? as usize;
+        let acl = acl.get(..length).filter(|acl| acl.len() >= 8 && count <= (acl.len() - 8) / 4)
+            .ok_or_else(invalid)?;
+        let mut position = 8usize;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let size = read_u16(acl, position + 2).filter(|size| *size >= 4 && *size % 4 == 0)
+                .ok_or_else(invalid)? as usize;
+            let end = position + size;
+            entries.push(acl.get(position..end).ok_or_else(invalid)?);
+            position = end;
+        }
+        Ok(Some((acl[0], entries)))
+    };
+    Ok(DescriptorFingerprint {
+        revision: bytes[0], control,
+        resource_manager_control: (control & RESOURCE_MANAGER_CONTROL_VALID != 0).then_some(bytes[1]),
+        owner: sid(4)?, group: sid(8)?, sacl: acl(12)?, dacl: acl(16)?,
+    })
+}
+
+fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(bytes.get(offset..offset + 2)?.try_into().ok()?))
+}
+
+fn verify_inherited_descriptor(before: &[u8], after: &[u8]) -> io::Result<()> {
+    let before = descriptor_fingerprint(before)?;
+    let after = descriptor_fingerprint(after)?;
+    if before != after {
+        return Err(io::Error::other(format!(
+            "staged entry did not retain destination ACL (owner changed: {}; group changed: {}; control changed: {}; DACL changed: {}; SACL changed: {})",
+            u8::from(before.owner != after.owner), u8::from(before.group != after.group),
+            u8::from(before.control != after.control || before.resource_manager_control != after.resource_manager_control),
+            u8::from(before.dacl != after.dacl), u8::from(before.sacl != after.sacl),
+        )));
+    }
+    Ok(())
+}
+
 struct Entry {
     name: &'static str,
     handle: File,
@@ -88,10 +165,7 @@ impl Entry {
         let stage_empty = || -> io::Result<()> {
             let inherited = security(&file)?;
             rename_owned_no_replace(&file, stage, name)?;
-            if security(&file)? != inherited {
-                return Err(io::Error::other("staged entry did not retain the destination ACL"));
-            }
-            Ok(())
+            verify_inherited_descriptor(&inherited, &security(&file)?)
         };
         if let Err(cause) = stage_empty() {
             return Err(match remove_owned(&file) {
@@ -232,6 +306,31 @@ mod tests {
 
     impl Drop for Scratch {
         fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn inherited_acl_comparison_ignores_layout_but_not_access_rules() {
+        // Descriptors contain an empty owner/group set and one bounded ACE.
+        fn descriptor(acl_start: usize, spare: usize, mask: u8) -> Vec<u8> {
+            let mut result = vec![0; acl_start + 16 + spare];
+            result[0] = 1;
+            result[2..4].copy_from_slice(&0x8004u16.to_le_bytes());
+            result[16..20].copy_from_slice(&(acl_start as u32).to_le_bytes());
+            let acl = &mut result[acl_start..];
+            acl[0] = 2;
+            acl[2..4].copy_from_slice(&((16 + spare) as u16).to_le_bytes());
+            acl[4..6].copy_from_slice(&1u16.to_le_bytes());
+            acl[10..12].copy_from_slice(&8u16.to_le_bytes());
+            acl[12] = mask;
+            result
+        }
+        let first = descriptor(20, 0, 1);
+        let mut repacked = descriptor(28, 8, 1);
+        verify_inherited_descriptor(&first, &repacked).unwrap();
+        assert!(verify_inherited_descriptor(&first, &descriptor(20, 0, 2)).is_err());
+        repacked[3] ^= 0x10; // DACL protection must not silently change.
+        assert!(verify_inherited_descriptor(&first, &repacked).is_err());
+        assert!(verify_inherited_descriptor(&first, &first[..24]).is_err());
     }
 
     #[test]
