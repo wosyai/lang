@@ -98,6 +98,15 @@ impl<'a> Machine<'a> {
                 tracker.borrow().work.set(fuel);
                 Some(([Rc::clone(row.get(0)?),Rc::clone(row.get(1)?)],orders))
             } else {None};
+            let wide=symbolic && super::super::checker_project::closed_wide_selected_scalar(body)
+                && row.len()==body.boundary.parameters.len();
+            let selected_wide_entry=if wide {
+                row.allow_wide_order=true;
+                let mut fuel=tracker.borrow().work.get();
+                let orders=row.formal_orders(row.len(),&mut fuel)?;
+                tracker.borrow().work.set(fuel);
+                Some((row.cells.clone(),orders))
+            } else {None};
             let inputs=if shared_factor {vec![Rc::clone(row.get(0)?)]} else {row.cells.clone()};
             let mut cursor = match inputs.as_slice() {
                 // Affine-linked actual arguments have one independent entry axis.
@@ -108,10 +117,12 @@ impl<'a> Machine<'a> {
                     row.projected_from = 1;
                     ExactCallCursor::with_rows(body, &result.ty, IntegerInputs(vec![row]), None, Some([0,1]))?
                 }
+                _ if wide=>ExactCallCursor::with_row(body,&result.ty,row,None)?,
                 _ => return None,
             };
             cursor.roots.callable_history = Some(tracker);
             cursor.selected_ordered_entry=selected_ordered_entry;
+            cursor.selected_wide_entry=selected_wide_entry;
             if result.ty==ScalarType::Bool {
                 cursor.roots.ordinary_comparison_work=Some(0);
                 cursor.roots.allow_extended_scalar_locals=true;
@@ -488,6 +499,57 @@ pub(in super::super) fn drive_finite_history<'p>(
                 frame.pending = None;
                 continue;
             }
+            if let ExactCallEffect::Scalar {binding:Some(binding),ty,..}=pending.effect {
+                if is_integer_type(ty) && signature.parameters.len()>2
+                    && body.structure.checker_integer_call_locals.values().any(|origin|origin.call==site && &origin.binding==binding)
+                {
+                    if actual_storage.is_some() || !pending.receipts.is_empty() || !pending.computed.is_empty()
+                        || signature.parameters.iter().any(|parameter|!is_integer_type(parameter))
+                        || roots.lookup(binding).is_some()
+                    {return None;}
+                    let FiniteHistoryCall::Direct(child)=resolve(target,body,site,signature,None)? else {return None;};
+                    let callee=body_of(child)?;
+                    if !super::super::checker_project::closed_wide_selected_scalar(callee) {return None;}
+                    let span=body.occurrences.get(site.0)?.span;
+                    if pending.row==0 && pending.grouped.is_none() {
+                        pending.grouped=Some((PreparedGroupedArguments {operands:Vec::new(),destinations:None},VecDeque::new()));
+                        pending.route=Some(FiniteHistoryCall::Direct(child));
+                    }
+                    let (_,receipts)=pending.grouped.as_mut()?;
+                    if receipts.len()!=pending.row {return None;}
+                    if let Some(row)=cursor.path.0.get(pending.row) {
+                        let mut fuel=work.get();
+                        let (operands,mut entry)=project_wide_scalar_call(body,site,signature,roots,row,&mut fuel)?;
+                        work.set(fuel);
+                        if operands.len()!=signature.parameters.len() {return None;}
+                        let mut tracker=histories.borrow_mut();
+                        let call=tracker.boundary(span,false);
+                        tracker.append(&mut entry,call);
+                        drop(tracker);
+                        pending.row+=1;
+                        stack.push(Frame {target:child,machine:Machine::enter(callee,&histories,
+                            Some(CallableHistoryEntry(IntegerInputs(vec![entry]))),true,
+                            field_read,array_read,math_call,scalar_getter,provider_call)?,pending:None});
+                        continue;
+                    }
+                    if pending.row!=cursor.path.0.len() {return None;}
+                    let returned=histories.borrow().boundary(span,true);
+                    let mut fuel=work.get();
+                    for (row,lanes) in std::mem::take(&mut cursor.path.0).into_iter().zip(std::mem::take(receipts)) {
+                        let (operands,_)=project_wide_scalar_call(body,site,signature,roots,&row,&mut fuel)?;
+                        let [lane]:[GroupedReturnLane;1]=lanes.try_into().ok()?;
+                        let mut output=apply_grouped_lane(&row,&operands,None,1,roots.axes.len(),lane,&mut fuel)?;
+                        for row in &mut output.0 {histories.borrow_mut().append(row,returned.clone());}
+                        cursor.path.0.append(&mut output.0);
+                    }
+                    work.set(fuel);
+                    roots.add(binding,ty);
+                    roots.ordinary_comparison_work.get_or_insert(0);
+                    if cursor.path.0.iter().any(|row|row.affine.is_some()) {roots.affine_work.get_or_insert(0);}
+                    frame.pending=None;
+                    continue;
+                }
+            }
             if let Some(row) = cursor.path.0.get(pending.row) {
                 if row.symbolic_order() && !matches!(pending.effect,ExactCallEffect::Unit(_))
                     && !matches!((pending.effect,signature.parameters.as_slice()),
@@ -778,6 +840,10 @@ pub(in super::super) fn drive_finite_history<'p>(
                             || cursor.roots.ready_callback_argument_offset != 0 { return None; }
                         return Some(CallableHistoryCompletion::Exhausted(observed.get() || active));
                     }
+                    ExactCallProgress::Done {active:false,result:ActualCallResult::Unit}
+                        if !independent && cursor.selected_wide_entry.is_some()=>{
+                        Outcome::Group(vec![cursor.selected_wide_receipt.take()?])
+                    }
                     ExactCallProgress::Done { active, result } if !independent && (boolean || !active || requirements || cursor.roots.projected_history_prunes.is_some()) => {
                         observed.set(observed.get() || active);
                         let Machine::Scalar { cursor, inputs } = stack.pop()?.machine else { return None; };
@@ -906,6 +972,20 @@ fn authenticated_group_arguments(
             }
             Some(Atom::Literal(value))
         }).collect()
+}
+
+fn project_wide_scalar_call(
+    body:&FunctionCallSites, site:OccurrenceOrdinal, signature:&CheckedCallSignature,
+    roots:&IntegerRoots<'_>, row:&IntegerRow, work:&mut usize,
+)->Option<(Vec<Atom>,IntegerRow)> {
+    let path=IntegerInputs(vec![row.clone()]);
+    let operands=projected_unit_operands(body,site,signature,roots,&path,&[],work,0)?
+        .into_iter().map(|operand| match operand {
+            CallableHistoryOperand::Axis(_,axis)=>Atom::Axis(axis),
+            CallableHistoryOperand::Exact((_,value))=>Atom::Literal(value.clone()),
+        }).collect::<Vec<_>>();
+    let entry=project_grouped_parent(row,&operands,&signature.parameters,work)?;
+    Some((operands,entry))
 }
 
 struct PreparedGroupedArguments {

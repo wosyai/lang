@@ -13558,8 +13558,12 @@ impl StructuralWalker<'_, '_> {
                     ResolvedCallTarget::LocalCallable(_) => false,
                     ResolvedCallTarget::ModuleCallable {source:owner,declaration_span,concrete:ConcreteCallSelection::Declaration}=>{
                         let proof_targets=&walk.target_resolver.declarations.checker_proof_targets;
+                        // A same-source typed direct call can retain the
+                        // original operand roster without a named theorem.
+                        // This does not admit any particular result or scope:
+                        // the selected child's checked shape still decides.
                         if !self.structure.checker_direct_targets.contains_key(&call)
-                            || !(grouped_receipt || proof_targets.contains(&(owner,*declaration_span))
+                            || !(owner==source || grouped_receipt || proof_targets.contains(&(owner,*declaration_span))
                                 || proof_targets.contains(&(source,walk.checker_name_span)))
                         {return None;}
                         owner.project!=source.project || owner.package!=source.package

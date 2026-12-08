@@ -13919,11 +13919,6 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     }));
                 }
                 if let Some(origin) = structure.checker_integer_call_locals.get(&(block, item.position)) {
-                    if origin.arguments.as_slice().len() > 2 {
-                        // Wide canonical calls are only consumed as enrolled
-                        // ranked imports above, never by the generic evaluator.
-                        return None;
-                    }
                     let [receiver] = binding.receivers() else { return None; };
                     #[cfg(feature = "internal-checker")]
                     if let Some(cast) = authored_return.closed_unary_effect(origin.call, ClosedUnaryKind::NonnegativeIndex) {
@@ -13960,6 +13955,10 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             call: origin.call, binding: Some(&origin.binding), ty: &receiver.ty,
                         }));
                     }
+                    // A normalized real or shared-history cursor can own
+                    // a checked tuple above. The legacy mapper here still
+                    // represents only one or two argument coordinates.
+                    if origin.arguments.as_slice().len()>2 {return None;}
                     #[cfg(feature = "internal-checker")]
                     if origin.arguments.as_slice().is_empty()
                         || origin.arguments.as_slice().iter().any(|(_, argument)| matches!(argument,
@@ -14968,6 +14967,10 @@ pub(super) struct ExactCallCursor<'a> {
     #[cfg(feature = "internal-checker")]
     selected_ordered_entry: Option<([Rc<IntegerSet>;2],Vec<difference_bounds::Arc>)>,
     #[cfg(feature = "internal-checker")]
+    selected_wide_entry: Option<(Vec<Rc<IntegerSet>>,Vec<difference_bounds::Arc>)>,
+    #[cfg(feature = "internal-checker")]
+    selected_wide_receipt: Option<GroupedReturnLane>,
+    #[cfg(feature = "internal-checker")]
     allow_empty_scalar_return: bool,
     #[cfg(feature = "internal-checker")]
     tail_call_result: Option<ActualCallResult>,
@@ -15332,6 +15335,10 @@ impl<'a> ExactCallCursor<'a> {
             #[cfg(feature = "internal-checker")]
             selected_ordered_entry:None,
             #[cfg(feature = "internal-checker")]
+            selected_wide_entry:None,
+            #[cfg(feature = "internal-checker")]
+            selected_wide_receipt:None,
+            #[cfg(feature = "internal-checker")]
             selected_receipt_nodes: Vec::new(),
             return_capture_work: 0, projected_slot, projected_pair })
     }
@@ -15610,6 +15617,13 @@ impl<'a> ExactCallCursor<'a> {
         )?;
         if rows.0.is_empty() || rows.0.iter().any(|row|row.len()!=axis+1) {return None;}
         let result=if self.discarded_return==Some(false) {
+            ActualCallResult::Unit
+        } else if let Some((inputs,orders))=&self.selected_wide_entry {
+            let [row]=rows.0.as_slice() else {return None;};
+            let origin=grouped_axis_origin(&self.roots,row,axis,None)?;
+            let receipt=capture_grouped_return_lane(&self.roots,row,vec![origin])?;
+            if &receipt.entry!=inputs || &receipt.orders!=orders {return None;}
+            self.selected_wide_receipt=Some(receipt);
             ActualCallResult::Unit
         } else if let Some(slot)=self.projected_slot {
             let mut pieces=Vec::with_capacity(rows.0.len());

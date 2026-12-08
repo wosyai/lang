@@ -8950,6 +8950,14 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 wosy_syntax::SourceSpan::new(parent.source.clone(), outer_range),
                 wosy_syntax::SourceSpan::new(parent.source.clone(), inner_range), values.clone()));
             Some(values)
+        } else if ACTUAL_STARTUP && !NAMED && parent.source==&owner.source
+            && matches!(effect,ExactCallEffect::Scalar{binding:Some(_),ty,..} if is_integer_type(ty))
+            && closed_wide_selected_scalar(body)
+        {
+            // This starts the same real normalized child cursor as a
+            // narrower selected call; no projection is needed for a singleton.
+            Some(parent.cursor.exact_integer_call_tuple(caller,call,&signature.parameters)
+                .ok_or(ProjectCheck::Unsupported)?)
         } else if ACTUAL_STARTUP && !NAMED && parent.pure_unit_entry.is_some()
             && parent.source == &owner.source && matches!(effect,ExactCallEffect::Unit(_))
             && pure_exact_unit_body(body) && signature.parameters.iter().all(is_integer_type)
@@ -19922,9 +19930,12 @@ fn symbolic_history_call_target(
             closed_terminal_boolean_history(child)
                 || (closed_independent_boolean_root(child) && child.structure.checker_directives.values()
                     .all(|directive| directive.operation == CheckerOperation::Require)));
+    let wide_selected=is_integer_type(&output.ty) && signature.parameters.len()>2
+        && body.structure.checker_integer_call_locals.values().any(|origin|origin.call==site)
+        && calls.function_body(owner,item,None).is_some_and(closed_wide_selected_scalar);
     if (owner == module && caller == item)
         || !(output.ty == ScalarType::Unit || is_integer_type(&output.ty) || boolean_guard)
-        || (output.ty != ScalarType::Unit && !(1..=2).contains(&signature.parameters.len()))
+        || (output.ty != ScalarType::Unit && !(1..=2).contains(&signature.parameters.len()) && !wide_selected)
         || !signature.parameters.iter().all(|ty| is_integer_type(ty) || (boolean_guard && *ty == ScalarType::Bool)
             || (output.ty == ScalarType::Unit && matches!(ty, ScalarType::Bool | ScalarType::F32 | ScalarType::F64)))
     { return None; }
@@ -20154,6 +20165,16 @@ fn closed_pruned_projected_unit_guard(
 #[cfg(feature = "internal-checker")]
 fn declares_factory_provider(caller:&ScalarModule,provider:&ScalarModule)->bool {
     caller.namespace_bindings.iter().any(|module|module.target==provider.source)
+}
+
+#[cfg(feature = "internal-checker")]
+pub(super) fn closed_wide_selected_scalar(body:&FunctionCallSites)->bool {
+    body.boundary.parameters.len()>2 && closed_selected_callable_history(body)
+        && matches!(body.boundary.results.as_slice(),[slot] if is_integer_type(&slot.ty))
+        && body.structure.blocks.get(body.structure.root.0).and_then(|block|block.items.last())
+            .is_some_and(|item|matches!(item.kind,BlockItemKind::FinalOutput(slot)
+                if matches!(body.resolved_call_site(slot.expression).map(|site|&site.target),
+                    Some(ResolvedCallTarget::LocalCallable(_)))))
 }
 
 /// This transport admits only a reached namespace's original typed factory.
