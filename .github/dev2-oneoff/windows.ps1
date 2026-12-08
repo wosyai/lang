@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('preflight','llvm-download','llvm-extract','xml','wasmtime','fetch','build','install','smoke-native','smoke-wasi','git-dependency')]
+    [ValidateSet('preflight','llvm-download','llvm-extract','xml-fetch','xml-extract','xml-build','wasmtime','fetch','build','install','smoke-native','smoke-wasi','git-dependency')]
     [string] $Phase
 )
 
@@ -47,6 +47,49 @@ function Fetch-Verified([string]$Uri, [string]$Path, [string]$Hash) {
     if ((Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash -ine $Hash) { throw "Unexpected archive SHA-256: $Path" }
 }
 
+function Expand-VerifiedXzTar([string]$xzArchive, [string]$destination, [string[]]$members = @()) {
+    # Stream XZ with the runner's preinstalled 7-Zip. Windows BSD tar now
+    # receives an uncompressed tar byte stream, with no extra archive on disk.
+    $sevenZip = Join-Path $env:ProgramFiles '7-Zip/7z.exe'
+    if (!(Test-Path -LiteralPath $sevenZip -PathType Leaf)) { throw 'Hosted runner 7-Zip executable not found' }
+    $decoder = [Diagnostics.ProcessStartInfo]::new()
+    $decoder.FileName = $sevenZip
+    $decoder.UseShellExecute = $false
+    $decoder.RedirectStandardOutput = $true
+    foreach ($arg in @('e','-txz','-so','-bd','-y',$xzArchive)) { $decoder.ArgumentList.Add($arg) }
+    $extractor = [Diagnostics.ProcessStartInfo]::new()
+    $extractor.FileName = "$env:SystemRoot/System32/tar.exe"
+    $extractor.UseShellExecute = $false
+    $extractor.RedirectStandardInput = $true
+    foreach ($arg in (@('-xf','-','-C',$destination) + $members)) {
+        $extractor.ArgumentList.Add($arg)
+    }
+    Write-Host 'Starting runner 7-Zip XZ decoder and streaming tar extractor'
+    $consumer = [Diagnostics.Process]::Start($extractor)
+    $producer = $null
+    try {
+        $producer = [Diagnostics.Process]::Start($decoder)
+        $inputBytes = $consumer.StandardInput.BaseStream
+        try {
+            $producer.StandardOutput.BaseStream.CopyTo($inputBytes, 1048576)
+        } finally {
+            $inputBytes.Dispose()
+        }
+        $producer.WaitForExit()
+        $consumer.WaitForExit()
+        if ($producer.ExitCode -ne 0 -or $consumer.ExitCode -ne 0) {
+            throw "XZ tar extraction failed (7-Zip=$($producer.ExitCode); tar=$($consumer.ExitCode))"
+        }
+    } finally {
+        if ($null -ne $producer) {
+            if (!$producer.HasExited) { $producer.Kill($true) }
+            $producer.Dispose()
+        }
+        if (!$consumer.HasExited) { $consumer.Kill($true) }
+        $consumer.Dispose()
+    }
+}
+
 switch ($Phase) {
     'preflight' {
         [void][IO.Directory]::CreateDirectory($scratch)
@@ -67,71 +110,41 @@ switch ($Phase) {
         $size = (Get-Item -LiteralPath $llvmArchive).Length
         $clock = [Diagnostics.Stopwatch]::StartNew()
         Write-Host "Extracting verified LLVM archive: $size bytes"
-        # Stream XZ with the runner's preinstalled 7-Zip. Windows BSD tar now
-        # receives an uncompressed tar byte stream, with no extra archive on disk.
-        $sevenZip = Join-Path $env:ProgramFiles '7-Zip/7z.exe'
-        if (!(Test-Path -LiteralPath $sevenZip -PathType Leaf)) { throw 'Hosted runner 7-Zip executable not found' }
-        $decoder = [Diagnostics.ProcessStartInfo]::new()
-        $decoder.FileName = $sevenZip
-        $decoder.UseShellExecute = $false
-        $decoder.RedirectStandardOutput = $true
-        foreach ($arg in @('e','-txz','-so','-bd','-y',$llvmArchive)) { $decoder.ArgumentList.Add($arg) }
-        $extractor = [Diagnostics.ProcessStartInfo]::new()
-        $extractor.FileName = "$env:SystemRoot/System32/tar.exe"
-        $extractor.UseShellExecute = $false
-        $extractor.RedirectStandardInput = $true
-        foreach ($arg in @('-xf','-','-C',$scratch,"$llvmId/bin","$llvmId/include","$llvmId/lib")) {
-            $extractor.ArgumentList.Add($arg)
-        }
-        Write-Host 'Starting runner 7-Zip XZ decoder and streaming tar extractor'
-        $consumer = [Diagnostics.Process]::Start($extractor)
-        $producer = $null
-        try {
-            $producer = [Diagnostics.Process]::Start($decoder)
-            $inputBytes = $consumer.StandardInput.BaseStream
-            try {
-                $producer.StandardOutput.BaseStream.CopyTo($inputBytes, 1048576)
-            } finally {
-                $inputBytes.Dispose()
-            }
-            $producer.WaitForExit()
-            $consumer.WaitForExit()
-            if ($producer.ExitCode -ne 0 -or $consumer.ExitCode -ne 0) {
-                throw "LLVM extraction failed (7-Zip=$($producer.ExitCode); tar=$($consumer.ExitCode))"
-            }
-        } finally {
-            if ($null -ne $producer) {
-                if (!$producer.HasExited) { $producer.Kill($true) }
-                $producer.Dispose()
-            }
-            if (!$consumer.HasExited) { $consumer.Kill($true) }
-            $consumer.Dispose()
-        }
+        Expand-VerifiedXzTar $llvmArchive $scratch @("$llvmId/bin","$llvmId/include","$llvmId/lib")
         Write-Host "LLVM archive extracted in $([math]::Round($clock.Elapsed.TotalSeconds, 2)) s"
         Remove-Item -LiteralPath $llvmArchive
         if ((& (Join-Path $llvmBin 'llvm-config.exe') --version) -cne '18.1.8') { throw 'LLVM version differs' }
         if (!(Test-Path -LiteralPath (Join-Path $llvmBin 'wasm-ld.exe'))) { throw 'LLVM archive has no wasm-ld' }
     }
 
-    'xml' {
-        # The official LLVM 18.1.8 static MSVC distribution omits libxml2s.
-        # Rebuild the same version with release producer options, in runner scratch.
-        if (-not (Test-Path -LiteralPath (Join-Path $llvmLib 'libxml2s.lib'))) {
-            Use-Msvc
-            $xmlArchive = Join-Path $scratch 'libxml2.tar.xz'
-            Fetch-Verified 'https://download.gnome.org/sources/libxml2/2.9/libxml2-2.9.12.tar.xz' $xmlArchive '28a92f6ab1f311acf5e478564c49088ef0ac77090d9c719bbc5d518f1fe62eb9'
-            Run-Native 'tar.exe' @('-xf',$xmlArchive,'-C',$scratch)
-            $xml = Join-Path $scratch 'libxml2-2.9.12'
-            $template = Join-Path $xml 'include/libxml/xmlwin32version.h.in'
-            Fetch-Verified 'https://raw.githubusercontent.com/GNOME/libxml2/b48e77cf4f6fa0792c5f4b639707a2b0675e461b/include/libxml/xmlwin32version.h.in' $template '82bf46b7e4883aa5736ce868432b75add5475443bdf5278cfbf0c69aa3b9feb7'
-            $off = 'C14N CATALOG DEBUG DOCB FTP HTML HTTP ICONV ICU ISO8859X LEGACY LZMA MEM_DEBUG MODULES PATTERN PROGRAMS PUSH PYTHON READER REGEXPS RUN_DEBUG SAX1 SCHEMAS SCHEMATRON TESTS THREAD_ALLOC VALID WRITER XINCLUDE XPATH XPTR ZLIB' -split ' '
-            $flags = @($off | ForEach-Object { "-DLIBXML2_WITH_${_}=OFF" }) + @('OUTPUT','THREADS','TREE' | ForEach-Object { "-DLIBXML2_WITH_${_}=ON" })
-            $xmlBuild = Join-Path $scratch 'xml-build'
-            $xmlInstall = Join-Path $scratch 'xml-install'
-            Run-Native 'cmake.exe' (@('-S',$xml,'-B',$xmlBuild,'-G','Ninja','-DCMAKE_BUILD_TYPE=Release',"-DCMAKE_INSTALL_PREFIX=$xmlInstall",'-DCMAKE_C_COMPILER=cl.exe','-DBUILD_SHARED_LIBS=OFF','-DCMAKE_POLICY_VERSION_MINIMUM=3.5') + $flags)
-            Run-Native 'cmake.exe' @('--build',$xmlBuild,'--target','install','--parallel','2')
-            Copy-Item -LiteralPath (Join-Path $xmlInstall 'lib/libxml2s.lib') -Destination $llvmLib
-        }
+    'xml-fetch' {
+        if (Test-Path -LiteralPath (Join-Path $llvmLib 'libxml2s.lib')) { Write-Host 'LLVM already bundles static XML'; break }
+        $xmlArchive = Join-Path $scratch 'libxml2.tar.xz'
+        Fetch-Verified 'https://download.gnome.org/sources/libxml2/2.9/libxml2-2.9.12.tar.xz' $xmlArchive '28a92f6ab1f311acf5e478564c49088ef0ac77090d9c719bbc5d518f1fe62eb9'
+        Write-Host 'libxml2 source archive downloaded and verified'
+    }
+
+    'xml-extract' {
+        if (Test-Path -LiteralPath (Join-Path $llvmLib 'libxml2s.lib')) { break }
+        Expand-VerifiedXzTar (Join-Path $scratch 'libxml2.tar.xz') $scratch
+        $xml = Join-Path $scratch 'libxml2-2.9.12'
+        $template = Join-Path $xml 'include/libxml/xmlwin32version.h.in'
+        Fetch-Verified 'https://raw.githubusercontent.com/GNOME/libxml2/b48e77cf4f6fa0792c5f4b639707a2b0675e461b/include/libxml/xmlwin32version.h.in' $template '82bf46b7e4883aa5736ce868432b75add5475443bdf5278cfbf0c69aa3b9feb7'
+        Write-Host 'libxml2 sources and Windows header template verified'
+    }
+
+    'xml-build' {
+        if (Test-Path -LiteralPath (Join-Path $llvmLib 'libxml2s.lib')) { break }
+        Use-Msvc
+        $xml = Join-Path $scratch 'libxml2-2.9.12'
+        $off = 'C14N CATALOG DEBUG DOCB FTP HTML HTTP ICONV ICU ISO8859X LEGACY LZMA MEM_DEBUG MODULES PATTERN PROGRAMS PUSH PYTHON READER REGEXPS RUN_DEBUG SAX1 SCHEMAS SCHEMATRON TESTS THREAD_ALLOC VALID WRITER XINCLUDE XPATH XPTR ZLIB' -split ' '
+        $flags = @($off | ForEach-Object { "-DLIBXML2_WITH_${_}=OFF" }) + @('OUTPUT','THREADS','TREE' | ForEach-Object { "-DLIBXML2_WITH_${_}=ON" })
+        $xmlBuild = Join-Path $scratch 'xml-build'
+        $xmlInstall = Join-Path $scratch 'xml-install'
+        Run-Native 'cmake.exe' (@('-S',$xml,'-B',$xmlBuild,'-G','Ninja','-DCMAKE_BUILD_TYPE=Release',"-DCMAKE_INSTALL_PREFIX=$xmlInstall",'-DCMAKE_C_COMPILER=cl.exe','-DBUILD_SHARED_LIBS=OFF','-DCMAKE_POLICY_VERSION_MINIMUM=3.5') + $flags)
+        Run-Native 'cmake.exe' @('--build',$xmlBuild,'--target','install','--parallel','2')
+        Copy-Item -LiteralPath (Join-Path $xmlInstall 'lib/libxml2s.lib') -Destination $llvmLib
+        Write-Host 'Static libxml2 installed for LLVM'
     }
 
     'wasmtime' {

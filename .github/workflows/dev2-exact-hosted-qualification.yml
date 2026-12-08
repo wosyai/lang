@@ -31,10 +31,18 @@ jobs:
         timeout-minutes: 24
         shell: pwsh
         run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" llvm-extract'
-      - name: Verify or build the LLVM static XML dependency
+      - name: Download and verify libxml2 sources
         timeout-minutes: 8
         shell: pwsh
-        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" xml'
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" xml-fetch'
+      - name: Extract verified libxml2 sources and check Windows template
+        timeout-minutes: 5
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" xml-extract'
+      - name: Build the required static libxml2 with hosted MSVC
+        timeout-minutes: 8
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" xml-build'
       - name: Verify official Wasmtime
         timeout-minutes: 5
         shell: pwsh
