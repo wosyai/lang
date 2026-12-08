@@ -468,3 +468,11 @@ The direct Check output contract does not change.
 Every script step is checked against the installed built-in CLI argument
 schema before launching the plan. Typos and later-phase commands not provided
 by this compiler cannot trigger a partially executed script.
+
+The catalog identifies the compiler that exports it, rather than the CLI
+version. Git pin observation stops at the filesystem boundary and ignores
+uninitialized .git directories without HEAD while checking real linked
+worktrees through Git. Local qualification: 73 CLI, 38 library, and 26
+storage tests passed; the declared WASI Check evaluator also passed separately.
+The installed end-to-end gate still requires the actual local daemon socket
+on an authorized Linux environment.

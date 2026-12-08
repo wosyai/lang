@@ -9464,7 +9464,7 @@ index 0000000..6ea7244
 +    }
 +}
 diff --git a/crates/wosy-cli/src/main.rs b/crates/wosy-cli/src/main.rs
-index 9974f86..79bd7c6 100644
+index 9974f86..f5587c8 100644
 --- a/crates/wosy-cli/src/main.rs
 +++ b/crates/wosy-cli/src/main.rs
 @@ -1,3 +1,5 @@
@@ -9551,7 +9551,7 @@ index 9974f86..79bd7c6 100644
          #[arg(long, help = "Check only the selected target's main flow")]
          main_flow_only: bool,
          #[arg(long, help = "Check the current package (the default scope)")]
-@@ -86,6 +111,34 @@ enum Command {
+@@ -86,6 +111,27 @@ enum Command {
          #[arg(trailing_var_arg = true)]
          arguments: Vec<String>,
      },
@@ -9575,18 +9575,11 @@ index 9974f86..79bd7c6 100644
 +}
 +
 +fn compiler_references() -> wosy_project::packages::CompilerReferenceCatalog {
-+    // Phase 6 compiles authored Base Wosy directly. The high-to-base Rust
-+    // rule table arrives with the Phase 7 lowering engine; nothing is
-+    // generated for rules that are not implemented by this compiler.
-+    wosy_project::packages::CompilerReferenceCatalog {
-+        compiler_version: env!("CARGO_PKG_VERSION"),
-+        language_version: wosy_protocol::NodeId(*wosy_syntax::base_cst_schema()).hex(),
-+        lowering_rules: &[],
-+    }
++    wosy_compiler::compiler_reference_catalog()
  }
  
  #[derive(Subcommand)]
-@@ -105,11 +158,15 @@ enum DepCommand {
+@@ -105,11 +151,15 @@ enum DepCommand {
  }
  
  fn main() -> ExitCode {
@@ -9603,7 +9596,7 @@ index 9974f86..79bd7c6 100644
          {
              Ok(()) => ExitCode::SUCCESS,
              Err(error) => {
-@@ -117,6 +174,14 @@ fn main() -> ExitCode {
+@@ -117,6 +167,14 @@ fn main() -> ExitCode {
                  ExitCode::from(1)
              }
          },
@@ -9618,7 +9611,7 @@ index 9974f86..79bd7c6 100644
          Command::Dep { command } => {
              let result = match command {
                  DepCommand::Add { source, path } => dep_command(|root| {
-@@ -134,6 +199,14 @@ fn main() -> ExitCode {
+@@ -134,6 +192,14 @@ fn main() -> ExitCode {
                  }
              }
          }
@@ -9633,7 +9626,7 @@ index 9974f86..79bd7c6 100644
          Command::Parse { target } => match parse_command(target.as_deref()) {
              Ok(valid) => {
                  if valid {
-@@ -147,7 +220,8 @@ fn main() -> ExitCode {
+@@ -147,7 +213,8 @@ fn main() -> ExitCode {
                  ExitCode::from(1)
              }
          },
@@ -9643,7 +9636,7 @@ index 9974f86..79bd7c6 100644
              Ok(()) => ExitCode::SUCCESS,
              Err(error) => {
                  eprintln!("wosy: {error}");
-@@ -157,7 +231,7 @@ fn main() -> ExitCode {
+@@ -157,7 +224,7 @@ fn main() -> ExitCode {
          #[cfg(feature = "internal-checker")]
          Command::Check {
              target, profile, main_flow_only, dependencies,
@@ -9652,7 +9645,7 @@ index 9974f86..79bd7c6 100644
              ..
          } => {
              // Clap rejects both scope flags. An omitted scope is exactly the explicit package scope.
-@@ -166,15 +240,21 @@ fn main() -> ExitCode {
+@@ -166,15 +233,21 @@ fn main() -> ExitCode {
              } else {
                  ScalarCheckerScope::CurrentPackage
              };
@@ -9679,7 +9672,7 @@ index 9974f86..79bd7c6 100644
                  check_and_publish(scope, dependencies, Some(limit), |root| {
                      let load = if dependencies {
                          configured_check::check_targets_with_private_authored_limit
-@@ -208,6 +288,11 @@ fn main() -> ExitCode {
+@@ -208,6 +281,11 @@ fn main() -> ExitCode {
                  ExitCode::from(1)
              }
          },
@@ -9691,7 +9684,7 @@ index 9974f86..79bd7c6 100644
      }
  }
  
-@@ -220,7 +305,7 @@ fn dep_command(action: impl FnOnce(&std::path::Path) -> Result<(), String>) -> R
+@@ -220,7 +298,7 @@ fn dep_command(action: impl FnOnce(&std::path::Path) -> Result<(), String>) -> R
  fn parse_command(target: Option<&str>) -> Result<bool, String> {
      let current = env::current_dir().map_err(|error| error.to_string())?;
      let root = discover_root(&current)?;
@@ -9700,7 +9693,7 @@ index 9974f86..79bd7c6 100644
      let source_path = project.source_path();
      let text = fs::read_to_string(&source_path)
          .map_err(|error| format!("failed to read {}: {error}", source_path.display()))?;
-@@ -236,7 +321,24 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
+@@ -236,7 +314,24 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
          relative,
          revision,
      );
@@ -9725,7 +9718,7 @@ index 9974f86..79bd7c6 100644
      persist_cst(
          &root,
          &fresh.result().source.revision,
-@@ -246,13 +348,7 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
+@@ -246,13 +341,7 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
          result: fresh.into_result(),
          diagnostics,
      };
@@ -9740,7 +9733,7 @@ index 9974f86..79bd7c6 100644
      render_diagnostics(
          &output.result.text,
          &output.diagnostics,
-@@ -261,7 +357,122 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
+@@ -261,7 +350,122 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
      Ok(output.diagnostics.is_empty())
  }
  
@@ -9864,7 +9857,7 @@ index 9974f86..79bd7c6 100644
      let current = env::current_dir().map_err(|error| error.to_string())?;
      let root = discover_root(&current)?;
      let (configuration, document) = ProjectConfiguration::load_with_manifest(&root)?;
-@@ -272,68 +483,74 @@ fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
+@@ -272,68 +476,74 @@ fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
      let target_layout = artifact_profile.target_layout().map(scalar_target_layout)?;
      let configuration_identity = project_configuration_identity(document.raw().as_bytes(), &configuration)?;
      drop(document);
@@ -9994,7 +9987,7 @@ index 9974f86..79bd7c6 100644
      Ok(())
  }
  
-@@ -365,62 +582,6 @@ fn write_llvm_partition(path: &std::path::Path, llvm: &LlvmPartition) -> Result<
+@@ -365,62 +575,6 @@ fn write_llvm_partition(path: &std::path::Path, llvm: &LlvmPartition) -> Result<
      Ok(writer.get_ref().identity.finalize().to_hex().to_string())
  }
  
@@ -10057,7 +10050,7 @@ index 9974f86..79bd7c6 100644
  fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Result<u8, String> {
      let current = env::current_dir().map_err(|error| error.to_string())?;
      let root = discover_root(&current)?;
-@@ -432,11 +593,81 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -432,11 +586,81 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
      drop(document);
      let manifest_path =
          artifact_manifest_path(&root, &target_name, profile, &target_profile.main_artifact);
@@ -10141,7 +10134,7 @@ index 9974f86..79bd7c6 100644
      let current_observations = manifest
          .source_observations
          .iter()
-@@ -473,16 +704,17 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -473,16 +697,17 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
          .runners
          .get(&artifact_profile.run_runner)
          .ok_or_else(|| format!("runner {} is missing", artifact_profile.run_runner))?;
@@ -10162,7 +10155,7 @@ index 9974f86..79bd7c6 100644
          || identity.llvm_identity != llvm_identity()
          || identity.builder_toolchain_identity != builder.toolchain_identity
      {
-@@ -494,13 +726,27 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -494,13 +719,27 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
              manifest.executable.display()
          ));
      }
@@ -10197,7 +10190,7 @@ index 9974f86..79bd7c6 100644
  }
  
  fn source_observation_path(observation: &SourceObservation) -> std::path::PathBuf {
-@@ -521,13 +767,38 @@ fn observe_open_source(file: fs::File, path: &std::path::Path) -> Result<Content
+@@ -521,13 +760,38 @@ fn observe_open_source(file: fs::File, path: &std::path::Path) -> Result<Content
  }
  
  mod canonical_loader;
@@ -10236,7 +10229,7 @@ index 9974f86..79bd7c6 100644
  #[cfg(feature = "internal-checker")]
  use configured_check::{InternalCheckEffect, InternalCheckStatus, OrderedCheckEffects};
  
-@@ -859,6 +1130,29 @@ fn compile_project_with_persistence(
+@@ -859,6 +1123,29 @@ fn compile_project_with_persistence(
      target_layout: ScalarTargetLayout,
      persist: Option<canonical_loader::PersistCst>,
      root_exports: Option<&BTreeMap<String, String>>,
@@ -10266,7 +10259,7 @@ index 9974f86..79bd7c6 100644
  ) -> Result<(LlvmPartition, Vec<SourceObservation>), String> {
      let CanonicalProjectInputs {
          declarations,
-@@ -866,7 +1160,11 @@ fn compile_project_with_persistence(
+@@ -866,7 +1153,11 @@ fn compile_project_with_persistence(
          graph,
          texts,
          ..
@@ -10279,7 +10272,7 @@ index 9974f86..79bd7c6 100644
          .map_err(|failure| failure.report("build"))?;
      #[cfg(test)]
      routing_observations::record(|counts| counts.preparations += 1);
-@@ -941,75 +1239,7 @@ fn persist_fresh_cst(
+@@ -941,75 +1232,7 @@ fn persist_fresh_cst(
      root: &std::path::Path,
      fresh: &wosy_syntax::FreshParseResult,
  ) -> Result<(), String> {
@@ -10356,7 +10349,7 @@ index 9974f86..79bd7c6 100644
  }
  
  #[cfg(test)]
-@@ -1186,11 +1416,21 @@ fn check_and_publish(
+@@ -1186,11 +1409,21 @@ fn check_and_publish(
      scope: ScalarCheckerScope, dependencies: bool, limit: Option<std::num::NonZeroUsize>,
      load: impl FnOnce(&std::path::Path) -> Result<Vec<configured_check::ConfiguredCheckReceipt>, configured_check::ConfiguredCheckLoadError>,
  ) -> Result<u8, String> {
@@ -10381,7 +10374,7 @@ index 9974f86..79bd7c6 100644
              LoadError::Canonical(failure) | LoadError::Dormant(failure) => failure.report_check(limit),
              LoadError::Root => "check: invalid project root".to_owned(),
              LoadError::Manifest(error) => format!("check: invalid manifest: {error}"),
-@@ -1200,11 +1440,7 @@ fn check_and_publish(
+@@ -1200,11 +1433,7 @@ fn check_and_publish(
              LoadError::Dependency(error) => format!("check: {error}"),
              LoadError::PackageSourceRoot(error) => format!("check: {error}"),
              LoadError::DormantPath => "check: invalid declared source path".to_owned(),
@@ -10394,7 +10387,7 @@ index 9974f86..79bd7c6 100644
  }
  
  #[cfg(all(test, feature = "internal-checker"))]
-@@ -1217,31 +1453,7 @@ fn publish_configured_check_receipts(
+@@ -1217,31 +1446,7 @@ fn publish_configured_check_receipts(
  }
  
  #[cfg(feature = "internal-checker")]
@@ -10427,7 +10420,7 @@ index 9974f86..79bd7c6 100644
  
  #[cfg(feature = "internal-checker")]
  fn publish_configured_check_receipts_with_limit(
-@@ -1307,378 +1519,6 @@ fn publish_configured_check_receipts_with_limit(
+@@ -1307,378 +1512,6 @@ fn publish_configured_check_receipts_with_limit(
      Ok(if authored_status != 0 { authored_status } else { u8::from(has_failure) })
  }
  
@@ -10806,7 +10799,7 @@ index 9974f86..79bd7c6 100644
  
  fn invoke_direct_with_arguments(
      root: &std::path::Path,
-@@ -1796,6 +1636,11 @@ mod routing_observations {
+@@ -1796,6 +1629,11 @@ mod routing_observations {
  mod tests {
      use super::*;
  
@@ -10818,7 +10811,7 @@ index 9974f86..79bd7c6 100644
      fn snapshot_test_path(name: &str) -> std::path::PathBuf {
          let current_thread = std::thread::current();
          let thread_name = current_thread.name().expect("named test thread");
-@@ -1889,6 +1734,33 @@ mod tests {
+@@ -1889,6 +1727,33 @@ mod tests {
          (project, configuration)
      }
  
@@ -10852,7 +10845,7 @@ index 9974f86..79bd7c6 100644
      fn compile_project_text(
          root: &std::path::Path,
          project: &ProjectContext,
-@@ -6054,6 +5926,33 @@ source_root = "src"
+@@ -6054,6 +5919,33 @@ source_root = "src"
          fs::remove_dir_all(root).unwrap();
      }
  
@@ -15778,6 +15771,47 @@ index dad7bbd..43656c2 100644
          if projection.partition.len() > max_bytes {
              return Err("ordinary LLVM partition exceeds the client byte budget".into());
          }
+diff --git a/crates/wosy-cli/src/source_state/git_pin_observation.rs b/crates/wosy-cli/src/source_state/git_pin_observation.rs
+index 2245ba2..f02cc6c 100644
+--- a/crates/wosy-cli/src/source_state/git_pin_observation.rs
++++ b/crates/wosy-cli/src/source_state/git_pin_observation.rs
+@@ -21,14 +21,21 @@ impl GitPinObservation {
+     /// An ordinary non-Git project returns no Git observation; a present
+     /// repository with failed/invalid Git observations reports an error.
+     pub fn capture(project: &Path) -> Result<Option<Self>> {
++        use std::os::unix::fs::MetadataExt;
+         let project = project.canonicalize()?;
++        let device = fs::metadata(&project)?.dev();
+         let mut expected_owner = None;
+         for parent in project.ancestors() {
+-            match fs::symlink_metadata(parent.join(".git")) {
+-                Ok(meta) if meta.is_dir() || meta.is_file() => {
+-                    expected_owner = Some(parent);
+-                    break;
+-                }
++            if fs::metadata(parent)?.dev() != device { break; }
++            let marker = parent.join(".git");
++            match fs::symlink_metadata(&marker) {
++                Ok(meta) if meta.is_dir() => match fs::metadata(marker.join("HEAD")) {
++                    Ok(_) => { expected_owner = Some(parent); break; }
++                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
++                    Err(error) => return Err(error.into()),
++                },
++                // A linked worktree's .git file is validated by Git itself.
++                Ok(meta) if meta.is_file() => { expected_owner = Some(parent); break; }
+                 Ok(_) => return Err("Git worktree marker must be a directory or regular file".into()),
+                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                 Err(error) => return Err(error.into()),
+@@ -145,7 +152,9 @@ mod tests {
+         let scratch = Scratch(std::env::temp_dir().join(format!("wosy-git-pin-{}-{nonce}", std::process::id())));
+         let root = &scratch.0;
+         fs::create_dir(root).unwrap();
++        fs::create_dir(root.join(".git")).unwrap();
+         assert!(GitPinObservation::capture(root).unwrap().is_none());
++        fs::remove_dir(root.join(".git")).unwrap();
+         let checked = |args: &[&str]| {
+             let out = git(root, args).unwrap();
+             assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
 diff --git a/crates/wosy-cli/src/source_state/semantic_pins.rs b/crates/wosy-cli/src/source_state/semantic_pins.rs
 index a5174dc..933025c 100644
 --- a/crates/wosy-cli/src/source_state/semantic_pins.rs
@@ -19409,7 +19443,7 @@ index 88ad9c6..b4661d6 100644
  
  [dev-dependencies]
 diff --git a/crates/wosy-compiler/src/lib.rs b/crates/wosy-compiler/src/lib.rs
-index e18d592..b1a4b99 100644
+index e18d592..2c0d836 100644
 --- a/crates/wosy-compiler/src/lib.rs
 +++ b/crates/wosy-compiler/src/lib.rs
 @@ -9,6 +9,9 @@ mod scalar;
@@ -19529,9 +19563,9 @@ index e18d592..b1a4b99 100644
 +        scalar::derive_configured_root_scalar_proof_declarations_from_cst(cst)
 +    } else {
 +        scalar::derive_configured_scalar_proof_declarations_from_cst(cst)
-     }
- }
- 
++    }
++}
++
 +#[cfg(feature = "internal-checker")]
 +fn parse_proof_source_for(
 +    source: SourceIdentity, text: String, configured_comments: &[String],
@@ -19540,7 +19574,7 @@ index e18d592..b1a4b99 100644
 +    let output = parsed_source_output(wosy_syntax::parse_proof_module(source, text, configured_comments));
 +    if !output.result.is_valid() {
 +        return Err(output);
-+    }
+     }
 +    let proof = derive(output.result.canonical_cst());
 +    Ok((output.result.text, proof))
 +}
@@ -19548,12 +19582,29 @@ index e18d592..b1a4b99 100644
 +fn parsed_source_output(result: ParseResult) -> ParseOutput {
 +    let diagnostics = parse_diagnostics(&result);
 +    ParseOutput { result, diagnostics }
-+}
-+
+ }
+ 
 +
  pub fn parse_source_with_snapshot(
      source: SourceIdentity,
      text: String,
+@@ -545,3 +622,16 @@ fn project_token(
+ pub fn serialize_publication(publication: &CstPublication) -> Result<String, serde_json::Error> {
+     serde_json::to_string_pretty(publication)
+ }
++
++/// Metadata exported by this exact compiler build for project tooling.
++/// No registry entry exists before its Rust transform is implemented.
++pub fn compiler_reference_catalog() -> wosy_project::packages::CompilerReferenceCatalog {
++    // Base Wosy needs no high-to-base rewrite. The future high-language
++    // lowering engine owns the rules and scenarios exported by this slice.
++    const RULES: &[wosy_project::packages::CompilerLoweringReference] = &[];
++    wosy_project::packages::CompilerReferenceCatalog {
++        compiler_version: env!("CARGO_PKG_VERSION"),
++        language_version: blake3::Hash::from_bytes(*wosy_syntax::base_cst_schema()).to_hex().to_string(),
++        lowering_rules: RULES,
++    }
++}
 diff --git a/crates/wosy-compiler/src/llvm/comptime_stdout.rs b/crates/wosy-compiler/src/llvm/comptime_stdout.rs
 index 7015fdf..e4db439 100644
 --- a/crates/wosy-compiler/src/llvm/comptime_stdout.rs
