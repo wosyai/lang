@@ -2194,14 +2194,16 @@ enum RuntimeArrayExtent {
     // Assigned solely in an immutable local frame. This is the original
     // extent coordinate, not an independently equal-looking range.
     ImmutableAxis(usize),
+    ImmutableAffine(usize, Rc<IntegerAffineTransform>),
 }
 
 #[cfg(feature = "internal-checker")]
 impl RuntimeArrayExtent {
-    fn values<'a>(&'a self,row: &'a IntegerRow) -> Option<&'a IntegerSet> {
+    fn values<'a>(&'a self,row: &'a IntegerRow) -> Option<Cow<'a, IntegerSet>> {
         match self {
-            Self::Observed(values) => Some(values),
-            Self::ImmutableAxis(axis) => row.get(*axis).map(Rc::as_ref),
+            Self::Observed(values) => Some(Cow::Borrowed(values.as_ref())),
+            Self::ImmutableAxis(axis) => row.get(*axis).map(|values| Cow::Borrowed(values.as_ref())),
+            Self::ImmutableAffine(axis, transform) => Some(Cow::Owned(transform.apply(row.get(*axis)?,false))),
         }
     }
 }
@@ -2649,7 +2651,7 @@ impl IntegerRow {
         #[cfg(feature = "internal-checker")]
         if let Some(extents) = &mut self.runtime_array_extents {
             let retired = |extent: &RuntimeArrayExtent|
-                matches!(extent, RuntimeArrayExtent::ImmutableAxis(axis) if *axis >= depth);
+                matches!(extent, RuntimeArrayExtent::ImmutableAxis(axis) | RuntimeArrayExtent::ImmutableAffine(axis, _) if *axis >= depth);
             if extents.values().any(retired) {
                 Rc::make_mut(extents).retain(|_,extent| !retired(extent));
             }
@@ -12128,18 +12130,43 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     };
                     let immutable_extent = calls.assignments.is_empty()
                         && calls.call_occurrences.iter().all(|site| calls.array_extent_operand(site.ordinal).is_some());
+                    let mut computed = None;
+                    if let Some(CheckerIntegerCallArgument::AffineLexical { source, steps }) =
+                        structure.checker_runtime_array_affine_lengths.get(length)
+                    {
+                        if !immutable_extent { return None; }
+                        let PlainNameIdentity::Lexical(binding) = calls.prepared_plain_name(*source)? else { return None; };
+                        let (axis,ty) = roots.lookup(binding)?;
+                        if *ty != ScalarType::U64 { return None; }
+                        let (min,max) = super::typecheck::integer_bounds(ty)?;
+                        let steps = steps.iter().map(|(reflected,offset)| IntegerAffineTransform::unit(*reflected,offset.clone()))
+                            .collect::<Vec<_>>();
+                        let mut composed = IntegerAffineTransform::unit(false,BigInt::from(0));
+                        for step in &steps { composed = step.compose(&composed); }
+                        let work = roots.ordinary_local_work.get_or_insert(0);
+                        for row in &path.0 {
+                            let mut values = Cow::Borrowed(row.get(axis)?.as_ref());
+                            for step in &steps {
+                                step.fits(&values,&min,&max)?;
+                                charge_call_work(work,values.interval_count().saturating_add(1))?;
+                                values = Cow::Owned(step.apply(&values,false));
+                            }
+                        }
+                        computed = Some(RuntimeArrayExtent::ImmutableAffine(axis,Rc::new(composed)));
+                    }
                     for row in &mut path.0 {
-                        let extent = match (&literal, lexical) {
-                            (Some(value), _) => RuntimeArrayExtent::Observed(Rc::clone(value)),
-                            (None, Some(axis)) if immutable_extent => {
+                        let extent = match (&literal, lexical, &computed) {
+                            (Some(value), _, _) => RuntimeArrayExtent::Observed(Rc::clone(value)),
+                            (None, Some(axis), None) if immutable_extent => {
                                 row.get(axis)?;
                                 RuntimeArrayExtent::ImmutableAxis(axis)
                             }
-                            (None, Some(axis)) if row.affine.is_none() && !row.has_closed_radix() => {
+                            (None, Some(axis), None) if row.affine.is_none() && !row.has_closed_radix() => {
                                 let value = row.get(axis)?;
                                 value.singleton_value()?;
                                 RuntimeArrayExtent::Observed(Rc::clone(value))
                             }
+                            (None,None,Some(extent)) => extent.clone(),
                             _ => return None,
                         };
                         let extents = row.runtime_array_extents.get_or_insert_with(|| Rc::new(HashMap::new()));
@@ -12164,6 +12191,12 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                         RuntimeArrayExtent::ImmutableAxis(axis) => {
                                             let (axis,value) = (*axis,Rc::clone(row.get(*axis)?));
                                             row.append_alias(axis,value);
+                                        }
+                                        RuntimeArrayExtent::ImmutableAffine(axis,transform) => {
+                                            let work = roots.ordinary_local_work.get_or_insert(0);
+                                            let plan = row.prepare_affine(*axis,row.get(*axis)?,transform,work)?;
+                                            row.append_affine(plan);
+                                            roots.affine_work.get_or_insert(0);
                                         }
                                     }
                                 }

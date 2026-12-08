@@ -6511,6 +6511,8 @@ pub(super) struct OccurrenceStructure {
     #[cfg(feature = "internal-checker")]
     pub(super) checker_runtime_array_lengths: HashMap<(BlockOrdinal, usize), (ReferenceBindingId, OccurrenceOrdinal)>,
     #[cfg(feature = "internal-checker")]
+    pub(super) checker_runtime_array_affine_lengths: HashMap<OccurrenceOrdinal, CheckerIntegerCallArgument>,
+    #[cfg(feature = "internal-checker")]
     pub(super) checker_ordinary_directive_calls: HashMap<OccurrenceOrdinal, CheckerOrdinaryDirectiveCall>,
     #[cfg(feature = "internal-checker")]
     pub(super) checker_completed_return_comparisons: HashMap<OccurrenceOrdinal, CheckerCompletedReturnComparison>,
@@ -6776,6 +6778,8 @@ impl OccurrenceStructure {
             checker_integer_locals: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             checker_runtime_array_lengths: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            checker_runtime_array_affine_lengths: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             checker_snapshot_locals: HashMap::new(),
             #[cfg(feature = "internal-checker")]
@@ -10806,6 +10810,14 @@ impl StructuralWalker<'_, '_> {
                         position: receiver,
                     },
                 )?;
+                #[cfg(feature = "internal-checker")]
+                if self.occurrence_typing.checker_directives_enabled()
+                    && matches!(self.mode, WalkMode::CallableAllocationLength(_))
+                {
+                    if let Some(origin) = self.checked_affine_lexical_origin(expression,length,&ScalarType::U64) {
+                        self.structure.checker_runtime_array_affine_lengths.insert(expression,origin);
+                    }
+                }
                 Ok(BindingAllocationLengthSlot {
                     position: receiver,
                     expression,
@@ -10876,7 +10888,7 @@ impl StructuralWalker<'_, '_> {
     }
 
     #[cfg(feature = "internal-checker")]
-    fn checked_affine_call_argument(
+    fn checked_affine_lexical_origin(
         &self, mut site:OccurrenceOrdinal, mut expression:&ScalarExpression, ty:&ScalarType,
     ) -> Option<CheckerIntegerCallArgument> {
         use super::checker_flow::concrete_integer_literal;
@@ -10962,7 +10974,7 @@ impl StructuralWalker<'_, '_> {
                     if arguments.len() == 1 && self.structure.checker_integer_call_subtractions.contains_key(argument) =>
                     CheckerIntegerCallArgument::RankedSelfDescent,
                 #[cfg(feature = "internal-checker")]
-                ScalarExpression::Binary { .. } => self.checked_affine_call_argument(*argument,expression,parameter)?,
+                ScalarExpression::Binary { .. } => self.checked_affine_lexical_origin(*argument,expression,parameter)?,
                 _ => return None,
             };
             Some((*argument, origin))
