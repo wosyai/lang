@@ -6805,6 +6805,26 @@ fn emit_checked_access_call<'ctx>(
     Ok(())
 }
 
+// The authored guard module has tiny by-value parameters. Turn their local
+// stack cells into SSA before linking so even unoptimized builds need not
+// spill and reload them at every checked access.
+fn promote_checked_access_parameters(module: &Module<'_>) -> Result<(), String> {
+    use inkwell::llvm_sys::error::{LLVMDisposeErrorMessage, LLVMGetErrorMessage};
+    use inkwell::llvm_sys::transforms::pass_builder::LLVMRunPasses;
+    let options = inkwell::passes::PassBuilderOptions::create();
+    let error = unsafe {
+        // LLVM accepts an absent target machine for target-independent passes.
+        LLVMRunPasses(module.as_mut_ptr(), c"function(mem2reg)".as_ptr(), std::ptr::null_mut(), options.as_mut_ptr())
+    };
+    if error.is_null() {
+        return Ok(());
+    }
+    let message = unsafe { LLVMGetErrorMessage(error) };
+    let text = unsafe { std::ffi::CStr::from_ptr(message) }.to_string_lossy().into_owned();
+    unsafe { LLVMDisposeErrorMessage(message) };
+    Err(format!("cannot promote checked-access parameters: {text}"))
+}
+
 fn link_checked_access_stdlib<'ctx>(
     context: &'ctx Context,
     module: &Module<'ctx>,
@@ -6846,17 +6866,22 @@ fn link_checked_access_stdlib<'ctx>(
             unsafe { function.delete() };
         }
     }
+    promote_checked_access_parameters(&compiled)?;
     module.link_in_module(compiled).map_err(|error| error.to_string())?;
     let panic = module.get_function(CORE_SYSTEM_PANIC_SYMBOL)
         .ok_or("missing checked-access panic runtime declaration")?;
     let noreturn = inkwell::attributes::Attribute::get_named_enum_kind_id("noreturn");
     panic.add_attribute(inkwell::attributes::AttributeLoc::Function, context.create_enum_attribute(noreturn, 0));
+    let inline = inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline");
     for (symbol, _) in helpers {
         if let Some(function) = module.get_function(symbol) {
             if function.count_basic_blocks() == 0 {
                 return Err(format!("checked-access implementation did not link: {symbol}"));
             }
             function.set_linkage(Linkage::Internal);
+            // Inline the existing guard, not an assumption: its comparison
+            // and panic still execute except where LLVM proves them dead.
+            function.add_attribute(inkwell::attributes::AttributeLoc::Function, context.create_enum_attribute(inline, 0));
         }
     }
     Ok(())
