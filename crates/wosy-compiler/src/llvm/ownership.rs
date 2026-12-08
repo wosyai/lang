@@ -259,6 +259,7 @@ pub(super) enum CallableOutputOwner {
 #[derive(Default)]
 pub(super) struct CallableReturnOwners {
     pub(super) regional_pairs: Vec<(usize, usize, Vec<crate::scalar::ScalarStructFieldId>)>,
+    pub(super) regional_borrowed_returns: Vec<(usize, usize, Vec<crate::scalar::ScalarStructFieldId>)>,
     pub(super) dynamic: BTreeSet<usize>,
     // Nothing is inferred from a lack of hidden parameters. Static
     // flags need the same explicit proof of the checked return's origin.
@@ -302,7 +303,10 @@ pub(super) fn callable_return_owners(
         };
         Some((output, owner))
     }).collect();
-    CallableReturnOwners { dynamic, checked, regional_pairs: cfg.regional_return_pairs.clone() }
+    CallableReturnOwners {
+        dynamic, checked, regional_pairs: cfg.regional_return_pairs.clone(),
+        regional_borrowed_returns: cfg.regional_borrowed_returns.clone(),
+    }
 }
 
 pub(super) fn joined_return_binding_types(
@@ -1228,6 +1232,7 @@ pub(super) struct ArrayAllocatorSelection<'ctx> {
     slot: PointerValue<'ctx>,
     alloc_offset: u64,
     release_offset: u64,
+    borrowed: bool,
     region_only: bool,
     initializer_root: bool,
 }
@@ -1249,6 +1254,12 @@ pub(super) fn select_array_allocator<'ctx>(
     let (slot, ty) = state.storage.get(name).cloned()
         .or_else(|| state.globals.get(name).map(|(global, ty)| (global.as_pointer_value(), ty.clone())))
         .ok_or_else(|| format!("missing checked allocator instance {name}"))?;
+    let borrowed = matches!(ty, ScalarType::CheckedReference { .. });
+    let (slot, ty) = if let ScalarType::CheckedReference { inner, .. } = ty {
+        let address = state.builder.build_load(slot.get_type(), slot, "borrowed_allocator_instance")
+            .map_err(builder_error)?.into_pointer_value();
+        (address, *inner)
+    } else { (slot, ty) };
     let ScalarType::Struct(id) = ty else {
         return Err("checked allocator instance lost its structure type".into());
     };
@@ -1264,7 +1275,7 @@ pub(super) fn select_array_allocator<'ctx>(
         crate::scalar::AllocatorReleaseMode::Region(field) => (field, true),
     };
     Ok(Some(ArrayAllocatorSelection { slot, alloc_offset: offset(protocol.allocate)?,
-        release_offset: offset(release)?, region_only,
+        release_offset: offset(release)?, region_only, borrowed,
         initializer_root: state.initializer_nodes.is_some_and(|nodes| nodes.is_module_root_allocator(qualifier)),
     }))
 
@@ -1564,6 +1575,10 @@ fn emit_physical_backing<'ctx, 'module>(
         Some(selection) => {
             if selection.region_only && state.body_call_nodes.is_none() && !selection.initializer_root {
                 return Err("regional allocation has no validated owner in initialization flow".into());
+            }
+            if selection.borrowed {
+                emit_checked_access_call(state, CHECKED_NON_NULL,
+                    &[selection.slot.into()], &[selection.slot.get_type().into()])?;
             }
             let slot = memory::byte_layout_field_pointer(context, state, selection.slot, selection.alloc_offset, "alloc")?;
             let (entry, environment) = load_allocator_field(context, state, slot)?;

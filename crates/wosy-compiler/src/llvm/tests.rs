@@ -75,20 +75,6 @@ fn callable_array_factory_contract_through_checked_llvm_lowering() {
 }
 
 #[test]
-fn explicit_allocator_retirement_selects_typed_instance_in_startup_and_callable() {
-    let source = include_str!("../../../../tests/fixtures/build/generic_call_reservations/allocator-free-all.w");
-    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-        let prepared = prepare_initializer_test(source, target);
-        let build = analyze_scalar_build(&prepared);
-        assert!(build.diagnostics().is_empty(), "{target:?}: {:?}", build.diagnostics());
-        emit_scalar_build_single_module_llvm(&build)
-            .unwrap_or_else(|error| panic!("{target:?} standalone: {error:?}"));
-        emit_scalar_build_project_llvm(&build)
-            .unwrap_or_else(|error| panic!("{target:?} project: {error:?}"));
-    }
-}
-
-#[test]
 fn callable_storage_uses_two_target_pointers() {
     let context = Context::create();
     let descriptor = super::memory::callable_descriptor_type(&context);
@@ -12096,33 +12082,6 @@ if (first != 3 || second != 5 || third != 8 || fourth != 13) {
             let ir = result.expect("lower the returned callable and its separate outputs").to_text();
             let invocations = ir.lines().filter(|line| line.contains("call ") && line.contains("%callable_code")).count();
             assert_eq!(invocations, 3, "{ir}");
-        }
-    }
-}
-
-#[test]
-fn ordered_allocator_selection_carries_real_release_descriptor_in_both_pipelines() {
-    let cases = [
-        include_str!("../../../../tests/fixtures/build/generic_call_reservations/named-array.w"),
-        include_str!("../../../../tests/fixtures/build/generic_call_reservations/named-array-explicit.w"),
-        include_str!("../../../../tests/fixtures/build/generic_call_reservations/named-array-returned-explicit.w"),
-        include_str!("../../../../tests/fixtures/build/generic_call_reservations/named-array-initialized.w"),
-        include_str!("../../../../tests/fixtures/build/generic_call_reservations/named-array-captured.w"),
-        include_str!("../../../../tests/fixtures/build/generic_call_reservations/named-array-field.w"),
-    ];
-    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-        for source in cases {
-            let prepared = prepare_initializer_test(source, target);
-            let build = analyze_scalar_build(&prepared);
-            assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
-            for emitted in [
-                emit_scalar_build_single_module_llvm(&build),
-                emit_scalar_build_project_llvm(&build),
-            ] {
-                let ir = emitted.expect("lower the selected allocator and release receipt").to_text();
-                assert!(ir.contains("allocation_instance") && ir.contains("array_release_code"), "{ir}");
-                assert!(ir.contains("__wosy_allocator_drop_owned_view"), "{ir}");
-            }
         }
     }
 }

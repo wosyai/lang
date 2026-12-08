@@ -58,7 +58,7 @@ impl<'a> InitializerCallNodes<'a> {
         Some(SourceSpan::new(self.source.clone(), *span))
     }
 
-    pub(in crate::scalar) fn module_place_value(&self, place: &ScalarPlace) -> Option<SourceSpan> {
+    pub(crate) fn module_place_value(&self, place: &ScalarPlace) -> Option<SourceSpan> {
         let token = std::ptr::from_ref(place);
         if let Some(qualified) = self.imported_places.get(&token) {
             return Some((*qualified).clone());

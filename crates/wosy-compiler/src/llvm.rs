@@ -29,7 +29,7 @@ use crate::scalar::{
 };
 use crate::{
     BinaryOperator, ScalarAssignment, ScalarBlock, ScalarBlockItem, ScalarBuildValidation,
-    ScalarExpression, ScalarFunction, ScalarItem, ScalarModule, ScalarProject,
+    ScalarExpression, ScalarFunction, ScalarItem, ScalarModule, ScalarPlace, ScalarProject,
     ScalarProjectValidation, ScalarStruct, ScalarTargetLayout, ScalarType, ScalarValidation,
 };
 
@@ -292,6 +292,7 @@ struct EmitState<'ctx, 'module> {
     // SSA instruction. Keep exact producer places for allocator provenance.
     selected_return_places: HashMap<(StructValue<'ctx>, usize), PointerValue<'ctx>>,
     regional_receiving_pairs: Vec<(wosy_syntax::ByteSpan, usize, usize, Vec<crate::scalar::ScalarStructFieldId>)>,
+    regional_borrowed_pairs: Vec<(wosy_syntax::ByteSpan, crate::scalar::ReferenceBindingId, usize, Vec<crate::scalar::ScalarStructFieldId>)>,
     runtime_array_owners: BTreeMap<String, bool>,
     assignment_array_receipts: HashMap<(u32, u32, usize), bool>,
     assignment_checked_receipts: HashMap<(u32, u32, usize), Option<inkwell::values::IntValue<'ctx>>>,
@@ -2652,6 +2653,8 @@ fn store_binding_outputs<'ctx, 'module>(
     if let ScalarExpression::Call { span, .. } = &binding.value {
         let receiver_tokens = state.regional_receiving_pairs.iter().filter(|(call, _, _, _)| call == span)
             .flat_map(|(_, owner, member, _)| [*owner, *member])
+            .chain(state.regional_borrowed_pairs.iter().filter(|(call, _, _, _)| call == span)
+                .map(|(_, _, member, _)| *member))
             .map(|position| binding.receivers.get(position).map(|receiver| receiver.name_span)
                 .ok_or("typed region result has no matched receiver declaration"))
             .collect::<Result<Vec<_>, _>>()?;
@@ -2748,28 +2751,34 @@ fn register_region_projection<'ctx>(
 fn register_startup_region_receivers<'ctx>(
     state: &mut EmitState<'ctx, '_>, binding: &crate::ScalarBinding,
 ) -> Result<(), String> {
-    if !matches!(&binding.value, ScalarExpression::Call { .. }) ||
-        binding.output_origin != ScalarBindingOutputOrigin::SingleExpression
-    {
-        return Ok(());
-    }
+    let ScalarExpression::Call { arguments, .. } = &binding.value else { return Ok(()); };
+    if binding.output_origin != ScalarBindingOutputOrigin::SingleExpression { return Ok(()); }
     let Some(nodes) = state.initializer_nodes else { return Ok(()); };
     let Ok(target @ ModuleInitializationCallTarget::Direct { .. }) = nodes.target(&binding.value) else {
         return Ok(());
     };
     let selected = state.direct_aggregate_symbol(&binding.value, Some(target))?;
     let Some(proven) = state.dynamic_owner_outputs.get(selected) else { return Ok(()); };
+    let slot = |state: &EmitState<'ctx, '_>, position| -> Result<_, String> {
+        let receiver: &crate::ScalarOutputReceiver = binding.receivers.get(position)
+            .ok_or("received startup region has no typed receiver")?;
+        let (global, ty) = state.globals.get(&receiver.name).ok_or("received startup region receiver is not in module storage")?;
+        if ty != &receiver.ty { return Err("received startup region receiver changed type".into()); }
+        Ok((global.as_pointer_value(), ty.clone()))
+    };
     for (owner, member, fields) in proven.regional_pairs.clone() {
-        let slot = |position| -> Result<_, String> {
-            let receiver: &crate::ScalarOutputReceiver = binding.receivers.get(position)
-                .ok_or("received startup region has no typed receiver")?;
-            let (global, ty) = state.globals.get(&receiver.name).ok_or("received startup region receiver is not in module storage")?;
-            if ty != &receiver.ty { return Err("received startup region receiver changed type".into()); }
-            Ok((global.as_pointer_value(), ty.clone()))
-        };
-        let (owner, _) = slot(owner)?;
-        let (member, ty) = slot(member)?;
+        let (owner, _) = slot(state, owner)?;
+        let (member, ty) = slot(state, member)?;
         register_region_projection(state, member, ty, owner, &fields)?;
+    }
+    for (formal, member, fields) in proven.regional_borrowed_returns.clone() {
+        let Some(ScalarExpression::CheckedAddress { place: place @ ScalarPlace::Name { name, .. }, .. }) = arguments.get(formal)
+            else { return Err("startup borrowed region output has no exact owner place".into()); };
+        if nodes.module_place_value(place).is_none() { return Err("startup borrowed region owner was not proved".into()); }
+        let (global, owner) = state.globals.get(name).ok_or("startup borrowed region owner storage disappeared")?;
+        if !matches!(owner, ScalarType::Struct(_)) { return Err("startup borrowed region owner lost its type".into()); }
+        let (member, ty) = slot(state, member)?;
+        register_region_projection(state, member, ty, global.as_pointer_value(), &fields)?;
     }
     Ok(())
 }
@@ -2782,19 +2791,34 @@ fn register_received_region_bindings<'ctx>(
         return Ok(());
     }
     let rows = state.regional_receiving_pairs.iter().filter(|(call, _, _, _)| call == span).cloned().collect::<Vec<_>>();
+    let borrowed = state.regional_borrowed_pairs.iter().filter(|(call, _, _, _)| call == span).cloned().collect::<Vec<_>>();
+    let receiver_slot = |state: &EmitState<'ctx, '_>, position| -> Result<_, String> {
+        let receiver: &crate::ScalarOutputReceiver = binding.receivers.get(position)
+            .ok_or("received region has no authored receiver")?;
+        let token = state.storage.authored_tokens.get(&receiver.name);
+        if token != Some(&receiver.name_span) {
+            return Err("received region place lost its declaration identity".into());
+        }
+        state.storage.get(&receiver.name).cloned().ok_or_else(|| "received region place has no storage".into())
+    };
     for (_, owner, member, fields) in rows {
-        let slot = |position| -> Result<_, String> {
-            let receiver: &crate::ScalarOutputReceiver = binding.receivers.get(position)
-                .ok_or("received region has no authored receiver")?;
-            let token = state.storage.authored_tokens.get(&receiver.name);
-            if token != Some(&receiver.name_span) {
-                return Err("received region place lost its declaration identity".into());
-            }
-            state.storage.get(&receiver.name).cloned().ok_or_else(|| "received region place has no storage".into())
-        };
-        let (owner, _) = slot(owner)?;
-        let (member, ty) = slot(member)?;
+        let (owner, _) = receiver_slot(state, owner)?;
+        let (member, ty) = receiver_slot(state, member)?;
         register_region_projection(state, member, ty, owner, &fields)?;
+    }
+    for (_, owner, member, fields) in borrowed {
+        let mut slots = state.storage.authored_tokens.iter()
+            .filter(|(_, span)| **span == owner.declaration_span)
+            .filter_map(|(name, _)| state.storage.get(name));
+        let (address, ty) = slots.next().cloned().ok_or("borrowed result lost its owner's authored place")?;
+        if slots.next().is_some() {
+            return Err("borrowed result has ambiguous owner storage".into());
+        }
+        let backing = if matches!(ty, ScalarType::CheckedReference { .. }) {
+            state.builder.build_load(address.get_type(), address, "borrowed_region_owner").map_err(builder_error)?.into_pointer_value()
+        } else { address };
+        let (member, ty) = receiver_slot(state, member)?;
+        register_region_projection(state, member, ty, backing, &fields)?;
     }
     Ok(())
 }
@@ -3319,6 +3343,7 @@ fn emit_function<'ctx, 'module>(
         return_owner_slots: BTreeMap::new(),
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: reference_cfg.regional_receiving_pairs.clone(),
+        regional_borrowed_pairs: reference_cfg.regional_borrowed_pairs.clone(),
         runtime_array_owners: BTreeMap::new(),
         assignment_array_receipts: HashMap::new(),
         assignment_checked_receipts: HashMap::new(),
@@ -3350,6 +3375,8 @@ fn emit_function<'ctx, 'module>(
             frame.forward_promoted_cells(context, builder, &mut lifetimes.live, lifetimes.plan, &state.storage)?;
         }
     }
+    state.storage.track_capture_declarations(reference_cfg.regional_borrowed_pairs.iter()
+        .map(|(_, owner, _, _)| owner.declaration_span));
     initialize_joined_return_bindings(context, &mut state, joined_bindings)?;
     if let ScalarType::Callable { parameters, .. } = function.signature {
         for (position, output) in dynamic_return_outputs(function.span, reference_cfg)
@@ -3541,6 +3568,7 @@ fn emit_main<'ctx, 'module>(
         return_owner_slots: BTreeMap::new(),
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: Vec::new(),
+        regional_borrowed_pairs: Vec::new(),
         runtime_array_owners: BTreeMap::new(),
         assignment_array_receipts: HashMap::new(),
         assignment_checked_receipts: HashMap::new(),
@@ -3732,6 +3760,7 @@ fn emit_project_function<'ctx, 'module>(
         return_owner_slots: BTreeMap::new(),
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: reference_cfg.regional_receiving_pairs.clone(),
+        regional_borrowed_pairs: reference_cfg.regional_borrowed_pairs.clone(),
         runtime_array_owners: BTreeMap::new(),
         assignment_array_receipts: HashMap::new(),
         assignment_checked_receipts: HashMap::new(),
@@ -3763,6 +3792,8 @@ fn emit_project_function<'ctx, 'module>(
             frame.forward_promoted_cells(context, builder, &mut lifetimes.live, lifetimes.plan, &state.storage)?;
         }
     }
+    state.storage.track_capture_declarations(reference_cfg.regional_borrowed_pairs.iter()
+        .map(|(_, owner, _, _)| owner.declaration_span));
     initialize_joined_return_bindings(context, &mut state, joined_bindings)?;
     if let ScalarType::Callable { parameters, .. } = function.signature {
         for (position, output) in dynamic_return_outputs(function.span, reference_cfg)
@@ -3980,6 +4011,7 @@ fn emit_project_main<'ctx, 'module>(
         return_owner_slots: BTreeMap::new(),
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: Vec::new(),
+        regional_borrowed_pairs: Vec::new(),
         runtime_array_owners: BTreeMap::new(),
         assignment_array_receipts: HashMap::new(),
         assignment_checked_receipts: HashMap::new(),

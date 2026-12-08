@@ -688,7 +688,11 @@ pub struct ScalarReferenceCfg {
     #[serde(default)]
     pub(crate) regional_receiving_pairs: Vec<(ByteSpan, usize, usize, Vec<ScalarStructFieldId>)>,
     #[serde(default)]
+    pub(crate) regional_borrowed_pairs: Vec<(ByteSpan, ReferenceBindingId, usize, Vec<ScalarStructFieldId>)>,
+    #[serde(default)]
     pub(crate) regional_return_pairs: Vec<(usize, usize, Vec<ScalarStructFieldId>)>,
+    #[serde(default)]
+    pub(crate) regional_borrowed_returns: Vec<(usize, usize, Vec<ScalarStructFieldId>)>,
     #[serde(default)]
     pub(crate) unwritten_raw_bindings: BTreeSet<ReferenceBindingId>,
     #[serde(default)]
@@ -714,7 +718,9 @@ impl PartialEq for ScalarReferenceCfg {
             && self.array_receiver_release_candidates == other.array_receiver_release_candidates
             && self.nominal_qualified_owners == other.nominal_qualified_owners
             && self.regional_receiving_pairs == other.regional_receiving_pairs
+            && self.regional_borrowed_pairs == other.regional_borrowed_pairs
             && self.regional_return_pairs == other.regional_return_pairs
+            && self.regional_borrowed_returns == other.regional_borrowed_returns
             && self.unwritten_raw_bindings == other.unwritten_raw_bindings
             && self.fallible_array_declarations == other.fallible_array_declarations
             && self.fallible_array_guards == other.fallible_array_guards
@@ -4138,7 +4144,9 @@ fn derive_function(node: &CstNode) -> ScalarFunction {
             nominal_qualified_owners: BTreeSet::new(),
             kinded_region_plan: None,
             regional_receiving_pairs: Vec::new(),
+            regional_borrowed_pairs: Vec::new(),
             regional_return_pairs: Vec::new(),
+            regional_borrowed_returns: Vec::new(),
             unwritten_raw_bindings: BTreeSet::new(),
             fallible_array_declarations: Vec::new(),
             fallible_array_guards: Vec::new(),
@@ -4222,7 +4230,9 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
                     nominal_qualified_owners: BTreeSet::new(),
                     kinded_region_plan: None,
                     regional_receiving_pairs: Vec::new(),
+                    regional_borrowed_pairs: Vec::new(),
                     regional_return_pairs: Vec::new(),
+                    regional_borrowed_returns: Vec::new(),
                     unwritten_raw_bindings: BTreeSet::new(),
                     fallible_array_declarations: Vec::new(),
                     fallible_array_guards: Vec::new(),
@@ -4259,7 +4269,9 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
             nominal_qualified_owners: BTreeSet::new(),
             kinded_region_plan: None,
             regional_receiving_pairs: Vec::new(),
+            regional_borrowed_pairs: Vec::new(),
             regional_return_pairs: Vec::new(),
+            regional_borrowed_returns: Vec::new(),
             unwritten_raw_bindings: BTreeSet::new(),
             fallible_array_declarations: Vec::new(),
             fallible_array_guards: Vec::new(),

@@ -507,7 +507,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 nominal_qualified_owners: BTreeSet::new(),
                 kinded_region_plan: None,
                 regional_receiving_pairs: Vec::new(),
+                regional_borrowed_pairs: Vec::new(),
                 regional_return_pairs: Vec::new(),
+                regional_borrowed_returns: Vec::new(),
                 unwritten_raw_bindings: BTreeSet::new(),
                 fallible_array_declarations: Vec::new(),
                 fallible_array_guards: Vec::new(),
@@ -559,9 +561,14 @@ impl<'a> ReferenceFlowBuilder<'a> {
             .is_some_and(|protocol| matches!(protocol.release, super::AllocatorReleaseMode::Region(_))))
     }
 
+    fn borrowed_region_allocator_type(&self, ty: &ScalarType) -> bool {
+        matches!(ty, ScalarType::CheckedReference { inner, .. } if self.region_allocator_type(inner))
+    }
+
     fn owns_region_output_shape(&self, occurrence: OccurrenceOrdinal) -> bool {
         self.call_sites.checked_call_signatures.get(&occurrence).is_some_and(|signature|
-            signature.outputs.outputs.iter().any(|output| self.region_allocator_type(&output.ty)))
+            signature.outputs.outputs.iter().any(|output| self.region_allocator_type(&output.ty))
+            || signature.parameters.iter().any(|ty| self.borrowed_region_allocator_type(ty)))
     }
 
     fn exact_local_region(
@@ -575,6 +582,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         };
         Ok(binding.filter(|id|
             self.binding_types.get(*id).is_some_and(|ty| self.region_allocator_type(ty))
+                || self.region_plan.borrowed_owners.contains_key(*id)
         ).cloned())
     }
 
@@ -10980,6 +10988,7 @@ type RegionCallableKey = (SourceIdentity, ByteSpan, Option<usize>);
 struct RegionCallShape {
     owners: Vec<usize>,
     members: Vec<region_obligations::RegionalOutput>,
+    borrowed_members: Vec<region_obligations::BorrowedRegionOutput>,
 }
 
 impl From<&region_obligations::DirectRegionReturn> for RegionCallShape {
@@ -10987,6 +10996,7 @@ impl From<&region_obligations::DirectRegionReturn> for RegionCallShape {
         Self {
             owners: proof.owners.iter().map(|(output, _)| *output).collect(),
             members: proof.members.clone(),
+            borrowed_members: proof.borrowed_members.clone(),
         }
     }
 }
@@ -11084,6 +11094,26 @@ fn validate_initializer_region_returns(
                 actions.bindings.entry((scope, item.position)).or_default().push(action);
             }
         }
+        for member in &shape.borrowed_members {
+            let Some(binding_output) = receiver(member.member_output) else { continue; };
+            let argument_owner = (|| {
+                let OccurrenceNode::Expression(argument) = topology.structure.edges.get(&(
+                    OccurrenceParent::Expression(outputs.primary), OccurrenceEdge::CallArgument(member.formal)))?
+                    else { return None; };
+                let OccurrenceNode::Place(place) = topology.structure.edges.get(&(
+                    OccurrenceParent::Expression(*argument), OccurrenceEdge::ExpressionPlace))?
+                    else { return None; };
+                let InitializationStorage::Module(owner) = topology.identities.roots.get(place)? else { return None; };
+                Some(*owner)
+            })();
+            let Some(owner) = argument_owner else {
+                errors.push(report(topology.occurrences[outputs.primary.0].span));
+                continue;
+            };
+            let action = bindings.materialize_field(bound(binding_output.span), bound(owner),
+                member.projection.clone(), source(binding_output.span));
+            actions.bindings.entry((scope, item.position)).or_default().push(action);
+        }
         consumed_calls.insert(outputs.primary);
     }
     if actions.bindings.is_empty() && contracts.is_empty() { return; }
@@ -11159,13 +11189,18 @@ fn attach_received_regions(
     cfg: &ScalarReferenceCfg,
     plan: &mut region_obligations::RegionPlan,
     contracts: &HashMap<RegionCallableKey, RegionCallShape>,
-) -> (Vec<(ByteSpan, usize, usize, Vec<ScalarStructFieldId>)>, Vec<ReferenceAnalysisError>) {
-    if contracts.is_empty() { return (Vec::new(), Vec::new()); }
+) -> (
+    Vec<(ByteSpan, usize, usize, Vec<ScalarStructFieldId>)>,
+    Vec<(ByteSpan, ReferenceBindingId, usize, Vec<ScalarStructFieldId>)>,
+    Vec<ReferenceAnalysisError>,
+) {
+    if contracts.is_empty() { return (Vec::new(), Vec::new(), Vec::new()); }
     let mut receipts = Vec::new();
+    let mut borrowed_receipts = Vec::new();
     let mut errors = Vec::new();
     for point in &cfg.points {
         let CfgPointKind::Call {
-            output: 0, target: ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete }, ..
+            output: 0, target: ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete }, argument_points, ..
         } = &point.kind else { continue; };
         let arm = match concrete {
             ConcreteCallSelection::Declaration => None,
@@ -11200,8 +11235,43 @@ fn attach_received_regions(
                 receipts.push((point.source_span.range, relation.owner_output, relation.member_output, relation.projection.clone()));
             }
         }
+        for relation in &shape.borrowed_members {
+            let Some(member) = owner_for(relation.member_output) else { continue; };
+            let owner = (|| {
+                let argument = cfg.points.get(argument_points.get(relation.formal)?.0)?;
+                let facts = argument.possible_origins.as_ref()?;
+                let mut owners = BTreeSet::new();
+                for id in facts {
+                    let loan = match cfg.facts.get(id.0)? {
+                        ReferenceOrigin::Fresh { loan, .. } | ReferenceOrigin::BorrowedFrom { loan, .. }
+                        | ReferenceOrigin::ModuleStorage { loan } => loan,
+                        _ => return None,
+                    };
+                    if !loan.origin_place.projections.is_empty() { return None; }
+                    owners.insert(loan.origin_place.binding.clone());
+                }
+                let mut owners = owners.into_iter();
+                let owner = owners.next()?;
+                (owners.next().is_none() && (plan.local_owners.contains_key(&owner)
+                    || plan.borrowed_owners.contains_key(&owner))).then_some(owner)
+            })();
+            let Some(owner) = owner else {
+                errors.push(ReferenceAnalysisError::MissingContext {
+                    source_span: point.source_span.clone(),
+                    reason: ReferenceAnalysisErrorReason::RegionOwnerOutsideFlow,
+                });
+                continue;
+            };
+            if relation.projection.is_empty() {
+                plan.members.insert(member.clone(), owner.clone());
+            } else {
+                plan.member_fields.entry(member.clone()).or_default()
+                    .push((relation.projection.clone(), owner.clone()));
+            }
+            borrowed_receipts.push((point.source_span.range, owner, relation.member_output, relation.projection.clone()));
+        }
     }
-    (receipts, errors)
+    (receipts, borrowed_receipts, errors)
 }
 
 fn finalized_region_validation(
@@ -11210,12 +11280,15 @@ fn finalized_region_validation(
 ) -> Vec<ReferenceAnalysisError> {
     if cfg.kinded_region_plan.is_none() && contracts.is_empty() { return Vec::new(); }
     let mut plan = cfg.kinded_region_plan.as_deref().cloned().unwrap_or_default();
-    let (receipts, mut errors) = attach_received_regions(cfg, &mut plan, contracts);
+    let (receipts, borrowed, mut errors) = attach_received_regions(cfg, &mut plan, contracts);
     if !plan.has_facts() { return errors; }
     let mut returned = Vec::new();
+    let mut returned_borrowed = Vec::new();
     match plan.direct_return_proof(cfg) {
         Ok(Some(proof)) => {
             returned.extend(proof.members.iter().map(|item| (item.owner_output, item.member_output, item.projection.clone())));
+            returned_borrowed.extend(proof.borrowed_members.iter().map(|item|
+                (item.formal, item.member_output, item.projection.clone())));
             plan.transfers.insert(proof.terminal, proof.owners.into_iter().map(|(_, owner)| owner).collect());
         }
         Ok(None) => {},
@@ -11236,7 +11309,9 @@ fn finalized_region_validation(
     }
     if errors.is_empty() {
         cfg.regional_receiving_pairs = receipts;
+        cfg.regional_borrowed_pairs = borrowed;
         cfg.regional_return_pairs = returned;
+        cfg.regional_borrowed_returns = returned_borrowed;
     }
     errors
 }
@@ -11999,6 +12074,9 @@ fn build_reference_body_cfg(
         }
         if let ScalarType::CheckedReference { mutability, .. } = ty {
             let binding = builder.names[name].clone();
+            if builder.borrowed_region_allocator_type(ty) {
+                builder.region_plan.borrowed_owners.insert(binding.clone(), slot.ordinal);
+            }
             let loan = ReferenceLoanId {
                 mode: *mutability,
                 origin_place: ReferencePlaceId {

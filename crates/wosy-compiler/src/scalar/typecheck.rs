@@ -1076,9 +1076,16 @@ impl TailConditionalTyping<'_> {
                 "qualified materialization needs an independent physical destination", *span));
             return;
         }
-        let Some(ty @ ScalarType::Struct(id)) = scope.get(name) else {
-            diagnostics.push(self.diagnostic("B0003",
-                "allocation qualifier must name an allocator instance", *span));
+        let Some(ty) = scope.get(name) else {
+            diagnostics.push(self.diagnostic("B0003", "allocation qualifier must name an allocator instance", *span));
+            return;
+        };
+        let instance = match ty {
+            ScalarType::CheckedReference { inner, .. } => inner.as_ref(),
+            other => other,
+        };
+        let ScalarType::Struct(id) = instance else {
+            diagnostics.push(self.diagnostic("B0003", "allocation qualifier must name an allocator instance", *span));
             return;
         };
         inference.record_expression_type(allocator, ty, false);

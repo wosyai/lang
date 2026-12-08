@@ -40,6 +40,7 @@ pub(super) enum Error {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RegionPlan {
     pub(super) local_owners: BTreeMap<ReferenceBindingId, ReferenceScopeId>,
+    pub(super) borrowed_owners: BTreeMap<ReferenceBindingId, usize>,
     pub(super) members: BTreeMap<ReferenceBindingId, ReferenceBindingId>,
     pub(super) member_fields: BTreeMap<ReferenceBindingId, Vec<(Vec<ScalarStructFieldId>, ReferenceBindingId)>>,
     pub(super) retire: BTreeMap<CfgPointId, ReferenceBindingId>,
@@ -60,6 +61,13 @@ pub(super) struct RegionalOutput {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct BorrowedRegionOutput {
+    pub(super) member_output: usize,
+    pub(super) formal: usize,
+    pub(super) projection: Vec<ScalarStructFieldId>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum UntransferableRegion {
     MissingOwnerOutput(ReferenceBindingId),
     DuplicateOwnerOutput(ReferenceBindingId),
@@ -70,11 +78,13 @@ pub(super) struct DirectRegionReturn {
     pub(super) terminal: CfgPointId,
     pub(super) owners: Vec<(usize, ReferenceBindingId)>,
     pub(super) members: Vec<RegionalOutput>,
+    pub(super) borrowed_members: Vec<BorrowedRegionOutput>,
 }
 
 impl RegionPlan {
     pub(super) fn has_facts(&self) -> bool {
-        !(self.local_owners.is_empty() && self.members.is_empty() && self.member_fields.is_empty()
+        !(self.local_owners.is_empty() && self.borrowed_owners.is_empty()
+            && self.members.is_empty() && self.member_fields.is_empty()
             && self.call_receivers.is_empty() && self.retire.is_empty())
     }
 
@@ -108,7 +118,7 @@ impl RegionPlan {
     /// declaration IDs, to establish their own arena and member places.
     pub(super) fn output_relations(
         &self, outputs: &[(usize, ReferenceBindingId)],
-    ) -> Result<(Vec<ReferenceBindingId>, Vec<RegionalOutput>), UntransferableRegion> {
+    ) -> Result<(Vec<RegionalOutput>, Vec<BorrowedRegionOutput>), UntransferableRegion> {
         let mut owners = BTreeMap::new();
         for (position, binding) in outputs {
             if self.local_owners.contains_key(binding)
@@ -118,21 +128,28 @@ impl RegionPlan {
             }
         }
         let mut members = Vec::new();
-        for (member_output, binding) in outputs {
-            if let Some(owner) = self.members.get(binding) {
+        let mut borrowed = Vec::new();
+        let mut attach = |member_output, owner: &ReferenceBindingId, projection: Vec<ScalarStructFieldId>| {
+            if let Some(formal) = self.borrowed_owners.get(owner) {
+                borrowed.push(BorrowedRegionOutput { member_output, formal: *formal, projection });
+            } else {
                 let owner_output = *owners.get(owner)
                     .ok_or_else(|| UntransferableRegion::MissingOwnerOutput(owner.clone()))?;
-                members.push(RegionalOutput { member_output: *member_output, owner_output, projection: Vec::new() });
+                members.push(RegionalOutput { member_output, owner_output, projection });
+            }
+            Ok::<_, UntransferableRegion>(())
+        };
+        for (member_output, binding) in outputs {
+            if let Some(owner) = self.members.get(binding) {
+                attach(*member_output, owner, Vec::new())?;
             }
             if let Some(fields) = self.member_fields.get(binding) {
                 for (projection, owner) in fields {
-                    let owner_output = *owners.get(owner)
-                        .ok_or_else(|| UntransferableRegion::MissingOwnerOutput(owner.clone()))?;
-                    members.push(RegionalOutput { member_output: *member_output, owner_output, projection: projection.clone() });
+                    attach(*member_output, owner, projection.clone())?;
                 }
             }
         }
-        Ok((owners.into_keys().collect(), members))
+        Ok((members, borrowed))
     }
 
     /// Bind transfer to the typed value producer for an authored output,
@@ -153,14 +170,14 @@ impl RegionPlan {
             }
         }
         let Some(terminal) = terminal else { return Ok(None); };
-        let (_, members) = self.output_relations(&outputs)?;
+        let (members, borrowed_members) = self.output_relations(&outputs)?;
         let owners = outputs.into_iter()
             .filter(|(_, binding)| self.local_owners.contains_key(binding))
             .collect::<Vec<_>>();
-        if owners.is_empty() && members.is_empty() {
+        if owners.is_empty() && members.is_empty() && borrowed_members.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(DirectRegionReturn { terminal, owners, members }))
+            Ok(Some(DirectRegionReturn { terminal, owners, members, borrowed_members }))
         }
     }
 
@@ -190,6 +207,8 @@ impl RegionPlan {
                 row.extend(owners.iter().cloned().map(Event::EnterOwned));
             }
             match &point.kind {
+                CfgPointKind::Entry =>
+                    row.extend(self.borrowed_owners.keys().cloned().map(Event::EnterBorrowed)),
                 CfgPointKind::Bind { binding } => {
                     if self.local_owners.contains_key(binding) && !already_received.contains(binding) {
                         row.push(Event::EnterOwned(binding.clone()));
@@ -399,7 +418,7 @@ mod tests {
         );
         assert_eq!(
             plan.output_relations(&[(0, a.clone()), (1, member)]),
-            Ok((vec![a], vec![RegionalOutput { member_output: 1, owner_output: 0, projection: Vec::new() }])),
+            Ok((vec![RegionalOutput { member_output: 1, owner_output: 0, projection: Vec::new() }], Vec::new())),
         );
     }
 

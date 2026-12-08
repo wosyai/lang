@@ -938,6 +938,7 @@ mod tests {
         builder.build_return(Some(&source)).unwrap();
         let owners = ownership::CallableReturnOwners {
             regional_pairs: Vec::new(),
+            regional_borrowed_returns: Vec::new(),
             dynamic: BTreeSet::new(),
             checked: BTreeMap::from([(0, ownership::CallableOutputOwner::Borrowed)]),
         };
