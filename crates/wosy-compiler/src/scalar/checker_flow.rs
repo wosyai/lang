@@ -7851,7 +7851,8 @@ pub(super) fn capture_exact_grouped_requirements<'a>(
     if bindings.len()!=formals.len() || formals.len()!=arguments.len() { return None; }
     let mut roots=IntegerRoots {
         startup_trace:startup, ordinary_comparison_work:Some(0), ordinary_local_work:Some(0),
-        allow_symbolic_history_locals:true, ..IntegerRoots::default()
+        allow_symbolic_history_locals:true,
+        allow_ordinary_affine_overwrites:!body.assignments.is_empty(), ..IntegerRoots::default()
     };
     let domains=bindings.iter().zip(formals).zip(arguments).map(|((binding,formal),value)| {
         if !super::typecheck::integer_literal_fits_type(value,&formal.ty) { return None; }

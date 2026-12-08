@@ -608,3 +608,96 @@ unit(i8) audit=fn(input) {{
             assert (proc.returncode,proc.stdout,proc.stderr)==expected, (target,reached,scope,quota,proc)
             count+=1
 print(f"{count} mixed typed group checks retained all declared output slots")
+
+# Mixed typed outputs stay jointly selected when a provider prunes a branch.
+with tempfile.TemporaryDirectory(prefix="dev3-mixed-return-receipt-") as directory:
+    root=Path(directory); (root/"src").mkdir()
+    out=root/".wosy/outputs/check"
+    count=0
+    for target,reached in product(("native","wasm-wasip1"), (None,-2,0,2)):
+        (root/"wosy.toml").write_text(manifest.format(output=target),encoding="utf-8")
+        launcher="" if reached is None else f"audit({reached});"
+        (root/"src/main.w").write_text(f"""%%start
+(i8,bool,i8,bool)(i8) pack=fn(a) {{
+    core.narrow(a >= 0, {report(190,"PRUNED")});
+    if (a > 0) {{
+        a,true,a,false
+    }} else {{
+        0,false,0,true
+    }}
+}};
+unit(i8) audit=fn(input) {{
+    i8 first,bool yes,i8 third=pack(input);
+    if (yes) {{
+        core.require(first > 0, {report(194,"MIXED")});
+    }} else {{
+        core.require(first == 0, {report(196,"MIXED")});
+    }};
+    core.require(first == third, {report(197,"DETACHED")});
+    core.require(first <= 0, {report(195,"POSITIVE","yes")});
+}};
+{launcher}
+%%end""",encoding="utf-8")
+        for scope,quota in product(((),("--main-flow-only",),("--declared-package",)),
+                                   ((),("--max-errors","2"),("--all-errors",))):
+            proc=subprocess.run([cli,"check",*scope,*quota],cwd=root,capture_output=True,timeout=20)
+            if reached == 0 or (reached is None and scope==("--main-flow-only",)):
+                expected=(0,b"",b"")
+            elif reached == -2:
+                expected=(190,b"",b"PRUNED")
+            else:
+                expected=(195,b"",b"POSITIVE")
+            assert (proc.returncode,proc.stdout,proc.stderr)==expected, (target,reached,scope,quota,proc)
+            files={p.name:p.read_bytes() for p in out.glob("*.json")}
+            expected_files={"sample.json":b'{"type":{"kind":"bool"},"value":true}\n'} if expected[0]==195 else {}
+            assert files==expected_files,(target,reached,scope,quota,files)
+            for p in out.glob("*.json"): p.unlink()
+            count+=1
+print(f"{count} mixed typed group checks published the actual Boolean witness")
+
+# A captured return may use the newly written local without changing
+# the caller value from which the local was originally copied.
+with tempfile.TemporaryDirectory(prefix="dev3-computed-group-result-") as directory:
+    root=Path(directory); (root/"src").mkdir()
+    out=root/".wosy/outputs/check"
+    count=0
+    for target,transformed,reached in product(("native","wasm-wasip1"),(False,),(None,0,2,120)):
+        (root/"wosy.toml").write_text(manifest.format(output=target),encoding="utf-8")
+        launcher="" if reached is None else f"audit({reached});"
+        (root/"src/main.w").write_text(f"""%%start
+(i8,i8)(i8) pack=fn(a) {{
+    core.narrow(a > 0, {report(190,"LOWER")});
+    core.narrow(a < 120, {report(191,"UPPER")});
+    i8 slot=a;
+    slot=4;
+    slot,a
+}};
+unit(i8) audit=fn(input) {{
+    i8 first,i8 second=pack(input);
+    core.require(first == 4, {report(194,"STALE-LOCAL")});
+    core.require(input == second, {report(197,"INPUT-CHANGED")});
+    core.require(second <= 0, {report(195,"ATTACHED","second")});
+}};
+{launcher}
+%%end""",encoding="utf-8")
+        for scope,quota in product(((),("--main-flow-only",),("--declared-package",)),
+                                   ((),("--max-errors","2"),("--all-errors",))):
+            proc=subprocess.run([cli,"check",*scope,*quota],cwd=root,capture_output=True,timeout=20)
+            files={p.name:p.read_bytes() for p in out.glob("*.json")}
+            if reached is None and scope==("--main-flow-only",):
+                expected=(0,b"",b"",{})
+            elif reached==0:
+                expected=(190,b"",b"LOWER",{})
+            elif reached==120:
+                expected=(191,b"",b"UPPER",{})
+            else:
+                value=((b'{"type":{"kind":"i8"},"value":{"kind":"range","minimum":%d,"maximum":%d}}\n' %
+                        (3,121) if transformed else
+                        b'{"type":{"kind":"i8"},"value":{"kind":"range","minimum":1,"maximum":119}}\n')
+                       if reached is None else
+                       b'{"type":{"kind":"i8"},"value":%d}\n' % (4 if transformed else 2))
+                expected=(195,b"",b"ATTACHED",{"sample.json":value})
+            assert (proc.returncode,proc.stdout,proc.stderr,files)==expected, (target,transformed,reached,scope,quota,proc,files)
+            for p in out.glob("*.json"): p.unlink()
+            count+=1
+print(f"{count} exact grouped receipts preserve typed local writes and the original entry")

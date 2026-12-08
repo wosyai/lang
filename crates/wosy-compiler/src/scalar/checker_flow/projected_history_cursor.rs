@@ -136,7 +136,8 @@ pub(in super::super) fn drive_finite_history<'p>(
         if params.len()!=identities.len() { return None; }
         let mut roots=IntegerRoots {
             callable_history: Some(&histories), ordinary_comparison_work: Some(0),
-            ordinary_local_work: Some(0), allow_symbolic_history_locals: true, ..IntegerRoots::default()
+            ordinary_local_work: Some(0), allow_symbolic_history_locals: true,
+            allow_ordinary_affine_overwrites: !body.assignments.is_empty(), ..IntegerRoots::default()
         };
         let mut domains=Vec::new();
         for (identity,formal) in identities.iter().zip(params) {
@@ -643,7 +644,8 @@ pub(super) fn resume_grouped_requirements<'a>(
         let mut child_roots = IntegerRoots {
             callable_history: history.map(|(history,_)| history), startup_trace: startup.clone(),
             ordinary_comparison_work: Some(0), ordinary_local_work: Some(0),
-            allow_symbolic_history_locals: true, ..IntegerRoots::default()
+            allow_symbolic_history_locals: true,
+            allow_ordinary_affine_overwrites: !callee.assignments.is_empty(), ..IntegerRoots::default()
         };
         for (identity,formal) in identities.iter().zip(formals) {child_roots.add(identity,&formal.ty);}
         child_roots.parameters=child_roots.axes.len();
