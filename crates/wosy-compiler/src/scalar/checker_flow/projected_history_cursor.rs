@@ -333,6 +333,12 @@ pub(in super::super) fn drive_finite_history<'p>(
         let frame = stack.last_mut()?;
         let target = frame.target;
         let body = body_of(target)?;
+        if frame.pending.is_none() {
+            let (roots,block)=frame.machine.parts();
+            if block.block==body.structure.root && block.next==0 {
+                selected_callable::prepare_promoted(body,roots,block,|target|body_of(target))?;
+            }
+        }
         histories.borrow_mut().step_owner = (target.0 != root.0).then_some(target.0);
         let mut ready = VecDeque::new();
         let mut ready_site = None;

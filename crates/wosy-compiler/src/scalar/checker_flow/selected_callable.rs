@@ -77,6 +77,51 @@ pub(super) fn selection<'a>(
     row.selected_callables.as_deref()?.get(slot)
 }
 
+/// A descriptor assigned outside its creation block can retain its real
+/// activation's cells. Reserve typed hidden coordinates only in this exact
+/// activation; conditional locals cannot make those coordinates disappear.
+/// The admitted caller is an acyclic lexical block tree whose factory sites
+/// are evaluated at most once in this frame.
+pub(super) fn prepare_promoted<'a>(
+    caller:&'a FunctionCallSites,roots:&mut IntegerRoots<'a>,block:&mut IntegerBlockCursor,
+    body_of:impl Fn((usize,usize))->Option<&'a FunctionCallSites>,
+)->Option<()> {
+    if roots.promoted_factory_cells.is_some() {return Some(());}
+    let mut needed=caller.structure.checker_returned_callable_bindings.iter()
+        .filter(|((scope,_),_)|*scope!=caller.structure.root)
+        .collect::<Vec<_>>();
+    if needed.is_empty() {return Some(());}
+    needed.sort_unstable_by_key(|((scope,item),_)|(scope.0,*item));
+    if !caller.checker_returns_unit()
+        || !super::super::checker_project::closed_selected_callable_history(caller)
+    {
+        return Some(());
+    }
+    if block.block!=caller.structure.root || !block.branches.is_empty()
+        || !block.terminal.is_empty() || block.next!=0 || roots.axes.len()!=block.depth
+    {return None;}
+    let mut installed=HashMap::new();
+    for (_, (receiver,site,ty)) in needed {
+        let factory=*caller.structure.checker_direct_targets.get(site)?;
+        let provider=body_of(factory)?;
+        let shape=super::super::checker_project::ordinary_factory::template(provider)?;
+        if !crate::scalar::scalar_type_equal(shape.ty,ty) {return None;}
+        let begin=roots.axes.len();
+        for &parameter in &shape.parameters {
+            let formal=provider.boundary.parameters.get(parameter)?;
+            let domain=ordinary_parameter_set(&formal.ty,false)?;
+            charge_call_work(roots.ordinary_local_work.get_or_insert(0), block.path.0.len().saturating_add(1))?;
+            roots.axes.push((receiver,&formal.ty));
+            block.path.append_local(domain);
+        }
+        if installed.insert(receiver.clone(),Rc::from((begin..roots.axes.len()).collect::<Vec<_>>())).is_some()
+        {return None;}
+    }
+    block.depth=roots.axes.len();
+    roots.promoted_factory_cells=Some(installed);
+    Some(())
+}
+
 /// An independently returned closure carries the cell identities of its
 /// own factory activation. Aliases name the same environment; another
 /// invocation gets distinct coordinates even when the argument is equal.
@@ -92,29 +137,51 @@ pub(super) fn install_returned<'a>(
         || !signature.parameters.iter().eq(body.boundary.parameters.iter().map(|slot|&slot.ty))
         || !matches!(signature.outputs.outputs.as_slice(),[slot] if crate::scalar::scalar_type_equal(&slot.ty,ty))
     {return None;}
-    let start=roots.axes.len();
-    let axes=(start..start.checked_add(shape.parameters.len())?).collect::<Vec<_>>();
-    for &index in &shape.parameters {
-        let formal=body.boundary.parameters.get(index)?;
-        let width=roots.axes.len();
-        let mut rows=std::mem::take(path);
-        let work=roots.ordinary_local_work.get_or_insert(0);
-        charge_call_work(work,rows.0.len().saturating_add(1))?;
-        for row in &mut rows.0 {
-            let old=IntegerInputs(vec![row.clone()]);
-            match original_typed_integer_operand(caller,site,index,roots,&old)? {
-                NestedIntegerOperand::Exact((ty,value)) if ty==&formal.ty=>
-                    row.cells.push(Rc::new(IntegerSet::singleton(value))),
-                NestedIntegerOperand::Axis(ty,source) if ty==&formal.ty=>
-                    row.append_alias(source,Rc::clone(row.get(source)?)),
-                _=>return None,
+    let axes=if let Some(axes)=roots.promoted_factory_cells.as_ref().and_then(|cells|cells.get(receiver)).cloned() {
+        if axes.len()!=shape.parameters.len() {return None;}
+        let mut output=IntegerInputs::default();
+        for row in std::mem::take(&mut path.0) {
+            let entry=IntegerInputs(vec![row]);
+            let mut changes=vec![None;roots.axes.len()];
+            for (&index,&axis) in shape.parameters.iter().zip(axes.iter()) {
+                let formal=body.boundary.parameters.get(index)?;
+                if roots.axes.get(axis)?!=&(receiver,&formal.ty) {return None;}
+                changes[axis]=Some(match original_typed_integer_operand(caller,site,index,roots,&entry)? {
+                    NestedIntegerOperand::Exact((ty,value)) if ty==&formal.ty=>
+                        ParallelScalarSource::Literal(Rc::new(IntegerSet::singleton(value))),
+                    NestedIntegerOperand::Axis(ty,source) if ty==&formal.ty=>ParallelScalarSource::Copy(source),
+                    _=>return None,
+                });
             }
-            if row.len()!=width.checked_add(1)? {return None;}
+            output.0.extend(entry.parallel_overwrite(&changes,roots.ordinary_local_work.get_or_insert(0))?.0);
         }
-        roots.axes.push((receiver,&formal.ty));
-        *path=rows;
-    }
-    let axes=Rc::<[usize]>::from(axes);
+        *path=output;
+        axes
+    } else {
+        let start=roots.axes.len();
+        let axes=(start..start.checked_add(shape.parameters.len())?).collect::<Vec<_>>();
+        for &index in &shape.parameters {
+            let formal=body.boundary.parameters.get(index)?;
+            let width=roots.axes.len();
+            let mut rows=std::mem::take(path);
+            let work=roots.ordinary_local_work.get_or_insert(0);
+            charge_call_work(work,rows.0.len().saturating_add(1))?;
+            for row in &mut rows.0 {
+                let old=IntegerInputs(vec![row.clone()]);
+                match original_typed_integer_operand(caller,site,index,roots,&old)? {
+                    NestedIntegerOperand::Exact((ty,value)) if ty==&formal.ty=>
+                        row.cells.push(Rc::new(IntegerSet::singleton(value))),
+                    NestedIntegerOperand::Axis(ty,source) if ty==&formal.ty=>
+                        row.append_alias(source,Rc::clone(row.get(source)?)),
+                    _=>return None,
+                }
+                if row.len()!=width.checked_add(1)? {return None;}
+            }
+            roots.axes.push((receiver,&formal.ty));
+            *path=rows;
+        }
+        Rc::<[usize]>::from(axes)
+    };
     let span=caller.occurrences.get(site.0)?.span;
     if let Some((source,trace))=&roots.startup_trace {
         use crate::scalar::checker_project::failure_search::PathStep;

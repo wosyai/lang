@@ -3087,6 +3087,8 @@ struct IntegerRoots<'a> {
     #[cfg(feature = "internal-checker")]
     allow_selected_callable_locals: bool,
     #[cfg(feature = "internal-checker")]
+    promoted_factory_cells: Option<HashMap<ReferenceBindingId,Rc<[usize]>>>,
+    #[cfg(feature = "internal-checker")]
     parallel_value_arm: Option<BlockOrdinal>,
     #[cfg(feature = "internal-checker")]
     allow_ordinary_contextual_places: bool,
@@ -15566,6 +15568,14 @@ impl<'a> ExactCallCursor<'a> {
         if !selected_callable::has_returned_closure(caller,&self.block.path,call) {return Some(false);}
         selected_callable::call_returned_closure(caller,&mut self.roots,&mut self.block.path,call,slot,ty,None,body_of)?;
         Some(true)
+    }
+
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn prepare_promoted_factory_cells(
+        &mut self,caller:&'a FunctionCallSites,
+        body_of:impl Fn((usize,usize))->Option<&'a FunctionCallSites>,
+    )->Option<()> {
+        selected_callable::prepare_promoted(caller,&mut self.roots,&mut self.block,body_of)
     }
 
     #[cfg(feature = "internal-checker")]

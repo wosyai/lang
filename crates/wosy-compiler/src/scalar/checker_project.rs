@@ -7826,6 +7826,11 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             let ordinary_named = false;
             let (body, source) = (frame.body, frame.source);
             #[cfg(feature = "internal-checker")]
+            if !NAMED && ACTUAL_STARTUP && !Observer::ENABLED && !Observer::CONTEXTUAL {
+                frame.cursor.prepare_promoted_factory_cells(body,|(m,i)|self.calls.function_body(m,i,None))
+                    .ok_or(ProjectCheck::Unsupported)?;
+            }
+            #[cfg(feature = "internal-checker")]
             let traced_rank = self.traces_original_startup_rank(body, active_collection);
             #[cfg(not(feature = "internal-checker"))]
             let traced_rank = false;
@@ -20199,10 +20204,17 @@ pub(super) fn closed_selected_callable_history(body: &FunctionCallSites) -> bool
         || body.callable_escapes.iter().any(|source|
             !structure.prepared_callable_value_uses.values().any(|value| &value.declaration == source))
     { return false; }
-    let admitted = body.conditionals.values().all(|region| matches!(region, ConditionalRegion::Unit { condition, .. }
-        if matches!(structure.checker_branches.get(condition),
+    let admitted = body.conditionals.iter().all(|(expression,region)| {
+        let condition=match region {
+            ConditionalRegion::Unit { condition,.. } => condition,
+            ConditionalRegion::Value { condition,.. }
+                if structure.checked_types.expressions.get(expression)==Some(&ScalarType::Unit) => condition,
+            _=>return false,
+        };
+        matches!(structure.checker_branches.get(condition),
             Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))
-            || ((!closures.is_empty() || !factories.is_empty()) && structure.checker_ordinary_booleans.contains_key(condition))))
+            || ((!closures.is_empty() || !factories.is_empty()) && structure.checker_ordinary_booleans.contains_key(condition))
+    })
         && body.call_occurrences.iter().all(|call| {
             let site=call.ordinal;
             if factories.values().any(|(_,call,_)|*call==site) {return true;}
