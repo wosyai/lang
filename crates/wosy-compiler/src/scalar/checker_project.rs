@@ -14998,6 +14998,8 @@ impl ActualIntegerObserver for NamedOrderedEvidence<'_> {
     const ENABLED: bool = false;
     const CONTEXTUAL: bool = true;
 
+    const AUTHORED_STARTUP_SCALARS: bool = true;
+
     fn observe(&mut self, _: PreparedCallable, _: &[&BigInt], _: &BigInt) {}
 
     fn charge_named_exact_work(&mut self, cost: usize) -> Option<()> {

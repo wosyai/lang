@@ -46,6 +46,7 @@ impl<Scalar: ScalarCatalogEvidence> ActualIntegerObserver for WithArrays<'_, '_,
     const ENABLED: bool = Scalar::ENABLED;
     const CONTEXTUAL: bool = Scalar::CONTEXTUAL;
     const FIXED_ARRAY_INITIALIZERS: bool = true;
+    const AUTHORED_STARTUP_SCALARS: bool = Scalar::AUTHORED_STARTUP_SCALARS;
 
     fn observe(&mut self, target: PreparedCallable, arguments: &[&BigInt], value: &BigInt) {
         self.scalar.observe(target, arguments, value);

@@ -29,11 +29,19 @@ main_artifact = "main"
 
 
 count = 0
-for target, scalar, refute, prior, quota in product(
-    ("native", "wasm-wasip1"), ("i8", "i16", "i32"), (False, True), (False, True),
+for target, scalar, refute, prior, combined, quota in product(
+    ("native", "wasm-wasip1"), ("i8", "i16", "i32"), (False, True), (False, True), (False, True),
     ((), ("--max-errors", "2"), ("--all-errors",)),
 ):
     prefix = 'core.require(false,{.stdout="";.stderr="PREFIX";.code=0;.files=[];});' if prior else ""
+    checks = (
+        ('observed==7 && (outside==4 || decoy==0) && decoy==3',) if combined else
+        ('observed==7', 'outside==4', 'decoy==3')
+    )
+    requires = "".join(
+        f'core.require({condition},{{.stdout="";.stderr="WRONG-PATH";.code=41;.files=[];}});'
+        for condition in checks
+    )
     with tempfile.TemporaryDirectory(prefix="dev3-qualified-startup-") as stage:
         root = Path(stage)
         (root / "src").mkdir()
@@ -50,14 +58,12 @@ for target, scalar, refute, prior, quota in product(
             {scalar} observed=provider.pick(3);
             {scalar} outside=provider.pick(-1);
             {scalar} decoy=pick(3);
-            core.require(observed==7,{{.stdout="";.stderr="WRONG-PATH";.code=41;.files=[];}});
-            core.require(outside==4,{{.stdout="";.stderr="WRONG-PATH";.code=41;.files=[];}});
-            core.require(decoy==3,{{.stdout="";.stderr="WRONG-PATH";.code=41;.files=[];}});
+            {requires}
         %%end""")
         result = subprocess.run([cli, "check", *quota], cwd=root, capture_output=True, timeout=20)
         visible = refute and (not prior or bool(quota))
         assert (result.returncode, result.stdout, b"WRONG-PATH" in result.stderr) == (
-            int(refute), b"", False), (target, scalar, refute, prior, quota, result)
+            int(refute), b"", False), (target, scalar, refute, prior, combined, quota, result)
         assert result.stderr.startswith(b"PREFIX") == prior, result
         assert result.stderr.count(b"proof obligation failed") == int(visible), result
         assert (b"call returned 7" in result.stderr) == visible, result
