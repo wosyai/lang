@@ -18174,8 +18174,12 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
                 || (actual && (super::checker_flow::exact_startup_ordinary_atom(&body.structure, *condition)
                     || body.structure.checker_ordinary_call_guards.contains_key(condition)))
         })
-        && (witness_history_directives(body, true) || (actual
-            && body.structure.checker_directives.iter().all(|(site, directive)|
+        && (witness_history_directives(body, true)
+            || (body.assignments.is_empty() && body.boundary.parameters.len()>1
+                && body.boundary.parameters.iter().all(|formal| is_integer_type(&formal.ty))
+                && !body.structure.checker_ordinary_integer_comparisons.is_empty()
+                && witness_history_directives_projection(body,true,false,false,true))
+            || (actual && body.structure.checker_directives.iter().all(|(site, directive)|
                 matches!(directive.operation, CheckerOperation::Require | CheckerOperation::Narrow)
                 && (super::checker_flow::exact_startup_ordinary_atom(&body.structure, *site)
                     || body.structure.checker_ordinary_directive_calls.contains_key(site)

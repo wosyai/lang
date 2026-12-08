@@ -39,9 +39,14 @@ def report(code, label, expression=None):
 with tempfile.TemporaryDirectory(prefix="dev3-grouped-pair-relation-") as directory:
     root=Path(directory); (root/"src").mkdir()
     count=0
-    for target, pair in product(("native","wasm-wasip1"),(None,(1,2,3),(3,2,1),(1,3,2),(1,1,3),(1,2,2))):
+    for target, pair, mode in product(("native","wasm-wasip1"),(None,(1,2,3),(3,2,1),(1,3,2),(1,1,3),(1,2,2)),("literal","initialized","computed")):
         (root/"wosy.toml").write_text(manifest.format(output=target),encoding="utf-8")
-        launcher="" if pair is None else "audit(" + ",".join(map(str,pair)) + ");"
+        if pair is None: launcher=""
+        elif mode=="literal": launcher="audit(" + ",".join(map(str,pair)) + ");"
+        elif mode=="initialized":
+            launcher=f"i64 observed_third={pair[2]};\naudit({pair[0]},{pair[1]},observed_third);"
+        else:
+            launcher=f"i64 observed_third={pair[2]-1};\naudit({pair[0]},{pair[1]},observed_third+1);"
         (root/"src/main.w").write_text(f"""%%start
 (i64,i64,i64)(i64,i64,i64) pack=fn(a,b,c) {{
     core.narrow(a < b,{report(190,"PRUNED-LEFT")});
@@ -66,7 +71,7 @@ unit(i64,i64,i64) audit=fn(left,middle,right) {{
             elif pair is not None and pair[0]>=pair[1]: expected=(190,b"",b"PRUNED-LEFT")
             elif pair is not None and pair[1]>=pair[2]: expected=(191,b"",b"PRUNED-RIGHT")
             else: expected=(196,b"",b"PRESENT")
-            assert (proc.returncode,proc.stdout,proc.stderr)==expected,(target,pair,scope,quota,proc)
+            assert (proc.returncode,proc.stdout,proc.stderr)==expected,(target,pair,mode,scope,quota,proc)
             files={p.name:p.read_bytes() for p in out.glob("*.json")}
             if expected[0]==196:
                 value=(b'{"type":{"kind":"i64"},"value":{"kind":"range","minimum":-9223372036854775808,"maximum":9223372036854775805}}\n'

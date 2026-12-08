@@ -9223,7 +9223,17 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                             signature.parameters.iter().any(|ty| matches!(ty,ScalarType::F32 | ScalarType::F64))),
                     _ => false,
                 };
-                if mixed_float_call || !matches!(edge, OccurrenceEdge::CallArgument(_)) || operand.iter().any(|step|
+                let local_wide_unit = matches!((&self.mode,parent,edge),
+                    (WalkMode::ModuleInitialization {source,..},OccurrenceParent::Expression(call),OccurrenceEdge::CallArgument(_))
+                    if matches!(self.initialization_call_targets.get(&call),
+                        Some(ModuleInitializationCallTarget::Direct {declaration, concrete:ConcreteCallSelection::Declaration})
+                            if &declaration.source == *source)
+                    && self.checked_call_signatures.get(&call).is_some_and(|signature|
+                        signature.parameters.len()>2 && matches!(signature.outputs.outputs.as_slice(),
+                            [result] if result.ty==ScalarType::Unit)));
+                let pure_operation=operand.iter().any(|step| !matches!(step,StartupIntegerStep::Operand(..)));
+                if mixed_float_call || (local_wide_unit && pure_operation)
+                    || !matches!(edge, OccurrenceEdge::CallArgument(_)) || operand.iter().any(|step|
                     matches!(step, StartupIntegerStep::Operand(_, StartupIntegerOperand::Qualified(_))))
                 {
                     self.structure.checker_initializer_integer_tapes.insert(ordinal, operand);
