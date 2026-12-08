@@ -476,3 +476,22 @@ worktrees through Git. Local qualification: 73 CLI, 38 library, and 26
 storage tests passed; the declared WASI Check evaluator also passed separately.
 The installed end-to-end gate still requires the actual local daemon socket
 on an authorized Linux environment.
+
+### Common typed geometry qualification
+
+Both the named Build projection and the canonical Check preparation consume
+aggregate field layouts from the same compiler-owned query. The typed storage
+geometry is identified by the actual compiler image, target layout and ordered
+field storage layouts, not by data names, authored source revision, or an
+unrelated body. Its exact input layout facts are separate graph nodes. An
+unresolved/cyclic/overflowing input still follows the ordinary compiler
+diagnostic path and never publishes a successful geometry result.
+
+The owner fixture exercises Native64 Build → Check and WASI Check → Build,
+with one storage slot, after physically reopening SurrealKV. A body-only edit
+preserves the geometry identity; a real field change obtains a different
+identity and does not overwrite the retained prior result. The normal
+non-installed regression still exercises the exact typed Check routes. These
+fixtures are a qualification for this family only, not a claim that complete
+resolution, occurrence typing, and control-flow preparation are shared or that
+the installed two-process filesystem-socket gate has run.

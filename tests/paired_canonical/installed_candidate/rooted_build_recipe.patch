@@ -2561,10 +2561,10 @@ index 0000000..7b1e085
 +}
 diff --git b/crates/wosy-cli/src/canonical_check_capture.rs b/crates/wosy-cli/src/canonical_check_capture.rs
 new file mode 100644
-index 0000000..772929d
+index 0000000..14323b8
 --- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_capture.rs
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,76 @@
 +//! The selected compiler worker consumes only its captured authored roots.
 +//! This module does not publish output or run a project entry.
 +use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
@@ -2619,9 +2619,12 @@ index 0000000..772929d
 +    }
 +    let scope = captured[0].demanded_scope;
 +    let gone = || stores.first().is_some_and(|store| store.consumer_gone());
-+    let prepared = captured.into_iter().map(|owner| {
++    let prepared = captured.into_iter().zip(&stores).map(|(owner, queries)| {
 +        if gone() { return Err("canonical Check consumer disconnected before the next source graph".into()); }
-+        owner.prepare()
++        match queries.shared_aggregate_geometry() {
++            Some(preparation) => wosy_compiler::with_shared_aggregate_geometry(preparation, || owner.prepare()),
++            None => owner.prepare(),
++        }
 +    }).collect::<Result<Vec<_>>>()?;
 +    // A session is supplied for every owner. None/re-evaluation is never
 +    // allowed to substitute for a missing selected memo namespace.
@@ -3183,13 +3186,14 @@ index 0000000..3b7e013
 +}
 diff --git b/crates/wosy-cli/src/canonical_check_queries.rs b/crates/wosy-cli/src/canonical_check_queries.rs
 new file mode 100644
-index 0000000..9c2a3a5
+index 0000000..f5aee24
 --- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_queries.rs
-@@ -0,0 +1,336 @@
+@@ -0,0 +1,369 @@
 +//! The daemon-owned evaluator supplies typed query identities to its
 +//! internal storage worker, never to or from the external command peer.
-+use std::collections::BTreeMap;
++use std::collections::{BTreeMap, BTreeSet};
++use wosy_compiler::{ScalarAggregateLayout, ScalarLayout, ScalarTargetLayout};
 +use wosy_daemon::{CanonicalCheckFlight, CanonicalCheckQuery, CanonicalCheckSelection, SourceStorageWorker};
 +use wosy_protocol::{NodeId, canonical_check_value::ScalarFact};
 +use super::canonical_check_owner::Result;
@@ -3231,6 +3235,8 @@ index 0000000..9c2a3a5
 +}
 +
 +enum Request {
++    Layout { target: ScalarTargetLayout, fields: Vec<ScalarLayout> },
++    CommittedLayout { target: ScalarTargetLayout, fields: Vec<ScalarLayout>, geometry: ScalarAggregateLayout },
 +    Load { query: Query },
 +    Restore { query: Query },
 +    Abandon { query: Query },
@@ -3238,6 +3244,7 @@ index 0000000..9c2a3a5
 +}
 +
 +enum Reply {
++    Geometry { layout: Option<ScalarAggregateLayout> },
 +    Loaded { proof: Option<Vec<u8>> },
 +    Recorded,
 +}
@@ -3249,11 +3256,12 @@ index 0000000..9c2a3a5
 +    offered: BTreeMap<Query, ConfirmedQuery>,
 +    deriving: BTreeMap<Query, CanonicalCheckFlight>,
 +    confirmed: BTreeMap<[u8; 32], ConfirmedQuery>,
++    geometry: BTreeSet<NodeId>,
 +}
 +
 +impl OwnerQueries {
 +    pub(super) fn new(selection: CanonicalCheckSelection, files: Vec<NodeId>) -> Self {
-+        Self { selection, files, offered: BTreeMap::new(), deriving: BTreeMap::new(), confirmed: BTreeMap::new() }
++        Self { selection, files, offered: BTreeMap::new(), deriving: BTreeMap::new(), confirmed: BTreeMap::new(), geometry: BTreeSet::new() }
 +    }
 +
 +    fn canonical_query(&self, query: &Query) -> Result<CanonicalCheckQuery> {
@@ -3265,6 +3273,17 @@ index 0000000..9c2a3a5
 +
 +    async fn answer(&mut self, storage: &SourceStorageWorker, request: Request) -> Result<Reply> {
 +        Ok(match request {
++            Request::Layout { target, fields } => {
++                let selected = storage.read_aggregate_geometry(target, fields).await?;
++                if let Some((id, _)) = &selected { self.geometry.insert(*id); }
++                Reply::Geometry { layout: selected.map(|(_, layout)| layout) }
++            }
++            Request::CommittedLayout { target, fields, geometry } => {
++                if let Some(id) = storage.retain_aggregate_geometry(target, fields, geometry).await? {
++                    self.geometry.insert(id);
++                }
++                Reply::Recorded
++            }
 +            Request::Load { query } => {
 +                if self.deriving.contains_key(&query) {
 +                    return Err("canonical Check re-entered an unfinished query".into());
@@ -3312,7 +3331,7 @@ index 0000000..9c2a3a5
 +    async fn commit(self, storage: &SourceStorageWorker) -> Result<NodeId> {
 +        // Retain only actual confirmed derivations, not offered records or
 +        // queries beyond a bounded invocation's observed prefix.
-+        let queries = self.confirmed.values().map(|query| query.proof).collect();
++        let queries = self.confirmed.values().map(|query| query.proof).chain(self.geometry).collect();
 +        storage.retain_canonical_check_selection(self.selection, self.files, queries).await
 +    }
 +}
@@ -3333,6 +3352,7 @@ index 0000000..9c2a3a5
 +        reply: oneshot::Sender<Result<Reply>>,
 +    }
 +
++    #[derive(Clone)]
 +    struct CompilerQueries {
 +        owner: usize,
 +        transfer: mpsc::Sender<Work>,
@@ -3368,7 +3388,23 @@ index 0000000..9c2a3a5
 +        }
 +    }
 +
++    impl wosy_compiler::SharedAggregateGeometry for CompilerQueries {
++        fn restore(&self, target: ScalarTargetLayout, fields: &[ScalarLayout]) -> Option<ScalarAggregateLayout> {
++            match self.request(Request::Layout { target, fields: fields.to_vec() }) {
++                Some(Reply::Geometry { layout }) => layout,
++                _ => None,
++            }
++        }
++        fn remember(&self, target: ScalarTargetLayout, fields: &[ScalarLayout], layout: &ScalarAggregateLayout) {
++            let _ = self.request(Request::CommittedLayout { target, fields: fields.to_vec(), geometry: layout.clone() });
++        }
++    }
++
 +    impl ScalarCheckQueryStore for CompilerQueries {
++        fn shared_aggregate_geometry(&self) -> Option<Rc<dyn wosy_compiler::SharedAggregateGeometry>> {
++            Some(Rc::new(self.clone()))
++        }
++
 +        fn load(&self, id: [u8; 32], dependencies: &[[u8; 32]]) -> Option<Vec<u8>> {
 +            self.load_exact(Self::legacy(id, dependencies))
 +        }
@@ -6724,10 +6760,10 @@ index 0000000..f9d3703
 +}
 diff --git b/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..8524009
+index 0000000..80cc4e0
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,2317 @@
+@@ -0,0 +1,2404 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -8263,6 +8299,93 @@ index 0000000..8524009
 +        }
 +        drop(worker);
 +        runtime.block_on(Arc::try_unwrap(store).ok().unwrap().close()).unwrap();
++    }
++
++    #[test]
++    fn named_build_and_canonical_check_select_common_layout_facts_in_either_order() {
++        use wosy_cli::{source_recovery::ClientSourceLimits, source_state::SqliteSourceState};
++        use wosy_compiler::{ScalarLayout, ScalarTargetLayout};
++        let temp = super::local_daemon_socket::TestScratch::new().unwrap();
++        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
++        let _guard = runtime.enter();
++        let one = NonZeroUsize::MIN;
++        for (label, output, layout, first_is_build) in [
++            ("native", "native", ScalarTargetLayout::NATIVE64, true),
++            ("wasm", "wasm-wasip1", ScalarTargetLayout::WASM32, false),
++        ] {
++            let root = temp.path().join(label);
++            fs::create_dir_all(root.join("src")).unwrap();
++            let manifest = format!(r#"
++[package]
++name = "app"
++default_target = "app"
++source_root = "src"
++[comments]
++categories = []
++[builders.fixture]
++command = ["never"]
++toolchain_identity = "no-external-builder-is-allowed"
++args = []
++[runners.fixture]
++command = ["never"]
++args = []
++[targets.app]
++root = "src/main.w"
++default_profile = "dev"
++[targets.app.artifacts.main]
++artifact = "RuntimeStdio"
++[targets.app.artifacts.main.profiles.dev]
++backend = "llvm"
++output = "{output}"
++builder = "fixture"
++run_runner = "fixture"
++[targets.app.profiles.dev]
++main_artifact = "main"
++"#);
++            fs::write(root.join("wosy.toml"), manifest).unwrap();
++            let source = |num, first| format!("%%start\nstruct Message {{ {first} kind; u64 value; }}\ni32() answer = fn {{ {num} }};\n%%end\n");
++            let original = source(12, "u8");
++            fs::write(root.join("src/main.w"), &original).unwrap();
++            let directory = root.join("global");
++            let open = || Arc::new(runtime.block_on(async { SourceStore::open(&directory, 2 << 20).unwrap() }));
++            let worker = |store: &Arc<SourceStore>| Arc::new(SourceStorageWorker::new(store.clone(),
++                runtime.handle().clone(), one, one, one).unwrap());
++            let find = |worker: &SourceStorageWorker, first| runtime.block_on(worker.read_aggregate_geometry(layout,
++                vec![ScalarLayout { size: first, alignment: first }, ScalarLayout { size: 8, alignment: 8 }])).unwrap();
++            let build = |store: &SourceStore, worker: &Arc<SourceStorageWorker>, text: &str| {
++                let mut state = SqliteSourceState::open(&root, ClientSourceLimits { nodes: 10_000, encoded_bytes: 8 << 20 }).unwrap();
++                let selected = publish_build_source(&root, text, &mut state, store);
++                let projected = named_artifacts(&root, selected.root, 8 << 20, worker).unwrap();
++                assert!(projected.variants()["main"].llvm.as_ref().is_some_and(|ir| !ir.is_empty()));
++            };
++            let store = open();
++            let first_worker = worker(&store);
++            assert!(find(&first_worker, 1).is_none());
++            if first_is_build { build(&store, &first_worker, &original); }
++            else { public_check(&root, &store, &first_worker, &runtime, [89; 32]); }
++            let first = find(&first_worker, 1).expect("first projection derives real compiler geometry");
++            assert_eq!(first.1.fields[1].offset, Some(8));
++            drop(first_worker);
++            runtime.block_on(Arc::try_unwrap(store).ok().unwrap().close()).unwrap();
++
++            let reopened = open();
++            let later = worker(&reopened);
++            let body = source(37, "u8");
++            fs::write(root.join("src/main.w"), &body).unwrap();
++            if first_is_build { public_check(&root, &reopened, &later, &runtime, [89; 32]); }
++            else { build(&reopened, &later, &body); }
++            assert_eq!(find(&later, 1).unwrap(), first, "body edits preserve independent typed preparation");
++            assert!(find(&later, 4).is_none());
++            let changed = source(37, "u32");
++            fs::write(root.join("src/main.w"), &changed).unwrap();
++            if first_is_build { public_check(&root, &reopened, &later, &runtime, [89; 32]); }
++            else { build(&reopened, &later, &changed); }
++            let changed = find(&later, 4).expect("changed field establishes a different exact shape");
++            assert_ne!(changed.0, first.0);
++            assert_eq!(find(&later, 1).unwrap(), first, "the old immutable result must not mutate");
++            drop(later);
++            runtime.block_on(Arc::try_unwrap(reopened).ok().unwrap().close()).unwrap();
++        }
 +    }
 +
 +    #[test]
@@ -19456,7 +19579,7 @@ index 88ad9c6..82e01b2 100644
  
  [dev-dependencies]
 diff --git a/crates/wosy-compiler/src/lib.rs b/crates/wosy-compiler/src/lib.rs
-index e18d592..2c0d836 100644
+index e18d592..ef407ef 100644
 --- a/crates/wosy-compiler/src/lib.rs
 +++ b/crates/wosy-compiler/src/lib.rs
 @@ -9,6 +9,9 @@ mod scalar;
@@ -19469,9 +19592,12 @@ index e18d592..2c0d836 100644
  pub use llvm::{
      emit_scalar_build_project_artifact_llvm, emit_scalar_build_project_llvm,
      emit_scalar_build_project_llvm_text, emit_scalar_build_single_module_artifact_llvm,
-@@ -18,13 +21,14 @@ pub use llvm::{
+@@ -17,14 +20,17 @@ pub use llvm::{
+     LlvmValueType, ScalarArtifactEmission,
  };
  pub use scalar::{prepare_exported_pair_wasip1, ExportedPairWasip1};
++#[doc(hidden)]
++pub use scalar::{with_shared_aggregate_geometry, ScalarAggregateLayout, ScalarFieldLayout, SharedAggregateGeometry};
  pub use scalar::{
 -    analyze_scalar_build, derive_scalar_declarations_from_cst, derive_scalar_diagnostics_from_cst,
 +    analyze_scalar_build, derive_scalar_build_declarations_from_cst, derive_scalar_declarations_from_cst, derive_scalar_diagnostics_from_cst,
@@ -19486,7 +19612,7 @@ index e18d592..2c0d836 100644
      ScalarExpression, ScalarExtern, ScalarExternFunction, ScalarFunction, ScalarInitializationNode,
      ScalarItem, ScalarLayout, ScalarModule, ScalarNamespaceBinding, ScalarOutput,
      ScalarOutputReceiver, ScalarOutputSequence, ScalarPlace, ScalarPreparationInputs,
-@@ -33,9 +37,13 @@ pub use scalar::{
+@@ -33,9 +39,13 @@ pub use scalar::{
      ScalarStructLiteral, ScalarStructLiteralField, ScalarTargetLayout, ScalarType,
      ScalarValidation, UnaryOperator, BASE_DECLARATION_ABI,
  };
@@ -19501,7 +19627,7 @@ index e18d592..2c0d836 100644
      PreparedComptimeStdout, PreparedComptimeStdoutEvaluator, PreparedWasip1ComptimeContinuation,
  };
  pub use scalar::{prepare_ordered_closed_wasip1, OrderedClosedWasip1, OrderedClosedWasip1Site};
-@@ -56,9 +64,16 @@ pub use scalar::{
+@@ -56,9 +66,16 @@ pub use scalar::{
      PairStartupHopInput, PairStartupOccurrence, PairStartupSelector, StartupArgumentOrigin,
  };
  
@@ -19519,7 +19645,7 @@ index e18d592..2c0d836 100644
  pub const LLVM_ADAPTER_IDENTITY: &str = "inkwell-0.10.0+llvm-sys-181.3.0+stable-symbols-v1";
  
  pub fn linked_llvm_version() -> (u32, u32, u32) { inkwell::support::get_llvm_version() }
-@@ -432,14 +447,76 @@ pub fn parse_source(
+@@ -432,14 +449,76 @@ pub fn parse_source(
      text: String,
      configured_comments: &[String],
  ) -> ParseOutput {
@@ -19601,7 +19727,7 @@ index e18d592..2c0d836 100644
  pub fn parse_source_with_snapshot(
      source: SourceIdentity,
      text: String,
-@@ -545,3 +622,16 @@ fn project_token(
+@@ -545,3 +624,16 @@ fn project_token(
  pub fn serialize_publication(publication: &CstPublication) -> Result<String, serde_json::Error> {
      serde_json::to_string_pretty(publication)
  }
@@ -21093,10 +21219,10 @@ index c611291..324d1f2 100644
                  }
                  ActualCallResult::PartitionedInteger(pieces)
 diff --git a/crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs b/crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs
-index 97f6103..330d503 100644
+index 97f6103..2c4732b 100644
 --- a/crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs
 +++ b/crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs
-@@ -4,10 +4,26 @@
+@@ -4,17 +4,54 @@
  use super::{BigInt, BinaryOperator, ByteSpan, HashMap, InitializerValue, ObservedExactValue,
      QualifiedStartupReads, Rc, RefCell, ScalarTargetLayout, ScalarType, SourceIdentity,
      is_integer_type, integer_literal_fits_type};
@@ -21124,7 +21250,10 @@ index 97f6103..330d503 100644
  /// Trusted, compiler-owned cache storage. A load is an offer; only
  /// `restored` means the checker accepted and consumed it.
  pub trait ScalarCheckQueryStore {
-@@ -15,6 +31,24 @@ pub trait ScalarCheckQueryStore {
++    #[doc(hidden)]
++    fn shared_aggregate_geometry(&self) -> Option<std::rc::Rc<dyn crate::SharedAggregateGeometry>> { None }
++
+     fn load(&self, query: [u8; 32], dependencies: &[[u8; 32]]) -> Option<Vec<u8>>;
      fn save(&self, query: [u8; 32], dependencies: &[[u8; 32]], bytes: &[u8]);
      fn restored(&self, _query: [u8; 32], _dependencies: &[[u8; 32]]) {}
      fn evaluated(&self, _query: [u8; 32], _dependencies: &[[u8; 32]]) {}
@@ -21149,7 +21278,7 @@ index 97f6103..330d503 100644
  }
  
  #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-@@ -29,6 +63,7 @@ pub(super) struct Session {
+@@ -29,6 +66,7 @@ pub(super) struct Session {
      // Spans are used only to look up previously proven definitions in the
      // current preparation, never serialized or fed to the key.
      outputs: RefCell<HashMap<(String, String, String), HashMap<ByteSpan, ([u8;32], BigInt)>>>,
@@ -21157,7 +21286,7 @@ index 97f6103..330d503 100644
  }
  
  fn owner(source: &SourceIdentity) -> (String, String, String) {
-@@ -37,7 +72,7 @@ fn owner(source: &SourceIdentity) -> (String, String, String) {
+@@ -37,7 +75,7 @@ fn owner(source: &SourceIdentity) -> (String, String, String) {
  
  impl Session {
      pub(super) fn new(store: Rc<dyn ScalarCheckQueryStore>) -> Self {
@@ -21166,7 +21295,7 @@ index 97f6103..330d503 100644
      }
  
      pub(super) fn work(&self) -> ScalarCheckQueryWork { self.work.get() }
-@@ -50,21 +85,29 @@ impl Session {
+@@ -50,21 +88,29 @@ impl Session {
          let Some((key, dependencies)) = self.identity(source, layout, name, ty, tape, storage, reads)
              else { return evaluate(); };
          let mut work = self.work.get();
@@ -21201,7 +21330,7 @@ index 97f6103..330d503 100644
                  return Some(value);
              }
              value
-@@ -73,11 +116,226 @@ impl Session {
+@@ -73,11 +119,226 @@ impl Session {
          Some(value)
      }
  
@@ -21429,7 +21558,7 @@ index 97f6103..330d503 100644
          let mut h = blake3::Hasher::new_derive_key("wosy.check.typed-startup-integer.v1");
          hash_owner(&mut h, source);
          string(&mut h, name);
-@@ -101,7 +359,9 @@ impl Session {
+@@ -101,7 +362,9 @@ impl Session {
              let mut dependency = |source: &SourceIdentity, span, value: &BigInt| {
                  if let Some((key, _)) = outputs.get(&owner(source)).and_then(|values| values.get(&span))
                      .filter(|(_, proven)| proven == value)
@@ -21440,7 +21569,7 @@ index 97f6103..330d503 100644
              };
              match step {
                  Step::Operand(_, Operand::Literal(value)) => hash_value(&mut h, value),
-@@ -123,10 +383,7 @@ impl Session {
+@@ -123,10 +386,7 @@ impl Session {
                  Step::Operation(_, operator) => { h.update(&[operator_code(operator)?]); }
              }
          }
@@ -21452,7 +21581,7 @@ index 97f6103..330d503 100644
          Some((*h.finalize().as_bytes(), dependencies))
      }
  }
-@@ -164,6 +421,24 @@ fn integer_type(ty: &ScalarType) -> Option<u8> {
+@@ -164,6 +424,24 @@ fn integer_type(ty: &ScalarType) -> Option<u8> {
      })
  }
  
@@ -21477,7 +21606,7 @@ index 97f6103..330d503 100644
  fn operator_code(op: &BinaryOperator) -> Option<u8> {
      use BinaryOperator::*;
      Some(match op {
-@@ -206,3 +481,21 @@ fn restore(key: [u8; 32], ty: &ScalarType, record: &[u8]) -> Option<BigInt> {
+@@ -206,3 +484,21 @@ fn restore(key: [u8; 32], ty: &ScalarType, record: &[u8]) -> Option<BigInt> {
      let value = BigInt::from_bytes_le(sign, magnitude);
      integer_literal_fits_type(&value, ty).then_some(value)
  }
@@ -22442,7 +22571,7 @@ index 2a81090..4d98188 100644
                  LiteralItem::Delimiter(byte) => writer.write_all(&[*byte])?,
              }
 diff --git a/crates/wosy-compiler/src/scalar/comptime/stdout.rs b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
-index 2666134..fcc7ee1 100644
+index 2666134..bee6adf 100644
 --- a/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 +++ b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 @@ -1,6 +1,6 @@
@@ -23478,7 +23607,7 @@ index 2666134..fcc7ee1 100644
                      site: &owner.occurrence.site, expression: &owner.occurrence.initializer, value: &value,
                  });
 -                (derive_scalar_declarations_with_embedding(fresh.result().canonical_cst(), embedding), namespaces.clone())
-+                (derive_scalar_declarations_with_embedding(&fresh.cst, embedding), namespaces.clone())
++                (crate::scalar::derive_scalar_declarations_with_embedding(&fresh.cst, embedding), namespaces.clone())
              }).collect();
              analyze(declarations, owner.order.to_vec())
          }
@@ -23994,6 +24123,162 @@ index d69757e..ceac616 100644
          } else {
              self.occurrences.snapshot_types.insert(nominal.clone());
          }
+diff --git a/crates/wosy-compiler/src/scalar/layout.rs b/crates/wosy-compiler/src/scalar/layout.rs
+index 59c013f..df47672 100644
+--- a/crates/wosy-compiler/src/scalar/layout.rs
++++ b/crates/wosy-compiler/src/scalar/layout.rs
+@@ -13,6 +13,36 @@ pub struct ScalarAggregateLayout {
+     pub fields: Vec<ScalarFieldLayout>,
+ }
+ 
++/// Pure common preparation query. Callers provide layouts established by
++/// compiler resolution, not types or symbolic facts invented by storage.
++#[doc(hidden)]
++pub trait SharedAggregateGeometry {
++    fn restore(&self, target: ScalarTargetLayout, fields: &[ScalarLayout]) -> Option<ScalarAggregateLayout>;
++    fn remember(&self, target: ScalarTargetLayout, fields: &[ScalarLayout], layout: &ScalarAggregateLayout);
++}
++
++thread_local! {
++    static AGGREGATE_GEOMETRY: std::cell::RefCell<Option<std::rc::Rc<dyn SharedAggregateGeometry>>> =
++        const { std::cell::RefCell::new(None) };
++}
++
++/// Install the daemon owner's bounded query session only for an ordinary
++/// compiler preparation. The scoped value survives neither an error nor
++/// unwinding; standalone commands remain uncoupled from daemon storage.
++#[doc(hidden)]
++pub fn with_shared_aggregate_geometry<T>(
++    session: std::rc::Rc<dyn SharedAggregateGeometry>, prepare: impl FnOnce() -> T,
++) -> T {
++    struct Reset(Option<std::rc::Rc<dyn SharedAggregateGeometry>>);
++    impl Drop for Reset {
++        fn drop(&mut self) {
++            AGGREGATE_GEOMETRY.with(|active| { active.replace(self.0.take()); });
++        }
++    }
++    let _reset = Reset(AGGREGATE_GEOMETRY.with(|active| active.replace(Some(session))));
++    prepare()
++}
++
+ /// Prepared representation of a payload-bearing declaration on one target.
+ /// This data describes storage only, not construction, ownership or ABI lowering.
+ #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+@@ -322,7 +352,7 @@ fn compute_layouts(
+     }
+     for index in order {
+         let (structure, target) = declarations[index];
+-        let result = compute_struct_layout(structure, &results, target, diagnostics);
++        let result = compute_shared_struct_layout(structure, &results, target, diagnostics);
+         results.insert(structure.id.clone(), result);
+     }
+     results
+@@ -528,6 +558,55 @@ fn absent_layout(structure: &ScalarStruct, target: ScalarTargetLayout) -> Scalar
+     }
+ }
+ 
++fn compute_shared_struct_layout(
++    structure: &ScalarStruct,
++    results: &BTreeMap<ScalarStructId, ScalarAggregateLayout>,
++    target: ScalarTargetLayout,
++    diagnostics: &mut Vec<super::Diagnostic>,
++) -> ScalarAggregateLayout {
++    let Some(session) = AGGREGATE_GEOMETRY.with(|active| active.borrow().clone()) else {
++        return compute_struct_layout(structure, results, target, diagnostics);
++    };
++    // Invalid inputs take precisely the pre-existing authored-diagnostic path.
++    // Pre-resolving these input layouts adds no diagnostic or cache authority.
++    let Some(fields) = structure.fields.iter().map(|field|
++        layout_for_type_in_results(&field.ty, results, target).ok()
++    ).collect::<Option<Vec<_>>>() else {
++        return compute_struct_layout(structure, results, target, diagnostics);
++    };
++    if let Some(result) = session.restore(target, &fields)
++        .filter(|layout| valid_geometry_result(target, &fields, layout))
++    {
++        return result;
++    }
++    let result = compute_struct_layout(structure, results, target, diagnostics);
++    if result.layout.is_some() {
++        session.remember(target, &fields, &result);
++    }
++    result
++}
++
++fn valid_geometry_result(target: ScalarTargetLayout, inputs: &[ScalarLayout], output: &ScalarAggregateLayout) -> bool {
++    // The trusted compiler image and query key establish derivation authority.
++    // Still refuse malformed geometry even from the local cache.
++    let Some(total) = output.layout.as_ref() else { return false; };
++    if output.target != target || output.fields.len() != inputs.len()
++        || !total.alignment.is_power_of_two() || total.size % total.alignment != 0
++    { return false; }
++    let mut end = 0u64;
++    let mut alignment = 1u64;
++    for (input, field) in inputs.iter().zip(&output.fields) {
++        let Some(offset) = field.offset else { return false; };
++        if field.layout.as_ref() != Some(input) || !input.alignment.is_power_of_two()
++            || offset < end || offset - end >= input.alignment || offset % input.alignment != 0
++        { return false; }
++        let Some(next) = offset.checked_add(input.size) else { return false; };
++        end = next;
++        alignment = alignment.max(input.alignment);
++    }
++    total.alignment == alignment && total.size >= end && total.size - end < alignment
++}
++
+ fn compute_struct_layout(
+     structure: &ScalarStruct,
+     results: &BTreeMap<ScalarStructId, ScalarAggregateLayout>,
+@@ -927,6 +1006,49 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn common_geometry_ignores_body_changes_but_invalidates_the_actual_consumers_of_a_layout() {
++        #[derive(Default)]
++        struct Session(std::cell::RefCell<BTreeMap<Vec<u8>, ScalarAggregateLayout>>);
++        impl SharedAggregateGeometry for Session {
++            fn restore(&self, target: ScalarTargetLayout, fields: &[ScalarLayout]) -> Option<ScalarAggregateLayout> {
++                self.0.borrow().get(&serde_json::to_vec(&(target, fields)).unwrap()).cloned()
++            }
++            fn remember(&self, target: ScalarTargetLayout, fields: &[ScalarLayout], layout: &ScalarAggregateLayout) {
++                let previous = self.0.borrow_mut().insert(serde_json::to_vec(&(target, fields)).unwrap(), layout.clone());
++                assert!(previous.is_none());
++            }
++        }
++        let session = std::rc::Rc::new(Session::default());
++        let compile = |revision: &str, field: &str, body: u64, target| {
++            let source = SourceIdentity::new("test".into(), "workbench".into(), "mod.w".into(), revision.into());
++            let text = format!("%%start\nstruct Leaf {{ {field} size; }}\nstruct Packet {{ Leaf payload; u16 tag; }}\nstruct Unrelated {{ u32 id; }}\nu64() work = fn() {{ {body} }};\n%%end");
++            let parsed = parse_source(source, text, &[]);
++            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
++            let program = derive_scalar_program_with_layout(&parsed.result, target);
++            assert!(program.diagnostics.is_empty(), "{:?}", program.diagnostics);
++            let module = ScalarModule::from_program(program.program, Vec::new());
++            let mut project = ScalarProject::new(vec![module], Vec::new());
++            let calc = |project: &mut ScalarProject| {
++                let mut diagnostics = Vec::new();
++                resolve_project_struct_layouts(project, &mut diagnostics);
++                assert!(diagnostics.is_empty(), "{diagnostics:?}");
++            };
++            let mut reference = project.clone();
++            calc(&mut reference);
++            let observe = observations::Scope::new();
++            with_shared_aggregate_geometry(session.clone(), || calc(&mut project));
++            assert_eq!(reference.modules[0].layouts, project.modules[0].layouts);
++            observe.counts().completions
++        };
++        let wasm = ScalarTargetLayout::WASM32;
++        assert_eq!(compile("first", "u8", 1, wasm), 3);
++        assert_eq!(compile("body edit", "u8", 2, wasm), 0);
++        assert_eq!(compile("leaf shape edit", "u64", 2, wasm), 2);
++        assert_eq!(compile("different actual target", "u64", 2, ScalarTargetLayout::NATIVE64), 3);
++        assert_eq!(session.0.borrow().len(), 8);
++    }
++
+     #[test]
+     fn project_layout_context_construction_is_once_per_target() {
+         for target in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
 diff --git a/crates/wosy-compiler/src/scalar/reference.rs b/crates/wosy-compiler/src/scalar/reference.rs
 index 760c779..50a6137 100644
 --- a/crates/wosy-compiler/src/scalar/reference.rs
@@ -25269,7 +25554,7 @@ index be83bc4..413ca15 100644
          ScalarExpression::Name { name, .. } => is_null_literal_name(name),
          ScalarExpression::If {
 diff --git a/crates/wosy-compiler/src/scalar.rs b/crates/wosy-compiler/src/scalar.rs
-index c0f6e99..9b12d67 100644
+index c0f6e99..f3f37fe 100644
 --- a/crates/wosy-compiler/src/scalar.rs
 +++ b/crates/wosy-compiler/src/scalar.rs
 @@ -1,6 +1,6 @@
@@ -25722,7 +26007,15 @@ index c0f6e99..9b12d67 100644
  mod proof_typing;
  mod proof_match;
  mod analysis_directive;
-@@ -2790,6 +3102,15 @@ fn runtime_module_roots(module: &CstNode) -> Vec<CstNode> {
+@@ -2748,6 +3060,7 @@ use overload::{
+     ScalarOverloadHeader, ScalarTypingView,
+ };
+ pub(crate) mod layout;
++pub use layout::{with_shared_aggregate_geometry, ScalarAggregateLayout, ScalarFieldLayout, SharedAggregateGeometry};
+ pub(crate) mod wasm_root_exports;
+ pub use layout::{ScalarEnumPayloadLayout, ScalarEnumPayloadSlotLayout, ScalarEnumVariantLayout, ScalarTargetLayouts};
+ use layout::{resolve_program_struct_layouts, resolve_project_struct_layouts};
+@@ -2790,6 +3103,15 @@ fn runtime_module_roots(module: &CstNode) -> Vec<CstNode> {
  fn collect_scalar_diagnostics(
      canonical: &CanonicalCstRoot,
      roots: &[CstNode],
@@ -25738,7 +26031,7 @@ index c0f6e99..9b12d67 100644
      mut record_declaration: impl FnMut(CstNode),
  ) -> (Vec<Diagnostic>, bool) {
      let [mut strings, mut chars, mut integers, mut floats, mut lengths, mut projections] =
-@@ -2849,6 +3170,8 @@ fn collect_scalar_diagnostics(
+@@ -2849,6 +3171,8 @@ fn collect_scalar_diagnostics(
              NodeOrToken::Node(node) if node.kind() == SyntaxKind::FixedArrayLength => {
                  lengths.extend(fixed_array_length_diagnostic(&canonical.source, &node));
              }
@@ -25747,7 +26040,7 @@ index c0f6e99..9b12d67 100644
              NodeOrToken::Node(node)
                  if matches!(node.kind(), SyntaxKind::StructDecl | SyntaxKind::EnumDecl | SyntaxKind::ContextualPlace | SyntaxKind::RuntimeMatchBody | SyntaxKind::RuntimeMatchExpr) =>
                  record_declaration(node),
-@@ -2867,6 +3190,7 @@ fn collect_scalar_diagnostics(
+@@ -2867,6 +3191,7 @@ fn collect_scalar_diagnostics(
  fn invalid_projection_diagnostic(source: &SourceIdentity, node: &CstNode) -> Option<Diagnostic> {
      let message = match node.kind() {
          SyntaxKind::InvalidTemporaryPlace => "a field of a temporary is not an assignable or borrowable place",
@@ -25755,7 +26048,7 @@ index c0f6e99..9b12d67 100644
          SyntaxKind::ValueField if node.children().any(|child| child.kind() == SyntaxKind::IndexSuffix) =>
              "an indexed call result field is not supported",
          _ => return None,
-@@ -2889,6 +3213,41 @@ fn typecheck_scalar_project(project: ScalarProject) -> ScalarProjectValidation {
+@@ -2889,6 +3214,41 @@ fn typecheck_scalar_project(project: ScalarProject) -> ScalarProjectValidation {
      typecheck_scalar_project_with_occurrences(project).0
  }
  
@@ -25797,7 +26090,7 @@ index c0f6e99..9b12d67 100644
  fn typecheck_scalar_project_with_occurrences(
      project: ScalarProject,
  ) -> (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>) {
-@@ -2921,6 +3280,23 @@ fn typecheck_scalar_project_with_build_proofs(
+@@ -2921,6 +3281,23 @@ fn typecheck_scalar_project_with_build_proofs(
      project: ScalarProject, contextual_formals: PreparedContextualFormals,
      build_proofs: &HashMap<SourceIdentity, Vec<CstNode>>,
      #[cfg(any(test, feature = "internal-checker"))] checker_directives: bool,
@@ -25821,7 +26114,7 @@ index c0f6e99..9b12d67 100644
  ) -> (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>) {
      let mut project = project;
      let mut diagnostics = Vec::new();
-@@ -2961,6 +3337,24 @@ fn typecheck_scalar_project_with_build_proofs(
+@@ -2961,6 +3338,24 @@ fn typecheck_scalar_project_with_build_proofs(
      {
          enumeration.copy_policy = policy;
      }
@@ -25846,7 +26139,7 @@ index c0f6e99..9b12d67 100644
      let overloads = ScalarOverloadEnvironment::project(&project.modules);
      let owners = project
          .modules
-@@ -3432,7 +3826,7 @@ fn typecheck_scalar_project_with_build_proofs(
+@@ -3432,7 +3827,7 @@ fn typecheck_scalar_project_with_build_proofs(
              .collect::<Vec<_>>();
          if erase_contextual && occurrence_typing.iter().any(|module| module.runtime_contextual_locals) {
              analysis_directive::erase_unused_contextual_state(
@@ -25855,7 +26148,7 @@ index c0f6e99..9b12d67 100644
              );
          }
          occurrence_typing
-@@ -3484,7 +3878,10 @@ fn prepare_scalar_project_with_access_policy(
+@@ -3484,7 +3879,10 @@ fn prepare_scalar_project_with_access_policy(
      release: Option<wosy_stdlib_source::CheckedAccessComponent>,
  ) -> Result<PreparedScalarProject, ScalarProjectPreparationRejection> {
      let build_proofs = declarations.iter_mut().filter_map(|(module, _)| {
@@ -25867,7 +26160,7 @@ index c0f6e99..9b12d67 100644
      }).collect::<HashMap<_, _>>();
      let layout = inputs.target_layout;
      let project = project_from_declarations(declarations, initialization_order, inputs)?;
-@@ -3499,6 +3896,18 @@ fn prepare_scalar_project_with_access_policy(
+@@ -3499,6 +3897,18 @@ fn prepare_scalar_project_with_access_policy(
      PreparedScalarProject::from_canonical_typing_with_release(typed, release.map(|release| (release, layout)))
  }
  
@@ -25886,7 +26179,7 @@ index c0f6e99..9b12d67 100644
  fn project_from_declarations(
      declarations: Vec<(ScalarSourceDeclarations, Vec<ScalarNamespaceBinding>)>,
      initialization_order: Vec<SourceIdentity>,
-@@ -3654,22 +4063,15 @@ pub fn validate_scalar_project(project: ScalarProject) -> ScalarProjectValidatio
+@@ -3654,22 +4064,15 @@ pub fn validate_scalar_project(project: ScalarProject) -> ScalarProjectValidatio
  }
  
  fn derive_namespace(node: &CstNode) -> ScalarNamespace {
@@ -25917,7 +26210,7 @@ index c0f6e99..9b12d67 100644
      }
  }
  
-@@ -4147,14 +4549,7 @@ fn derive_function_with_runtime_match(node: &CstNode, places: &contextual::Conte
+@@ -4147,14 +4550,7 @@ fn derive_function_with_runtime_match(node: &CstNode, places: &contextual::Conte
          span: wosy_syntax::byte_span(node),
          generic_parameters: Vec::new(),
          overload_arms: Vec::new(),
@@ -25933,7 +26226,7 @@ index c0f6e99..9b12d67 100644
      }
  }
  
-@@ -4306,7 +4701,7 @@ mod symbolic_integer;
+@@ -4306,7 +4702,7 @@ mod symbolic_integer;
  #[cfg(feature = "internal-checker")]
  pub use checker_directive::{CheckedOutputTargets, ScalarCheckerTextFile};
  #[cfg(feature = "internal-checker")]
@@ -25942,7 +26235,7 @@ index c0f6e99..9b12d67 100644
  #[cfg(feature = "internal-checker")]
  pub(crate) use checker_project::derive_scalar_proof_declarations_from_cst;
  #[cfg(feature = "internal-checker")]
-@@ -4877,6 +5272,9 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
+@@ -4877,6 +5273,9 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
  }
  
  fn derive_expression_with_places(node: &CstNode, places: &contextual::ContextualPlaces) -> ScalarExpression {
@@ -25952,7 +26245,7 @@ index c0f6e99..9b12d67 100644
      let actual = if node.kind() == SyntaxKind::Expression {
          direct_nodes(node)[0].clone()
      } else {
-@@ -5168,7 +5566,7 @@ fn derive_expression_with_places(node: &CstNode, places: &contextual::Contextual
+@@ -5168,7 +5567,7 @@ fn derive_expression_with_places(node: &CstNode, places: &contextual::Contextual
                          .map(|child| derive_expression_with_places(&child, places))
                          .expect("field value");
                      ScalarStructLiteralField {
@@ -25961,7 +26254,7 @@ index c0f6e99..9b12d67 100644
                          name_span: token_span(&name),
                          value,
                          span: wosy_syntax::byte_span(&field),
-@@ -5510,3 +5908,7 @@ mod project_static_tests;
+@@ -5510,3 +5909,7 @@ mod project_static_tests;
  
  #[cfg(test)]
  mod standalone_static_tests;
@@ -26613,7 +26906,7 @@ index 1f659ed..c037e51 100644
      let (temp, mut file) = loop {
          let serial = NONCE.fetch_add(1, Ordering::Relaxed);
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
-index df53c57..61a0339 100644
+index df53c57..dad2822 100644
 --- a/crates/wosy-daemon/src/build_session.rs
 +++ b/crates/wosy-daemon/src/build_session.rs
 @@ -14,7 +14,7 @@ use super::{
@@ -26862,18 +27155,19 @@ index df53c57..61a0339 100644
      /// An expired or released lease cannot be renewed.
      pub fn renew(&self) -> bool { self.lease.renew() }
  
-@@ -751,10 +966,624 @@ impl BuildDiagnosticSession<'_> {
-     pub async fn project_named_root_artifact(
-         &self, profile: String, artifact: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
+@@ -753,8 +968,628 @@ impl BuildDiagnosticSession<'_> {
      ) -> Result<super::RootedNamedArtifactProjection> {
-+        let slot = self.worker.try_slot()?;
-+        let lease = Arc::clone(&self.lease);
+         let slot = self.worker.try_slot()?;
+         let lease = Arc::clone(&self.lease);
 +        let (_observer, cancellation) = QueryCancellation::observe_before(self.hard_deadline());
 +        self.worker.spawn_reserved_query(slot, Some(cancellation.clone()), move |worker| async move {
 +            let leasing = lease.clone();
-+            let mut projection = worker.phase(None, move |store| {
-+                store.project_named_ll_for_lease(&leasing, profile, artifact, limits, output_bytes)
++            let (mut projection, preparation) = worker.phase(None, move |store| {
++                store.capture_geometry(limits.expanded_record_bytes, || {
++                    store.project_named_ll_for_lease(&leasing, profile, artifact, limits, output_bytes)
++                })
 +            }).await?;
++            if let Some(preparation) = preparation { preparation.publish(&worker, &lease).await?; }
 +            if let super::RootedNamedArtifactProjection::Emitted(artifact) = &mut projection {
 +                retain_named_partition(&worker, &cancellation, artifact).await?;
 +            }
@@ -26973,7 +27267,8 @@ index df53c57..61a0339 100644
 +        let Some(runtime) = super::current_compiler_runtime_fingerprint() else { return Ok(None); };
 +        let slot = self.worker.try_slot()?;
 +        let lease = self.lease.clone();
-+        self.worker.spawn_reserved(slot, move |store| {
+         self.worker.spawn_reserved(slot, move |store| {
+-            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
 +            let Some(terminals) = store.restore_validated_typed_terminals(&lease, &target, &profile, result, runtime, budget, false)? else {
 +                return Ok(None);
 +            };
@@ -27414,10 +27709,9 @@ index df53c57..61a0339 100644
 +    pub async fn signed_artifact_candidates(
 +        &self, requests: Vec<wosy_protocol::LockedArtifactCatalogueRequest>, max_bytes: usize,
 +    ) -> Result<Vec<Vec<wosy_protocol::ArtifactCatalogueOffer>>> {
-         let slot = self.worker.try_slot()?;
-         let lease = Arc::clone(&self.lease);
-         self.worker.spawn_reserved(slot, move |store| {
--            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
++        let slot = self.worker.try_slot()?;
++        let lease = Arc::clone(&self.lease);
++        self.worker.spawn_reserved(slot, move |store| {
 +            store.locked_artifact_roster_candidates_for_lease(&lease, requests, max_bytes)
 +        }).await?
 +    }
@@ -27472,9 +27766,12 @@ index df53c57..61a0339 100644
 +        let (_observer, cancellation) = QueryCancellation::observe_before(self.hard_deadline());
 +        self.worker.spawn_reserved_query(slot, Some(cancellation.clone()), move |worker| async move {
 +            let leasing = lease.clone();
-+            let mut projection = worker.phase(None, move |store| {
-+                store.project_declared_ll_for_lease(&leasing, profile, limits, output_bytes)
++            let (mut projection, preparation) = worker.phase(None, move |store| {
++                store.capture_geometry(limits.expanded_record_bytes, || {
++                    store.project_declared_ll_for_lease(&leasing, profile, limits, output_bytes)
++                })
 +            }).await?;
++            if let Some(preparation) = preparation { preparation.publish(&worker, &lease).await?; }
 +            if let super::RootedDeclaredArtifacts::Selected { variants, .. } = &mut projection {
 +                for variant in variants.values_mut() {
 +                    if let super::RootedNamedArtifactProjection::Emitted(artifact) = variant {
@@ -27488,7 +27785,7 @@ index df53c57..61a0339 100644
          }).await?
      }
  
-@@ -798,6 +1627,29 @@ impl BuildDiagnosticSession<'_> {
+@@ -798,6 +1633,32 @@ impl BuildDiagnosticSession<'_> {
          }).await?
      }
  
@@ -27501,9 +27798,12 @@ index df53c57..61a0339 100644
 +        self.worker.spawn_reserved_query(slot, Some(cancellation.clone()), move |worker| async move {
 +            let checking = cancellation.clone();
 +            let leasing = lease.clone();
-+            let (projection, witness, retained) = worker.phase(None, move |store| store.project_retained_builder_ll(
-+                &leasing, profile, limits, bytes, || QueryCancellation::check(Some(&checking)),
-+            )).await?;
++            let ((projection, witness, retained), preparation) = worker.phase(None, move |store| {
++                store.capture_geometry(limits.expanded_record_bytes, || store.project_retained_builder_ll(
++                    &leasing, profile, limits, bytes, || QueryCancellation::check(Some(&checking)),
++                ))
++            }).await?;
++            if let Some(preparation) = preparation { preparation.publish(&worker, &lease).await?; }
 +            if let (Some(cut), RootedLlvmProjection::Emitted(partition)) = (retained, &projection) {
 +                QueryCancellation::check(Some(&cancellation))?;
 +                let phases = super::storage_worker::QueryPhases::new(&worker.store, Some(&worker), None);
@@ -27518,7 +27818,7 @@ index df53c57..61a0339 100644
      pub(super) async fn dispatch_framed(&self, request: BuildDiagnosticRequest) -> Result<BuildDiagnosticResponse<Diagnostic>> {
          self.dispatch(request).await
      }
-@@ -897,6 +1749,119 @@ async fn prepare_leased<'a>(
+@@ -897,6 +1758,119 @@ async fn prepare_leased<'a>(
      worker.store.prepare_configured(snapshot, profile, Some(worker), Some(lease)).await
  }
  
@@ -27638,7 +27938,7 @@ index df53c57..61a0339 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -1074,6 +2039,21 @@ mod tests {
+@@ -1074,6 +2048,21 @@ mod tests {
      }
  }
  
@@ -27780,10 +28080,10 @@ index a05f946..ac7b0a8 100644
          static NEXT: AtomicUsize = AtomicUsize::new(0);
 diff --git b/crates/wosy-daemon/src/canonical_check_selection.rs b/crates/wosy-daemon/src/canonical_check_selection.rs
 new file mode 100644
-index 0000000..57c82ae
+index 0000000..b04b75a
 --- /dev/null
 +++ b/crates/wosy-daemon/src/canonical_check_selection.rs
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,149 @@
 +//! A selected Check owns its admitted source files and confirmed results.
 +//! This root is not a Build selection or a cached command report.
 +use serde::{Deserialize, Serialize};
@@ -27899,11 +28199,13 @@ index 0000000..57c82ae
 +                    let new_queries: BTreeSet<_> = checks.iter().copied().filter(|proof| !prior_queries.contains(proof)).collect();
 +                    for &query in &new_queries {
 +                        let proof = read_verified_node_with(&tx, query, |_| Ok(()))?;
-+                        if !matches!(proof.kind, Kind::SemanticCheckQuery | Kind::SemanticCheckQueryWithFact)
-+                            || !proof.data.starts_with(&basis.epoch.0)
-+                        {
-+                            return Err("retained result does not belong to the selected Check evaluator".into());
-+                        }
++                        let allowed = match proof.kind {
++                            Kind::SemanticCheckQuery | Kind::SemanticCheckQueryWithFact => proof.data.starts_with(&basis.epoch.0),
++                            Kind::CompilerAggregateGeometry => store.derivation_image()
++                                .is_some_and(|image| proof.data.starts_with(&image.0)),
++                            _ => false,
++                        };
++                        if !allowed { return Err("retained result does not belong to the selected Check evaluator".into()); }
 +                        validate_shape(&proof)?;
 +                    }
 +                    let files = intern(&mut tx, &ordered_files)?;
@@ -28678,6 +28980,398 @@ index 0000000..771b931
 +        let Some(staged) = self.spawn_reserved(slot, move |store| store.stage_authenticated_check_root(lease, scope, receipt, typed)).await??
 +            else { return Ok(None); };
 +        tokio::time::timeout_at(tokio::time::Instant::from_std(cutoff), staged.publish()).await?
++    }
++}
+diff --git b/crates/wosy-daemon/src/common_preparation.rs b/crates/wosy-daemon/src/common_preparation.rs
+new file mode 100644
+index 0000000..8de8cb5
+--- /dev/null
++++ b/crates/wosy-daemon/src/common_preparation.rs
+@@ -0,0 +1,386 @@
++//! Common, phase-neutral compiler preparation facts. The compiler owns the
++//! algorithm; SurrealKV owns typed content, indexes and transaction closure.
++use super::{key, read_verified_node_with, semantic_snapshot, Kind, Node, NodeId, Result, SourceStore, SourceStorageWorker};
++use super::storage_worker::QueryPhases;
++use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, rc::Rc, sync::Arc};
++use serde::{Deserialize, Serialize};
++use surrealkv::{Durability, LSMIterator, Mode, Transaction};
++use wosy_compiler::{ScalarAggregateLayout, ScalarLayout, ScalarTargetLayout};
++
++pub(super) const GEOMETRY_BY_INPUT: u8 = 49;
++const GEOMETRY_BY_SOURCE: u8 = 50;
++const PREFIX: usize = 64;
++
++#[derive(Clone, Debug)]
++pub(crate) struct GeometryDemand {
++    image: NodeId,
++    target: ScalarTargetLayout,
++    fields: Vec<ScalarLayout>,
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct FieldGeometry {
++    target: ScalarTargetLayout,
++    layout: ScalarLayout,
++}
++
++impl GeometryDemand {
++    pub(crate) fn new(image: NodeId, target: ScalarTargetLayout, fields: Vec<ScalarLayout>) -> Self {
++        Self { image, target, fields }
++    }
++    fn field(&self, layout: &ScalarLayout) -> Result<Node> {
++        let data = serde_json::to_vec(&FieldGeometry { target: self.target, layout: layout.clone() })?;
++        Ok(Node { kind: Kind::CompilerFieldLayoutFact, data, children: Vec::new() })
++    }
++    fn inputs(&self) -> Result<Vec<Node>> {
++        self.fields.iter().map(|field| self.field(field)).collect()
++    }
++    fn hashed_input(&self, children: &[NodeId]) -> Result<NodeId> {
++        let mut hash = blake3::Hasher::new_derive_key("Wosy common aggregate geometry query v1");
++        hash.update(&self.image.0);
++        serde_json::to_writer(&mut hash, &self.target)?;
++        for child in children { hash.update(&child.0); }
++        Ok(NodeId(*hash.finalize().as_bytes()))
++    }
++    fn result(&self, input: NodeId, children: Vec<NodeId>, payload: &ScalarAggregateLayout) -> Result<Node> {
++        let mut data = Vec::new();
++        data.extend_from_slice(&self.image.0);
++        data.extend_from_slice(&input.0);
++        serde_json::to_writer(&mut data, payload)?;
++        let node = Node { kind: Kind::CompilerAggregateGeometry, data, children };
++        if !validate_geometry_node(&node) || !self.matches(payload) { return Err("invalid common compiler geometry result".into()); }
++        Ok(node)
++    }
++    fn matches(&self, payload: &ScalarAggregateLayout) -> bool {
++        payload.target == self.target && payload.fields.len() == self.fields.len()
++            && payload.fields.iter().zip(&self.fields).all(|(observed, expected)|
++                observed.offset.is_some() && observed.layout.as_ref() == Some(expected))
++    }
++}
++
++pub(super) fn validate_geometry_node(node: &Node) -> bool {
++    match node.kind {
++        Kind::CompilerFieldLayoutFact => node.children.is_empty()
++            && serde_json::from_slice::<FieldGeometry>(&node.data).is_ok_and(|value| value.layout.alignment.is_power_of_two()),
++        Kind::CompilerAggregateGeometry => node.data.get(PREFIX..)
++            .and_then(|data| serde_json::from_slice::<ScalarAggregateLayout>(data).ok())
++            .is_some_and(|value| value.layout.is_some() && value.fields.len() == node.children.len()),
++        _ => false,
++    }
++}
++
++fn fetch(tx: &Transaction, digest: NodeId, demand: &GeometryDemand, inputs: &[NodeId])
++    -> Result<Option<(NodeId, ScalarAggregateLayout)>> {
++    let Some(stored) = tx.get(&key(GEOMETRY_BY_INPUT, digest))? else { return Ok(None); };
++    let id = NodeId(stored.as_slice().try_into()?);
++    let node = read_verified_node_with(tx, id, |_| Ok(()))?;
++    if node.kind != Kind::CompilerAggregateGeometry || node.children != inputs
++        || !node.data.starts_with(&demand.image.0) || node.data.get(32..PREFIX) != Some(&digest.0)
++    { return Err("common preparation index crossed its exact compiler inputs".into()); }
++    for &input in inputs {
++        let fact = read_verified_node_with(tx, input, |_| Ok(()))?;
++        if fact.kind != Kind::CompilerFieldLayoutFact || !validate_geometry_node(&fact) {
++            return Err("common preparation has a missing or invalid field layout fact".into());
++        }
++    }
++    let payload: ScalarAggregateLayout = serde_json::from_slice(&node.data[PREFIX..])?;
++    if !demand.matches(&payload) { return Err("common preparation output differs from its typed inputs".into()); }
++    Ok(Some((id, payload)))
++}
++
++impl SourceStore {
++    pub(crate) fn geometry_lookup(&self, demand: &GeometryDemand) -> Result<Option<(NodeId, ScalarAggregateLayout)>> {
++        let inputs = demand.inputs()?.into_iter().map(|node| Node::id(&node.encode())).collect::<Vec<_>>();
++        fetch(&self.tree.begin_with_mode(Mode::ReadOnly)?, demand.hashed_input(&inputs)?, demand, &inputs)
++    }
++
++    pub(crate) fn stage_geometry(
++        &self, demand: &GeometryDemand, layout: &ScalarAggregateLayout,
++    ) -> Result<(NodeId, Option<Transaction>)> {
++        let mut tx = self.tree.begin_with_mode(Mode::ReadWrite)?;
++        tx.set_durability(Durability::Eventual);
++        let (result, changed) = stage_demand(&mut tx, demand, layout)?;
++        Ok((result, changed.then_some(tx)))
++    }
++
++    pub(super) fn capture_geometry<T>(
++        &self, budget: usize, derive: impl FnOnce() -> Result<T>,
++    ) -> Result<(T, Option<GeometryBatch>)> {
++        let Some(image) = self.derivation_image() else { return derive().map(|result| (result, None)); };
++        let capture = Rc::new(GeometryCapture {
++            image,
++            read: self.tree.begin_with_mode(Mode::ReadOnly)?,
++            draft: RefCell::new(GeometryDraft {
++                budget, pending: BTreeMap::new(), observed: BTreeSet::new(), error: None,
++            }),
++        });
++        let result = wosy_compiler::with_shared_aggregate_geometry(capture.clone(), derive)?;
++        let GeometryDraft { pending, observed, error, .. } =
++            Rc::try_unwrap(capture).map_err(|_| "compiler leaked its preparation ownership")?.draft.into_inner();
++        if let Some(error) = error { return Err(error); }
++        Ok((result, (!pending.is_empty() || !observed.is_empty()).then_some(GeometryBatch { pending, observed })))
++    }
++}
++
++fn stage_demand(
++    tx: &mut Transaction, demand: &GeometryDemand, layout: &ScalarAggregateLayout,
++) -> Result<(NodeId, bool)> {
++        let fields = demand.inputs()?;
++        let ids = fields.iter().map(|node| Node::id(&node.encode())).collect::<Vec<_>>();
++        let identity = demand.hashed_input(&ids)?;
++        let node = demand.result(identity, ids.clone(), layout)?;
++        let result = Node::id(&node.encode());
++        let slot = key(GEOMETRY_BY_INPUT, identity);
++        if tx.get_for_update(&slot)?.is_some() {
++            let Some((old, _)) = fetch(tx, identity, demand, &ids)? else { return Err("lost common-preparation index".into()); };
++            return if old == result { Ok((result, false)) } else { Err("equal compiler geometry inputs have unequal results".into()) };
++        }
++        for (id, fact) in ids.into_iter().zip(fields) {
++            if !validate_geometry_node(&fact) { return Err("cannot intern a malformed field layout".into()); }
++            semantic_snapshot::intern(tx, id, &fact)?;
++        }
++        semantic_snapshot::intern(tx, result, &node)?;
++        tx.set(&slot, &result.0)?;
++        Ok((result, true))
++}
++
++struct GeometryDraft {
++    budget: usize,
++    pending: BTreeMap<NodeId, (GeometryDemand, ScalarAggregateLayout)>,
++    observed: BTreeSet<NodeId>,
++    error: Option<super::Error>,
++}
++
++struct GeometryCapture {
++    image: NodeId,
++    read: Transaction,
++    draft: RefCell<GeometryDraft>,
++}
++
++impl wosy_compiler::SharedAggregateGeometry for GeometryCapture {
++    fn restore(&self, target: ScalarTargetLayout, fields: &[ScalarLayout]) -> Option<ScalarAggregateLayout> {
++        let mut draft = self.draft.borrow_mut();
++        if draft.error.is_some() { return None; }
++        let demand = GeometryDemand::new(self.image, target, fields.to_vec());
++        let result = (|| -> Result<_> {
++            let fields = demand.inputs()?.iter().map(|node| Node::id(&node.encode())).collect::<Vec<_>>();
++            let identity = demand.hashed_input(&fields)?;
++            if let Some((_, current)) = draft.pending.get(&identity) { return Ok(Some(current.clone())); }
++            Ok(match fetch(&self.read, identity, &demand, &fields)? {
++                Some((id, geometry)) if draft.observed.contains(&id) => Some(geometry),
++                Some((id, geometry)) if draft.budget >= 32 => {
++                    draft.budget -= 32;
++                    draft.observed.insert(id);
++                    Some(geometry)
++                }
++                _ => None,
++            })
++        })();
++        match result {
++            Ok(value) => value,
++            Err(error) => { draft.error = Some(error); None }
++        }
++    }
++
++    fn remember(&self, target: ScalarTargetLayout, fields: &[ScalarLayout], layout: &ScalarAggregateLayout) {
++        let mut draft = self.draft.borrow_mut();
++        if draft.error.is_some() { return; }
++        let demand = GeometryDemand::new(self.image, target, fields.to_vec());
++        let plan = (|| -> Result<_> {
++            let fields = demand.inputs()?.iter().map(|node| Node::id(&node.encode())).collect::<Vec<_>>();
++            let identity = demand.hashed_input(&fields)?;
++            let bytes = demand.result(identity, fields, layout)?.encoded_len();
++            Ok((identity, bytes))
++        })();
++        match plan {
++            Ok((id, bytes)) if !draft.pending.contains_key(&id) && draft.budget >= bytes => {
++                draft.budget -= bytes;
++                draft.pending.insert(id, (demand, layout.clone()));
++            }
++            Ok(_) => (),
++            Err(error) => draft.error = Some(error),
++        }
++    }
++}
++
++pub(super) struct GeometryBatch {
++    pending: BTreeMap<NodeId, (GeometryDemand, ScalarAggregateLayout)>,
++    observed: BTreeSet<NodeId>,
++}
++
++impl GeometryBatch {
++    /// Publish all Build preparation facts in one transaction. The already
++    /// admitted Build worker stages I/O; no nested Acquire can deadlock a
++    /// platform configured to have a single storage work slot.
++    pub(super) async fn publish(self, worker: &super::storage_worker::QueryWorker, lease: &super::retention_plan::SourceLease) -> Result<()> {
++        let batch = Arc::new(self);
++        let grant = lease.grant();
++        loop {
++            lease.finish_current(|| worker.check_active()).ok_or(super::build_session::BuildRequestRejection::Expired)??;
++            let batch = Arc::clone(&batch);
++            let staged = worker.phase(None, move |store| {
++                let (mut tx, guard) = store.begin_leased_source(grant, Mode::ReadWrite)?
++                    .ok_or(super::build_session::BuildRequestRejection::Expired)?;
++                tx.set_durability(Durability::Eventual);
++                let mut all = batch.observed.clone();
++                for (demand, layout) in batch.pending.values() {
++                    all.insert(stage_demand(&mut tx, demand, layout)?.0);
++                }
++                for id in all {
++                    let node = read_verified_node_with(&tx, id, |_| Ok(()))?;
++                    if node.kind != Kind::CompilerAggregateGeometry {
++                        return Err("Build geometry attachment must refer to an owned geometry result".into());
++                    }
++                    let index = attachment_key(grant.root, id);
++                    let old = tx.get_for_update(&index)?;
++                    if old.is_none() { tx.set(&index, &id.0)?; }
++                    else if old.as_deref() != Some(id.0.as_slice()) {
++                        return Err("geometry attachment index names another result".into());
++                    }
++                }
++                Ok((tx, guard))
++            }).await?;
++            let (mut tx, _guard) = staged;
++            lease.finish_current(|| worker.check_active()).ok_or(super::build_session::BuildRequestRejection::Expired)??;
++            match tx.commit().await {
++                Ok(()) => return Ok(()),
++                Err(surrealkv::Error::TransactionWriteConflict) => continue,
++                Err(error) => return Err(error.into()),
++            }
++        }
++    }
++}
++
++fn attachment_key(source: NodeId, geometry: NodeId) -> [u8; 65] {
++    let mut index = [0; 65];
++    index[..33].copy_from_slice(&key(GEOMETRY_BY_SOURCE, source));
++    index[33..].copy_from_slice(&geometry.0);
++    index
++}
++
++pub(super) fn attached_geometry(tx: &Transaction, source: NodeId, limit: usize) -> Result<Vec<NodeId>> {
++    let prefix = key(GEOMETRY_BY_SOURCE, source);
++    let mut scan = tx.range(prefix.as_slice(), [GEOMETRY_BY_SOURCE + 1].as_slice())?;
++    scan.seek_first()?;
++    let mut found = Vec::new();
++    while scan.valid() && scan.key().user_key().starts_with(&prefix) {
++        if found.len() == limit { return Err("geometry attachment census exceeded the source node budget".into()); }
++        let id = NodeId(scan.key().user_key()[33..].try_into()?);
++        if scan.value_ref()?.as_ref() != id.0 { return Err("geometry attachment has an inconsistent index".into()); }
++        found.push(id);
++        scan.next()?;
++    }
++    Ok(found)
++}
++
++pub(super) fn retire_geometry_attachments(tx: &mut Transaction, source: NodeId, limit: usize) -> Result<()> {
++    for id in attached_geometry(tx, source, limit)? {
++        tx.delete(&attachment_key(source, id))?;
++    }
++    Ok(())
++}
++
++pub(super) fn delete_geometry_index(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()> {
++    if node.kind != Kind::CompilerAggregateGeometry { return Ok(()); }
++    let digest = NodeId(node.data.get(32..PREFIX).ok_or("malformed retained geometry")?.try_into()?);
++    let index = key(GEOMETRY_BY_INPUT, digest);
++    if tx.get_for_update(&index)?.as_deref() != Some(id.0.as_slice()) {
++        return Err("retired geometry is not the owner of its input index".into());
++    }
++    tx.delete(&index)?;
++    Ok(())
++}
++
++impl SourceStorageWorker {
++    #[doc(hidden)]
++    pub async fn read_aggregate_geometry(
++        &self, target: ScalarTargetLayout, fields: Vec<ScalarLayout>,
++    ) -> Result<Option<(NodeId, ScalarAggregateLayout)>> {
++        let Some(image) = self.retained_store().derivation_image() else { return Ok(None); };
++        let demand = GeometryDemand::new(image, target, fields);
++        let slot = self.foreground_slot(None).await?;
++        self.spawn_reserved(slot, move |store| store.geometry_lookup(&demand)).await?
++    }
++
++    #[doc(hidden)]
++    pub async fn retain_aggregate_geometry(
++        &self, target: ScalarTargetLayout, fields: Vec<ScalarLayout>, geometry: ScalarAggregateLayout,
++    ) -> Result<Option<NodeId>> {
++        let Some(image) = self.retained_store().derivation_image() else { return Ok(None); };
++        let demand = GeometryDemand::new(image, target, fields);
++        let slot = self.foreground_slot(None).await?;
++        self.spawn_reserved_query(slot, None, move |worker| async move {
++            retain_geometry(QueryPhases::new(&worker.store, Some(&worker), None), demand, geometry)
++                .await.map(Some)
++        }).await?
++    }
++}
++
++pub(super) async fn retain_geometry(
++    phases: QueryPhases<'_>, demand: GeometryDemand, geometry: ScalarAggregateLayout,
++) -> Result<NodeId> {
++    let demand = Arc::new(demand);
++    let geometry = Arc::new(geometry);
++    loop {
++        let (demand, geometry) = (Arc::clone(&demand), Arc::clone(&geometry));
++        let (id, staged) = phases.run(move |store| store.stage_geometry(&demand, &geometry)).await?;
++        let Some(mut tx) = staged else { return Ok(id); };
++        phases.check_cutoff()?;
++        match tx.commit().await {
++            Ok(()) => return Ok(id),
++            Err(surrealkv::Error::TransactionWriteConflict) => continue,
++            Err(error) => return Err(error.into()),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use wosy_compiler::ScalarFieldLayout;
++
++    #[tokio::test]
++    async fn equal_geometry_is_interned_with_exact_storage_facts_and_restored_after_reopening() -> Result<()> {
++        let path = std::env::temp_dir().join(format!("wosy-geometry-{}-{}", std::process::id(),
++            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
++        struct Cleanup(std::path::PathBuf);
++        impl Drop for Cleanup {
++            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
++        }
++        let root = Cleanup(path);
++        let store = SourceStore::open(&root.0, 1 << 20)?;
++        let target = ScalarTargetLayout::WASM32;
++        let size = ScalarLayout { size: 4, alignment: 4 };
++        let image = NodeId([8; 32]);
++        let demand = GeometryDemand::new(image, target, vec![size.clone(), size.clone()]);
++        let geometry = ScalarAggregateLayout {
++            target, layout: Some(ScalarLayout { size: 8, alignment: 4 }),
++            fields: vec![ScalarFieldLayout { offset: Some(0), layout: Some(size.clone()) },
++                         ScalarFieldLayout { offset: Some(4), layout: Some(size.clone()) }],
++        };
++        assert!(store.geometry_lookup(&demand)?.is_none());
++        let (a, b) = tokio::join!(
++            retain_geometry(QueryPhases::direct(&store), demand.clone(), geometry.clone()),
++            retain_geometry(QueryPhases::direct(&store), demand.clone(), geometry.clone()));
++        let id = a?;
++        assert_eq!(b?, id);
++        let tx = store.tree.begin_with_mode(Mode::ReadOnly)?;
++        let result = read_verified_node_with(&tx, id, |_| Ok(()))?;
++        assert_eq!(result.children.len(), 2);
++        assert_eq!(result.children[0], result.children[1], "equal input facts must be globally interned");
++        drop(tx);
++        store.close().await?;
++
++        let reopened = SourceStore::open(&root.0, 1 << 20)?;
++        let found = reopened.geometry_lookup(&demand)?.expect("stored layout on later command");
++        assert_eq!(found, (id, geometry));
++        assert!(reopened.geometry_lookup(&GeometryDemand::new(image, ScalarTargetLayout::NATIVE64,
++            vec![size.clone(), size.clone()]))?.is_none());
++        assert!(reopened.geometry_lookup(&GeometryDemand::new(image, target,
++            vec![size.clone(), ScalarLayout { size: 8, alignment: 8 }]))?.is_none());
++        assert!(reopened.geometry_lookup(&GeometryDemand::new(NodeId([9; 32]), target,
++            vec![size.clone(), size]))?.is_none());
++        reopened.close().await
 +    }
 +}
 diff --git a/crates/wosy-daemon/src/derivation_image.rs b/crates/wosy-daemon/src/derivation_image.rs
@@ -29507,7 +30201,7 @@ index 0000000..c2a1f1b
 +    }
 +}
 diff --git a/crates/wosy-daemon/src/lib.rs b/crates/wosy-daemon/src/lib.rs
-index 3398902..1e46c2b 100644
+index 3398902..3fa71ec 100644
 --- a/crates/wosy-daemon/src/lib.rs
 +++ b/crates/wosy-daemon/src/lib.rs
 @@ -14,6 +14,21 @@ use wosy_syntax::{
@@ -29532,7 +30226,7 @@ index 3398902..1e46c2b 100644
  mod semantic_pins;
  pub use semantic_pins::{SemanticPinIntent, SemanticPinKey, SemanticPinReflection};
  mod semantic_snapshot;
-@@ -60,11 +75,23 @@ mod native_diagnostics;
+@@ -60,11 +75,24 @@ mod native_diagnostics;
  #[cfg(all(target_os = "linux", feature = "native-diagnostics"))]
  pub use native_diagnostics::{NativeKnownDiagnostics, NativeKnownExecutableInputs};
  mod grammar_receipts;
@@ -29543,6 +30237,7 @@ index 3398902..1e46c2b 100644
 +#[cfg(target_os = "linux")]
 +mod typed_fragment_receipts;
 +mod authored_file_cache;
++mod common_preparation;
  mod installed_git_scope;
  mod derivation_image;
  mod diagnostic_jobs;
@@ -29556,7 +30251,7 @@ index 3398902..1e46c2b 100644
  pub use derivation_image::current_compiler_runtime_fingerprint;
  mod pins;
  mod project_declarations;
-@@ -79,6 +106,7 @@ pub use main_flow_input::{MainFlowAuthoredEdge, MainFlowAuthoredModule, MainFlow
+@@ -79,6 +107,7 @@ pub use main_flow_input::{MainFlowAuthoredEdge, MainFlowAuthoredModule, MainFlow
  mod rooted_llvm;
  mod retention_plan;
  mod rooted_llvm_receipts;
@@ -29564,7 +30259,7 @@ index 3398902..1e46c2b 100644
  mod saved_diagnostics;
  pub use saved_diagnostics::{SavedBuildDiagnostic, SavedBuildDiagnosticView, SavedBuildPhase};
  mod source_impact;
-@@ -94,7 +122,7 @@ pub use build_session::{SelectedComptimeContinuation, SelectedComptimePreparatio
+@@ -94,7 +123,7 @@ pub use build_session::{SelectedComptimeContinuation, SelectedComptimePreparatio
  #[cfg(target_os = "linux")]
  pub use rooted_comptime::{RootedExportedComptime, RootedOrderedComptime};
  pub use framed_session::BuildSessionEnd;
@@ -29573,7 +30268,7 @@ index 3398902..1e46c2b 100644
  pub use wosy_protocol::{encode_session_frame, SessionFrameError, SessionFrameReader, MAX_SESSION_FRAME_BYTES};
  pub use pins::{SourcePin, SourcePinPage, SourcePinPageCursor};
  pub use project_declarations::{
-@@ -111,8 +139,10 @@ pub use rooted_comptime::{
+@@ -111,8 +140,10 @@ pub use rooted_comptime::{
      RootedForwardedPairStartupComptimePlan, RootedForwardedPairStartupComptimeProjection,
      RootedPairCallGraphComptimePlan, RootedPairCallGraphComptimeProjection, RootedStartupComptimeEvaluator,
  };
@@ -29585,7 +30280,7 @@ index 3398902..1e46c2b 100644
  pub use source_impact::{SourceFileChange, SourceImpact, SourceImpactLimits};
  pub use source_proposal::{
      AuthoredComptimeCoverage, BaseCstAdmission, BaseCstAdmissionLimits, PendingEntryComptimeProjection,
-@@ -130,7 +160,16 @@ pub struct SourceStore {
+@@ -130,7 +161,16 @@ pub struct SourceStore {
      diagnostic_job_epoch: tokio::sync::OnceCell<u64>,
      tree: Tree,
      blobs: PathBuf,
@@ -29602,7 +30297,7 @@ index 3398902..1e46c2b 100644
      project_commit: tokio::sync::Mutex<()>,
      prepared_projects: prepared_project::PreparationCache,
      source_reads: retention_plan::SourceReads,
-@@ -170,14 +209,35 @@ enum SourcePayload<'a> {
+@@ -170,14 +210,35 @@ enum SourcePayload<'a> {
  
  impl SourceStore {
      pub fn open(dir: &Path, block_cache_bytes: u64) -> Result<Self> {
@@ -29642,7 +30337,7 @@ index 3398902..1e46c2b 100644
              diagnostic_job_epoch: Default::default(),
              project_commit: Default::default(),
              prepared_projects: Default::default(), source_reads: Default::default(),
-@@ -189,6 +249,15 @@ impl SourceStore {
+@@ -189,6 +250,15 @@ impl SourceStore {
          })
      }
  
@@ -29658,7 +30353,7 @@ index 3398902..1e46c2b 100644
      pub async fn close(self) -> Result<()> {
          self.tree.close().await?;
          Ok(())
-@@ -235,7 +304,7 @@ impl SourceStore {
+@@ -235,7 +305,7 @@ impl SourceStore {
                      }
                  }
              };
@@ -29667,7 +30362,7 @@ index 3398902..1e46c2b 100644
                  added.and_then(|delta| delta.nodes.get(&id))
                      .or_else(|| base.and_then(|delta| delta.nodes.get(&id))).map(Vec::as_slice)
              })?;
-@@ -256,13 +325,17 @@ impl SourceStore {
+@@ -256,13 +326,17 @@ impl SourceStore {
          if view.files.is_empty() { return Ok(false); }
          let config = view.source_config()?;
          for (key, file) in &view.files {
@@ -29688,7 +30383,7 @@ index 3398902..1e46c2b 100644
              let authored = view.authored(key)?;
              let fresh = wosy_syntax::parse_with_snapshot(
                  file_source(file)?, authored.cst.root.text().to_string(), &config.parser.categories,
-@@ -319,9 +392,9 @@ fn source_top(tx: &Transaction, root: NodeId) -> Result<Option<Node>> {
+@@ -319,9 +393,9 @@ fn source_top(tx: &Transaction, root: NodeId) -> Result<Option<Node>> {
  }
  
  fn intern_closure<'a>(
@@ -29700,23 +30395,25 @@ index 3398902..1e46c2b 100644
      let mut visited = HashMap::new();
      let mut inserted = 0;
      while let Some((id, expected)) = work.pop() {
-@@ -371,6 +444,7 @@ enum Expected {
+@@ -371,6 +445,8 @@ enum Expected {
      Cst,
      Exact(Kind),
      CheckInput,
++    CheckRosterInput,
 +    TypedBody,
  }
  
  impl Expected {
-@@ -379,6 +453,7 @@ impl Expected {
+@@ -379,6 +455,8 @@ impl Expected {
              Self::Cst => matches!(actual, Kind::Syntax | Kind::Token),
              Self::Exact(kind) => kind == actual,
              Self::CheckInput => matches!(actual, Kind::SemanticCheckQuery | Kind::SemanticCheckQueryWithFact | Kind::SemanticCheckScalarFact),
++            Self::CheckRosterInput => matches!(actual, Kind::SemanticCheckQuery | Kind::SemanticCheckQueryWithFact | Kind::CompilerAggregateGeometry),
 +            Self::TypedBody => matches!(actual, Kind::RetainedTypedTerminalBody | Kind::RetainedTypedCasBody),
          };
          if good { Ok(()) } else { Err("incompatible source graph edge".into()) }
      }
-@@ -401,9 +476,23 @@ fn validate_shape(node: &Node) -> Result<()> {
+@@ -401,12 +479,27 @@ fn validate_shape(node: &Node) -> Result<()> {
          BuildDiagnosticReceipt => count == 4,
          SavedBuildDiagnostic => count == 1,
          SemanticSnapshot => wosy_protocol::SemanticSnapshotRoot::decode(node).is_some(),
@@ -29741,7 +30438,11 @@ index 3398902..1e46c2b 100644
          SemanticCheckQuery => node.data.len() >= 65,
          SemanticCheckQueryWithFact => node.data.len() >= 65 && count != 0,
          SemanticCheckScalarFact => wosy_protocol::canonical_check_value::ScalarFact::decode(node).is_some(),
-@@ -442,6 +531,12 @@ enum Edge {
++        CompilerFieldLayoutFact | CompilerAggregateGeometry => common_preparation::validate_geometry_node(node),
+     };
+     if good { Ok(()) } else { Err("invalid base source schema or node shape".into()) }
+ }
+@@ -442,6 +535,13 @@ enum Edge {
      SemanticSource,
      SemanticCheckDependency,
      SemanticCheckProducedValue,
@@ -29751,13 +30452,15 @@ index 3398902..1e46c2b 100644
 +    RetainedTypedTerminalBody,
 +    PackageMember,
 +    PackageBase,
++    CompilerFieldLayout,
  }
  
  fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
-@@ -454,6 +549,14 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -454,6 +554,15 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
              1 => (Edge::Executable, Exact(Syntax)),
              _ => (Edge::Annotation, Exact(Annotations)),
          },
++        CompilerAggregateGeometry => (Edge::CompilerFieldLayout, Exact(CompilerFieldLayoutFact)),
 +        PackageSourceRoot => (Edge::PackageMember, Exact(PackageSourceMember)),
 +        PackageOverlayRoot if i == 0 => (Edge::PackageBase, Exact(PackageSourceRoot)),
 +        PackageOverlayRoot => (Edge::PackageMember, Exact(PackageSourceMember)),
@@ -29769,7 +30472,7 @@ index 3398902..1e46c2b 100644
          ExecutableFile => (Edge::Executable, Exact(Syntax)),
          AnnotationFile => (Edge::Annotation, Exact(Annotations)),
          Executables => (Edge::ProjectionEntry, Exact(ExecutableFile)),
-@@ -500,13 +603,26 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -500,13 +609,26 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
              1 => (Edge::Executable, Exact(Executables)),
              _ => (Edge::Dependencies, Exact(Dependencies)),
          },
@@ -29784,7 +30487,7 @@ index 3398902..1e46c2b 100644
 +        SemanticCheckSelection if i == 0 => (Edge::CheckSelectionFiles, Exact(CheckSelectionFiles)),
 +        SemanticCheckSelection => (Edge::CheckSelectionQueries, Exact(CheckSelectionQueries)),
 +        CheckSelectionFiles => (Edge::Files, Exact(File)),
-+        CheckSelectionQueries => (Edge::SemanticCheckDependency, Expected::CheckInput),
++        CheckSelectionQueries => (Edge::SemanticCheckDependency, Expected::CheckRosterInput),
 +        RetainedExecutableLlvm if i == 0 => (Edge::Executable, Exact(Executables)),
 +        RetainedExecutableLlvm if i == 1 => (Edge::Dependencies, Exact(Dependencies)),
 +        RetainedExecutableLlvm => (Edge::RetainedLlvmBody, Exact(RetainedExecutableLlvmBody)),
@@ -29795,11 +30498,11 @@ index 3398902..1e46c2b 100644
 -        Token | Annotations | Config | SemanticCheckScalarFact => unreachable!("validated leaf"),
 +        RetainedTypedTerminals | RetainedCompilerEvaluator if i == 0 => (Edge::SemanticSource, Exact(SourcePreparation)),
 +        RetainedTypedTerminals | RetainedCompilerEvaluator => (Edge::RetainedTypedTerminalBody, Expected::TypedBody),
-+        Token | Annotations | Config | SemanticCheckScalarFact | RetainedExecutableLlvmBody | RetainedTypedTerminalBody | RetainedTypedCasBody => unreachable!("validated leaf"),
++        Token | Annotations | Config | CompilerFieldLayoutFact | SemanticCheckScalarFact | RetainedExecutableLlvmBody | RetainedTypedTerminalBody | RetainedTypedCasBody => unreachable!("validated leaf"),
      }
  }
  
-@@ -766,7 +882,7 @@ fn finish_namespace_authority(
+@@ -766,7 +888,7 @@ fn finish_namespace_authority(
          report.namespace_derived += 1;
          (id, imports)
      };
@@ -29808,7 +30511,7 @@ index 3398902..1e46c2b 100644
      if imports != file.metadata.imports {
          return Err("source namespace hints differ from canonical declarations".into());
      }
-@@ -775,11 +891,11 @@ fn finish_namespace_authority(
+@@ -775,11 +897,11 @@ fn finish_namespace_authority(
      Ok(())
  }
  
@@ -29822,7 +30525,7 @@ index 3398902..1e46c2b 100644
      for import in imports {
          let span = authored.project(wosy_syntax::ByteSpan::new(import.span.start, import.span.end));
          import.span = wosy_project::ByteSpan::new(span.start, span.end);
-@@ -819,6 +935,15 @@ fn validate_file_using(
+@@ -819,6 +941,15 @@ fn validate_file_using(
          work.file(file.metadata.bytes as usize)?;
      }
      let comments: Vec<TypedComment> = serde_json::from_slice(&read(file.annotation, work.as_deref_mut())?.data)?;
@@ -29838,7 +30541,7 @@ index 3398902..1e46c2b 100644
      let mut position = 0u32;
      let mut hasher = blake3::Hasher::new();
      let mut next_comment = comments.iter();
-@@ -850,7 +975,46 @@ fn validate_file_using(
+@@ -850,7 +981,46 @@ fn validate_file_using(
                  if !matches!(record.kind, Kind::Syntax | Kind::Token) { return Err("invalid authored CST child".into()); }
                  let kind = syntax_kind(&record)?;
                  if !encoding.allows(kind) { return Err("authored syntax kind is outside its parser epoch".into()); }
@@ -29886,7 +30589,7 @@ index 3398902..1e46c2b 100644
                      None
                  } else {
                      Some(projected.next().ok_or("incomplete executable syntax projection")?)
-@@ -887,13 +1051,13 @@ fn validate_file_using(
+@@ -887,13 +1057,13 @@ fn validate_file_using(
                  if bounded && end > file.metadata.bytes {
                      return Err("CST exceeds its admitted authored byte range".into());
                  }
@@ -29902,7 +30605,7 @@ index 3398902..1e46c2b 100644
                      return Err("executable token differs from authored source".into());
                  }
                  if authored_builder.is_some() || (projection.is_some() && executable_builder.is_some()) {
-@@ -910,7 +1074,7 @@ fn validate_file_using(
+@@ -910,7 +1080,7 @@ fn validate_file_using(
          }
      }
      if position != file.metadata.bytes || hasher.finalize().as_bytes() != &file.metadata.revision.0
@@ -29911,7 +30614,7 @@ index 3398902..1e46c2b 100644
      {
          return Err("file observation does not match its authored CST".into());
      }
-@@ -939,6 +1103,7 @@ struct ConfiguredSourceView {
+@@ -939,6 +1109,7 @@ struct ConfiguredSourceView {
  }
  
  pub struct AuthoredFile {
@@ -29919,7 +30622,7 @@ index 3398902..1e46c2b 100644
      pub cst: CanonicalCstRoot,
      pub comments: Vec<TypedComment>,
  }
-@@ -1070,6 +1235,7 @@ impl SourceView {
+@@ -1070,6 +1241,7 @@ impl SourceView {
      pub fn authored(&self, key: &FileKey) -> Result<AuthoredFile> {
          let file = self.files.get(key).ok_or("file outside selected source root")?;
          Ok(AuthoredFile {
@@ -29927,7 +30630,7 @@ index 3398902..1e46c2b 100644
              cst: CanonicalCstRoot::new(file_source(file)?, read_cst(&self.tx, file.authored)?),
              comments: read_comments(&self.tx, file.annotation)?,
          })
-@@ -1080,5 +1246,9 @@ mod main_flow_check_wire;
+@@ -1080,5 +1252,9 @@ mod main_flow_check_wire;
  pub use main_flow_check_wire::ActivatedMainFlow;
  
  
@@ -30445,7 +31148,7 @@ index df78df5..ccd8192 100644
          Ok(UnpublishedDeclarations {
              entry_projection, modules, unique_bodies: bodies.len(), declaration_bytes: body_bytes - remaining,
 diff --git a/crates/wosy-daemon/src/retention_plan.rs b/crates/wosy-daemon/src/retention_plan.rs
-index 5c3b482..7534bc2 100644
+index 5c3b482..d6ed31e 100644
 --- a/crates/wosy-daemon/src/retention_plan.rs
 +++ b/crates/wosy-daemon/src/retention_plan.rs
 @@ -19,7 +19,7 @@ const PROTECTED: u8 = 1;
@@ -30534,7 +31237,16 @@ index 5c3b482..7534bc2 100644
              _ => None,
          };
          if matches!(&entry, Entry::Occupied(existing)
-@@ -379,7 +405,7 @@ fn walk(
+@@ -374,12 +400,16 @@ fn walk(
+                     scope.classes |= class;
+                 }
+                 let encoding = root.encoding;
++                if encoding == CstKindEncoding::Current {
++                    let derived = super::common_preparation::attached_geometry(reader.tx, id, limit)?;
++                    todo.extend(derived.into_iter().map(|child| (child, WalkOrigin::Graph(encoding))));
++                }
+                 todo.extend(root.children.into_iter().skip(1).map(|child| (child, WalkOrigin::Graph(encoding))));
+                 todo.push((root.inputs.config, WalkOrigin::Config));
                  (root.encoded_bytes, false)
              }
              WalkOrigin::Graph(encoding) => {
@@ -30543,7 +31255,7 @@ index 5c3b482..7534bc2 100644
                  let image = image.filter(|_| !archive);
                  let node = if archive { reader.verified(id)? } else { reader.record(id)? };
                  match node.kind {
-@@ -404,7 +430,7 @@ fn walk(
+@@ -404,7 +434,7 @@ fn walk(
                              }
                          }
                      }
@@ -30552,7 +31264,7 @@ index 5c3b482..7534bc2 100644
                          if archive { return Err("compiler body outside the historical source closure".into()); }
                          if let Some(blob) = base_declarations::cas_digest(&node.data)? {
                              *marks.cas.entry(blob).or_default() |= class;
-@@ -423,7 +449,7 @@ fn walk(
+@@ -423,7 +453,7 @@ fn walk(
          if matches!(&entry, Entry::Vacant(_) if at_limit) {
              return Err("source retention plan exceeded node budget".into());
          }
@@ -30561,7 +31273,7 @@ index 5c3b482..7534bc2 100644
          mark.classes |= class;
          if let Some(epoch) = epoch { mark.graph_classes[epoch] |= class; }
      }
-@@ -510,7 +536,7 @@ fn mark_receipts(reader: &mut CensusRead<'_>, image: NodeId, limit: usize, marks
+@@ -510,7 +540,7 @@ fn mark_receipts(reader: &mut CensusRead<'_>, image: NodeId, limit: usize, marks
                  Entry::Occupied(mut mark) => mark.get_mut().classes |= classes,
                  Entry::Vacant(_) if at_limit => return Err("source retention plan exceeded node budget".into()),
                  Entry::Vacant(mark) => {
@@ -30570,7 +31282,7 @@ index 5c3b482..7534bc2 100644
                  }
              }
              Ok(())
-@@ -806,6 +832,10 @@ impl SourceStore {
+@@ -806,6 +836,10 @@ impl SourceStore {
          // No writer for an exact candidate can enter while this guard is
          // live. Both old direct and mirrored pins use the same reservation.
          pins::exclude_named_source_roots(&tx, &scope.project, &mut marker_changes)?;
@@ -30581,7 +31293,7 @@ index 5c3b482..7534bc2 100644
          rows(&tx, super::semantic_snapshot::SEMANTIC_ROOTS, |catalog, value| {
              let id = decode_id(&catalog[1..])?;
              if value != id.0 { return Err("incomplete semantic snapshot marker".into()); }
-@@ -831,12 +861,141 @@ impl SourceStore {
+@@ -831,12 +865,142 @@ impl SourceStore {
              tx.delete(&key(SNAPSHOT_ROOTS, root))?;
          }
          match tx.commit().await {
@@ -30630,7 +31342,7 @@ index 5c3b482..7534bc2 100644
 +            let node = read_verified_node_with(&tx, id, |_| Ok(()))?;
 +            if matches!(node.kind, Kind::Token | Kind::Syntax | Kind::Annotations | Kind::File
 +                | Kind::ExecutableFile | Kind::AnnotationFile | Kind::Executables | Kind::AnnotationTree
-+                | Kind::Dependencies | Kind::Module | Kind::Config)
++                | Kind::Dependencies | Kind::Module | Kind::Config | Kind::CompilerAggregateGeometry | Kind::CompilerFieldLayoutFact)
 +                || (node.kind == Kind::SourcePreparation && nominated.contains(&id))
 +            { eligible.insert(id, node); }
 +        }
@@ -30707,6 +31419,7 @@ index 5c3b482..7534bc2 100644
 +                    return Err("source reclamation lost its withdrawn marker".into());
 +                }
 +                tx.delete(&marker)?;
++                super::common_preparation::retire_geometry_attachments(&mut tx, id, limit)?;
 +                report.retired_roots_reclaimed += 1;
 +            }
 +            if node.kind == Kind::File {
@@ -30724,7 +31437,7 @@ index 5c3b482..7534bc2 100644
      /// Conservative, direct fixture inspection. All other published roots are
      /// protected by default. The supplied keep list adds fixture read roots;
      /// direct readers and current process-local session leases are protected
-@@ -853,10 +1012,10 @@ impl SourceStore {
+@@ -853,10 +1017,10 @@ impl SourceStore {
      pub fn inspect_source_retention(
          &self, scope: NodeId, nominated: &[NodeId], keep: &[NodeId], limit: usize,
      ) -> Result<SourceRetentionInventory> {
@@ -30737,7 +31450,7 @@ index 5c3b482..7534bc2 100644
              let group = if classes & PROTECTED != 0 { &mut protected } else { &mut candidate_only };
              group.referenced += 1;
              match std::fs::metadata(self.blob_path(digest)) {
-@@ -880,7 +1039,7 @@ impl SourceStore {
+@@ -880,7 +1044,7 @@ impl SourceStore {
  
      fn source_census(
          &self, scope: NodeId, nominated: &[NodeId], keep: &[NodeId], limit: usize, withdrawn: bool,
@@ -30746,7 +31459,7 @@ index 5c3b482..7534bc2 100644
          // Lease admission and the census cut share one short gate. Reads and
          // filesystem inspection never hold it during graph traversal.
          let (tx, active) = {
-@@ -962,7 +1121,7 @@ impl SourceStore {
+@@ -962,7 +1126,7 @@ impl SourceStore {
              pinned.insert(selected.authored);
              if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
              marks.nodes.insert(id, Mark {
@@ -30755,7 +31468,7 @@ index 5c3b482..7534bc2 100644
              });
              for (id, kind) in [(components.comptime, Kind::SemanticComptime),
                  (components.build, Kind::SemanticBuild), (components.check, Kind::SemanticCheck)] {
-@@ -974,13 +1133,28 @@ impl SourceStore {
+@@ -974,13 +1138,28 @@ impl SourceStore {
                  }
                  if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
                  let payload = reader.verified(id)?;
@@ -30786,7 +31499,7 @@ index 5c3b482..7534bc2 100644
                      encoded_bytes: payload.encoded_len(), is_projection: false });
              }
              framed_hash(&mut epoch, catalog_key);
-@@ -1019,7 +1193,7 @@ impl SourceStore {
+@@ -1019,7 +1198,7 @@ impl SourceStore {
                              }
                              attachment.insert(root);
                              marks.nodes.insert(record, Mark {
@@ -30795,7 +31508,7 @@ index 5c3b482..7534bc2 100644
                              });
                          }
                      }
-@@ -1030,6 +1204,17 @@ impl SourceStore {
+@@ -1030,6 +1209,17 @@ impl SourceStore {
              Ok(())
          })?;
  
@@ -30813,7 +31526,7 @@ index 5c3b482..7534bc2 100644
          let mut candidates = BTreeSet::new();
          for &root in &nominated {
              let candidate_owner = reader.root_owner(root)?;
-@@ -1041,11 +1226,100 @@ impl SourceStore {
+@@ -1041,11 +1231,100 @@ impl SourceStore {
              }
          }
  
@@ -30914,7 +31627,7 @@ index 5c3b482..7534bc2 100644
          // Independently derived Check projections share the owning source's
          // retention class, unless also referenced by a full historical root.
          rows(&tx, super::semantic_snapshot::INDEPENDENT_CHECKS, |catalog, value| {
-@@ -1065,7 +1339,7 @@ impl SourceStore {
+@@ -1065,7 +1344,7 @@ impl SourceStore {
                  existing.classes |= classes;
              } else {
                  if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
@@ -30923,7 +31636,7 @@ index 5c3b482..7534bc2 100644
                      encoded_bytes: node.encoded_len(), is_projection: false });
              }
              framed_hash(&mut epoch, catalog);
-@@ -1091,7 +1365,7 @@ impl SourceStore {
+@@ -1091,7 +1370,7 @@ impl SourceStore {
                  existing.classes |= classes;
              } else {
                  if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
@@ -30932,7 +31645,7 @@ index 5c3b482..7534bc2 100644
                      encoded_bytes: node.encoded_len(), is_projection: false });
              }
              framed_hash(&mut epoch, catalog);
-@@ -1125,7 +1399,7 @@ impl SourceStore {
+@@ -1125,7 +1404,7 @@ impl SourceStore {
                  _ => {}
              }
          }
@@ -30941,7 +31654,7 @@ index 5c3b482..7534bc2 100644
      }
  }
  
-@@ -1206,6 +1480,22 @@ mod lease_tests {
+@@ -1206,6 +1485,22 @@ mod lease_tests {
          std::fs::remove_dir_all(path).unwrap();
      }
  
@@ -32102,7 +32815,7 @@ index 0da7fd3..01df5c1 100644
      }
  }
 diff --git a/crates/wosy-daemon/src/semantic_snapshot.rs b/crates/wosy-daemon/src/semantic_snapshot.rs
-index 58a6831..d44446f 100644
+index 58a6831..9371476 100644
 --- a/crates/wosy-daemon/src/semantic_snapshot.rs
 +++ b/crates/wosy-daemon/src/semantic_snapshot.rs
 @@ -160,6 +160,9 @@ struct CheckProjection {
@@ -32705,16 +33418,18 @@ index 58a6831..d44446f 100644
          if [parts.config, parts.executable, parts.annotation, parts.dependencies]
              != [children.configuration, children.executable, children.annotations, children.dependencies] {
              return Err("semantic snapshot source children differ from its admitted authored graph".into());
-@@ -841,7 +1284,7 @@ pub(super) fn semantic_catalog_row(
+@@ -841,8 +1284,9 @@ pub(super) fn semantic_catalog_row(
      Ok(Some((scope, children)))
  }
  
 -fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()> {
 +pub(super) fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()> {
      use surrealkv::LSMIterator;
++    super::common_preparation::delete_geometry_index(tx, id, node)?;
      if tx.get(&key(INTERN, id))?.is_none_or(|row| row.as_slice() != id.0) {
          return Err("semantic component has inconsistent interning authority".into());
-@@ -857,7 +1300,7 @@ fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result
+     }
+@@ -857,7 +1301,7 @@ fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result
          let mut seen = std::collections::BTreeSet::new();
          let mut rows = tx.range(prefix.as_slice(), upper.as_slice())?;
          rows.seek_first()?;
@@ -32723,7 +33438,7 @@ index 58a6831..d44446f 100644
              let row: [u8; 66] = rows.key().user_key().try_into().map_err(|_| "invalid semantic edge key")?;
              if !expected.contains(&row) || !rows.value_ref()?.as_ref().is_empty() || !seen.insert(row) {
                  return Err("semantic component has inconsistent outgoing edge".into());
-@@ -866,10 +1309,9 @@ fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result
+@@ -866,10 +1310,9 @@ fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result
          }
          if seen != expected { return Err("semantic component is missing an outgoing edge".into()); }
      }
@@ -32737,7 +33452,7 @@ index 58a6831..d44446f 100644
          if tx.get(&reverse)?.is_none_or(|row| !row.as_slice().is_empty()) {
              return Err("semantic component is missing an exact incoming edge".into());
          }
-@@ -881,7 +1323,7 @@ fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result
+@@ -881,7 +1324,7 @@ fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result
      Ok(())
  }
  
@@ -32746,7 +33461,7 @@ index 58a6831..d44446f 100644
      use surrealkv::LSMIterator;
      let prefix = key(super::EDGES_IN, id);
      let mut upper = prefix.to_vec();
-@@ -958,4 +1400,5 @@ mod partial_owner_tests {
+@@ -958,4 +1401,5 @@ mod partial_owner_tests {
          assert!(owner.verify(id(80), Kind::SemanticCheckModulePartial, &[id(90), id(2)], &mut read).is_err());
          assert_eq!(reads, BTreeMap::from([(id(70), 1), (id(71), 1), (id(80), 1), (id(81), 1)]));
      }
@@ -37069,7 +37784,7 @@ index 0000000..7276649
 +    }
 +}
 diff --git a/crates/wosy-protocol/src/lib.rs b/crates/wosy-protocol/src/lib.rs
-index acc34ef..8cb1593 100644
+index acc34ef..07fa6fd 100644
 --- a/crates/wosy-protocol/src/lib.rs
 +++ b/crates/wosy-protocol/src/lib.rs
 @@ -7,7 +7,8 @@ use wosy_project::{ArtifactProfile, ByteSpan, PackageRelativePath, SourceIdentit
@@ -37137,7 +37852,7 @@ index acc34ef..8cb1593 100644
  #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
  #[repr(u8)]
  pub enum Kind {
-@@ -108,6 +148,18 @@ pub enum Kind {
+@@ -108,6 +148,20 @@ pub enum Kind {
      SemanticCheckQuery,
      SemanticCheckScalarFact,
      SemanticCheckQueryWithFact,
@@ -37153,20 +37868,23 @@ index acc34ef..8cb1593 100644
 +    PackageSourceMember,
 +    PackageOverlayRoot,
 +    RetainedCompilerEvaluator,
++    CompilerFieldLayoutFact,
++    CompilerAggregateGeometry,
  }
  
  impl Kind {
-@@ -119,6 +171,9 @@ impl Kind {
+@@ -119,6 +173,10 @@ impl Kind {
              BaseDeclarations, ModuleDeclarations, BuildDiagnosticReceipt, SavedBuildDiagnostic,
              SemanticSnapshot, SemanticComptime, SemanticBuild, SemanticCheck, SemanticCheckPartial, SemanticCheckModulePartial,
              SemanticCheckQuery, SemanticCheckScalarFact, SemanticCheckQueryWithFact,
 +            SemanticCheckSelection, CheckSelectionFiles, CheckSelectionQueries, RetainedExecutableLlvm, RetainedExecutableLlvmBody,
 +            RetainedTypedTerminals, RetainedTypedTerminalBody, RetainedTypedCasBody,
 +            PackageSourceRoot, PackageSourceMember, PackageOverlayRoot, RetainedCompilerEvaluator,
++            CompilerFieldLayoutFact, CompilerAggregateGeometry,
          ];
          tags.get(tag.checked_sub(1)? as usize).copied()
      }
-@@ -328,6 +383,7 @@ impl SourcePreparationEnvelope {
+@@ -328,6 +386,7 @@ impl SourcePreparationEnvelope {
  pub enum CstKindEncoding {
      Current,
      FrozenBaseV3,
@@ -37174,7 +37892,7 @@ index acc34ef..8cb1593 100644
  }
  
  impl CstKindEncoding {
-@@ -339,12 +395,14 @@ impl CstKindEncoding {
+@@ -339,12 +398,14 @@ impl CstKindEncoding {
          match self {
              Self::Current => source_preparation_schema(),
              Self::FrozenBaseV3 => SourceEnvelopeGrammar::FROZEN_BASE_V3.namespace,
@@ -37189,7 +37907,7 @@ index acc34ef..8cb1593 100644
              Self::FrozenBaseV3 => raw <= 84, // Last published tag: InvalidTemporaryPlace.
          }
      }
-@@ -386,6 +444,16 @@ impl SourceEnvelopeGrammar {
+@@ -386,6 +447,16 @@ impl SourceEnvelopeGrammar {
          kind_encoding: CstKindEncoding::FrozenBaseV3,
      };
  
@@ -37206,7 +37924,7 @@ index acc34ef..8cb1593 100644
      fn classify(self, data: &[u8]) -> Option<SourcePreparationEnvelope> {
          if data == self.namespace { Some(SourcePreparationEnvelope::NamespaceAuthority) }
          else if data == self.git { Some(SourcePreparationEnvelope::InstalledGit) }
-@@ -409,10 +477,11 @@ fn source_preparation_parts_using(
+@@ -409,10 +480,11 @@ fn source_preparation_parts_using(
      node: &Node, current: SourceEnvelopeGrammar, allow_frozen_read: bool,
  ) -> Option<SourcePreparationParts<'_>> {
      if node.kind != Kind::SourcePreparation { return None; }
@@ -37221,7 +37939,7 @@ index acc34ef..8cb1593 100644
      let [config, executable, annotation, dependencies, files @ ..] = node.children.as_slice() else {
          return None;
      };
-@@ -463,6 +532,11 @@ pub struct InstalledGitSelection {
+@@ -463,6 +535,11 @@ pub struct InstalledGitSelection {
  pub struct NamedSourceArtifact {
      pub identity: String,
      pub profile: ArtifactProfile,
@@ -37233,7 +37951,7 @@ index acc34ef..8cb1593 100644
  }
  
  #[derive(Deserialize, Serialize)]
-@@ -475,10 +549,13 @@ pub struct SourceConfig {
+@@ -475,10 +552,13 @@ pub struct SourceConfig {
      pub parser: ParserPolicy,
      #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
      pub profiles: BTreeMap<String, ArtifactProfile>,
@@ -37249,7 +37967,7 @@ index acc34ef..8cb1593 100644
  }
  
  impl SourceConfig {
-@@ -512,6 +589,7 @@ mod source_envelope_tests {
+@@ -512,6 +592,7 @@ mod source_envelope_tests {
              parser: ParserPolicy { schema: NodeId(*parser), categories: vec!["WHY".into()] },
              profiles: BTreeMap::new(),
              artifact_variants: BTreeMap::new(),
@@ -37257,7 +37975,7 @@ index acc34ef..8cb1593 100644
          }
      }
  
-@@ -554,6 +632,19 @@ mod source_envelope_tests {
+@@ -554,6 +635,19 @@ mod source_envelope_tests {
          assert!(source_preparation_parts(&top(&[0; 32])).is_none());
      }
  
@@ -37277,7 +37995,7 @@ index acc34ef..8cb1593 100644
      #[test]
      fn frozen_local_metadata_is_distinct_from_the_actual_current_epoch() {
          let current = SourceEnvelopeGrammar::current();
-@@ -600,6 +691,8 @@ pub struct FileMetadata {
+@@ -600,6 +694,8 @@ pub struct FileMetadata {
      pub policy: NodeId,
      pub imports: Vec<Import>,
      pub bytes: u32,
@@ -37286,7 +38004,7 @@ index acc34ef..8cb1593 100644
  }
  
  /// A per-file provenance record; the canonical node IDs stay context-free.
-@@ -624,8 +717,24 @@ impl FileEntry {
+@@ -624,8 +720,24 @@ impl FileEntry {
      }
  }
  
