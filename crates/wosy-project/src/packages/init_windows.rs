@@ -4,13 +4,15 @@ use crate::packages::{
     windows_fs::{OwnedDescriptor, child, child_with_security, open_root_with_access, remove_owned,
         rename_owned_no_replace, security},
 };
-use std::{fs::File, io::{self, Read, Write}, path::Path};
+use std::{fs::File, io::{self, Read, Write}, os::windows::io::AsRawHandle, path::Path};
 use windows_sys::{
-    Wdk::Storage::FileSystem::{FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN},
+    Wdk::Storage::FileSystem::{FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, NtSetSecurityObject},
     Win32::{
-        Foundation::{GENERIC_READ, GENERIC_WRITE},
+        Foundation::{GENERIC_READ, GENERIC_WRITE, RtlNtStatusToDosError},
+        Security::{DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+            UNPROTECTED_DACL_SECURITY_INFORMATION},
         Storage::FileSystem::{DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_LIST_DIRECTORY,
-            FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE},
+            FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, WRITE_DAC},
     },
 };
 
@@ -130,6 +132,48 @@ fn verify_inherited_descriptor(before: &[u8], after: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+// Apply DACL to only this exact held object. The native SET_SECURITY request
+// is object-local; no path lookup or descendant propagation is used. Each
+// child we created is handled independently after its identity is checked.
+fn restore_dacl(file: &File, expected: &[u8]) -> io::Result<()> {
+    const DACL_PROTECTED: u16 = 0x1000;
+    let observed = security(file)?;
+    if verify_inherited_descriptor(expected, &observed).is_ok() {
+        return Ok(());
+    }
+    let target = descriptor_fingerprint(expected)?;
+    let actual = descriptor_fingerprint(&observed)?;
+    if target.owner != actual.owner || target.group != actual.group || target.sacl != actual.sacl {
+        return Err(io::Error::other("ownership or audit ACL changed; retained without rewriting"));
+    }
+    if target.dacl.is_none() {
+        return Err(io::Error::other("refusing to set an absent or null discretionary ACL"));
+    }
+    let protection = if target.control & DACL_PROTECTED != 0 {
+        PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        UNPROTECTED_DACL_SECURITY_INFORMATION
+    };
+    let mut aligned = vec![0u32; expected.len().div_ceil(std::mem::size_of::<u32>())];
+    // SAFETY: The initialized u32 buffer covers at least expected.len() bytes.
+    // Its allocation remains live and properly aligned for the native call.
+    unsafe {
+        let buffer = std::slice::from_raw_parts_mut(aligned.as_mut_ptr().cast::<u8>(), expected.len());
+        buffer.copy_from_slice(expected);
+    }
+    // SAFETY: The handle owns the exact entry created by this transaction.
+    // The checked, self-relative descriptor is valid for the synchronous call.
+    let status = unsafe {
+        NtSetSecurityObject(file.as_raw_handle(), DACL_SECURITY_INFORMATION | protection,
+            aligned.as_mut_ptr().cast())
+    };
+    if status < 0 {
+        // SAFETY: Rtl translates the returned status and takes no pointers.
+        return Err(io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32));
+    }
+    verify_inherited_descriptor(expected, &security(file)?)
+}
+
 struct Entry {
     name: &'static str,
     handle: File,
@@ -182,7 +226,7 @@ impl Entry {
                 acl
             }).collect::<io::Result<Vec<_>>>()
         })?;
-        let handle = child(stage, name, access, 0, FILE_CREATE, FILE_DIRECTORY_FILE)
+        let handle = child(stage, name, access | WRITE_DAC, 0, FILE_CREATE, FILE_DIRECTORY_FILE)
             .map_err(|error| format!("cannot create private {name}: {error}"))?;
         let private_acl = security(&handle).map_err(|e| e.to_string())?;
         let mut receipts = Vec::new();
@@ -200,11 +244,27 @@ impl Entry {
     fn regular(root: &File, stage: &File, name: &'static str, bytes: &[u8]) -> Result<Self, String> {
         let access = GENERIC_READ | GENERIC_WRITE | DELETE;
         let (public_acl, ()) = Self::public_acl(root, access, FILE_NON_DIRECTORY_FILE, |_| Ok(()))?;
-        let mut handle = child(stage, name, access, 0, FILE_CREATE, FILE_NON_DIRECTORY_FILE)
+        let mut handle = child(stage, name, access | WRITE_DAC, 0, FILE_CREATE, FILE_NON_DIRECTORY_FILE)
             .map_err(|error| format!("cannot create private {name}: {error}"))?;
         handle.write_all(bytes).map_err(|error| format!("cannot write {name}: {error}"))?;
         let private_acl = security(&handle).map_err(|e| e.to_string())?;
         Ok(Self { name, handle, private_acl, public_acl, children: Vec::new() })
+    }
+
+    fn reconcile_access(&self, published: bool) -> Result<(), String> {
+        self.verify(None)?;
+        restore_dacl(&self.handle, if published { &self.public_acl } else { &self.private_acl })
+            .map_err(|error| error.to_string())?;
+        for receipt in &self.children {
+            let file = child(&self.handle, receipt.name, GENERIC_READ | WRITE_DAC, FILE_SHARE_READ,
+                FILE_OPEN, FILE_NON_DIRECTORY_FILE).map_err(|error| error.to_string())?;
+            if identity(&file).map_err(|error| error.to_string())? != receipt.identity {
+                return Err(format!("{} identity changed", receipt.name));
+            }
+            restore_dacl(&file, if published { &receipt.public_acl } else { &receipt.private_acl })
+                .map_err(|error| format!("{}: {error}", receipt.name))?;
+        }
+        self.verify(Some(published))
     }
 
     fn verify(&self, published: Option<bool>) -> Result<(), String> {
@@ -266,7 +326,7 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
                 .map_err(|error| error.to_string())
         });
         let outcome = match publication {
-            Ok(()) => entry.verify(Some(true)).map_err(|cause| {
+            Ok(()) => entry.reconcile_access(true).map_err(|cause| {
                 // This entry just moved, but has never been released. Return
                 // it only after confirming identities/bytes independently of
                 // the failed ACL check. Preserve any unexpected file in place.
@@ -274,7 +334,10 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
                     return format!("{}: {cause}; owned contents not confirmed; left in place: {error}", entry.name);
                 }
                 match rename_owned_no_replace(&entry.handle, stage.file(), entry.name) {
-                    Ok(()) => format!("{}: {cause}; entry returned to private stage", entry.name),
+                    Ok(()) => match entry.reconcile_access(false) {
+                        Ok(()) => format!("{}: {cause}; entry returned to private stage", entry.name),
+                        Err(error) => format!("{}: {cause}; entry moved back but original private permissions were not confirmed: {error}", entry.name),
+                    },
                     Err(error) => format!("{}: {cause}; could not return owned entry: {error}", entry.name),
                 }
             }),
@@ -287,11 +350,8 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
                     notes.push(format!("{} changed or could not be verified; left in place", prior.name));
                 } else if let Err(error) = rename_owned_no_replace(&prior.handle, stage.file(), prior.name) {
                     notes.push(format!("{} was not moved: {error}", prior.name));
-                } else if let Err(error) = prior.verify(Some(false)) {
-                    match rename_owned_no_replace(&prior.handle, &project_root, prior.name) {
-                        Ok(()) => notes.push(format!("{} did not retain private staging ownership; restored in place: {error}", prior.name)),
-                        Err(error) => notes.push(format!("{} could not be restored: {error}", prior.name)),
-                    }
+                } else if let Err(error) = prior.reconcile_access(false) {
+                    notes.push(format!("{} moved back but original private permissions were not confirmed: {error}", prior.name));
                 }
             }
             return Err(format!("cannot publish {}: {cause}; recovery under {label}{}",
@@ -367,14 +427,18 @@ mod tests {
         let path = std::env::temp_dir().join(format!("wosy_scaffold_{raw}"));
         fs::create_dir(&path).expect("create test project");
         let root = Scratch(path);
-        fs::write(root.0.join("notes.txt"), b"preserve").unwrap();
+        let notes = root.0.join("notes.txt");
+        fs::write(&notes, b"preserve").unwrap();
+        let before_notes = security(&File::open(&notes).unwrap()).unwrap();
 
         init_windows(&root.0).expect("publish stock scaffold into an empty Windows project");
 
         assert!(root.0.join("src/main.w").is_file());
         assert!(root.0.join("scripts/run-program.ps1").is_file());
         assert!(root.0.join("wosy.toml").is_file());
-        assert_eq!(fs::read(root.0.join("notes.txt")).unwrap(), b"preserve");
+        assert_eq!(fs::read(&notes).unwrap(), b"preserve");
+        let after_notes = security(&File::open(&notes).unwrap()).unwrap();
+        verify_inherited_descriptor(&before_notes, &after_notes).unwrap();
         for entry in fs::read_dir(&root.0).unwrap() {
             assert!(!entry.unwrap().file_name().to_string_lossy().starts_with(".wosy-init-"));
         }
