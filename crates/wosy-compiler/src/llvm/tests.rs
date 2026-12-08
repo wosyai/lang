@@ -12148,7 +12148,7 @@ fn only_unused_internal_global_region_anchors_are_omitted() {
 
 #[test]
 fn cli_artifact_routing_preserves_validated_ir_and_checked_access() {
-    let text = "%%start\nu32(u32) echo = fn(value) { value };\nu8 value = 7;\n*u8 checked = &value;\nu8 read = *checked;\n%%end";
+    let text = "%%start\nu32(u32) echo = fn(value) { value };\nu8 item = 7;\n*u8 checked = &item;\nu8 read = *checked;\n%%end";
     for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let fixture = prepare_initializer_test(text, target);
         let build = analyze_scalar_build(&fixture);
