@@ -1,6 +1,7 @@
 //! Typed, effect-free tail recursion with a lexicographic unsigned rank.
 //! At each stage the active counter decreases by one, exhausted ranks
-//! stay zero, and all other arguments retain their exact entry values.
+//! stay zero. Other arguments are either retained or changed by a typed
+//! constant increment whose complete reached range is established.
 use super::*;
 use super::super::reference::{BlockOrdinal, OccurrenceEdge, OccurrenceNode, OccurrenceParent, PlainNameIdentity};
 
@@ -14,6 +15,7 @@ struct Stage {
     guard:ByteSpan,
     recursive_when:bool,
     backedge:ByteSpan,
+    increments:Vec<(usize,BigInt)>,
 }
 
 pub(super) struct Plan {
@@ -76,31 +78,44 @@ impl Plan {
                 || !signature.parameters.iter().eq(body.boundary.parameters.iter().map(|slot|&slot.ty))
             {return None;}
             let literal=|at:OccurrenceOrdinal|structure.prepared_range_literals.get(&at).or_else(||structure.checker_integer_literals.get(&at));
+            let mut increments=Vec::new();
             for (position,formal) in body.boundary.parameters.iter().enumerate() {
                 let OccurrenceNode::Expression(operand)=*structure.edges.get(&(
                     OccurrenceParent::Expression(call),OccurrenceEdge::CallArgument(position)))? else {return None;};
                 if structure.checked_types.expressions.get(&operand)!=Some(&formal.ty) {return None;}
-                if position!=counter {
-                    // An earlier unsigned rank is already zero on this path.
-                    if !plain(operand,position) && !(exhausted.contains(&position)
-                        && literal(operand).is_some_and(|value|value==&BigInt::default()))
-                    {return None;}
-                    continue;
-                }
+                if position!=counter && (plain(operand,position) || (exhausted.contains(&position)
+                    && literal(operand).is_some_and(|value|value==&BigInt::default())))
+                {continue;}
                 let (left,op,right)=structure.prepared_range_binary.get(&operand)
                     .or_else(||structure.prepared_machine_integer_binary.get(&operand))?;
-                if *op!=BinaryOperator::Subtract || !plain(*left,counter)
-                    || !literal(*right).is_some_and(|value|value==&BigInt::from(1u8))
-                    || [left,right].into_iter().any(|site|structure.checked_types.expressions.get(site)!=Some(counter_type))
-                {return None;}
+                if [left,right].into_iter().any(|site|structure.checked_types.expressions.get(site)!=Some(&formal.ty)) {
+                    return None;
+                }
+                if position==counter {
+                    if *op!=BinaryOperator::Subtract || !plain(*left,counter)
+                        || !literal(*right).is_some_and(|value|value==&BigInt::from(1u8))
+                    {return None;}
+                } else {
+                    // Constant arithmetic on an accumulator is safe only
+                    // after we authenticate every step's same typed operand
+                    // and separately verify the complete reached range.
+                    let delta=match op {
+                        BinaryOperator::Add if plain(*left,position)=>literal(*right)?.clone(),
+                        BinaryOperator::Add if plain(*right,position)=>literal(*left)?.clone(),
+                        BinaryOperator::Subtract if plain(*left,position)=>-literal(*right)?,
+                        _=>return None,
+                    };
+                    increments.push((position,delta));
+                }
             }
             exhausted.insert(counter);
             stages.push(Stage{counter,guard:body.occurrences.get(condition.0)?.span,
-                recursive_when,backedge:body.occurrences.get(call.0)?.span});
+                recursive_when,backedge:body.occurrences.get(call.0)?.span,increments});
             slot=residual;
         }
         if stages.is_empty() || stages.len()!=body.conditionals.len()
             || stages.len()!=body.call_occurrences.len()
+            || stages.iter().any(|stage|stage.increments.iter().any(|(slot,_)|exhausted.contains(slot)))
             || structure.blocks.len()!=stages.len().checked_mul(2)?.checked_add(1)?
         {return None;}
         let base=slot;
@@ -123,9 +138,24 @@ impl Plan {
         {return None;}
         let depths=self.stages.iter().map(|stage| Some((*arguments.get(stage.counter)?).clone()))
             .collect::<Option<Vec<_>>>()?;
+        let mut final_arguments=arguments.iter().map(|value|(*value).clone()).collect::<Vec<_>>();
+        for (stage,depth) in self.stages.iter().zip(&depths) {
+            for (slot,delta) in &stage.increments {
+                let current=final_arguments.get_mut(*slot)?;
+                let end=&*current+depth*delta;
+                // A fixed increment is monotone. Since the entry and the
+                // end fit the original type, every intervening ordinary
+                // arithmetic result does too. Sign changes across stages
+                // are checked against each stage's actual starting value.
+                if !super::super::typecheck::integer_literal_fits_type(&end,&body.boundary.parameters.get(*slot)?.ty) {
+                    return None;
+                }
+                *current=end;
+            }
+        }
         let output=match &self.base {
             Base::Constant(value)=>value.clone(),
-            Base::Forward(slot)=>(*arguments.get(*slot)?).clone(),
+            Base::Forward(slot)=>final_arguments.get(*slot)?.clone(),
         };
         Some((depths,output))
     }
