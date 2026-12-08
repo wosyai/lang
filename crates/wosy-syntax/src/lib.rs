@@ -2116,6 +2116,23 @@ mod tests {
     }
 
     #[test]
+    fn qualified_struct_field_is_lossless_and_distinct_from_siblings() {
+        let text = "%%start\nstruct Packet { u8[] owned; u8[] plain; }\nPacket packet = { $heap .owned = [1, 2], .plain = [3, 4], };\n%%end";
+        let result = parse(identity(), text.into(), &[]);
+        assert!(result.is_valid(), "{:?}", result.errors);
+        assert_eq!(result.reconstruct(), text);
+        let fields: Vec<_> = result.root.descendants()
+            .filter(|node| node.kind() == SyntaxKind::StructLiteralField)
+            .collect();
+        assert_eq!(fields.len(), 2);
+        let qualifier = fields[0].children()
+            .find(|child| child.kind() == SyntaxKind::AllocatorQualifier)
+            .expect("exact qualifier of first field");
+        assert_eq!(qualifier.text(), "$heap");
+        assert!(fields[1].children().all(|child| child.kind() != SyntaxKind::AllocatorQualifier));
+    }
+
+    #[test]
     fn preserves_raw_pointer_type_structure_and_utf8_source() {
         let text = "%%start\nraw = extern wasm \"raw\" { unsafe *?u8(i32, *?u8) read; };\n%%end";
         let result = parse(identity(), text.into(), &[]);

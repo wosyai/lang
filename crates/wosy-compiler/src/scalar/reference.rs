@@ -2190,6 +2190,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 let mut nullable = structure_id.is_some() && self.aggregate_facts.local_array_copy_allocation.is_some();
                 let mut nullable_read = None;
                 for (position, field) in fields.iter().enumerate() {
+                    if let Some(allocator) = &field.allocator {
+                        self.expression_child(allocator, scope, parent, OccurrenceEdge::AggregateFieldAllocator(position))?;
+                    }
                     let ordinal =
                         self.expression_ordinal(parent, OccurrenceEdge::AggregateField(position));
                     let before = self.cursor;
@@ -6912,6 +6915,7 @@ pub(super) enum OccurrenceEdge {
     ElseBranch,
     BlockBody,
     AggregateField(usize),
+    AggregateFieldAllocator(usize),
     AggregateElement(usize),
     ExpressionPlace,
     MatchScrutinee,
@@ -8622,6 +8626,9 @@ impl StructuralWalker<'_, '_> {
             }
             ScalarExpression::StructLiteral { fields, .. } => {
                 for (position, field) in fields.iter().enumerate() {
+                    if let Some(allocator) = &field.allocator {
+                        self.expression(allocator, names, types, parent, OccurrenceEdge::AggregateFieldAllocator(position))?;
+                    }
                     let ordinal = self.expression_at(
                         &field.value,
                         names,

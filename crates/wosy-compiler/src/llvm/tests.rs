@@ -12108,6 +12108,7 @@ fn ordered_allocator_selection_carries_real_release_descriptor_in_both_pipelines
         include_str!("../../../../tests/fixtures/build/generic_call_reservations/named-array-returned-explicit.w"),
         include_str!("../../../../tests/fixtures/build/generic_call_reservations/named-array-initialized.w"),
         include_str!("../../../../tests/fixtures/build/generic_call_reservations/named-array-captured.w"),
+        include_str!("../../../../tests/fixtures/build/generic_call_reservations/named-array-field.w"),
     ];
     for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         for source in cases {

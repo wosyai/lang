@@ -874,6 +874,7 @@ pub(super) fn emit_struct_literal<'ctx, 'module>(
     state: &mut EmitState<'ctx, 'module>,
     expected: &crate::ScalarType,
     fields: &[crate::ScalarStructLiteralField],
+    path: ExpressionPath<'_>,
 ) -> Result<EmitValue<'ctx>, String> {
     let crate::ScalarType::Struct(id) = expected else {
         return Err("struct literal requires a resolved struct type".to_owned());
@@ -895,7 +896,19 @@ pub(super) fn emit_struct_literal<'ctx, 'module>(
         let (ty, value) = values
             .get_mut(field.name.as_str())
             .expect("validated struct field");
-        let member = emit_typed_expression(context, state, &field.value, ty)?;
+        let member = if let Some(allocator) = &field.allocator {
+            let selected = super::ownership::select_array_allocator(state, Some(allocator))?;
+            super::expression::emit_contextual_runtime_array_for(
+                context, state, &field.value, ty, path, selected,
+            )?
+        } else {
+            match path {
+                ExpressionPath::Single => emit_typed_expression(context, state, &field.value, ty)?,
+                ExpressionPath::Project { module, modules } => emit_project_typed_expression(
+                    context, state, &field.value, ty, module, modules,
+                )?,
+            }
+        };
         if !super::expression_delivers_capture_root(&field.value) {
             super::capture_transport_value(context, state, member.clone(), ty, super::CaptureTransport::Hold)?;
         }
@@ -1062,7 +1075,7 @@ pub(super) fn emit_typed_expression<'ctx, 'module>(
             emit_utf8_literal(context, state, value, expected)
         }
         (ScalarExpression::StructLiteral { fields, .. }, ScalarType::Struct(_)) => {
-            emit_struct_literal(context, state, expected, fields)
+            emit_struct_literal(context, state, expected, fields, ExpressionPath::Single)
         }
         (ScalarExpression::ArrayLiteral { elements, .. }, ScalarType::Array { .. }) => {
             emit_array_literal(context, state, expected, elements)

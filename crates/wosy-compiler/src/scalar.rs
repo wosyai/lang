@@ -1017,6 +1017,7 @@ enum ScalarExpressionIdentity {
     Dereference(ScalarPlaceIdentity),
     IndexedRead(ScalarPlaceIdentity),
     StructLiteral(Vec<(String, ScalarExpressionIdentity)>),
+    AllocatorQualifiedStructLiteral(Vec<(String, Option<ScalarExpressionIdentity>, ScalarExpressionIdentity)>),
     ArrayLiteral(Vec<ScalarExpressionIdentity>),
     GeneratedArray(Box<ScalarExpressionIdentity>, Box<ScalarExpressionIdentity>),
     IndexedCall(ScalarPlaceIdentity, Vec<ScalarExpressionIdentity>),
@@ -1168,6 +1169,12 @@ fn scalar_expression_identity(expression: &ScalarExpression) -> ScalarExpression
         ScalarExpression::IndexedRead { place, .. } => {
             ScalarExpressionIdentity::IndexedRead(scalar_place_identity(place))
         }
+        ScalarExpression::StructLiteral { fields, .. } if fields.iter().any(|field| field.allocator.is_some()) =>
+            ScalarExpressionIdentity::AllocatorQualifiedStructLiteral(fields.iter().map(|field| (
+                field.name.clone(),
+                field.allocator.as_ref().map(scalar_expression_identity),
+                scalar_expression_identity(&field.value),
+            )).collect()),
         ScalarExpression::StructLiteral { fields, .. } => ScalarExpressionIdentity::StructLiteral(
             fields
                 .iter()
@@ -1451,6 +1458,8 @@ pub struct ScalarStructLiteral {
 pub struct ScalarStructLiteralField {
     pub name: String,
     pub name_span: ByteSpan,
+    #[serde(default)]
+    pub allocator: Option<ScalarExpression>,
     pub value: ScalarExpression,
     pub span: ByteSpan,
 }
@@ -5124,6 +5133,12 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                     ScalarStructLiteralField {
                         name: name.text().to_owned(),
                         name_span: token_span(&name),
+                        allocator: field.children()
+                            .find(|node| node.kind() == SyntaxKind::AllocatorQualifier)
+                            .and_then(|node| direct_token(&node, SyntaxKind::Identifier))
+                            .map(|name| ScalarExpression::Name {
+                                name: name.text().to_owned(), span: token_span(&name),
+                            }),
                         value,
                         span: wosy_syntax::byte_span(&field),
                     }

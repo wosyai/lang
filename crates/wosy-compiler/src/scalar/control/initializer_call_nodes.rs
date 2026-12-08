@@ -1363,6 +1363,9 @@ impl<'a> Binder<'a, '_> {
             }
             ScalarExpression::StructLiteral { fields, .. } => {
                 for (index, field) in fields.iter().enumerate() {
+                    if let Some(allocator) = &field.allocator {
+                        self.expression(parent, Edge::AggregateFieldAllocator(index), allocator)?;
+                    }
                     self.expression(parent, Edge::AggregateField(index), &field.value)?;
                 }
             }

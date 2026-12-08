@@ -108,7 +108,7 @@ parenthesized_field_suffix = !{ &ANY ~ "." ~ identifier }
 parenthesized_index_suffix = !{ &ANY ~ index_suffix+ }
 parenthesized = !{ "(" ~ expression ~ ")" }
 struct_literal = { "{" ~ struct_literal_field* ~ "}" }
-struct_literal_field = { "." ~ identifier ~ "=" ~ expression ~ (";" | "," | &"}") }
+struct_literal_field = { allocator_qualifier? ~ "." ~ identifier ~ "=" ~ expression ~ (";" | "," | &"}") }
 generated_array_literal = { "[" ~ expression ~ ";" ~ expression ~ "]" }
 array_literal = { "[" ~ (expression ~ ("," ~ expression)*)? ~ "]" }
 raw_address = { "&?" ~ place_target }
