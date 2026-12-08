@@ -464,3 +464,7 @@ Script reports also support nested relative paths. Preflight rejects
 file/directory collisions and symlinked subdirectories, and each staged
 report stays bound to its exact target and previously opened directory.
 The direct Check output contract does not change.
+
+Every script step is checked against the installed built-in CLI argument
+schema before launching the plan. Typos and later-phase commands not provided
+by this compiler cannot trigger a partially executed script.

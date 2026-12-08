@@ -11931,10 +11931,10 @@ index df9c9fd..091f432 100644
      })
 diff --git b/crates/wosy-cli/src/project_scripts.rs b/crates/wosy-cli/src/project_scripts.rs
 new file mode 100644
-index 0000000..741150a
+index 0000000..bdedfc4
 --- /dev/null
 +++ b/crates/wosy-cli/src/project_scripts.rs
-@@ -0,0 +1,453 @@
+@@ -0,0 +1,469 @@
 +//! Project scripts schedule the existing compiler commands, not a second pipeline.
 +use std::{
 +    collections::{BTreeMap, BTreeSet},
@@ -12121,6 +12121,14 @@ index 0000000..741150a
 +                argv.extend(arguments);
 +            }
 +            _ => return Err(format!("unsupported compiler command {command} in step {id}")),
++        }
++        use clap::Parser;
++        let parsed = super::Arguments::try_parse_from(std::iter::once("wosy").chain(argv.iter().map(String::as_str)))
++            .map_err(|error| format!("script step {id} has invalid {command} arguments: {error}"))?;
++        // External-subcommand capture cannot make a later-phase built-in
++        // available. Refuse the complete plan before running another step.
++        if matches!(parsed.command, super::Command::Script(_)) {
++            return Err(format!("script step {id} requires {command}, which this compiler does not provide"));
 +        }
 +        raw.push((id, argv, list(entry, "after")?, compiler_scope));
 +    }
@@ -12348,6 +12356,14 @@ index 0000000..741150a
 +        assert_eq!(replay.steps[0].argv, ["run", "defaultapp", "--", "replay", "my recording.json"]);
 +        assert!(configure_script(&text.replace("fixtures/start", "../outside"), "start", &args, "app").is_err());
 +        assert!(configure_script(&text.replace("[scripts.start]", "[scripts.build]"), "start", &args, "app").is_err());
++        assert!(configure_script(&text.replace("command = \"build\"", "command = \"build\", args = [\"--not-an-option\"]"),
++            "start", &args, "app").is_err());
++        let missing = r#"[scripts.fix]
++steps = [{ id = "build", command = "build" }, { id = "last", command = "fmt", after = ["build"] }]
++"#;
++        if crate::Arguments::try_parse_from(["wosy","fmt"]).is_ok_and(|value| matches!(value.command, crate::Command::Script(_))) {
++            assert!(configure_script(missing, "fix", &[], "app").is_err());
++        }
 +        assert!(configure_script(&text.replace("after = [\"build\"]", "after = [\"run\"]"), "start", &args, "app").is_err());
 +    }
 +
