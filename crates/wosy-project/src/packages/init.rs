@@ -99,19 +99,21 @@ enum ScaffoldHost {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 fn scaffold_files(name: &str, host: ScaffoldHost) -> Vec<(&'static str, String)> {
-    let (command, suffix) = match host {
+    let (command, suffix, transport) = match host {
         #[cfg(any(target_os = "linux", target_os = "macos", test))]
-        ScaffoldHost::Posix => (r#""sh""#, ""),
+        ScaffoldHost::Posix => (r#""sh""#, "", ""),
         #[cfg(any(windows, test))]
         ScaffoldHost::Windows => (
             r#""powershell.exe", "-NoProfile", "-NonInteractive", "-File""#,
             ".ps1",
+            "\nargv_transport = \"powershell-file-v1\"",
         ),
     };
     let manifest = include_str!("init_templates/project.toml")
         .replace("@package@", name)
         .replace("@script_command@", command)
-        .replace("@script_suffix@", suffix);
+        .replace("@script_suffix@", suffix)
+        .replace("@argv_transport@", transport);
     let mut files = vec![
         (MANIFEST, manifest),
         (LOCKFILE, PackageLock::default().render()),
@@ -159,6 +161,20 @@ mod scaffold_tests {
     use super::*;
 
     #[test]
+    fn custom_runners_do_not_use_stock_powershell_transport() {
+        let raw = r#"[runners.custom]
+command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", "scripts/custom.ps1"]
+"#;
+        let custom = raw.parse::<toml_edit::DocumentMut>().unwrap();
+        let runners = crate::named_runners(custom.get("runners")).unwrap();
+        assert_eq!(runners["custom"].argv_transport, None);
+        assert!(!serde_json::to_string(&runners["custom"]).unwrap().contains("argv_transport"));
+        let with_transport = format!("{raw}argv_transport = \"powershell-file-v1\"\n");
+        let marked = with_transport.parse::<toml_edit::DocumentMut>().unwrap();
+        assert!(crate::named_runners(marked.get("runners")).is_err());
+    }
+
+    #[test]
     fn stock_scripts_match_their_host_manifest() {
         for (host, prefix, suffix) in [
             (ScaffoldHost::Posix, &["sh"][..], ""),
@@ -170,6 +186,15 @@ mod scaffold_tests {
             };
             let manifest = content(MANIFEST).parse::<toml_edit::DocumentMut>().unwrap();
             assert_eq!(manifest["package"]["name"].as_str(), Some("test_app"));
+            let parsed_runners = crate::named_runners(manifest.get("runners")).unwrap();
+            for runner in parsed_runners.values() {
+                let expected = if suffix == ".ps1" {
+                    Some(crate::RunnerArgvTransport::PowerShellFileV1)
+                } else {
+                    None
+                };
+                assert_eq!(runner.argv_transport, expected);
+            }
             assert_eq!(content(LOCKFILE), PackageLock::default().render());
             assert_eq!(content("wosy.meta.json"), "{}\n");
             assert_eq!(manifest["targets"]["app"]["artifacts"]["main"]["profiles"]["dev"]["output"].as_str(), Some("native"));
@@ -193,6 +218,7 @@ mod scaffold_tests {
                 assert!(text.contains("$Artifact.executable"));
             } else if path == "scripts/run-native.ps1" || path == "scripts/run-wasmtime.ps1" {
                 assert!(text.contains("$env:WOSY_ARTIFACT_EXECUTABLE"));
+                assert!(text.contains("Get-WosyProgramArguments"));
             }
         }
     }

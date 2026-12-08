@@ -468,6 +468,14 @@ pub struct BuilderConfig {
 pub struct RunnerConfig {
     pub command: Vec<String>,
     pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv_transport: Option<RunnerArgvTransport>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum RunnerArgvTransport {
+    #[serde(rename = "powershell-file-v1")]
+    PowerShellFileV1,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -967,13 +975,24 @@ fn named_runners(
         let table = item
             .as_table()
             .ok_or_else(|| format!("runner {name} is not a table"))?;
-        commands.insert(
-            name.to_owned(),
-            RunnerConfig {
-                command: string_array(table, "command")?,
-                args: string_array_optional(table, "args")?,
-            },
-        );
+        let command = string_array(table, "command")?;
+        let args = string_array_optional(table, "args")?;
+        let argv_transport = match table.get("argv_transport") {
+            None => None,
+            Some(item) if item.as_str() == Some("powershell-file-v1") => {
+                let [host, profile, noninteractive, file, script] = command.as_slice() else {
+                    return Err(format!("runner {name}: argv_transport requires a stock PowerShell runner"));
+                };
+                if host != "powershell.exe" || profile != "-NoProfile" || noninteractive != "-NonInteractive"
+                    || file != "-File" || !matches!(script.as_str(), "scripts/run-native.ps1" | "scripts/run-wasmtime.ps1")
+                    || !args.is_empty() {
+                    return Err(format!("runner {name}: argv_transport requires a stock PowerShell runner"));
+                }
+                Some(RunnerArgvTransport::PowerShellFileV1)
+            }
+            Some(_) => return Err(format!("runner {name}: unknown argv_transport")),
+        };
+        commands.insert(name.to_owned(), RunnerConfig { command, args, argv_transport });
     }
     Ok(commands)
 }

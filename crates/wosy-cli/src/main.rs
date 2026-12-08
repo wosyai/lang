@@ -7,6 +7,7 @@ use codespan_reporting::term::termcolor::{ColorChoice, StandardStream};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufWriter, Read, Write};
 #[cfg(target_os = "linux")]
@@ -59,7 +60,7 @@ enum Command {
         #[arg(long, default_value = "dev")]
         profile: String,
         #[arg(trailing_var_arg = true)]
-        arguments: Vec<String>,
+        arguments: Vec<OsString>,
     },
 }
 
@@ -364,7 +365,7 @@ fn project_configuration_identity(
     Ok(identity.to_hex().to_string())
 }
 
-fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Result<u8, String> {
+fn run_command(target: Option<&str>, profile: &str, arguments: &[OsString]) -> Result<u8, String> {
     let current = env::current_dir().map_err(|error| error.to_string())?;
     let root = discover_root(&current)?;
     let (configuration, document) = ProjectConfiguration::load_with_manifest(&root)?;
@@ -439,6 +440,7 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
         &runner.args,
         &manifest_path,
         &manifest.executable,
+        runner.argv_transport,
         arguments,
     )
 }
@@ -966,11 +968,19 @@ fn invoke_direct_with_arguments(
     configured_args: &[String],
     manifest: &std::path::Path,
     artifact: &std::path::Path,
-    arguments: &[String],
+    transport: Option<wosy_project::RunnerArgvTransport>,
+    arguments: &[OsString],
 ) -> Result<u8, String> {
     let executable = command
         .first()
         .ok_or_else(|| "configured command is empty".to_owned())?;
+    let arguments = match transport {
+        Some(wosy_project::RunnerArgvTransport::PowerShellFileV1) if cfg!(windows) => {
+            std::borrow::Cow::Owned(encode_powershell_file_arguments(arguments))
+        }
+        Some(_) => return Err("powershell-file-v1 runner requires Windows".to_owned()),
+        None => std::borrow::Cow::Borrowed(arguments),
+    };
     let status = std::process::Command::new(executable)
         .current_dir(root)
         .args(command.iter().skip(1))
@@ -978,13 +988,31 @@ fn invoke_direct_with_arguments(
         .env("WOSY_ARTIFACT_EXECUTABLE", artifact)
         .arg(manifest)
         .arg("--")
-        .args(arguments)
+        .args(arguments.iter())
         .status()
         .map_err(|error| format!("failed to invoke {executable}: {error}"))?;
     status
         .code()
         .map(|code| code as u8)
         .ok_or_else(|| "runner was terminated".to_owned())
+}
+
+fn encode_powershell_file_arguments(arguments: &[OsString]) -> Vec<OsString> {
+    arguments.iter().map(|argument| {
+        let mut encoded = OsString::from("x");
+        encoded.push(argument);
+        encoded
+    }).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn stock_powershell_file_prefixes_only_individual_program_arguments() {
+    let arguments = ["", "-", "--", "-Profile", "x", "separado aqui", "bração"].map(OsString::from);
+    assert_eq!(
+        encode_powershell_file_arguments(&arguments),
+        ["x", "x-", "x--", "x-Profile", "xx", "xseparado aqui", "xbração"].map(OsString::from)
+    );
 }
 
 fn render_diagnostics(

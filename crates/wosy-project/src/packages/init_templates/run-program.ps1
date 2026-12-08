@@ -1,3 +1,17 @@
+function Get-WosyProgramArguments {
+    param([string[]] $RunnerArguments)
+    # Wosy prefixes only program arguments; skip the manifest and separator.
+    $Decoded = [string[]]::new($RunnerArguments.Count - 2)
+    for ($Index = 0; $Index -lt $Decoded.Length; $Index++) {
+        $Argument = $RunnerArguments[$Index + 2]
+        if (-not $Argument.StartsWith('x', [System.StringComparison]::Ordinal)) {
+            throw 'Expected a powershell-file-v1 encoded argument.'
+        }
+        $Decoded[$Index] = $Argument.Substring(1)
+    }
+    return ,$Decoded
+}
+
 function Invoke-WosyProgram {
     param([string] $Executable, [string[]] $ProgramArguments)
 

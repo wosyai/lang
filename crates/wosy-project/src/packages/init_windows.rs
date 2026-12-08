@@ -16,7 +16,15 @@ use windows_sys::{
 struct Entry {
     name: &'static str,
     handle: File,
-    children: Vec<(&'static str, (u64, [u8; 16]), Vec<u8>)>,
+    access_snapshot: Vec<u8>,
+    children: Vec<ChildReceipt>,
+}
+
+struct ChildReceipt {
+    name: &'static str,
+    identity: (u64, [u8; 16]),
+    contents: Vec<u8>,
+    access_snapshot: Vec<u8>,
 }
 
 impl Entry {
@@ -65,26 +73,39 @@ impl Entry {
         let mut receipts = Vec::new();
         for (&name, bytes) in children.iter().zip(files) {
             let file = Self::file(&handle, name, bytes).map_err(|e| e.to_string())?;
-            receipts.push((name, identity(&file).map_err(|e| e.to_string())?, bytes.to_vec()));
+            receipts.push(ChildReceipt {
+                name,
+                identity: identity(&file).map_err(|e| e.to_string())?,
+                contents: bytes.to_vec(),
+                access_snapshot: security(&file).map_err(|e| e.to_string())?,
+            });
         }
-        Ok(Self { name, handle, children: receipts })
+        let access_snapshot = security(&handle).map_err(|e| e.to_string())?;
+        Ok(Self { name, handle, access_snapshot, children: receipts })
     }
 
     fn still_owned(&self) -> Result<bool, String> {
+        if security(&self.handle).map_err(|error| error.to_string())? != self.access_snapshot {
+            return Ok(false);
+        }
         if self.children.is_empty() { return Ok(true); }
         let directory = GitDirectory::new_detached_windows(self.handle.try_clone()
             .map_err(|error| error.to_string())?)?;
         let names = directory.entries().map_err(|error| error.to_string())?;
         if names.len() != self.children.len() { return Ok(false); }
-        for (name, original, expected) in &self.children {
-            if !names.iter().any(|observed| observed == *name) { return Ok(false); }
-            let file = child(&self.handle, name, GENERIC_READ, FILE_SHARE_READ,
+        for receipt in &self.children {
+            if !names.iter().any(|observed| observed == receipt.name) { return Ok(false); }
+            let file = child(&self.handle, receipt.name, GENERIC_READ, FILE_SHARE_READ,
                 FILE_OPEN, FILE_NON_DIRECTORY_FILE).map_err(|error| error.to_string())?;
-            if identity(&file).map_err(|error| error.to_string())? != *original { return Ok(false); }
+            if identity(&file).map_err(|error| error.to_string())? != receipt.identity
+                || security(&file).map_err(|error| error.to_string())? != receipt.access_snapshot
+            {
+                return Ok(false);
+            }
             let mut bytes = Vec::new();
-            file.take(expected.len() as u64 + 1).read_to_end(&mut bytes)
+            file.take(receipt.contents.len() as u64 + 1).read_to_end(&mut bytes)
                 .map_err(|error| error.to_string())?;
-            if bytes != *expected { return Ok(false); }
+            if bytes != receipt.contents { return Ok(false); }
         }
         Ok(true)
     }
@@ -108,7 +129,7 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
     let label = format!(".wosy-init-{}", uuid::Uuid::now_v7());
     let stage = project.detached_private_stage(Path::new(&label)).map_err(|error| error.to_string())?;
     // A stage that contains an unexpected entry is never removed recursively.
-    let entries = write_scaffold(&project_root, stage.file(), name)
+    let mut entries = write_scaffold(&project_root, stage.file(), name)
         .map_err(|error| format!("cannot stage project: {error}; recovery under {label}"))?;
     for (index, entry) in entries.iter().enumerate() {
         if let Err(cause) = rename_owned_no_replace(&entry.handle, &project_root, entry.name) {
@@ -117,7 +138,7 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
             let mut notes = Vec::new();
             for prior in entries[..index].iter().rev() {
                 if !prior.still_owned().unwrap_or(false) {
-                    notes.push(format!("{} has unexpected entries; left in place", prior.name));
+                    notes.push(format!("{} changed or could not be verified; left in place", prior.name));
                 } else if let Err(error) = rename_owned_no_replace(&prior.handle, stage.file(), prior.name) {
                     notes.push(format!("{} was not moved: {error}", prior.name));
                 } else if !prior.still_owned().unwrap_or(false) {
@@ -131,7 +152,12 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
                 entry.name, notes.into_iter().map(|note| format!("; {note}")).collect::<String>()));
         }
     }
+    // The manifest is the last ROOT_ENTRIES item; release it only after
+    // the complete payload is published and its handles have been closed.
+    let manifest = entries.pop().expect("scaffold has a manifest");
+    debug_assert_eq!(manifest.name, super::MANIFEST);
     drop(entries);
+    drop(manifest);
     stage.remove_empty().map_err(|error| format!("project initialized; cannot remove empty stage {label}: {error}"))
 }
 
@@ -150,7 +176,8 @@ fn write_scaffold(root: &File, stage: &File, name: &str) -> Result<Vec<Entry>, S
         let mut handle = Entry::stage_inherited(root, stage, name, GENERIC_READ | GENERIC_WRITE | DELETE,
             FILE_NON_DIRECTORY_FILE)?;
         handle.write_all(get(name)).map_err(|error| format!("cannot write {name}: {error}"))?;
-        entries.push(Entry { name, handle, children: Vec::new() });
+        let access_snapshot = security(&handle).map_err(|error| error.to_string())?;
+        entries.push(Entry { name, handle, access_snapshot, children: Vec::new() });
     }
     Ok(entries)
 }

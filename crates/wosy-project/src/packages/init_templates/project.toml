@@ -18,10 +18,10 @@ command = [@script_command@, "scripts/build-wasm@script_suffix@"]
 toolchain_identity = "llvm-18.1.x"
 
 [runners.native]
-command = [@script_command@, "scripts/run-native@script_suffix@"]
+command = [@script_command@, "scripts/run-native@script_suffix@"]@argv_transport@
 
 [runners.wasmtime]
-command = [@script_command@, "scripts/run-wasmtime@script_suffix@"]
+command = [@script_command@, "scripts/run-wasmtime@script_suffix@"]@argv_transport@
 
 [targets.app]
 root = "src/main.w"
