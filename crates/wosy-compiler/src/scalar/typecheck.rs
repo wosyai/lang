@@ -4619,7 +4619,10 @@ fn check_value_field_output_type(
             folded_names, diagnostics, unsafe_context, overloads, inference);
         typing.expect_type(&ScalarType::U64, &index_type, span, diagnostics);
         match receiver {
-            ScalarType::Array { element, .. } => receiver = *element,
+            ScalarType::Array { element, length } => {
+                inference.record_value_field_index(index, length);
+                receiver = *element;
+            }
             ScalarType::Error => return ScalarType::Error,
             _ => {
                 diagnostics.push(typing.diagnostic("B0003",

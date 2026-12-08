@@ -445,6 +445,14 @@ impl<'a> ScalarInferenceBuilder<'a> {
         }
     }
 
+    // A fixed array projected from a call result has no ScalarPlace to
+    // record. Its dynamic selector still needs the same authored helper.
+    pub(super) fn record_value_field_index(&mut self, index: &ScalarExpression, length: u64) {
+        if !self.suppress_checked_occurrences && fixed_index_needs_helper(index, length) {
+            self.occurrences.needs_checked_access = true;
+        }
+    }
+
     pub(super) fn record_place_type(&mut self, place: &ScalarPlace, ty: &ScalarType) {
         if !self.suppress_checked_occurrences && !contains_error_type(ty) {
             if !self.occurrences.needs_checked_access {
@@ -454,8 +462,7 @@ impl<'a> ScalarInferenceBuilder<'a> {
                     {
                         Some(ScalarType::Array { length, .. }) =>
                             !self.index_root_is_raw(base)
-                                && !matches!(index.as_ref(), ScalarExpression::Integer { value, .. }
-                                    if value >= &0.into() && value < &(*length).into()),
+                                && fixed_index_needs_helper(index, *length),
                         Some(ScalarType::RuntimeArray { .. }) => match base.as_ref() {
                             ScalarPlace::Name { .. } => true,
                             ScalarPlace::Field {
@@ -1400,4 +1407,10 @@ i32(i32) outer = fn(input) {
             function_span: outer.span, ..key
         }).is_none());
     }
+}
+
+
+fn fixed_index_needs_helper(index: &ScalarExpression, length: u64) -> bool {
+    !matches!(index, ScalarExpression::Integer { value, .. }
+        if value >= &0.into() && value < &length.into())
 }

@@ -1242,6 +1242,42 @@ mod tests {
     }
 
     #[test]
+    fn imported_callable_value_field_demands_checked_access_only_for_dynamic_selector() {
+        let main = r#"%%start
+math = namespace app "math.w";
+if (math.answer() != 42) { core.system_panic(); };
+%%end"#;
+        let library = r#"%%start
+struct copy Packet { u8[2] bytes; }
+Packet() packet = fn { Packet result = { .bytes = [7, 42] }; result };
+u64() column = fn { 1 };
+u8() answer = fn { packet().bytes[SELECTOR] };
+%%end"#;
+
+        for (case, selector, needs_helper) in [
+            ("imported-checked-field", "column()", true),
+            ("imported-literal-field", "1", false),
+        ] {
+            let library = library.replace("SELECTOR", selector);
+            let (project, configuration) = routing_test_project(case, &[("main.w", main), ("math.w", &library)]);
+            for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+                let (llvm, observations) = compile_project(&project.root, &project, &configuration, layout)
+                    .unwrap_or_else(|error| panic!("{case}: {error}"));
+                assert_eq!(observations.len(), if needs_helper { 3 } else { 2 }, "{case}");
+                if needs_helper {
+                    let component = &observations[2];
+                    assert_eq!(current_source_observation(&configuration, component).unwrap(), *component);
+                    let hex = |name: &str| name.bytes().map(|byte| format!("{byte:02x}")).collect::<String>();
+                    let symbol = format!("@__{}__{}(", hex(&component.content_revision.0), hex("check_index_in_extent"));
+                    assert_eq!(llvm.lines().filter(|line| line.starts_with("define ") && line.contains(&symbol)).count(), 1);
+                    assert_eq!(llvm.lines().filter(|line| line.contains("call void ") && line.contains(&symbol)).count(), 1);
+                }
+            }
+            fs::remove_dir_all(&project.root).unwrap();
+        }
+    }
+
+    #[test]
     fn default_build_wires_release_checked_access_without_a_user_std_import() {
         let text = r#"%%start
 struct copy Entry { u8 value; }
