@@ -144,6 +144,7 @@ pub(super) fn has_frozen(body:&FunctionCallSites,path:&IntegerInputs,site:Occurr
 pub(super) fn use_frozen<'a>(
     caller:&'a FunctionCallSites,roots:&mut IntegerRoots<'a>,path:&mut IntegerInputs,
     site:OccurrenceOrdinal,receiver:&'a ReferenceBindingId,ty:&'a ScalarType,
+    root_module:Option<usize>,
     body_of:impl Fn((usize,usize))->Option<&'a FunctionCallSites>,
 ) -> Option<()> {
     let signature=caller.checked_call_signatures.get(&site)?;
@@ -158,8 +159,13 @@ pub(super) fn use_frozen<'a>(
                 // retired environment coordinate as another typed value.
                 if axes.iter().any(|&axis|roots.axes.get(axis).is_none_or(|(id,_)|*id!=owner)) {return None;}
                 let body=body_of(*factory)?;
+                let shape=super::super::checker_project::ordinary_factory::template(body)?;
+                if shape.site!=*site {return None;}
                 let (leaf,captures)=body.checked_lexical_descriptor(*site)?;
-                (leaf,captures,Some(axes.as_ref()))
+                (leaf,captures,Some(super::projected_closure::FactoryEnvironment {
+                    axes:axes.as_ref(),source:shape.source,
+                    history_owner:root_module.map(|root|(factory.0!=root).then_some(factory.0)),
+                }))
             }
             Value::Lexical(span)=>{
                 let (leaf,captures)=caller.checked_lexical_descriptor(*span)?;

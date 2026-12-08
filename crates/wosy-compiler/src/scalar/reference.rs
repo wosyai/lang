@@ -8137,12 +8137,29 @@ pub(super) enum CheckerOrdinaryBoolean {
     Integer(super::checker_flow::IntegerPredicate),
     Lexical(CheckerOrdinaryIntegerComparison),
     Difference(Box<CheckerPreparedDifferenceComparison>),
+    ReturnedCell(Box<CheckerReturnedCellComparison>),
     PureFloatThreshold { input: ReferenceBindingId, ty: ScalarType },
     And(Box<[Self; 2]>),
     Or(Box<[Self; 2]>),
     Not(Box<Self>),
     // A well-typed but unsupported expression is harmless if short-circuited.
     Opaque,
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum CheckerReturnedCellOperand {
+    Literal(BigInt),
+    Lexical(ReferenceBindingId),
+    Selected {owner:ReferenceBindingId,index:ReferenceBindingId},
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct CheckerReturnedCellComparison {
+    pub(super) operands:[CheckerReturnedCellOperand;2],
+    pub(super) ty:ScalarType,
+    pub(super) relation:super::symbolic_integer::IntegerRelation,
 }
 
 #[cfg(feature = "internal-checker")]
@@ -10503,6 +10520,47 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
     }
 
     #[cfg(feature = "internal-checker")]
+    fn checked_inline_dynamic_array_comparison(
+        &mut self,expression:&ScalarExpression,names:&BTreeMap<String,WalkBinding>,
+    ) -> Option<CheckerOrdinaryBoolean> {
+        use CheckerReturnedCellOperand as Operand;
+        let ScalarExpression::Binary {operator,left,right,..}=expression else {return None;};
+        let relation=super::symbolic_integer::IntegerRelation::from_operator(operator)?;
+        let ty=self.occurrence_typing.checked_expression_type(left)?.clone();
+        if !is_integer_type(&ty) || self.occurrence_typing.checked_expression_type(right)?!=&ty {return None;}
+        let mut operand=|value:&ScalarExpression| {
+            if let Some(literal)=super::checker_flow::concrete_integer_literal(value) {
+                return super::typecheck::integer_literal_fits_type(&literal,&ty)
+                    .then(||Operand::Literal(literal.into_owned()));
+            }
+            if let Some((binding,_))=self.checked_inline_returned_array_cell(value,names) {
+                return Some(Operand::Lexical(binding));
+            }
+            let WalkMode::Callable(walk)=&self.mode else {return None;};
+            if let ScalarExpression::Name {name,..}=value {
+                let PlainNameIdentity::Lexical(id)=walk.target_resolver.plain_name(name,names)? else {return None;};
+                return Some(Operand::Lexical(id));
+            }
+            let ScalarExpression::IndexedRead {place:super::ScalarPlace::Index {base,index,..},..}=value else {return None;};
+            let super::ScalarPlace::Name {name,..}=base.as_ref() else {return None;};
+            let ScalarExpression::Name {name:coordinate,..}=index.as_ref() else {return None;};
+            if self.occurrence_typing.checked_expression_type(index)?!=&ScalarType::U64 {return None;}
+            let PlainNameIdentity::Lexical(owner)=walk.target_resolver.plain_name(name,names)? else {return None;};
+            let PlainNameIdentity::Lexical(index)=walk.target_resolver.plain_name(coordinate,names)? else {return None;};
+            if !self.structure.checker_returned_array_bindings.values().any(|(slot,_,_)|slot==&owner) {return None;}
+            let array=self.structure.checker_local_integer_arrays.get_mut(&owner)?;
+            if array.element!=ty || array.uses_sparse_cells || array.extent.is_none() {return None;}
+            array.dynamic_returned_cell_identity.get_or_insert_with(||ReferenceBindingId {
+                kind:ReferenceBindingKind::CheckerSnapshotField(usize::MAX),..owner.clone()
+            });
+            Some(Operand::Selected {owner,index})
+        };
+        let operands=[operand(left)?,operand(right)?];
+        if !operands.iter().any(|value|matches!(value,Operand::Selected {..})) {return None;}
+        Some(CheckerOrdinaryBoolean::ReturnedCell(Box::new(CheckerReturnedCellComparison {operands,ty,relation})))
+    }
+
+    #[cfg(feature = "internal-checker")]
     fn checked_inline_array_compound(
         &mut self, expression:&ScalarExpression,names:&BTreeMap<String,WalkBinding>,
     )->Option<CheckerOrdinaryBoolean> {
@@ -10522,6 +10580,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 _=>{
                     if let Some(predicate)=self.checked_inline_array_predicate(expression,names)
                         .map(Boolean::Integer).or_else(||self.checked_inline_array_comparison(expression,names).map(Boolean::Lexical))
+                        .or_else(||self.checked_inline_dynamic_array_comparison(expression,names))
                     {
                         if cells.insert(expression_span(expression),predicate).is_some() {return None;}
                     }
@@ -11346,6 +11405,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 use super::{checker_directive::CheckerOperation, checker_flow::CheckerPredicate};
                 let (ordinary, boolean_binding) = if predicate.is_none() {
                     if let Some(compound) = self.checked_inline_array_compound(condition,names)
+                        .or_else(||self.checked_inline_dynamic_array_comparison(condition,names))
                         .or_else(||self.ordinary_compound(condition, names, None)) {
                         let boolean_binding = matches!(compound, CheckerOrdinaryBoolean::Binding(_));
                         self.structure.checker_ordinary_booleans.insert(ordinal, compound);
@@ -11563,7 +11623,8 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         {
             // This branch is still evaluated in its original ordered frame.
             // These typed cell facts do not create a replacement runtime access.
-            if let Some(compound)=self.checked_inline_array_compound(expression,names) {
+            if let Some(compound)=self.checked_inline_array_compound(expression,names)
+                .or_else(||self.checked_inline_dynamic_array_comparison(expression,names)) {
                 self.structure.checker_ordinary_booleans.insert(ordinal,compound);
             } else if let Some(predicate)=self.checked_inline_array_predicate(expression,names) {
                 self.structure.checker_branches.insert(ordinal,super::checker_flow::CheckerPredicate::Integer(predicate));

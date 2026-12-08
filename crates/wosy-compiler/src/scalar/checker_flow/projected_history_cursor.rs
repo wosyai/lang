@@ -351,7 +351,7 @@ pub(in super::super) fn drive_finite_history<'p>(
             }
             if selected_callable::has_frozen(body,&cursor.path,site) {
                 let ExactCallEffect::Scalar {call,binding:Some(slot),ty}=pending.effect else {return None;};
-                selected_callable::use_frozen(body,roots,&mut cursor.path,call,slot,ty,|callee|body_of(callee))?;
+                selected_callable::use_frozen(body,roots,&mut cursor.path,call,slot,ty,Some(root.0),|callee|body_of(callee))?;
                 frame.pending=None;
                 continue;
             }

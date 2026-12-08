@@ -16,6 +16,7 @@ pub(super) struct Descriptor<'a> {
 pub(in crate::scalar) struct Template<'a> {
     pub(in crate::scalar) ty: &'a ScalarType,
     pub(in crate::scalar) site: ByteSpan,
+    pub(in crate::scalar) source:&'a wosy_syntax::SourceIdentity,
     pub(in crate::scalar) parameters: Vec<usize>,
 }
 
@@ -48,7 +49,7 @@ pub(in crate::scalar) fn template(body: &FunctionCallSites) -> Option<Template<'
         let formal = body.boundary.parameters.get(at)?;
         (formal.ty == captured.ty && is_integer_type(&formal.ty)).then_some(at)
     }).collect::<Option<Vec<_>>>()?;
-    Some(Template {ty: &out.ty, site: span, parameters: captures})
+    Some(Template {ty:&out.ty,site:span,source:&id.source,parameters:captures})
 }
 
 pub(super) fn initialize<'a>(

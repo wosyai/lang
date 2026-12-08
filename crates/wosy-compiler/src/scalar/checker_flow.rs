@@ -2818,6 +2818,31 @@ impl FromIterator<Rc<IntegerSet>> for IntegerRow {
 }
 
 #[cfg(feature = "internal-checker")]
+fn split_typed_dense_array_cells(
+    path:IntegerInputs,coordinate:usize,positions:usize,
+    axis:impl Fn(usize)->Option<usize>,work:&mut usize,
+)->Option<Vec<(usize,IntegerInputs)>> {
+    let allowed=IntegerSet::closed_interval(0u8.into(),BigInt::from(positions.checked_sub(1)?))?;
+    let equality=IntegerRelation::from_operator(&BinaryOperator::Equal)?;
+    let mut result=Vec::new();
+    for row in path.0 {
+        let domain=row.get(coordinate)?;
+        charge_call_work(work,domain.interval_count().saturating_add(positions))?;
+        // Splitting can never hide an invalid coordinate: all admitted
+        // values must refer to original cells of the same actual array.
+        if domain.first_uncovered_from(&allowed).is_some() {return None;}
+        let row=IntegerInputs(vec![row]);
+        for position in 0..positions {
+            let point=BigInt::from(position);
+            let [_,selected]=row.ordinary_atom(OrdinaryIntegerAtom::Literal(coordinate,equality,&point),
+                [false,true],work)?;
+            if !selected.is_unreachable() {result.push((axis(position)?,selected));}
+        }
+    }
+    Some(result)
+}
+
+#[cfg(feature = "internal-checker")]
 fn select_local_integer_cells<'a>(
     calls: &'a FunctionCallSites, roots: &mut IntegerRoots<'a>, path:IntegerInputs,
     cell: &super::reference::CheckerLocalIntegerCellUse,
@@ -2858,29 +2883,11 @@ fn select_local_integer_cells<'a>(
             let (coordinate,ty)=roots.lookup(binding)?;
             if *ty!=ScalarType::U64 || owner.initializer.is_none() {return None;}
             let extent=owner.extent?;
-            let allowed=IntegerSet::closed_interval(0u8.into(),BigInt::from(extent.checked_sub(1)?))?;
             let positions=roots.returned_integer_cell_axes.get(&cell.owner)
                 .map_or(owner.cells.len(),std::ops::Range::len);
             if u64::try_from(positions).ok()?!=extent {return None;}
-            let work=roots.ordinary_local_work.get_or_insert(0);
-            let equality=IntegerRelation::from_operator(&BinaryOperator::Equal)?;
-            let mut result=Vec::new();
-            for row in path.0 {
-                let domain=row.get(coordinate)?;
-                charge_call_work(work,domain.interval_count().saturating_add(positions))?;
-                // A split cannot hide an invalid index. All admitted
-                // coordinates must be real cells of this same instance.
-                if domain.first_uncovered_from(&allowed).is_some() {return None;}
-                let row=IntegerInputs(vec![row]);
-                for position in 0..positions {
-                    let point=BigInt::from(position);
-                    let selected=row.ordinary_atom(OrdinaryIntegerAtom::Literal(coordinate,equality,&point),
-                        [false,true],work)?;
-                    let [_,right]=selected;
-                    if !right.is_unreachable() {result.push((axis(position)?,right));}
-                }
-            }
-            Some(result)
+            split_typed_dense_array_cells(path,coordinate,positions,axis,
+                roots.ordinary_local_work.get_or_insert(0))
         }
     }
 }
@@ -10306,6 +10313,8 @@ impl IntegerInputs {
                         }
                         Boolean::Difference(comparison) =>
                             input.prepared_difference_comparison(comparison, roots, selected, work)?,
+                        Boolean::ReturnedCell(comparison) =>
+                            input.returned_cell_comparison(roots,comparison,selected,work)?,
                     };
                     // Only evaluated atoms belong to the path; unvisited
                     // right operands never contribute branch events.
@@ -10317,6 +10326,58 @@ impl IntegerInputs {
             }
         }
         result
+    }
+
+    fn returned_cell_comparison(
+        &self,roots:&IntegerRoots<'_>,
+        comparison:&super::reference::CheckerReturnedCellComparison,
+        selected:[bool;2],work:&mut usize,
+    )->Option<[Self;2]> {
+        use super::reference::CheckerReturnedCellOperand as Operand;
+        #[derive(Clone, Copy)]
+        enum AxisOrLiteral<'a> {Axis(usize),Literal(&'a BigInt)}
+        fn resolve<'a>(
+            operand:&'a Operand,rows:IntegerInputs,roots:&IntegerRoots<'_>,
+            ty:&ScalarType,work:&mut usize,
+        )->Option<Vec<(AxisOrLiteral<'a>,IntegerInputs)>> {
+            let types=&roots.axes;
+            match operand {
+                Operand::Literal(value)=>Some(vec![(AxisOrLiteral::Literal(value),rows)]),
+                Operand::Lexical(binding)=>{
+                    let (axis,actual)=roots.lookup(binding)?;
+                    (actual==ty).then_some(vec![(AxisOrLiteral::Axis(axis),rows)])
+                }
+                Operand::Selected {owner,index}=>{
+                    let shape=roots.returned_integer_cell_axes.get(owner)?;
+                    let (index,index_type)=roots.lookup(index)?;
+                    if *index_type!=ScalarType::U64 {return None;}
+                    let axis=|position| {
+                        let axis=shape.start.checked_add(position).filter(|axis|*axis<shape.end)?;
+                        (types.get(axis)?.1==ty).then_some(axis)
+                    };
+                    Some(split_typed_dense_array_cells(rows,index,shape.len(),axis,work)?
+                        .into_iter().map(|(axis,row)|(AxisOrLiteral::Axis(axis),row)).collect())
+                }
+            }
+        }
+        let mut out=[Self::default(),Self::default()];
+        charge_call_work(work,self.0.len())?;
+        for (left,lanes) in resolve(&comparison.operands[0],Self(self.0.clone()),roots,&comparison.ty,work)? {
+            for (right,rows) in resolve(&comparison.operands[1],lanes,roots,&comparison.ty,work)? {
+                let op=comparison.relation;
+                let atom=match (left,right) {
+                    (AxisOrLiteral::Axis(a),AxisOrLiteral::Axis(b))=>OrdinaryIntegerAtom::Lexical([a,b],op),
+                    (AxisOrLiteral::Axis(a),AxisOrLiteral::Literal(b))=>OrdinaryIntegerAtom::Literal(a,op,b),
+                    (AxisOrLiteral::Literal(a),AxisOrLiteral::Axis(b))=>OrdinaryIntegerAtom::Literal(b,op.reversed(),a),
+                    (AxisOrLiteral::Literal(_),AxisOrLiteral::Literal(_))=>return None,
+                };
+                for (joined,mut lane) in out.iter_mut().zip(rows.ordinary_atom(atom,selected,work)?) {
+                    charge_call_work(work,lane.0.len())?;
+                    joined.0.append(&mut lane.0);
+                }
+            }
+        }
+        Some(out)
     }
 
     fn exact_startup_compound_branch(
@@ -11057,7 +11118,7 @@ pub(super) fn exact_startup_ordinary_atom(structure: &OccurrenceStructure, site:
     while let Some(Boolean::Not(operand)) = condition {
         condition = Some(operand.as_ref());
     }
-    matches!(condition, Some(Boolean::Binding(_) | Boolean::Lexical(_)))
+    matches!(condition, Some(Boolean::Binding(_) | Boolean::Lexical(_) | Boolean::ReturnedCell(_)))
         || (condition.is_none() && structure.checker_ordinary_integer_comparisons.contains_key(&site))
 }
 
@@ -11105,7 +11166,8 @@ fn call_free_history_boolean_with_difference(condition: &super::reference::Check
         match node {
             Boolean::And(children) | Boolean::Or(children) => pending.extend(children.iter()),
             Boolean::Not(inner) => pending.push(inner),
-            Boolean::Constant(_) | Boolean::Integer(_) | Boolean::Lexical(_) | Boolean::Binding(_) => {},
+            Boolean::Constant(_) | Boolean::Integer(_) | Boolean::Lexical(_) | Boolean::Binding(_) |
+                Boolean::ReturnedCell(_) => {},
             Boolean::Difference(_) if difference => {},
             _ => return false,
         }
@@ -15480,7 +15542,7 @@ impl<'a> ExactCallCursor<'a> {
     )->Option<bool> {
         let ExactCallEffect::Scalar {call,binding:Some(slot),ty}=effect else {return Some(false);};
         if !selected_callable::has_frozen(caller,&self.block.path,call) {return Some(false);}
-        selected_callable::use_frozen(caller,&mut self.roots,&mut self.block.path,call,slot,ty,body_of)?;
+        selected_callable::use_frozen(caller,&mut self.roots,&mut self.block.path,call,slot,ty,None,body_of)?;
         Some(true)
     }
 

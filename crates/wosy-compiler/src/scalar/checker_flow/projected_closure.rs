@@ -29,13 +29,20 @@ pub(super) fn project_result<'a>(
     project_with_environment(caller,body,captures,roots,original,site,writable,None)
 }
 
+#[derive(Clone,Copy)]
+pub(super) struct FactoryEnvironment<'run,'p> {
+    pub(super) axes:&'run [usize],
+    pub(super) source:&'p wosy_syntax::SourceIdentity,
+    pub(super) history_owner:Option<Option<usize>>,
+}
+
 pub(super) fn project_with_environment<'a>(
     caller:&'a FunctionCallSites,body:&'a FunctionCallSites,
     captures:&'a [crate::scalar::reference::PreparedCaptureCell],
     roots:&mut IntegerRoots<'a>,original:&IntegerRow,site:OccurrenceOrdinal,
-    writable:bool,environment:Option<&[usize]>,
+    writable:bool,environment:Option<FactoryEnvironment<'_,'a>>,
 ) -> Option<IntegerInputs> {
-    if environment.is_some_and(|axes|writable || axes.len()!=captures.len()) {return None;}
+    if environment.is_some_and(|env|writable || env.axes.len()!=captures.len()) {return None;}
     let site_type = caller.checked_call_signatures.get(&site)?;
     let mut operands = Vec::with_capacity(site_type.parameters.len().checked_add(captures.len())?);
     let mut types = site_type.parameters.clone();
@@ -50,7 +57,7 @@ pub(super) fn project_with_environment<'a>(
     let mut destinations=Vec::new();
     for (position,capture) in captures.iter().enumerate() {
         let (axis,ty)=if let Some(environment)=environment {
-            let axis=*environment.get(position)?;
+            let axis=*environment.axes.get(position)?;
             (axis,roots.axes.get(axis)?.1)
         } else {roots.lookup(&capture.identity)?};
         if ty != &capture.ty || !is_integer_type(ty) { return None; }
@@ -77,7 +84,8 @@ pub(super) fn project_with_environment<'a>(
     let mut row = project_grouped_parent(&parent, &operands, &types, &mut work)?;
     let mut child = IntegerRoots {
         callable_history: tracker,
-        startup_trace: startup.clone(),
+        startup_trace:startup.as_ref().map(|(caller,trace)|
+            (environment.map_or(*caller,|env|env.source),Rc::clone(trace))),
         allow_symbolic_history_locals: writable,
         projected_scalar_local_write: writable,
         allow_ordinary_affine_overwrites: writable,
@@ -101,11 +109,19 @@ pub(super) fn project_with_environment<'a>(
     if writable {child.prepare_original_parameter_places(body,&mut entry)?;}
     let mut cursor = IntegerBlockCursor::new(body.structure.root, child.axes.len(), entry);
     let receipts = RefCell::new(Vec::new());
+    // A returned closure keeps its own source even when the caller and
+    // factory are different files. Only the call/return edge is at the
+    // caller's span; branches within the callable use its provider.
+    let history_owner=tracker.zip(environment.and_then(|env|env.history_owner))
+        .map(|(tracker,owner)|std::mem::replace(&mut tracker.borrow_mut().step_owner,owner));
     let progress = drive_integer_block::<false, false, _, false>(
         body, &mut child, &mut cursor, None, None, &mut None, &mut None,
         &mut &mut [][..], CaptureLexicalResult(&receipts,&destinations), false, None, None, None,
-    )?;
-    if !matches!(progress, IntegerControl::Returned) || child.reached_obligation { return None; }
+    );
+    if let Some((tracker,owner))=tracker.zip(history_owner) {
+        tracker.borrow_mut().step_owner=owner;
+    }
+    if !matches!(progress?, IntegerControl::Returned) || child.reached_obligation { return None; }
     let mut resumed = IntegerInputs::default();
     let original_size=roots.axes.len();
     for lane in receipts.into_inner() {

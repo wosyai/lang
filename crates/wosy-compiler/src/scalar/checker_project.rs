@@ -18163,6 +18163,7 @@ fn witness_history_directives_policy(body:&FunctionCallSites,compound:bool,bool_
             || (compound && (matches!(directive.predicate, Some(CheckerPredicate::DirectiveDisjunction { .. }))
                 || body.structure.checker_ordinary_booleans.get(site).is_some_and(|tree|
                     super::checker_flow::call_free_history_boolean(tree)
+                    || matches!(tree,CheckerOrdinaryBoolean::ReturnedCell(_))
                     || (directive.operation == CheckerOperation::Require
                         && (super::checker_flow::single_lexical_requirement(tree).is_some()
                             || authenticated_boolean_input(tree) || authenticated_conditional_local(tree)))
@@ -18195,7 +18196,7 @@ pub(super) fn closed_local_integer_array_cells(body:&FunctionCallSites)->bool {
     let admitted=body.checker_returns_unit() && body.contextual_formal().is_none()
         && (!structure.checker_local_integer_array_reads.is_empty() || !structure.checker_local_integer_array_writes.is_empty()
             || returned.values().any(|(owner,_,_)|structure.checker_local_integer_arrays.get(owner)
-                .is_some_and(|array|!array.cells.is_empty())))
+                .is_some_and(|array|!array.cells.is_empty() || array.dynamic_returned_cell_identity.is_some())))
         && (!returned.is_empty() || structure.checker_local_integer_arrays.values().any(|array|array.initializer.is_none())
             || !structure.checker_local_integer_array_writes.is_empty())
         && body.boundary.parameters.iter().all(|p|is_integer_type(&p.ty))
@@ -49896,6 +49897,41 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                 } else {
                     assert!(edge.is_none(),"the local retention lane never authenticates a call");
                 }
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn qualified_returned_callable_tracks_branch_source() {
+        let app=source("src/main.w","returned-callable-consumer");
+        let provider=source("src/factory.w","returned-callable-provider");
+        let factory="%%start\ni8(i8)(i8) make=fn(n){i8(i8) read=fn(v){if(v==4){n}else{v}};read};\n%%end";
+        let position=factory.find("v==4").unwrap() as u32;
+        let span=ByteSpan::new(position,position+4);
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for (argument,expected) in [(4,true),(6,false)] {
+                let program=format!(r#"%%start
+                    lib=namespace demo "src/factory.w";
+                    unit(i8) inspect=fn(n){{
+                        i8(i8) read=lib.make(n);
+                        i8 got=read({argument});
+                        core.require(got<5,{{.stdout="";.stderr="CALLABLE";.code=97;.files=[];}});
+                    }};
+                    inspect(7);
+                %%end"#);
+                let start=program.find("lib=").unwrap();
+                let end=start+program[start..].find(';').unwrap()+1;
+                let prepared=prepare_loaded_scalar_ordered_local_proof_contexts(
+                    vec![(declarations(&app,&program),vec![ScalarNamespaceBinding {
+                        binding:"lib".into(),target:provider.clone(),span:ByteSpan::new(start as u32,end as u32),
+                    }]),(declarations(&provider,factory),Vec::new())],
+                    [], vec![app.clone(),provider.clone()],ScalarPreparationInputs {target_layout},
+                    ScalarCheckerScope::MainFlowOnly,Vec::new()).unwrap();
+                let (records,_,trace,active)=prepared.search_startup_authored_path(std::num::NonZeroUsize::MIN).unwrap();
+                assert!(active && records.len()==1);
+                assert!(trace.contains_branch(wosy_syntax::SourceSpan::new(provider.clone(),span),expected));
+                assert!(!trace.contains_branch(wosy_syntax::SourceSpan::new(app.clone(),span),expected));
             }
         }
     }
