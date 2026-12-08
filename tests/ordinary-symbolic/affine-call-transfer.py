@@ -2603,8 +2603,8 @@ cases.extend([
     ("ordinary-pair-bounded-summary-affine", pair_bound_affine, 0, b""),
     ("ordinary-pair-bounded-summary-refutes-affine", pair_bound_affine.replace("observed == -13", "observed != -13"),
         48, b"VERIFIED-AFFINE-OUTPUT"),
-    ("ordinary-pair-bounded-summary-refuses-linked-arguments", pair_bound_affine.replace("producer(tag, value)", "producer(value, value)"),
-        2, b"unsupported analysis"),
+    ("ordinary-pair-bounded-summary-proves-linked-arguments", pair_bound_affine.replace("producer(tag, value)", "producer(value, value)"),
+        0, b""),
     ("exact-startup-pair-bounded-summary-refutes-proof", pair_bound_producer.replace("out <= 7", "out < 7")
         .replace("%%end", "i16 startup = producer(0, 3); %%end"), 1, b"proof obligation failed"),
 ])

@@ -50717,7 +50717,8 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
             assert!(failure.witness.intervals_at(0, axis).unwrap().eq([(&BigInt::from(-13), &BigInt::from(-13))]));
         }
         let coupled = program.replace("producer(tag, value)", "producer(value, value)");
-        assert!(matches!(run(&coupled), Err(ProjectCheck::Unsupported)));
+        let same_entry = run(&coupled).unwrap();
+        assert!(same_entry.active && same_entry.symbolic_diagnostic.is_none() && same_entry.directives.is_empty());
     }
 
     #[cfg(feature = "internal-checker")]

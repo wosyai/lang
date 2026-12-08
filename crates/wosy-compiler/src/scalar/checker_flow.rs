@@ -7084,10 +7084,14 @@ pub(super) fn proves_requirement_with_imported_root_local<'a>(
 
 #[cfg(feature = "internal-checker")]
 #[derive(Clone, Copy)]
-struct ImportedRequirementConditions { comparisons: bool, enum_match: Option<usize> }
+struct ImportedRequirementConditions<const PAIR_LOCALS: bool = false> { comparisons: bool, enum_match: Option<usize> }
 
-impl<'a> ScopedAuthoredReturn<'a> for ImportedRequirementConditions {
+impl<'a, const PAIR_LOCALS: bool> ScopedAuthoredReturn<'a> for ImportedRequirementConditions<PAIR_LOCALS> {
     const ENABLED: bool = false;
+    #[cfg(feature = "internal-checker")]
+    const ALLOW_ORDINARY_INTEGER_LOCALS: bool = PAIR_LOCALS;
+    #[cfg(feature = "internal-checker")]
+    fn allows_extended_scalar_locals(self) -> bool { PAIR_LOCALS }
     #[cfg(feature = "internal-checker")]
     fn allows_imported_condition_comparisons(self) -> bool { self.comparisons }
     #[cfg(feature = "internal-checker")]
@@ -7107,19 +7111,42 @@ pub(super) fn collect_ordered_imported_root_locals<'a>(
     let mut failures = IntegerFailureCollection {
         continuation: IntegerRequirementContinuation::Empty, projected: None, allow_projected_calls: false, allow_contextual_local_transfers: false, sink,
     };
-    let ProofCoverage::Applicable(active) = run_integer_callable::<true, true, _>(
-        calls, integer_tail_type(calls), None, None, imports, None, None, Some(&mut failures), false, ImportedRequirementConditions { comparisons: prepared_comparisons, enum_match },
-    )?.ok()? else { return None; };
+    #[cfg(feature = "internal-checker")]
+    let pair_locals=has_imported_pair_locals(imports);
+    #[cfg(not(feature = "internal-checker"))]
+    let pair_locals=false;
+    let observed=if pair_locals {
+        run_integer_callable::<true, true, _>(
+            calls, integer_tail_type(calls), None, None, imports, None, None, Some(&mut failures), false,
+            ImportedRequirementConditions::<true> { comparisons: prepared_comparisons, enum_match },
+        )
+    } else {
+        run_integer_callable::<true, true, _>(
+            calls, integer_tail_type(calls), None, None, imports, None, None, Some(&mut failures), false,
+            ImportedRequirementConditions::<false> { comparisons: prepared_comparisons, enum_match },
+        )
+    };
+    let ProofCoverage::Applicable(active) = observed?.ok()? else { return None; };
     Some(active)
 }
 
 #[cfg(feature = "internal-checker")]
 #[derive(Clone, Copy)]
-struct TrackImportedRequirementConditions<'a>(&'a std::cell::RefCell<CallableHistories<'a>>);
+struct TrackImportedRequirementConditions<'a,const PAIR_LOCALS: bool>(&'a std::cell::RefCell<CallableHistories<'a>>);
 
 #[cfg(feature = "internal-checker")]
-impl<'a> ScopedAuthoredReturn<'a> for TrackImportedRequirementConditions<'a> {
+fn has_imported_pair_locals(imports:&[Option<ImportedLocal<'_>>])->bool {
+    imports.iter().flatten().any(|local|matches!(local.values,
+        ImportedIntegerValues::Shared {result:ImportedVerifiedReturn::PairPartitions(_),..}))
+}
+
+#[cfg(feature = "internal-checker")]
+impl<'a,const PAIR_LOCALS: bool> ScopedAuthoredReturn<'a> for TrackImportedRequirementConditions<'a,PAIR_LOCALS> {
     const ENABLED: bool = false;
+    #[cfg(feature = "internal-checker")]
+    const ALLOW_ORDINARY_INTEGER_LOCALS: bool = PAIR_LOCALS;
+    #[cfg(feature = "internal-checker")]
+    fn allows_extended_scalar_locals(self) -> bool { PAIR_LOCALS }
     fn callable_history(self) -> Option<&'a std::cell::RefCell<CallableHistories<'a>>> { Some(self.0) }
     fn at(
         self, _: &FunctionCallSites, _: BlockOrdinal, _: FinalOutputSlot, _: &ScalarType,
@@ -7176,10 +7203,17 @@ pub(super) fn select_ordered_imported_root_locals<'a>(
         }).collect()
     }
     let mut local_imports=shorten_imports(imports)?;
-    let verdict = run_integer_callable::<true, true, _>(
-        calls, integer_tail_type(calls), None, None, &mut local_imports, None, None, Some(&mut failures), false,
-        TrackImportedRequirementConditions(&histories),
-    );
+    let verdict=if has_imported_pair_locals(&local_imports) {
+        run_integer_callable::<true, true, _>(
+            calls, integer_tail_type(calls), None, None, &mut local_imports, None, None, Some(&mut failures), false,
+            TrackImportedRequirementConditions::<true>(&histories),
+        )
+    } else {
+        run_integer_callable::<true, true, _>(
+            calls, integer_tail_type(calls), None, None, &mut local_imports, None, None, Some(&mut failures), false,
+            TrackImportedRequirementConditions::<false>(&histories),
+        )
+    };
     if unsupported { return None; }
     if histories.borrow().stopped { return Some(CallableHistoryCompletion::LimitReached); }
     let ProofCoverage::Applicable(active) = verdict?.ok()? else { return None; };
@@ -14054,12 +14088,15 @@ fn transfer_imported_pair_returns(
     let work = retained_affine.as_mut().unwrap_or(import_meter);
     charge_call_work(work, rows.len().saturating_mul(pair.pieces.len().saturating_add(1)))?;
     for row in rows {
-        if let [Some(first), Some(second)] = axes {
-            // These receipts were proved as independent rectangles. Do not
-            // flatten an equality or affine link between the actual arguments.
+        let mut shared_entry = false;
+        let affine_link = if let [Some(first), Some(second)] = axes {
+            // Intersect a verified product on the actual entry relation,
+            // never independently rebind two values from the same row.
             row.charge_link_lookup(work)?;
-            if row.linked_axes(first, second) { return None; }
-        }
+            let [first,second]=[row.canonical_axis(first),row.canonical_axis(second)];
+            shared_entry=first==second;
+            row.affine_class(first).and_then(|class|class.between(first,second))
+        } else { None };
         let mut matched = false;
         'pieces: for piece in &pair.pieces {
             if piece.anchor != 0 || !piece.orders.is_empty() { return None; }
@@ -14080,6 +14117,18 @@ fn transfer_imported_pair_returns(
                     IntegerIntersection::Empty => continue 'pieces,
                     IntegerIntersection::Changed(values) => *cell = Rc::new(values),
                 }
+            }
+            if shared_entry || affine_link.is_some() {
+                charge_call_work(work,cells[0].interval_count().saturating_add(cells[1].interval_count()).saturating_mul(3))?;
+                let right=affine_link.as_ref().map(|link|link.apply(&cells[1],true));
+                let on_left=match cells[0].intersection(right.as_ref().unwrap_or(&cells[1])) {
+                    IntegerIntersection::Empty=>continue 'pieces,
+                    IntegerIntersection::Unchanged=>Rc::clone(&cells[0]),
+                    IntegerIntersection::Changed(values)=>Rc::new(values),
+                };
+                let on_right=affine_link.as_ref().map_or_else(||Rc::clone(&on_left),
+                    |link|Rc::new(link.apply(&on_left,false)));
+                cells=[on_left,on_right];
             }
             uses_affine |= attach_pair_return(row, axes, types, ty, cells, &piece.output, &mut joined, work)?;
             matched = true;
