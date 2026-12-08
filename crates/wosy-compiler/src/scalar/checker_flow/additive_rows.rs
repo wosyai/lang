@@ -1,0 +1,238 @@
+//! Original lexical integer values in checked additive expressions.
+//!
+//! Stored formulas do not replace typed operations. Each newly evaluated
+//! operation first proves its result is in the authored integer type. When a
+//! predicate refers to a formula, it constrains the original coordinates,
+//! not the independent bounding cells of computed locals.
+use super::*;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AdditiveForm {
+    terms: BTreeMap<usize, BigInt>,
+    constant: BigInt,
+}
+
+impl AdditiveForm {
+    fn constant(value: BigInt) -> Self {
+        Self { terms: BTreeMap::new(), constant: value }
+    }
+
+    fn binary(mut self, other: Self, subtract: bool) -> Self {
+        self.constant += if subtract { -other.constant } else { other.constant };
+        for (axis, coefficient) in other.terms {
+            *self.terms.entry(axis).or_default() += if subtract { -coefficient } else { coefficient };
+        }
+        self.terms.retain(|_, coefficient| coefficient.bits() != 0);
+        self
+    }
+
+    fn scale(mut self, factor: &BigInt) -> Self {
+        if factor.bits() == 0 { return Self::constant(BigInt::default()); }
+        self.constant *= factor;
+        for coefficient in self.terms.values_mut() { *coefficient *= factor; }
+        self
+    }
+
+    fn extrema(&self, row: &IntegerRow, work: &mut usize) -> Option<(BigInt, BigInt)> {
+        let mut low = self.constant.clone();
+        let mut high = low.clone();
+        for (&axis, factor) in &self.terms {
+            charge_call_work(work, 2 + usize::try_from(factor.bits() / 64).ok()?)?;
+            let domain = row.get(axis)?;
+            let first = domain.intervals().next()?.0;
+            charge_call_work(work, domain.interval_count())?;
+            let last = domain.intervals().last()?.1;
+            if factor.sign() == num_bigint::Sign::Minus {
+                low += factor * last;
+                high += factor * first;
+            } else {
+                low += factor * first;
+                high += factor * last;
+            }
+        }
+        Some((low, high))
+    }
+}
+
+impl IntegerRow {
+    pub(super) fn has_additive_forms(&self) -> bool {
+        self.additive_forms.is_some()
+    }
+
+    fn additive_form(&self, axis: usize) -> Option<AdditiveForm> {
+        let axis = self.canonical_axis(axis);
+        if let Some(formula) = self.additive_forms.as_ref().and_then(|forms| forms.get(&axis)) {
+            return Some(formula.clone());
+        }
+        if let Some(value) = self.get(axis)?.singleton_value() {
+            return Some(AdditiveForm::constant(value.clone()));
+        }
+        // Unit-magnitude translations have already been authenticated.
+        if let Some((class, mapping)) = self.affine_class(axis).and_then(|class|
+            class.member(axis).map(|mapping| (class, mapping))) {
+            return Some(AdditiveForm {
+                terms: BTreeMap::from([(class.anchor, BigInt::from(if mapping.reflected {-1} else {1}))]),
+                constant: mapping.offset.clone(),
+            });
+        }
+        Some(AdditiveForm { terms: BTreeMap::from([(axis, BigInt::from(1))]), constant: BigInt::default() })
+    }
+
+    pub(super) fn append_additive(
+        &mut self, operation: AuthoredIntegerOperation, left: IntegerCalculationOperand<'_>,
+        right: IntegerCalculationOperand<'_>, ty: &ScalarType, work: &mut usize,
+    ) -> Option<()> {
+        if self.entry.is_some() || self.has_closed_radix() { return None; }
+        let operand = |(literal, axis): IntegerCalculationOperand<'_>| {
+            if let Some(literal) = literal {
+                Some(AdditiveForm::constant(literal.clone()))
+            } else {
+                self.additive_form(axis?)
+            }
+        };
+        let a = operand(left)?;
+        let b = operand(right)?;
+        let form = match operation {
+            AuthoredIntegerOperation::Add => a.binary(b, false),
+            AuthoredIntegerOperation::Subtract => a.binary(b, true),
+            AuthoredIntegerOperation::Multiply if a.terms.is_empty() => b.scale(&a.constant),
+            AuthoredIntegerOperation::Multiply if b.terms.is_empty() => a.scale(&b.constant),
+            _ => return None,
+        };
+        let (min, max) = super::super::typecheck::integer_bounds(ty)?;
+        let (low, high) = form.extrema(self, work)?;
+        if low < min || high > max {
+            // An interval here only certifies lack of overflow. It is not
+            // permission to assume unreachable arithmetic outcomes.
+            return None;
+        }
+        if form.terms.is_empty() {
+            self.push(Rc::new(IntegerSet::singleton(&form.constant)));
+        } else {
+            let axis = self.len();
+            self.push(Rc::new(IntegerSet::closed_interval(low, high)?));
+            Rc::make_mut(self.additive_forms.get_or_insert_with(Default::default)).insert(axis, form);
+        }
+        Some(())
+    }
+}
+
+pub(super) fn visit_atom(
+    row: &IntegerRow, atom: &OrdinaryIntegerAtom<'_>, selected: [bool; 2], work: &mut usize,
+    accept: &mut impl FnMut(Cow<'_, IntegerRow>, usize, &mut usize) -> Option<bool>,
+) -> Option<bool> {
+    use std::cmp::Ordering::Equal;
+    let (form, relation) = match atom {
+        OrdinaryIntegerAtom::Lexical([left, right], relation) =>
+            (row.additive_form(*left)?.binary(row.additive_form(*right)?, true), *relation),
+        OrdinaryIntegerAtom::Literal(axis, relation, limit) =>
+            (row.additive_form(*axis)?.binary(AdditiveForm::constant((*limit).clone()), true), *relation),
+    };
+    let zero = BigInt::default();
+    let (low, high) = form.extrema(row, work)?;
+    let uniform = if low == high {
+        Some(relation.accepts(low.cmp(&zero)))
+    } else if low > zero || high < zero {
+        Some(relation.accepts(low.cmp(&zero)))
+    } else if relation.accepts(low.cmp(&zero)) == relation.accepts(high.cmp(&zero))
+        && relation.accepts(low.cmp(&zero)) == relation.accepts(Equal) {
+        Some(relation.accepts(Equal))
+    } else { None };
+    if let Some(value) = uniform {
+        return if selected[value as usize] { accept(Cow::Borrowed(row), value as usize, work) } else { Some(false) };
+    }
+    let terms = form.terms.into_iter().collect::<Vec<_>>();
+    let offset = -form.constant;
+    let absolute = |value: &BigInt| {
+        if value.sign() == num_bigint::Sign::Minus { -value } else { value.clone() }
+    };
+    // Factor a common positive scale before selecting a relation. If the
+    // right hand side is between consecutive representable outputs, exact
+    // equality is impossible and strictness changes at the floor.
+    let factor = match terms.as_slice() {
+        [(_, coefficient)] => absolute(coefficient),
+        [(_, a), (_, b)] if absolute(a) == absolute(b) => absolute(a),
+        _ => return None,
+    };
+    let (offset, relation) = scaled_cut(offset, &factor, relation)?;
+    match terms.as_slice() {
+        [(axis, coefficient)] => {
+            let (relation, bound) = if coefficient.sign() == num_bigint::Sign::Minus {
+                (relation.reversed(), -offset)
+            } else { (relation, offset) };
+            IntegerInputs::visit_ordinary_bound(row, *axis, relation, &bound, None, selected, work, accept)
+        }
+        [(left, lc), (right, rc)] => {
+            let lf = lc.sign() == num_bigint::Sign::Minus;
+            let rf = rc.sign() != num_bigint::Sign::Minus;
+            for (lane, enabled) in selected.into_iter().enumerate() {
+                if !enabled { continue; }
+                let relation = if lane == 1 { relation } else { relation.complement() };
+                for alternatives in super::difference_bounds::signed_comparison_alternatives(
+                    *left, lf, *right, rf, &offset, relation,
+                ) {
+                    for retained in row.clone().normalize_orders(&alternatives, work)?.0 {
+                        if accept(Cow::Owned(retained), lane, work)? { return Some(true); }
+                    }
+                }
+            }
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+fn scaled_cut(bound: BigInt, factor: &BigInt, relation: IntegerRelation) -> Option<(BigInt, IntegerRelation)> {
+    use std::cmp::Ordering::{Less, Greater};
+    let residue = &bound % factor;
+    let mut quotient = bound / factor;
+    let zero = BigInt::default();
+    if residue == zero { return Some((quotient, relation)); }
+    if residue < zero { quotient -= 1u8; }
+    let operator = match (relation.accepts(Less), relation.accepts(Greater)) {
+        (true, false) => BinaryOperator::LessEqual,
+        (false, true) => BinaryOperator::Greater,
+        // Compared with a constant known between represented integers,
+        // all values satisfy inequality, and none satisfy equality.
+        (true, true) => return Some((quotient, relation.intersection(relation.complement()).complement())),
+        (false, false) => return Some((quotient, relation.intersection(relation.complement()))),
+    };
+    Some((quotient, IntegerRelation::from_operator(&operator)?))
+}
+
+pub(super) fn realize_rows(rows: Vec<IntegerRow>, work: &mut usize) -> Option<Vec<IntegerRow>> {
+    let mut result = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        let Some(forms) = row.additive_forms.take() else {
+            result.push(row);
+            continue;
+        };
+        let mut axes = forms.values().flat_map(|form| form.terms.keys().copied()).collect::<Vec<_>>();
+        axes.sort_unstable();
+        axes.dedup();
+        // A tightened minimum participates in an actual integer solution.
+        // Pin one coordinate at a time and close the remaining joint region.
+        let mut active = vec![row];
+        for axis in axes {
+            let mut next = Vec::new();
+            for mut row in active {
+                let value = row.get(axis)?.intervals().next()?.0.clone();
+                row.charge_affine_replacement(axis, 1, work)?;
+                row.replace_domain(axis, Rc::new(IntegerSet::singleton(&value)));
+                next.extend(row.normalize_orders(&[], work)?.0);
+            }
+            active = next;
+        }
+        for mut row in active {
+            for (&axis, form) in forms.iter() {
+                let (low, high) = form.extrema(&row, work)?;
+                if low != high { return None; }
+                row.charge_affine_replacement(axis, 1, work)?;
+                row.replace_domain(axis, Rc::new(IntegerSet::singleton(&low)));
+            }
+            result.push(row);
+        }
+    }
+    Some(result)
+}

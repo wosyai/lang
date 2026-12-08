@@ -1676,10 +1676,10 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
             continue;
         }
         #[cfg(feature = "internal-checker")]
-        if !Proof::ENABLED && closed_ordinary_radix_unit(body) {
+        if !Proof::ENABLED && closed_ordinary_arithmetic_unit(body) {
             let work=std::cell::Cell::new(0);
             let mut first=None;
-            let result=search_ordinary_radix_unit(body,&work,|failure,_| {
+            let result=search_ordinary_arithmetic_unit(body,&work,|failure,_| {
                 if COLLECT {
                     let effects=failures.as_deref_mut()?;
                     if ENTRY_EVIDENCE {effects.capture_entry_evidence(body,function,&module.source,&failure);}
@@ -16935,7 +16935,7 @@ fn plan_closed_authored_roots(
             callable_roots.push((module, item));
             continue;
         }
-        if allow_startup_scalars && (closed_ordinary_radix_unit(body)
+        if allow_startup_scalars && (closed_ordinary_arithmetic_unit(body)
             || finite_float_pairs::Plan::new(project,calls,body).is_some()
             || mixed_guard_plan(project, calls, (module, item), body, symbolic_initialized).is_some()
             // Only terminal read identities, dimensions and types enter this
@@ -17259,7 +17259,7 @@ fn pruned_startup_independent_frame(
     project: &ScalarProject, calls: &ProjectCallSiteResults, root: PreparedCallable, body: &FunctionCallSites,
 ) -> bool {
     closed_independent_integer_leaf(body) || closed_independent_boolean_root(body)
-        || closed_ordinary_radix_unit(body)
+        || closed_ordinary_arithmetic_unit(body)
         || closed_pruned_projected_unit_guard(project, calls, root, body, &mut 0)
         || closed_independent_boolean_unit(body) || closed_conditional_scalar_unit(body)
         || closed_scoped_contextual_boolean_frame(body) || closed_scoped_contextual_integer_counter(body)
@@ -17924,33 +17924,66 @@ fn closed_fixed_float_read(
 }
 
 #[cfg(feature = "internal-checker")]
-fn closed_ordinary_radix_unit(body:&FunctionCallSites)->bool {
-    use super::reference::CheckerOrdinaryScalarLocalKind;
-    body.checker_returns_unit() && body.checker_closed_calling_frame()
-        && body.contextual_formal().is_none() && body.call_occurrences.is_empty()
-        && body.callable_escapes.is_empty() && body.structure.module_storage_uses.is_empty()
-        && !body.structure.checker_directives.is_empty()
-        && body.structure.blocks.iter().all(|block|!block.unsafe_context)
-        && body.boundary.parameters.iter().all(|formal|is_integer_type(&formal.ty))
-        && body.structure.checker_ordinary_scalar_locals.values().any(|local|
-            matches!(&local.kind,CheckerOrdinaryScalarLocalKind::Arithmetic {
-                operator:BinaryOperator::Divide|BinaryOperator::Remainder,..
-            }))
+fn closed_ordinary_arithmetic_unit(body: &FunctionCallSites) -> bool {
+    ordinary_unit_arithmetic_effect(body).is_some()
 }
 
 #[cfg(feature = "internal-checker")]
-fn search_ordinary_radix_unit(
-    body:&FunctionCallSites,work:&std::cell::Cell<usize>,
-    select:impl FnMut(IntegerCheckFailure<'_>,Vec<super::checker_flow::CallableHistoryStep>)->Option<bool>,
-)->Option<super::checker_flow::CallableHistoryCompletion> {
-    if !closed_ordinary_radix_unit(body) {return None;}
-    let mut spent=work.get();
-    super::checker_flow::charge_call_work(&mut spent,body.occurrences.len())?;
+fn ordinary_unit_arithmetic_effect(
+    body: &FunctionCallSites,
+) -> Option<super::checker_flow::HistoryFrameEffects<'static>> {
+    use super::reference::{CheckerOrdinaryScalarLocalKind as Local, CheckerOrdinaryIntegerOperand as Operand};
+    use super::checker_flow::HistoryFrameEffects as Effect;
+    if !body.checker_returns_unit() || !body.checker_closed_calling_frame()
+        || body.contextual_formal().is_some() || !body.call_occurrences.is_empty()
+        || !body.callable_escapes.is_empty() || !body.structure.module_storage_uses.is_empty()
+        || body.structure.checker_directives.is_empty()
+        || body.structure.blocks.iter().any(|block| block.unsafe_context)
+        || !body.boundary.parameters.iter().all(|formal| is_integer_type(&formal.ty))
+    {
+        return None;
+    }
+    let mut radix = false;
+    let mut additive = false;
+    let mut only_additive = true;
+    for local in body.structure.checker_ordinary_scalar_locals.values() {
+        match &local.kind {
+            Local::Arithmetic { operator: BinaryOperator::Divide | BinaryOperator::Remainder, .. } => {
+                radix = true;
+                only_additive = false;
+            }
+            Local::Arithmetic { operator: BinaryOperator::Add | BinaryOperator::Subtract, operands } => {
+                additive |= matches!(operands.as_slice(), [Operand::Lexical(_), Operand::Lexical(_)]);
+            }
+            Local::Arithmetic { operator: BinaryOperator::Multiply, operands } => {
+                let literal_scale = matches!(operands.as_slice(),
+                    [Operand::Lexical(_), Operand::Literal(_)] | [Operand::Literal(_), Operand::Lexical(_)]);
+                additive |= literal_scale;
+                only_additive &= literal_scale;
+            }
+            Local::Arithmetic { .. } => only_additive = false,
+            Local::Copy => {},
+            _ => only_additive = false,
+        }
+    }
+    if radix { return Some(Effect::ClosedRadixUnit); }
+    // The expressions must stay in their original straight-line immutable
+    // frame. Other analyses remain responsible for mutable or callable paths.
+    (only_additive && additive && body.conditionals.is_empty()).then_some(Effect::ClosedAdditiveUnit)
+}
+
+#[cfg(feature = "internal-checker")]
+fn search_ordinary_arithmetic_unit(
+    body: &FunctionCallSites, work: &std::cell::Cell<usize>,
+    select: impl FnMut(IntegerCheckFailure<'_>, Vec<super::checker_flow::CallableHistoryStep>) -> Option<bool>,
+) -> Option<super::checker_flow::CallableHistoryCompletion> {
+    let model = ordinary_unit_arithmetic_effect(body)?;
+    let mut spent = work.get();
+    super::checker_flow::charge_call_work(&mut spent, body.occurrences.len())?;
     work.set(spent);
     super::checker_flow::search_callable_history_frame(
-        body,IntegerRequirementEntry::Arbitrary,work,None,false,
-        super::checker_flow::HistoryFrameEffects::ClosedRadixUnit,None,select,
-    ).map(|(completion,_)|completion)
+        body, IntegerRequirementEntry::Arbitrary, work, None, false, model, None, select,
+    ).map(|(completion, _)| completion)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -19655,8 +19688,8 @@ fn collect_unreached_authored_paths(
             planned
         } {
             graph.visit_with_qualified_scalars((ordinal, item), false, true)
-        } else if closed_ordinary_radix_unit(body) {
-            search_ordinary_radix_unit(body,&work,|failure,steps|record((ordinal,item),failure,&[],steps))
+        } else if closed_ordinary_arithmetic_unit(body) {
+            search_ordinary_arithmetic_unit(body,&work,|failure,steps|record((ordinal,item),failure,&[],steps))
         } else if let Some(plan) = mixed_guard_plan(project, calls, (ordinal, item), body,
             !independent_entry && actual_visit == Some(&InitializationVisit::Completed))
         {
