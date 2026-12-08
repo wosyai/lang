@@ -275,6 +275,15 @@ The qualification fixtures cover:
 - Both production binaries type-check with the installed retained-owner and
   trusted signature-verifier features, without the fixture feature.
 
+Independent Parse replacements also nominate their old unreferenced files.
+The idle owner skips selections held by a Build or another read, preserves
+the current Parse index, and detaches only the retired file's verified
+namespace relation. Shared namespace facts remain reusable. The fixture
+retires a Parse-only revision, reopens the store, then safely reselects an
+older authored revision still held by Build. A missing historical file
+behind the independent index is an ordinary canonical cache miss; a
+present record with contradictory bytes is rejected.
+
 The project-owned Check/Build activation now also calls the existing local
 SQLite source collector when a retired generation remains. An unchanged
 request avoids the full mark pass. The transaction retains every selected,

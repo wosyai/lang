@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "1cdb997c5ebfa74049b260376d039bcf9c38bc61",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "56bf2efb51efa8497c57f0e7a5e08a54614b50bfeacfbd84576d6c7bfe2e1f41",
+  "patch_sha256": "55b582f0931d058c3e184a07649f0cfd80251b06f90779c2f4c76c75b1fc75ce",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -416,7 +416,7 @@
       "path": "crates/wosy-cli/src/main_flow_owner.rs",
       "base": "dev6",
       "base_sha256": "046b15e25b9d62d9527bb66c306c084c57af26b8ff878b246de515d540dc04ab",
-      "sha256": "51fc973864e25e9dbc7ec73122c2ef182309700b17d94c75cb53a37eec538540"
+      "sha256": "3419daee2569abd6869c32ad2d9bfab343f943051e00e45fc3b4cf95eb746173"
     },
     {
       "path": "crates/wosy-cli/src/main_flow_provider.rs",
@@ -752,7 +752,7 @@
       "path": "crates/wosy-cli/tests/main_flow_input.rs",
       "base": "dev6",
       "base_sha256": "639dd9b906b0c909c12f1cde7cab863688dbfc99847657132f39a281655a66d0",
-      "sha256": "a56f8f789bfa771a7936ff4d89bfb1dc0a6d468e4233554f0398af5e29a309f2"
+      "sha256": "0b03a78c37832592c7c33248d96685be68421096dad9eaa63bbfa7086f4668d7"
     },
     {
       "path": "crates/wosy-cli/tests/ordinary_typed_frontdoor.rs",
@@ -1586,7 +1586,7 @@
       "path": "crates/wosy-daemon/src/authored_file_cache.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "aabb27c72cfbe79adb67df9d7a08b2854d3d3aa6651b1e15bdca85b4044d78dc"
+      "sha256": "fbaadbe44afeb1ba0fe1cfca38ccac9605a2df4c9a94c5d58451e0cc96bbc088"
     },
     {
       "path": "crates/wosy-daemon/src/base_declarations.rs",
@@ -1670,7 +1670,7 @@
       "path": "crates/wosy-daemon/src/lib.rs",
       "base": "dev6",
       "base_sha256": "ee3d44de5a13b6567f7df42563d2391e92e60736f0e569e674b0784df328a6dc",
-      "sha256": "39f6ee43d133a19314f5bbe671aadf379b7a89707a4790b4b4ffe1af9f2c56a0"
+      "sha256": "5319a374218427d110e4163e5a12306ae903d5352dde69f4ebfa85887ba381c1"
     },
     {
       "path": "crates/wosy-daemon/src/llvm_capacity_trim.rs",
@@ -1736,7 +1736,13 @@
       "path": "crates/wosy-daemon/src/retention_plan.rs",
       "base": "dev6",
       "base_sha256": "01a49ac44806dde14001d44cbb5707ff8a87905a9bce174d4609eeddbdc56604",
-      "sha256": "77403a869be090f60f6732d2b36bfae6565798731d9b271fcae05f2cdf162c54"
+      "sha256": "c4f591b3a7c877bd4d544424a09fbab78ca5cf640417435358a6774dc8d88f8d"
+    },
+    {
+      "path": "crates/wosy-daemon/src/retired_authored_files.rs",
+      "base": "new",
+      "base_sha256": null,
+      "sha256": "6942b53ec7eed4669daaf22996976b7003a343fc2aa2cd9bf6e76a7b3b1c0630"
     },
     {
       "path": "crates/wosy-daemon/src/rooted_comptime.rs",
