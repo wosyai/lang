@@ -2492,6 +2492,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 )? {
                     ActualCallResult::ResultPair(pair)=>Vec::from(pair),
                     ActualCallResult::ResultVector(values)=>values,
+                    ActualCallResult::EmptyScalar=>return Ok(StartupLane::Empty),
                     _=>return Err(ProjectCheck::Unsupported),
                 };
                 if values.len()!=receivers.len() { return Err(ProjectCheck::Unsupported); }
@@ -4669,7 +4670,7 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
         topology.structure.checker_direct_targets.get(&occurrence).is_some_and(|&(module,item)|
             completed_namespace_owner(caller,&declaration.source,module,ordered.visits)
                 && actual.calls.function_body(module,item,None)
-                    .is_some_and(|body| plain_integer_result_group(body).is_some())));
+                    .is_some_and(closed_lexical_group_provider)));
     #[cfg(not(feature = "internal-checker"))]
     let qualified_vector = || false;
     let collection = collection.filter(|(source, _)|
@@ -8832,7 +8833,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         let ordinary_result_vector = ACTUAL_STARTUP && pair_receivers.is_some()
             && !self.observer.named_exact_watch(target).is_some_and(|watch| watch.result_pair)
             && self.permits_authored_startup_scalars()
-            && plain_integer_result_group(body).is_some()
+            && closed_lexical_group_provider(body)
             && collection.is_some_and(|(caller,ordered)| caller==&owner.source
                 || completed_namespace_owner(caller,&owner.source,target.0,ordered.visits));
         #[cfg(feature = "internal-checker")]
@@ -9179,6 +9180,54 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         };
         #[cfg(feature = "internal-checker")]
         if ordinary_result_vector {
+            if closed_direct_grouped_requirements(body) {
+                let ordered=collection.ok_or(ProjectCheck::Unsupported)?;
+                let trace=ordered.failures.borrow().startup_search.clone();
+                let point=if let Some(trace)=&trace {
+                    let caller=ordered.startup_site_source.ok_or(ProjectCheck::Unsupported)?;
+                    let authored=ordered.startup_site.filter(|site|site.occurrence==call
+                        && std::ptr::eq(&site.topology.structure,structure)).ok_or(ProjectCheck::Unsupported)?;
+                    let span=authored.topology.occurrences.get(call.0).ok_or(ProjectCheck::Unsupported)?.span;
+                    let point=wosy_syntax::SourceSpan::new(caller.clone(),span);
+                    let mut trace=trace.borrow_mut();
+                    trace.charge_proof_frame(body).ok_or(ProjectCheck::Unsupported)?;
+                    trace.append(failure_search::PathStep::Call(point.clone())).ok_or(ProjectCheck::Unsupported)?;
+                    Some(point)
+                } else {None};
+                let mut sink=|failure:IntegerCheckFailure<'_>| {
+                    let mut effects=ordered.failures.borrow_mut();
+                    if let Some(trace)=&effects.startup_search {
+                        let mut trace=trace.borrow_mut();
+                        let selection=body.occurrences.get(failure.directive.0).and_then(|site|
+                            trace.admit(wosy_syntax::SourceSpan::new(owner.source.clone(),site.span)));
+                        match selection {
+                            Some(failure_search::Admission::Duplicate)=>return,
+                            Some(failure_search::Admission::Selected | failure_search::Admission::SelectedAndStop)=>{},
+                            None=>{trace.invalidate();return;},
+                        }
+                    }
+                    effects.push_callable(body,&owner.source,failure);
+                };
+                let observed=super::checker_flow::capture_exact_grouped_requirements(body,exact,
+                    trace.as_ref().map(|trace|(&owner.source,Rc::clone(trace))),&mut sink);
+                if let Some(trace)=&trace {
+                    let trace=trace.borrow();
+                    if trace.invalid() {return Err(ProjectCheck::Unsupported);}
+                    if trace.remaining()==0 && trace.cannot_continue() {
+                        return Err(ProjectCheck::StartupAuthoredLimitReached);
+                    }
+                }
+                let (active, values)=observed.ok_or(ProjectCheck::Unsupported)?;
+                self.had_obligations |= active;
+                self.note_reached(target);
+                let Some(values)=values else {return Ok(ActualCallResult::EmptyScalar);};
+                if let Some((trace,point))=trace.as_ref().zip(point) {
+                    trace.borrow_mut().append(failure_search::PathStep::Return(point))
+                        .ok_or(ProjectCheck::Unsupported)?;
+                }
+                let selected=pair_receivers.ok_or(ProjectCheck::Unsupported)?.len();
+                return Ok(ActualCallResult::ResultVector(values.into_iter().take(selected).collect()));
+            }
             let (values, branches) = exact_plain_result_vector(body,exact).ok_or(ProjectCheck::Unsupported)?;
             if let Some(ordered)=collection {
                 let effects=ordered.failures.borrow();

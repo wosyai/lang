@@ -62,3 +62,42 @@ core.require(alpha < 0, {reject(192,"VECTOR",witness)});
             )
             count+=1
 print(f"{count} exact startup result-vector prefix checks passed")
+
+# A startup call may report and continue (Require), or leave no initialized
+# values (Narrow). A discarded trailing result cannot bypass that decision.
+count=0
+with tempfile.TemporaryDirectory(prefix="dev3-module-vector-obligations-") as directory:
+    root=Path(directory)
+    (root/"src").mkdir()
+    source=root/"src/main.w"
+    provider=root/"src/aux.w"
+    for target,qualified,directive,point in product(("native","wasm-wasip1"),
+                                                    (False,True),("require","narrow"),(-1,2)):
+        (root/"wosy.toml").write_text(manifest.format(output=target),encoding="utf-8")
+        callee=f"""(i8,i8,i8)(i8) levels = fn(value) {{
+    core.{directive}(value > 0, {reject(190,"PROVIDER")});
+    value, 5, value
+}};"""
+        if qualified:
+            provider.write_text(f"%%start\n{callee}\n%%end",encoding="utf-8")
+            declaration='n = namespace app "aux.w";'
+            call="n.levels"
+        else:
+            provider.unlink(missing_ok=True)
+            declaration=callee
+            call="levels"
+        source.write_text(f"""%%start
+{declaration}
+i8 sample={point};
+i8 alpha,i8 beta = {call}(sample);
+core.require(beta == 5, {reject(194,"LOST")});
+core.require(alpha > 0, {reject(195,"CONTINUED")});
+%%end""",encoding="utf-8")
+        for scope,quota in product(((),("--main-flow-only",),("--declared-package",),("--dependencies",)),
+                                   ((),("--max-errors","2"),("--all-errors",))):
+            proc=subprocess.run([cli,"check",*scope,*quota],cwd=root,capture_output=True,timeout=20)
+            expected=((0,b"") if point>0 else
+                (190,b"PROVIDER" if directive=="narrow" or not quota else b"PROVIDERCONTINUED"))
+            assert (proc.returncode,proc.stderr,proc.stdout)==(*expected,b""), (target,qualified,directive,point,scope,quota,proc)
+            count+=1
+print(f"{count} exact startup vector obligation checks passed")

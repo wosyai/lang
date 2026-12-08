@@ -7730,6 +7730,52 @@ impl<'a> ScopedAuthoredReturn<'a> for CaptureGroupedReturn<'_> {
     }
 }
 
+/// A physical module initializer uses one concrete activation. It still
+/// enters the ordinary requirement cursor, rather than substituting a pure
+/// declaration recipe that could lose an effect or a narrowed continuation.
+#[cfg(feature = "internal-checker")]
+pub(super) fn capture_exact_grouped_requirements<'a>(
+    body:&'a FunctionCallSites, arguments:&[&BigInt],
+    startup:Option<(&'a wosy_syntax::SourceIdentity,super::checker_project::failure_search::SharedStartupTrace)>,
+    sink:&mut dyn FnMut(IntegerCheckFailure<'a>),
+) -> Option<(bool,Option<Vec<BigInt>>)> {
+    let bindings=body.boundary.checker_parameter_bindings.as_deref()?;
+    let formals=&body.boundary.parameters;
+    if bindings.len()!=formals.len() || formals.len()!=arguments.len() { return None; }
+    let mut roots=IntegerRoots {
+        startup_trace:startup, ordinary_comparison_work:Some(0), ordinary_local_work:Some(0),..IntegerRoots::default()
+    };
+    let domains=bindings.iter().zip(formals).zip(arguments).map(|((binding,formal),value)| {
+        if !super::typecheck::integer_literal_fits_type(value,&formal.ty) { return None; }
+        roots.add(binding,&formal.ty);
+        Some(Rc::new(IntegerSet::singleton(value)))
+    }).collect::<Option<Vec<_>>>()?;
+    roots.parameters=roots.axes.len();
+    let mut cursor=IntegerBlockCursor::new(body.structure.root,roots.parameters,
+        IntegerInputs(vec![IntegerRow::new(domains)]));
+    let retained=std::cell::RefCell::new(Vec::new());
+    let mut failures=IntegerFailureCollection { continuation:IntegerRequirementContinuation::Empty,
+        projected:None,allow_projected_calls:false,allow_contextual_local_transfers:false,sink };
+    let progress=drive_integer_block::<false,true,_,false>(body,&mut roots,&mut cursor,None,None,
+        &mut None,&mut Some(&mut failures),&mut &mut [][..],CaptureGroupedReturn(&retained),false,None,None,None)?;
+    let values=match progress {
+        IntegerControl::Continue(path) if path.is_unreachable()=>None,
+        IntegerControl::Returned=>{
+            let mut lanes=retained.into_inner();
+            if lanes.len()!=1 { return None; }
+            let GroupedReturnLane { entry,values,.. }=lanes.pop()?;
+            Some(values.into_iter().map(|value| match value {
+                GroupResultOrigin::Literal(value)=>Some(value),
+                GroupResultOrigin::Parameter(index)=>Some(entry.get(index)?.singleton_value()?.clone()),
+                GroupResultOrigin::AffineParameter(index,transform)=>
+                    Some(transform.apply_point(entry.get(index)?.singleton_value()?)),
+            }).collect::<Option<Vec<_>>>()?)
+        },
+        _=>return None,
+    };
+    Some((roots.reached_obligation,values))
+}
+
 #[cfg(feature = "internal-checker")]
 pub(super) enum ResultPairTerm {
     Slot(usize),
