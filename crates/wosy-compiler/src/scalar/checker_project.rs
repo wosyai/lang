@@ -12930,6 +12930,33 @@ impl SelectedSymbolicProof<'_, '_> {
                     Some(failure)
                 }).collect::<Option<Vec<_>>>();
                 if let Some(exact) = exact {
+                    // The exact arithmetic verifier already proved the original
+                    // unary source relation. Keep its guarded receipt instead
+                    // of returning early and making it unavailable to callers.
+                    // Empty, failed, or combined clauses never issue a fact.
+                    if applicable && rest.is_empty() && matches!(exact.as_slice(), [None])
+                        && forwarded_output.is_none() && std::ptr::eq(exact_body, calls)
+                        && calls.boundary.results.first().is_some_and(|out| supports_unary_entry_proof(calls, &out.ty))
+                        && first.relation == IntegerRelation::from_operator(&BinaryOperator::Equal)
+                    {
+                        let result = match &first.bound {
+                            MainFlowProofBound::Entry(0) => Some(VerifiedSymbolicResult::EntryAlias(0)),
+                            MainFlowProofBound::EntryAffine { slot: 0, transform, .. } =>
+                                Some(VerifiedSymbolicResult::EntryAffine { slot: 0, transform: Rc::clone(transform) }),
+                            _ => None,
+                        };
+                        if let Some((result, issuer)) = result.zip(group.issuer.as_ref()
+                            .filter(|issuer| std::ptr::eq(issuer.body, calls)))
+                        {
+                            self.equalities.insert(VerifiedSymbolicSummary {
+                                target, canonical_target: issuer.canonical_target, layout: issuer.layout,
+                                body: issuer.body, result,
+                                guards: VerifiedSymbolicGuards::Partitioned {
+                                    guards: first.guard.comparisons.clone(), _dependency_definitions: HashSet::new(),
+                                },
+                            });
+                        }
+                    }
                     for (proof, failure) in proofs.zip(exact) {
                         if let Some(failure) = failure {
                             self.record(proof, function, source, effects.records.len(), failure, None)?;

@@ -39,23 +39,36 @@ observed=receipt(227,"SUMMARY","first")
 second=receipt(228,"SECOND","second")
 with tempfile.TemporaryDirectory(prefix="dev3-verified-scalar-quota") as stage:
     n=0
-    for target,shape,refute,multiple in product(("native","wasm-wasip1"),("alias","reflect"),(False,True),(False,True)):
+    for target,shape,refute,multiple in product(("native","wasm-wasip1"),("alias","reflect","unary-alias","unary-shift","unary-reflect"),(False,True),(False,True)):
         root=Path(stage)/str(n)
         (root/"src").mkdir(parents=True)
         (root/"wosy.toml").write_text(manifest.format(output=target))
-        transform={"alias":"arg","reflect":"-1-arg"}[shape]
-        result={"alias":12,"reflect":-13}[shape]
-        second_result={"alias":14,"reflect":-15}[shape]
+        unary=shape.startswith("unary-")
+        mode=shape.removeprefix("unary-")
+        transform={"alias":"arg","reflect":"-1-arg","shift":"arg+1"}[mode]
+        result={"alias":12,"reflect":-13,"shift":13}[mode]
+        second_result={"alias":14,"reflect":-15,"shift":15}[mode]
         goal=transform.replace("arg","core.old(before)")
-        calc=f"i16(i16,i16) inner=fn(tag,arg) {{if(tag<0){{}};{transform}}};"
-        spec=f"""i16(i16,i16) producer=fn(tag,arg) {{i16 image=inner(tag,arg);image}};
+        if unary:
+            calc=f"i16(i16) producer=fn(arg) {{i16 image={transform};image}};"
+            spec=f"""proof canonical for producer(before)->(out)
+where(before>=10 && before<=15) ensures(out=={goal}) {{}} """
+            formals="value"
+            signature="i16"
+            narrowing=f"core.narrow(value>=10,{cut});core.narrow(value<=15,{cut});"
+        else:
+            calc=f"i16(i16,i16) inner=fn(tag,arg) {{if(tag<0){{}};{transform}}};"
+            spec=f"""i16(i16,i16) producer=fn(tag,arg) {{i16 image=inner(tag,arg);image}};
 proof canonical for producer(selector,before)->(out)
 where(selector>=0 && before>=10) ensures(out=={goal}) {{}} """
+            formals="tag,value"
+            signature="i16,i16"
+            narrowing=f"core.narrow(tag>=0,{cut});core.narrow(value>=10,{cut});"
         relation="!=" if refute else "=="
         more=f"if(value==14){{core.require(returned!={second_result},{second});}};" if multiple else ""
-        checks=f"""unit(i16,i16) consumer=fn(tag,value) {{
-core.narrow(tag>=0,{cut});core.narrow(value>=10,{cut});
-i16 returned=producer(tag,value);
+        checks=f"""unit({signature}) consumer=fn({formals}) {{
+{narrowing}
+i16 returned=producer({formals});
 if(value==12){{core.require(returned{relation}{result},{observed});}};
 {more}
 }};"""
