@@ -9660,7 +9660,8 @@ fn closed_aggregates<'a>(
             });
         }
         if facts.is_some_and(AggregateFlowResult::has_observations)
-            || cfg.guarded_scalar_allocations().iter().flat_map(|site| site.runtime_moves()).any(|move_| move_.relay.is_some())
+            || cfg.guarded_scalar_allocations().iter().flat_map(|site| site.runtime_moves()).any(|move_| move_.relay.is_some()
+                || move_.nominal_tree.as_ref().is_some_and(|tree| !tree.calls.is_empty()))
             || !sites.callable_escapes.is_empty() {
             let supports_input_result = matches!(&body.signature, ScalarType::Callable { outputs, .. }
                 if match outputs.outputs.as_slice() {

@@ -1183,15 +1183,15 @@ u8(Cell) finish = fn(item) {
                                 imported_owner_main, modules={"model.w": imported_owner_model})
                    for target in ("host", "wasi"))
     for target in ("host", "wasi"):
-        for name, tail in (
-            ("borrow a guarded nested linear record", "*Holder view = &h; (*view).cell.value + (*view).other"),
-            ("move a guarded nested linear record", "Holder moved = h; moved.cell.value + moved.other"),
+        for name, tail, expected in (
+            ("borrow a guarded nested linear record", "*Holder read = &h; (*read).other", 6),
+            ("move a guarded nested linear record", "Holder moved = h; moved.cell.value + moved.other", 9),
         ):
             source = """
 Holder h =? { .cell = { .value = 3; }; .other = 6; };
 if (&h == null) { 0 } else { TAIL }
 """.replace("TAIL", tail)
-            results.append(check(cli, target, name, source, (9, 9)))
+            results.append(check(cli, target, name, source, (expected, expected)))
     composed_nominal = """
 Cell(Cell) keep_owner = fn(item) { item };
 Cell(u8, Cell) adjust_owner = fn(amount, item) {
@@ -1203,6 +1203,8 @@ Cell(u8, Cell) adjust_owner = fn(amount, item) {
         for name, expression, expected in (
             ("nested nominal calls thread the same guarded owner", "adjust_owner(2, adjust_owner(1, h))", (10, 10)),
             ("mutually exclusive nominal calls thread the same guarded owner", "if (flag) { adjust_owner(1, h) } else { adjust_owner(2, h) }", (8, 9)),
+            ("guarded branch computes a local scalar before its selected transfer",
+                "if (flag) { u8 amount = 3; adjust_owner(amount, h) } else { u8 amount = 4; adjust_owner(amount, h) }", (10, 11)),
             ("nested and selected nominal calls compose", "keep_owner(if (flag) { adjust_owner(1, h) } else { adjust_owner(2, h) })", (8, 9)),
             ("a conditional arm can transfer its named owner directly", "if (flag) { h } else { adjust_owner(2, h) }", (7, 9)),
         ):

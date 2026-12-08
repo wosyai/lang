@@ -7345,7 +7345,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     else { return None; };
                     for (block, index) in [(then_branch, *then_block), (else_branch, *else_block)] {
                         if block.unsafe_context { return None; }
-                        let [ScalarBlockItem::Expression(terminal)] = block.items.as_slice() else { return None; };
+                        let Some(ScalarBlockItem::Expression(terminal)) = block.items.last() else { return None; };
                         let mut outputs = sites.structure.blocks[index.0].final_outputs();
                         let output = outputs.next()?;
                         if output.output != 0 || outputs.next().is_some() { return None; }

@@ -1449,10 +1449,17 @@ fn emit_guarded_nominal_tree<'ctx>(
             // ordinary conditional emitter maintains its branch-local facts.
             let result = super::expression::emit_if_value(context, state, condition, then_branch, else_branch,
                 value, |state, arm| {
-                    let [crate::ScalarBlockItem::Expression(result)] = arm.items.as_slice()
-                    else { return Err("guarded composition changed its checked conditional arm".into()); };
-                    emit_guarded_nominal_tree(context, state, result, path, backing, ty, declaration)?;
-                    Ok(EmitValue::Unit)
+                    let mut final_value = |state: &mut EmitState<'ctx, '_>, expression: &ScalarExpression| {
+                        emit_guarded_nominal_tree(context, state, expression, path, backing, ty, declaration)?;
+                        Ok(EmitValue::Unit)
+                    };
+                    match path {
+                        super::expression::ExpressionPath::Single =>
+                            super::emit_block_at_with_final(context, state, arm, BlockEmission::Ordinary, Some(&mut final_value)),
+                        super::expression::ExpressionPath::Project { module, modules } =>
+                            super::emit_project_block_at_with_final(context, state, arm, module, modules, BlockEmission::Ordinary,
+                                Some(&mut final_value)),
+                    }
                 })?;
             if !matches!(result, EmitValue::Unit) { return Err("guarded composition returned a different value".into()); }
             Ok(backing)

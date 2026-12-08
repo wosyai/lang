@@ -4947,6 +4947,20 @@ fn emit_block_at<'ctx, 'module>(
     block: &ScalarBlock,
     emission: BlockEmission<'_>,
 ) -> Result<EmitValue<'ctx>, String> {
+    emit_block_at_with_final(context, state, block, emission, None)
+}
+
+type FinalBlockExpression<'a, 'ctx, 'module> = dyn FnMut(
+    &mut EmitState<'ctx, 'module>, &ScalarExpression,
+) -> Result<EmitValue<'ctx>, String> + 'a;
+
+fn emit_block_at_with_final<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    block: &ScalarBlock,
+    emission: BlockEmission<'_>,
+    final_value: Option<&mut FinalBlockExpression<'_, 'ctx, 'module>>,
+) -> Result<EmitValue<'ctx>, String> {
     let storage_scope = state.storage.enter_scope();
     let values = state.values.clone();
     let runtime_array_owners = state.runtime_array_owners.clone();
@@ -4959,7 +4973,11 @@ fn emit_block_at<'ctx, 'module>(
     for item in &block.items[..final_start] {
         emit_block_item(context, state, item)?;
     }
-    let result = if final_start < block.items.len() || matches!(emission, BlockEmission::TailArm(_)) {
+    let result = if let Some(emit_final) = final_value {
+        let [ScalarBlockItem::Expression(expression)] = &block.items[final_start..]
+        else { return Err("guarded nominal arm must have one checked result".into()); };
+        emit_final(state, expression)?
+    } else if final_start < block.items.len() || matches!(emission, BlockEmission::TailArm(_)) {
         let ancestors = matches!(emission, BlockEmission::Ordinary | BlockEmission::ContextualNumeric(_))
             .then_some(&runtime_array_owners);
         emit_final_outputs(context, state, block, emission, ancestors)?
@@ -5030,6 +5048,18 @@ fn emit_project_block_at<'ctx, 'module>(
     modules: &[&ScalarModule],
     emission: BlockEmission<'_>,
 ) -> Result<EmitValue<'ctx>, String> {
+    emit_project_block_at_with_final(context, state, block, module, modules, emission, None)
+}
+
+fn emit_project_block_at_with_final<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    block: &ScalarBlock,
+    module: &ScalarModule,
+    modules: &[&ScalarModule],
+    emission: BlockEmission<'_>,
+    final_value: Option<&mut FinalBlockExpression<'_, 'ctx, 'module>>,
+) -> Result<EmitValue<'ctx>, String> {
     let storage_scope = state.storage.enter_scope();
     let values = state.values.clone();
     let runtime_array_owners = state.runtime_array_owners.clone();
@@ -5062,7 +5092,11 @@ fn emit_project_block_at<'ctx, 'module>(
             }
         }
     }
-    let result = if final_start < block.items.len() || matches!(emission, BlockEmission::TailArm(_)) {
+    let result = if let Some(emit_final) = final_value {
+        let [ScalarBlockItem::Expression(expression)] = &block.items[final_start..]
+        else { return Err("guarded nominal arm must have one checked result".into()); };
+        emit_final(state, expression)?
+    } else if final_start < block.items.len() || matches!(emission, BlockEmission::TailArm(_)) {
         let ancestors = matches!(emission, BlockEmission::Ordinary | BlockEmission::ContextualNumeric(_))
             .then_some(&runtime_array_owners);
         emit_project_final_outputs(context, state, block, module, modules, emission, ancestors)?
