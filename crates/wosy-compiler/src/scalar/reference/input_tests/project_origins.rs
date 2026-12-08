@@ -99,7 +99,7 @@ fn actual_project_origin_stage_copies_one_aggregate_inventory_and_preserves_conv
             .collect::<Vec<_>>();
         let scope = layout::observations::Scope::new();
         let stages = stage_observations::Scope::new();
-        let errors = resolve_reference_output_contracts(&mut views);
+        let errors = resolve_reference_output_contracts(&mut views, &[]);
         assert_eq!(scope.counts(), layout::observations::Counts::default());
         assert_eq!(stages.counts().output_contracts, 1);
         drop(stages);

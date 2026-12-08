@@ -930,3 +930,18 @@ exit = 0
 source = "../free-all-region-owner-rebind-finalizes.w"
 command = ["wosy", "run", "app"]
 exit = 0
+
+[[steps]]
+source = "../runtime-array-assignment-retires-overwritten-owner.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../runtime-array-assignment-retires-overwritten-owner.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../runtime-array-assignment-retires-overwritten-owner.w"
+command = ["wosy", "run", "app"]
+exit = 0

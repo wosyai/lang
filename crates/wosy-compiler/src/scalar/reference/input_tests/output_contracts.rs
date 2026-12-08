@@ -142,6 +142,7 @@ fn independent_contract_replay_retains_first_cfg_and_ordered_errors_without_repl
             for (_, result) in &mut updates {
                 transfer_function_output_contracts(
                     result, &contracts, &contracts, &mut inputs, &mut replays, &mut cursor,
+                    &ModuleRetirementEffects::default(),
                 );
                 assert!(inputs.is_empty());
             }
@@ -233,6 +234,7 @@ fn replay_observes_only_consumed_first_output_contract_origins() {
             for (_, result) in &mut updates {
                 transfer_function_output_contracts(
                     result, from, to, &mut inputs, &mut replays, &mut cursor,
+                    &ModuleRetirementEffects::default(),
                 );
             }
             assert_eq!(cursor, replays.len());
@@ -271,6 +273,7 @@ fn replay_observes_only_consumed_first_output_contract_origins() {
             for (_, result) in &mut updates {
                 transfer_function_output_contracts(
                     result, from, to, &mut inputs, &mut replays, &mut cursor,
+                    &ModuleRetirementEffects::default(),
                 );
             }
             assert_eq!(cursor, replays.len());

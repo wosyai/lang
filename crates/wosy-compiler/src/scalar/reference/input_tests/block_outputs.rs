@@ -715,6 +715,7 @@ bool() unknown_effect = fn { true };
             let mut cursor = 0;
             transfer_function_output_contracts(
                 &mut result, &contracts, &contracts, &mut HashMap::new(), &mut replays, &mut cursor,
+                &ModuleRetirementEffects::default(),
             );
             assert_eq!(cursor, replays.len());
             assert!(replays.iter().all(|replay| replay.errors.is_empty()));

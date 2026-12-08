@@ -3274,7 +3274,7 @@ leaf = overload {
             assert!(typed.diagnostics.is_empty(), "{:?}", typed.diagnostics);
             let program = typed.program;
             let calls = resolve_program_call_sites_with_occurrences(&program, occurrences).unwrap();
-            let (updates, errors) = derive_and_converge_program_references(&program, &calls);
+            let (updates, errors, _) = derive_and_converge_program_references(&program, &calls);
             assert!(errors.is_empty(), "{errors:?}");
             let mut bodies = BTreeMap::new();
             let mut declarations = HashMap::new();
@@ -3352,7 +3352,7 @@ pick = overload {
             assert!(typed.diagnostics.is_empty(), "{:?}", typed.diagnostics);
             let program = typed.program;
             let calls = resolve_program_call_sites_with_occurrences(&program, occurrences).unwrap();
-            let (updates, errors) = derive_and_converge_program_references(&program, &calls);
+            let (updates, errors, _) = derive_and_converge_program_references(&program, &calls);
             assert!(errors.is_empty(), "{errors:?}");
             let mut bodies = BTreeMap::new();
             let mut declarations = HashMap::new();
