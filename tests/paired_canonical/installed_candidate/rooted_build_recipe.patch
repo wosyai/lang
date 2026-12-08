@@ -11520,10 +11520,10 @@ index fff169d..7c18478 100644
          // complete hash-checked closure, regardless of this budget receipt.
 diff --git a/crates/wosy-cli/src/typed_comptime_delivery.rs b/crates/wosy-cli/src/typed_comptime_delivery.rs
 new file mode 100644
-index 0000000..45f4b87
+index 0000000..7d82cfa
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_delivery.rs
-@@ -0,0 +1,794 @@
+@@ -0,0 +1,824 @@
 +//! A selected typed compiler conversation. Framed commitments are received
 +//! before acknowledging any raw bodies; a queued frame therefore cannot
 +//! accidentally absorb bytes from the next stream phase.
@@ -12021,6 +12021,36 @@ index 0000000..45f4b87
 +            records: 100_000, record_bytes: 8 << 20, graph_edges: 100_000,
 +            expanded_record_bytes: 8 << 20, cst_occurrences: 100_000, cst_depth: 512, authored_bytes: 1 << 20,
 +        };
++        #[cfg(feature = "internal-checker")]
++        {
++            // No Build has been requested for this project. The Check
++            // continuation must still see the typed values on its own.
++            let check = worker.open_build_diagnostics(published.clone(), std::time::Duration::from_secs(10)).await?
++                .ok_or("cold typed Check did not admit its authored source")?;
++            let proof = check.run_rooted_typed_check("dev".into(), wosy_compiler::ScalarCheckerScope::MainFlowOnly,
++                limits, 256 << 10, |offer| async move {
++                    assert_eq!(offer.sites.len(), 2);
++                    let sites = offer.sites.into_iter().map(|input| {
++                        let stdout = match input.site.as_str() {
++                            "first" => b"7\n".to_vec(), "helper:second" => b"9\n".to_vec(),
++                            _ => panic!("unselected evaluator requested by Check"),
++                        };
++                        RootedTypedEvaluatorTerminal { site: input.site, fragment: input.fragment, shape: input.shape, stdout }
++                    }).collect();
++                    Ok(RootedTypedEvaluatorTerminals { root: offer.root, profile: offer.profile,
++                        configuration: offer.configuration, authored_cst: offer.authored_cst, sites, proof: None })
++                }, |outcome| match outcome {
++                    Ok(receipt) if receipt.active && receipt.directives.is_empty() && receipt.diagnostics.is_empty()
++                        && receipt.contextual_diagnostic.is_none() && receipt.additional_contextual_diagnostics.is_empty()
++                        && receipt.pointer_effect_diagnostic.is_none() && receipt.aggregate_diagnostics.is_empty()
++                        && receipt.symbolic_diagnostic.is_none() && receipt.additional_symbolic_diagnostics.is_empty() =>
++                        "Passed".to_owned(),
++                    Ok(receipt) => format!("active={}, directives={}, diagnostics={}", receipt.active,
++                        receipt.directives.len(), receipt.diagnostics.len()),
++                    Err(error) => format!("{error:?}"),
++                }).await?;
++            assert_eq!(proof.as_deref(), Some("Passed"));
++        }
 +        for (sequence, change, warm) in [(7, false, false), (8, false, true), (9, true, false)] {
 +            let owner = worker.open_build_diagnostics(published.clone(), std::time::Duration::from_secs(10)).await?
 +                .ok_or("fixture could not open selected source")?;
@@ -14829,7 +14859,7 @@ index 66d7d16..1477e6b 100644
      fn qualified_entry_dependent_summary_preserves_the_admitted_input_axis() {
          let app = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "main".into());
 diff --git a/crates/wosy-compiler/src/scalar/checker_project.rs b/crates/wosy-compiler/src/scalar/checker_project.rs
-index 7f06fe7..0830971 100644
+index 7f06fe7..4b4e8f4 100644
 --- a/crates/wosy-compiler/src/scalar/checker_project.rs
 +++ b/crates/wosy-compiler/src/scalar/checker_project.rs
 @@ -1,7 +1,7 @@
@@ -14939,7 +14969,86 @@ index 7f06fe7..0830971 100644
                          std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                          std::collections::hash_map::Entry::Vacant(entry) => {
                              let mut json = String::new();
-@@ -14941,6 +14983,7 @@ fn run_mixed_scalar_contextual(
+@@ -10222,20 +10264,21 @@ impl ScalarProofDeclarations {
+
+ pub(crate) fn derive_scalar_proof_declarations_from_cst(canonical: &CanonicalCstRoot) -> ScalarProofDeclarations {
+     derive_scalar_proof_declarations_using_headers(canonical,
+-        #[cfg(feature = "internal-checker")] contextual_proof_headers(canonical, false).unwrap_or_default())
++        #[cfg(feature = "internal-checker")] contextual_proof_headers(canonical, false).unwrap_or_default(), &[])
+ }
+
+ fn derive_scalar_proof_declarations_using_headers(
+     canonical: &CanonicalCstRoot,
+     #[cfg(feature = "internal-checker")] contextual_proofs: Vec<ContextualProofHeader>,
++    embeddings: &[super::EmbeddedComptimeExpression<'_>],
+ ) -> ScalarProofDeclarations {
+     let mut definitions = Vec::new();
+     #[cfg(feature = "internal-checker")]
+     let contextual = !contextual_proofs.is_empty();
+     #[cfg(not(feature = "internal-checker"))]
+     let contextual = false;
+-    let declarations = super::derive_scalar_declarations(canonical, contextual, contextual, false, None, Some(&mut definitions),
+-        #[cfg(feature = "internal-checker")] true);
++    let declarations = super::derive_scalar_declarations_with_projections(canonical, contextual, contextual, false, None, Some(&mut definitions),
++        #[cfg(feature = "internal-checker")] true, embeddings);
+     ScalarProofDeclarations { declarations, definitions,
+         #[cfg(feature = "internal-checker")]
+         contextual_proofs,
+@@ -10248,6 +10291,13 @@ fn derive_scalar_proof_declarations_using_headers(
+
+ #[cfg(feature = "internal-checker")]
+ pub(crate) fn derive_configured_scalar_proof_declarations_from_cst(canonical: &CanonicalCstRoot) -> ScalarProofDeclarations {
++    derive_configured_scalar_proof_declarations_with_embeddings(canonical, &[])
++}
++
++#[cfg(feature = "internal-checker")]
++pub(super) fn derive_configured_scalar_proof_declarations_with_embeddings(
++    canonical: &CanonicalCstRoot, embeddings: &[super::EmbeddedComptimeExpression<'_>],
++) -> ScalarProofDeclarations {
+     let root = child(&canonical.root, SyntaxKind::Root).expect("canonical source root");
+     let mut contextual_proofs = Vec::new();
+     let mut ordinary_count = 0;
+@@ -10266,12 +10316,12 @@ pub(crate) fn derive_configured_scalar_proof_declarations_from_cst(canonical: &C
+         if duplicate.is_some() {
+             contextual_proofs.clear();
+         }
+-        return derive_scalar_proof_declarations_using_headers(canonical, contextual_proofs);
++        return derive_scalar_proof_declarations_using_headers(canonical, contextual_proofs, embeddings);
+     }
+     // Extract the exact two catalogs from the same canonical CST and type
+     // the declarations once. No unrecognized proof goes unselected.
+     let mut definitions = Vec::new();
+-    let mut declarations = super::derive_scalar_declarations(canonical, true, true, false, None, Some(&mut definitions), true);
++    let mut declarations = super::derive_scalar_declarations_with_projections(canonical, true, true, false, None, Some(&mut definitions), true, embeddings);
+     if let Some(span) = duplicate {
+         declarations.diagnostics.push(super::contextual::reported_error(
+             wosy_syntax::SourceSpan::new(declarations.source().clone(), span), "duplicate proof name in the configured source"));
+@@ -10283,15 +10333,22 @@ pub(crate) fn derive_configured_scalar_proof_declarations_from_cst(canonical: &C
+
+ #[cfg(feature = "internal-checker")]
+ pub(crate) fn derive_configured_root_scalar_proof_declarations_from_cst(canonical: &CanonicalCstRoot) -> ScalarProofDeclarations {
++    derive_configured_root_scalar_proof_declarations_with_embeddings(canonical, &[])
++}
++
++#[cfg(feature = "internal-checker")]
++pub(super) fn derive_configured_root_scalar_proof_declarations_with_embeddings(
++    canonical: &CanonicalCstRoot, embeddings: &[super::EmbeddedComptimeExpression<'_>],
++) -> ScalarProofDeclarations {
+     let contextual_proofs = contextual_proof_headers(canonical, true).unwrap_or_default();
+     if !contextual_proofs.is_empty() {
+-        return derive_scalar_proof_declarations_using_headers(canonical, contextual_proofs);
++        return derive_scalar_proof_declarations_using_headers(canonical, contextual_proofs, embeddings);
+     }
+     let mut definitions = Vec::new();
+     // Retain ordinary proof syntax diagnostics. Only the B0003 boundary
+     // becomes provisional, and only this loader can consume the result.
+     let mut boundary = None;
+-    let mut declarations = super::derive_scalar_declarations(canonical, false, false, false, Some(&mut boundary), Some(&mut definitions), true);
++    let mut declarations = super::derive_scalar_declarations_with_projections(canonical, false, false, false, Some(&mut boundary), Some(&mut definitions), true, embeddings);
+     let mut configured_contextual_root = false;
+     if let Some(boundary) = boundary {
+         let supported_candidate = !declarations.contextual_places.declarations.is_empty() && (|| {
+@@ -14941,6 +14998,7 @@ fn run_mixed_scalar_contextual(
      prepared: &PreparedProofModule, ordinary_source: &SourceIdentity,
      headers: Vec<(SourceIdentity, ContextualProofHeader)>, startup_count: usize,
      scope: ScalarCheckerScope, configured_root: bool,
@@ -14947,7 +15056,7 @@ index 7f06fe7..0830971 100644
  ) -> Result<MainFlowProofReceipt, ProjectCheck> {
      let catalog = prepared.proofs.get(ordinary_source).ok_or(ProjectCheck::MissingRoot)?;
      let mut selections = Vec::with_capacity(catalog.definitions.len());
-@@ -14980,7 +15023,8 @@ fn run_mixed_scalar_contextual(
+@@ -14980,7 +15038,8 @@ fn run_mixed_scalar_contextual(
          events: Vec::new(), work: 0,
      });
      let mut report = run_prepared_ordered_check_profiles::<_, true, false>(
@@ -14957,7 +15066,7 @@ index 7f06fe7..0830971 100644
      )?;
      complete_contextual_effects(&mut report, scope, false)?;
      // The configured-root extraction defers B0003 only for actual
-@@ -15091,13 +15135,34 @@ fn prepare_configured_ordered_check<const LOCAL_CATALOGS: bool>(
+@@ -15091,13 +15150,34 @@ fn prepare_configured_ordered_check<const LOCAL_CATALOGS: bool>(
  #[cfg(feature = "internal-checker")]
  fn run_configured_ordered_check<const LOCAL_CATALOGS: bool>(
      owner: PreparedConfiguredCheck, scope: ScalarCheckerScope,
@@ -14996,7 +15105,7 @@ index 7f06fe7..0830971 100644
              let mut report = run_contextual_check(&owner, effects, startup_count, scope, false)?;
              let mut rest = ordered_contextual_diagnostics(report.contextual_proofs)?.into_iter();
              let contextual_diagnostic = rest.next();
-@@ -15114,7 +15179,7 @@ fn run_configured_ordered_check<const LOCAL_CATALOGS: bool>(
+@@ -15114,7 +15194,7 @@ fn run_configured_ordered_check<const LOCAL_CATALOGS: bool>(
          }
          PreparedConfiguredCheck::Named { owner, startup_count } => (owner, startup_count),
      };
@@ -15005,7 +15114,7 @@ index 7f06fe7..0830971 100644
  }
 
  #[cfg(feature = "internal-checker")]
-@@ -15203,7 +15268,11 @@ fn run_named_configured_check_with_checkpoint<const LOCAL_CATALOGS: bool>(
+@@ -15203,7 +15283,11 @@ fn run_named_configured_check_with_checkpoint<const LOCAL_CATALOGS: bool>(
          }
      }
      let Some(first) = first else {
@@ -15018,7 +15127,7 @@ index 7f06fe7..0830971 100644
      };
      let mut array_work = 0;
      let mut arrays = Vec::new();
-@@ -15366,6 +15435,23 @@ impl PreparedScalarOrderedCheck {
+@@ -15366,6 +15450,23 @@ impl PreparedScalarOrderedCheck {
          (run, session.work())
      }
 
@@ -15042,7 +15151,7 @@ index 7f06fe7..0830971 100644
      fn run_main_flow_with_exchange(self, exchange: &mut MainFlowStartupExchange<'_>)
          -> Result<MainFlowProofReceipt, ScalarOrderedCheckerOutcome>
      {
-@@ -15383,8 +15469,11 @@ impl PreparedScalarOrderedCheck {
+@@ -15383,8 +15484,11 @@ impl PreparedScalarOrderedCheck {
                  ).map_err(configured_ordered_error)?;
                  return Ok(run);
              }
@@ -15056,7 +15165,7 @@ index 7f06fe7..0830971 100644
          };
          let run = run_prepared_ordered_check_profiles::<_, false, false>(
              &owner, self.scope, startup_count, OrderedReachPolicy::Closed,
-@@ -15430,7 +15519,7 @@ impl PreparedScalarOrderedCheck {
+@@ -15430,7 +15534,7 @@ impl PreparedScalarOrderedCheck {
      ) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ScalarOrderedCheckerOutcome> {
          let PreparedConfiguredCheck::Named { owner, startup_count: 1 } = self.owner
              else { return Err(ScalarOrderedCheckerOutcome::Unsupported); };
@@ -15065,7 +15174,7 @@ index 7f06fe7..0830971 100644
      }
 
      /// Private exact single direct returning named activation before cap.
-@@ -15440,7 +15529,7 @@ impl PreparedScalarOrderedCheck {
+@@ -15440,7 +15544,7 @@ impl PreparedScalarOrderedCheck {
      ) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ScalarOrderedCheckerOutcome> {
          let PreparedConfiguredCheck::Named { owner, startup_count: 1 } = self.owner
              else { return Err(ScalarOrderedCheckerOutcome::Unsupported); };
@@ -15074,7 +15183,7 @@ index 7f06fe7..0830971 100644
      }
 
      /// Private pair: one original direct returning theorem activation and
-@@ -15451,7 +15540,7 @@ impl PreparedScalarOrderedCheck {
+@@ -15451,7 +15555,7 @@ impl PreparedScalarOrderedCheck {
      ) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ScalarOrderedCheckerOutcome> {
          let PreparedConfiguredCheck::Named { owner, startup_count: 1 } = self.owner
              else { return Err(ScalarOrderedCheckerOutcome::Unsupported); };
@@ -15083,7 +15192,7 @@ index 7f06fe7..0830971 100644
      }
 
      /// Private guarded contextual startup with one original reached proof
-@@ -15473,7 +15562,7 @@ impl PreparedScalarOrderedCheck {
+@@ -15473,7 +15577,7 @@ impl PreparedScalarOrderedCheck {
      ) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ScalarOrderedCheckerOutcome> {
          let PreparedConfiguredCheck::Named { owner, startup_count: 1 } = self.owner
              else { return Err(ScalarOrderedCheckerOutcome::Unsupported); };
@@ -15092,7 +15201,7 @@ index 7f06fe7..0830971 100644
              .map_err(configured_ordered_error)
      }
 
-@@ -15485,7 +15574,7 @@ impl PreparedScalarOrderedCheck {
+@@ -15485,7 +15589,7 @@ impl PreparedScalarOrderedCheck {
      ) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ScalarOrderedCheckerOutcome> {
          let PreparedConfiguredCheck::Named { owner, startup_count: 1 } = self.owner
              else { return Err(ScalarOrderedCheckerOutcome::Unsupported); };
@@ -15101,7 +15210,7 @@ index 7f06fe7..0830971 100644
              .map_err(configured_ordered_error)
      }
 
-@@ -15496,7 +15585,7 @@ impl PreparedScalarOrderedCheck {
+@@ -15496,7 +15600,7 @@ impl PreparedScalarOrderedCheck {
      ) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ScalarOrderedCheckerOutcome> {
          let PreparedConfiguredCheck::Named { owner, startup_count: 2 } = self.owner
              else { return Err(ScalarOrderedCheckerOutcome::Unsupported); };
@@ -15110,7 +15219,7 @@ index 7f06fe7..0830971 100644
      }
 
      /// Classify only the bounded routes already implemented on this exact
-@@ -15504,6 +15593,23 @@ impl PreparedScalarOrderedCheck {
+@@ -15504,6 +15608,23 @@ impl PreparedScalarOrderedCheck {
      #[doc(hidden)]
      pub fn run_private_authored_root(
          self, cap: std::num::NonZeroUsize,
@@ -15134,7 +15243,7 @@ index 7f06fe7..0830971 100644
      ) -> Result<(MainFlowProofReceipt, Option<StartupAuthoredCompletion>), ScalarOrderedCheckerOutcome> {
          let proof_free = match &self.owner {
              PreparedConfiguredCheck::Plain { .. } => true,
-@@ -15511,16 +15617,18 @@ impl PreparedScalarOrderedCheck {
+@@ -15511,16 +15632,18 @@ impl PreparedScalarOrderedCheck {
                  owner.context.is_none() && owner.proofs.values().all(|catalog| catalog.definitions.is_empty()),
              _ => false,
          };
@@ -15158,7 +15267,7 @@ index 7f06fe7..0830971 100644
                      .map(|(report, completion)| (report, Some(completion))).map_err(configured_ordered_error),
              _ => Err(ScalarOrderedCheckerOutcome::Unsupported),
          }
-@@ -15544,17 +15652,30 @@ impl PreparedScalarOrderedCheck {
+@@ -15544,17 +15667,30 @@ impl PreparedScalarOrderedCheck {
      /// budget. An unknown or uncovered route remains a transaction failure.
      #[doc(hidden)]
      pub fn run_private_proofs_after_command_cap(self) -> Result<MainFlowProofReceipt, ScalarOrderedCheckerOutcome> {
@@ -15193,7 +15302,7 @@ index 7f06fe7..0830971 100644
                      .map(|(report, completion)| (report, Some(completion))),
              _ => return Err(ScalarOrderedCheckerOutcome::Unsupported),
          }.map_err(configured_ordered_error)?;
-@@ -16742,8 +16863,7 @@ fn witness_history_directives_mode(body: &FunctionCallSites, compound: bool, boo
+@@ -16742,8 +16878,7 @@ fn witness_history_directives_mode(body: &FunctionCallSites, compound: bool, boo
      body.structure.checker_directives.iter().all(|(site, directive)| matches!(directive.operation,
          CheckerOperation::Require | CheckerOperation::Narrow)
          && (matches!(directive.predicate, Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))
@@ -15203,7 +15312,7 @@ index 7f06fe7..0830971 100644
                      super::checker_flow::call_free_history_boolean(tree)
                      || (directive.operation == CheckerOperation::Require
                          && (super::checker_flow::single_lexical_requirement(tree).is_some()
-@@ -17889,7 +18009,21 @@ impl PreparedStartupAuthoredCheck {
+@@ -17889,7 +18024,21 @@ impl PreparedStartupAuthoredCheck {
      pub fn run_report(
          self, cap: std::num::NonZeroUsize,
      ) -> Result<(MainFlowProofReceipt, Option<StartupAuthoredCompletion>), ScalarOrderedCheckerOutcome> {
@@ -15226,7 +15335,7 @@ index 7f06fe7..0830971 100644
              MainFlowProofReceipt {
                  active, mixed_context_after_scalar: None, directives, diagnostics: Vec::new(),
                  contextual_diagnostic: None, additional_contextual_diagnostics: Vec::new(), pointer_effect_diagnostic: None,
-@@ -17959,11 +18093,17 @@ impl PreparedStartupAuthoredCheck {
+@@ -17959,11 +18108,17 @@ impl PreparedStartupAuthoredCheck {
      }
 
      fn capture_path(&self, cap: std::num::NonZeroUsize) -> Result<StartupAuthoredContinuation<'_>, ProjectCheck> {
@@ -15245,7 +15354,7 @@ index 7f06fe7..0830971 100644
              )?),
          };
          Ok(StartupAuthoredContinuation { state, proven_join: !self.proven_joins.is_empty() })
-@@ -18167,17 +18307,18 @@ fn run_startup_authored_path(
+@@ -18167,17 +18322,18 @@ fn run_startup_authored_path(
      owner: &PreparedCheckerProject, cap: Option<std::num::NonZeroUsize>, named: &[(PreparedCallable, &[OccurrenceOrdinal])], qualified: bool, callable_roots: &[PreparedCallable], proof_free_scalars: Option<&[PreparedCallable]>, ranked: Option<(PreparedCallable, &[OccurrenceOrdinal])>, retain_single_bare: bool, wide_rank: Option<Rc<ranked::CappedTailRecipe>>,
  ) -> Result<(Vec<ScalarOrderedCheckerFailure>, StartupAuthoredCompletion, failure_search::StartUpSearch, bool), ProjectCheck> {
      run_startup_authored_path_with_binary(owner, cap, named, qualified, callable_roots, proof_free_scalars,
@@ -15266,7 +15375,7 @@ index 7f06fe7..0830971 100644
  }
 
  // Captured *after* the real module walk. Neither preparation nor that walk is
-@@ -18200,6 +18341,7 @@ struct CapturedAuthoredStartup<'owner> {
+@@ -18200,6 +18356,7 @@ struct CapturedAuthoredStartup<'owner> {
  fn capture_startup_authored_path<'owner>(
      owner: &'owner PreparedCheckerProject, cap: Option<std::num::NonZeroUsize>, named: &[(PreparedCallable, &[OccurrenceOrdinal])], qualified: bool, callable_roots: &'owner [PreparedCallable], proof_free_scalars: Option<&'owner [PreparedCallable]>, ranked: Option<(PreparedCallable, &[OccurrenceOrdinal])>, retain_single_bare: bool, wide_rank: Option<Rc<ranked::CappedTailRecipe>>, binary_bare: &[PreparedCallable], allow_dormant: bool, stop_after_qualified_authored_limit: bool,
      source_named: &[(PreparedCallable, &[(&SourceIdentity, OccurrenceOrdinal)])],
@@ -15274,7 +15383,7 @@ index 7f06fe7..0830971 100644
  ) -> Result<CapturedAuthoredStartup<'owner>, ProjectCheck> {
      let (project, _) = owner.parts();
      let count = if proof_free_scalars.is_some() || qualified { project.initialization_order.len() }
-@@ -18246,7 +18388,11 @@ fn capture_startup_authored_path<'owner>(
+@@ -18246,7 +18403,11 @@ fn capture_startup_authored_path<'owner>(
          let start = search.wide_rank_recipe.as_ref().and_then(|recipe| recipe.forwarder).map_or(target, |(wrapper, _)| wrapper);
          search.enroll_proof_sites(start, Ranked, sites).ok_or(ProjectCheck::Unsupported)?;
      }
@@ -15287,7 +15396,7 @@ index 7f06fe7..0830971 100644
      #[cfg(test)]
      STARTUP_AUTHORED_WALKS.with(|walks| walks.set(walks.get() + 1));
      let outcome = check_package_initialization_observing_with_policy::<_, true, true>(
-@@ -18821,6 +18967,7 @@ fn mixed_context_entry_requires(
+@@ -18821,6 +18982,7 @@ fn mixed_context_entry_requires(
  fn run_private_mixed_root_context(
      owner: &PreparedProofModule, ordinary_source: &SourceIdentity, headers: Vec<(SourceIdentity, ContextualProofHeader)>,
      scope: ScalarCheckerScope, cap: Option<std::num::NonZeroUsize>, configured_root: bool,
@@ -15295,7 +15404,7 @@ index 7f06fe7..0830971 100644
  ) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ProjectCheck> {
      use failure_search::{MixedContextStartup, StartupProofRole};
      let (project, calls) = owner.prepared.parts();
-@@ -18875,6 +19022,7 @@ fn run_private_mixed_root_context(
+@@ -18875,6 +19037,7 @@ fn run_private_mixed_root_context(
      observer.finish_plans(&owner.prepared, scope)?;
      let transport = owner.context.as_ref().ok_or(ProjectCheck::Unsupported)?;
      let mut effects = prepare_contextual_effects(&owner.prepared, transport, headers, startup_count, false)?;
@@ -15303,7 +15412,7 @@ index 7f06fe7..0830971 100644
      let leaves = effects.contextual_proofs.entries.keys().copied().collect::<HashSet<_>>();
      if leaves.is_empty() || leaves.iter().any(|leaf| leaf.0 != context_ordinal) {
          return Err(ProjectCheck::Unsupported);
-@@ -19186,6 +19334,7 @@ fn run_private_citation_catalog(
+@@ -19186,6 +19349,7 @@ fn run_private_citation_catalog(
  #[cfg(feature = "internal-checker")]
  fn run_private_named_after_startup(
      owner: &PreparedProofModule, scope: ScalarCheckerScope, cap: Option<std::num::NonZeroUsize>, expected: Option<StartupNamedMode>,
@@ -15311,7 +15420,7 @@ index 7f06fe7..0830971 100644
  ) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ProjectCheck> {
      let (project, calls) = owner.prepared.parts();
      let startup_count = project.initialization_order.len();
-@@ -19222,28 +19371,22 @@ fn run_private_named_after_startup(
+@@ -19222,28 +19386,22 @@ fn run_private_named_after_startup(
              named_definitions.push((proof_source, is_provider, definition, catalog.first_query + index, name));
          }
      }
@@ -15354,7 +15463,7 @@ index 7f06fe7..0830971 100644
          && !package_obligation_roots(&owner.prepared, scope, startup_count, root)?.0
          && (0..startup_count).all(|ordinal| {
              calls.initialization_region(ordinal).is_some_and(|region|
-@@ -19554,7 +19697,7 @@ fn run_private_named_after_startup(
+@@ -19554,7 +19712,7 @@ fn run_private_named_after_startup(
          && mode == StartupNamedMode::Qualified;
      let (records, end, mut trace, mut active) = run_startup_authored_path_with_binary(&owner.prepared, cap, &[], qualified,
          authored, None, verified_rank.as_ref().map(|rank| (rank.target, ranked_sites)), reached_scalar_relation, wide_rank, &binary_bare, has_dormant,
@@ -15363,7 +15472,7 @@ index 7f06fe7..0830971 100644
      let selected_qualified_prefix = stop_after_qualified_authored_limit
          && end == StartupAuthoredCompletion::LimitReached;
      if let Some(rank) = &mut verified_rank {
-@@ -28728,6 +28871,68 @@ i32(i32) transform=fn(x) { x };
+@@ -28728,6 +28886,68 @@ i32(i32) transform=fn(x) { x };
          }
      }
 
@@ -15521,7 +15630,7 @@ index ec8f8ca..9f05632 100644
          let mut body = derive_block(&site.block);
          if supported_type(&result_type) {
 diff --git a/crates/wosy-compiler/src/scalar/comptime/stdout.rs b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
-index 2666134..3003264 100644
+index 2666134..5476f07 100644
 --- a/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 +++ b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 @@ -1,6 +1,6 @@
@@ -15549,7 +15658,7 @@ index 2666134..3003264 100644
              id, max_authored_source_bytes, max_stdout)
      }
 
-@@ -159,6 +167,49 @@ impl PreparedWasip1ComptimeContinuation {
+@@ -159,6 +167,90 @@ impl PreparedWasip1ComptimeContinuation {
          terminals: &[(&Self, &[u8], usize)],
          exports: Option<&std::collections::BTreeMap<String, String>>,
      ) -> Result<LlvmPartition, ClosedComptimeRejection> {
@@ -15596,10 +15705,51 @@ index 2666134..3003264 100644
 +        terminals: &[(&Self, &[u8], usize)],
 +    ) -> Result<(Vec<(super::super::ScalarSourceDeclarations, Vec<ScalarNamespaceBinding>)>,
 +        Vec<SourceIdentity>, SourceIdentity), ClosedComptimeRejection> {
++        Self::bind_typed_stdout_using(terminals, |_, _, cst, embeddings| {
++            derive_scalar_declarations_with_embeddings(cst, embeddings)
++        })
++    }
++
++    #[cfg(feature = "internal-checker")]
++    #[doc(hidden)]
++    pub fn bind_typed_stdout_check_batch(
++        terminals: &[(&Self, &[u8], usize)], scope: crate::ScalarCheckerScope,
++    ) -> Result<(
++        Vec<(super::super::ScalarSourceDeclarations, Vec<ScalarNamespaceBinding>)>,
++        Vec<(crate::ScalarProofDeclarations, Vec<ScalarNamespaceBinding>)>,
++        Vec<SourceIdentity>, SourceIdentity,
++    ), ClosedComptimeRejection> {
++        use super::super::checker_project::{
++            derive_configured_root_scalar_proof_declarations_with_embeddings,
++            derive_configured_scalar_proof_declarations_with_embeddings,
++        };
++        let (bound, order, root) = Self::bind_typed_stdout_using(terminals, |index, root, cst, embeddings| {
++            if index == 0 {
++                (None, Some(derive_configured_root_scalar_proof_declarations_with_embeddings(cst, embeddings)))
++            } else if scope == crate::ScalarCheckerScope::CurrentPackage || cst.source.package == root.package {
++                (None, Some(derive_configured_scalar_proof_declarations_with_embeddings(cst, embeddings)))
++            } else {
++                (Some(super::super::derive_scalar_declarations_with_projections(
++                    cst, false, false, false, None, None, true, embeddings)), None)
++            }
++        })?;
++        let mut ordinary = Vec::new();
++        let mut catalogs = Vec::new();
++        for ((declarations, catalog), namespaces) in bound {
++            if let Some(declarations) = declarations { ordinary.push((declarations, namespaces)); }
++            else if let Some(catalog) = catalog { catalogs.push((catalog, namespaces)); }
++        }
++        Ok((ordinary, catalogs, order, root))
++    }
++
++    fn bind_typed_stdout_using<T>(
++        terminals: &[(&Self, &[u8], usize)],
++        mut lower: impl FnMut(usize, &SourceIdentity, &CanonicalCstRoot, &[EmbeddedComptimeExpression<'_>]) -> T,
++    ) -> Result<(Vec<(T, Vec<ScalarNamespaceBinding>)>, Vec<SourceIdentity>, SourceIdentity), ClosedComptimeRejection> {
          use ClosedComptimeRejection as Error;
          let Some((basis, _, _)) = terminals.first() else { return Err(Error::InvalidParse); };
          let (entry, _) = basis.sources.first().ok_or(Error::InvalidParse)?;
-@@ -175,42 +226,35 @@ impl PreparedWasip1ComptimeContinuation {
+@@ -175,42 +267,33 @@ impl PreparedWasip1ComptimeContinuation {
              {
                  return Err(Error::Emitter("typed terminals belong to different authored source graphs".into()));
              }
@@ -15633,10 +15783,9 @@ index 2666134..3003264 100644
 -                derive_scalar_declarations_with_embeddings(fresh.result().canonical_cst(), &embeddings)
 -            } else {
 -                derive_scalar_declarations_from_cst(fresh.result().canonical_cst())
-+            let declarations = match embeddings.get(&index) {
-+                Some(selected) => derive_scalar_declarations_with_embeddings(fresh.result().canonical_cst(), selected),
-+                None => derive_scalar_declarations_from_cst(fresh.result().canonical_cst()),
-             };
+-            };
++            let declarations = lower(index, &root, fresh.result().canonical_cst(),
++                embeddings.get(&index).map(Vec::as_slice).unwrap_or(&[]));
              (declarations, namespaces.clone())
          }).collect();
 -        let prepared = prepare_scalar_project(declarations, basis.order.to_vec(), ScalarPreparationInputs {
@@ -15658,7 +15807,7 @@ index 2666134..3003264 100644
  }
 
  /// Keep the exact selected CST handles used by the ordinary evaluator.
-@@ -222,17 +266,35 @@ pub fn prepare_wasip1_comptime_continuation(
+@@ -222,17 +305,35 @@ pub fn prepare_wasip1_comptime_continuation(
      max_authored_source_bytes: usize,
      max_stdout: usize,
  ) -> Result<PreparedWasip1ComptimeContinuation, ClosedComptimeRejection> {
@@ -15696,7 +15845,7 @@ index 2666134..3003264 100644
      let layout = ScalarTargetLayout::WASM32;
      let (output, llvm, occurrence) = prepare(borrowed, order.to_vec(), id, layout,
          Delivery::Wasip1 { max_authored_source_bytes, max_stdout }, true)?;
-@@ -308,9 +370,7 @@ fn prepare(
+@@ -308,9 +409,7 @@ fn prepare(
              _ => {}
          }
      }
@@ -15707,7 +15856,7 @@ index 2666134..3003264 100644
      if !diagnostics.is_empty() { return Err(Error::OrdinaryDiagnostics(diagnostics)); }
      let block = derive_block(&site.block);
      if block.final_expressions().count() != 1 || !matches!(block.items.last(), Some(ScalarBlockItem::Expression(_))) {
-@@ -324,17 +384,22 @@ fn prepare(
+@@ -324,17 +423,22 @@ fn prepare(
      let value = ScalarExpression::Block(block);
      let mut modules = sources.into_iter().enumerate().map(|(index, (fresh, namespaces))| {
          let source = fresh.result().canonical_cst();
@@ -15734,7 +15883,7 @@ index 2666134..3003264 100644
              embeddings.extend(siblings.iter().map(|(site, expression, value)| EmbeddedComptimeExpression { site, expression, value }));
              derive_scalar_declarations_with_embeddings(source, &embeddings)
          } else {
-@@ -382,7 +447,7 @@ fn prepare(
+@@ -382,7 +486,7 @@ fn prepare(
                          },
                      },
                      parameters: Vec::new(), parameter_spans: Vec::new(), generic_parameters: Vec::new(),
@@ -15743,7 +15892,7 @@ index 2666134..3003264 100644
                  }));
              }
          }
-@@ -509,10 +574,28 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
+@@ -509,10 +613,28 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
  #[derive(Debug)]
  struct ShapePlan {
      nodes: Vec<Shape>,
@@ -15773,7 +15922,7 @@ index 2666134..3003264 100644
  impl ShapePlan {
      fn scalar(shape: Shape) -> Self {
          Self { nodes: vec![shape], nominal: vec![None], root: 0 }
-@@ -524,7 +607,7 @@ impl ShapePlan {
+@@ -524,7 +646,7 @@ impl ShapePlan {
          fn length(out: &mut impl Write, value: usize) -> io::Result<()> {
              out.write_all(&(value as u64).to_le_bytes())
          }
@@ -15782,7 +15931,7 @@ index 2666134..3003264 100644
          length(out, self.nodes.len())?;
          length(out, self.root)?;
          for (shape, nominal) in self.nodes.iter().zip(&self.nominal) {
-@@ -604,7 +687,7 @@ fn shape_for<'a>(
+@@ -604,7 +726,7 @@ fn shape_for<'a>(
                                  if let Some(fields) = text_fields {
                                      fields.insert(id.clone(), [&data.id, &length.id]);
                                  }
@@ -15791,7 +15940,7 @@ index 2666134..3003264 100644
                              } else {
                                  memo.insert(&structure.id, Visit::Active);
                                  tasks.push(Task::Struct(structure));
-@@ -624,12 +707,12 @@ fn shape_for<'a>(
+@@ -624,12 +746,12 @@ fn shape_for<'a>(
                  let first = results.len().checked_sub(structure.fields.len())?;
                  let fields = structure.fields.iter().zip(results.drain(first..))
                      .map(|(field, index)| (Arc::from(field.name.as_str()), index)).collect();
@@ -18634,7 +18783,7 @@ index 1f659ed..0fb5a46 100644
 
  struct BoundedDeclarationBytes<'a> {
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
-index df53c57..0404758 100644
+index df53c57..9c44a32 100644
 --- a/crates/wosy-daemon/src/build_session.rs
 +++ b/crates/wosy-daemon/src/build_session.rs
 @@ -27,6 +27,81 @@ pub struct BuildDiagnosticSession<'a> {
@@ -18719,12 +18868,10 @@ index df53c57..0404758 100644
  /// Borrowed exact committed source owner. Dropping the parent session
  /// releases authority; this is neither a pending source nor a tool result.
  #[cfg(target_os = "linux")]
-@@ -751,10 +826,418 @@ impl BuildDiagnosticSession<'_> {
-     pub async fn project_named_root_artifact(
-         &self, profile: String, artifact: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
+@@ -753,8 +828,403 @@ impl BuildDiagnosticSession<'_> {
      ) -> Result<super::RootedNamedArtifactProjection> {
-+        let slot = self.worker.try_slot()?;
-+        let lease = Arc::clone(&self.lease);
+         let slot = self.worker.try_slot()?;
+         let lease = Arc::clone(&self.lease);
 +        let (_observer, cancellation) = QueryCancellation::observe_before(self.hard_deadline());
 +        self.worker.spawn_reserved_query(slot, Some(cancellation.clone()), move |worker| async move {
 +            let leasing = lease.clone();
@@ -18792,35 +18939,18 @@ index df53c57..0404758 100644
 +        let Some(runtime) = super::current_compiler_runtime_fingerprint() else { return Ok(None); };
 +        let slot = self.worker.try_slot()?;
 +        let lease = self.lease.clone();
-+        self.worker.spawn_reserved(slot, move |store| {
+         self.worker.spawn_reserved(slot, move |store| {
+-            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
 +            let Some(terminals) = store.restore_validated_typed_terminals(&lease, &target, &profile, result, runtime, budget)? else {
 +                return Ok(None);
 +            };
-+            let Some(plan) = store.prepare_rooted_typed_comptime_plan(&lease, &profile, limits, budget)? else {
++            let Some(plan) = store.prepare_rooted_typed_comptime_plan(&lease, &profile, limits, budget, super::rooted_comptime::TypedProjection::Check)? else {
 +                return Ok(None);
 +            };
 +            if plan.target != target || terminals.len() != plan.sites.len() {
 +                return Err("typed Check inputs do not match its current authored program".into());
 +            }
-+            let inputs = plan.sites.iter().zip(&terminals).map(|((id, plan), terminal)| {
-+                if id != &terminal.site { return Err("typed Check input belongs to another authored occurrence".into()); }
-+                let mut shape = blake3::Hasher::new();
-+                plan.evaluator().output().write_resolved_shape(&mut shape)?;
-+                if terminal.shape.0 != *shape.finalize().as_bytes() || terminal.fragment != super::rooted_llvm::bounded_partition_bytes(plan.evaluator().llvm(), budget)?.1 {
-+                    return Err("typed Check input has a different compiler shape or query input".into());
-+                }
-+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((plan, terminal.stdout.as_slice(), budget))
-+            }).collect::<Result<Vec<_>>>()?;
-+            let (declarations, order, root) = wosy_compiler::PreparedWasip1ComptimeContinuation::bind_typed_stdout_batch(&inputs)
-+                .map_err(|error| format!("typed Check could not bind its decoded results: {error:?}"))?;
-+            let outcome = wosy_compiler::prepare_loaded_scalar_ordered_local_proof_contexts(
-+                declarations, std::iter::empty(), order, wosy_compiler::ScalarPreparationInputs {
-+                    target_layout: wosy_compiler::ScalarTargetLayout::WASM32,
-+                }, scope, Vec::new(),
-+            ).and_then(|prepared| match plan.exports.as_ref() {
-+                Some(exports) => prepared.with_declared_wasm_dispatch(&root, exports),
-+                None => Ok(prepared),
-+            }).and_then(|prepared| prepared.run());
++            let outcome = run_configured_typed_proofs(&plan, &terminals, scope, budget)?;
 +            // The compiler's symbolic state is worker-local; callers receive only
 +            // the inert result they explicitly encoded while still on that worker.
 +            Ok(lease.finish_current(|| project(outcome)))
@@ -18892,7 +19022,7 @@ index df53c57..0404758 100644
 +        let slot = self.worker.try_slot()?;
 +        let lease = self.lease.clone();
 +        self.worker.spawn_reserved(slot, move |store| {
-+            let Some(plan) = store.prepare_rooted_typed_comptime_plan(&lease, &profile, limits, max_stdout)?
++            let Some(plan) = store.prepare_rooted_typed_comptime_plan(&lease, &profile, limits, max_stdout, super::rooted_comptime::TypedProjection::Build)?
 +                else { return Ok(None); };
 +            let mut room = max_ir;
 +            let mut results = Vec::with_capacity(plan.sites.len());
@@ -18926,65 +19056,11 @@ index df53c57..0404758 100644
 +        let (deliver, offer) = tokio::sync::oneshot::channel();
 +        let (submit, terms) = tokio::sync::oneshot::channel::<RootedTypedEvaluatorTerminals>();
 +        let compile = self.worker.spawn_reserved(slot, move |store| -> Result<Option<(RootedTypedCompilerOutput, String, Option<(wosy_project::ArtifactComptimeObservation, Vec<RootedTypedEvaluatorTerminal>)>)>> {
-+            let Some(plan) = store.prepare_rooted_typed_comptime_plan(&lease, &profile, limits, max_stdout)?
++            let Some(plan) = store.prepare_rooted_typed_comptime_plan(&lease, &profile, limits, max_stdout, super::rooted_comptime::TypedProjection::Build)?
 +                else { return Ok(None); };
-+            let mut remaining = max_ir;
-+            let mut requests = Vec::with_capacity(plan.sites.len());
-+            let mut identity = Vec::with_capacity(plan.sites.len());
-+            for (site, continuation) in &plan.sites {
-+                let (ir, fragment) = super::rooted_llvm::bounded_partition_bytes(continuation.evaluator().llvm(), remaining)?;
-+                remaining -= ir.len();
-+                let mut hash = blake3::Hasher::new();
-+                continuation.evaluator().output().write_resolved_shape(&mut hash)?;
-+                let shape = NodeId(*hash.finalize().as_bytes());
-+                identity.push((site, fragment, shape));
-+                let output = continuation.evaluator().output();
-+                let local = site.split_once(':').map_or(site.as_str(), |(_, local)| local);
-+                let function = wosy_protocol::authored_comptime_function(&output.site().source, local)?;
-+                let captures = output.captured_scalars().iter().map(|value| {
-+                    use wosy_compiler::ComptimeCapturedScalar as Capture;
-+                    use wosy_protocol::ComptimeScalarValue as Scalar;
-+                    match value {
-+                        Capture::Bool(v) => Scalar::Bool(*v),
-+                        Capture::I32(v) => Scalar::Signed { width: 32, value: i64::from(*v) },
-+                        Capture::I64(v) => Scalar::Signed { width: 64, value: *v },
-+                        Capture::U32(v) => Scalar::Unsigned { width: 32, value: u64::from(*v) },
-+                        Capture::U64(v) => Scalar::Unsigned { width: 64, value: *v },
-+                    }
-+                }).collect();
-+                requests.push(RootedTypedEvaluatorInput { site: site.clone(), fragment, shape, function, captures, ir });
-+            }
-+            if lease.finish_current(|| ()).is_none() { return Ok(None); }
-+            if deliver.send(RootedTypedEvaluatorOffer {
-+                root: plan.source_root, configuration: plan.configuration, authored_cst: plan.authored_cst, profile: profile.clone(), sites: requests,
-+            }).is_err() { return Ok(None); }
-+            let Ok(results) = terms.blocking_recv() else { return Ok(None); };
-+            if lease.finish_current(|| ()).is_none() { return Ok(None); }
-+            if results.root != plan.source_root || results.configuration != plan.configuration || results.authored_cst != plan.authored_cst || results.profile != profile
-+                || results.sites.len() != identity.len() {
-+                return Err("typed terminal roster differs from the selected source activation".into());
-+            }
-+            let mut members = Vec::with_capacity(identity.len());
-+            for ((site, fragment, shape), result) in identity.into_iter().zip(&results.sites) {
-+                if site != &result.site || fragment != result.fragment || shape != result.shape {
-+                    return Err("typed terminal is not from the compiler's selected site and shape".into());
-+                }
-+                // The canonical compiler decoder below validates the
-+                // actual bytes again before they change an ordinary value.
-+                members.push((site.clone(), shape, NodeId(*blake3::hash(&result.stdout).as_bytes())));
-+            }
-+            if let Some(proof) = &results.proof {
-+                if proof.source_root != plan.source_root.0 || proof.configuration_inputs != plan.configuration.0
-+                    || !wosy_protocol::ComptimeResultRoot::matches_decoded_typed_artifact(proof, &plan.target, &profile)?
-+                    || !proof.typed_codegen_members().is_some_and(|observed| observed.into_iter().eq(
-+                        members.iter().map(|(site, shape, terminal)| (site.as_str(), shape.0, terminal.0))
-+                    ))
-+                    || !proof.observed_evaluators.iter().map(|ev| ev.fragment_ir).eq(
-+                        results.sites.iter().map(|site| site.fragment.0))
-+                {
-+                    return Err("typed evaluator provenance differs from the exact selected terminal roster".into());
-+                }
-+            }
++            let Some((results, members)) = accept_rooted_evaluator_terminals(
++                &plan, &profile, max_ir, || lease.finish_current(|| ()).is_some(), deliver, terms,
++            )? else { return Ok(None); };
 +            use std::collections::BTreeMap;
 +            let mut groups = BTreeMap::<_, Vec<_>>::new();
 +            groups.entry(plan.exports.clone()).or_default();
@@ -19080,6 +19156,65 @@ index df53c57..0404758 100644
 +        }
 +    }
 +
++    /// Evaluate the exact current authored typed sites, then run the configured
++    /// Check owner without compiling or publishing a final Build artifact.
++    #[cfg(all(target_os = "linux", feature = "internal-checker"))]
++    #[doc(hidden)]
++    pub async fn run_rooted_typed_check<T, Execute, Execution>(
++        &self, profile: String, scope: wosy_compiler::ScalarCheckerScope,
++        limits: BaseCstAdmissionLimits, budget: usize, execute: Execute,
++        project: impl FnOnce(std::result::Result<wosy_compiler::MainFlowProofReceipt,
++            wosy_compiler::ScalarOrderedCheckerOutcome>) -> T + Send + 'static,
++    ) -> Result<Option<T>>
++    where
++        T: Send + 'static,
++        Execute: FnOnce(RootedTypedEvaluatorOffer) -> Execution,
++        Execution: std::future::Future<Output = Result<RootedTypedEvaluatorTerminals>>,
++    {
++        let slot = self.worker.try_slot()?;
++        let lease = self.lease.clone();
++        let (deliver, offer) = tokio::sync::oneshot::channel();
++        let (submit, terms) = tokio::sync::oneshot::channel();
++        let check = self.worker.spawn_reserved(slot, move |store| -> Result<_> {
++            let Some(plan) = store.prepare_rooted_typed_comptime_plan(&lease, &profile, limits, budget, super::rooted_comptime::TypedProjection::Check)?
++                else { return Ok(None); };
++            let Some((results, _)) = accept_rooted_evaluator_terminals(
++                &plan, &profile, budget, || lease.finish_current(|| ()).is_some(), deliver, terms,
++            )? else { return Ok(None); };
++            let outcome = run_configured_typed_proofs(&plan, &results.sites, scope, budget)?;
++            // Return the verified evidence only after the compiler has decoded
++            // it for this target and the lease is still current.
++            Ok(lease.finish_current(|| (
++                project(outcome), plan.target, profile,
++                results.proof.map(|proof| (proof, results.sites)),
++            )))
++        });
++        let exchange = async {
++            let driver = async {
++                let Ok(request) = offer.await else { return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(()); };
++                let results = execute(request).await?;
++                submit.send(results).map_err(|_| "typed Check lost its compiler owner")?;
++                Ok(())
++            };
++            let (checked, delivered) = tokio::join!(check, driver);
++            delivered?;
++            let Some((checked, target, profile, terminals)) = checked?? else { return Ok(None); };
++            if let (Some((proof, sites)), Some(runtime)) = (terminals, super::current_compiler_runtime_fingerprint()) {
++                let lease = self.lease.clone();
++                let slot = self.worker.try_slot()?;
++                self.worker.spawn_reserved_query(slot, None, move |worker| async move {
++                    worker.store.retain_validated_typed_terminals(&lease, target, profile, runtime, proof, sites).await
++                }).await??.ok_or(BuildRequestRejection::Expired)?;
++            }
++            Ok(Some(checked))
++        };
++        match self.hard_deadline() {
++            Some(deadline) => tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), exchange)
++                .await.map_err(|_| BuildRequestRejection::Expired)?,
++            None => exchange.await,
++        }
++    }
++
 +    /// Retrieve candidates from exact locked dependencies through the
 +    /// same live lifetime as the artifact descriptor. These envelopes
 +    /// are hints, not authorization to read or run the artifact.
@@ -19097,10 +19232,9 @@ index df53c57..0404758 100644
 +    pub async fn inspect_retained_declared_artifacts(
 +        &self, profile: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
 +    ) -> Result<Option<super::RetainedDeclaredRoster>> {
-         let slot = self.worker.try_slot()?;
-         let lease = Arc::clone(&self.lease);
-         self.worker.spawn_reserved(slot, move |store| {
--            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
++        let slot = self.worker.try_slot()?;
++        let lease = Arc::clone(&self.lease);
++        self.worker.spawn_reserved(slot, move |store| {
 +            store.inspect_declared_ll_for_lease(&lease, profile, limits, output_bytes)
 +        }).await?
 +    }
@@ -19139,7 +19273,7 @@ index df53c57..0404758 100644
          }).await?
      }
 
-@@ -798,6 +1281,29 @@ impl BuildDiagnosticSession<'_> {
+@@ -798,6 +1268,29 @@ impl BuildDiagnosticSession<'_> {
          }).await?
      }
 
@@ -19169,7 +19303,116 @@ index df53c57..0404758 100644
      pub(super) async fn dispatch_framed(&self, request: BuildDiagnosticRequest) -> Result<BuildDiagnosticResponse<Diagnostic>> {
          self.dispatch(request).await
      }
-@@ -1074,6 +1580,21 @@ mod tests {
+@@ -897,6 +1390,108 @@ async fn prepare_leased<'a>(
+     worker.store.prepare_configured(snapshot, profile, Some(worker), Some(lease)).await
+ }
+
++#[cfg(target_os = "linux")]
++type SelectedTypedTerminals = (RootedTypedEvaluatorTerminals, Vec<(String, NodeId, NodeId)>);
++
++#[cfg(target_os = "linux")]
++fn accept_rooted_evaluator_terminals(
++    plan: &super::rooted_comptime::RootedTypedComptimePlan,
++    profile: &str,
++    max_evaluator_ir: usize,
++    still_current: impl Fn() -> bool,
++    deliver: tokio::sync::oneshot::Sender<RootedTypedEvaluatorOffer>,
++    terms: tokio::sync::oneshot::Receiver<RootedTypedEvaluatorTerminals>,
++) -> Result<Option<SelectedTypedTerminals>> {
++    let mut remaining = max_evaluator_ir;
++    let mut requests = Vec::with_capacity(plan.sites.len());
++    let mut identity = Vec::with_capacity(plan.sites.len());
++    for (site, continuation) in &plan.sites {
++        let (ir, fragment) = super::rooted_llvm::bounded_partition_bytes(continuation.evaluator().llvm(), remaining)?;
++        remaining -= ir.len();
++        let mut hash = blake3::Hasher::new();
++        continuation.evaluator().output().write_resolved_shape(&mut hash)?;
++        let shape = NodeId(*hash.finalize().as_bytes());
++        identity.push((site, fragment, shape));
++        let output = continuation.evaluator().output();
++        let local = site.split_once(':').map_or(site.as_str(), |(_, local)| local);
++        let function = wosy_protocol::authored_comptime_function(&output.site().source, local)?;
++        let captures = output.captured_scalars().iter().map(|value| {
++            use wosy_compiler::ComptimeCapturedScalar as Capture;
++            use wosy_protocol::ComptimeScalarValue as Scalar;
++            match value {
++                Capture::Bool(v) => Scalar::Bool(*v),
++                Capture::I32(v) => Scalar::Signed { width: 32, value: i64::from(*v) },
++                Capture::I64(v) => Scalar::Signed { width: 64, value: *v },
++                Capture::U32(v) => Scalar::Unsigned { width: 32, value: u64::from(*v) },
++                Capture::U64(v) => Scalar::Unsigned { width: 64, value: *v },
++            }
++        }).collect();
++        requests.push(RootedTypedEvaluatorInput { site: site.clone(), fragment, shape, function, captures, ir });
++    }
++    if !still_current() { return Ok(None); }
++    if deliver.send(RootedTypedEvaluatorOffer {
++        root: plan.source_root, configuration: plan.configuration, authored_cst: plan.authored_cst, profile: profile.to_owned(), sites: requests,
++    }).is_err() { return Ok(None); }
++    let Ok(results) = terms.blocking_recv() else { return Ok(None); };
++    if !still_current() { return Ok(None); }
++    if results.root != plan.source_root || results.configuration != plan.configuration || results.authored_cst != plan.authored_cst || results.profile != profile
++        || results.sites.len() != identity.len() {
++        return Err("typed terminal roster differs from the selected source activation".into());
++    }
++    let mut members = Vec::with_capacity(identity.len());
++    for ((site, fragment, shape), result) in identity.into_iter().zip(&results.sites) {
++        if site != &result.site || fragment != result.fragment || shape != result.shape {
++            return Err("typed terminal is not from the compiler's selected site and shape".into());
++        }
++        // The canonical compiler decoder below validates the
++        // actual bytes again before they change an ordinary value.
++        members.push((site.clone(), shape, NodeId(*blake3::hash(&result.stdout).as_bytes())));
++    }
++    if let Some(proof) = &results.proof {
++        if proof.source_root != plan.source_root.0 || proof.configuration_inputs != plan.configuration.0
++            || !wosy_protocol::ComptimeResultRoot::matches_decoded_typed_artifact(proof, &plan.target, profile)?
++            || !proof.typed_codegen_members().is_some_and(|observed| observed.into_iter().eq(
++                members.iter().map(|(site, shape, terminal)| (site.as_str(), shape.0, terminal.0))
++            ))
++            || !proof.observed_evaluators.iter().map(|ev| ev.fragment_ir).eq(
++                results.sites.iter().map(|site| site.fragment.0))
++        {
++            return Err("typed evaluator provenance differs from the exact selected terminal roster".into());
++        }
++    }
++    Ok(Some((results, members)))
++}
++
++#[cfg(all(target_os = "linux", feature = "internal-checker"))]
++fn run_configured_typed_proofs(
++    plan: &super::rooted_comptime::RootedTypedComptimePlan,
++    terminals: &[RootedTypedEvaluatorTerminal],
++    scope: wosy_compiler::ScalarCheckerScope,
++    budget: usize,
++) -> Result<std::result::Result<wosy_compiler::MainFlowProofReceipt, wosy_compiler::ScalarOrderedCheckerOutcome>> {
++    if terminals.len() != plan.sites.len() { return Err("typed Check terminal roster differs from its source cut".into()); }
++    let inputs = plan.sites.iter().zip(terminals).map(|((id, plan), terminal)| {
++        if id != &terminal.site { return Err("typed Check input belongs to another authored occurrence".into()); }
++        let mut shape = blake3::Hasher::new();
++        plan.evaluator().output().write_resolved_shape(&mut shape)?;
++        if terminal.shape.0 != *shape.finalize().as_bytes() || terminal.fragment != super::rooted_llvm::bounded_partition_bytes(plan.evaluator().llvm(), budget)?.1 {
++            return Err("typed Check input has a different compiler shape or query input".into());
++        }
++        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((plan, terminal.stdout.as_slice(), budget))
++    }).collect::<Result<Vec<_>>>()?;
++    let (declarations, catalogs, order, root) = wosy_compiler::PreparedWasip1ComptimeContinuation::bind_typed_stdout_check_batch(&inputs, scope)
++        .map_err(|error| format!("typed Check could not bind its decoded results: {error:?}"))?;
++    let outcome = wosy_compiler::prepare_loaded_scalar_ordered_local_proof_contexts(
++        declarations, catalogs, order, wosy_compiler::ScalarPreparationInputs {
++            target_layout: wosy_compiler::ScalarTargetLayout::WASM32,
++        }, scope, Vec::new(),
++    ).and_then(|prepared| match plan.exports.as_ref() {
++        Some(exports) => prepared.with_declared_wasm_dispatch(&root, exports),
++        None => Ok(prepared),
++    }).and_then(|prepared| prepared.run());
++    Ok(outcome)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -1074,6 +1669,21 @@ mod tests {
      }
  }
 
@@ -19853,7 +20096,7 @@ index 0000000..6ad44f5
 +
 +}
 diff --git a/crates/wosy-daemon/src/project_declarations.rs b/crates/wosy-daemon/src/project_declarations.rs
-index df78df5..17d7413 100644
+index df78df5..a89f7ac 100644
 --- a/crates/wosy-daemon/src/project_declarations.rs
 +++ b/crates/wosy-daemon/src/project_declarations.rs
 @@ -99,7 +99,7 @@ impl ProjectDeclarationsView<'_> {
@@ -19865,14 +20108,15 @@ index df78df5..17d7413 100644
      pub(super) file: FileEntry,
      pub(super) imports: Vec<SourceNodeId>,
  }
-@@ -112,12 +112,37 @@ pub(super) struct RootedOrder {
+@@ -112,12 +112,38 @@ pub(super) struct RootedOrder {
  }
 
  impl RootedOrder {
-+    /// The canonical dependency-first initialization order for continued
-+    /// typed evaluation. A transport must not reselect or sort this list.
-+    pub(super) fn initialization_order(&self) -> impl Iterator<Item = usize> + '_ {
-+        self.postorder.iter().copied()
++    /// Same first-discovery order as the ordinary compiler's SourceGraph.
++    /// Dependency-first postorder is only for computing projections, not
++    /// runtime occurrence order or selecting the authored export owner.
++    pub(super) fn initialization_order(&self) -> impl Iterator<Item = usize> {
++        0..self.modules.len()
 +    }
 +
      fn from_snapshot(view: SourceView, entry: &FileKey) -> (Self, SourceRead) {
@@ -19982,16 +20226,20 @@ index 5c3b482..e9ff5cd 100644
              image, PROTECTED, limit, &mut marks)?;
          walk(&mut reader, candidates.iter().map(|&root| (root, WalkOrigin::Published)),
 diff --git a/crates/wosy-daemon/src/rooted_comptime.rs b/crates/wosy-daemon/src/rooted_comptime.rs
-index 0193c85..baff039 100644
+index 0193c85..91b1ee3 100644
 --- a/crates/wosy-daemon/src/rooted_comptime.rs
 +++ b/crates/wosy-daemon/src/rooted_comptime.rs
-@@ -18,6 +18,106 @@ use wosy_compiler::{
+@@ -18,6 +18,110 @@ use wosy_compiler::{
  use wosy_protocol::{source_preparation_parts, CstKindEncoding, FileKey, NodeId};
  use wosy_syntax::{FreshParseResult, SourceSpan};
 
 +/// Typed continuation owned by one verified compiler thread. Keep this
 +/// internal: the installed client will only see typed evaluator requests,
 +/// never the authority to select another source or emit arbitrary LLVM.
++#[cfg(target_os = "linux")]
++#[derive(Clone, Copy)]
++pub(super) enum TypedProjection { Build, Check }
++
 +#[cfg(target_os = "linux")]
 +pub(super) struct RootedTypedComptimePlan {
 +    pub source_root: NodeId,
@@ -20007,7 +20255,7 @@ index 0193c85..baff039 100644
 +#[cfg(target_os = "linux")]
 +impl SourceStore {
 +    pub(super) fn prepare_rooted_typed_comptime_plan(
-+        &self, lease: &SourceLease, profile: &str, limits: BaseCstAdmissionLimits, max_stdout: usize,
++        &self, lease: &SourceLease, profile: &str, limits: BaseCstAdmissionLimits, max_stdout: usize, projection: TypedProjection,
 +    ) -> Result<Option<RootedTypedComptimePlan>> {
 +        use crate::project_declarations::RootedOrder;
 +        use wosy_compiler::ScalarNamespaceBinding;
@@ -20062,7 +20310,7 @@ index 0193c85..baff039 100644
 +        let Some(((first_key, first_source, first, qualified), rest)) = sites.split_first() else { return Ok(None); };
 +        let mut artifacts = std::collections::BTreeMap::new();
 +        let mut artifact_exports = std::collections::BTreeMap::new();
-+        if let Some(named) = config.artifact_variants.get(profile) {
++        if let (TypedProjection::Build, Some(named)) = (projection, config.artifact_variants.get(profile)) {
 +            for (name, artifact) in named {
 +                if artifact.entry.as_ref().is_some_and(|entry| entry != &config.entry)
 +                    || artifact.profile.backend != selected.backend || artifact.profile.output != selected.output
