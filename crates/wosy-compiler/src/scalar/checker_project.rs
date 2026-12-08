@@ -20847,7 +20847,10 @@ fn run_private_named_after_startup(
             && plan.typed.body.boundary.parameters.iter().all(|parameter|is_integer_type(&parameter.ty))
             && plan.typed.body.structure.checker_directives.is_empty()
             && plan.has_no_authored_steps() && plan.public_calling_citation().is_none()
-            && closed_startup_integer_chain_frame(plan.typed.body, root));
+            && closed_startup_integer_chain_frame(plan.typed.body, root))
+        // Standalone symbolic consumers need the verified return-partition
+        // plan below, not just the exact observer for reached initializer calls.
+        && package_obligation_roots(&owner.prepared, ScalarCheckerScope::CurrentPackage, startup_count, root)?.1.is_empty();
     let closed_value_catalog = plans.iter().any(closed_capped_value_proof)
         && plans.iter().all(|plan| closed_capped_value_proof(plan)
             || (plan.typed.measure.is_none() && is_integer_type(plan.typed.result_type)
