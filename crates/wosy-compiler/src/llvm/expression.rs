@@ -1291,12 +1291,10 @@ fn finish_fallible_module_object<'ctx, 'module>(
         _ => None,
     };
     let Some(global) = global else { return Ok(false); };
-    let anchor = global.as_pointer_value();
-    let Some((_, receipt, live, ty, _)) = state.module_nominal_lifetimes.iter()
-        .find(|(slot, _, _, _, fallible)| *slot == anchor && *fallible).cloned()
+    let Some((_, ty, _)) = state.module_nominal_lifetimes.iter()
+        .find(|(slot, _, fallible)| *slot == global && *fallible).cloned()
         else { return Ok(false); };
-    receipt.finish(context, state, live, &ty)?;
-    state.builder.build_store(anchor, anchor.get_type().const_null()).map_err(builder_error)?;
+    ownership::finish_module_nominal(context, state, global, &ty)?;
     Ok(true)
 }
 
@@ -1414,6 +1412,29 @@ fn emit_core_invalidation<'ctx, 'module>(
                 state.builder.build_unconditional_branch(resume).map_err(builder_error)?;
                 state.builder.position_at_end(resume);
                 return Ok(EmitValue::Unit);
+            }
+        }
+        if let [candidate] = candidates.as_slice() {
+            if candidate.place.projections.is_empty()
+                && candidate.place.binding.kind == ReferenceBindingKind::ModuleStorage
+            {
+                let storage = match &candidate.place.place {
+                    ScalarPlace::Name { name, .. } =>
+                        state.globals.get(name).map(|(global, ty)| (*global, ty.clone())),
+                    target @ ScalarPlace::Field { .. } =>
+                        memory::namespace_place_storage(state, target, project)
+                            .transpose()?.and_then(|(global, ty)| global.map(|slot| (slot, ty))),
+                    _ => None,
+                };
+                if let Some((global, ty)) = storage {
+                    let anchor = global.as_pointer_value();
+                    if state.globals.2.contains(&anchor) || state.project_names.is_some_and(|names|
+                        names.scopes.iter().any(|scope| scope.globals.2.contains(&anchor)))
+                    {
+                        ownership::finish_module_nominal(context, state, global, &ty)?;
+                        return Ok(EmitValue::Unit);
+                    }
+                }
             }
         }
         let projected = candidates.iter().filter(|candidate| !candidate.place.projections.is_empty())

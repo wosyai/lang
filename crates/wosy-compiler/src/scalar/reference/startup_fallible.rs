@@ -3,7 +3,7 @@
 //! authored null comparison narrows the state of this exact declaration.
 use super::{
     module_binding, BinaryOperator, CoreOperationId, InitializationMember, InitializationStorage,
-    ModuleInitializationCallTarget, ModuleInitializationRegion, ReferenceBindingId, ScalarAssignment,
+    ModuleInitializationCallTarget, ModuleInitializationRegion, ModuleRetirementEffects, ReferenceBindingId, ScalarAssignment,
     ScalarBinding, ScalarBlock, ScalarBlockItem, ScalarExpression, ScalarItem, ScalarPlace, ScalarType,
     SourceSpan,
 };
@@ -18,6 +18,7 @@ pub(super) enum Path {
     Assume { binding: ReferenceBindingId, succeeded: bool, imported: bool },
     Read { binding: ReferenceBindingId, site: SourceSpan },
     Retire { binding: ReferenceBindingId, site: SourceSpan },
+    PossibleRetirements(Vec<ReferenceBindingId>),
     Terminate,
 }
 
@@ -74,6 +75,17 @@ fn step(path: &Path, mut states: BTreeSet<State>, findings: &mut Vec<SourceSpan>
                 state
             }).collect()
         }
+        Path::PossibleRetirements(bindings) => {
+            for binding in bindings {
+                let retired = states.iter().filter(|state| state.0.get(binding) == Some(&true))
+                    .cloned().map(|mut state| {
+                        state.0.insert(binding.clone(), false);
+                        state
+                    }).collect::<Vec<_>>();
+                states.extend(retired);
+            }
+            states
+        }
         Path::Terminate => BTreeSet::new(),
     }
 }
@@ -94,10 +106,11 @@ pub(super) fn collect(
 pub(super) fn validate(
     region: &ModuleInitializationRegion, items: &[ScalarItem],
     attempts: &BTreeSet<ReferenceBindingId>,
+    module_retirements: &ModuleRetirementEffects,
 ) -> Result<Vec<SourceSpan>, String> {
     if attempts.is_empty() { return Ok(Vec::new()); }
     let nodes = InitializerCallNodes::bind(region, items)?;
-    let visitor = StartupReads { region, nodes, attempts };
+    let visitor = StartupReads { region, nodes, attempts, module_retirements };
     let ordered = region.steps.iter().filter_map(|step| match &items[step.item] {
         ScalarItem::Binding(binding) => Some(visitor.binding(binding, true)),
         ScalarItem::Executable(item) => Some(visitor.item(item)),
@@ -110,6 +123,7 @@ struct StartupReads<'a> {
     region: &'a ModuleInitializationRegion,
     nodes: InitializerCallNodes<'a>,
     attempts: &'a BTreeSet<ReferenceBindingId>,
+    module_retirements: &'a ModuleRetirementEffects,
 }
 
 impl StartupReads<'_> {
@@ -278,7 +292,14 @@ impl StartupReads<'_> {
                             }
                         }
                     }
-                    _ => {}
+                    Ok(target) => {
+                        if let Some(retirements) = self.module_retirements.for_initializer(&target) {
+                            let affected = retirements.keys().filter(|binding| self.attempts.contains(binding))
+                                .cloned().collect::<Vec<_>>();
+                            if !affected.is_empty() { order.push(Path::PossibleRetirements(affected)); }
+                        }
+                    }
+                    Err(_) => {}
                 }
                 Path::Sequence(order)
             }

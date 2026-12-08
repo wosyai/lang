@@ -1410,6 +1410,72 @@ impl<'ctx> NamedObjectStorage<'ctx> {
     }
 }
 
+
+/// Module-owned objects outlive the initializer's lexical frame in exported
+/// programs. Keep their actual deallocator in storage with the same lifetime
+/// as the public address, not in initializer-only temporary LLVM values.
+fn module_nominal_release_slot<'ctx>(
+    context: &'ctx Context, module: &Module<'ctx>, anchor: GlobalValue<'ctx>,
+) -> Result<(GlobalValue<'ctx>, StructType<'ctx>), String> {
+    let owner = anchor.get_name().to_str().map_err(|_| "module object symbol is not UTF-8")?;
+    let name = format!("__wosy.module.release.{owner}");
+    let pointer = context.ptr_type(AddressSpace::default());
+    let ty = context.struct_type(&[pointer.into(), pointer.into(), pointer.into()], false);
+    let global = module.get_global(&name).unwrap_or_else(|| {
+        let global = module.add_global(ty, None, &name);
+        global.set_linkage(Linkage::Private);
+        global.set_initializer(&ty.const_zero());
+        global
+    });
+    Ok((global, ty))
+}
+
+pub(super) fn store_module_nominal_release<'ctx>(
+    context: &'ctx Context, state: &EmitState<'ctx, '_>, anchor: GlobalValue<'ctx>,
+    release: runtime_array::AllocatorRelease<'ctx>,
+) -> Result<(), String> {
+    let (slot, ty) = module_nominal_release_slot(context, state.module, anchor)?;
+    let mut record = ty.const_zero();
+    for (i, pointer) in [release.code, release.environment, release.drop_view].into_iter().enumerate() {
+        record = state.builder.build_insert_value(record, pointer, i as u32, "module_owner_field")
+            .map_err(builder_error)?.into_struct_value();
+    }
+    state.builder.build_store(slot.as_pointer_value(), record).map_err(builder_error)?;
+    Ok(())
+}
+
+pub(super) fn finish_module_nominal<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, anchor: GlobalValue<'ctx>, ty: &ScalarType,
+) -> Result<(), String> {
+    let (slot, receipt_type) = module_nominal_release_slot(context, state.module, anchor)?;
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or("module object retirement outside a function")?;
+    let retire = context.append_basic_block(function, "module_owner_retire");
+    let resume = context.append_basic_block(function, "module_owner_done");
+    let anchor = anchor.as_pointer_value();
+    let backing = state.builder.build_load(anchor.get_type(), anchor, "module_owner_backing")
+        .map_err(builder_error)?.into_pointer_value();
+    let present = state.builder.build_is_not_null(backing, "module_owner_present")
+        .map_err(builder_error)?;
+    state.builder.build_conditional_branch(present, retire, resume).map_err(builder_error)?;
+    state.builder.position_at_end(retire);
+    let record = state.builder.build_load(receipt_type, slot.as_pointer_value(), "module_owner_receipt")
+        .map_err(builder_error)?.into_struct_value();
+    let item = |index| state.builder.build_extract_value(record, index, "module_owner_load")
+        .map_err(builder_error).map(|value| value.into_pointer_value());
+    let release = runtime_array::AllocatorRelease {
+        code: item(0)?, environment: item(1)?, drop_view: item(2)?,
+    };
+    // Clear the published anchor before invoking user code during retirement.
+    state.builder.build_store(anchor, backing.get_type().const_null()).map_err(builder_error)?;
+    state.builder.build_store(slot.as_pointer_value(), receipt_type.const_zero()).map_err(builder_error)?;
+    runtime_array::drop_inline_owners(context, state, backing, ty)?;
+    runtime_array::call_captured_release(context, state, backing, release)?;
+    state.builder.build_unconditional_branch(resume).map_err(builder_error)?;
+    state.builder.position_at_end(resume);
+    Ok(())
+}
+
 fn default_object_release<'ctx>(context: &'ctx Context, state: &EmitState<'ctx, '_>)
     -> Result<runtime_array::AllocatorRelease<'ctx>, String>
 {

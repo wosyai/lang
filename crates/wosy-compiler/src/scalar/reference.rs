@@ -192,7 +192,8 @@ pub(super) fn analyze_program_references(
     program: &ScalarProgram,
     call_sites: &ModuleCallSites,
 ) -> ProgramReferenceResults {
-    let (mut updates, mut errors) = derive_and_converge_program_references(program, call_sites);
+    let (mut updates, mut errors, mut startup_lexical) =
+        derive_and_converge_program_references(program, call_sites);
     if errors.is_empty() {
         errors.extend(specialize_reference_results(
             &mut [ModuleReferenceView {
@@ -204,17 +205,19 @@ pub(super) fn analyze_program_references(
             &program.enums,
         ));
     }
-    let startup_lexical = if errors.is_empty() {
-        let contracts = collect_region_contracts(&[ModuleReferenceView {
+    if errors.is_empty() {
+        let views = [ModuleReferenceView {
             source: &program.source, items: &program.items, results: &mut updates,
-        }]);
+        }];
+        let contracts = collect_region_contracts(&views);
+        let module_retirements = ModuleRetirementEffects::collect(&views, &[&startup_lexical]);
         validate_initializer_region_returns(&call_sites.initialization, &program.items, &program.structs, &contracts, &mut errors);
         let allocations = startup_fallible::collect(&program.source, &program.items);
-        validate_initializer_fallible_arrays(&call_sites.initialization, &program.items, &allocations, &mut errors);
-        let mut roots = derive_initializer_lexical_flows(&call_sites.initialization, &program.items, &program.structs, &program.enums, &mut errors);
-        for root in &mut roots { finalize_lexical_regions(root, &contracts, &mut errors); }
-        roots
-    } else { Vec::new() };
+        validate_initializer_fallible_arrays(&call_sites.initialization, &program.items, &allocations, &module_retirements, &mut errors);
+        for root in &mut startup_lexical {
+            finalize_lexical_regions(root, &contracts, &module_retirements, &mut errors);
+        }
+    }
     ProgramReferenceResults { updates, errors, startup_lexical }
 }
 
@@ -224,6 +227,7 @@ fn derive_and_converge_program_references(
 ) -> (
     Vec<(usize, FunctionReferenceResult)>,
     Vec<ReferenceAnalysisError>,
+    Vec<PreparedLexicalFlow>,
 ) {
     let (mut updates, mut errors) = derive_module_reference_origins(
         &program.source,
@@ -233,6 +237,9 @@ fn derive_and_converge_program_references(
         &program.enums,
         false,
     );
+    let startup = if errors.is_empty() {
+        derive_initializer_lexical_flows(&call_sites.initialization, &program.items, &program.structs, &program.enums, &mut errors)
+    } else { Vec::new() };
     if errors.is_empty() {
         errors.extend(resolve_reference_output_contracts(&mut [
             ModuleReferenceView {
@@ -240,9 +247,9 @@ fn derive_and_converge_program_references(
                 items: &program.items,
                 results: &mut updates,
             },
-        ]));
+        ], &[&startup]));
     }
-    (updates, errors)
+    (updates, errors, startup)
 }
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
@@ -1968,8 +1975,19 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     argument_points.push(self.cursor.expect("evaluated call argument"));
                     if position == 0 && target == ResolvedCallTarget::Core(CoreOperationId::Free) {
                         match argument {
-                            ScalarExpression::CheckedAddress { .. } => {
-                                checked_release_address = self.cursor
+                            ScalarExpression::CheckedAddress { place, .. } => {
+                                checked_release_address = self.cursor;
+                                let place_node = self.place_ordinal(
+                                    OccurrenceParent::Expression(ordinal), OccurrenceEdge::ExpressionPlace,
+                                );
+                                if matches!(place, ScalarPlace::Name { .. } | ScalarPlace::Field { .. }) {
+                                    if let Some(binding) = self.module_fallible_place(place_node) {
+                                        let declaration = SourceSpan::new(binding.source.clone(), binding.declaration_span);
+                                        if self.call_sites.owned_fallible_nominals.contains(&declaration) {
+                                            self.cfg.allocations.insert(binding);
+                                        }
+                                    }
+                                }
                             }
                             ScalarExpression::Name { name, span } => {
                                 named_release_binding = match self
@@ -5664,6 +5682,9 @@ fn transfer_reference_facts(
         &mut aggregate::AggregateFlowResult,
     )>,
     mut descriptor: Option<&mut ScalarDescriptorReplay<'_>>,
+    module_retirements: Option<(
+        &ModuleRetirementEffects, Option<&HashMap<CfgPointId, callable_provenance::ProviderSet>>,
+    )>,
 ) -> Vec<ReferenceAnalysisError> {
     let original_points = cfg.initial_points;
     let grouped_installs = original_points
@@ -6140,6 +6161,32 @@ fn transfer_reference_facts(
                         source_span: address_span,
                         reason: ReferenceAnalysisErrorReason::MissingCheckedReferenceOrigin,
                     });
+                }
+            }
+            if let CfgPointKind::Call { output: 0, target, .. } = &point.kind {
+                if let Some((effects, providers)) = module_retirements {
+                    let releases = effects.for_call(target, providers.and_then(|points| points.get(&id)));
+                    for (binding, place) in releases.iter().flat_map(|places| places.iter()) {
+                        let origins = conflicting_live_loan(original_points, cfg.facts, &state, id, place, None);
+                        if !origins.is_empty() {
+                            errors.push(ReferenceAnalysisError::ConflictingPlace {
+                                source_span: point.source_span.clone(), origins,
+                            });
+                        }
+                        if let Some(status) = state.fallible_status.get_mut(binding) { *status = None; }
+                        let belongs = |origin: &ReferenceOriginId| match &cfg.facts[origin.0] {
+                            ReferenceOrigin::Fresh { loan, .. } | ReferenceOrigin::ModuleStorage { loan }
+                            | ReferenceOrigin::BorrowedFrom { loan, .. } => &loan.origin_place.binding == binding,
+                            _ => false,
+                        };
+                        for (_, values) in &mut state.point_values.0 {
+                            values.retain(|origin| !belongs(origin));
+                        }
+                        for values in state.bindings.values_mut() {
+                            values.retain(|origin| !belongs(origin));
+                        }
+                        state.projected.retain(|row| &row.place.binding != binding);
+                    }
                 }
             }
             let affected = match &point.kind {
@@ -7254,6 +7301,7 @@ struct CallDeclarationHeaders<'a> {
     value_tokens: HashMap<&'a str, ByteSpan>,
     inferred_tokens: HashSet<&'a str>,
     fallible_arrays: HashMap<ByteSpan, ByteSpan>,
+    fallible_nominal_owners: HashMap<ByteSpan, Option<&'a ScalarExpression>>,
 }
 
 struct CallBindingHeader<'a> {
@@ -7313,6 +7361,11 @@ impl<'a> CallDeclarationIndex<'a> {
                         if matches!(binding.declared_type, ScalarType::RuntimeArray { .. } | ScalarType::Array { .. } | ScalarType::Struct(_)) {
                             if let Some(operator) = binding.fallible_allocation_span {
                                 headers.fallible_arrays.insert(binding.name_span, operator);
+                                if let [receiver] = binding.receivers.as_slice() {
+                                    if matches!(receiver.ty, ScalarType::Array { .. } | ScalarType::Struct(_)) {
+                                        headers.fallible_nominal_owners.insert(receiver.name_span, receiver.allocator.as_ref());
+                                    }
+                                }
                             }
                         }
                         headers
@@ -7939,6 +7992,7 @@ pub(super) struct FunctionCallSites {
     pub(super) allocation_length_call_targets: HashMap<OccurrenceOrdinal, ResolvedCallTarget>,
     pub(super) checked_call_signatures: HashMap<OccurrenceOrdinal, CheckedCallSignature>,
     fallible_module_storage: HashMap<SourceSpan, ByteSpan>,
+    owned_fallible_nominals: HashSet<SourceSpan>,
     plain_names: PlainNameFacts,
     named_place_roots: NamedPlaceRootFacts,
     direct_destinations: DirectDestinationFacts,
@@ -10348,6 +10402,32 @@ fn walk_callable_source(
                 let site = SourceSpan::new((*source).clone(), *declaration);
                 resolver.structure.fallible_module_uses.contains_key(&site).then_some((site, *operator))
             })).collect(),
+        owned_fallible_nominals: declarations.modules.iter().flat_map(|(source, members)| {
+            let declarations = &declarations;
+            members.fallible_nominal_owners.iter().filter_map(move |(span, allocator)| {
+                let independently_owned = match allocator {
+                    None => true,
+                    Some(expression) => {
+                        let storage = match expression {
+                            ScalarExpression::Name { name, .. } => members.bindings.get(name.as_str()),
+                            ScalarExpression::Member { receiver, name, .. } => {
+                                members.namespaces.get(receiver.as_str())
+                                    .and_then(|module| declarations.modules.get(*module))
+                                    .and_then(|module| module.bindings.get(name.as_str()))
+                            }
+                            _ => None,
+                        };
+                        let record = storage.and_then(|storage| match storage.ty {
+                            ScalarType::Struct(id) => declarations.structs.get(id).copied(),
+                            _ => None,
+                        });
+                        record.and_then(super::allocator_protocol).is_some_and(|protocol|
+                            matches!(protocol.release, super::AllocatorReleaseMode::Individual(_)))
+                    }
+                };
+                independently_owned.then(|| SourceSpan::new((*source).clone(), *span))
+            })
+        }).collect(),
         plain_names: resolver.plain_names,
         named_place_roots: resolver.named_place_roots,
         direct_destinations: resolver.direct_destinations,
@@ -10547,9 +10627,8 @@ pub(super) fn analyze_project_references_with_call_points(
     call_sites: &ProjectCallSiteResults,
     capture_call_points: bool,
 ) -> ProjectReferenceResults {
-    let (mut updates, mut errors, inventory) =
+    let (mut updates, mut errors, inventory, mut startup_lexical) =
         derive_and_converge_project_references(modules, call_sites, capture_call_points);
-    let mut startup_lexical = BTreeMap::new();
     if errors.is_empty() && !modules.is_empty() {
         let (structs, enums) =
             inventory.expect("successful module call lookup built aggregate inventory");
@@ -10564,17 +10643,20 @@ pub(super) fn analyze_project_references_with_call_points(
         errors.extend(specialize_reference_results(&mut views, &structs, &enums));
         if errors.is_empty() {
             let contracts = collect_region_contracts(&views);
+            let module_retirements = ModuleRetirementEffects::collect(
+                &views, &startup_lexical.values().map(Vec::as_slice).collect::<Vec<_>>(),
+            );
             let allocations = modules.iter().flat_map(|module|
                 startup_fallible::collect(&module.source, &module.items)
             ).collect();
             for (index, module) in modules.iter().enumerate() {
                 let Some(region) = call_sites.initialization_region(index) else { continue; };
                 validate_initializer_region_returns(region, &module.items, &structs, &contracts, &mut errors);
-                validate_initializer_fallible_arrays(region, &module.items, &allocations, &mut errors);
-                let mut roots = derive_initializer_lexical_flows(region, &module.items, &structs, &enums, &mut errors);
-                for root in &mut roots { finalize_lexical_regions(root, &contracts, &mut errors); }
-                if !roots.is_empty() {
-                    startup_lexical.insert(index, roots);
+                validate_initializer_fallible_arrays(region, &module.items, &allocations, &module_retirements, &mut errors);
+                if let Some(roots) = startup_lexical.get_mut(&index) {
+                    for root in roots {
+                        finalize_lexical_regions(root, &contracts, &module_retirements, &mut errors);
+                    }
                 }
             }
         }
@@ -10590,9 +10672,18 @@ fn derive_and_converge_project_references(
     Vec<(usize, Vec<(usize, FunctionReferenceResult)>)>,
     Vec<ReferenceAnalysisError>,
     Option<(Vec<ScalarStruct>, Vec<ScalarEnum>)>,
+    BTreeMap<usize, Vec<PreparedLexicalFlow>>,
 ) {
     let (mut updates, mut errors, inventory) =
         derive_project_reference_origins(modules, call_sites, capture_call_points);
+    let mut startup = BTreeMap::new();
+    if let Some((structs, enums)) = inventory.as_ref().filter(|_| errors.is_empty()) {
+        for (index, module) in modules.iter().enumerate() {
+            let Some(region) = call_sites.initialization_region(index) else { continue; };
+            let roots = derive_initializer_lexical_flows(region, &module.items, structs, enums, &mut errors);
+            if !roots.is_empty() { startup.insert(index, roots); }
+        }
+    }
     if errors.is_empty() {
         let mut views = updates
             .iter_mut()
@@ -10602,9 +10693,11 @@ fn derive_and_converge_project_references(
                 results,
             })
             .collect::<Vec<_>>();
-        errors.extend(resolve_reference_output_contracts(&mut views));
+        errors.extend(resolve_reference_output_contracts(
+            &mut views, &startup.values().map(Vec::as_slice).collect::<Vec<_>>(),
+        ));
     }
-    (updates, errors, inventory)
+    (updates, errors, inventory, startup)
 }
 
 fn derive_project_reference_origins(
@@ -10824,9 +10917,10 @@ fn transfer_function_output_contracts<'a>(
     inputs: &mut HashMap<CfgPointId, &'a [ReferenceOrigin]>,
     replays: &mut Vec<ReferenceContractReplay>,
     cursor: &mut usize,
+    module_retirements: &ModuleRetirementEffects,
 ) {
     for arm in &mut result.arms {
-        transfer_function_output_contracts(arm, previous, contracts, inputs, replays, cursor);
+        transfer_function_output_contracts(arm, previous, contracts, inputs, replays, cursor, module_retirements);
     }
     let index = *cursor;
     *cursor += 1;
@@ -10840,7 +10934,7 @@ fn transfer_function_output_contracts<'a>(
                     ..
                 }).then_some(point.id)
             }).collect(),
-            indirect_calls: std::mem::take(&mut result.indirect_providers),
+            indirect_calls: result.indirect_providers.clone(),
             ..ReferenceContractReplay::default()
         });
     }
@@ -10933,6 +11027,7 @@ fn transfer_function_output_contracts<'a>(
             selected_inputs,
             None,
             descriptor.as_mut(),
+            Some((module_retirements, Some(&replay.indirect_calls))),
         );
         #[cfg(test)]
         {
@@ -10986,6 +11081,143 @@ fn transfer_function_output_contracts<'a>(
 
 type RegionCallableKey = (SourceIdentity, ByteSpan, Option<usize>);
 
+type ModuleRetiredPlaces = BTreeMap<ReferenceBindingId, ReferencePlaceId>;
+
+#[derive(Default)]
+struct ModuleRetirementEffects {
+    direct: HashMap<RegionCallableKey, ModuleRetiredPlaces>,
+    indirect: ModuleRetiredPlaces,
+}
+
+impl ModuleRetirementEffects {
+    fn key(source: &SourceIdentity, span: ByteSpan, concrete: &ConcreteCallSelection) -> RegionCallableKey {
+        (source.clone(), span, match concrete {
+            ConcreteCallSelection::Declaration => None,
+            ConcreteCallSelection::Overload(selection) => Some(selection.arm_index),
+        })
+    }
+
+    fn for_target(&self, target: &ResolvedCallTarget) -> Option<&ModuleRetiredPlaces> {
+        match target {
+            ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete } =>
+                self.direct.get(&Self::key(source, *declaration_span, concrete)),
+            ResolvedCallTarget::LocalCallable(_) | ResolvedCallTarget::CallableField { .. }
+                | ResolvedCallTarget::ExternCallable { .. } => Some(&self.indirect),
+            ResolvedCallTarget::Core(_) => None,
+        }
+    }
+
+    fn for_call(
+        &self, target: &ResolvedCallTarget, providers: Option<&callable_provenance::ProviderSet>,
+    ) -> Option<std::borrow::Cow<'_, ModuleRetiredPlaces>> {
+        if matches!(target, ResolvedCallTarget::LocalCallable(_) | ResolvedCallTarget::CallableField { .. }) {
+            if let Some(known) = providers.and_then(callable_provenance::ProviderSet::known) {
+                let mut selected = ModuleRetiredPlaces::new();
+                for provider in known {
+                    let key = match provider {
+                        callable_provenance::CallableProvider::Declared { declaration, selection } =>
+                            Self::key(&declaration.source, declaration.range, selection),
+                        callable_provenance::CallableProvider::Lexical(body) =>
+                            (body.source.clone(), body.range, None),
+                    };
+                    let Some(summary) = self.direct.get(&key) else {
+                        return Some(std::borrow::Cow::Borrowed(&self.indirect));
+                    };
+                    selected.extend(summary.clone());
+                }
+                return Some(std::borrow::Cow::Owned(selected));
+            }
+        }
+        self.for_target(target).map(std::borrow::Cow::Borrowed)
+    }
+
+    fn for_initializer(&self, target: &ModuleInitializationCallTarget) -> Option<&ModuleRetiredPlaces> {
+        match target {
+            ModuleInitializationCallTarget::Core(_) => None,
+            ModuleInitializationCallTarget::Direct { declaration, concrete } =>
+                self.direct.get(&Self::key(&declaration.source, declaration.range, concrete)),
+            ModuleInitializationCallTarget::Generic { declaration, .. } =>
+                self.direct.get(&(declaration.source.clone(), declaration.range, None)),
+            ModuleInitializationCallTarget::Extern(_) | ModuleInitializationCallTarget::CallableBinding(_)
+                | ModuleInitializationCallTarget::CallableField { .. } => Some(&self.indirect),
+        }
+    }
+
+    fn collect(modules: &[ModuleReferenceView<'_>], startup: &[&[PreparedLexicalFlow]]) -> Self {
+        fn own(cfg: &ScalarReferenceCfg) -> ModuleRetiredPlaces {
+            cfg.points.iter().filter_map(|point| match &point.kind {
+                CfgPointKind::Release { target: ReleaseTarget::Checked { candidates, .. } } => Some(candidates),
+                _ => None,
+            }).flatten().filter(|candidate|
+                candidate.place.binding.kind == ReferenceBindingKind::ModuleStorage
+                    && candidate.place.projections.is_empty()
+                    && cfg.allocations.contains(&candidate.place.binding))
+                .map(|candidate| (candidate.place.binding.clone(), candidate.place.clone()))
+                .collect()
+        }
+        type Outgoing<'a> = Vec<(&'a ResolvedCallTarget, Option<&'a callable_provenance::ProviderSet>)>;
+        fn outgoing<'a>(
+            cfg: &'a ScalarReferenceCfg, providers: Option<&'a HashMap<CfgPointId, callable_provenance::ProviderSet>>,
+        ) -> Outgoing<'a> {
+            cfg.initial_points.iter().filter_map(|point| match &point.kind {
+                CfgPointKind::Call { output: 0, target, .. } =>
+                    Some((target, providers.and_then(|sites| sites.get(&point.id)))),
+                _ => None,
+            }).collect()
+        }
+        fn lexical<'a>(
+            source: Option<&SourceIdentity>, roots: &'a [PreparedLexicalFlow], effects: &mut ModuleRetirementEffects,
+            graph: &mut Vec<(RegionCallableKey, Outgoing<'a>)>,
+        ) {
+            for body in roots {
+                let local = own(&body.cfg);
+                effects.indirect.extend(local.clone());
+                let origin = source.or_else(|| body.cfg.points.first().map(|point| &point.source_span.source));
+                if let Some(origin) = origin {
+                    let key = (origin.clone(), body.span, None);
+                    effects.direct.insert(key.clone(), local);
+                    graph.push((key, outgoing(&body.cfg, None)));
+                }
+                lexical(source, &body.children, effects, graph);
+            }
+        }
+        let mut effects = Self::default();
+        let mut graph = Vec::new();
+        for roots in startup { lexical(None, roots, &mut effects, &mut graph); }
+        for module in modules {
+            for (index, root) in module.results.iter() {
+                let ScalarItem::Function(function) = &module.items[*index] else { unreachable!() };
+                for (arm, body) in std::iter::once((None, root)).chain(
+                    root.arms.iter().enumerate().map(|(i, arm)| (Some(i), arm)))
+                {
+                    let key = (module.source.clone(), function.name_span, arm);
+                    let local = own(&body.cfg);
+                    effects.indirect.extend(local.clone());
+                    effects.direct.insert(key.clone(), local);
+                    lexical(Some(module.source), &body.lexical, &mut effects, &mut graph);
+                    graph.push((key, outgoing(&body.cfg, Some(&body.indirect_providers))));
+                }
+            }
+        }
+        loop {
+            let next = graph.iter().map(|(key, calls)| {
+                let mut summary = effects.direct.get(key).cloned().unwrap_or_default();
+                for (target, providers) in calls {
+                    if let Some(callee) = effects.for_call(target, *providers) {
+                        for (binding, place) in callee.iter() {
+                            summary.entry(binding.clone()).or_insert_with(|| place.clone());
+                        }
+                    }
+                }
+                (key.clone(), summary)
+            }).collect::<HashMap<_, _>>();
+            if next == effects.direct { return effects; }
+            effects.direct = next;
+        }
+    }
+}
+
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct RegionCallShape {
     owners: Vec<usize>,
@@ -11007,9 +11239,10 @@ fn validate_initializer_fallible_arrays(
     region: &ModuleInitializationRegion,
     items: &[ScalarItem],
     allocations: &BTreeSet<ReferenceBindingId>,
+    module_retirements: &ModuleRetirementEffects,
     errors: &mut Vec<ReferenceAnalysisError>,
 ) {
-    match startup_fallible::validate(region, items, allocations) {
+    match startup_fallible::validate(region, items, allocations, module_retirements) {
         Ok(sites) => errors.extend(sites.into_iter().map(|source_span| ReferenceAnalysisError::MissingContext {
             source_span, reason: ReferenceAnalysisErrorReason::FallibleArrayRequiresMaterialization,
         })),
@@ -11346,34 +11579,53 @@ fn collect_region_contracts(modules: &[ModuleReferenceView<'_>]) -> HashMap<Regi
     contracts
 }
 
-fn finalize_lexical_regions(body: &mut PreparedLexicalFlow, contracts: &HashMap<RegionCallableKey, RegionCallShape>, errors: &mut Vec<ReferenceAnalysisError>) {
-        errors.extend(finalized_region_validation(&mut body.cfg, contracts));
-        for child in &mut body.children { finalize_lexical_regions(child, contracts, errors); }
+fn finalize_lexical_regions(
+    body: &mut PreparedLexicalFlow, contracts: &HashMap<RegionCallableKey, RegionCallShape>,
+    module_retirements: &ModuleRetirementEffects, errors: &mut Vec<ReferenceAnalysisError>,
+) {
+    if body.cfg.initial_points.iter().any(|point| matches!(&point.kind,
+        CfgPointKind::Call { output: 0, target, .. }
+            if module_retirements.for_target(target).is_some_and(|effects| !effects.is_empty())))
+    {
+        body.cfg.points.clone_from(&body.cfg.initial_points);
+        errors.extend(transfer_reference_facts(
+            (&mut body.cfg).into(), &BTreeMap::new(), &HashMap::new(), None, None,
+            Some((module_retirements, None)),
+        ));
     }
-fn resolve_region_obligations(modules: &mut [ModuleReferenceView<'_>]) -> Vec<ReferenceAnalysisError> {
+    errors.extend(finalized_region_validation(&mut body.cfg, contracts));
+    for child in &mut body.children { finalize_lexical_regions(child, contracts, module_retirements, errors); }
+}
+fn resolve_region_obligations(
+    modules: &mut [ModuleReferenceView<'_>], module_retirements: &ModuleRetirementEffects,
+) -> Vec<ReferenceAnalysisError> {
     let contracts = collect_region_contracts(modules);
-    fn validate(body: &mut FunctionReferenceResult, contracts: &HashMap<RegionCallableKey, RegionCallShape>, errors: &mut Vec<ReferenceAnalysisError>) {
+    fn validate(
+        body: &mut FunctionReferenceResult, contracts: &HashMap<RegionCallableKey, RegionCallShape>,
+        module_retirements: &ModuleRetirementEffects, errors: &mut Vec<ReferenceAnalysisError>,
+    ) {
         errors.extend(finalized_region_validation(&mut body.cfg, contracts));
-        for inner in &mut body.lexical { finalize_lexical_regions(inner, contracts, errors); }
-        for arm in &mut body.arms { validate(arm, contracts, errors); }
+        for inner in &mut body.lexical { finalize_lexical_regions(inner, contracts, module_retirements, errors); }
+        for arm in &mut body.arms { validate(arm, contracts, module_retirements, errors); }
     }
     let mut errors = Vec::new();
     for module in modules {
         for (_, body) in module.results.iter_mut() {
-            validate(body, &contracts, &mut errors);
+            validate(body, &contracts, module_retirements, &mut errors);
         }
     }
     errors
 }
 
 fn resolve_reference_output_contracts(
-    modules: &mut [ModuleReferenceView<'_>],
+    modules: &mut [ModuleReferenceView<'_>], startup: &[&[PreparedLexicalFlow]],
 ) -> Vec<ReferenceAnalysisError> {
     #[cfg(test)]
     stage_observations::record_output_contracts();
     let mut previous = ReferenceOutputContracts::default();
     let mut contracts = ReferenceOutputContracts::default();
     let mut replays = Vec::new();
+    let module_retirements = ModuleRetirementEffects::collect(modules, startup);
     loop {
         let mut inputs = HashMap::new();
         let mut cursor = 0;
@@ -11381,6 +11633,7 @@ fn resolve_reference_output_contracts(
             for (_, result) in module.results.iter_mut() {
                 transfer_function_output_contracts(
                     result, &previous, &contracts, &mut inputs, &mut replays, &mut cursor,
+                    &module_retirements,
                 );
             }
         }
@@ -11403,7 +11656,7 @@ fn resolve_reference_output_contracts(
         if next == contracts.rows {
             let mut errors = replays.into_iter().flat_map(|replay| replay.errors).collect::<Vec<_>>();
             if errors.is_empty() {
-                errors.extend(resolve_region_obligations(modules));
+                errors.extend(resolve_region_obligations(modules, &module_retirements));
             }
             return errors;
         }
@@ -11625,6 +11878,7 @@ fn derive_function_specialized_copy_policies(
                     },
                     &deferred,
                     &HashMap::new(),
+                    None,
                     None,
                     None,
                 );
@@ -12168,7 +12422,7 @@ fn build_reference_body_cfg(
             call_sites,
             &mut aggregate,
         ));
-        let provisional = transfer_reference_facts((&mut builder.cfg).into(), &BTreeMap::new(), &HashMap::new(), flow, None);
+        let provisional = transfer_reference_facts((&mut builder.cfg).into(), &BTreeMap::new(), &HashMap::new(), flow, None, None);
         if builder.region_plan.has_facts() {
             builder.cfg.kinded_region_plan = Some(Box::new(std::mem::take(&mut builder.region_plan)));
         }
@@ -12406,7 +12660,7 @@ if (result != 3) { core.system_panic(); };
             let (validated, typing) = super::super::typecheck_scalar_program_with_occurrences(declarations, target);
             assert!(validated.diagnostics.is_empty(), "{:?}", validated.diagnostics);
             let tree = resolve_program_call_sites_with_occurrences(&validated.program, typing).unwrap();
-            let (computed, errors) = derive_and_converge_program_references(&validated.program, &tree);
+            let (computed, errors, _) = derive_and_converge_program_references(&validated.program, &tree);
             assert!(errors.is_empty(), "{errors:?}");
             let (_, function) = computed.iter().find(|(index, _)| {
                 matches!(&validated.program.items[*index],
@@ -12458,7 +12712,7 @@ i32(i32) enclosing = fn(bias) {
         let nodes = super::super::control::CallableBodyCallNodes::bind(&source, &outer.body, sites, None).unwrap();
         let constructions = nodes.lexical_constructions();
         assert_eq!(constructions.len(), 2);
-        let (installed, failures) = derive_and_converge_program_references(&validated.program, &prepared);
+        let (installed, failures, _) = derive_and_converge_program_references(&validated.program, &prepared);
         assert!(failures.is_empty(), "{failures:?}");
         let (_, parent_flow) = installed.iter().find(|(index, _)| *index == 1).unwrap();
         for entry in constructions {

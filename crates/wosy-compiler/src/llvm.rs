@@ -330,7 +330,7 @@ struct EmitState<'ctx, 'module> {
     automatic_return_result_owners: BTreeMap<String, ScalarAutomaticReturnResult>,
     globals: &'module GlobalNames<'ctx, 'module>,
     all_globals: &'module BTreeMap<String, GlobalStorage<'ctx>>,
-    module_nominal_lifetimes: Vec<(PointerValue<'ctx>, ownership::NamedObjectStorage<'ctx>, PointerValue<'ctx>, ScalarType, bool)>,
+    module_nominal_lifetimes: Vec<(GlobalValue<'ctx>, ScalarType, bool)>,
     unit_values: &'module BTreeSet<&'module str>,
     project_names: Option<&'module ProjectNames<'ctx, 'module>>,
     structs: &'module [&'module ScalarStruct],
@@ -3691,8 +3691,8 @@ fn emit_main<'ctx, 'module>(
     release_scope_runtime_array_owners(context, &mut state, &BTreeMap::new())?;
     release_automatic_return_result_owners(context, &mut state, &BTreeMap::new())?;
     if !keep_exported_globals {
-        for (_, allocation, live, ty, _) in std::mem::take(&mut state.module_nominal_lifetimes).into_iter().rev() {
-            allocation.finish(context, &mut state, live, &ty)?;
+        for (anchor, ty, _) in std::mem::take(&mut state.module_nominal_lifetimes).into_iter().rev() {
+            ownership::finish_module_nominal(context, &mut state, anchor, &ty)?;
         }
     }
     if let Some(lifetime) = &mut state.capture_lifetimes {
@@ -4092,8 +4092,8 @@ fn emit_project_main<'ctx, 'module>(
     release_scope_runtime_array_owners(context, &mut state, &BTreeMap::new())?;
     release_automatic_return_result_owners(context, &mut state, &BTreeMap::new())?;
     if !keep_exported_globals {
-        for (_, allocation, live, ty, _) in std::mem::take(&mut state.module_nominal_lifetimes).into_iter().rev() {
-            allocation.finish(context, &mut state, live, &ty)?;
+        for (anchor, ty, _) in std::mem::take(&mut state.module_nominal_lifetimes).into_iter().rev() {
+            ownership::finish_module_nominal(context, &mut state, anchor, &ty)?;
         }
     }
     if let Some(lifetime) = &mut state.capture_lifetimes {
@@ -4158,9 +4158,10 @@ fn emit_nominal_module_binding<'ctx, 'module>(
         .ok_or("materialized module binding lost physical storage")?;
     state.builder.build_store(anchor, *allocated).map_err(builder_error)?;
     if !state.storage.region_members.iter().any(|(member, _, _)| member == allocated) {
-        let (allocation, live) = state.storage.named_object_owners.get(allocated)
+        let (allocation, _) = state.storage.named_object_owners.get(allocated)
             .copied().ok_or("materialized module binding lost its exact retirement receipt")?;
-        state.module_nominal_lifetimes.push((anchor, allocation, live, receiver.ty.clone(),
+        ownership::store_module_nominal_release(context, state, *global, allocation.release)?;
+        state.module_nominal_lifetimes.push((*global, receiver.ty.clone(),
             binding.fallible_allocation_span.is_some()));
     }
     Ok(true)
