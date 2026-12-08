@@ -2557,10 +2557,10 @@ index 0000000..0a1c974
 +}
 diff --git b/crates/wosy-cli/src/canonical_check_owner.rs b/crates/wosy-cli/src/canonical_check_owner.rs
 new file mode 100644
-index 0000000..0b8cdda
+index 0000000..27d4348
 --- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_owner.rs
-@@ -0,0 +1,452 @@
+@@ -0,0 +1,457 @@
 +//! Installed Check owner. The peer supplies observed authored CST only.
 +//! This owner derives and evaluates the selected compiler queries, then
 +//! releases sealed inert output only after committing confirmed query roots.
@@ -2723,6 +2723,7 @@ index 0000000..0b8cdda
 +        graph: NodeId(*graph.finalize().as_bytes()),
 +        configuration: NodeId(selected.manifest_digest),
 +        epoch,
++        comptime: None,
 +    };
 +    Ok(AcceptedCheck { selection, files, graph: selected.graph, captured, typed: selected.typed })
 +}
@@ -2909,9 +2910,9 @@ index 0000000..0b8cdda
 +    async fn bind_inputs(
 +        storage: &SourceStorageWorker, selected: &wosy_daemon::CanonicalCheckSelection,
 +        typed: Option<TypedCheckInputAuthority>, captured: &mut CapturedCheck, manifest: &str,
-+    ) -> Result<()> {
++    ) -> Result<Option<NodeId>> {
 +        use wosy_daemon::{BaseCstAdmissionLimits, BuildSourceOpening};
-+        let Some(request) = typed else { return Ok(()); };
++        let Some(request) = typed else { return Ok(None); };
 +        if request.project != selected.project || request.target != selected.target
 +            || request.profile != selected.profile
 +        {
@@ -2933,7 +2934,7 @@ index 0000000..0b8cdda
 +            request.result, configuration, limits, usize::MAX, request.overrides).await?
 +            .ok_or("configured Check has no verified typed inputs for this result")?;
 +        captured.comptime = Some(values);
-+        Ok(())
++        Ok(Some(request.result))
 +    }
 +
 +    send(w, &"ready")?;
@@ -2961,9 +2962,11 @@ index 0000000..0b8cdda
 +        artifact.exports.clone());
 +    let primary_selection = accepted.selection.clone();
 +    let primary_typed = accepted.typed.take();
-+    let (owner, mut captured) = admit(accepted, project, configuration, layout, opaque, exports,
++    let (mut owner, mut captured) = admit(accepted, project, configuration, layout, opaque, exports,
 +        demand.main_flow_only, declared.as_ref(), None)?;
-+    bind_inputs(storage, &primary_selection, primary_typed.clone(), &mut captured, manifest.raw()).await?;
++    owner.bind_verified_comptime(bind_inputs(
++        storage, &primary_selection, primary_typed.clone(), &mut captured, manifest.raw(),
++    ).await?);
 +    let mut states = vec![owner];
 +    let mut contexts = vec![captured];
 +    for dependency in dependencies {
@@ -2981,10 +2984,12 @@ index 0000000..0b8cdda
 +            }).await? else { return Ok(()); };
 +        let dependency_selection = accepted.selection.clone();
 +        let dependency_typed = accepted.typed.take();
-+        let (owner, mut captured) = admit(accepted, dependency.project, dependency.configuration,
++        let (mut owner, mut captured) = admit(accepted, dependency.project, dependency.configuration,
 +            dependency.layout, dependency.opaque_artifact, dependency.exports, false,
 +            Some(&dependency.source_directory), dependency.git_checkout.as_ref())?;
-+        bind_inputs(storage, &dependency_selection, dependency_typed, &mut captured, dependency.manifest.raw()).await?;
++        owner.bind_verified_comptime(bind_inputs(
++            storage, &dependency_selection, dependency_typed, &mut captured, dependency.manifest.raw(),
++        ).await?);
 +        states.push(owner);
 +        contexts.push(captured);
 +    }
@@ -3015,10 +3020,10 @@ index 0000000..0b8cdda
 +}
 diff --git b/crates/wosy-cli/src/canonical_check_queries.rs b/crates/wosy-cli/src/canonical_check_queries.rs
 new file mode 100644
-index 0000000..0fdf2c0
+index 0000000..4e4e128
 --- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_queries.rs
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,272 @@
 +//! The daemon-owned evaluator supplies typed query identities to its
 +//! internal storage worker, never to or from the external command peer.
 +use std::collections::BTreeMap;
@@ -3117,6 +3122,12 @@ index 0000000..0fdf2c0
 +                Reply::Recorded
 +            }
 +        })
++    }
++
++    pub(super) fn bind_verified_comptime(&mut self, result: Option<NodeId>) {
++        // Keep reusable individual proofs keyed by their actual inputs,
++        // while selecting only this terminal's credited set of proofs.
++        self.selection.comptime = result;
 +    }
 +
 +    async fn commit(self, storage: &SourceStorageWorker) -> Result<NodeId> {
@@ -5015,10 +5026,10 @@ index 0000000..4f7ca25
 +}
 diff --git b/crates/wosy-cli/src/daemon_limits.rs b/crates/wosy-cli/src/daemon_limits.rs
 new file mode 100644
-index 0000000..7a43dfd
+index 0000000..762b32a
 --- /dev/null
 +++ b/crates/wosy-cli/src/daemon_limits.rs
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,76 @@
 +//! Resource settings belong to the installed owner, not project commands.
 +//! The launcher forwards only the exact keys accepted by this parser.
 +use std::{ffi::OsString, io, num::NonZeroUsize};
@@ -5026,13 +5037,17 @@ index 0000000..7a43dfd
 +const CACHE: &str = "WOSY_DAEMON_BLOCK_CACHE_BYTES";
 +const TABLE: &str = "WOSY_DAEMON_MEMTABLE_BYTES";
 +const BACKLOG: &str = "WOSY_DAEMON_MEMTABLE_BACKLOG";
++const PREPARATION: &str = "WOSY_DAEMON_RETAINED_PREPARATION_BYTES";
++const ARCHIVE: &str = "WOSY_DAEMON_ARCHIVE_RECORDS";
 +const READERS: &str = "WOSY_DAEMON_STORAGE_SLOTS";
-+pub const ENV_KEYS: [&str; 4] = [CACHE, TABLE, BACKLOG, READERS];
++pub const ENV_KEYS: [&str; 6] = [CACHE, TABLE, BACKLOG, READERS, ARCHIVE, PREPARATION];
 +
 +pub struct DaemonLimits {
 +    pub block_cache_bytes: u64,
 +    pub memtables: Option<(NonZeroUsize, NonZeroUsize)>,
 +    pub storage_slots: NonZeroUsize,
++    pub archive_records: NonZeroUsize,
++    pub preparation_bytes: Option<NonZeroUsize>,
 +}
 +
 +impl DaemonLimits {
@@ -5064,7 +5079,10 @@ index 0000000..7a43dfd
 +        if storage_slots.get() > tokio::sync::Semaphore::MAX_PERMITS {
 +            return Err(io::Error::new(io::ErrorKind::InvalidInput, "WOSY_DAEMON_STORAGE_SLOTS exceeds the worker limit"));
 +        }
-+        Ok(Self { block_cache_bytes, memtables, storage_slots })
++        let archive_records = integer(env(ARCHIVE), ARCHIVE)?
++            .unwrap_or(NonZeroUsize::new(262_144).expect("positive default census budget"));
++        let preparation_bytes = integer(env(PREPARATION), PREPARATION)?;
++        Ok(Self { block_cache_bytes, memtables, storage_slots, archive_records, preparation_bytes })
 +    }
 +}
 +
@@ -5978,7 +5996,7 @@ index 0000000..c7aa428
 +    }
 +}
 diff --git a/crates/wosy-cli/src/embedded_check/INSTALLATION_CONTRACT.md b/crates/wosy-cli/src/embedded_check/INSTALLATION_CONTRACT.md
-index ae9c58c..e8ff22a 100644
+index ae9c58c..1a12ab9 100644
 --- a/crates/wosy-cli/src/embedded_check/INSTALLATION_CONTRACT.md
 +++ b/crates/wosy-cli/src/embedded_check/INSTALLATION_CONTRACT.md
 @@ -2,11 +2,10 @@
@@ -6022,7 +6040,7 @@ index ae9c58c..e8ff22a 100644
  
  The two-pin integration patch and reproduction instructions live in
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
-@@ -85,3 +79,14 @@ restoring independent providers, with exactly the cold diagnostics. This
+@@ -85,3 +79,24 @@ restoring independent providers, with exactly the cold diagnostics. This
  is observed for typed startup integer queries and admitted pure Boolean
  queries, not for every preparation step, named proof, or Check mode. Parse, Build, Check, and Run
  do not yet share one fully incremental preparation graph.
@@ -6037,12 +6055,22 @@ index ae9c58c..e8ff22a 100644
 +parallelism. `WOSY_DAEMON_BLOCK_CACHE_BYTES` defaults to 8 MiB and can be zero
 +to disable that pool. These settings are not a cap on compiler RSS and do not
 +alter what any Check proves. They do not change an already-running daemon.
++
++The owner also accepts `WOSY_DAEMON_ARCHIVE_RECORDS` (default 262144)
++as a per-census graph maintenance budget. Scoped old roots are withdrawn
++only when unselected and unpinned. Periodic housekeeping obtains exclusive
++custody only when no command or query owns the graph; it never deletes
++authored source, build outputs, or unknown paths.
++
++`WOSY_DAEMON_RETAINED_PREPARATION_BYTES` can bound bytes retained across
++prepared compiler queries. A preparation which would exceed it is explicitly
++refused without changing the prior accounting, graph, or proof outcomes.
 diff --git b/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..75acbd8
+index 0000000..1f0b2ec
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1787 @@
+@@ -0,0 +1,1788 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -6826,6 +6854,7 @@ index 0000000..75acbd8
 +                graph: NodeId(*blake3::hash(&serde_json::to_vec(&graph).unwrap()).as_bytes()),
 +                configuration: NodeId(*blake3::hash(manifest.raw().as_bytes()).as_bytes()),
 +                epoch: NodeId(*blake3::hash(label.as_bytes()).as_bytes()),
++                comptime: None,
 +            };
 +            let (comptime, changed) = if label == "wasm-typed" {
 +                let source = cst.source.clone();
@@ -9481,7 +9510,7 @@ index 9974f86..bb4ffd2 100644
          root: &std::path::Path,
          project: &ProjectContext,
 diff --git a/crates/wosy-cli/src/main_flow_owner.rs b/crates/wosy-cli/src/main_flow_owner.rs
-index 17d97ab..bc7984b 100644
+index 17d97ab..34be51a 100644
 --- a/crates/wosy-cli/src/main_flow_owner.rs
 +++ b/crates/wosy-cli/src/main_flow_owner.rs
 @@ -1,36 +1,69 @@
@@ -9571,7 +9600,7 @@ index 17d97ab..bc7984b 100644
              || !request.root.is_absolute()
              || request.root.canonicalize()? != request.root {
              return Err("invalid installed Check owner request".into());
-@@ -63,10 +97,173 @@ mod linux {
+@@ -63,10 +97,234 @@ mod linux {
          let actual=blake3::Hasher::new().update_reader(&provider)?.finalize();
          if actual!=hash{return Err("canonical evaluator differs from its declared image".into())}
          socket.set_read_timeout(None)?;
@@ -9638,27 +9667,80 @@ index 17d97ab..bc7984b 100644
 +        }
 +    }
 +
++    struct OwnerResources {
++        graph: std::sync::Arc<wosy_daemon::SourceStore>,
++        storage: Option<wosy_daemon::SourceStorageWorker>,
++        next_reclaim: std::time::Instant,
++    }
++
++    // A nonblocking attempt to acquire exclusive custody. An open compiler
++    // command wins; a timed-out query that still owns the store also wins.
++    // Only existing retired markers nominate physical graph maintenance.
++    fn maintain_idle(
++        shared: &std::sync::RwLock<OwnerResources>, handle: &tokio::runtime::Handle,
++        limits: &wosy_cli::daemon_limits::DaemonLimits, workers: std::num::NonZeroUsize,
++    ) -> OwnerResult<()> {
++        let Ok(mut owner) = shared.try_write() else { return Ok(()); };
++        let now = std::time::Instant::now();
++        if now < owner.next_reclaim { return Ok(()); }
++        drop(owner.storage.take());
++        if let Some(graph) = std::sync::Arc::get_mut(&mut owner.graph) {
++            let result = handle.block_on(graph.maintain_idle_withdrawn_archives(
++                workers, limits.archive_records, Duration::from_secs(3600),
++            ));
++            if let Err(error) = result {
++                eprintln!("compiler archive housekeeping deferred: {error}");
++            }
++            owner.next_reclaim = now + Duration::from_secs(300);
++        }
++        owner.storage = Some(wosy_daemon::SourceStorageWorker::new(
++            owner.graph.clone(), handle.clone(), limits.storage_slots, workers, workers,
++        )?);
++        Ok(())
++    }
++
 +    fn serve_local() -> OwnerResult<ExitCode> {
-+        use std::{num::NonZeroUsize, sync::{mpsc::sync_channel, Arc, Mutex}};
++        use std::{num::NonZeroUsize, sync::{mpsc::{sync_channel, channel, RecvTimeoutError}, Arc, Mutex, RwLock}};
 +        use super::local_daemon_socket::LocalDaemonLocation;
 +        let Some(daemon) = LocalDaemonLocation::discover()?.claim()? else { return Ok(ExitCode::SUCCESS); };
 +        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
 +        let _guard = runtime.enter();
 +        let limits = wosy_cli::daemon_limits::DaemonLimits::load()?;
-+        let graph = Arc::new(wosy_daemon::SourceStore::open_with_memtables(
-+            daemon.store_path(), limits.block_cache_bytes, limits.memtables)?);
++        let mut graph = wosy_daemon::SourceStore::open_with_memtables(
++            daemon.store_path(), limits.block_cache_bytes, limits.memtables)?;
++        graph.configure_retained_preparation_limit(limits.preparation_bytes)?;
++        let graph = Arc::new(graph);
 +        let workers = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
 +        let storage = wosy_daemon::SourceStorageWorker::new(Arc::clone(&graph), runtime.handle().clone(),
 +            limits.storage_slots, workers, workers)?;
 +        drop(_guard);
++        let resources = RwLock::new(OwnerResources {
++            graph, storage: Some(storage), next_reclaim: std::time::Instant::now() + Duration::from_secs(300),
++        });
 +        // The accept queue, active compiler clients, and storage worker
 +        // pool have independent admission; none grows with request count.
 +        let (send, receive_peers) = sync_channel::<UnixStream>(workers.get());
 +        let receive_peers = Mutex::new(receive_peers);
-+        std::thread::scope(|scope| -> OwnerResult<()> {
++        let response = std::thread::scope(|scope| -> OwnerResult<()> {
++            let (maintenance_lifetime, idle_tick) = channel::<()>();
++            let idle_resources = &resources;
++            let idle_limits = &limits;
++            let idle_runtime = runtime.handle();
++            scope.spawn(move || {
++                loop {
++                    match idle_tick.recv_timeout(Duration::from_secs(300)) {
++                        Err(RecvTimeoutError::Disconnected) => break,
++                        Ok(()) => continue,
++                        Err(RecvTimeoutError::Timeout) => (),
++                    }
++                    if let Err(error) = maintain_idle(idle_resources, idle_runtime, idle_limits, workers) {
++                        eprintln!("compiler archive storage worker could not resume: {error}");
++                        break;
++                    }
++                }
++            });
 +            for _ in 0..workers.get() {
-+                let graph = &graph;
-+                let storage = &storage;
++                let resources = &resources;
 +                let handle = runtime.handle();
 +                let receive_peers = &receive_peers;
 +                scope.spawn(move || {
@@ -9666,6 +9748,10 @@ index 17d97ab..bc7984b 100644
 +                        let incoming = { receive_peers.lock().expect("daemon session queue poisoned").recv() };
 +                        let Ok(socket) = incoming else { break; };
 +                        let Ok((request, image, mut reader, mut socket)) = receive(socket, false) else { continue; };
++                        let owner = resources.read().expect("daemon resource registry poisoned");
++                        let graph = &owner.graph;
++                        let Some(storage) = owner.storage.as_ref() else { break; };
++
 +                        let finished = match request.operation {
 +                            Operation::Check => handle.block_on(super::canonical_check_owner::run_retained(
 +                                &request.root, request.target.as_deref(), &request.profile, request.demand,
@@ -9740,10 +9826,14 @@ index 17d97ab..bc7984b 100644
 +                }
 +            };
 +            drop(send);
++            drop(maintenance_lifetime);
 +            result
-+        })?;
++        });
++        let OwnerResources { graph, storage, .. } = resources.into_inner()
++            .map_err(|_| "daemon resource registry poisoned")?;
 +        drop(storage);
 +        runtime.block_on(Arc::try_unwrap(graph).map_err(|_| "local daemon store still has owners")?.close())?;
++        response?;
          Ok(ExitCode::SUCCESS)
      }
  }
@@ -13601,7 +13691,7 @@ index a5174dc..c6c714c 100644
      fn identities_and_tombstones_remain_separate_under_aba_and_failed_selection() {
          let mut db = Connection::open_in_memory().unwrap();
 diff --git a/crates/wosy-cli/src/source_state/semantic_selection.rs b/crates/wosy-cli/src/source_state/semantic_selection.rs
-index 27f148b..9fee976 100644
+index 27f148b..6910766 100644
 --- a/crates/wosy-cli/src/source_state/semantic_selection.rs
 +++ b/crates/wosy-cli/src/source_state/semantic_selection.rs
 @@ -13,6 +13,20 @@ impl SqliteSourceState {
@@ -13625,7 +13715,7 @@ index 27f148b..9fee976 100644
          tx.execute(
              "INSERT INTO selected_semantic_snapshots(target, profile, source, generation, snapshot)
               VALUES (?1, ?2, ?3, ?4, ?5)
-@@ -33,6 +47,44 @@ impl SqliteSourceState {
+@@ -33,6 +47,46 @@ impl SqliteSourceState {
          authorize(tx)
      }
  
@@ -13657,8 +13747,10 @@ index 27f148b..9fee976 100644
 +        let mut retired = 0;
 +        for (source, snapshot) in candidates {
 +            if tokio::time::Instant::now() >= deadline { break; }
-+            if graph.evict_inactive_owned_semantic_snapshot(owner.selection(), source,
-+                SemanticSnapshotRoot::from_identity(snapshot)).await?.is_some() {
++            let id = SemanticSnapshotRoot::from_identity(snapshot);
++            let released = graph.evict_inactive_owned_semantic_snapshot(owner.selection(), source, id).await?.is_some()
++                || !graph.published_semantic_snapshot_exists(id)?;
++            if released && graph.withdraw_inactive_source_markers(owner.selection(), &[source]).await?.is_some() {
 +                self.db.execute("DELETE FROM superseded_semantic_snapshots WHERE snapshot=?1 AND source=?2",
 +                    params![snapshot.0, source.0])?;
 +                retired += 1;
@@ -13795,10 +13887,10 @@ index fff169d..d9054cd 100644
          // complete hash-checked closure, regardless of this budget receipt.
 diff --git b/crates/wosy-cli/src/typed_comptime_delivery.rs b/crates/wosy-cli/src/typed_comptime_delivery.rs
 new file mode 100644
-index 0000000..624e198
+index 0000000..14ab194
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_delivery.rs
-@@ -0,0 +1,1686 @@
+@@ -0,0 +1,1713 @@
 +//! A selected typed compiler conversation. Framed commitments are received
 +//! before acknowledging any raw bodies; a queued frame therefore cannot
 +//! accidentally absorb bytes from the next stream phase.
@@ -15384,6 +15476,33 @@ index 0000000..624e198
 +                ("also".to_owned(), out.output().digest), ("main".to_owned(), out.output().digest),
 +            ]));
 +
++            if sequence == 1 {
++                // This assertion isolates the graph binding with the real
++                // local tool terminal already delivered above. The separate
++                // configured-owner test performs and credits the real Check.
++                let views = store.snapshot(exact.selection().root)?
++                    .ok_or("typed snapshot lacks its admitted source")?;
++                let files = views.files.values().map(|entry| entry.file).collect();
++                drop(views);
++                let scope = wosy_protocol::SemanticSnapshotScope { authored: exact.selection().root,
++                    project: exact.selection().project.clone(), target: "app".into(), profile: "dev".into() };
++                let receipt = worker.retain_canonical_check_selection(wosy_daemon::CanonicalCheckSelection {
++                    project: scope.project.clone(), target: scope.target.clone(), profile: scope.profile.clone(),
++                    main_flow_only: true, graph: scope.authored, configuration: NodeId(evidence.configuration_inputs),
++                    epoch: NodeId(*blake3::hash(b"exact typed snapshot test").as_bytes()),
++                    comptime: Some(result_id),
++                }, files, Vec::new()).await?;
++                let timeout = Duration::from_secs(12);
++                assert!(worker.persist_configured_check_root(scope.clone(), receipt,
++                    Some(NodeId([255; 32])), timeout).await.is_err());
++                assert!(worker.persist_configured_check_root(scope.clone(), receipt, None, timeout).await?.is_none());
++                let checked = worker.persist_configured_check_root(scope.clone(), receipt, Some(result_id), timeout)
++                    .await?.ok_or("exact typed Check terminal was rejected")?;
++                let complete = worker.compose_completed_command_roots(scope, archived, checked, timeout)
++                    .await?.ok_or("typed Build and Check did not compose for the exact same evaluator result")?;
++                assert!(store.verified_installed_build_snapshot(exact.selection(), "dev", complete)?);
++                assert!(store.installed_check_authored_files(exact.selection(), "dev", complete)?.is_some());
++            }
 +            let names = std::collections::BTreeSet::from(["main".to_owned(), "also".to_owned()]);
 +            let (published, current) = wosy_project::StagedArtifactRoster::open_variant(
 +                &namespace, "app", "dev", "main", &names,
@@ -16055,7 +16174,7 @@ index da71c3e..dcba417 100644
 +    assert any(record["comptime"]["observed_evaluators"][0]["terminal"])
      subprocess.run(["wasmtime", "run", "-C", "cache=n", "--invoke", "observe_fixture", record["executable"]], check=True)
 diff --git a/crates/wosy-cli/tests/main_flow_input.rs b/crates/wosy-cli/tests/main_flow_input.rs
-index 31ce44b..be71f6d 100644
+index 31ce44b..4696641 100644
 --- a/crates/wosy-cli/tests/main_flow_input.rs
 +++ b/crates/wosy-cli/tests/main_flow_input.rs
 @@ -1305,12 +1305,9 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
@@ -16320,16 +16439,16 @@ index 31ce44b..be71f6d 100644
 +        assert!(orphan.is_file());
 +        assert!(owned.reclaim_withdrawn_source_records(&second, &[first.root], 20_000).await.unwrap().is_none());
 +        drop(held);
-+        let sweep = owned.reclaim_withdrawn_source_records(&second, &[first.root], 20_000).await.unwrap()
++        owned.close().await.unwrap();
++        let mut owned = SourceStore::open(&db, 8 << 20).unwrap();
++        let sweep = owned.maintain_idle_withdrawn_archives(NonZeroUsize::MIN,
++            NonZeroUsize::new(100_000).unwrap(), Duration::ZERO).await.unwrap()
 +            .expect("idle exclusive store can reclaim validated withdrawn source");
-+        assert_eq!(sweep.retired_roots_reclaimed, 1);
-+        assert!(sweep.node_records_reclaimed > 0);
-+        assert!(sweep.node_bytes_reclaimed > 0);
++        assert_eq!(sweep.source_markers, 1);
++        assert!(sweep.graph_nodes > 0);
 +        assert!(owned.snapshot(first.root).unwrap().is_none());
 +        assert!(owned.snapshot(second.root).unwrap().is_some());
-+        let reclaimed = owned.reclaim_orphaned_compiler_payloads(Duration::ZERO, 100_000, 20_000)
-+            .unwrap().expect("idle compiler owns the reclamation cut");
-+        assert!(reclaimed.payloads >= 1);
++        assert!(sweep.cas_payloads >= 1);
 +        assert!(!orphan.exists());
 +        assert!(unrelated.is_file());
 +        owned.close().await.unwrap();
@@ -16342,7 +16461,7 @@ index 31ce44b..be71f6d 100644
          Arc::into_inner(store).unwrap().close().await.unwrap();
      });
  }
-@@ -2867,3 +3016,118 @@ fn official_provider_child() {
+@@ -2867,3 +3016,167 @@ fn official_provider_child() {
          println!("{result:?}; output={}", String::from_utf8(out).unwrap());
      });
  }
@@ -16459,6 +16578,55 @@ index 31ce44b..be71f6d 100644
 +        assert_eq!(SqliteSourceState::readonly_semantic_pins(root).unwrap(), pins);
 +        drop(worker);
 +        Arc::into_inner(graph).unwrap().close().await.unwrap();
++    });
++}
++
++#[cfg(target_os = "linux")]
++#[test]
++fn annotation_projection_keeps_crlf_namespace_spans_and_compiler_receipt() {
++    use wosy_daemon::BuildAnalysisOrigin;
++    let scratch = project();
++    let root = &scratch.0;
++    let old = "%%start\r\nd = namespace app \"dependency.w\"; \r\ni32 x = d.value;\r\n%%end\r\n";
++    let annotation = "  # WHY: café ☕\r\n";
++    let new = old.replacen("%%start\r\n", &format!("%%start\r\n{annotation}"), 1)
++        .replace("; \r\n", "; # WHY: inline\r\n");
++    fs::write(root.join("dependency.w"), "%%start\r\ni32 value = 7;\r\n%%end\r\n").unwrap();
++    fs::write(root.join("main.w"), old).unwrap();
++    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
++        let store = SourceStore::open(&root.join("annotation-span-graph"), 8 << 20).unwrap();
++        let mut client = client(root);
++        select(&mut client, &store).await;
++        let before = client.acknowledged_build_source("app").unwrap().unwrap();
++        let prior = store.rooted_prepared_project(before.root, "dev").await.unwrap().unwrap().build_analysis().await.unwrap();
++        let key = wosy_protocol::FileKey { package: "app".into(), path: wosy_project::PackageRelativePath::new("main.w".into()).unwrap() };
++        let (before_executable, before_file, before_span) = {
++            let view = store.snapshot(before.root).unwrap().unwrap();
++            let file = &view.files[&key];
++            assert_eq!(file.metadata.imports.len(), 1);
++            (view.executable, file.file, file.metadata.imports[0].span)
++        };
++
++        fs::write(root.join("main.w"), &new).unwrap();
++        select(&mut client, &store).await;
++        let after = client.acknowledged_build_source("app").unwrap().unwrap();
++        assert_ne!(before.root, after.root);
++        {
++            let view = store.snapshot(after.root).unwrap().unwrap();
++            let file = &view.files[&key];
++            assert_ne!(file.file, before_file);
++            assert_eq!(view.executable, before_executable);
++            assert_eq!(file.metadata.imports.len(), 1);
++            let span = file.metadata.imports[0].span;
++            assert_eq!(span.start, before_span.start + annotation.len() as u32);
++            assert_eq!(span.end, before_span.end + annotation.len() as u32);
++            assert_eq!(&old[before_span.start as usize..before_span.end as usize],
++                &new[span.start as usize..span.end as usize]);
++        }
++        let restored = store.rooted_prepared_project(after.root, "dev").await.unwrap().unwrap().build_analysis().await.unwrap();
++        assert_eq!(restored.key, prior.key);
++        assert_eq!(restored.origin, BuildAnalysisOrigin::Stored);
++        store.close().await.unwrap();
 +    });
 +}
 diff --git a/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs b/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs
@@ -24631,10 +24799,10 @@ index df53c57..61a0339 100644
      Version,
 diff --git b/crates/wosy-daemon/src/canonical_check_selection.rs b/crates/wosy-daemon/src/canonical_check_selection.rs
 new file mode 100644
-index 0000000..4304d1e
+index 0000000..9e3baf5
 --- /dev/null
 +++ b/crates/wosy-daemon/src/canonical_check_selection.rs
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,127 @@
 +//! A selected Check owns its admitted source files and confirmed results.
 +//! This root is not a Build selection or a cached command report.
 +use serde::{Deserialize, Serialize};
@@ -24657,6 +24825,8 @@ index 0000000..4304d1e
 +    pub graph: NodeId,
 +    pub configuration: NodeId,
 +    pub epoch: NodeId,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub comptime: Option<NodeId>,
 +}
 +
 +impl SelectionBasis {
@@ -24924,10 +25094,10 @@ index 0000000..9490f58
 +}
 diff --git b/crates/wosy-daemon/src/command_snapshot.rs b/crates/wosy-daemon/src/command_snapshot.rs
 new file mode 100644
-index 0000000..600b469
+index 0000000..a66e4e2
 --- /dev/null
 +++ b/crates/wosy-daemon/src/command_snapshot.rs
-@@ -0,0 +1,555 @@
+@@ -0,0 +1,560 @@
 +//! Real installed phase results over one source and graph. An unrequested
 +//! phase is a distinct closed node, never a proof, a successful result or
 +//! authority to run the other compiler phase on the caller's behalf.
@@ -25053,6 +25223,7 @@ index 0000000..600b469
 +
 +fn check_sources(
 +    tx: &Transaction, scope: &SemanticSnapshotScope, source: &Node, selected: NodeId,
++    expected_comptime: Option<NodeId>,
 +) -> Result<Vec<wosy_protocol::FileEntry>> {
 +    use std::collections::BTreeMap;
 +    let proof = read_verified_node_with(tx, selected, |_| Ok(()))?;
@@ -25063,6 +25234,9 @@ index 0000000..600b469
 +        .ok_or("missing canonical Check selection authority")?;
 +    if basis.project != scope.project || basis.target != scope.target || basis.profile != scope.profile {
 +        return Err("canonical Check selection belongs to a different workspace, target or profile".into());
++    }
++    if basis.comptime != expected_comptime {
++        return Err("canonical Check results are bound to another effective comptime result".into());
 +    }
 +    let owned = wosy_protocol::retained_source_preparation_metadata(source)
 +        .ok_or("Check has no admitted source structure")?;
@@ -25133,7 +25307,8 @@ index 0000000..600b469
 +        _ => return Err("Check snapshot has invalid comptime projection edges".into()),
 +    };
 +    if terminal.data != expected.0 { return Err("Check snapshot has a different comptime result".into()); }
-+    Ok(Some(check_sources(tx, scope, &source, *selected)?))
++    let typed = (terminal.children.len() == 2).then_some(expected);
++    Ok(Some(check_sources(tx, scope, &source, *selected, typed)?))
 +}
 +
 +pub(super) struct StagedCommandSnapshot {
@@ -25365,7 +25540,7 @@ index 0000000..600b469
 +        if !super::source_proposal::matches_source_scope(&config, &selected) || !config.profiles.contains_key(&scope.profile) {
 +            return Err("canonical Check selection does not match the selected project and profile".into());
 +        }
-+        check_sources(&tx, &scope, &top, receipt)?;
++        check_sources(&tx, &scope, &top, receipt, typed)?;
 +        let proof = Node { kind: Kind::SemanticCheck, data: vec![ROSTER], children: vec![scope.authored, receipt] };
 +        let absent = Node { kind: Kind::SemanticBuild, data: ABSENT.to_vec(), children: vec![scope.authored] };
 +        let mut sources = vec![scope.authored];
@@ -25673,6 +25848,97 @@ index 1d49efd..51808ae 100644
      }
  }
  
+diff --git b/crates/wosy-daemon/src/idle_archive_maintenance.rs b/crates/wosy-daemon/src/idle_archive_maintenance.rs
+new file mode 100644
+index 0000000..0ce146a
+--- /dev/null
++++ b/crates/wosy-daemon/src/idle_archive_maintenance.rs
+@@ -0,0 +1,85 @@
++//! Physical reclamation is separate from the authoritative active/pin state.
++//! Only persisted withdrawal markers nominate source. A restart can finish
++//! that work after obtaining exclusive storage custody, without observing
++//! arbitrary project files, re-deriving source, or running a compiler phase.
++use super::{NodeId, Result, SourceStore, SNAPSHOT_ROOTS};
++use wosy_protocol::BuildSourceSelection;
++use std::{collections::BTreeMap, num::NonZeroUsize, time::Duration};
++use surrealkv::{LSMIterator, Mode};
++
++#[derive(Debug, Default, Eq, PartialEq)]
++pub struct IdleArchiveMaintenance {
++    pub source_markers: usize,
++    pub graph_nodes: usize,
++    pub cas_payloads: usize,
++    pub cas_bytes: u64,
++}
++
++impl SourceStore {
++    /// Execute only before the installed owner gives any storage worker a
++    /// shared reference. A budget-controlled run leaves the remaining markers
++    /// durable and never treats cache pressure as a compiler diagnostic.
++    pub async fn maintain_idle_withdrawn_archives(
++        &mut self, root_budget: NonZeroUsize, graph_budget: NonZeroUsize,
++        orphan_age: Duration,
++    ) -> Result<Option<IdleArchiveMaintenance>> {
++        if !self.exclusive_reclamation_cut_is_idle() { return Ok(None); }
++        let groups = {
++            let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
++            let mut owners = BTreeMap::<(String, String), Vec<NodeId>>::new();
++            let tag = super::retention_plan::RETIRED_SOURCE_ROOTS;
++            let mut archived = tx.range([tag].as_slice(), [tag + 1].as_slice())?;
++            archived.seek_first()?;
++            for _ in 0..root_budget.get() {
++                if !archived.valid() { break; }
++                let key = archived.key().user_key();
++                if key.len() != 33 || key[0] != tag { return Err("invalid withdrawn source key".into()); }
++                let id = NodeId(key[1..].try_into()?);
++                if archived.value_ref()?.as_ref() != id.0 { return Err("withdrawn source marker has the wrong body".into()); }
++                let node = super::read_verified_node_with(&tx, id, |_| Ok(()))?;
++                let parts = wosy_protocol::retained_source_preparation_metadata(&node)
++                    .ok_or("withdrawn archival source has invalid structure")?;
++                let config = super::read_source_config(&tx, parts.config)?;
++                let project = super::pins::workspace_of_source_config(&config)?.to_string();
++                owners.entry((project, config.target)).or_default().push(id);
++                archived.next()?;
++            }
++            if owners.is_empty() { return Ok(Some(IdleArchiveMaintenance::default())); }
++            let mut selected = BTreeMap::new();
++            let tag = SNAPSHOT_ROOTS;
++            let mut published = tx.range([tag].as_slice(), [tag + 1].as_slice())?;
++            published.seek_first()?;
++            for _ in 0..graph_budget.get() {
++                if !published.valid() || selected.len() == owners.len() { break; }
++                let key = published.key().user_key();
++                if key.len() != 33 || key[0] != tag { return Err("invalid published source key".into()); }
++                let root = NodeId(key[1..].try_into()?);
++                super::check_source_marker(root, published.value_ref()?.as_ref())?;
++                let config = super::source_reconciliation::checked_published_source_header(&tx, root)?;
++                let project = super::pins::workspace_of_source_config(&config)?.to_string();
++                let owner = (project.clone(), config.target.clone());
++                if owners.contains_key(&owner) {
++                    selected.entry(owner).or_insert(BuildSourceSelection { project, target: config.target, root });
++                }
++                published.next()?;
++            }
++            selected.into_iter().filter_map(|(key, anchor)| owners.remove(&key).map(|ids| (anchor, ids))).collect::<Vec<_>>()
++        };
++        let mut report = IdleArchiveMaintenance::default();
++        for (anchor, ids) in groups {
++            if let Some(done) = self.reclaim_withdrawn_source_records(&anchor, &ids, graph_budget.get()).await? {
++                report.source_markers += done.retired_roots_reclaimed;
++                report.graph_nodes += done.node_records_reclaimed;
++            }
++        }
++        if report.graph_nodes != 0 {
++            if let Some(swept) = self.reclaim_orphaned_compiler_payloads(
++                orphan_age, graph_budget.get(), graph_budget.get(),
++            )? {
++                report.cas_payloads = swept.payloads;
++                report.cas_bytes = swept.bytes;
++            }
++        }
++        Ok(Some(report))
++    }
++}
 diff --git b/crates/wosy-daemon/src/installed_git_scope.rs b/crates/wosy-daemon/src/installed_git_scope.rs
 new file mode 100644
 index 0000000..c2a1f1b
@@ -26150,18 +26416,23 @@ index 0000000..c2a1f1b
 +    }
 +}
 diff --git a/crates/wosy-daemon/src/lib.rs b/crates/wosy-daemon/src/lib.rs
-index 3398902..d958616 100644
+index 3398902..ae75f6d 100644
 --- a/crates/wosy-daemon/src/lib.rs
 +++ b/crates/wosy-daemon/src/lib.rs
-@@ -14,6 +14,7 @@ use wosy_syntax::{
+@@ -14,6 +14,12 @@ use wosy_syntax::{
      TypedComment,
  };
  
++#[cfg(target_os = "linux")]
++mod idle_archive_maintenance;
++#[cfg(target_os = "linux")]
++pub use idle_archive_maintenance::IdleArchiveMaintenance;
++
 +mod artifact_catalogue;
  mod semantic_pins;
  pub use semantic_pins::{SemanticPinIntent, SemanticPinKey, SemanticPinReflection};
  mod semantic_snapshot;
-@@ -60,11 +61,23 @@ mod native_diagnostics;
+@@ -60,11 +66,23 @@ mod native_diagnostics;
  #[cfg(all(target_os = "linux", feature = "native-diagnostics"))]
  pub use native_diagnostics::{NativeKnownDiagnostics, NativeKnownExecutableInputs};
  mod grammar_receipts;
@@ -26185,7 +26456,7 @@ index 3398902..d958616 100644
  pub use derivation_image::current_compiler_runtime_fingerprint;
  mod pins;
  mod project_declarations;
-@@ -79,6 +92,7 @@ pub use main_flow_input::{MainFlowAuthoredEdge, MainFlowAuthoredModule, MainFlow
+@@ -79,6 +97,7 @@ pub use main_flow_input::{MainFlowAuthoredEdge, MainFlowAuthoredModule, MainFlow
  mod rooted_llvm;
  mod retention_plan;
  mod rooted_llvm_receipts;
@@ -26193,7 +26464,7 @@ index 3398902..d958616 100644
  mod saved_diagnostics;
  pub use saved_diagnostics::{SavedBuildDiagnostic, SavedBuildDiagnosticView, SavedBuildPhase};
  mod source_impact;
-@@ -94,7 +108,7 @@ pub use build_session::{SelectedComptimeContinuation, SelectedComptimePreparatio
+@@ -94,7 +113,7 @@ pub use build_session::{SelectedComptimeContinuation, SelectedComptimePreparatio
  #[cfg(target_os = "linux")]
  pub use rooted_comptime::{RootedExportedComptime, RootedOrderedComptime};
  pub use framed_session::BuildSessionEnd;
@@ -26202,7 +26473,7 @@ index 3398902..d958616 100644
  pub use wosy_protocol::{encode_session_frame, SessionFrameError, SessionFrameReader, MAX_SESSION_FRAME_BYTES};
  pub use pins::{SourcePin, SourcePinPage, SourcePinPageCursor};
  pub use project_declarations::{
-@@ -111,8 +125,10 @@ pub use rooted_comptime::{
+@@ -111,8 +130,10 @@ pub use rooted_comptime::{
      RootedForwardedPairStartupComptimePlan, RootedForwardedPairStartupComptimeProjection,
      RootedPairCallGraphComptimePlan, RootedPairCallGraphComptimeProjection, RootedStartupComptimeEvaluator,
  };
@@ -26214,7 +26485,7 @@ index 3398902..d958616 100644
  pub use source_impact::{SourceFileChange, SourceImpact, SourceImpactLimits};
  pub use source_proposal::{
      AuthoredComptimeCoverage, BaseCstAdmission, BaseCstAdmissionLimits, PendingEntryComptimeProjection,
-@@ -170,12 +186,25 @@ enum SourcePayload<'a> {
+@@ -170,12 +191,25 @@ enum SourcePayload<'a> {
  
  impl SourceStore {
      pub fn open(dir: &Path, block_cache_bytes: u64) -> Result<Self> {
@@ -26243,7 +26514,18 @@ index 3398902..d958616 100644
          Ok(Self {
              tree, blobs: dir.join("cas"), base_flights: Default::default(),
              diagnostic_job_epoch: Default::default(),
-@@ -235,7 +264,7 @@ impl SourceStore {
+@@ -189,6 +223,10 @@ impl SourceStore {
+         })
+     }
+ 
++    pub fn configure_retained_preparation_limit(&mut self, bytes: Option<std::num::NonZeroUsize>) -> Result<()> {
++        self.source_reads.configure_preparation_limit(bytes)
++    }
++
+     pub async fn close(self) -> Result<()> {
+         self.tree.close().await?;
+         Ok(())
+@@ -235,7 +273,7 @@ impl SourceStore {
                      }
                  }
              };
@@ -26252,7 +26534,7 @@ index 3398902..d958616 100644
                  added.and_then(|delta| delta.nodes.get(&id))
                      .or_else(|| base.and_then(|delta| delta.nodes.get(&id))).map(Vec::as_slice)
              })?;
-@@ -256,13 +285,17 @@ impl SourceStore {
+@@ -256,13 +294,17 @@ impl SourceStore {
          if view.files.is_empty() { return Ok(false); }
          let config = view.source_config()?;
          for (key, file) in &view.files {
@@ -26273,7 +26555,7 @@ index 3398902..d958616 100644
              let authored = view.authored(key)?;
              let fresh = wosy_syntax::parse_with_snapshot(
                  file_source(file)?, authored.cst.root.text().to_string(), &config.parser.categories,
-@@ -319,9 +352,9 @@ fn source_top(tx: &Transaction, root: NodeId) -> Result<Option<Node>> {
+@@ -319,9 +361,9 @@ fn source_top(tx: &Transaction, root: NodeId) -> Result<Option<Node>> {
  }
  
  fn intern_closure<'a>(
@@ -26285,7 +26567,7 @@ index 3398902..d958616 100644
      let mut visited = HashMap::new();
      let mut inserted = 0;
      while let Some((id, expected)) = work.pop() {
-@@ -371,6 +404,7 @@ enum Expected {
+@@ -371,6 +413,7 @@ enum Expected {
      Cst,
      Exact(Kind),
      CheckInput,
@@ -26293,7 +26575,7 @@ index 3398902..d958616 100644
  }
  
  impl Expected {
-@@ -379,6 +413,7 @@ impl Expected {
+@@ -379,6 +422,7 @@ impl Expected {
              Self::Cst => matches!(actual, Kind::Syntax | Kind::Token),
              Self::Exact(kind) => kind == actual,
              Self::CheckInput => matches!(actual, Kind::SemanticCheckQuery | Kind::SemanticCheckQueryWithFact | Kind::SemanticCheckScalarFact),
@@ -26301,7 +26583,7 @@ index 3398902..d958616 100644
          };
          if good { Ok(()) } else { Err("incompatible source graph edge".into()) }
      }
-@@ -401,9 +436,23 @@ fn validate_shape(node: &Node) -> Result<()> {
+@@ -401,9 +445,23 @@ fn validate_shape(node: &Node) -> Result<()> {
          BuildDiagnosticReceipt => count == 4,
          SavedBuildDiagnostic => count == 1,
          SemanticSnapshot => wosy_protocol::SemanticSnapshotRoot::decode(node).is_some(),
@@ -26326,7 +26608,7 @@ index 3398902..d958616 100644
          SemanticCheckQuery => node.data.len() >= 65,
          SemanticCheckQueryWithFact => node.data.len() >= 65 && count != 0,
          SemanticCheckScalarFact => wosy_protocol::canonical_check_value::ScalarFact::decode(node).is_some(),
-@@ -442,6 +491,12 @@ enum Edge {
+@@ -442,6 +500,12 @@ enum Edge {
      SemanticSource,
      SemanticCheckDependency,
      SemanticCheckProducedValue,
@@ -26339,7 +26621,7 @@ index 3398902..d958616 100644
  }
  
  fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
-@@ -454,6 +509,14 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -454,6 +518,14 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
              1 => (Edge::Executable, Exact(Syntax)),
              _ => (Edge::Annotation, Exact(Annotations)),
          },
@@ -26354,7 +26636,7 @@ index 3398902..d958616 100644
          ExecutableFile => (Edge::Executable, Exact(Syntax)),
          AnnotationFile => (Edge::Annotation, Exact(Annotations)),
          Executables => (Edge::ProjectionEntry, Exact(ExecutableFile)),
-@@ -500,13 +563,26 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -500,13 +572,26 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
              1 => (Edge::Executable, Exact(Executables)),
              _ => (Edge::Dependencies, Exact(Dependencies)),
          },
@@ -26384,7 +26666,7 @@ index 3398902..d958616 100644
      }
  }
  
-@@ -766,7 +842,7 @@ fn finish_namespace_authority(
+@@ -766,7 +851,7 @@ fn finish_namespace_authority(
          report.namespace_derived += 1;
          (id, imports)
      };
@@ -26393,7 +26675,7 @@ index 3398902..d958616 100644
      if imports != file.metadata.imports {
          return Err("source namespace hints differ from canonical declarations".into());
      }
-@@ -775,11 +851,11 @@ fn finish_namespace_authority(
+@@ -775,11 +860,11 @@ fn finish_namespace_authority(
      Ok(())
  }
  
@@ -26407,7 +26689,7 @@ index 3398902..d958616 100644
      for import in imports {
          let span = authored.project(wosy_syntax::ByteSpan::new(import.span.start, import.span.end));
          import.span = wosy_project::ByteSpan::new(span.start, span.end);
-@@ -819,6 +895,15 @@ fn validate_file_using(
+@@ -819,6 +904,15 @@ fn validate_file_using(
          work.file(file.metadata.bytes as usize)?;
      }
      let comments: Vec<TypedComment> = serde_json::from_slice(&read(file.annotation, work.as_deref_mut())?.data)?;
@@ -26423,7 +26705,7 @@ index 3398902..d958616 100644
      let mut position = 0u32;
      let mut hasher = blake3::Hasher::new();
      let mut next_comment = comments.iter();
-@@ -850,7 +935,46 @@ fn validate_file_using(
+@@ -850,7 +944,46 @@ fn validate_file_using(
                  if !matches!(record.kind, Kind::Syntax | Kind::Token) { return Err("invalid authored CST child".into()); }
                  let kind = syntax_kind(&record)?;
                  if !encoding.allows(kind) { return Err("authored syntax kind is outside its parser epoch".into()); }
@@ -26471,7 +26753,7 @@ index 3398902..d958616 100644
                      None
                  } else {
                      Some(projected.next().ok_or("incomplete executable syntax projection")?)
-@@ -887,13 +1011,13 @@ fn validate_file_using(
+@@ -887,13 +1020,13 @@ fn validate_file_using(
                  if bounded && end > file.metadata.bytes {
                      return Err("CST exceeds its admitted authored byte range".into());
                  }
@@ -26487,7 +26769,7 @@ index 3398902..d958616 100644
                      return Err("executable token differs from authored source".into());
                  }
                  if authored_builder.is_some() || (projection.is_some() && executable_builder.is_some()) {
-@@ -910,7 +1034,7 @@ fn validate_file_using(
+@@ -910,7 +1043,7 @@ fn validate_file_using(
          }
      }
      if position != file.metadata.bytes || hasher.finalize().as_bytes() != &file.metadata.revision.0
@@ -26496,7 +26778,7 @@ index 3398902..d958616 100644
      {
          return Err("file observation does not match its authored CST".into());
      }
-@@ -939,6 +1063,7 @@ struct ConfiguredSourceView {
+@@ -939,6 +1072,7 @@ struct ConfiguredSourceView {
  }
  
  pub struct AuthoredFile {
@@ -26504,7 +26786,7 @@ index 3398902..d958616 100644
      pub cst: CanonicalCstRoot,
      pub comments: Vec<TypedComment>,
  }
-@@ -1070,6 +1195,7 @@ impl SourceView {
+@@ -1070,6 +1204,7 @@ impl SourceView {
      pub fn authored(&self, key: &FileKey) -> Result<AuthoredFile> {
          let file = self.files.get(key).ok_or("file outside selected source root")?;
          Ok(AuthoredFile {
@@ -26512,7 +26794,7 @@ index 3398902..d958616 100644
              cst: CanonicalCstRoot::new(file_source(file)?, read_cst(&self.tx, file.authored)?),
              comments: read_comments(&self.tx, file.annotation)?,
          })
-@@ -1080,5 +1206,9 @@ mod main_flow_check_wire;
+@@ -1080,5 +1215,9 @@ mod main_flow_check_wire;
  pub use main_flow_check_wire::ActivatedMainFlow;
  
  
@@ -26892,10 +27174,58 @@ index df78df5..ccd8192 100644
          Ok(UnpublishedDeclarations {
              entry_projection, modules, unique_bodies: bodies.len(), declaration_bytes: body_bytes - remaining,
 diff --git a/crates/wosy-daemon/src/retention_plan.rs b/crates/wosy-daemon/src/retention_plan.rs
-index 5c3b482..35fc16a 100644
+index 5c3b482..1a23e49 100644
 --- a/crates/wosy-daemon/src/retention_plan.rs
 +++ b/crates/wosy-daemon/src/retention_plan.rs
-@@ -73,7 +73,7 @@ impl Drop for PreparedAllocation {
+@@ -19,7 +19,7 @@ const PROTECTED: u8 = 1;
+ const CANDIDATE: u8 = 2;
+ const SHARED: u8 = PROTECTED | CANDIDATE;
+ const MAX_BUILD_SESSIONS: usize = 64;
+-const RETIRED_SOURCE_ROOTS: u8 = 18;
++pub(super) const RETIRED_SOURCE_ROOTS: u8 = 18;
+ const MAX_LIVE_BASE_PREPARATIONS: usize = 8;
+ 
+ /// Direct reads and expiring client sessions share the existing read gate.
+@@ -35,6 +35,7 @@ struct ReadRegistry {
+     next_session: u64,
+     prepared: usize,
+     prepared_bytes: usize,
++    prepared_byte_limit: Option<std::num::NonZeroUsize>,
+ }
+ 
+ /// Count held owners independently of session expiry so pruning expired
+@@ -45,6 +46,16 @@ pub(super) struct PreparedAllocation {
+ }
+ 
+ impl SourceReads {
++    pub(super) fn configure_preparation_limit(&mut self, limit: Option<std::num::NonZeroUsize>) -> Result<()> {
++        let registry = Arc::get_mut(&mut self.0).ok_or("cannot change a running source-store preparation budget")?;
++        let reads = registry.get_mut().map_err(|_| "source reader registry is poisoned")?;
++        if !reads.active.is_empty() || !reads.sessions.is_empty() || reads.prepared != 0 {
++            return Err("cannot change a running source-store preparation budget".into());
++        }
++        reads.prepared_byte_limit = limit;
++        Ok(())
++    }
++
+     pub(super) fn reserve_preparation(&self) -> Result<PreparedAllocation> {
+         let mut reads = self.0.lock().expect("source reader registry");
+         if reads.prepared == MAX_LIVE_BASE_PREPARATIONS {
+@@ -58,8 +69,12 @@ impl SourceReads {
+ impl PreparedAllocation {
+     pub(super) fn charge(&mut self, bytes: usize) -> Result<()> {
+         let mut reads = self.reads.lock().expect("source reader registry");
+-        reads.prepared_bytes = (reads.prepared_bytes - self.bytes).checked_add(bytes)
++        let required = (reads.prepared_bytes - self.bytes).checked_add(bytes)
+             .ok_or("live base declaration preparation accounting overflow")?;
++        if reads.prepared_byte_limit.is_some_and(|limit| required > limit.get()) {
++            return Err("retained declaration preparations exceed the configured byte budget".into());
++        }
++        reads.prepared_bytes = required;
+         self.bytes = bytes;
+         Ok(())
+     }
+@@ -73,7 +88,7 @@ impl Drop for PreparedAllocation {
      }
  }
  
@@ -26904,7 +27234,7 @@ index 5c3b482..35fc16a 100644
  pub(super) struct LeaseGrant {
      id: u64,
      pub root: NodeId,
-@@ -207,9 +207,19 @@ pub struct SourceRetentionInventory {
+@@ -207,9 +222,19 @@ pub struct SourceRetentionInventory {
      pub candidate_only: SourceCasInventory,
  }
  
@@ -26925,7 +27255,7 @@ index 5c3b482..35fc16a 100644
      encoded_bytes: usize,
      is_projection: bool,
  }
-@@ -359,6 +369,7 @@ fn walk(
+@@ -359,6 +384,7 @@ fn walk(
          let epoch = match origin {
              WalkOrigin::Graph(CstKindEncoding::Current) => Some(0),
              WalkOrigin::Graph(CstKindEncoding::FrozenBaseV3) => Some(1),
@@ -26933,7 +27263,7 @@ index 5c3b482..35fc16a 100644
              _ => None,
          };
          if matches!(&entry, Entry::Occupied(existing)
-@@ -379,7 +390,7 @@ fn walk(
+@@ -379,7 +405,7 @@ fn walk(
                  (root.encoded_bytes, false)
              }
              WalkOrigin::Graph(encoding) => {
@@ -26942,7 +27272,7 @@ index 5c3b482..35fc16a 100644
                  let image = image.filter(|_| !archive);
                  let node = if archive { reader.verified(id)? } else { reader.record(id)? };
                  match node.kind {
-@@ -404,7 +415,7 @@ fn walk(
+@@ -404,7 +430,7 @@ fn walk(
                              }
                          }
                      }
@@ -26951,7 +27281,7 @@ index 5c3b482..35fc16a 100644
                          if archive { return Err("compiler body outside the historical source closure".into()); }
                          if let Some(blob) = base_declarations::cas_digest(&node.data)? {
                              *marks.cas.entry(blob).or_default() |= class;
-@@ -423,7 +434,7 @@ fn walk(
+@@ -423,7 +449,7 @@ fn walk(
          if matches!(&entry, Entry::Vacant(_) if at_limit) {
              return Err("source retention plan exceeded node budget".into());
          }
@@ -26960,7 +27290,7 @@ index 5c3b482..35fc16a 100644
          mark.classes |= class;
          if let Some(epoch) = epoch { mark.graph_classes[epoch] |= class; }
      }
-@@ -510,7 +521,7 @@ fn mark_receipts(reader: &mut CensusRead<'_>, image: NodeId, limit: usize, marks
+@@ -510,7 +536,7 @@ fn mark_receipts(reader: &mut CensusRead<'_>, image: NodeId, limit: usize, marks
                  Entry::Occupied(mut mark) => mark.get_mut().classes |= classes,
                  Entry::Vacant(_) if at_limit => return Err("source retention plan exceeded node budget".into()),
                  Entry::Vacant(mark) => {
@@ -26969,7 +27299,7 @@ index 5c3b482..35fc16a 100644
                  }
              }
              Ok(())
-@@ -806,6 +817,10 @@ impl SourceStore {
+@@ -806,6 +832,10 @@ impl SourceStore {
          // No writer for an exact candidate can enter while this guard is
          // live. Both old direct and mirrored pins use the same reservation.
          pins::exclude_named_source_roots(&tx, &scope.project, &mut marker_changes)?;
@@ -26980,7 +27310,7 @@ index 5c3b482..35fc16a 100644
          rows(&tx, super::semantic_snapshot::SEMANTIC_ROOTS, |catalog, value| {
              let id = decode_id(&catalog[1..])?;
              if value != id.0 { return Err("incomplete semantic snapshot marker".into()); }
-@@ -837,6 +852,124 @@ impl SourceStore {
+@@ -837,6 +867,124 @@ impl SourceStore {
          }
      }
  
@@ -27105,7 +27435,7 @@ index 5c3b482..35fc16a 100644
      /// Conservative, direct fixture inspection. All other published roots are
      /// protected by default. The supplied keep list adds fixture read roots;
      /// direct readers and current process-local session leases are protected
-@@ -853,10 +986,10 @@ impl SourceStore {
+@@ -853,10 +1001,10 @@ impl SourceStore {
      pub fn inspect_source_retention(
          &self, scope: NodeId, nominated: &[NodeId], keep: &[NodeId], limit: usize,
      ) -> Result<SourceRetentionInventory> {
@@ -27118,7 +27448,7 @@ index 5c3b482..35fc16a 100644
              let group = if classes & PROTECTED != 0 { &mut protected } else { &mut candidate_only };
              group.referenced += 1;
              match std::fs::metadata(self.blob_path(digest)) {
-@@ -880,7 +1013,7 @@ impl SourceStore {
+@@ -880,7 +1028,7 @@ impl SourceStore {
  
      fn source_census(
          &self, scope: NodeId, nominated: &[NodeId], keep: &[NodeId], limit: usize, withdrawn: bool,
@@ -27127,7 +27457,7 @@ index 5c3b482..35fc16a 100644
          // Lease admission and the census cut share one short gate. Reads and
          // filesystem inspection never hold it during graph traversal.
          let (tx, active) = {
-@@ -962,7 +1095,7 @@ impl SourceStore {
+@@ -962,7 +1110,7 @@ impl SourceStore {
              pinned.insert(selected.authored);
              if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
              marks.nodes.insert(id, Mark {
@@ -27136,7 +27466,7 @@ index 5c3b482..35fc16a 100644
              });
              for (id, kind) in [(components.comptime, Kind::SemanticComptime),
                  (components.build, Kind::SemanticBuild), (components.check, Kind::SemanticCheck)] {
-@@ -974,13 +1107,28 @@ impl SourceStore {
+@@ -974,13 +1122,28 @@ impl SourceStore {
                  }
                  if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
                  let payload = reader.verified(id)?;
@@ -27167,7 +27497,7 @@ index 5c3b482..35fc16a 100644
                      encoded_bytes: payload.encoded_len(), is_projection: false });
              }
              framed_hash(&mut epoch, catalog_key);
-@@ -1019,7 +1167,7 @@ impl SourceStore {
+@@ -1019,7 +1182,7 @@ impl SourceStore {
                              }
                              attachment.insert(root);
                              marks.nodes.insert(record, Mark {
@@ -27176,7 +27506,7 @@ index 5c3b482..35fc16a 100644
                              });
                          }
                      }
-@@ -1030,6 +1178,17 @@ impl SourceStore {
+@@ -1030,6 +1193,17 @@ impl SourceStore {
              Ok(())
          })?;
  
@@ -27194,7 +27524,7 @@ index 5c3b482..35fc16a 100644
          let mut candidates = BTreeSet::new();
          for &root in &nominated {
              let candidate_owner = reader.root_owner(root)?;
-@@ -1041,11 +1200,100 @@ impl SourceStore {
+@@ -1041,11 +1215,100 @@ impl SourceStore {
              }
          }
  
@@ -27295,7 +27625,7 @@ index 5c3b482..35fc16a 100644
          // Independently derived Check projections share the owning source's
          // retention class, unless also referenced by a full historical root.
          rows(&tx, super::semantic_snapshot::INDEPENDENT_CHECKS, |catalog, value| {
-@@ -1065,7 +1313,7 @@ impl SourceStore {
+@@ -1065,7 +1328,7 @@ impl SourceStore {
                  existing.classes |= classes;
              } else {
                  if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
@@ -27304,7 +27634,7 @@ index 5c3b482..35fc16a 100644
                      encoded_bytes: node.encoded_len(), is_projection: false });
              }
              framed_hash(&mut epoch, catalog);
-@@ -1091,7 +1339,7 @@ impl SourceStore {
+@@ -1091,7 +1354,7 @@ impl SourceStore {
                  existing.classes |= classes;
              } else {
                  if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
@@ -27313,7 +27643,7 @@ index 5c3b482..35fc16a 100644
                      encoded_bytes: node.encoded_len(), is_projection: false });
              }
              framed_hash(&mut epoch, catalog);
-@@ -1125,7 +1373,7 @@ impl SourceStore {
+@@ -1125,7 +1388,7 @@ impl SourceStore {
                  _ => {}
              }
          }
@@ -28293,7 +28623,7 @@ index 0da7fd3..01df5c1 100644
      }
  }
 diff --git a/crates/wosy-daemon/src/semantic_snapshot.rs b/crates/wosy-daemon/src/semantic_snapshot.rs
-index 58a6831..90b0a4b 100644
+index 58a6831..a3992c8 100644
 --- a/crates/wosy-daemon/src/semantic_snapshot.rs
 +++ b/crates/wosy-daemon/src/semantic_snapshot.rs
 @@ -160,6 +160,9 @@ struct CheckProjection {
@@ -28782,7 +29112,20 @@ index 58a6831..90b0a4b 100644
  }
  
  fn child(tx: &mut Transaction, source: NodeId, kind: Kind, data: Vec<u8>) -> Result<NodeId> {
-@@ -751,31 +1156,58 @@ impl SourceStore {
+@@ -731,6 +1136,12 @@ impl SourceStore {
+         Ok(Some(result))
+     }
+ 
++    #[doc(hidden)]
++    pub fn published_semantic_snapshot_exists(&self, id: SemanticSnapshotRoot) -> Result<bool> {
++        let tx = self.tree.begin_with_mode(surrealkv::Mode::ReadOnly)?;
++        Ok(semantic_catalog_row(&tx, id)?.is_some())
++    }
++
+     /// Remove one explicitly nominated obsolete semantic snapshot.
+     /// The project client holds its SQLite source and semantic-reference
+     /// cut. No external artifact or CAS blob is removed here.
+@@ -751,31 +1162,58 @@ impl SourceStore {
          }
          super::pins::exclude_named_source_roots(&tx, &owner.project, &mut nominated)?;
          if nominated.is_empty() { return Ok(None); }
@@ -28856,7 +29199,7 @@ index 58a6831..90b0a4b 100644
              if protected.contains(&child) || other_semantic_parent(&tx, child, Some(identity))? { continue; }
              let component = read_verified_node_with(&tx, child, |_| Ok(()))?;
              delete_semantic_node(&mut tx, child, &component)?;
-@@ -783,7 +1215,6 @@ impl SourceStore {
+@@ -783,7 +1221,6 @@ impl SourceStore {
          }
          delete_semantic_node(&mut tx, identity, &node)?;
          tx.delete(&key(SEMANTIC_ROOTS, identity))?;
@@ -28864,7 +29207,7 @@ index 58a6831..90b0a4b 100644
          tx.set_durability(Durability::Immediate);
          match tx.commit().await {
              Ok(()) => Ok(Some(removed_components)),
-@@ -801,7 +1232,7 @@ impl SourceStore {
+@@ -801,7 +1238,7 @@ impl SourceStore {
              .ok_or("semantic snapshot's authored marker is missing")?;
          super::check_source_marker(scope.authored, &authored)?;
          let source = read_verified_node_with(tx, scope.authored, |_| Ok(()))?;
@@ -28873,7 +29216,7 @@ index 58a6831..90b0a4b 100644
          if [parts.config, parts.executable, parts.annotation, parts.dependencies]
              != [children.configuration, children.executable, children.annotations, children.dependencies] {
              return Err("semantic snapshot source children differ from its admitted authored graph".into());
-@@ -841,7 +1272,7 @@ pub(super) fn semantic_catalog_row(
+@@ -841,7 +1278,7 @@ pub(super) fn semantic_catalog_row(
      Ok(Some((scope, children)))
  }
  
@@ -28882,7 +29225,7 @@ index 58a6831..90b0a4b 100644
      use surrealkv::LSMIterator;
      if tx.get(&key(INTERN, id))?.is_none_or(|row| row.as_slice() != id.0) {
          return Err("semantic component has inconsistent interning authority".into());
-@@ -857,7 +1288,7 @@ fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result
+@@ -857,7 +1294,7 @@ fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result
          let mut seen = std::collections::BTreeSet::new();
          let mut rows = tx.range(prefix.as_slice(), upper.as_slice())?;
          rows.seek_first()?;
@@ -28891,7 +29234,7 @@ index 58a6831..90b0a4b 100644
              let row: [u8; 66] = rows.key().user_key().try_into().map_err(|_| "invalid semantic edge key")?;
              if !expected.contains(&row) || !rows.value_ref()?.as_ref().is_empty() || !seen.insert(row) {
                  return Err("semantic component has inconsistent outgoing edge".into());
-@@ -866,10 +1297,9 @@ fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result
+@@ -866,10 +1303,9 @@ fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result
          }
          if seen != expected { return Err("semantic component is missing an outgoing edge".into()); }
      }
@@ -28905,7 +29248,7 @@ index 58a6831..90b0a4b 100644
          if tx.get(&reverse)?.is_none_or(|row| !row.as_slice().is_empty()) {
              return Err("semantic component is missing an exact incoming edge".into());
          }
-@@ -958,4 +1388,5 @@ mod partial_owner_tests {
+@@ -958,4 +1394,5 @@ mod partial_owner_tests {
          assert!(owner.verify(id(80), Kind::SemanticCheckModulePartial, &[id(90), id(2)], &mut read).is_err());
          assert_eq!(reads, BTreeMap::from([(id(70), 1), (id(71), 1), (id(80), 1), (id(81), 1)]));
      }
