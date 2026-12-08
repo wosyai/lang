@@ -18001,7 +18001,7 @@ fn ordinary_unit_arithmetic_effect(
     use super::reference::{CheckerOrdinaryScalarLocalKind as Local, CheckerOrdinaryIntegerOperand as Operand};
     use super::checker_flow::HistoryFrameEffects as Effect;
     let captures_extent=closed_array_extent_history(body);
-    let closed_lexical_writes=captures_extent && closed_startup_lexical_literal_writes(body);
+    let closed_lexical_writes=closed_ordinary_linear_writes(body);
     if !body.checker_returns_unit() || (!body.checker_closed_calling_frame() && !closed_lexical_writes)
         || body.contextual_formal().is_some()
         || (!follow_calls && !body.call_occurrences.is_empty() && !captures_extent)
@@ -18144,6 +18144,13 @@ fn closed_callable_history_body(body: &FunctionCallSites) -> bool {
 /// Admission for a reached typed body only. Each checked assignment writes
 /// a literal into an authenticated lexical scalar; evaluation still follows
 /// only reached branches and verifies lifetime of the lexical binding.
+#[cfg(feature = "internal-checker")]
+pub(super) fn closed_ordinary_linear_writes(body:&FunctionCallSites)->bool {
+    closed_startup_lexical_literal_writes(body)
+        && body.structure.module_storage_uses.is_empty()
+        && body.callable_escapes.is_empty()
+}
+
 #[cfg(feature = "internal-checker")]
 fn closed_startup_lexical_literal_writes(body: &FunctionCallSites) -> bool {
     !body.assignments.is_empty()

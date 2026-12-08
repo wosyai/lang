@@ -2918,7 +2918,7 @@ impl<'a> IntegerRoots<'a> {
     }
 
     #[cfg(feature = "internal-checker")]
-    fn prepare_extent_parameter_places(&mut self,calls:&'a FunctionCallSites,entry:&mut IntegerInputs)->Option<()> {
+    fn prepare_original_parameter_places(&mut self,calls:&'a FunctionCallSites,entry:&mut IntegerInputs)->Option<()> {
         // Keep the original argument coordinates at the frame boundary.
         // Assignment to a formal is a write to its current lexical place,
         // not a new value for the original variables of an earlier sum.
@@ -9293,10 +9293,10 @@ fn run_integer_callable<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool,
     } else { entry };
     #[cfg(feature = "internal-checker")]
     let entry = if authored_return.models_additive_frames()
-        && super::checker_project::closed_array_extent_history(calls) && !calls.assignments.is_empty()
+        && super::checker_project::closed_ordinary_linear_writes(calls)
     {
         let mut entry=entry;
-        roots.prepare_extent_parameter_places(calls,&mut entry)?;
+        roots.prepare_original_parameter_places(calls,&mut entry)?;
         entry
     } else {entry};
     let result = walk_integer_block::<USE_IMPORTED_BOUND, COLLECT, _>(calls, &mut roots, calls.structure.root, entry, tail, returns, &mut handle_call, &mut failures, &mut imports, authored_return)?;
@@ -14450,10 +14450,10 @@ impl<'a> ExactCallCursor<'a> {
         }
         #[cfg(feature = "internal-checker")]
         let rows=if tail.is_none() && projected_slot.is_none() && projected_pair.is_none()
-            && super::checker_project::closed_array_extent_history(calls) && !calls.assignments.is_empty()
+            && super::checker_project::closed_ordinary_linear_writes(calls)
         {
             let mut rows=rows;
-            roots.prepare_extent_parameter_places(calls,&mut rows)?;
+            roots.prepare_original_parameter_places(calls,&mut rows)?;
             rows
         } else {rows};
         let block = IntegerBlockCursor::new(calls.structure.root, roots.axes.len(), rows);

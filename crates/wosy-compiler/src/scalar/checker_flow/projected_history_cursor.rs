@@ -141,10 +141,9 @@ impl<'a> Machine<'a> {
             roots.ordinary_comparison_work.get_or_insert(0);
         }
         let mut entry=IntegerInputs(vec![row]);
-        if additive && super::super::checker_project::closed_array_extent_history(body)
-            && !body.assignments.is_empty()
+        if additive && super::super::checker_project::closed_ordinary_linear_writes(body)
         {
-            roots.prepare_extent_parameter_places(body,&mut entry)?;
+            roots.prepare_original_parameter_places(body,&mut entry)?;
         }
         let block = IntegerBlockCursor::new(body.structure.root, roots.axes.len(), entry);
         Some(Self::Unit { roots, block })
