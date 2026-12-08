@@ -2625,10 +2625,10 @@ index 0000000..772929d
 +}
 diff --git b/crates/wosy-cli/src/canonical_check_owner.rs b/crates/wosy-cli/src/canonical_check_owner.rs
 new file mode 100644
-index 0000000..ddc232b
+index 0000000..5ef7d77
 --- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_owner.rs
-@@ -0,0 +1,514 @@
+@@ -0,0 +1,527 @@
 +//! Installed Check owner. The peer supplies observed authored CST only.
 +//! This owner derives and evaluates the selected compiler queries, then
 +//! releases sealed inert output only after committing confirmed query roots.
@@ -2911,7 +2911,7 @@ index 0000000..ddc232b
 +    let result = run_on_store(root, target, profile, demand, image, &store, &storage, true, false, &custody, r, w, None).await;
 +    drop(storage);
 +    Arc::try_unwrap(store).map_err(|_| "canonical Check storage worker still owns the store")?.close().await?;
-+    result
++    finish_check_exchange(result, custody, w)
 +}
 +
 +/// Share the exact evaluator session with a long-lived daemon-owned graph.
@@ -2923,7 +2923,8 @@ index 0000000..ddc232b
 +    r: &mut impl BufRead, w: &mut impl Write,
 +) -> Result<()> {
 +    let client = SourceStoreCustody::try_acquire(root)?.ok_or("Check client state is already reserved")?;
-+    run_on_store(root, target, profile, demand, image, store, storage, true, true, &client, r, w, None).await
++    let result = run_on_store(root, target, profile, demand, image, store, storage, true, true, &client, r, w, None).await;
++    finish_check_exchange(result, client, w)
 +}
 +
 +/// The production retained path watches the authenticated peer only
@@ -2935,7 +2936,19 @@ index 0000000..ddc232b
 +) -> Result<()> {
 +    let client = SourceStoreCustody::try_acquire(root)?.ok_or("Check client state is already reserved")?;
 +    let peer = w.try_clone()?;
-+    run_on_store(root, target, profile, demand, image, store, storage, true, true, &client, r, w, Some(&peer)).await
++    let result = run_on_store(root, target, profile, demand, image, store, storage, true, true, &client, r, w, Some(&peer)).await;
++    finish_check_exchange(result, client, w)
++}
++
++// A following Check or Build may acquire the same project's source state
++// as soon as the first Check returns. The final frame must therefore be sent
++// after releasing custody, not simply after receiving the local output ack.
++fn finish_check_exchange(result: Result<bool>, custody: SourceStoreCustody, wire: &mut impl Write) -> Result<()> {
++    drop(custody);
++    if result? {
++        send(wire, &"finished")?;
++    }
++    Ok(())
 +}
 +
 +#[cfg(feature = "internal-checker")]
@@ -2957,7 +2970,7 @@ index 0000000..ddc232b
 +    _: &Path, _: Option<&str>, _: &str, _: CheckDemand, _: [u8; 32],
 +    _: &wosy_daemon::SourceStore, _: &SourceStorageWorker, _: bool, _: bool, _: &SourceStoreCustody,
 +    _: &mut impl BufRead, _: &mut impl Write, _: Option<&std::os::unix::net::UnixStream>,
-+) -> Result<()> {
++) -> Result<bool> {
 +    Err("the installed companion does not contain the configured Check compiler".into())
 +}
 +
@@ -2966,7 +2979,7 @@ index 0000000..ddc232b
 +    root: &Path, target: Option<&str>, profile: &str, demand: CheckDemand, image: [u8; 32],
 +    store: &wosy_daemon::SourceStore, storage: &SourceStorageWorker, shares_build_client: bool, retained_mode: bool, custody: &SourceStoreCustody,
 +    r: &mut impl BufRead, w: &mut impl Write, peer: Option<&std::os::unix::net::UnixStream>,
-+) -> Result<()> {
++) -> Result<bool> {
 +    use super::{
 +        canonical_check_capture::{evaluate_captured_command, CapturedCheck},
 +        canonical_check_queries::{evaluate_canonical_locally, OwnerQueries},
@@ -3034,7 +3047,7 @@ index 0000000..ddc232b
 +    send(w, &"ready")?;
 +    let (configuration, manifest, dependencies) = if demand.dependencies {
 +        match read::<String>(r)?.as_str() {
-+            "cancel" => return Ok(()),
++            "cancel" => return Ok(false),
 +            "begin" => (),
 +            _ => return Err("invalid dependency owner roster disposition".into()),
 +        }
@@ -3050,7 +3063,7 @@ index 0000000..ddc232b
 +    let Some(mut accepted) = prepare_owner(root, target, profile, demand, image, store, shares_build_client, r, w,
 +        |actual| verify_primary_configuration(&primary_target, profile, &project.comment_categories,
 +            &configuration, *blake3::hash(manifest.raw().as_bytes()).as_bytes(), actual))
-+        .await? else { return Ok(()); };
++        .await? else { return Ok(false); };
 +    let (_, _, artifact, _) = configuration.artifact_profile(&primary_target, profile)?;
 +    let (layout, opaque, exports) = (artifact.target_layout()?, configuration.builders.contains_key(&artifact.builder),
 +        artifact.exports.clone());
@@ -3075,7 +3088,7 @@ index 0000000..ddc232b
 +                    || actual.exports != dependency.exports
 +                { return Err("Check dependency selection differs from its resolved owner".into()); }
 +                Ok(())
-+            }).await? else { return Ok(()); };
++            }).await? else { return Ok(false); };
 +        let dependency_selection = accepted.selection.clone();
 +        let dependency_typed = accepted.typed.take();
 +        let (mut owner, mut captured) = admit(accepted, dependency.project, dependency.configuration,
@@ -3095,7 +3108,7 @@ index 0000000..ddc232b
 +            // A closed consumer cannot publish source effects or activate a
 +            // Check snapshot. Dropping the evaluator driver releases pending
 +            // derivation elections and does not discard committed results.
-+            lost = lost_check_peer(peer) => { lost?; return Ok(()); }
++            lost = lost_check_peer(peer) => { lost?; return Ok(false); }
 +            checked = evaluate => checked,
 +        },
 +        None => evaluate.await,
@@ -3120,7 +3133,7 @@ index 0000000..ddc232b
 +            }
 +        }
 +    }
-+    Ok(())
++    Ok(true)
 +}
 +
 +
@@ -6413,10 +6426,10 @@ index 0000000..f9d3703
 +}
 diff --git b/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..8e296de
+index 0000000..53fe7f5
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,2197 @@
+@@ -0,0 +1,2201 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -6800,6 +6813,7 @@ index 0000000..8e296de
 +        CheckDeliveryMessage::Rejected { message } => Err(message),
 +    };
 +    send(channel,&if result.is_ok() {"published"} else {"publication_failed"})?;
++    if read::<String>(&mut inbox)? != "finished" { return Err("Check owner omitted its completion receipt".into()); }
 +    result
 +
 +}
@@ -6864,6 +6878,9 @@ index 0000000..8e296de
 +            let demand = CheckDemand { main_flow_only: false, limit: None, dependencies: false };
 +            let mut inbox = BufReader::new(client.try_clone().unwrap());
 +            assert_eq!(canonical_exchange(project, Some("app"), "dev", demand, &mut client, &mut inbox, &mut false, Vec::new()),Ok(0));
++            let overlapping = wosy_cli::local_build_daemon::SourceStoreCustody::try_acquire(project).unwrap();
++            assert!(overlapping.is_some(), "Check returned while the owner still reserved the project");
++            drop(overlapping);
 +            task.join().unwrap();
 +        });
 +    }
@@ -35404,7 +35421,7 @@ index a7c2a89..ee68525 100644
 +}
 diff --git b/crates/wosy-protocol/src/installed_owner_wire.rs b/crates/wosy-protocol/src/installed_owner_wire.rs
 new file mode 100644
-index 0000000..93f26b8
+index 0000000..7276649
 --- /dev/null
 +++ b/crates/wosy-protocol/src/installed_owner_wire.rs
 @@ -0,0 +1,181 @@
@@ -35417,7 +35434,7 @@ index 0000000..93f26b8
 +
 +const CHUNK: usize = super::main_flow_check::MAIN_FLOW_CHECK_CHUNK_BYTES;
 +const CONTROL_BYTES: usize = 32768;
-+pub const VERSION: u8 = 12;
++pub const VERSION: u8 = 13;
 +
 +/// The small control envelope has the same admission limit as the prior
 +/// owner request. Large authored packets do not use this function.

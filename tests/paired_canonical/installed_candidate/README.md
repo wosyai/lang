@@ -402,3 +402,9 @@ that same read-only CST catalog if its authenticated daemon has lost the
 entry. This does not invoke the parser or manufacture a Check/Build result.
 The two-layout direct fixture runs both owner routes against separate empty
 stores and verifies the local CST bytes are unchanged.
+
+The installed Check client waits for the paired v13 owner's completion
+receipt after releasing project source-state custody. The public-client
+fixture immediately reacquires the project reservation, without joining the
+owner thread first, and covers cold and interrupted source recovery on Native
+and WASI. Releasing the reservation is not a claim of durable artifact output.
