@@ -7096,6 +7096,79 @@ pub(super) fn collect_ordered_imported_root_locals<'a>(
     Some(active)
 }
 
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Copy)]
+struct TrackImportedRequirementConditions<'a>(&'a std::cell::RefCell<CallableHistories<'a>>);
+
+#[cfg(feature = "internal-checker")]
+impl<'a> ScopedAuthoredReturn<'a> for TrackImportedRequirementConditions<'a> {
+    const ENABLED: bool = false;
+    fn callable_history(self) -> Option<&'a std::cell::RefCell<CallableHistories<'a>>> { Some(self.0) }
+    fn at(
+        self, _: &FunctionCallSites, _: BlockOrdinal, _: FinalOutputSlot, _: &ScalarType,
+        _: &IntegerRoots<'_>, _: &IntegerInputs,
+    ) -> Option<&'a BigInt> { None }
+}
+
+#[cfg(feature = "internal-checker")]
+pub(super) fn select_ordered_imported_root_locals<'a>(
+    calls: &'a FunctionCallSites, imports: &mut [Option<ImportedLocal<'a>>],
+    work: &std::cell::Cell<usize>, mut select: impl FnMut(IntegerCheckFailure<'_>, Vec<CallableHistoryStep>) -> Option<bool>,
+) -> Option<CallableHistoryCompletion> {
+    let histories = std::cell::RefCell::new(CallableHistories {
+        shared: false, work, outgoing_call: None, scalar_return_steps: None,
+        step_owner: None, stopped: false, nodes: Vec::new(), interned: HashMap::new(),
+        unit_return_arity: None, unit_return_paths: None, received_unit_paths: None,
+    });
+    let mut unsupported = false;
+    let mut sink = |mut failure: IntegerCheckFailure<'_>| {
+        let mut trace = histories.borrow_mut();
+        let admission = (|| {
+            let history = failure.state.0.first()?.callable_history;
+            trace.charge(failure.state.0.len().saturating_add(failure.axes.len()))?;
+            let steps = trace.steps(history)?;
+            for row in &mut failure.state.0 {
+                if row.callable_history != history { return None; }
+                row.callable_history = 0;
+            }
+            select(failure, steps)
+        })();
+        match admission {
+            Some(done) => trace.stopped = done,
+            None => { unsupported = true; trace.stopped = true; }
+        }
+    };
+    let mut failures = IntegerFailureCollection {
+        continuation: IntegerRequirementContinuation::Empty, projected: None, allow_projected_calls: false,
+        allow_contextual_local_transfers: false, sink: &mut sink,
+    };
+    // Move the input receipts into this run so they can be reborrowed
+    // for the same short lifetime as the structural-history arena.
+    fn shorten_imports<'scope, 'run>(imports: &mut [Option<ImportedLocal<'scope>>]) -> Option<Vec<Option<ImportedLocal<'run>>>>
+    where 'scope: 'run,
+    {
+        imports.iter_mut().map(|slot| {
+            let Some(ImportedLocal { position, values, guards })=slot.take() else { return Some(None); };
+            // Only a previously verified immutable receipt belongs on this
+            // route. A deferred activation is not a verified summary.
+            let ImportedIntegerValues::Shared { result, guards: entry_guards, domain, meter_rectangle, full_ranked_meter }=values
+                else { return None; };
+            Some(Some(ImportedLocal { position, guards, values: ImportedIntegerValues::Shared {
+                result, guards: entry_guards, domain, meter_rectangle, full_ranked_meter,
+            } }))
+        }).collect()
+    }
+    let mut local_imports=shorten_imports(imports)?;
+    let verdict = run_integer_callable::<true, true, _>(
+        calls, integer_tail_type(calls), None, None, &mut local_imports, None, None, Some(&mut failures), false,
+        TrackImportedRequirementConditions(&histories),
+    );
+    if unsupported { return None; }
+    if histories.borrow().stopped { return Some(CallableHistoryCompletion::LimitReached); }
+    let ProofCoverage::Applicable(active) = verdict?.ok()? else { return None; };
+    Some(CallableHistoryCompletion::Exhausted(active))
+}
+
 #[cfg(test)]
 pub(super) fn observe_integer_returns(
     calls: &FunctionCallSites,

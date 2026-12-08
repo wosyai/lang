@@ -11598,10 +11598,11 @@ impl<'a> VerifiedSymbolicSummary<'a> {
         Ok(Some(ImportedLocal { position, values, guards: Vec::new() }))
     }
 
-    fn consume<'scope>(
-        &self, find_additional: impl Fn(&PreparedCallable) -> Option<&'scope Self>,
-        target: PreparedCallable, calls: &FunctionCallSites, source: &SourceIdentity, effects: &mut OrderedFailures,
-    ) -> Result<Option<bool>, ProjectCheck>
+    fn with_verified_imports<'scope, T>(
+        &'scope self, find_additional: impl Fn(&PreparedCallable) -> Option<&'scope Self>,
+        target: PreparedCallable, calls: &'scope FunctionCallSites,
+        evaluate: impl FnOnce(&'scope FunctionCallSites, &mut [Option<ImportedLocal<'scope>>]) -> Option<T>,
+    ) -> Result<Option<T>, ProjectCheck>
     where 'a: 'scope,
     {
         let first = self;
@@ -11632,47 +11633,35 @@ impl<'a> VerifiedSymbolicSummary<'a> {
             };
             summary.import_local(target, calls, position, origin, occurrence, false, None)
         };
-        let mut emit = |failure| effects.push_callable(calls, source, failure);
-        if occurrences.len() > 2 {
-            let mut imports = Vec::with_capacity(occurrences.len());
-            imports.resize_with(occurrences.len(), || None);
-            for (position, origin) in locals {
-                let Ok(index) = occurrences.binary_search_by_key(&origin.call.0, |site| site.ordinal.0) else {
-                    return Ok(None);
-                };
-                if imports[index].is_some() {
-                    return Ok(None);
-                }
-                let Some(local) = import(position, origin, &occurrences[index])? else { return Ok(None); };
-                imports[index] = Some(local);
-            }
-            debug_assert!(imports.windows(2).all(|adjacent|
-                adjacent[0].as_ref().map(|local| local.position) < adjacent[1].as_ref().map(|local| local.position)
-            ));
-            let active = super::checker_flow::collect_ordered_imported_root_locals(calls, &mut imports, false, None, &mut emit)
-                .ok_or(ProjectCheck::Unsupported)?;
-            return Ok(Some(active));
-        }
-        let mut locals = locals.iter();
-        let Some((position, first_origin)) = locals.next() else { return Ok(None); };
-        let Some(first_site) = occurrences.iter().find(|site| site.ordinal == first_origin.call) else { return Ok(None); };
-        let Some(first_import) = import(position, first_origin, first_site)? else { return Ok(None); };
-        let active = if let Some((position, second_origin)) = locals.next() {
-            if first_origin.call == second_origin.call {
+        let mut imports = Vec::with_capacity(occurrences.len());
+        imports.resize_with(occurrences.len(), || None);
+        for (position, origin) in locals {
+            let Ok(index) = occurrences.binary_search_by_key(&origin.call.0, |site| site.ordinal.0) else {
                 return Ok(None);
-            }
-            let Some(second_site) = occurrences.iter().find(|site| site.ordinal == second_origin.call) else { return Ok(None); };
-            let Some(second_import) = import(position, second_origin, second_site)? else { return Ok(None); };
-            let mut imports = if first_import.position < second_import.position {
-                [Some(first_import), Some(second_import)]
-            } else {
-                [Some(second_import), Some(first_import)]
             };
-            super::checker_flow::collect_ordered_imported_root_locals(calls, &mut imports, false, None, &mut emit)
-        } else {
-            super::checker_flow::collect_ordered_imported_root_locals(calls, &mut [Some(first_import)], false, None, &mut emit)
-        }.ok_or(ProjectCheck::Unsupported)?;
-        Ok(Some(active))
+            if imports[index].is_some() { return Ok(None); }
+            imports[index] = import(position, origin, &occurrences[index])?;
+            if imports[index].is_none() { return Ok(None); }
+        }
+        // Execute imports as encountered in the typed root block, regardless
+        // of whether metadata built a dense ordinal map or a sparse call map.
+        imports.sort_by_key(|local| local.as_ref().map(|local| local.position));
+        if imports.windows(2).any(|two|
+            two[0].as_ref().map(|local| local.position) == two[1].as_ref().map(|local| local.position))
+        { return Ok(None); }
+        evaluate(calls, &mut imports).map(Some).ok_or(ProjectCheck::Unsupported)
+    }
+
+    fn consume<'scope>(
+        &'scope self, find_additional: impl Fn(&PreparedCallable) -> Option<&'scope Self>,
+        target: PreparedCallable, calls: &'scope FunctionCallSites, source: &SourceIdentity, effects: &mut OrderedFailures,
+    ) -> Result<Option<bool>, ProjectCheck>
+    where 'a: 'scope,
+    {
+        self.with_verified_imports(find_additional, target, calls, |calls, imports| {
+            let mut emit = |failure| effects.push_callable(calls, source, failure);
+            super::checker_flow::collect_ordered_imported_root_locals(calls, imports, false, None, &mut emit)
+        })
     }
 }
 
@@ -20680,6 +20669,39 @@ fn run_private_named_after_startup(
     let mut targets = HashMap::with_capacity(plans.len());
     let mut shared_bare_targets = HashSet::new();
     let mut names = HashSet::with_capacity(plans.len());
+    let mut receipt_roots = Vec::new();
+    if cap.is_some() && expected.is_none() && ranked.is_none() && !has_dormant && !plans.is_empty()
+        && startup_count == 1
+        && calls.initialization_region(0).is_some_and(|region|
+            matches!(&region.detail, ModuleInitializationDetail::Occurrences(topology) if topology.call_targets.is_empty()))
+    {
+        let local_receipts=plans.iter().map(|plan|plan.target).collect::<HashSet<_>>();
+        let (_, declared)=package_obligation_roots(&owner.prepared, ScalarCheckerScope::CurrentPackage, startup_count, root)?;
+        if let Some(items)=declared.get(&0).filter(|_|declared.len()==1) {
+            let consumers=items.iter().copied().map(|item| {
+                let body=calls.function_body(0,item,None)?;
+                if !body.checker_returns_unit() || body.call_occurrences.is_empty()
+                    || !body.assignments.is_empty() || !body.allocation_length_calls.is_empty()
+                    || body.structure.checker_integer_call_locals.len()!=body.call_occurrences.len()
+                    || body.structure.checker_integer_call_locals.iter().any(|(&(block,_),origin)|
+                        block!=body.structure.root || !body.structure.checker_direct_targets.get(&origin.call)
+                            .is_some_and(|callee|callee.0==0 && callee.1<item && local_receipts.contains(callee)))
+                {return None;}
+                Some((item,body))
+            }).collect::<Option<Vec<_>>>();
+            if let Some(consumers)=consumers {
+                receipt_roots=consumers;
+                receipt_roots.sort_by_key(|(item,_)|*item);
+                for &(item,body) in &receipt_roots {
+                    symbolic_forwarders.extend(body.structure.checker_integer_call_locals.values()
+                        .map(|origin|(root,item,origin.call)));
+                }
+            }
+        }
+    }
+    let receipt_producers=receipt_roots.iter().flat_map(|(_,body)|
+        body.structure.checker_integer_call_locals.values().filter_map(|origin|
+            body.structure.checker_direct_targets.get(&origin.call).copied())).collect::<HashSet<_>>();
     for plan in &plans {
         let body = plan.typed.body;
         let unary_bound = matches!(body.boundary.parameters.as_slice(),
@@ -20712,6 +20734,17 @@ fn run_private_named_after_startup(
                     if body.boundary.parameters.get(*slot).is_some_and(|parameter| &parameter.ty == plan.typed.result_type)))
             && (pure_rectangle || dependent_rectangle);
         dependent_rectangle_roster |= rectangular_bound && dependent_rectangle;
+        // Accept a candidate declaration for the existing typed proof
+        // verifier, not a fact. No call is ever evaluated from this
+        // classification. A consumer requires an actual immutable receipt.
+        let declared_receipt_candidate=receipt_producers.contains(&plan.target)
+            && plan.proof_source==root && plan.has_no_authored_steps()
+            && body.boundary.parameters.len()>=2
+            && body.boundary.parameters.iter().all(|parameter|is_integer_type(&parameter.ty))
+            && matches!(&plan.typed.goal, TypedProofGoal::EntryComparison { slot, .. } | TypedProofGoal::EntryAffine { slot, .. }
+                if body.boundary.parameters.get(*slot).is_some_and(|p| &p.ty==plan.typed.result_type))
+            && body.assignments.is_empty() && body.allocation_length_calls.is_empty()
+            && body.callable_escapes.is_empty() && body.structure.module_storage_uses.is_empty();
         let exact_forwarding = rectangular_bound && dependent_forwarder.as_ref().is_some_and(|(chain, ..)|
             chain.iter().all(|callee| !named_targets.contains(callee)));
         if exact_forwarding { forwarding_bare.push(plan.target); }
@@ -20752,7 +20785,7 @@ fn run_private_named_after_startup(
             TypedProofGoal::Literal { operator: BinaryOperator::Equal, .. } => (true, false),
             TypedProofGoal::EntryComparison { slot: 0, .. } if plain_unary => (true, false),
             TypedProofGoal::EntryComparison { .. } => (binary_entry || rectangular_bound, false),
-            TypedProofGoal::Literal { .. } | TypedProofGoal::EntryAffine { .. } if rectangular_bound => (true, false),
+            TypedProofGoal::Literal { .. } | TypedProofGoal::EntryAffine { .. } if rectangular_bound || declared_receipt_candidate => (true, false),
             TypedProofGoal::Literal { .. }
                 | TypedProofGoal::EntryAffine { slot: 0, .. }
                 | TypedProofGoal::Universal { .. }
@@ -20772,7 +20805,7 @@ fn run_private_named_after_startup(
         // authenticates the exact typed witness and sole permitted step.
         if !goal_supported || (!typed_witness && !plan.has_no_authored_steps())
             || ((!valid_arbitrary_proof_body(body) || !body.structure.checker_direct_targets.is_empty())
-                && !(rectangular_bound && (dependent_rectangle || pure_rectangle)))
+                && !(rectangular_bound && (dependent_rectangle || pure_rectangle)) && !declared_receipt_candidate)
             || !names.insert((plan.proof_source, plan.name))
         { return Err(ProjectCheck::Unsupported); }
         // Existing observer combines independently checked bare cases on
@@ -20905,11 +20938,17 @@ fn run_private_named_after_startup(
         _ => return Err(ProjectCheck::Unsupported),
     };
     if expected.is_some_and(|expected| expected != mode) { return Err(ProjectCheck::Unsupported); }
-    let (_, authored_roots) = package_obligation_roots(&owner.prepared, scope, startup_count, &owner.source)?;
+    let (_, mut authored_roots) = package_obligation_roots(&owner.prepared, scope, startup_count, &owner.source)?;
+    if !receipt_roots.is_empty() {
+        // Every package root was authenticated by the same typed census
+        // before admission. Reached startup is checked separately.
+        authored_roots.clear();
+    }
     if !authored_roots.is_empty() && (expected.is_some() || (ranked.is_some() && !plans.is_empty())) { return Err(ProjectCheck::Unsupported); }
-    // The exact incoming-edge census above already refused lexical uses
-    // of named targets. This ordinary graph cannot depend on theorem
-    // results, so an independent proof diagnostic never becomes a path.
+    // The ordinary graph excludes only typed local receipt consumers
+    // admitted above. All other uses of the named targets were refused
+    // by the incoming-edge census, so an independent proof diagnostic
+    // never becomes an ordinary authored path.
     let (callable_roots, _, _) =
         plan_closed_authored_roots(&owner.prepared, root, startup_count, &ordinals, authored_roots, false)?;
     let authored = if cap.is_some() { callable_roots.as_slice() } else { &[] };
@@ -20942,7 +20981,7 @@ fn run_private_named_after_startup(
     // a prerequisite for reporting the complete, authenticated prefix.
     let stop_after_qualified_authored_limit = expected.is_none() && cap.is_some()
         && mode == StartupNamedMode::Qualified;
-    let (records, end, mut trace, mut active) = run_startup_authored_path_with_binary(&owner.prepared, cap, &[], qualified,
+    let (records, mut end, mut trace, mut active) = run_startup_authored_path_with_binary(&owner.prepared, cap, &[], qualified,
         authored, None, verified_rank.as_ref().map(|rank| (rank.target, ranked_sites)), reached_scalar_relation, wide_rank, &multi_scalar_bare, &forwarding_bare, has_dormant,
         stop_after_qualified_authored_limit, &invoked)?;
     let selected_qualified_prefix = stop_after_qualified_authored_limit
@@ -21028,6 +21067,37 @@ fn run_private_named_after_startup(
                     SymbolicProofRuntime { project, calls, visits: None })?.ok_or(ProjectCheck::Unsupported)?;
             }
             proof.complete()?;
+            if end != StartupAuthoredCompletion::LimitReached && !receipt_roots.is_empty() {
+                use super::checker_flow::{CallableHistoryCompletion, select_ordered_imported_root_locals};
+                let work=std::cell::Cell::new(0);
+                for (item,body) in receipt_roots {
+                    let Some(first)=&proof.equalities.first else {return Err(ProjectCheck::Unsupported);};
+                    let Some(ScalarItem::Function(declaration))=project.modules[0].items.get(item)
+                        else {return Err(ProjectCheck::Unsupported);};
+                    let declaration=wosy_syntax::SourceSpan::new(root.clone(),declaration.name_span);
+                    let result=first.with_verified_imports(|callee|proof.equalities.lookup(*callee),(0,item),body,|body, imports| {
+                        select_ordered_imported_root_locals(body,imports,&work,|failure,steps| {
+                            let occurrence=body.occurrences.get(failure.directive.0)?;
+                            let directive=wosy_syntax::SourceSpan::new(root.clone(),occurrence.span);
+                            let admission=trace.admit_callable(declaration.clone(),steps,directive,&project.modules)?;
+                            if !matches!(admission,failure_search::Admission::Duplicate) {
+                                effects.push_callable(body,root,failure);
+                            }
+                            Some(matches!(admission,failure_search::Admission::SelectedAndStop))
+                        })
+                    })?.ok_or(ProjectCheck::Unsupported)?;
+                    match result {
+                        CallableHistoryCompletion::Exhausted(found)=>active|=found,
+                        CallableHistoryCompletion::LimitReached if trace.remaining()==0=>{
+                            active=true;
+                            end=StartupAuthoredCompletion::LimitReached;
+                            break;
+                        }
+                        CallableHistoryCompletion::LimitReached=>return Err(ProjectCheck::Unsupported),
+                    }
+                }
+                effects.finalize_selected_outputs(false)?;
+            }
             NamedOrderedEvidence::finish_symbolic(proof)
         } else { (None, Vec::new()) };
         if let Some(plan) = ranked.as_ref().filter(|plan| !reached_rank || owner.prepared.may_enter_independently(plan.target)) {
