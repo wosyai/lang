@@ -2917,6 +2917,24 @@ impl<'a> IntegerRoots<'a> {
         Some((index, self.axes[index].1))
     }
 
+    #[cfg(feature = "internal-checker")]
+    fn prepare_extent_parameter_places(&mut self,calls:&'a FunctionCallSites,entry:&mut IntegerInputs)->Option<()> {
+        // Keep the original argument coordinates at the frame boundary.
+        // Assignment to a formal is a write to its current lexical place,
+        // not a new value for the original variables of an earlier sum.
+        let written=calls.assignments.keys().filter_map(|&(block,item)|
+            checked_scalar_assignment(calls,super::control::BlockPosition{block,item})
+                .map(|(binding,_,_,_)|binding)).collect::<HashSet<_>>();
+        let shadowed=self.axes[..self.parameters].iter().copied().enumerate()
+            .filter(|(_, (binding,_))|written.contains(binding)).collect::<Vec<_>>();
+        for (original,(binding,ty)) in shadowed {
+            entry.append_ordinary_copy(original,self)?;
+            if self.by_binding.insert(binding,self.axes.len())!=Some(original) {return None;}
+            self.axes.push((binding,ty));
+        }
+        Some(())
+    }
+
     fn truncate(&mut self, depth: usize) {
         for (binding, _) in self.axes.drain(depth..) {
             self.by_binding.remove(binding);
@@ -9273,6 +9291,14 @@ fn run_integer_callable<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool,
     {
         closed_pair_requirement_domain(calls, &roots, &entry).unwrap_or(entry)
     } else { entry };
+    #[cfg(feature = "internal-checker")]
+    let entry = if authored_return.models_additive_frames()
+        && super::checker_project::closed_array_extent_history(calls) && !calls.assignments.is_empty()
+    {
+        let mut entry=entry;
+        roots.prepare_extent_parameter_places(calls,&mut entry)?;
+        entry
+    } else {entry};
     let result = walk_integer_block::<USE_IMPORTED_BOUND, COLLECT, _>(calls, &mut roots, calls.structure.root, entry, tail, returns, &mut handle_call, &mut failures, &mut imports, authored_return)?;
     #[cfg(feature = "internal-checker")]
     if Authored::REQUIRE_TOTAL_RETURN && !matches!(result, IntegerControl::Returned) {
@@ -14405,6 +14431,14 @@ impl<'a> ExactCallCursor<'a> {
         for (binding, parameter) in bindings.iter().zip(&boundary.parameters) {
             roots.add(binding, &parameter.ty);
         }
+        #[cfg(feature = "internal-checker")]
+        let rows=if tail.is_none() && projected_slot.is_none() && projected_pair.is_none()
+            && super::checker_project::closed_array_extent_history(calls) && !calls.assignments.is_empty()
+        {
+            let mut rows=rows;
+            roots.prepare_extent_parameter_places(calls,&mut rows)?;
+            rows
+        } else {rows};
         let block = IntegerBlockCursor::new(calls.structure.root, roots.axes.len(), rows);
         Some(Self { roots, block, tail,
             #[cfg(feature = "internal-checker")]

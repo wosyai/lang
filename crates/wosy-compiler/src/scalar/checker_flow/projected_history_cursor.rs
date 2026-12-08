@@ -140,7 +140,13 @@ impl<'a> Machine<'a> {
             row.allow_wide_order=true;
             roots.ordinary_comparison_work.get_or_insert(0);
         }
-        let block = IntegerBlockCursor::new(body.structure.root, roots.parameters, IntegerInputs(vec![row]));
+        let mut entry=IntegerInputs(vec![row]);
+        if additive && super::super::checker_project::closed_array_extent_history(body)
+            && !body.assignments.is_empty()
+        {
+            roots.prepare_extent_parameter_places(body,&mut entry)?;
+        }
+        let block = IntegerBlockCursor::new(body.structure.root, roots.axes.len(), entry);
         Some(Self::Unit { roots, block })
     }
 }

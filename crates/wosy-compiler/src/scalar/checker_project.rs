@@ -10585,7 +10585,7 @@ fn project_authored_scalar(
 ) -> Option<Rc<IntegerSet>> {
     use super::checker_flow::charge_call_work;
     charge_call_work(work, witness.axes.len().saturating_add(1))?;
-    let axis = witness.axes.iter().position(|(id, axis_ty)| id == binding && axis_ty == ty)?;
+    let axis = witness.axes.iter().rposition(|(id, axis_ty)| id == binding && axis_ty == ty)?;
     let values = witness.state.project_axis_bounded(axis, work)?;
     charge_call_work(work, values.interval_count())?;
     Some(values)
@@ -17989,15 +17989,8 @@ fn ordinary_unit_arithmetic_effect(
     use super::reference::{CheckerOrdinaryScalarLocalKind as Local, CheckerOrdinaryIntegerOperand as Operand};
     use super::checker_flow::HistoryFrameEffects as Effect;
     let captures_extent=closed_array_extent_history(body);
-    let writes_only_derived_locals=captures_extent && !body.assignments.is_empty()
-        && body.boundary.checker_parameter_bindings.as_deref().is_some_and(|parameters|
-            body.assignments.keys().all(|&(block,item)| {
-                let Some((binding,_,_,_))=
-                    super::checker_flow::checked_scalar_assignment(body,super::control::BlockPosition{block,item})
-                else {return false;};
-                !parameters.contains(binding)
-            }));
-    if !body.checker_returns_unit() || (!body.checker_closed_calling_frame() && !writes_only_derived_locals)
+    let closed_lexical_writes=captures_extent && closed_startup_lexical_literal_writes(body);
+    if !body.checker_returns_unit() || (!body.checker_closed_calling_frame() && !closed_lexical_writes)
         || body.contextual_formal().is_some()
         || (!follow_calls && !body.call_occurrences.is_empty() && !captures_extent)
         || !body.callable_escapes.is_empty() || !body.structure.module_storage_uses.is_empty()
