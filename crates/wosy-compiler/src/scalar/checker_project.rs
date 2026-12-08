@@ -1818,6 +1818,13 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
             let target = (ordinal,item);
             let callbacks = prepared.callable_value_graph();
             let mut spent = 0;
+            if plan_symbolic_directive_predicates(project,calls,target,body,&mut spent).is_some() {
+                active |= collect_complete_finite_history::<ENTRY_EVIDENCE>(
+                    project,calls,completed_visits.unwrap_or(&[]),target,spent,
+                    failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?,None,false,false,
+                )?;
+                continue;
+            }
             if body.structure.checker_direct_targets.values().any(|&(namespace, _)| namespace != ordinal)
                 && closed_pruned_projected_unit_guard(project, calls, target, body, &mut spent)
             {
@@ -17148,6 +17155,10 @@ fn plan_closed_authored_roots(
             callable_roots.push((module, item));
             continue;
         }
+        if allow_startup_scalars && plan_symbolic_directive_predicates(project,calls,(module,item),body,&mut history_work).is_some() {
+            callable_roots.push((module,item));
+            continue;
+        }
         if allow_startup_scalars && closed_independent_snapshot_output(body) {
             super::checker_flow::charge_call_work(&mut history_work,body.occurrences.len()).ok_or(ProjectCheck::Unsupported)?;
             callable_roots.push((module,item));
@@ -18262,6 +18273,13 @@ fn ordinary_unit_arithmetic_effect(
     {
         return None;
     }
+    let literal_shift_safe = body.structure.checker_directives.iter().all(|(site,directive)|
+            directive.operation!=CheckerOperation::Narrow
+            || (!matches!(directive.predicate,Some(CheckerPredicate::DirectiveDisjunction {..}))
+                && body.structure.checker_ordinary_booleans.get(site).is_none_or(|condition|
+                matches!(condition,super::reference::CheckerOrdinaryBoolean::Integer(_)
+                    | super::reference::CheckerOrdinaryBoolean::Constant(_))
+                    || super::checker_flow::single_lexical_requirement(condition).is_some())));
     let mut radix = false;
     let mut additive = super::checker_flow::has_checked_additive_local_tree(body);
     let mut only_additive = true;
@@ -18272,7 +18290,13 @@ fn ordinary_unit_arithmetic_effect(
                 only_additive = false;
             }
             Local::Arithmetic { operator: BinaryOperator::Add | BinaryOperator::Subtract, operands } => {
-                additive |= matches!(operands.as_slice(), [Operand::Lexical(_), Operand::Lexical(_)]);
+                // Reflection and same-axis shifts are checked in the same
+                // typed relation driver; a literal is not an independent
+                // entry coordinate and must not exclude this exact route.
+                additive |= matches!(operands.as_slice(),
+                    [Operand::Lexical(_), Operand::Lexical(_)])
+                    || (literal_shift_safe && matches!(operands.as_slice(),
+                        [Operand::Lexical(_), Operand::Literal(_)] | [Operand::Literal(_), Operand::Lexical(_)]));
             }
             Local::Arithmetic { operator: BinaryOperator::Multiply, operands } => {
                 let literal_scale = matches!(operands.as_slice(),
@@ -18742,6 +18766,60 @@ fn parent_exact_predicate(
         && matches!(effect, ExactCallEffect::Scalar { binding: None, ty, .. } if *ty == ScalarType::Bool)
         && parent.body.structure.checker_ordinary_directive_calls.contains_key(&effect.occurrence())
         && closed_independent_boolean_root(child_body) && child_body.structure.checker_directives.is_empty()
+}
+
+/// Bare directive predicates are hypothetical, effect-free calls. Verify
+/// the authored typed declaration rather than treating its retained source
+/// operand as a second executable activation.
+#[cfg(feature = "internal-checker")]
+pub(super) fn closed_symbolic_directive_predicate_root(body: &FunctionCallSites) -> bool {
+    body.checker_returns_unit() && !body.structure.checker_ordinary_directive_calls.is_empty()
+        && body.contextual_formal().is_none() && !body.structure.has_ordinary_contextual_places()
+        && body.assignments.is_empty() && body.structure.module_storage_uses.is_empty()
+        && body.call_occurrences.iter().all(|site| retained_bare_requirement_operand(body, site.ordinal))
+        && closed_actual_unit_with_scalar_history_frame(body)
+}
+
+#[cfg(feature = "internal-checker")]
+fn authenticated_symbolic_directive_target(
+    project: &ScalarProject, calls: &ProjectCallSiteResults, caller: PreparedCallable,
+    body: &FunctionCallSites, site: OccurrenceOrdinal, signature: &CheckedCallSignature,
+) -> Option<PreparedCallable> {
+    let receipt = body.structure.checker_ordinary_directive_calls.get(&site)?;
+    let directive = body.structure.checker_directives.get(&site)?;
+    if receipt.target == caller || receipt.target.0 != caller.0
+        || !matches!(directive.operation, CheckerOperation::Require | CheckerOperation::Narrow)
+        || directive.call_signature.as_ref() != Some(signature)
+        || !direct_history_boolean_inputs(&signature.parameters)
+        || !matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Bool) {
+        return None;
+    }
+    let module = project.modules.get(receipt.target.0)?;
+    let ScalarItem::Function(function) = module.items.get(receipt.target.1)? else { return None; };
+    let callee = calls.function_body(receipt.target.0, receipt.target.1, None)?;
+    if module.source != receipt.source || function.name_span != receipt.declaration
+        || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
+        || !callee.boundary.parameters.iter().map(|parameter| &parameter.ty).eq(signature.parameters.iter())
+        || !closed_independent_boolean_root(callee) || !callee.structure.checker_directives.is_empty()
+        || !callee.call_occurrences.is_empty() || !callee.assignments.is_empty() {
+        return None;
+    }
+    Some(receipt.target)
+}
+
+#[cfg(feature = "internal-checker")]
+fn plan_symbolic_directive_predicates(
+    project: &ScalarProject, calls: &ProjectCallSiteResults, caller: PreparedCallable,
+    body: &FunctionCallSites, work: &mut usize,
+) -> Option<()> {
+    if !closed_symbolic_directive_predicate_root(body) { return None; }
+    super::checker_flow::charge_call_work(work, body.occurrences.len())?;
+    for &site in body.structure.checker_ordinary_directive_calls.keys() {
+        let signature = body.structure.checker_directives.get(&site)?.call_signature.as_ref()?;
+        let target = authenticated_symbolic_directive_target(project, calls, caller, body, site, signature)?;
+        super::checker_flow::charge_call_work(work, calls.function_body(target.0, target.1, None)?.occurrences.len())?;
+    }
+    Some(())
 }
 
 #[cfg(feature = "internal-checker")]
@@ -19411,6 +19489,10 @@ impl ClosedAuthoredHistories<'_> {
                 use super::checker_flow::FiniteHistoryCall;
                 if let Some(route) = self.callbacks.and_then(|graph| graph.callback_route(parent,site)) {
                     return Some(FiniteHistoryCall::Callback { target:route.callback, relays:Rc::clone(&route.forwarded) });
+                }
+                if body.structure.checker_ordinary_directive_calls.contains_key(&site) {
+                    return Some(FiniteHistoryCall::Direct(authenticated_symbolic_directive_target(
+                        self.project,self.calls,parent,body,site,signature)?));
                 }
                 let child = symbolic_history_call_target(self.project, self.calls, parent.0, parent.1, body, site, signature)?;
                 if child.0 != parent.0 && !completed_history_namespace(self.project, parent.0, child.0, self.visits) {

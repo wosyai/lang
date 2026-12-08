@@ -121,7 +121,8 @@ impl<'a> Machine<'a> {
         if ids.len() != body.boundary.parameters.len() { return None; }
         let snapshots = !body.structure.checker_selected_snapshots.is_empty();
         let typed_boolean=body.boundary.parameters.iter().any(|p|p.ty==ScalarType::Bool);
-        let projected_guards = symbolic && super::super::checker_project::closed_projected_unit_guard_root(body);
+        let projected_guards = symbolic && (super::super::checker_project::closed_projected_unit_guard_root(body)
+            || super::super::checker_project::closed_symbolic_directive_predicate_root(body));
         let additive = super::super::checker_project::closed_additive_history_unit(body);
         let mut roots = IntegerRoots { callable_history: Some(tracker), observed_float_field_read: field_read, observed_f32_array_read: array_read, observed_float_call: math_call, observed_scalar_getter: scalar_getter, observed_provider_call: provider_call, allow_snapshot_history: snapshots,
             allow_symbolic_history_locals: symbolic,
@@ -311,7 +312,9 @@ pub(in super::super) fn drive_finite_history<'p>(
         let mut ready_site = None;
         if let Some(pending) = &mut frame.pending {
             let site = pending.effect.occurrence();
-            let signature = body.checked_call_signatures.get(&site)?;
+            let signature = if body.structure.checker_ordinary_directive_calls.contains_key(&site) {
+                body.structure.checker_directives.get(&site)?.call_signature.as_ref()?
+            } else { body.checked_call_signatures.get(&site)? };
             let (roots, cursor) = frame.machine.parts();
             if let Some(group) = cursor.next.checked_sub(1)
                 .and_then(|position| body.structure.checker_integer_call_groups.get(&(cursor.block, position)))
@@ -447,12 +450,15 @@ pub(in super::super) fn drive_finite_history<'p>(
                     ExactCallEffect::Scalar { binding, ty, .. }
                         if binding.is_some() || (roots.allow_projected_guard_calls && *ty == ScalarType::Bool
                             && super::super::checker_project::direct_history_boolean_inputs(&signature.parameters) && cursor.guard.is_some()) => {
-                        let arg = match signature.parameters.len() {
+                        let arg = if let Some(receipt) = body.structure.checker_ordinary_directive_calls.get(&site) {
+                            ordinary_directive_arguments(&receipt.operands,&signature.parameters,roots,&path,true,true,Some(&mut fuel))?
+                        } else { match signature.parameters.len() {
                             1 => actual_nested_argument(body, site, roots, &path, true,
                                 *ty==ScalarType::Bool && signature.parameters.first()==Some(&ScalarType::Bool), None),
                             2 => nested_pair_argument(body, site, roots, &path, true, true, true, *ty==ScalarType::Bool, None)?,
                             _ => return None,
-                        };
+                        }};
+                        work.set(fuel);
                         arg.callable_history_entry(&signature.parameters, work)?
                     }
                     _ => return None,
@@ -1207,7 +1213,9 @@ fn resume_boolean_lanes(
     let mut lanes = [IntegerInputs::default(), IntegerInputs::default()];
     for (row, receipt) in std::mem::take(&mut path.0).into_iter().zip(receipts) {
         let original = IntegerInputs(vec![row]);
-        let arguments = actual_nested_argument(body, site, roots, &original, true, *input_ty==ScalarType::Bool, None);
+        let arguments = if let Some(receipt)=body.structure.checker_ordinary_directive_calls.get(&site) {
+            ordinary_directive_arguments(&receipt.operands,&signature.parameters,roots,&original,true,true,None)?
+        } else { actual_nested_argument(body, site, roots, &original, true, *input_ty==ScalarType::Bool, None) };
         let [Some(argument), None] = arguments.callable_history_operands(false)? else { return None; };
         let CallableHistoryCall::ScalarPartitions(pieces, steps) = receipt else { return None; };
         if pieces.len() != steps.len() { return None; }
@@ -1266,7 +1274,10 @@ fn resume_pair_boolean_lanes(
     let mut lanes=[IntegerInputs::default(),IntegerInputs::default()];
     for (row,receipt) in std::mem::take(&mut path.0).into_iter().zip(receipts) {
         let original=IntegerInputs(vec![row]);
-        let argument=nested_pair_argument(body,site,roots,&original,true,false,true,true,None)?;
+        let argument=if let Some(receipt)=body.structure.checker_ordinary_directive_calls.get(&site) {
+            let signature=body.structure.checker_directives.get(&site)?.call_signature.as_ref()?;
+            ordinary_directive_arguments(&receipt.operands,&signature.parameters,roots,&original,true,true,None)?
+        } else { nested_pair_argument(body,site,roots,&original,true,false,true,true,None)? };
         let [Some(left),Some(right)]=argument.callable_history_operands(false)? else {return None;};
         let operands=[left,right];
         let axes=operands.map(|operand| match operand {

@@ -11145,14 +11145,16 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
         #[cfg(feature = "internal-checker")]
         let mut evaluated_guard = {
             let mut result = (None, None);
+            let directive_calls = SUSPEND_CALL || (roots.allow_projected_guard_calls
+                && roots.callable_history.is_some_and(|history| history.borrow().shared));
             if (SUSPEND_CALL && suspend_integer || roots.allow_projected_guard_calls)
                 && roots.ordinary_comparison_work.is_some()
                 && (!structure.checker_ordinary_call_guards.is_empty()
-                    || (SUSPEND_CALL && !structure.checker_ordinary_directive_calls.is_empty()))
+                    || (directive_calls && !structure.checker_ordinary_directive_calls.is_empty()))
             {
                 let condition = match &item.kind {
                     BlockItemKind::Evaluation { expression }
-                        if SUSPEND_CALL && structure.checker_ordinary_directive_calls.contains_key(expression) =>
+                        if directive_calls && structure.checker_ordinary_directive_calls.contains_key(expression) =>
                         Some(*expression),
                     BlockItemKind::Evaluation { expression } => match calls.conditionals.get(expression) {
                         Some(ConditionalRegion::Unit { condition, .. }) => Some(*condition),
@@ -11487,23 +11489,55 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         let before = evaluated_guard.1.take()?;
                         if !COLLECT { return None; }
                         roots.reached_obligation = true;
-                        let failing = if directive.operation == CheckerOperation::Require {
-                            path = before;
-                            rejected
-                        } else if accepted.is_unreachable() {
-                            before
+                        let partitions = if let Some(history) = roots.callable_history {
+                            if directive.operation == CheckerOperation::Require {
+                                path = before;
+                                let count=rejected.0.len();
+                                group_callable_rows(rejected.0, |row| row.callable_history,count,history)?
+                            } else {
+                                // A hypothetical Boolean call produces child
+                                // histories, but Narrow admits or rejects the
+                                // complete domain of each incoming path.
+                                let known=before.0.iter().map(|row| row.callable_history).collect::<HashSet<_>>();
+                                let mut survivors=HashSet::new();
+                                {
+                                    let trace=history.borrow();
+                                    for row in &accepted.0 {
+                                        let mut node=row.callable_history;
+                                        while !known.contains(&node) {
+                                            trace.charge(1)?;
+                                            node=trace.nodes.get(node.checked_sub(1)?)?.0;
+                                        }
+                                        survivors.insert(node);
+                                    }
+                                    trace.charge(before.0.len())?;
+                                }
+                                let empty_groups=before.0.into_iter().filter(|row|
+                                    !survivors.contains(&row.callable_history)).collect::<Vec<_>>();
+                                let count=empty_groups.len();
+                                path=accepted;
+                                group_callable_rows(empty_groups,|row|row.callable_history,count,history)?
+                            }
                         } else {
-                            path = accepted;
-                            IntegerInputs::default()
+                            let failing = if directive.operation == CheckerOperation::Require {
+                                path = before;
+                                rejected
+                            } else if accepted.is_unreachable() {
+                                before
+                            } else {
+                                path = accepted;
+                                IntegerInputs::default()
+                            };
+                            if failing.is_unreachable() {Vec::new()} else {vec![failing.0]}
                         };
-                        if !failing.is_unreachable() {
-                            let work = roots.ordinary_comparison_work.as_mut()?;
-                            let equal_axes = failing.common_equal_axes_bounded(work)?;
-                            charge_call_work(work, roots.axes.len())?;
+                        for rows in partitions {
+                            let state=IntegerInputs(rows);
+                            let work=roots.ordinary_comparison_work.as_mut()?;
+                            let equal_axes=state.common_equal_axes_bounded(work)?;
+                            charge_call_work(work,roots.axes.len())?;
                             (failures.as_deref_mut()?.sink)(IntegerCheckFailure {
-                                directive: expression, equal_axes, state: failing, axes: roots.axes.clone(),
+                                directive:expression,equal_axes,state,axes:roots.axes.clone(),
                             });
-                            #[cfg(feature = "internal-checker")]
                             roots.after_startup_candidate()?;
                         }
                         continue;
