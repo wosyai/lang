@@ -13,6 +13,8 @@ mod array_quantifier;
 #[cfg(feature = "internal-checker")]
 mod ordinary_fixed_array;
 #[cfg(feature = "internal-checker")]
+mod ordinary_factory;
+#[cfg(feature = "internal-checker")]
 mod case_splits;
 #[cfg(feature = "internal-checker")]
 mod catalog_composition;
@@ -2747,6 +2749,15 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 (_, _) if passive_callable.is_some() =>
                     InitializerValue::Callable(passive_callable.ok_or(ProjectCheck::Unsupported)?),
                 #[cfg(feature = "internal-checker")]
+                (ty @ ScalarType::Callable { .. }, ScalarExpression::Call { .. })
+                    if COLLECT && actual.permits_authored_startup_scalars() =>
+                {
+                    InitializerValue::CapturedCallable(initialize_ordinary_factory(
+                        topology, actual, source, outputs.primary, ty, storage,
+                        &prepared_binding_arguments, failures,
+                    )?)
+                },
+                #[cfg(feature = "internal-checker")]
                 (ty, _) if passive_integer.is_some() =>
                     InitializerValue::Integer { ty, value: passive_integer.ok_or(ProjectCheck::Unsupported)? },
                 #[cfg(feature = "internal-checker")]
@@ -4678,6 +4689,43 @@ fn run_scalar_initializer_call(
     )
 }
 
+#[cfg(feature = "internal-checker")]
+fn initialize_ordinary_factory<'a, Observer: ActualIntegerObserver>(
+    topology: &ModuleInitializationTopology, actual: &mut CheckedCalls<'_, Observer>,
+    source: &SourceIdentity, site: OccurrenceOrdinal, ty: &'a ScalarType,
+    storage: &HashMap<ByteSpan, InitializerValue<'_>>,
+    prepared_arguments: &HashMap<OccurrenceOrdinal, (&ScalarType, BigInt)>,
+    failures: &mut Option<&mut OrderedFailures>,
+) -> Result<ordinary_factory::Descriptor<'a>, ProjectCheck> {
+    let Some(ModuleInitializationCallTarget::Direct { declaration, concrete: ConcreteCallSelection::Declaration })
+        = topology.call_targets.get(&site) else { return Err(ProjectCheck::Unsupported); };
+    if &declaration.source != source { return Err(ProjectCheck::Unsupported); }
+    let (target, owner, _, body) = actual.validated_direct_body(
+        &topology.structure, site, &declaration.source, declaration.range)?;
+    if &owner.source != source || actual.active.contains(&target) { return Err(ProjectCheck::Unsupported); }
+    let signature = topology.checked_call_signatures.get(&site).ok_or(ProjectCheck::MissingRootOccurrences)?;
+    if !matches!(signature.outputs.outputs.as_slice(), [slot] if super::scalar_type_equal(&slot.ty, ty))
+        || !body.boundary.parameters.iter().map(|slot| &slot.ty).eq(&signature.parameters)
+    { return Err(ProjectCheck::Unsupported); }
+    let arguments = (0..signature.parameters.len()).map(|slot| {
+        let (parameter, value) = exact_typed_call_argument_at(&topology.structure, site, slot, false,
+            |at, expected| prepared_arguments.get(&at)
+                .and_then(|(actual, value)| (*actual == expected).then_some(value))
+                .or_else(|| initialized_scalar_initializer_argument(topology, storage, at, expected)))?;
+        (signature.parameters.get(slot)? == parameter).then_some(value)
+    }).collect::<Option<Vec<_>>>().ok_or(ProjectCheck::Unsupported)?;
+    let captured = ordinary_factory::initialize(body, target, ty, &arguments).ok_or(ProjectCheck::Unsupported)?;
+    if let Some(trace) = failures.as_deref_mut().and_then(|effects| effects.startup_search.as_ref()) {
+        let at = wosy_syntax::SourceSpan::new(source.clone(), topology.occurrences.get(site.0)
+            .ok_or(ProjectCheck::MissingRootOccurrences)?.span);
+        let mut trace = trace.try_borrow_mut().map_err(|_| ProjectCheck::Unsupported)?;
+        trace.append(failure_search::PathStep::Call(at.clone())).ok_or(ProjectCheck::Unsupported)?;
+        trace.append(failure_search::PathStep::Return(at)).ok_or(ProjectCheck::Unsupported)?;
+    }
+    actual.note_reached(target);
+    Ok(captured)
+}
+
 fn exact_startup_lane_fits(ty: &ScalarType, value: &BigInt, allow_bool: bool) -> bool {
     if *ty == ScalarType::Bool {
         #[cfg(feature = "internal-checker")]
@@ -4711,6 +4759,41 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
             let (source,storage) = initialized_callables.ok_or(ProjectCheck::MissingRootOccurrences)?;
             if source != &cell.source || signature.overload.is_some() || signature.overload_origin.is_some() {
                 return Err(ProjectCheck::MissingRootOccurrences);
+            }
+            if let Some(InitializerValue::CapturedCallable(value)) = storage.get(&cell.range) {
+                if !actual.permits_authored_startup_scalars() || pair_receivers.is_some() || proof_site.is_some()
+                    || !is_integer_type(expected)
+                { return Err(ProjectCheck::Unsupported); }
+                let ScalarType::Callable { parameters, outputs } = value.ty else { return Err(ProjectCheck::Unsupported); };
+                if *parameters != signature.parameters || !matches!(outputs.outputs.as_slice(), [out] if &out.ty == expected)
+                    || !matches!(signature.outputs.outputs.as_slice(), [out] if &out.ty == expected)
+                { return Err(ProjectCheck::Unsupported); }
+                let owner = actual.project.modules.get(value.factory.0).ok_or(ProjectCheck::MissingRoot)?;
+                if &owner.source != source { return Err(ProjectCheck::Unsupported); }
+                let body = actual.calls.function_body(value.factory.0, value.factory.1, None)
+                    .ok_or(ProjectCheck::MissingRootOccurrences)?;
+                let (leaf, captures) = body.checked_lexical_descriptor(value.site).ok_or(ProjectCheck::Unsupported)?;
+                let arguments = (0..parameters.len()).map(|slot| {
+                    let (ty, value) = exact_typed_call_argument_at(
+                        &topology.structure, occurrence, slot, false, &initialized_argument)?;
+                    (parameters.get(slot)? == ty).then_some(value)
+                }).collect::<Option<Vec<_>>>().ok_or(ProjectCheck::Unsupported)?;
+                let trace = collection.and_then(|(_, ordered)| ordered.failures.borrow().startup_search.clone());
+                let at = wosy_syntax::SourceSpan::new(source.clone(), topology.occurrences.get(occurrence.0)
+                    .ok_or(ProjectCheck::MissingRootOccurrences)?.span);
+                if let Some(trace) = &trace {
+                    trace.try_borrow_mut().map_err(|_| ProjectCheck::Unsupported)?
+                        .append(failure_search::PathStep::Call(at.clone())).ok_or(ProjectCheck::Unsupported)?;
+                }
+                let returned = super::checker_flow::selected_callable::observe_exact_read_only(
+                    leaf, captures, &value.captures, &arguments, expected,
+                    trace.as_ref().map(|trace| (&owner.source, Rc::clone(trace))),
+                ).ok_or(ProjectCheck::Unsupported)?;
+                if let Some(trace) = &trace {
+                    trace.try_borrow_mut().map_err(|_| ProjectCheck::Unsupported)?
+                        .append(failure_search::PathStep::Return(at)).ok_or(ProjectCheck::Unsupported)?;
+                }
+                return Ok(ActualCallResult::Integer(returned));
             }
             let Some(InitializerValue::Callable(value))=storage.get(&cell.range) else {
                 return Err(ProjectCheck::MissingRootOccurrences);
@@ -4946,6 +5029,8 @@ enum InitializerValue<'a> {
     Boolean(bool),
     #[cfg(feature = "internal-checker")]
     Callable(InitializerCallable<'a>),
+    #[cfg(feature = "internal-checker")]
+    CapturedCallable(ordinary_factory::Descriptor<'a>),
     #[cfg(feature = "internal-checker")]
     Character(BigInt),
     Integer { ty: &'a ScalarType, value: Cow<'a, BigInt> },
@@ -17332,7 +17417,8 @@ fn plan_closed_authored_roots_for_scope(
             continue;
         }
         let symbolic_initialized = module < startup_count && !owner.may_enter_independently((module,item));
-        if allow_startup_scalars && ordinary_fixed_array::has_no_callable_obligations(project,calls,(module,item)).is_some() {
+        if allow_startup_scalars && (ordinary_fixed_array::has_no_callable_obligations(project,calls,(module,item)).is_some()
+            || ordinary_factory::closed(body)) {
             continue;
         }
         if allow_startup_scalars && (closed_independent_boolean_root(body) || closed_independent_boolean_unit(body)

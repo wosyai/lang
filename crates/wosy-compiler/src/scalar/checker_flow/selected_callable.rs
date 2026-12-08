@@ -112,27 +112,19 @@ pub(super) fn exact_lexical_result<'a>(
             };
             exact.push(found);
         }
-        let mut cursor = ExactCallCursor::new(body, &exact, result_ty)?;
-        for cell in captures {
+        let values = captures.iter().map(|cell| {
             let (axis, ty) = roots.lookup(&cell.identity)?;
             if ty != &cell.ty || !is_integer_type(ty) { return None; }
-            let value = original.get(axis)?.singleton_value()?;
-            cursor.block.path.append_local(IntegerSet::singleton(value));
-            cursor.roots.add(&cell.identity, &cell.ty);
-        }
-        cursor.block.depth = cursor.roots.axes.len();
-        cursor.roots.ordinary_local_work = Some(0);
+            original.get(axis)?.singleton_value().cloned()
+        }).collect::<Option<Vec<_>>>()?;
         let step = if let Some((source, trace)) = &roots.startup_trace {
             use crate::scalar::checker_project::failure_search::PathStep;
             let step = wosy_syntax::SourceSpan::new((*source).clone(), caller.occurrences.get(site.0)?.span);
             trace.try_borrow_mut().ok()?.append(PathStep::Call(step.clone()))?;
-            cursor.roots.startup_trace = Some((*source, Rc::clone(trace)));
             Some(step)
         } else { None };
-        let ExactCallProgress::Done { active: false, result: ActualCallResult::Integer(value) } =
-            cursor.advance::<false>(body, None, false, false, true, true, &mut |_| {})?
-        else { return None; };
-        if !super::super::typecheck::integer_literal_fits_type(&value, result_ty) { return None; }
+        let trace = roots.startup_trace.as_ref().map(|(source, trace)| (*source, Rc::clone(trace)));
+        let value = observe_exact_read_only(body, captures, &values, &exact, result_ty, trace)?;
         if let Some(step) = step {
             roots.startup_trace.as_ref()?.1.try_borrow_mut().ok()?
                 .append(crate::scalar::checker_project::failure_search::PathStep::Return(step))?;
@@ -156,4 +148,32 @@ pub(in crate::scalar) fn closed_read_only_body(body: &FunctionCallSites) -> bool
         && body.structure.blocks.iter().all(|block| !block.unsafe_context)
         && body.boundary.parameters.iter().all(|formal| is_integer_type(&formal.ty))
         && matches!(body.boundary.results.as_slice(), [result] if is_integer_type(&result.ty))
+}
+
+
+pub(in crate::scalar) fn observe_exact_read_only<'a>(
+    body: &'a FunctionCallSites, captures: &'a [crate::scalar::reference::PreparedCaptureCell],
+    captured: &[BigInt], arguments: &[&BigInt], result_ty: &ScalarType,
+    trace: Option<(&'a wosy_syntax::SourceIdentity, crate::scalar::checker_project::failure_search::SharedStartupTrace)>,
+) -> Option<BigInt> {
+    if captures.len() != captured.len() || arguments.len() != body.boundary.parameters.len()
+        || !closed_read_only_body(body)
+        || !matches!(body.boundary.results.as_slice(), [result] if &result.ty == result_ty)
+        || !body.boundary.parameters.iter().zip(arguments).all(|(slot, value)|
+            crate::scalar::typecheck::integer_literal_fits_type(value, &slot.ty))
+    { return None; }
+    let mut cursor = ExactCallCursor::new(body, arguments, result_ty)?;
+    for (cell, value) in captures.iter().zip(captured) {
+        if !is_integer_type(&cell.ty) || !crate::scalar::typecheck::integer_literal_fits_type(value, &cell.ty)
+        { return None; }
+        cursor.block.path.append_local(IntegerSet::singleton(value));
+        cursor.roots.add(&cell.identity, &cell.ty);
+    }
+    cursor.block.depth = cursor.roots.axes.len();
+    cursor.roots.ordinary_local_work = Some(0);
+    cursor.roots.startup_trace = trace;
+    let ExactCallProgress::Done { active: false, result: ActualCallResult::Integer(value) } =
+        cursor.advance::<false>(body, None, false, false, true, true, &mut |_| {})?
+    else { return None; };
+    crate::scalar::typecheck::integer_literal_fits_type(&value, result_ty).then_some(value)
 }
