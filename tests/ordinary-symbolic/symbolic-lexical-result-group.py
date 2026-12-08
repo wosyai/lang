@@ -331,3 +331,44 @@ unit(i8) audit = fn(input) {{
             for p in out.glob("*.json"): p.unlink()
             count+=1
 print(f"{count} exact grouped branch obligation checks passed")
+
+# A callee narrow on a computed argument must refine the original input,
+# not a detached range, and all attached outputs retain that relationship.
+with tempfile.TemporaryDirectory(prefix="dev3-computed-group-obligations-") as directory:
+    root=Path(directory); (root/"src").mkdir()
+    out=root/".wosy/outputs/check"
+    count=0
+    for target,assigned,reached in product(("native","wasm-wasip1"), (False,True),(None,-2,0)):
+        (root/"wosy.toml").write_text(manifest.format(output=target),encoding="utf-8")
+        receiver=("i8 first=0; i8 second=0; first,second=" if assigned else "i8 first,i8 second=")
+        launcher="" if reached is None else f"audit({reached});"
+        (root/"src/main.w").write_text(f"""%%start
+(i8,i8)(i8,i8) pair = fn(a,b) {{
+    core.narrow(a > 0, {report(190,"INPUT-PRUNED")});
+    a,b
+}};
+unit(i8) audit = fn(input) {{
+    if (input < 120) {{
+        {receiver}pair(input+2,input);
+        core.require(first > second, {report(194,"DETACHED")});
+        core.require(first <= 0, {report(195,"ATTACHED","first")});
+    }};
+}};
+{launcher}
+%%end""",encoding="utf-8")
+        for scope,quota in product(((),("--main-flow-only",),("--declared-package",)),
+                                   ((),("--max-errors","2"),("--all-errors",))):
+            proc=subprocess.run([cli,"check",*scope,*quota],cwd=root,capture_output=True,timeout=20)
+            files={p.name:p.read_bytes() for p in out.glob("*.json")}
+            if reached is None and scope==("--main-flow-only",):
+                expected=(0,b"",b"",{})
+            elif reached==-2:
+                expected=(190,b"",b"INPUT-PRUNED",{})
+            else:
+                value=(b'{"type":{"kind":"i8"},"value":{"kind":"range","minimum":1,"maximum":121}}\n'
+                       if reached is None else b'{"type":{"kind":"i8"},"value":2}\n')
+                expected=(195,b"",b"ATTACHED",{"sample.json":value})
+            assert (proc.returncode,proc.stdout,proc.stderr,files)==expected, (target,assigned,reached,scope,quota,proc,files)
+            for p in out.glob("*.json"): p.unlink()
+            count+=1
+print(f"{count} exact computed input obligations reattach to the original coordinate")

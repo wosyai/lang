@@ -527,6 +527,59 @@ pub(in super::super) fn drive_finite_history<'p>(
 }
 
 
+#[derive(Clone)]
+enum Atom { Literal(BigInt), Axis(usize), Affine(usize,Rc<IntegerAffineTransform>) }
+
+fn authenticated_group_arguments(
+    caller:&FunctionCallSites, group:&super::super::reference::CheckerIntegerCallGroup,
+    signature:&CheckedCallSignature, roots:&mut IntegerRoots<'_>, path:&IntegerInputs,
+) -> Option<Vec<Atom>> {
+    if group.arguments.as_slice().len()!=signature.parameters.len() {return None;}
+    group.arguments.as_slice().iter().zip(&signature.parameters)
+        .map(|((site, origin), ty)| {
+            if caller.structure.checked_types.expressions.get(site)? != ty { return None; }
+            let value = match origin {
+                CheckerIntegerCallArgument::PlainName | CheckerIntegerCallArgument::ExactBoolean(None) => {
+                    let PlainNameIdentity::Lexical(binding) = caller.prepared_plain_name(*site)? else { return None; };
+                    let (axis, actual) = roots.lookup(binding)?;
+                    if actual != ty { return None; }
+                    return Some(Atom::Axis(axis));
+                }
+                CheckerIntegerCallArgument::AffineLexical { source, steps } => {
+                    let PlainNameIdentity::Lexical(binding) = caller.prepared_plain_name(*source)? else { return None; };
+                    let (axis, actual) = roots.lookup(binding)?;
+                    if actual != ty { return None; }
+                    let (min,max) = super::super::typecheck::integer_bounds(ty)?;
+                    let steps = steps.iter().map(|(reflected, amount)|
+                        IntegerAffineTransform::unit(*reflected,amount.clone())).collect::<Vec<_>>();
+                    let mut composed = IntegerAffineTransform::unit(false,BigInt::from(0));
+                    for step in &steps { composed = step.compose(&composed); }
+                    for row in &path.0 {
+                        let original = row.get(axis)?;
+                        let mut values = Rc::clone(original);
+                        for step in &steps {
+                            step.fits(&values,&min,&max)?;
+                            values = Rc::new(step.apply(&values,false));
+                        }
+                        charge_call_work(roots.ordinary_local_work.get_or_insert(0),
+                            original.interval_count().saturating_mul(steps.len()).saturating_add(1))?;
+                    }
+                    return Some(Atom::Affine(axis,Rc::new(composed)));
+                }
+                CheckerIntegerCallArgument::Literal(value) => value.clone(),
+                CheckerIntegerCallArgument::ExactBoolean(Some(value)) if *ty == ScalarType::Bool =>
+                    BigInt::from(u8::from(*value)),
+                _ => return None,
+            };
+            if *ty == ScalarType::Bool {
+                bool_result_lane(&value)?;
+            } else if !super::super::typecheck::integer_literal_fits_type(&value, ty) {
+                return None;
+            }
+            Some(Atom::Literal(value))
+        }).collect()
+}
+
 /// Use the normal checker block cursor for a directive-bearing provider,
 /// retaining the exact invocation lineage for all reached child obligations.
 pub(super) fn resume_grouped_requirements<'a>(
@@ -544,19 +597,8 @@ pub(super) fn resume_grouped_requirements<'a>(
         || group.bindings.len()>callee.boundary.results.len()
         || group.bindings.iter().zip(&callee.boundary.results).any(|((_,ty),output)| ty!=&output.ty)
     { return None; }
-    let operands=group.arguments.as_slice().iter().zip(formals).zip(&signature.parameters).map(|(((at,origin),formal),param)| {
-        if &formal.ty!=param || caller.structure.checked_types.expressions.get(at)?!=param { return None; }
-        match origin {
-            CheckerIntegerCallArgument::PlainName => {
-                let PlainNameIdentity::Lexical(binding)=caller.prepared_plain_name(*at)? else { return None; };
-                let (axis,kind)=roots.lookup(binding)?;
-                (kind==param).then_some(CallableHistoryOperand::Axis(&formal.ty,axis))
-            }
-            CheckerIntegerCallArgument::Literal(value) if super::super::typecheck::integer_literal_fits_type(value,param)=>
-                Some(CallableHistoryOperand::Exact((&formal.ty,value))),
-            _=>None,
-        }
-    }).collect::<Option<Vec<_>>>()?;
+    if formals.iter().zip(&signature.parameters).any(|(formal,ty)| &formal.ty!=ty) {return None;}
+    let operands=authenticated_group_arguments(caller,group,signature,roots,&cursor.path)?;
     let destinations = if group.assignment {
         let mut used = HashSet::new();
         Some(group.bindings.iter().map(|(binding, ty)| {
@@ -577,8 +619,25 @@ pub(super) fn resume_grouped_requirements<'a>(
         if let Some(((tracker,_),(entered,..)))=history.zip(boundaries.as_ref()) {
             tracker.borrow_mut().append(&mut row,entered.clone());
         }
-        let mut child=ProjectedUnitHistory { operands:&operands, row:&row }
-            .entry(&signature.parameters,&Cell::new(0))?.0;
+        let mut materialized=row.clone();
+        let mut operands_in_frame=Vec::with_capacity(operands.len());
+        let work=roots.ordinary_local_work.get_or_insert(0);
+        for (operand,ty) in operands.iter().zip(&signature.parameters) {
+            operands_in_frame.push(match operand {
+                Atom::Literal(value)=>CallableHistoryOperand::Exact((ty,value)),
+                Atom::Axis(axis)=>CallableHistoryOperand::Axis(ty,*axis),
+                Atom::Affine(axis,transform)=>{
+                    let computed=materialized.len();
+                    let plan=materialized.prepare_affine(*axis,materialized.get(*axis)?,transform,work)?;
+                    materialized.append_affine(plan);
+                    CallableHistoryOperand::Axis(ty,computed)
+                }
+            });
+        }
+        let cost=Cell::new(0);
+        let mut child=ProjectedUnitHistory { operands:&operands_in_frame, row:&materialized }
+            .entry(&signature.parameters,&cost)?.0;
+        charge_call_work(work,cost.get())?;
         child.callable_history=row.callable_history;
         let mut child_roots = IntegerRoots {
             callable_history: history.map(|(history,_)| history), startup_trace: startup.clone(),
@@ -608,12 +667,17 @@ pub(super) fn resume_grouped_requirements<'a>(
             let mut continuation=row.clone();
             for (operand,selected) in operands.iter().zip(&entry) {
                 match operand {
-                    CallableHistoryOperand::Axis(_,axis)=>{
+                    Atom::Axis(axis)=>{
                         if !selected.is_subset_of(continuation.get(*axis)?) { return None; }
                         continuation.replace_domain(*axis,Rc::clone(selected));
                     },
-                    CallableHistoryOperand::Exact((_,value))=>{
-                        if selected.singleton_value()!=Some(*value) { return None; }
+                    Atom::Affine(axis,transform)=>{
+                        let inverse=transform.apply(selected,true);
+                        if !inverse.is_subset_of(continuation.get(*axis)?) { return None; }
+                        continuation.replace_domain(*axis,Rc::new(inverse));
+                    },
+                    Atom::Literal(value)=>{
+                        if selected.singleton_value()!=Some(value) { return None; }
                     }
                 }
             }
@@ -624,12 +688,14 @@ pub(super) fn resume_grouped_requirements<'a>(
                 let source = match value {
                     GroupResultOrigin::Literal(value) => ParallelScalarSource::Literal(Rc::new(IntegerSet::singleton(&value))),
                     GroupResultOrigin::Parameter(index) => match operands.get(index)? {
-                        CallableHistoryOperand::Axis(_,axis)=> ParallelScalarSource::Copy(*axis),
-                        CallableHistoryOperand::Exact(..)=> ParallelScalarSource::Literal(Rc::clone(entry.get(index)?)),
+                        Atom::Axis(axis)=> ParallelScalarSource::Copy(*axis),
+                        Atom::Affine(axis,transform)=>ParallelScalarSource::Affine(*axis,Rc::clone(transform)),
+                        Atom::Literal(..)=> ParallelScalarSource::Literal(Rc::clone(entry.get(index)?)),
                     },
                     GroupResultOrigin::AffineParameter(index,transform) => match operands.get(index)? {
-                        CallableHistoryOperand::Axis(_,axis)=> ParallelScalarSource::Affine(*axis,transform),
-                        CallableHistoryOperand::Exact(..)=> ParallelScalarSource::Literal(Rc::new(transform.apply(entry.get(index)?,false))),
+                        Atom::Axis(axis)=> ParallelScalarSource::Affine(*axis,transform),
+                        Atom::Affine(axis,argument)=>ParallelScalarSource::Affine(*axis,Rc::new(transform.compose(argument))),
+                        Atom::Literal(..)=> ParallelScalarSource::Literal(Rc::new(transform.apply(entry.get(index)?,false))),
                     },
                 };
                 if let Some(changes)=changes.as_mut() {
@@ -671,8 +737,6 @@ pub(super) fn resume_plain_result_group<'a>(
     signature: &CheckedCallSignature, roots: &mut IntegerRoots<'a>,
     cursor: &mut IntegerBlockCursor, histories: Option<(&RefCell<CallableHistories<'a>>, Option<usize>)>,
 ) -> Option<Vec<(super::super::ByteSpan, bool)>> {
-    #[derive(Clone)]
-    enum Atom { Literal(BigInt), Axis(usize), Affine(usize, Rc<IntegerAffineTransform>) }
     let result = super::super::checker_project::plain_integer_result_group(callee)?;
     if callee.boundary.results.len() < group.bindings.len() || group.arguments.as_slice().len() != signature.parameters.len()
     { return None; }
@@ -687,49 +751,7 @@ pub(super) fn resume_plain_result_group<'a>(
         if group.bindings.iter().any(|(binding, _)| roots.lookup(binding).is_some()) { return None; }
         None
     };
-    let arguments = group.arguments.as_slice().iter().zip(&signature.parameters)
-        .map(|((site, origin), ty)| {
-            if caller.structure.checked_types.expressions.get(site)? != ty { return None; }
-            let value = match origin {
-                CheckerIntegerCallArgument::PlainName | CheckerIntegerCallArgument::ExactBoolean(None) => {
-                    let PlainNameIdentity::Lexical(binding) = caller.prepared_plain_name(*site)? else { return None; };
-                    let (axis, actual) = roots.lookup(binding)?;
-                    if actual != ty { return None; }
-                    return Some(Atom::Axis(axis));
-                }
-                CheckerIntegerCallArgument::AffineLexical { source, steps } => {
-                    let PlainNameIdentity::Lexical(binding) = caller.prepared_plain_name(*source)? else { return None; };
-                    let (axis, actual) = roots.lookup(binding)?;
-                    if actual != ty { return None; }
-                    let (min,max) = super::super::typecheck::integer_bounds(ty)?;
-                    let steps = steps.iter().map(|(reflected, amount)|
-                        IntegerAffineTransform::unit(*reflected,amount.clone())).collect::<Vec<_>>();
-                    let mut composed = IntegerAffineTransform::unit(false,BigInt::from(0));
-                    for step in &steps { composed = step.compose(&composed); }
-                    for row in &cursor.path.0 {
-                        let original = row.get(axis)?;
-                        let mut values = Rc::clone(original);
-                        for step in &steps {
-                            step.fits(&values,&min,&max)?;
-                            values = Rc::new(step.apply(&values,false));
-                        }
-                        charge_call_work(roots.ordinary_local_work.get_or_insert(0),
-                            original.interval_count().saturating_mul(steps.len()).saturating_add(1))?;
-                    }
-                    return Some(Atom::Affine(axis,Rc::new(composed)));
-                }
-                CheckerIntegerCallArgument::Literal(value) => value.clone(),
-                CheckerIntegerCallArgument::ExactBoolean(Some(value)) if *ty == ScalarType::Bool =>
-                    BigInt::from(u8::from(*value)),
-                _ => return None,
-            };
-            if *ty == ScalarType::Bool {
-                bool_result_lane(&value)?;
-            } else if !super::super::typecheck::integer_literal_fits_type(&value, ty) {
-                return None;
-            }
-            Some(Atom::Literal(value))
-        }).collect::<Option<Vec<_>>>()?;
+    let arguments = authenticated_group_arguments(caller,group,signature,roots,&cursor.path)?;
     let outputs_for = |slots: &[(super::super::checker_project::PlainResultAtom, &ScalarType)],
                        rows: &IntegerInputs, work: &mut usize| slots.iter().enumerate()
         .map(|(position,(source, ty))| {
