@@ -18846,7 +18846,10 @@ fn closed_inherited_context_root(body: &FunctionCallSites) -> bool {
         && body.structure.module_storage_uses.is_empty()
         && body.structure.blocks.iter().all(|block| !block.unsafe_context)
         && !body.structure.checker_directives.is_empty()
-        && literal_history_directives(body)
+        // The author may select the typed inherited place in a state file;
+        // the regular witness evaluator observes the failing row, not a
+        // snapshot synthesized from a caller or the entire symbol domain.
+        && witness_history_directives(body, true)
 }
 
 #[cfg(feature = "internal-checker")]
