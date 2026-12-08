@@ -2560,7 +2560,7 @@ fn recursive_fallible_owner_keeps_successful_ancestors_until_their_actual_exit()
         module.verify().unwrap();
         let frame = module.get_function(&function_with_suffix(&module, "frame")).unwrap();
         let alloc = module.get_function("__wosy_core_alloc").unwrap();
-        let free = module.get_function("__wosy_core_free").unwrap();
+        let free = module.get_function("__wosy_release_proven_owner").unwrap();
         let mut allocation = None;
         let mut release = None;
         let mut recurses = false;
