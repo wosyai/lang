@@ -269,7 +269,8 @@ pub(in super::super) fn drive_finite_history<'p>(
     } else { None };
     let mut machine = if discard_root_scalar {
         let [result] = body.boundary.results.as_slice() else { return None; };
-        if !is_integer_type(&result.ty) || entry.is_some() || actual_storage.is_some() { return None; }
+        if !(is_integer_type(&result.ty) || result.ty==ScalarType::Bool)
+            || entry.is_some() || actual_storage.is_some() { return None; }
         histories.borrow().charge(body.occurrences.len().saturating_add(body.boundary.parameters.len()))?;
         let mut cursor = ExactCallCursor::arbitrary_root(body, &result.ty)?;
         cursor.roots.callable_history = Some(&histories);
@@ -281,6 +282,11 @@ pub(in super::super) fn drive_finite_history<'p>(
             cursor.allow_real_integer_tail_call();
         }
 
+        if result.ty==ScalarType::Bool {
+            cursor.roots.allow_projected_guard_calls = true;
+            cursor.roots.ordinary_comparison_work=Some(0);
+            cursor.allow_extended_scalar_locals();
+        }
         Machine::Scalar { cursor, inputs: Vec::new() }
     } else {
         Machine::enter(body, &histories, entry, actual_storage.is_none(), field_read, array_read, math_call, scalar_getter, provider_call)?
@@ -662,7 +668,8 @@ pub(in super::super) fn drive_finite_history<'p>(
                 let arithmetic = inputs.len() == 1 && body.checker_pure_calling_frame()
                     && body.call_occurrences.is_empty() && body.structure.module_storage_uses.is_empty();
                 let boolean = cursor.tail == Some(&ScalarType::Bool);
-                let independent = cursor.discards_symbolic_integer_return();
+                let independent = cursor.discards_symbolic_integer_return()
+                    || (boolean && target==root && discard_root_scalar && cursor.discarded_return==Some(false));
                 let requirements=super::super::checker_project::closed_projected_integer_requirement_body(body);
                 let computed_contract=inputs.len()==1
                     && (requirements || cursor.roots.projected_history_prunes.is_some())

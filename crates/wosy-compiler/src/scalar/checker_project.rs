@@ -17159,6 +17159,10 @@ fn plan_closed_authored_roots(
             callable_roots.push((module,item));
             continue;
         }
+        if allow_startup_scalars && plan_bound_boolean_history_root(project,calls,(module,item),body,&mut history_work).is_some() {
+            callable_roots.push((module,item));
+            continue;
+        }
         if allow_startup_scalars && plan_symbolic_directive_predicates(project,calls,(module,item),body,&mut history_work).is_some() {
             callable_roots.push((module,item));
             continue;
@@ -19170,6 +19174,39 @@ pub(super) fn direct_history_boolean_inputs(parameters:&[ScalarType])->bool {
     }
 }
 
+/// An independently entered Boolean function still checks its statements
+/// after a typed Boolean call. Its discarded return is not an analysis gap.
+#[cfg(feature = "internal-checker")]
+fn closed_bound_boolean_history_root(body: &FunctionCallSites) -> bool {
+    body.checker_closed_calling_frame() && body.contextual_formal().is_none()
+        && body.callable_escapes.is_empty() && body.structure.module_storage_uses.is_empty()
+        && !body.structure.has_ordinary_contextual_places()
+        && body.structure.checker_ordinary_directive_calls.is_empty()
+        && matches!(body.boundary.results.as_slice(), [output] if output.ty==ScalarType::Bool)
+        && !body.call_occurrences.is_empty() && direct_history_boolean_inputs(
+            &body.boundary.parameters.iter().map(|parameter| parameter.ty.clone()).collect::<Vec<_>>())
+        && witness_history_directives_mode(body,true,true,false)
+        && body.call_occurrences.iter().all(|site|body.structure.checker_direct_targets.contains_key(&site.ordinal)
+            && has_bound_startup_bool_return(body,site.ordinal))
+}
+
+#[cfg(feature = "internal-checker")]
+fn plan_bound_boolean_history_root(project:&ScalarProject,calls:&ProjectCallSiteResults,
+    root:PreparedCallable,body:&FunctionCallSites,work:&mut usize)->Option<()> {
+    if !closed_bound_boolean_history_root(body) {return None;}
+    super::checker_flow::charge_call_work(work,body.occurrences.len())?;
+    let source=&project.modules.get(root.0)?.source;
+    for site in &body.call_occurrences {
+        let signature=body.checked_call_signatures.get(&site.ordinal)?;
+        let child=symbolic_history_call_target(project,calls,root.0,root.1,body,site.ordinal,signature)?;
+        if &project.modules.get(child.0)?.source!=source {return None;}
+        let selected=calls.function_body(child.0,child.1,None)?;
+        if !closed_independent_boolean_root(selected) {return None;}
+        super::checker_flow::charge_call_work(work,selected.occurrences.len())?;
+    }
+    Some(())
+}
+
 /// Terminal Boolean guards carry typed choices through the same finite call
 /// plan as Unit guards. Cycles and unknown edges are still refused by the planner.
 #[cfg(feature = "internal-checker")]
@@ -19201,7 +19238,8 @@ fn symbolic_history_call_target(
     let boolean_guard = output.ty == ScalarType::Bool && direct_history_boolean_inputs(&signature.parameters)
         && ((closed_projected_unit_guard_root(body)
                 && (is_authored_unit_guard_call(body, site) || has_bound_startup_bool_return(body, site)))
-            || (closed_terminal_boolean_history(body) && is_authored_typed_guard_call(body, site, &ScalarType::Bool)))
+            || (closed_terminal_boolean_history(body) && is_authored_typed_guard_call(body, site, &ScalarType::Bool))
+            || (closed_bound_boolean_history_root(body) && has_bound_startup_bool_return(body,site)))
         && calls.function_body(owner, item, None).is_some_and(|child|
             closed_terminal_boolean_history(child)
                 || (closed_independent_boolean_root(child) && child.structure.checker_directives.values()
@@ -20240,6 +20278,13 @@ fn collect_unreached_authored_paths(
         } else if proof_free_ranks && {
             let mut spent=work.get();
             let planned=plan_symbolic_integer_tail_root(project,calls,(ordinal,item),body,&mut spent).is_some();
+            if planned {work.set(spent);}
+            planned
+        } {
+            graph.visit_with_qualified_scalars((ordinal,item),true,false)
+        } else if proof_free_ranks && {
+            let mut spent=work.get();
+            let planned=plan_bound_boolean_history_root(project,calls,(ordinal,item),body,&mut spent).is_some();
             if planned {work.set(spent);}
             planned
         } {
