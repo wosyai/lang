@@ -125,6 +125,9 @@ struct StorageBindings<'ctx> {
     entries: BTreeMap<String, StorageBinding<'ctx>>,
     authored_tokens: BTreeMap<String, wosy_syntax::ByteSpan>,
     capture_tokens: HashSet<wosy_syntax::ByteSpan>,
+    // This tracks authored destination slots, not names or type-wide policy.
+    // Scope undo never reuses the LLVM identity of a retired declaration.
+    fallible_slots: HashSet<PointerValue<'ctx>>,
     undo: Vec<(String, Option<StorageBinding<'ctx>>, Option<wosy_syntax::ByteSpan>)>,
     scoped: bool,
 }
@@ -2229,6 +2232,24 @@ fn emit_binding_value<'ctx, 'module>(
     state: &mut EmitState<'ctx, 'module>,
     binding: &crate::ScalarBinding,
 ) -> Result<EmitValue<'ctx>, String> {
+    if binding.fallible_allocation_span.is_some() {
+        if state.body_call_nodes.is_none() {
+            return Err("fallible startup destination has no bound ownership proof".into());
+        }
+        let [receiver] = binding.receivers.as_slice() else {
+            return Err("fallible array materialization requires one destination".into());
+        };
+        let allocator = ownership::select_array_allocator(state, receiver.allocator.as_ref())?;
+        let path = expression::ExpressionPath::Single;
+        return match &binding.value {
+            ScalarExpression::ArrayLiteral { elements, .. } => memory::emit_fallible_array_literal(
+                context, state, &receiver.ty, elements, path, allocator),
+            ScalarExpression::GeneratedArray { factory, count, span } => memory::emit_generated_array_attempt(
+                context, state, &receiver.ty, factory, count, *span, path, allocator, true),
+            _ => Err("fallible array binding has no lowered physical attempt".into()),
+        };
+    }
+
     if let ScalarExpression::Assignment(assignment) = &binding.value {
         if binding.output_origin == ScalarBindingOutputOrigin::SingleExpression {
             return emit_assignment(context, state, assignment, binding.receivers.len());
@@ -2618,6 +2639,9 @@ fn store_binding_outputs<'ctx, 'module>(
             }
         }
         state.storage.insert_with_token(name.clone(), (slot, ty.clone()), token);
+        if binding.fallible_allocation_span.is_some() {
+            state.storage.fallible_slots.insert(slot);
+        }
         transition_runtime_array_binding_initialization(state, name, ty, &binding.value, position)?;
         transition_automatic_return_result_binding_initialization(
             state,
@@ -2924,6 +2948,24 @@ fn emit_project_binding_value<'ctx, 'module>(
     module: &ScalarModule,
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
+    if binding.fallible_allocation_span.is_some() {
+        if state.body_call_nodes.is_none() {
+            return Err("fallible startup destination has no bound ownership proof".into());
+        }
+        let [receiver] = binding.receivers.as_slice() else {
+            return Err("fallible array materialization requires one destination".into());
+        };
+        let allocator = ownership::select_array_allocator(state, receiver.allocator.as_ref())?;
+        let path = expression::ExpressionPath::Project { module, modules };
+        return match &binding.value {
+            ScalarExpression::ArrayLiteral { elements, .. } => memory::emit_fallible_array_literal(
+                context, state, &receiver.ty, elements, path, allocator),
+            ScalarExpression::GeneratedArray { factory, count, span } => memory::emit_generated_array_attempt(
+                context, state, &receiver.ty, factory, count, *span, path, allocator, true),
+            _ => Err("fallible array binding has no lowered physical attempt".into()),
+        };
+    }
+
     if let ScalarExpression::Assignment(assignment) = &binding.value {
         if binding.output_origin == ScalarBindingOutputOrigin::SingleExpression {
             return emit_project_assignment(context, state, assignment, module, modules, binding.receivers.len());

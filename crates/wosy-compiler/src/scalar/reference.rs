@@ -490,6 +490,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 allocations: BTreeSet::new(),
                 array_receiver_release_candidates: BTreeSet::new(),
                 unwritten_raw_bindings: BTreeSet::new(),
+                fallible_array_declarations: Vec::new(),
+                fallible_array_guards: Vec::new(),
                 specialized_policies: Vec::new(),
             },
             next_scope: 0,
@@ -968,6 +970,38 @@ impl<'a> ReferenceFlowBuilder<'a> {
         Ok(BTreeSet::from([self.intern(fact)]))
     }
 
+    fn fallible_array_guard(
+        &self,
+        condition: &ScalarExpression,
+        ordinal: OccurrenceOrdinal,
+    ) -> Result<Option<(ReferenceBindingId, bool)>, ReferenceAnalysisError> {
+        let ScalarExpression::Binary { left, operator, right, .. } = condition else { return Ok(None) };
+        let materialized = match operator {
+            BinaryOperator::NotEqual => true,
+            BinaryOperator::Equal => false,
+            _ => return Ok(None),
+        };
+        let parent = OccurrenceParent::Expression(ordinal);
+        for (address, address_edge, null, null_edge) in [
+            (left, OccurrenceEdge::BinaryLeft, right, OccurrenceEdge::BinaryRight),
+            (right, OccurrenceEdge::BinaryRight, left, OccurrenceEdge::BinaryLeft),
+        ] {
+            let ScalarExpression::CheckedAddress { place: ScalarPlace::Name { name, span }, .. } = address.as_ref() else { continue };
+            let ScalarExpression::Name { span: null_span, .. } = null.as_ref() else { continue };
+            let null = self.expression_ordinal(parent, null_edge);
+            if !matches!(self.prepared_name_identity(null, *null_span)?, Some(PlainNameIdentity::Null)) {
+                continue;
+            }
+            let address = self.expression_ordinal(parent, address_edge);
+            let place = self.place_ordinal(OccurrenceParent::Expression(address), OccurrenceEdge::ExpressionPlace);
+            let binding = self.named_place_binding(name, *span, place)?;
+            if self.cfg.fallible_array_declarations.iter().any(|(declared, _)| declared == &binding) {
+                return Ok(Some((binding, materialized)));
+            }
+        }
+        Ok(None)
+    }
+
     fn conditional_branches(
         &mut self,
         condition: &ScalarExpression,
@@ -999,6 +1033,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
             scope,
             BTreeSet::new(),
         );
+        if let Some((binding, true_is_materialized)) = self.fallible_array_guard(condition, condition_ordinal)? {
+            self.cfg.fallible_array_guards.push((branch, binding, true_is_materialized));
+        }
         let incoming_names = self.names.clone();
         let incoming_origins = self.origins.clone();
         let incoming_checked = self.checked.clone();
@@ -3953,6 +3990,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     } else if matches!(receiver.ty, ScalarType::RuntimeArray { .. }) {
                         self.cfg.array_receiver_release_candidates.insert(id.clone());
                     }
+                    if let Some(operator) = binding.fallible_allocation_span {
+                        let null = self.intern(ReferenceOrigin::Null { span: operator });
+                        self.cfg.fallible_array_declarations.push((id.clone(), null));
+                    }
                     let origins = match value {
                         ReferenceValue::Checked(origins) => Some(origins),
                         ReferenceValue::Other
@@ -4583,6 +4624,7 @@ struct ReferenceEdgeState {
     bindings: BTreeMap<ReferenceBindingId, BTreeSet<ReferenceOriginId>>,
     projected: Vec<ReferenceProjectedState>,
     uninitialized: HashSet<ReferenceBindingId>,
+    fallible_status: BTreeMap<ReferenceBindingId, Option<bool>>,
     value: Option<BTreeSet<ReferenceOriginId>>,
     released: BTreeSet<ReferenceBindingId>,
     invalidated: BTreeSet<ReferenceBindingId>,
@@ -5239,6 +5281,8 @@ struct ReferenceTransferCfg<'a> {
     allocations: &'a BTreeSet<ReferenceBindingId>,
     array_receiver_release_candidates: &'a BTreeSet<ReferenceBindingId>,
     unwritten_raw_bindings: &'a BTreeSet<ReferenceBindingId>,
+    fallible_array_declarations: &'a [(ReferenceBindingId, ReferenceOriginId)],
+    fallible_array_guards: &'a [(CfgPointId, ReferenceBindingId, bool)],
 }
 
 impl<'a> From<&'a mut ScalarReferenceCfg> for ReferenceTransferCfg<'a> {
@@ -5250,6 +5294,8 @@ impl<'a> From<&'a mut ScalarReferenceCfg> for ReferenceTransferCfg<'a> {
             allocations: &cfg.allocations,
             array_receiver_release_candidates: &cfg.array_receiver_release_candidates,
             unwritten_raw_bindings: &cfg.unwritten_raw_bindings,
+            fallible_array_declarations: &cfg.fallible_array_declarations,
+            fallible_array_guards: &cfg.fallible_array_guards,
         }
     }
 }
@@ -5943,6 +5989,13 @@ fn transfer_reference_facts(
                 _ => &[],
             };
             for place in read_places {
+                if state.fallible_status.get(&place.binding).is_some_and(|status| *status != Some(true)) {
+                    errors.push(ReferenceAnalysisError::MissingOrigin {
+                        source_span: point.source_span.clone(),
+                        binding_id: place.binding.clone(),
+                        reason: ReferenceAnalysisErrorReason::FallibleArrayRequiresMaterialization,
+                    });
+                }
                 if unavailable_place(&state, place)
                     || state.released.contains(&place.binding)
                     || state.invalidated.contains(&place.binding)
@@ -6130,6 +6183,13 @@ fn transfer_reference_facts(
                     }
                 }
                 CfgPointKind::Read { binding } => {
+                    if state.fallible_status.get(binding).is_some_and(|status| *status != Some(true)) {
+                        errors.push(ReferenceAnalysisError::MissingOrigin {
+                            source_span: point.source_span.clone(),
+                            binding_id: binding.clone(),
+                            reason: ReferenceAnalysisErrorReason::FallibleArrayRequiresMaterialization,
+                        });
+                    }
                     if cfg.unwritten_raw_bindings.contains(binding) && state.uninitialized.contains(binding) {
                         errors.push(ReferenceAnalysisError::MissingOrigin {
                             source_span: point.source_span.clone(),
@@ -6182,6 +6242,12 @@ fn transfer_reference_facts(
                         }
                     }
                 }
+                CfgPointKind::Bind { binding }
+                    if cfg.fallible_array_declarations.iter().any(|(id, _)| id == binding) =>
+                {
+                    state.fallible_status.insert(binding.clone(), None);
+                    None
+                }
                 CfgPointKind::Bind { binding } if cfg.unwritten_raw_bindings.contains(binding) => {
                     state.uninitialized.insert(binding.clone());
                     None
@@ -6222,6 +6288,9 @@ fn transfer_reference_facts(
                 } => {
                     let binding = &target.binding;
                     if target.projections.is_empty() {
+                        if let Some(status) = state.fallible_status.get_mut(binding) {
+                            *status = Some(true);
+                        }
                         state.bindings.remove(binding);
                         state
                             .projected
@@ -6302,6 +6371,30 @@ fn transfer_reference_facts(
                         }
                     }
                     rhs
+                }
+                CfgPointKind::Borrow { place, .. } if state.fallible_status.contains_key(&place.binding) => {
+                    let status = state.fallible_status[&place.binding];
+                    if status == Some(true) {
+                        point.possible_origins.clone()
+                    } else if place.projections.is_empty() {
+                        let null = cfg.fallible_array_declarations.iter()
+                            .find_map(|(id, null)| (id == &place.binding).then_some(*null))
+                            .expect("fallible declaration has its exact null origin");
+                        let mut alternatives = if status == Some(false) {
+                            BTreeSet::new()
+                        } else {
+                            point.possible_origins.clone().unwrap_or_default()
+                        };
+                        alternatives.insert(null);
+                        Some(alternatives)
+                    } else {
+                        errors.push(ReferenceAnalysisError::MissingOrigin {
+                            source_span: point.source_span.clone(),
+                            binding_id: place.binding.clone(),
+                            reason: ReferenceAnalysisErrorReason::FallibleArrayRequiresMaterialization,
+                        });
+                        None
+                    }
                 }
                 CfgPointKind::Evaluate(_)
                 | CfgPointKind::Borrow { .. }
@@ -6409,6 +6502,7 @@ fn transfer_reference_facts(
                     state
                         .uninitialized
                         .retain(|binding| binding.block_span != point.source_span.range);
+                    state.fallible_status.retain(|binding, _| binding.block_span != point.source_span.range);
                     state
                         .moved
                         .retain(|(place, _)| place.binding.block_span != point.source_span.range);
@@ -6558,6 +6652,23 @@ fn transfer_reference_facts(
             {
                 flow.expire_before(cutoff, last_use);
             }
+            let guard = cfg.fallible_array_guards.iter().find(|(point, _, _)| point == &id);
+            let apply_guard = |next: &mut ReferenceEdgeState, successor| {
+                if let Some((_, binding, materialized_in_first)) = guard {
+                    let materialized = if point.successors.first() == Some(&successor) {
+                        *materialized_in_first
+                    } else {
+                        !*materialized_in_first
+                    };
+                    if let Some(status) = next.fallible_status.get_mut(binding) {
+                        if status.is_some_and(|known| known != materialized) {
+                            return false;
+                        }
+                        *status = Some(materialized);
+                    }
+                }
+                true
+            };
             let prune_for_successor = |next: &mut ReferenceEdgeState, successor| {
                 if common_aggregate_cutoff.is_some_and(|cutoff| cutoff < successor) {
                     if let (Some(last_use), Some(flow)) = (&aggregate_deadlines, &mut next.aggregate) {
@@ -6580,6 +6691,7 @@ fn transfer_reference_facts(
                         next.point_values.clear_from(*successor);
                     }
                     prune_for_successor(&mut next, *successor);
+                    if !apply_guard(&mut next, *successor) { continue; }
                     if fallback.as_ref().is_none_or(|(visited, _, _)| !visited[successor.0].contains(&next))
                         && !slot.contains(&next) {
                         slot.push(next);
@@ -6594,6 +6706,7 @@ fn transfer_reference_facts(
                             next.point_values.clear_from(*successor);
                         }
                         prune_for_successor(&mut next, *successor);
+                        if !apply_guard(&mut next, *successor) { continue; }
                         if fallback.as_ref().is_none_or(|(visited, _, _)| !visited[successor.0].contains(&next))
                             && !slot.contains(&next) {
                             slot.push(next);
@@ -10711,6 +10824,8 @@ fn derive_function_specialized_copy_policies(
                         allocations: &template_cfg.allocations,
                         array_receiver_release_candidates: &template_cfg.array_receiver_release_candidates,
                         unwritten_raw_bindings: &template_cfg.unwritten_raw_bindings,
+                        fallible_array_declarations: &template_cfg.fallible_array_declarations,
+                        fallible_array_guards: &template_cfg.fallible_array_guards,
                     },
                     &deferred,
                     &HashMap::new(),

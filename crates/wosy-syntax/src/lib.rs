@@ -110,6 +110,7 @@ pub enum SyntaxKind {
     BitFieldPadding,
     BitFieldWidth,
     AllocatorQualifier,
+    FallibleAllocationOperator,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -219,6 +220,7 @@ impl Language for WosyLanguage {
             97 => SyntaxKind::BitFieldPadding,
             98 => SyntaxKind::BitFieldWidth,
             99 => SyntaxKind::AllocatorQualifier,
+            100 => SyntaxKind::FallibleAllocationOperator,
             _ => panic!("invalid syntax kind: {}", raw.0),
         }
     }
@@ -931,6 +933,7 @@ fn kind(rule: Rule) -> SyntaxKind {
         Rule::allocation_binding | Rule::raw_declaration_binding => SyntaxKind::ReceiverList,
         Rule::runtime_receiver | Rule::raw_declaration_receiver => SyntaxKind::Receiver,
         Rule::allocator_qualifier => SyntaxKind::AllocatorQualifier,
+        Rule::fallible_allocation_operator => SyntaxKind::FallibleAllocationOperator,
         Rule::namespace_decl => SyntaxKind::NamespaceDecl,
         Rule::item => SyntaxKind::Item,
         Rule::type_spec | Rule::runtime_element_type => SyntaxKind::TypeSpec,
@@ -2113,6 +2116,21 @@ mod tests {
             .root
             .descendants_with_tokens()
             .any(|element| element.kind() == SyntaxKind::String));
+    }
+
+    #[test]
+    fn fallible_allocation_has_an_exact_operator_node() {
+        let text = "%%start\n$heap u8[] values =? [1, 2];\nu8[] ordinary = [3, 4];\n%%end";
+        let result = parse(identity(), text.into(), &[]);
+        assert!(result.is_valid(), "{:?}", result.errors);
+        assert_eq!(result.reconstruct(), text);
+        let bindings: Vec<_> = result.root.descendants()
+            .filter(|node| node.kind() == SyntaxKind::BindingDecl)
+            .collect();
+        assert_eq!(bindings.len(), 2);
+        let mode = bindings[0].children_with_tokens().find(|element| element.kind() == SyntaxKind::FallibleAllocationOperator);
+        assert_eq!(mode.map(|element| element.to_string()).as_deref(), Some("=?"));
+        assert!(bindings[1].children_with_tokens().all(|element| element.kind() != SyntaxKind::FallibleAllocationOperator));
     }
 
     #[test]

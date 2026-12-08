@@ -402,7 +402,13 @@ pub(super) fn emit_expression<'ctx, 'module>(
             if packed_bits::PackedField::of_place(state, place).is_some() {
                 return Err("a packed field has no independent address; borrow the backing value instead".into());
             }
-            Ok(EmitValue::Basic(place_pointer(context, state, place, None)?.into()))
+            let slot = place_pointer(context, state, place, None)?;
+            let address = if matches!(expression, ScalarExpression::CheckedAddress { .. })
+                && state.storage.fallible_slots.contains(&slot)
+            {
+                checked_fallible_array_address(context, state, slot)?
+            } else { slot };
+            Ok(EmitValue::Basic(address.into()))
         }
         ScalarExpression::StructLiteral { .. } => {
             return Err("struct literal requires an expected struct type".to_owned())
@@ -411,6 +417,20 @@ pub(super) fn emit_expression<'ctx, 'module>(
             return Err("array literal requires an expected fixed array type".to_owned())
         }
     }
+}
+
+fn checked_fallible_array_address<'ctx>(
+    context: &'ctx Context,
+    state: &EmitState<'ctx, '_>,
+    destination: PointerValue<'ctx>,
+) -> Result<PointerValue<'ctx>, String> {
+    let descriptor = state.builder.build_load(
+        runtime_array::descriptor_type(context), destination, "fallible_destination_receipt",
+    ).map_err(builder_error)?;
+    let data = runtime_array::data(state.builder, descriptor)?;
+    let present = state.builder.build_is_not_null(data, "fallible_destination_materialized").map_err(builder_error)?;
+    state.builder.build_select(present, destination, destination.get_type().const_null(),
+        "fallible_destination_address").map_err(builder_error).map(|pointer| pointer.into_pointer_value())
 }
 
 fn emit_indexed_callable<'ctx, 'module>(
@@ -989,7 +1009,13 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             if packed_bits::PackedField::of_place(state, place).is_some() {
                 return Err("a packed field has no independent address; borrow the backing value instead".into());
             }
-            Ok(EmitValue::Basic(place_pointer(context, state, place, Some(ProjectCallScope { module, modules }))?.into()))
+            let slot = place_pointer(context, state, place, Some(ProjectCallScope { module, modules }))?;
+            let address = if matches!(expression, ScalarExpression::CheckedAddress { .. })
+                && state.storage.fallible_slots.contains(&slot)
+            {
+                checked_fallible_array_address(context, state, slot)?
+            } else { slot };
+            Ok(EmitValue::Basic(address.into()))
         }
         ScalarExpression::StructLiteral { .. } => {
             return Err("struct literal requires an expected struct type".to_owned())

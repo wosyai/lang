@@ -37,7 +37,7 @@ generic_decl = { "generic" ~ identifier ~ ";" }
 generic_function_decl = { generic_decl ~ function_decl }
 overload_decl = { identifier ~ "=" ~ "overload" ~ "{" ~ overload_arm+ ~ "}" ~ ";" }
 overload_arm = { generic_decl? ~ callable_type ~ "=>" ~ "fn" ~ parameters? ~ block ~ ";" }
-binding_decl = { allocation_binding | raw_declaration_binding | receiver_list ~ "=" ~ output_list ~ ";" }
+binding_decl = { allocation_binding | raw_declaration_binding | receiver_list ~ binding_operator ~ output_list ~ ";" }
 type_spec = { (callable_type | checked_pointer_type | raw_pointer_type | parenthesized_type | qualified_type | type_name) ~ (fixed_array_suffix | erased_array_suffix)* }
 array_type = { (checked_pointer_type | raw_pointer_type | parenthesized_type | qualified_type | type_name) ~ (fixed_array_suffix | erased_array_suffix)* }
 callable_type = { callable_output ~ "(" ~ (array_type ~ ("," ~ array_type)*)? ~ ")" ~ callable_type_suffix* }
@@ -66,10 +66,12 @@ conditional_unterminated = { !";" ~ !"}" ~ !"," }
 block_item = { function_decl | local_binding | unsafe_block_item ~ !";" | expression ~ ";" }
 unsafe_block_item = { unsafe_expr }
 final_output_list = { output_list }
-local_binding = { allocation_binding | raw_declaration_binding | receiver_list ~ "=" ~ output_list ~ ";" }
+local_binding = { allocation_binding | raw_declaration_binding | receiver_list ~ binding_operator ~ output_list ~ ";" }
 allocation_binding = { runtime_receiver ~ ";" }
 raw_declaration_binding = { raw_declaration_receiver ~ ";" }
 raw_declaration_receiver = { raw_pointer_type ~ identifier }
+binding_operator = _{ fallible_allocation_operator | "=" }
+fallible_allocation_operator = @{ "=?" }
 runtime_receiver = { allocator_qualifier? ~ runtime_element_type ~ "[" ~ expression ~ "]" ~ identifier }
 allocator_qualifier = { "$" ~ identifier }
 runtime_element_type = { (callable_type | checked_pointer_type | runtime_raw_element | parenthesized_type | qualified_type | type_name) ~ ((fixed_array_suffix | erased_array_suffix) ~ &"[")* }

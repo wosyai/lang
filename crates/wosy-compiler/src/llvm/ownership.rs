@@ -1186,7 +1186,7 @@ pub(super) fn emit_runtime_array_allocation<'ctx, 'module>(
     element: &ScalarType,
     length: inkwell::values::IntValue<'ctx>,
 ) -> Result<PointerValue<'ctx>, String> {
-    emit_array_backing(context, state, element, length, None).map(|(pointer, _)| pointer)
+    emit_array_backing(context, state, element, length, None, AllocationFailure::Panic).map(|(pointer, _)| pointer)
 }
 
 /// The qualifier is resolved in the binding's lexical environment. Capture a
@@ -1231,7 +1231,41 @@ pub(super) fn emit_array_binding_backing<'ctx, 'module>(
     length: inkwell::values::IntValue<'ctx>,
     qualifier: Option<ArrayAllocatorSelection<'ctx>>,
 ) -> Result<(PointerValue<'ctx>, inkwell::values::StructValue<'ctx>), String> {
-    let (pointer, release) = emit_array_backing(context, state, element, length, qualifier)?;
+    describe_array_attempt(context, state, element, length, qualifier, AllocationFailure::Panic)
+}
+
+/// Only explicit fallible materialization uses this path. It creates no
+/// owning receipt when allocation fails, including before the call on
+/// an extent overflow. The caller still controls initializer evaluation.
+pub(super) fn emit_fallible_array_backing<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    element: &ScalarType,
+    length: inkwell::values::IntValue<'ctx>,
+    qualifier: Option<ArrayAllocatorSelection<'ctx>>,
+) -> Result<(PointerValue<'ctx>, StructValue<'ctx>), String> {
+    describe_array_attempt(context, state, element, length, qualifier, AllocationFailure::Nullable)
+}
+
+#[derive(Clone, Copy)]
+enum AllocationFailure { Panic, Nullable }
+
+fn describe_array_attempt<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    element: &ScalarType,
+    length: inkwell::values::IntValue<'ctx>,
+    qualifier: Option<ArrayAllocatorSelection<'ctx>>,
+    failure: AllocationFailure,
+) -> Result<(PointerValue<'ctx>, StructValue<'ctx>), String> {
+    let (pointer, release) = emit_array_backing(context, state, element, length, qualifier, failure)?;
+    let length = if matches!(failure, AllocationFailure::Nullable) {
+        let present = state.builder.build_is_not_null(pointer, "array_materialized").map_err(builder_error)?;
+        state.builder.build_select(present, length, context.i64_type().const_zero(), "array_length_or_zero")
+            .map_err(builder_error)?.into_int_value()
+    } else {
+        length
+    };
     let descriptor = runtime_array::descriptor(context, state.builder, pointer, length)?;
     let descriptor = match release {
         Some(release) => runtime_array::with_release(state.builder, descriptor, release)?,
@@ -1246,6 +1280,7 @@ fn emit_array_backing<'ctx, 'module>(
     element: &ScalarType,
     length: inkwell::values::IntValue<'ctx>,
     qualifier: Option<ArrayAllocatorSelection<'ctx>>,
+    failure: AllocationFailure,
 ) -> Result<(PointerValue<'ctx>, Option<runtime_array::AllocatorRelease<'ctx>>), String> {
     declare_core_runtime(context, state.module);
     let (element_size, alignment) = allocation_layout(element, state.layouts, state.target_layout)?;
@@ -1254,7 +1289,10 @@ fn emit_array_backing<'ctx, 'module>(
         .get_insert_block()
         .and_then(|block| block.get_parent())
         .ok_or_else(|| "runtime allocation has no containing function".to_owned())?;
-    let panic_block = context.append_basic_block(function, "allocation_panic");
+    let failure_block = context.append_basic_block(function, match failure {
+        AllocationFailure::Panic => "allocation_panic",
+        AllocationFailure::Nullable => "allocation_empty",
+    });
     let integer = context.i64_type();
     let size = match element_size {
         0 => integer.const_zero(),
@@ -1277,7 +1315,7 @@ fn emit_array_backing<'ctx, 'module>(
                 let allocate = context.append_basic_block(function, "allocation_size_valid");
                 state
                     .builder
-                    .build_conditional_branch(overflow, panic_block, allocate)
+                    .build_conditional_branch(overflow, failure_block, allocate)
                     .map_err(builder_error)?;
                 state.builder.position_at_end(allocate);
             }
@@ -1327,12 +1365,54 @@ fn emit_array_backing<'ctx, 'module>(
         .builder
         .build_is_null(allocation, "allocation_failed")
         .map_err(builder_error)?;
+    if matches!(failure, AllocationFailure::Nullable) {
+        let success = context.append_basic_block(function, "allocation_materialized");
+        let end = context.append_basic_block(function, "allocation_result");
+        let empty = if let Some(policy) = release {
+            // The allocator could change the selected instance while executing.
+            // We retain its exact free view before the call and relinquish that
+            // hold if the attempted allocation has no backing to own.
+            let cleanup = context.append_basic_block(function, "allocation_drop_unowned_view");
+            state.builder.build_conditional_branch(failed, cleanup, success).map_err(builder_error)?;
+            state.builder.position_at_end(cleanup);
+            let pointer = context.ptr_type(AddressSpace::default());
+            let drop_signature = context.void_type().fn_type(&[pointer.into()], false);
+            state.builder.build_indirect_call(drop_signature, policy.drop_view,
+                &[policy.environment.into()], "").map_err(builder_error)?;
+            state.builder.build_unconditional_branch(failure_block).map_err(builder_error)?;
+            failure_block
+        } else {
+            state.builder.build_conditional_branch(failed, failure_block, success).map_err(builder_error)?;
+            failure_block
+        };
+        state.builder.position_at_end(success);
+        state.builder.build_unconditional_branch(end).map_err(builder_error)?;
+        state.builder.position_at_end(empty);
+        state.builder.build_unconditional_branch(end).map_err(builder_error)?;
+        state.builder.position_at_end(end);
+        let pointer = context.ptr_type(AddressSpace::default());
+        let absent = pointer.const_null();
+        let merge = |value: PointerValue<'ctx>, name| {
+            let phi = state.builder.build_phi(pointer, name).map_err(builder_error)?;
+            phi.add_incoming(&[(&value, success), (&absent, empty)]);
+            Ok::<_, String>(phi.as_basic_value().into_pointer_value())
+        };
+        let result = merge(allocation, "array_data_or_null")?;
+        let release = if let Some(policy) = release {
+            Some(runtime_array::AllocatorRelease {
+                code: merge(policy.code, "array_free_or_null")?,
+                environment: merge(policy.environment, "array_free_view_or_null")?,
+                drop_view: merge(policy.drop_view, "array_drop_or_null")?,
+            })
+        } else { None };
+        return Ok((result, release));
+    }
     let continue_block = context.append_basic_block(function, "allocation_continue");
     state
         .builder
-        .build_conditional_branch(failed, panic_block, continue_block)
+        .build_conditional_branch(failed, failure_block, continue_block)
         .map_err(builder_error)?;
-    state.builder.position_at_end(panic_block);
+    state.builder.position_at_end(failure_block);
     let panic = state
         .module
         .get_function(CORE_SYSTEM_PANIC_SYMBOL)

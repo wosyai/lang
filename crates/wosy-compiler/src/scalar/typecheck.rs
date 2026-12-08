@@ -891,6 +891,16 @@ impl TailConditionalTyping<'_> {
         overloads: &ScalarTypingView<'_>,
         inference: &mut ScalarInferenceBuilder<'_>,
     ) -> ScalarType {
+        if let Some(span) = binding.fallible_allocation_span {
+            if !matches!(binding.receivers.as_slice(), [receiver]
+                if matches!(receiver.ty, ScalarType::RuntimeArray { .. }))
+                || !matches!(&binding.value, ScalarExpression::ArrayLiteral { .. } | ScalarExpression::GeneratedArray { .. })
+            {
+                diagnostics.push(self.diagnostic("B0003",
+                    "fallible destination requires one runtime-array initializer", span));
+                return ScalarType::Error;
+            }
+        }
         self.validate_named_array_allocator(binding, scope, diagnostics, inference);
         for receiver in &binding.receivers {
             if let Some(length) = &receiver.allocation_length {

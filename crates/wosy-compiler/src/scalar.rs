@@ -682,6 +682,10 @@ pub struct ScalarReferenceCfg {
     pub(crate) array_receiver_release_candidates: BTreeSet<ReferenceBindingId>,
     #[serde(default)]
     pub(crate) unwritten_raw_bindings: BTreeSet<ReferenceBindingId>,
+    #[serde(default)]
+    pub(crate) fallible_array_declarations: Vec<(ReferenceBindingId, ReferenceOriginId)>,
+    #[serde(default)]
+    pub(crate) fallible_array_guards: Vec<(CfgPointId, ReferenceBindingId, bool)>,
     #[serde(skip)]
     pub specialized_policies: Vec<SpecializedCopyPolicy>,
     #[serde(skip)]
@@ -699,6 +703,8 @@ impl PartialEq for ScalarReferenceCfg {
             && self.allocations == other.allocations
             && self.array_receiver_release_candidates == other.array_receiver_release_candidates
             && self.unwritten_raw_bindings == other.unwritten_raw_bindings
+            && self.fallible_array_declarations == other.fallible_array_declarations
+            && self.fallible_array_guards == other.fallible_array_guards
             && self.specialized_policies == other.specialized_policies
     }
 }
@@ -742,6 +748,7 @@ pub enum ReferenceAnalysisErrorReason {
     MissingCheckedReferenceOrigin,
     MissingRequiredDereferenceOrigin,
     UnwrittenRawPointerRead,
+    FallibleArrayRequiresMaterialization,
     MoveFromArrayElement,
     MovedPlace,
     AssignmentValueOwnershipNotImplemented,
@@ -759,6 +766,7 @@ impl ReferenceAnalysisErrorReason {
             Self::MissingCheckedReferenceOrigin => "missing checked-reference origin",
             Self::MissingRequiredDereferenceOrigin => "missing required dereference origin",
             Self::UnwrittenRawPointerRead => "raw pointer read before an assignment on this path",
+            Self::FallibleArrayRequiresMaterialization => "fallible array used without proving allocation succeeded",
             Self::MoveFromArrayElement => "array elements cannot be moved individually",
             Self::MovedPlace => "read or move of unavailable place",
             Self::AssignmentDestinationsOverlap => "assignment targets require a distinctness proof",
@@ -2308,6 +2316,8 @@ pub struct ScalarBinding {
     pub output_values: Vec<ScalarOutputValue>,
     pub output_origin: ScalarBindingOutputOrigin,
     pub is_allocation: bool,
+    #[serde(default)]
+    pub fallible_allocation_span: Option<ByteSpan>,
     pub span: ByteSpan,
 }
 
@@ -3733,6 +3743,8 @@ fn derive_binding(node: &CstNode) -> ScalarBinding {
         output_values,
         output_origin,
         is_allocation: outputs.is_empty(),
+        fallible_allocation_span: direct_token(&node, SyntaxKind::FallibleAllocationOperator)
+            .map(|operator| token_span(&operator)),
         span: wosy_syntax::byte_span(node),
     }
 }
@@ -4081,6 +4093,8 @@ fn derive_function(node: &CstNode) -> ScalarFunction {
             allocations: BTreeSet::new(),
             array_receiver_release_candidates: BTreeSet::new(),
             unwritten_raw_bindings: BTreeSet::new(),
+            fallible_array_declarations: Vec::new(),
+            fallible_array_guards: Vec::new(),
             specialized_policies: Vec::new(),
         },
     }
@@ -4159,6 +4173,8 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
                     allocations: BTreeSet::new(),
                     array_receiver_release_candidates: BTreeSet::new(),
                     unwritten_raw_bindings: BTreeSet::new(),
+                    fallible_array_declarations: Vec::new(),
+                    fallible_array_guards: Vec::new(),
                     specialized_policies: Vec::new(),
                 },
             }
@@ -4190,6 +4206,8 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
             allocations: BTreeSet::new(),
             array_receiver_release_candidates: BTreeSet::new(),
             unwritten_raw_bindings: BTreeSet::new(),
+            fallible_array_declarations: Vec::new(),
+            fallible_array_guards: Vec::new(),
             specialized_policies: Vec::new(),
         },
     }

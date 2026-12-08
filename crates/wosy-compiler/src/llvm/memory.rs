@@ -881,14 +881,28 @@ pub(super) fn emit_struct_literal<'ctx, 'module>(
     fields: &[crate::ScalarStructLiteralField],
     path: ExpressionPath<'_>,
 ) -> Result<EmitValue<'ctx>, String> {
-    let crate::ScalarType::Struct(id) = expected else {
-        return Err("struct literal requires a resolved struct type".to_owned());
-    };
-    let structure = structure(state.structs, id.clone())?;
     let (storage, alignment) =
         storage_type_and_alignment(context, expected, state.layouts, state.target_layout)?;
     let destination = entry_alloca(state, storage, "struct_literal")?;
     align_storage_alloca(destination, alignment)?;
+    emit_struct_literal_at(context, state, expected, fields, path, destination)?;
+    Ok(EmitValue::Basic(destination.into()))
+}
+
+/// Emit field materialization directly into the chosen struct identity.
+/// Selection, ownership, and any nullable-attempt branch belong to the caller.
+pub(super) fn emit_struct_literal_at<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    expected: &crate::ScalarType,
+    fields: &[crate::ScalarStructLiteralField],
+    path: ExpressionPath<'_>,
+    destination: PointerValue<'ctx>,
+) -> Result<(), String> {
+    let crate::ScalarType::Struct(id) = expected else {
+        return Err("struct literal requires a resolved struct type".to_owned());
+    };
+    let structure = structure(state.structs, id.clone())?;
     if let Some(backing) = &structure.bit_backing {
         let zero = integer_type(context, backing)?.const_zero();
         state.builder.build_store(destination, zero).map_err(builder_error)?;
@@ -951,7 +965,7 @@ pub(super) fn emit_struct_literal<'ctx, 'module>(
             byte_layout_field_pointer(context, state, destination, offset, field.name.as_str())?;
         store_value(context, state, pointer, &field.ty, value)?;
     }
-    Ok(EmitValue::Basic(destination.into()))
+    Ok(())
 }
 
 pub(super) fn emit_array_literal<'ctx, 'module>(
@@ -974,23 +988,7 @@ pub(super) fn emit_array_literal_for<'ctx, 'module>(
     if let ScalarType::RuntimeArray { element, .. } = expected {
         let extent = context.i64_type().const_int(elements.len() as u64, false);
         let (data, descriptor) = super::ownership::emit_array_binding_backing(context, state, element, extent, allocator)?;
-        for (index, expression) in elements.iter().enumerate() {
-            let storage = storage_type(context, element, state.layouts, state.target_layout)?;
-            let place = unsafe {
-                state.builder.build_in_bounds_gep(
-                    storage, data, &[pointer_integer_type(context, state.target_layout).const_int(index as u64, false)], "array_element",
-                )
-            }.map_err(builder_error)?;
-            let value = match path {
-                ExpressionPath::Single => emit_typed_expression(context, state, expression, element)?,
-                ExpressionPath::Project { module, modules } =>
-                    emit_project_typed_expression(context, state, expression, element, module, modules)?,
-            };
-        if !super::expression_delivers_capture_root(expression) {
-            super::capture_transport_value(context, state, value.clone(), element, super::CaptureTransport::Hold)?;
-        }
-            store_value(context, state, place, element, value)?;
-        }
+        initialize_runtime_array_literal(context, state, data, element, elements, path)?;
         return Ok(EmitValue::Basic(descriptor.into()));
     }
     let ScalarType::Array {
@@ -1026,6 +1024,62 @@ pub(super) fn emit_array_literal_for<'ctx, 'module>(
         store_value(context, state, pointer, element, value)?;
     }
     Ok(EmitValue::Basic(destination.into()))
+}
+
+pub(super) fn emit_fallible_array_literal<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    expected: &ScalarType,
+    elements: &[ScalarExpression],
+    path: ExpressionPath<'_>,
+    allocator: Option<super::ownership::ArrayAllocatorSelection<'ctx>>,
+) -> Result<EmitValue<'ctx>, String> {
+    let ScalarType::RuntimeArray { element, .. } = expected else {
+        return Err("fallible array literal has no runtime-array storage type".into());
+    };
+    let extent = context.i64_type().const_int(elements.len() as u64, false);
+    let (data, descriptor) = super::ownership::emit_fallible_array_backing(
+        context, state, element, extent, allocator,
+    )?;
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or("fallible array initialization outside a function")?;
+    let write = context.append_basic_block(function, "array_initializer_reached");
+    let end = context.append_basic_block(function, "array_attempt_join");
+    let present = state.builder.build_is_not_null(data, "array_has_destination").map_err(builder_error)?;
+    state.builder.build_conditional_branch(present, write, end).map_err(builder_error)?;
+    state.builder.position_at_end(write);
+    initialize_runtime_array_literal(context, state, data, element, elements, path)?;
+    state.builder.build_unconditional_branch(end).map_err(builder_error)?;
+    state.builder.position_at_end(end);
+    Ok(EmitValue::Basic(descriptor.into()))
+}
+
+fn initialize_runtime_array_literal<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    data: PointerValue<'ctx>,
+    element: &ScalarType,
+    elements: &[ScalarExpression],
+    path: ExpressionPath<'_>,
+) -> Result<(), String> {
+    let storage = storage_type(context, element, state.layouts, state.target_layout)?;
+    for (index, expression) in elements.iter().enumerate() {
+        let place = unsafe {
+            state.builder.build_in_bounds_gep(
+                storage, data, &[pointer_integer_type(context, state.target_layout).const_int(index as u64, false)], "array_element",
+            )
+        }.map_err(builder_error)?;
+        let value = match path {
+            ExpressionPath::Single => emit_typed_expression(context, state, expression, element)?,
+            ExpressionPath::Project { module, modules } =>
+                emit_project_typed_expression(context, state, expression, element, module, modules)?,
+        };
+        if !super::expression_delivers_capture_root(expression) {
+            super::capture_transport_value(context, state, value.clone(), element, super::CaptureTransport::Hold)?;
+        }
+        store_value(context, state, place, element, value)?;
+    }
+    Ok(())
 }
 
 pub(super) fn named_fixed_array_type(
@@ -1325,6 +1379,20 @@ pub(super) fn emit_generated_array<'ctx, 'module>(
     path: ExpressionPath<'_>,
     allocator: Option<super::ownership::ArrayAllocatorSelection<'ctx>>,
 ) -> Result<EmitValue<'ctx>, String> {
+    emit_generated_array_attempt(context, state, ty, factory, count, site, path, allocator, false)
+}
+
+pub(super) fn emit_generated_array_attempt<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    ty: &ScalarType,
+    factory: &ScalarExpression,
+    count: &ScalarExpression,
+    site: wosy_syntax::ByteSpan,
+    path: ExpressionPath<'_>,
+    allocator: Option<super::ownership::ArrayAllocatorSelection<'ctx>>,
+    fallible: bool,
+) -> Result<EmitValue<'ctx>, String> {
     let (element, fixed) = match ty {
         ScalarType::Array { element, .. } => (element.as_ref(), true),
         ScalarType::RuntimeArray { element, .. } => (element.as_ref(), false),
@@ -1358,11 +1426,20 @@ pub(super) fn emit_generated_array<'ctx, 'module>(
             context, state, count, &ScalarType::U64, module, modules,
         )?,
     })?.into_int_value();
-    let (backing, array) = if fixed {
-        (entry_storage_alloca(context, state, ty, "generated_array")?, None)
+    let (backing, array, live_extent) = if fixed {
+        if fallible {
+            return Err("fallible generated array lacks a runtime length descriptor".into());
+        }
+        (entry_storage_alloca(context, state, ty, "generated_array")?, None, extent)
+    } else if fallible {
+        let (data, descriptor) = super::ownership::emit_fallible_array_backing(context, state, element, extent, allocator)?;
+        let materialized = state.builder.build_is_not_null(data, "generated_storage_present").map_err(builder_error)?;
+        let live_extent = state.builder.build_select(materialized, extent, context.i64_type().const_zero(),
+            "generated_live_extent").map_err(builder_error)?.into_int_value();
+        (data, Some(descriptor), live_extent)
     } else {
         let (data, descriptor) = super::ownership::emit_array_binding_backing(context, state, element, extent, allocator)?;
-        (data, Some(descriptor))
+        (data, Some(descriptor), extent)
     };
     let origin = state.builder.get_insert_block()
         .ok_or("generated array initializer has no LLVM block")?;
@@ -1377,7 +1454,7 @@ pub(super) fn emit_generated_array<'ctx, 'module>(
     induction.add_incoming(&[(&context.i64_type().const_zero(), origin)]);
     let index = induction.as_basic_value().into_int_value();
     let has_element = state.builder.build_int_compare(
-        IntPredicate::ULT, index, extent, "generate_has_element",
+        IntPredicate::ULT, index, live_extent, "generate_has_element",
     ).map_err(builder_error)?;
     state.builder.build_conditional_branch(has_element, body, end).map_err(builder_error)?;
     state.builder.position_at_end(body);

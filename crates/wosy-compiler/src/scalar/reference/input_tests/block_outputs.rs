@@ -48,6 +48,8 @@ fn checked_tail_conditional_publishes_one_producer_with_ordered_outputs() {
             allocations: BTreeSet::new(),
             array_receiver_release_candidates: BTreeSet::new(),
             unwritten_raw_bindings: BTreeSet::new(),
+            fallible_array_declarations: Vec::new(),
+            fallible_array_guards: Vec::new(),
             specialized_policies: Vec::new(),
         },
     };
@@ -226,6 +228,8 @@ fn check_detached_tail_conditional(text: &str, check: impl Fn(&ScalarReferenceCf
                 allocations: BTreeSet::new(),
                 array_receiver_release_candidates: BTreeSet::new(),
                 unwritten_raw_bindings: BTreeSet::new(),
+                fallible_array_declarations: Vec::new(),
+                fallible_array_guards: Vec::new(),
                 specialized_policies: Vec::new(),
             },
         };
