@@ -153,7 +153,24 @@ with tempfile.TemporaryDirectory(prefix="wosy-public-retained-", dir="/tmp") as 
             invoke(project, env, "cache", "unpin", "retained-before-restart")
             assert selected_named_pin(project, env) is None
             assert not (project / ".wosy/incremental-daemon").exists()
-            assert (isolated / "cache/wosy/daemon-v1/graph").is_dir() and manager.poll() is None
-            print(layout, "packaged Parse/Build/Check/Run selected its retained owner with no fixture switch")
+            graph = isolated / "cache/wosy/daemon-v1/graph"
+            assert graph.is_dir() and manager.poll() is None
+
+            # Only this fixture owns both graph directories. Temporarily put
+            # the cache aside to model daemon cache loss, retaining all of
+            # the project SQLite, authored CST, and selected binary state.
+            stop_owner(manager)
+            graph.rename(isolated / f"retired-test-graph-{layout}")
+            assert not graph.exists()
+            manager = start_owned_daemon(owner, env, endpoint)
+            assert graph.is_dir()
+            invoke(project, env, "check", "app", "--profile", "dev")
+            invoke(project, env, "build", "app", "--profile", "dev")
+            assert current(project) == (next_path, selected)
+            assert count_builds(project) == 1 and binary_stamp(current(project)[1], layout) == initial_binary
+            invoke(project, env, "run", "app", "--profile", "dev")
+            assert tools["read_ledger"](project, "run-ledger") == [
+                ["runner-v1", "before"], ["runner-v1", "after"], ["runner-v1", "after"], ["runner-v1", "after"]]
+            print(layout, "packaged Parse/Build/Check/Run recovered through the retained owner without rebuilding equal binary")
     finally:
         stop_owner(manager)
