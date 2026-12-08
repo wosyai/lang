@@ -99,6 +99,10 @@ impl<'a> Machine<'a> {
                 _ => return None,
             };
             cursor.roots.callable_history = Some(tracker);
+            if result.ty==ScalarType::Bool {
+                cursor.roots.ordinary_comparison_work=Some(0);
+                cursor.roots.allow_extended_scalar_locals=true;
+            }
             if pair_order {
                 cursor.roots.ordinary_comparison_work=Some(0);
                 cursor.ordinary_pair_order_complete=true;
@@ -440,11 +444,11 @@ pub(in super::super) fn drive_finite_history<'p>(
                     }
                     ExactCallEffect::Scalar { binding, ty, .. }
                         if binding.is_some() || (roots.allow_projected_guard_calls && *ty == ScalarType::Bool
-                            && signature.parameters.len() == 1 && cursor.guard.is_some()) => {
+                            && super::super::checker_project::direct_history_boolean_inputs(&signature.parameters) && cursor.guard.is_some()) => {
                         let arg = match signature.parameters.len() {
                             1 => actual_nested_argument(body, site, roots, &path, true,
                                 *ty==ScalarType::Bool && signature.parameters.first()==Some(&ScalarType::Bool), None),
-                            2 => nested_pair_argument(body, site, roots, &path, true, true, true, false, None)?,
+                            2 => nested_pair_argument(body, site, roots, &path, true, true, true, *ty==ScalarType::Bool, None)?,
                             _ => return None,
                         };
                         arg.callable_history_entry(&signature.parameters, work)?
@@ -1173,6 +1177,12 @@ fn resume_boolean_guard(
 ) -> Option<()> {
     let guard = cursor.guard.as_mut()?;
     if guard.next.is_some() || guard.returned.is_some() { return None; }
+    if let [left,right]=signature.parameters.as_slice() {
+        let lanes=resume_pair_boolean_lanes(body,site,[left,right],roots,&mut cursor.path,receipts,histories)?;
+        roots.ordinary_comparison_work=Some(roots.ordinary_comparison_work?.max(histories.borrow().work.get()));
+        guard.returned=Some(lanes);
+        return Some(());
+    }
     let [input_ty] = signature.parameters.as_slice() else { return None; };
     let span = body.occurrences.get(site.0)?.span;
     let mut lanes = [IntegerInputs::default(), IntegerInputs::default()];
@@ -1226,4 +1236,50 @@ fn resume_boolean_guard(
     roots.ordinary_comparison_work = Some(roots.ordinary_comparison_work?.max(histories.borrow().work.get()));
     guard.returned = Some(lanes);
     Some(())
+}
+
+
+fn resume_pair_boolean_lanes(
+    body:&FunctionCallSites, site:OccurrenceOrdinal, types:[&ScalarType;2], roots:&IntegerRoots<'_>,
+    path:&mut IntegerInputs, receipts:VecDeque<CallableHistoryCall>, histories:&RefCell<CallableHistories<'_>>,
+)->Option<[IntegerInputs;2]> {
+    let span=body.occurrences.get(site.0)?.span;
+    if path.0.len()!=receipts.len() {return None;}
+    let mut lanes=[IntegerInputs::default(),IntegerInputs::default()];
+    for (row,receipt) in std::mem::take(&mut path.0).into_iter().zip(receipts) {
+        let original=IntegerInputs(vec![row]);
+        let argument=nested_pair_argument(body,site,roots,&original,true,false,true,true,None)?;
+        let [Some(left),Some(right)]=argument.callable_history_operands(false)? else {return None;};
+        let operands=[left,right];
+        let axes=operands.map(|operand| match operand {
+            CallableHistoryOperand::Axis(_,axis)=>Some(axis),
+            CallableHistoryOperand::Exact(_)=>None,
+        });
+        let CallableHistoryCall::ScalarPairPartitions(pair,hist)=receipt else {return None;};
+        if pair.caller_axes!=[0,1] || pair.pieces.len()!=hist.len() {return None;}
+        let mut trace=histories.borrow_mut();
+        for (piece,steps) in pair.pieces.into_iter().zip(hist) {
+            if piece.anchor!=1 || !piece.orders.is_empty() {return None;}
+            for (position,operand) in operands.iter().enumerate() {
+                if let CallableHistoryOperand::Exact((_,value))=operand {
+                    if piece.inputs[position].singleton_value()!=Some(*value) {return None;}
+                }
+            }
+            let mut work=trace.work.get();
+            let before=work;
+            let mut joined=ScalarOutputRows::Guard {lanes:[IntegerInputs::default(),IntegerInputs::default()],work};
+            attach_pair_return(original.0.first()?,axes,types,&ScalarType::Bool,piece.inputs,&piece.output,&mut joined,&mut work)?;
+            let ScalarOutputRows::Guard {lanes:partition,work:split_work}=joined else {return None;};
+            trace.work.set(work.checked_add(split_work.checked_sub(before)?)?);
+            for (index,mut rows) in partition.into_iter().enumerate() {
+                for row in &mut rows.0 {
+                    trace.resume_history(row,&steps)?;
+                    let returned=trace.boundary(span,true);
+                    trace.append(row,returned);
+                }
+                lanes[index].0.extend(rows.0);
+            }
+        }
+    }
+    Some(lanes)
 }

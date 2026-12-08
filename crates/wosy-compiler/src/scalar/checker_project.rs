@@ -18809,6 +18809,16 @@ fn history_has_result_group(body: &FunctionCallSites, site: OccurrenceOrdinal) -
 }
 
 #[cfg(feature = "internal-checker")]
+pub(super) fn direct_history_boolean_inputs(parameters:&[ScalarType])->bool {
+    match parameters {
+        [ty]=>*ty==ScalarType::Bool || is_integer_type(ty),
+        [left,right]=>(*left==ScalarType::Bool && is_integer_type(right))
+            || (*right==ScalarType::Bool && is_integer_type(left)),
+        _=>false,
+    }
+}
+
+#[cfg(feature = "internal-checker")]
 fn symbolic_history_call_target(
     project: &ScalarProject, calls: &ProjectCallSiteResults, module: usize, caller: usize,
     body: &FunctionCallSites, site: OccurrenceOrdinal, signature: &CheckedCallSignature,
@@ -18821,7 +18831,7 @@ fn symbolic_history_call_target(
         return authenticate_prepared_direct_edge(project, calls, module, body, site, signature);
     }
     let [output] = signature.outputs.outputs.as_slice() else { return None; };
-    let boolean_guard = output.ty == ScalarType::Bool && signature.parameters.len() == 1
+    let boolean_guard = output.ty == ScalarType::Bool && direct_history_boolean_inputs(&signature.parameters)
         && closed_projected_unit_guard_root(body) && is_authored_unit_guard_call(body, site)
         && calls.function_body(owner, item, None).is_some_and(|child|
             closed_independent_boolean_root(child) && child.structure.checker_directives.values()
@@ -19012,7 +19022,8 @@ fn projected_history_children(
                 symbolic_history_call_target(project,calls,target.0,target.1,body,site.ordinal,signature)
             }).collect();
         }
-        if closed_independent_boolean_root(body) && body.boundary.parameters.len() == 1
+        if closed_independent_boolean_root(body)
+            && direct_history_boolean_inputs(&body.boundary.parameters.iter().map(|p|p.ty.clone()).collect::<Vec<_>>())
             && body.structure.checker_directives.values().all(|directive| directive.operation == CheckerOperation::Require)
         {
             super::checker_flow::charge_call_work(work, body.occurrences.len())?;
