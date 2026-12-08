@@ -259,7 +259,8 @@ The qualification fixtures cover:
 
 - A temporarily too-young orphan is retried after its grace period without
   another edit or source retirement. The preparation quota only rejects
-  the excess, preserving an admitted reservation.
+  the excess, preserving an admitted reservation. Retired markers are
+  paged in rotation so a retained marker cannot starve later batches.
 - An explicit LLVM cache byte policy reclaims an unused receipt without
   losing either current Native64 or WASI Build attachment. No policy is
   enabled by default; encoded graph bytes are not a physical disk cap.

@@ -26081,10 +26081,10 @@ index 1d49efd..51808ae 100644
  
 diff --git b/crates/wosy-daemon/src/idle_archive_maintenance.rs b/crates/wosy-daemon/src/idle_archive_maintenance.rs
 new file mode 100644
-index 0000000..8f64dd7
+index 0000000..ac4b9d5
 --- /dev/null
 +++ b/crates/wosy-daemon/src/idle_archive_maintenance.rs
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,154 @@
 +//! Physical reclamation is separate from the authoritative active/pin state.
 +//! Only persisted withdrawal markers nominate source. A restart can finish
 +//! that work after obtaining exclusive storage custody, without observing
@@ -26092,7 +26092,7 @@ index 0000000..8f64dd7
 +use super::{NodeId, Result, SourceStore, SNAPSHOT_ROOTS};
 +use wosy_protocol::BuildSourceSelection;
 +use std::{collections::BTreeMap, num::NonZeroUsize, time::{Duration, SystemTime}};
-+use surrealkv::{LSMIterator, Mode};
++use surrealkv::{LSMIterator, Mode, Transaction};
 +
 +#[derive(Debug, Default, Eq, PartialEq)]
 +pub struct IdleArchiveMaintenance {
@@ -26100,6 +26100,34 @@ index 0000000..8f64dd7
 +    pub graph_nodes: usize,
 +    pub cas_payloads: usize,
 +    pub cas_bytes: u64,
++}
++
++/// Bounded keyset pagination, not a permanent priority by content hash.
++/// A blocked/referenced archive can survive while later archives advance.
++fn withdrawn_page(
++    tx: &Transaction,
++    after: Option<NodeId>,
++    limit: NonZeroUsize,
++) -> Result<(Vec<NodeId>, Option<NodeId>)> {
++    let tag = super::retention_plan::RETIRED_SOURCE_ROOTS;
++    let mut low = vec![tag];
++    if let Some(id) = after {
++        low.extend_from_slice(&id.0);
++        low.push(0); // first lexicographic key strictly greater than this 33-byte marker
++    }
++    let mut rows = tx.range(low.as_slice(), [tag + 1].as_slice())?;
++    rows.seek_first()?;
++    let mut ids = Vec::new();
++    while ids.len() < limit.get() && rows.valid() {
++        let key = rows.key().user_key();
++        if key.len() != 33 || key[0] != tag { return Err("invalid withdrawn source key".into()); }
++        let id = NodeId(key[1..].try_into()?);
++        if rows.value_ref()?.as_ref() != id.0 { return Err("withdrawn source marker has the wrong body".into()); }
++        ids.push(id);
++        rows.next()?;
++    }
++    let resume_after = if rows.valid() { ids.last().copied() } else { None };
++    Ok((ids, resume_after))
 +}
 +
 +impl SourceStore {
@@ -26111,25 +26139,17 @@ index 0000000..8f64dd7
 +        orphan_age: Duration,
 +    ) -> Result<Option<IdleArchiveMaintenance>> {
 +        if !self.exclusive_reclamation_cut_is_idle() { return Ok(None); }
-+        let groups = {
++        let (groups, resume_after) = {
 +            let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
 +            let mut owners = BTreeMap::<(String, String), Vec<NodeId>>::new();
-+            let tag = super::retention_plan::RETIRED_SOURCE_ROOTS;
-+            let mut archived = tx.range([tag].as_slice(), [tag + 1].as_slice())?;
-+            archived.seek_first()?;
-+            for _ in 0..root_budget.get() {
-+                if !archived.valid() { break; }
-+                let key = archived.key().user_key();
-+                if key.len() != 33 || key[0] != tag { return Err("invalid withdrawn source key".into()); }
-+                let id = NodeId(key[1..].try_into()?);
-+                if archived.value_ref()?.as_ref() != id.0 { return Err("withdrawn source marker has the wrong body".into()); }
++            let (archived, resume_after) = withdrawn_page(&tx, self.archive_resume_after, root_budget)?;
++            for id in archived {
 +                let node = super::read_verified_node_with(&tx, id, |_| Ok(()))?;
 +                let parts = wosy_protocol::retained_source_preparation_metadata(&node)
 +                    .ok_or("withdrawn archival source has invalid structure")?;
 +                let config = super::read_source_config(&tx, parts.config)?;
 +                let project = super::pins::workspace_of_source_config(&config)?.to_string();
 +                owners.entry((project, config.target)).or_default().push(id);
-+                archived.next()?;
 +            }
 +            let mut selected = BTreeMap::new();
 +            let tag = SNAPSHOT_ROOTS;
@@ -26149,7 +26169,7 @@ index 0000000..8f64dd7
 +                }
 +                published.next()?;
 +            }
-+            selected.into_iter().filter_map(|(key, anchor)| owners.remove(&key).map(|ids| (anchor, ids))).collect::<Vec<_>>()
++            (selected.into_iter().filter_map(|(key, anchor)| owners.remove(&key).map(|ids| (anchor, ids))).collect::<Vec<_>>(), resume_after)
 +        };
 +        let mut report = IdleArchiveMaintenance::default();
 +        for (anchor, ids) in groups {
@@ -26158,6 +26178,7 @@ index 0000000..8f64dd7
 +                report.graph_nodes += done.node_records_reclaimed;
 +            }
 +        }
++        self.archive_resume_after = resume_after;
 +        if report.graph_nodes != 0 { *self.cas_sweep_due.get_mut() = true; }
 +        let retry_due = self.cas_retry_at.is_some_and(|(recorded_age, expiry)| {
 +            recorded_age != orphan_age || expiry <= SystemTime::now()
@@ -26173,6 +26194,49 @@ index 0000000..8f64dd7
 +            }
 +        }
 +        Ok(Some(report))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn a_retained_front_marker_does_not_starve_later_pages() {
++        use std::sync::atomic::{AtomicU64, Ordering};
++        static COUNTER: AtomicU64 = AtomicU64::new(0);
++        let path = std::env::temp_dir().join(format!("wosy-archive-fairness-{}-{}",
++            std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
++        std::fs::create_dir(&path).unwrap();
++        struct Scratch(std::path::PathBuf);
++        impl Drop for Scratch {
++            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
++        }
++        let dir = Scratch(path);
++        let store = SourceStore::open(&dir.0, 1 << 20).unwrap();
++        let tag = super::super::retention_plan::RETIRED_SOURCE_ROOTS;
++        let records = [NodeId([1; 32]), NodeId([2; 32]), NodeId([3; 32])];
++        let marker = |id: NodeId| super::super::key(tag, id);
++        let mut tx = store.tree.begin_with_mode(Mode::ReadWrite).unwrap();
++        for id in records { tx.set(&marker(id), &id.0).unwrap(); }
++        tx.commit().await.unwrap();
++
++        let mut after = None;
++        for id in records {
++            let tx = store.tree.begin_with_mode(Mode::ReadOnly).unwrap();
++            let (batch, next) = withdrawn_page(&tx, after, NonZeroUsize::MIN).unwrap();
++            assert_eq!(batch, vec![id]);
++            after = next;
++        }
++        assert_eq!(after, None, "the next maintenance cycle can retry protected markers");
++        // A previous page may have been physically reclaimed in the meantime.
++        let mut tx = store.tree.begin_with_mode(Mode::ReadWrite).unwrap();
++        tx.delete(&marker(records[1])).unwrap();
++        tx.commit().await.unwrap();
++        let tx = store.tree.begin_with_mode(Mode::ReadOnly).unwrap();
++        assert_eq!(withdrawn_page(&tx, Some(records[1]), NonZeroUsize::MIN).unwrap(), (vec![records[2]], None));
++        drop(tx);
++        store.close().await.unwrap();
 +    }
 +}
 diff --git b/crates/wosy-daemon/src/installed_git_scope.rs b/crates/wosy-daemon/src/installed_git_scope.rs
@@ -26652,7 +26716,7 @@ index 0000000..c2a1f1b
 +    }
 +}
 diff --git a/crates/wosy-daemon/src/lib.rs b/crates/wosy-daemon/src/lib.rs
-index 3398902..af204fe 100644
+index 3398902..cc02c91 100644
 --- a/crates/wosy-daemon/src/lib.rs
 +++ b/crates/wosy-daemon/src/lib.rs
 @@ -14,6 +14,17 @@ use wosy_syntax::{
@@ -26726,7 +26790,7 @@ index 3398902..af204fe 100644
  pub use source_impact::{SourceFileChange, SourceImpact, SourceImpactLimits};
  pub use source_proposal::{
      AuthoredComptimeCoverage, BaseCstAdmission, BaseCstAdmissionLimits, PendingEntryComptimeProjection,
-@@ -130,6 +156,10 @@ pub struct SourceStore {
+@@ -130,6 +156,12 @@ pub struct SourceStore {
      diagnostic_job_epoch: tokio::sync::OnceCell<u64>,
      tree: Tree,
      blobs: PathBuf,
@@ -26734,10 +26798,12 @@ index 3398902..af204fe 100644
 +    cas_sweep_due: std::sync::atomic::AtomicBool,
 +    #[cfg(target_os = "linux")]
 +    cas_retry_at: Option<(std::time::Duration, std::time::SystemTime)>,
++    #[cfg(target_os = "linux")]
++    archive_resume_after: Option<NodeId>,
      base_flights: base_declarations::Flights,
      project_commit: tokio::sync::Mutex<()>,
      prepared_projects: prepared_project::PreparationCache,
-@@ -170,14 +200,31 @@ enum SourcePayload<'a> {
+@@ -170,14 +202,33 @@ enum SourcePayload<'a> {
  
  impl SourceStore {
      pub fn open(dir: &Path, block_cache_bytes: u64) -> Result<Self> {
@@ -26769,10 +26835,12 @@ index 3398902..af204fe 100644
 +            cas_sweep_due: std::sync::atomic::AtomicBool::new(true),
 +            #[cfg(target_os = "linux")]
 +            cas_retry_at: None,
++            #[cfg(target_os = "linux")]
++            archive_resume_after: None,
              diagnostic_job_epoch: Default::default(),
              project_commit: Default::default(),
              prepared_projects: Default::default(), source_reads: Default::default(),
-@@ -189,6 +236,15 @@ impl SourceStore {
+@@ -189,6 +240,15 @@ impl SourceStore {
          })
      }
  
@@ -26788,7 +26856,7 @@ index 3398902..af204fe 100644
      pub async fn close(self) -> Result<()> {
          self.tree.close().await?;
          Ok(())
-@@ -235,7 +291,7 @@ impl SourceStore {
+@@ -235,7 +295,7 @@ impl SourceStore {
                      }
                  }
              };
@@ -26797,7 +26865,7 @@ index 3398902..af204fe 100644
                  added.and_then(|delta| delta.nodes.get(&id))
                      .or_else(|| base.and_then(|delta| delta.nodes.get(&id))).map(Vec::as_slice)
              })?;
-@@ -256,13 +312,17 @@ impl SourceStore {
+@@ -256,13 +316,17 @@ impl SourceStore {
          if view.files.is_empty() { return Ok(false); }
          let config = view.source_config()?;
          for (key, file) in &view.files {
@@ -26818,7 +26886,7 @@ index 3398902..af204fe 100644
              let authored = view.authored(key)?;
              let fresh = wosy_syntax::parse_with_snapshot(
                  file_source(file)?, authored.cst.root.text().to_string(), &config.parser.categories,
-@@ -319,9 +379,9 @@ fn source_top(tx: &Transaction, root: NodeId) -> Result<Option<Node>> {
+@@ -319,9 +383,9 @@ fn source_top(tx: &Transaction, root: NodeId) -> Result<Option<Node>> {
  }
  
  fn intern_closure<'a>(
@@ -26830,7 +26898,7 @@ index 3398902..af204fe 100644
      let mut visited = HashMap::new();
      let mut inserted = 0;
      while let Some((id, expected)) = work.pop() {
-@@ -371,6 +431,7 @@ enum Expected {
+@@ -371,6 +435,7 @@ enum Expected {
      Cst,
      Exact(Kind),
      CheckInput,
@@ -26838,7 +26906,7 @@ index 3398902..af204fe 100644
  }
  
  impl Expected {
-@@ -379,6 +440,7 @@ impl Expected {
+@@ -379,6 +444,7 @@ impl Expected {
              Self::Cst => matches!(actual, Kind::Syntax | Kind::Token),
              Self::Exact(kind) => kind == actual,
              Self::CheckInput => matches!(actual, Kind::SemanticCheckQuery | Kind::SemanticCheckQueryWithFact | Kind::SemanticCheckScalarFact),
@@ -26846,7 +26914,7 @@ index 3398902..af204fe 100644
          };
          if good { Ok(()) } else { Err("incompatible source graph edge".into()) }
      }
-@@ -401,9 +463,23 @@ fn validate_shape(node: &Node) -> Result<()> {
+@@ -401,9 +467,23 @@ fn validate_shape(node: &Node) -> Result<()> {
          BuildDiagnosticReceipt => count == 4,
          SavedBuildDiagnostic => count == 1,
          SemanticSnapshot => wosy_protocol::SemanticSnapshotRoot::decode(node).is_some(),
@@ -26871,7 +26939,7 @@ index 3398902..af204fe 100644
          SemanticCheckQuery => node.data.len() >= 65,
          SemanticCheckQueryWithFact => node.data.len() >= 65 && count != 0,
          SemanticCheckScalarFact => wosy_protocol::canonical_check_value::ScalarFact::decode(node).is_some(),
-@@ -442,6 +518,12 @@ enum Edge {
+@@ -442,6 +522,12 @@ enum Edge {
      SemanticSource,
      SemanticCheckDependency,
      SemanticCheckProducedValue,
@@ -26884,7 +26952,7 @@ index 3398902..af204fe 100644
  }
  
  fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
-@@ -454,6 +536,14 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -454,6 +540,14 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
              1 => (Edge::Executable, Exact(Syntax)),
              _ => (Edge::Annotation, Exact(Annotations)),
          },
@@ -26899,7 +26967,7 @@ index 3398902..af204fe 100644
          ExecutableFile => (Edge::Executable, Exact(Syntax)),
          AnnotationFile => (Edge::Annotation, Exact(Annotations)),
          Executables => (Edge::ProjectionEntry, Exact(ExecutableFile)),
-@@ -500,13 +590,26 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -500,13 +594,26 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
              1 => (Edge::Executable, Exact(Executables)),
              _ => (Edge::Dependencies, Exact(Dependencies)),
          },
@@ -26929,7 +26997,7 @@ index 3398902..af204fe 100644
      }
  }
  
-@@ -766,7 +869,7 @@ fn finish_namespace_authority(
+@@ -766,7 +873,7 @@ fn finish_namespace_authority(
          report.namespace_derived += 1;
          (id, imports)
      };
@@ -26938,7 +27006,7 @@ index 3398902..af204fe 100644
      if imports != file.metadata.imports {
          return Err("source namespace hints differ from canonical declarations".into());
      }
-@@ -775,11 +878,11 @@ fn finish_namespace_authority(
+@@ -775,11 +882,11 @@ fn finish_namespace_authority(
      Ok(())
  }
  
@@ -26952,7 +27020,7 @@ index 3398902..af204fe 100644
      for import in imports {
          let span = authored.project(wosy_syntax::ByteSpan::new(import.span.start, import.span.end));
          import.span = wosy_project::ByteSpan::new(span.start, span.end);
-@@ -819,6 +922,15 @@ fn validate_file_using(
+@@ -819,6 +926,15 @@ fn validate_file_using(
          work.file(file.metadata.bytes as usize)?;
      }
      let comments: Vec<TypedComment> = serde_json::from_slice(&read(file.annotation, work.as_deref_mut())?.data)?;
@@ -26968,7 +27036,7 @@ index 3398902..af204fe 100644
      let mut position = 0u32;
      let mut hasher = blake3::Hasher::new();
      let mut next_comment = comments.iter();
-@@ -850,7 +962,46 @@ fn validate_file_using(
+@@ -850,7 +966,46 @@ fn validate_file_using(
                  if !matches!(record.kind, Kind::Syntax | Kind::Token) { return Err("invalid authored CST child".into()); }
                  let kind = syntax_kind(&record)?;
                  if !encoding.allows(kind) { return Err("authored syntax kind is outside its parser epoch".into()); }
@@ -27016,7 +27084,7 @@ index 3398902..af204fe 100644
                      None
                  } else {
                      Some(projected.next().ok_or("incomplete executable syntax projection")?)
-@@ -887,13 +1038,13 @@ fn validate_file_using(
+@@ -887,13 +1042,13 @@ fn validate_file_using(
                  if bounded && end > file.metadata.bytes {
                      return Err("CST exceeds its admitted authored byte range".into());
                  }
@@ -27032,7 +27100,7 @@ index 3398902..af204fe 100644
                      return Err("executable token differs from authored source".into());
                  }
                  if authored_builder.is_some() || (projection.is_some() && executable_builder.is_some()) {
-@@ -910,7 +1061,7 @@ fn validate_file_using(
+@@ -910,7 +1065,7 @@ fn validate_file_using(
          }
      }
      if position != file.metadata.bytes || hasher.finalize().as_bytes() != &file.metadata.revision.0
@@ -27041,7 +27109,7 @@ index 3398902..af204fe 100644
      {
          return Err("file observation does not match its authored CST".into());
      }
-@@ -939,6 +1090,7 @@ struct ConfiguredSourceView {
+@@ -939,6 +1094,7 @@ struct ConfiguredSourceView {
  }
  
  pub struct AuthoredFile {
@@ -27049,7 +27117,7 @@ index 3398902..af204fe 100644
      pub cst: CanonicalCstRoot,
      pub comments: Vec<TypedComment>,
  }
-@@ -1070,6 +1222,7 @@ impl SourceView {
+@@ -1070,6 +1226,7 @@ impl SourceView {
      pub fn authored(&self, key: &FileKey) -> Result<AuthoredFile> {
          let file = self.files.get(key).ok_or("file outside selected source root")?;
          Ok(AuthoredFile {
@@ -27057,7 +27125,7 @@ index 3398902..af204fe 100644
              cst: CanonicalCstRoot::new(file_source(file)?, read_cst(&self.tx, file.authored)?),
              comments: read_comments(&self.tx, file.annotation)?,
          })
-@@ -1080,5 +1233,9 @@ mod main_flow_check_wire;
+@@ -1080,5 +1237,9 @@ mod main_flow_check_wire;
  pub use main_flow_check_wire::ActivatedMainFlow;
  
  

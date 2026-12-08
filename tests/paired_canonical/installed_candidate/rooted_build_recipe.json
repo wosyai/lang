@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "1cdb997c5ebfa74049b260376d039bcf9c38bc61",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "9e4a090df2419a939e12366978fceb6ab93c911fe6b807c692ec5024c16ad5a1",
+  "patch_sha256": "efe7d64015fe5a25e64b168db9d5f8888028b56bfa09d94d2f884ac134e9ff54",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -1658,7 +1658,7 @@
       "path": "crates/wosy-daemon/src/idle_archive_maintenance.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "1e34c37f009ed5e67c1bde24a2481105e68e06fb0239fb65f8be158b223294d8"
+      "sha256": "ef047f005de6619b04861b28c74d8fbda17b3b31fea02674bc8b4cfb802aca5d"
     },
     {
       "path": "crates/wosy-daemon/src/installed_git_scope.rs",
@@ -1670,7 +1670,7 @@
       "path": "crates/wosy-daemon/src/lib.rs",
       "base": "dev6",
       "base_sha256": "ee3d44de5a13b6567f7df42563d2391e92e60736f0e569e674b0784df328a6dc",
-      "sha256": "37544820109e7fc21ae3f74e2f8a2dd4fbd9bbf6c4fa6556dca59a1af06ea32b"
+      "sha256": "2c92d277338a62bc617e52db15eb4eb6f4173d50026979e90b68a429333763d1"
     },
     {
       "path": "crates/wosy-daemon/src/llvm_capacity_trim.rs",
