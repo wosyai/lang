@@ -27,6 +27,10 @@ impl Arc {
     }
 
     pub(super) fn is_signed(&self)->bool {self.left_reflected||self.right_reflected}
+
+    pub(super) fn sum_terms(&self)->[(usize,bool);2] {
+        [(self.left,self.left_reflected),(self.right,!self.right_reflected)]
+    }
     pub(super) fn same_endpoints(&self,other:&Self)->bool {
         self.left==other.left && self.right==other.right
             && self.left_reflected==other.left_reflected && self.right_reflected==other.right_reflected

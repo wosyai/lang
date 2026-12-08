@@ -89,13 +89,64 @@ fn compatible_shape(form: &AdditiveForm) -> Option<(Vec<(usize, bool)>, BigInt, 
     Some((basis, scale, reflected))
 }
 
+// When a lexical comparison precedes an arithmetic statement, the
+// earlier exact signed coordinate relation still applies. Move its full
+// connected order component into the arithmetic region, not only the
+// bounds directly touched by this one observed sum.
+fn lift_orders(
+    row:&IntegerRow, basis:&[(usize,bool)], work:&mut usize,
+)->Option<Option<IntegerRow>> {
+    if row.entry.is_some() || row.has_closed_radix() {return Some(None);}
+    let edges=row.joint_orders();
+    let mut reachable=basis.iter().map(|&(axis,_)|axis).collect::<HashSet<_>>();
+    let mut added=vec![false;edges.len()];
+    loop {
+        let mut changed=false;
+        for (index,edge) in edges.iter().enumerate() {
+            charge_call_work(work,1)?;
+            if !added[index] && (reachable.contains(&edge.left)||reachable.contains(&edge.right)) {
+                if edge.left==edge.right || [edge.left,edge.right].iter().any(|&axis|
+                    axis>=row.additive_parameter_count || row.canonical_axis(axis)!=axis)
+                {return Some(None);}
+                added[index]=true;
+                reachable.extend([edge.left,edge.right]);
+                changed=true;
+            }
+        }
+        if !changed {break;}
+    }
+    if !added.iter().any(|&chosen|chosen) {return Some(None);}
+    let mut lifted=row.clone();
+    let kept=edges.iter().zip(&added).filter_map(|(edge,&chosen)|(!chosen).then(||edge.clone())).collect::<Vec<_>>();
+    lifted.order_facts=(!kept.is_empty()).then(||Rc::new(kept));
+    for (edge,&chosen) in edges.iter().zip(&added) {
+        if !chosen {continue;}
+        let terms=edge.sum_terms();
+        let bounds=suffix(&components(row,&terms,work)?,work)?.into_iter().next()?;
+        let cut=bounds.keep_relation(IntegerRelation::from_operator(&BinaryOperator::LessEqual)?,&edge.limit);
+        if cut.is_empty() {return None;}
+        let fact=canonical_fact(terms.to_vec(),cut)?;
+        if !compatible_basis(&lifted,&fact.basis,work)? {return Some(None);}
+        if !attach(&mut lifted,fact,work)? {return None;}
+    }
+    if !compatible_basis(&lifted,basis,work)? {return Some(None);}
+    close(lifted,work)
+}
+
 /// A new sum face or another cut of the same face. A different overlapping
 /// form is left to the more general relation engine, never approximated.
 pub(super) fn visit(
     row: &IntegerRow, form: &AdditiveForm, relation: IntegerRelation, selected: [bool;2],
-    work: &mut usize, accept: &mut impl FnMut(Cow<'_, IntegerRow>, usize, &mut usize) -> Option<bool>,
+    work: &mut usize, accept: &mut dyn FnMut(Cow<'_, IntegerRow>, usize, &mut usize) -> Option<bool>,
 ) -> Option<Option<bool>> {
     let Some((basis, scale, reflected)) = compatible_shape(form) else { return Some(None); };
+    if (basis.len()>2 || overlaps(row,form)) && basis.iter().any(|&(axis,_)|row.order_mentions(axis)) {
+        if let Some(lifted)=lift_orders(row,&basis,work)? {
+            return visit(&lifted,form,relation,selected,work,
+                &mut |piece,lane,work| accept(Cow::Owned(piece.into_owned()),lane,work));
+        }
+        return Some(None);
+    }
     // A two-term sum may be observed before the containing face.
     if basis.len()==2 && basis[0].1!=basis[1].1 && !overlaps(row,form) { return Some(None); }
     if !compatible_basis(row, &basis, work)? { return Some(None); }
