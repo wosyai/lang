@@ -103,30 +103,73 @@ impl IntegerRow {
             _ => return None,
         };
         let (min, max) = super::super::typecheck::integer_bounds(ty)?;
-        let (low, high) = form.extrema(self, work)?;
-        if low < min || high > max {
+        let (lo,hi)=checked_additive_bounds(self,&form,&min,&max,work)?;
+        append_additive_form(self,form,lo,hi)
+    }
+
+    pub(super) fn append_symbolic_integer_tree(
+        &mut self, tape:&ExactIntegerTree<'_>,work:&mut usize,
+    )->Option<()> {
+        if self.entry.is_some() || self.has_closed_radix() || tape.casts!=0 {return None;}
+        let mut stack=Vec::<AdditiveForm>::new();
+        let mut bounds=None;
+        for step in &tape.steps {
+            match *step {
+                ExactIntegerTreeStep::Literal(value)=>stack.push(AdditiveForm::constant(value.clone())),
+                ExactIntegerTreeStep::Axis(axis)=>stack.push(self.additive_form(axis)?),
+                ExactIntegerTreeStep::Operation(operation,layout)=>{
+                    let b=stack.pop()?;
+                    let a=stack.pop()?;
+                    let form=match operation {
+                        BinaryOperator::Add=>a.binary(b,false),
+                        BinaryOperator::Subtract=>a.binary(b,true),
+                        BinaryOperator::Multiply if a.terms.is_empty()=>b.scale(&a.constant),
+                        BinaryOperator::Multiply if b.terms.is_empty()=>a.scale(&b.constant),
+                        _=>return None,
+                    };
+                    let (_,min,max,_)=tape.layouts.get(layout)?;
+                    // A reassociation cannot hide an invalid intermediate
+                    // operation. Check the original order and typed bounds.
+                    bounds=Some(checked_additive_bounds(self,&form,min,max,work)?);
+                    stack.push(form);
+                }
+                ExactIntegerTreeStep::Convert(_)=>return None,
+            }
+        }
+        if stack.len()!=1 {return None;}
+        let (lo,hi)=bounds?;
+        append_additive_form(self,stack.pop()?,lo,hi)
+    }
+}
+
+fn checked_additive_bounds(
+    row:&IntegerRow,form:&AdditiveForm,min:&BigInt,max:&BigInt,work:&mut usize,
+)->Option<(BigInt,BigInt)> {
+        let (low, high) = form.extrema(row, work)?;
+        if &low < min || &high > max {
             // Rough bounds can exceed the domain even for a safe operation
             // after a relational branch. Prove both invalid ranges empty
             // against the authored entry facts before clamping the hull.
-            for (operator, limit) in [(BinaryOperator::Less, &min), (BinaryOperator::Greater, &max)] {
+            for (operator, limit) in [(BinaryOperator::Less, min), (BinaryOperator::Greater, max)] {
                 let bad = form.clone().binary(AdditiveForm::constant(limit.clone()), true);
                 let relation = IntegerRelation::from_operator(&operator)?;
-                if visit_form(self, bad, relation, [false, true], work, &mut |_, _, _| Some(true))? {
+                if visit_form(row, bad, relation, [false, true], work, &mut |_, _, _| Some(true))? {
                     return None;
                 }
             }
         }
-        let low = low.max(min);
-        let high = high.min(max);
-        if form.terms.is_empty() {
-            self.push(Rc::new(IntegerSet::singleton(&form.constant)));
-        } else {
-            let axis = self.len();
-            self.push(Rc::new(IntegerSet::closed_interval(low, high)?));
-            Rc::make_mut(self.additive_forms.get_or_insert_with(Default::default)).insert(axis, form);
-        }
-        Some(())
+    Some((low.max(min.clone()),high.min(max.clone())))
+}
+
+fn append_additive_form(row:&mut IntegerRow,form:AdditiveForm,low:BigInt,high:BigInt)->Option<()> {
+    if form.terms.is_empty() {
+        row.push(Rc::new(IntegerSet::singleton(&form.constant)));
+    } else {
+        let axis=row.len();
+        row.push(Rc::new(IntegerSet::closed_interval(low,high)?));
+        Rc::make_mut(row.additive_forms.get_or_insert_with(Default::default)).insert(axis,form);
     }
+    Some(())
 }
 
 fn comparison(row: &IntegerRow, atom: &OrdinaryIntegerAtom<'_>) -> Option<(AdditiveForm, IntegerRelation)> {

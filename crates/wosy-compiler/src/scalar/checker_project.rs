@@ -17984,7 +17984,7 @@ fn ordinary_unit_arithmetic_effect(
         return None;
     }
     let mut radix = false;
-    let mut additive = false;
+    let mut additive = super::checker_flow::has_checked_additive_local_tree(body);
     let mut only_additive = true;
     for local in body.structure.checker_ordinary_scalar_locals.values() {
         match &local.kind {

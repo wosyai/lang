@@ -13614,7 +13614,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             && structure.prepared_exact_integer_binary(outputs.primary).is_some()
                         {
                             if let Some(program) = exact_integer_tree(calls, roots, outputs.primary, &receiver.ty) {
-                                path.append_exact_integer_tree(&program,
+                                path.append_exact_integer_tree(&program, roots.closed_additive_guards,
                                     roots.ordinary_local_work.get_or_insert(0))?;
                                 roots.add(identity,&receiver.ty);
                                 continue;
@@ -15604,16 +15604,18 @@ impl IntegerInputs {
     }
 
     fn append_exact_integer_tree(
-        &mut self, program: &ExactIntegerTree<'_>, work: &mut usize,
+        &mut self, program: &ExactIntegerTree<'_>, allow_additive: bool, work: &mut usize,
     )->Option<()> {
         charge_call_work(work, program.steps.len().checked_mul(self.0.len().saturating_add(1))?)?;
         let mut stack=Vec::<BigInt>::new();
-        let mut values=Vec::with_capacity(self.0.len());
-        for row in &self.0 {
-            let value=run_exact_integer_tree(program, row, &mut stack)?;
-            values.push(Rc::new(IntegerSet::singleton(&value)));
+        for row in &mut self.0 {
+            stack.clear();
+            if let Some(value)=run_exact_integer_tree(program,row,&mut stack) {
+                row.push(Rc::new(IntegerSet::singleton(&value)));
+            } else if allow_additive {
+                row.append_symbolic_integer_tree(program,work)?;
+            } else {return None;}
         }
-        for (row,value) in self.0.iter_mut().zip(values) { row.push(value); }
         Some(())
     }
 
@@ -15706,6 +15708,37 @@ pub(super) fn exact_numeric_conversion(
     ))? else { return None; };
     let types = &calls.structure.checked_types.expressions;
     (types.get(&site)? == &target.ty && types.get(&argument)? == source).then_some((argument, source))
+}
+
+#[cfg(feature = "internal-checker")]
+pub(super) fn has_checked_additive_local_tree(calls:&FunctionCallSites)->bool {
+    let structure=&calls.structure;
+    if !structure.checker_has_exact_nested_integer_local {return false;}
+    structure.projected_integer_locals.keys().any(|&(block,index)| {
+        let Some(item)=structure.blocks.get(block.0).and_then(|frame|frame.items.iter().find(|item|item.position==index))
+            else {return false;};
+        let BlockItemKind::Binding(binding)=&item.kind else {return false;};
+        let BindingInitialization::Outputs(outputs)=&binding.initialization else {return false;};
+        let [receiver]=binding.receivers() else {return false;};
+        if !outputs.secondary.is_empty() || receiver.contextual_storage.is_some() || !is_integer_type(&receiver.ty) {
+            return false;
+        }
+        let mut pending=vec![outputs.primary];
+        let mut operators=0usize;
+        while let Some(site)=pending.pop() {
+            if structure.checked_types.expressions.get(&site)!=Some(&receiver.ty) {return false;}
+            if let Some((left,op,right))=structure.prepared_exact_integer_binary(site) {
+                if !matches!(op,BinaryOperator::Add|BinaryOperator::Subtract)
+                    && !(*op==BinaryOperator::Multiply && (structure.prepared_range_literals.contains_key(left)
+                        || structure.prepared_range_literals.contains_key(right))) {return false;}
+                operators+=1;
+                pending.extend([*left,*right]);
+            } else if !structure.prepared_range_literals.contains_key(&site)
+                && !matches!(calls.prepared_plain_name(site),Some(PlainNameIdentity::Lexical(_)))
+            {return false;}
+        }
+        operators>1
+    })
 }
 
 #[cfg(feature = "internal-checker")]
