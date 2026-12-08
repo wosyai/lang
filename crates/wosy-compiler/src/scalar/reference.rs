@@ -445,6 +445,7 @@ impl GuardedScalarAllocation {
 #[derive(Clone, Copy)]
 enum ExpressionReadMode {
     Ordinary,
+    DiscardedExpression,
     ProjectedOrigins,
     GuardedScalarAggregateInitializer,
     OrdinaryScalarAggregateInitializer,
@@ -3908,6 +3909,19 @@ impl<'a> ReferenceFlowBuilder<'a> {
             } => {
                 let place_ordinal = self.place_ordinal(parent, OccurrenceEdge::ExpressionPlace);
                 let root = self.place_root(place, place_ordinal);
+                // A discarded observation of the exact nullable backing is
+                // not a loan, a pointee read, or an escaping reference.
+                if matches!(read_mode, ExpressionReadMode::DiscardedExpression)
+                    && *mutability == ScalarReferenceMutability::Shared
+                    && matches!(place, ScalarPlace::Name { span, .. }
+                        if matches!(self.prepared_place_root(root.ordinal, *span)?,
+                            Some(PreparedPlaceRoot::Lexical(binding))
+                                if self.proof_points.fallible_allocation_bindings.as_ref()
+                                    .is_some_and(|sites| sites.contains_key(binding))))
+                {
+                    self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
+                    return Ok(ReferenceValue::Other);
+                }
                 let extent_only = matches!(read_mode, ExpressionReadMode::ArrayLengthArgument)
                     && *mutability == ScalarReferenceMutability::Shared && matches!(place, ScalarPlace::Name { .. });
                 if !extent_only {
@@ -9205,6 +9219,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     };
                     let mode = if projected_origins && matches!(kind, BlockItemKind::FinalOutput(_)) {
                         ExpressionReadMode::ProjectedOrigins
+                    } else if matches!(kind, BlockItemKind::Evaluation { .. }) {
+                        ExpressionReadMode::DiscardedExpression
                     } else {
                         ExpressionReadMode::Ordinary
                     };
