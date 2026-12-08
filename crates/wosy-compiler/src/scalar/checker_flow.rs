@@ -226,6 +226,9 @@ trait ScopedAuthoredReturn<'a>: Copy {
     const OBSERVE_RESULT_PAIR: bool = false;
 
     #[cfg(feature = "internal-checker")]
+    const OBSERVE_GROUPED_TERMINAL_SPLIT: bool = false;
+
+    #[cfg(feature = "internal-checker")]
     fn observe_result_pair(
         self, _: &'a FunctionCallSites, _: BlockOrdinal, _: FinalOutputSlot, _: &IntegerRoots<'a>, _: &IntegerInputs,
     ) -> Option<()> { None }
@@ -7655,6 +7658,46 @@ pub(super) fn direct_result_vector(
         }).collect()
 }
 
+// The only conditional eligible here is the actual vector-return edge,
+// not an arbitrary scalar expression with an if somewhere below it.
+#[cfg(feature = "internal-checker")]
+fn grouped_terminal_split(
+    calls: &FunctionCallSites, block: BlockOrdinal, slot: FinalOutputSlot,
+) -> Option<(OccurrenceOrdinal, BlockOrdinal, BlockOrdinal)> {
+    let structure = &calls.structure;
+    let region = structure.blocks.get(block.0)?;
+    if region.unsafe_context || region.final_outputs().next().copied()? != slot
+        || region.final_outputs().nth(1).is_some() || slot.output != 0
+        || structure.edges.get(&(OccurrenceParent::Block(block), OccurrenceEdge::FinalOutput {
+            item: slot.item, output: 0,
+        })) != Some(&OccurrenceNode::Expression(slot.expression))
+    {
+        return None;
+    }
+    let projection = structure.conditional_output_projections.get(&slot.expression)?;
+    if !projection.types.iter().eq(calls.boundary.results.iter().map(|slot| &slot.ty)) { return None; }
+    let ConditionalRegion::Value { condition, then_block, else_block, resume, .. } =
+        calls.conditionals.get(&slot.expression)? else { return None; };
+    (resume == &slot.expression).then_some((*condition, *then_block, *else_block))
+}
+
+#[cfg(feature = "internal-checker")]
+pub(super) fn ordinary_grouped_terminal_branches(calls: &FunctionCallSites) -> Option<HashSet<OccurrenceOrdinal>> {
+    let mut terminal_branches = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut pending = vec![calls.structure.root];
+    while let Some(block) = pending.pop() {
+        if !seen.insert(block) || calls.structure.blocks.get(block.0)?.unsafe_context { return None; }
+        if direct_result_vector(calls, block).is_some() { continue; }
+        let slot = *calls.structure.blocks.get(block.0)?.final_outputs().next()?;
+        let (_, yes, no) = grouped_terminal_split(calls, block, slot)?;
+        if !terminal_branches.insert(slot.expression) { return None; }
+        pending.push(no);
+        pending.push(yes);
+    }
+    Some(terminal_branches)
+}
+
 #[cfg(feature = "internal-checker")]
 pub(super) fn direct_result_pair(calls: &FunctionCallSites) -> Option<[(&FinalOutputSlot, &ScalarType); 2]> {
     if calls.boundary.results.len() != 2 { return None; }
@@ -7685,6 +7728,7 @@ impl<'a> ScopedAuthoredReturn<'a> for CaptureGroupedReturn<'_> {
     const ENABLED: bool = false;
     const ALLOW_ORDINARY_INTEGER_LOCALS: bool = true;
     const OBSERVE_RESULT_PAIR: bool = true;
+    const OBSERVE_GROUPED_TERMINAL_SPLIT: bool = true;
     const REQUIRE_TOTAL_RETURN: bool = true;
 
     fn allows_extended_scalar_locals(self) -> bool { true }
@@ -7694,7 +7738,6 @@ impl<'a> ScopedAuthoredReturn<'a> for CaptureGroupedReturn<'_> {
 
     fn observe_result_pair(self,calls: &'a FunctionCallSites,block: BlockOrdinal,
         terminal: FinalOutputSlot,roots: &IntegerRoots<'a>,path: &IntegerInputs) -> Option<()> {
-        if block != calls.structure.root { return None; }
         let terminals = direct_result_vector(calls,block)?;
         if *terminals.first()?.0 != terminal { return None; }
         let typed = terminals.iter().map(|(slot,ty)| plain_typed_return(calls,slot,ty,roots))
@@ -11256,7 +11299,12 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     continue;
                 }
                 #[cfg(feature = "internal-checker")]
-                if Authored::OBSERVE_RESULT_PAIR {
+                let grouped_terminal = Authored::OBSERVE_GROUPED_TERMINAL_SPLIT
+                    && grouped_terminal_split(calls, block, slot).is_some();
+                #[cfg(not(feature = "internal-checker"))]
+                let grouped_terminal = false;
+                #[cfg(feature = "internal-checker")]
+                if Authored::OBSERVE_RESULT_PAIR && !grouped_terminal {
                     authored_return.observe_result_pair(calls, block, slot, roots, &path)?;
                     roots.truncate(depth);
                     return Some(IntegerControl::Returned);
@@ -11271,17 +11319,19 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     if slot.output != 0 || (ty != expected && !array) {
                         return None;
                     }
-                } else if !is_integer_type(ty) {
+                } else if !grouped_terminal && !is_integer_type(ty) {
                     return None;
                 }
                 if let Some(ConditionalRegion::Value { condition, then_block, else_block, .. }) =
                     calls.conditionals.get(&slot.expression)
                 {
-                    let expected = tail?;
+                    let expected = if grouped_terminal { None } else { Some(tail?) };
                     #[cfg(feature = "internal-checker")]
-                    let selected = if !SUSPEND_CALL && returns.is_none() && authored_return.discards_closed_float_output() {
-                        [*else_block, *then_block].map(|arm| !closed_literal_float_arm(structure, arm, expected))
-                    } else { [true, true] };
+                    let selected = match expected {
+                        Some(expected) if !SUSPEND_CALL && returns.is_none() && authored_return.discards_closed_float_output() =>
+                            [*else_block, *then_block].map(|arm| !closed_literal_float_arm(structure, arm, expected)),
+                        _ => [true, true],
+                    };
                     #[cfg(feature = "internal-checker")]
                     let exact_compound = path.exact_startup_compound_branch(calls,*condition,roots)?;
                     #[cfg(feature = "internal-checker")]
@@ -11378,6 +11428,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         next = 0;
                         continue;
                     }
+                    let mut any_returned = false;
                     for (index, (arm, incoming)) in [(*then_block, yes), (*else_block, no)].into_iter().enumerate() {
                         if incoming.is_unreachable() {
                             continue;
@@ -11387,12 +11438,12 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         } else {
                             authored_return
                         };
-                        match walk_integer_block::<USE_IMPORTED_BOUND, COLLECT, _>(calls, roots, arm, incoming, Some(expected), returns.as_deref_mut(), handle_call, failures, imports, branch_return)? {
-                            IntegerControl::Returned => {}
+                        match walk_integer_block::<USE_IMPORTED_BOUND, COLLECT, _>(calls, roots, arm, incoming, expected, returns.as_deref_mut(), handle_call, failures, imports, branch_return)? {
+                            IntegerControl::Returned => { any_returned = true; }
                             failure @ IntegerControl::Fail(_) => return Some(failure),
                             IntegerControl::Continue(outgoing) if COLLECT && outgoing.is_unreachable() => {
                                 #[cfg(feature = "internal-checker")]
-                                if Authored::REQUIRE_TOTAL_RETURN {
+                                if Authored::REQUIRE_TOTAL_RETURN && !grouped_terminal {
                                     return None;
                                 }
                             }
@@ -11401,7 +11452,11 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         }
                     }
                     roots.truncate(depth);
-                    return Some(IntegerControl::Returned);
+                    return Some(if grouped_terminal && !any_returned {
+                        IntegerControl::Continue(IntegerInputs::default())
+                    } else {
+                        IntegerControl::Returned
+                    });
                 }
                 #[cfg(feature = "internal-checker")]
                 if Authored::OBSERVE_FIXED_ARRAY {

@@ -414,3 +414,48 @@ unit(i8) audit = fn(input) {{
             for p in out.glob("*.json"): p.unlink()
             count+=1
 print(f"{count} exact wide group obligations preserve typed coordinates")
+
+# A vector-return conditional must preserve only its actual branch receipt.
+# An emptied arm records its own failure but never invents caller values.
+with tempfile.TemporaryDirectory(prefix="dev3-terminal-group-obligations-") as directory:
+    root=Path(directory); (root/"src").mkdir()
+    out=root/".wosy/outputs/check"
+    count=0
+    for target,reached,top in product(("native","wasm-wasip1"),(None,-2,1,3),(False,True)):
+        if top and reached is None: continue
+        (root/"wosy.toml").write_text(manifest.format(output=target),encoding="utf-8")
+        consumer=f"""i8 first,i8 second=pack({'input' if not top else reached});
+    core.require(first == second, {report(194,"MIXED")});
+    core.require(first <= 0, {report(195,"POSITIVE","first")});"""
+        if not top:
+            consumer=f"""unit(i8) audit=fn(input) {{
+    {consumer}
+}};
+{"" if reached is None else f"audit({reached});"}"""
+        (root/"src/main.w").write_text(f"""%%start
+(i8,i8)(i8) pack=fn(a) {{
+    if (a > 0) {{
+        core.narrow(a > 2, {report(190,"ARM-PRUNED")});
+        a,a
+    }} else {{
+        0,0
+    }}
+}};
+{consumer}
+%%end""",encoding="utf-8")
+        for scope,quota in product(((),("--main-flow-only",),("--declared-package",)),
+                                   ((),("--max-errors","2"),("--all-errors",))):
+            proc=subprocess.run([cli,"check",*scope,*quota],cwd=root,capture_output=True,timeout=20)
+            files={p.name:p.read_bytes() for p in out.glob("*.json")}
+            if reached==-2 or (reached is None and scope==("--main-flow-only",)):
+                expected=(0,b"",b"",{})
+            elif reached==1:
+                expected=(190,b"",b"ARM-PRUNED",{})
+            else:
+                value=(b'{"type":{"kind":"i8"},"value":{"kind":"range","minimum":3,"maximum":127}}\n'
+                       if reached is None else b'{"type":{"kind":"i8"},"value":3}\n')
+                expected=(195,b"",b"POSITIVE",{"sample.json":value})
+            assert (proc.returncode,proc.stdout,proc.stderr,files)==expected, (target,reached,top,scope,quota,proc,files)
+            for p in out.glob("*.json"): p.unlink()
+            count+=1
+print(f"{count} exact returning branches keep their narrow and output receipt together")

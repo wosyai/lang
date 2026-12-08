@@ -18330,6 +18330,8 @@ fn exact_plain_result_vector(body:&FunctionCallSites, args:&[&BigInt]) -> Option
 
 #[cfg(feature = "internal-checker")]
 pub(super) fn closed_direct_grouped_requirements(body: &FunctionCallSites) -> bool {
+    let Some(terminal_branches) = super::checker_flow::ordinary_grouped_terminal_branches(body)
+        else { return false; };
     body.checker_closed_calling_frame() && !body.structure.checker_directives.is_empty()
         && body.contextual_formal().is_none() && body.call_occurrences.is_empty()
         && body.callable_escapes.is_empty() && body.structure.module_storage_uses.is_empty()
@@ -18337,7 +18339,8 @@ pub(super) fn closed_direct_grouped_requirements(body: &FunctionCallSites) -> bo
             let condition=match region {
                 ConditionalRegion::Unit {condition,..}=>condition,
                 ConditionalRegion::Value {condition,..}
-                    if body.structure.checked_types.expressions.get(site)==Some(&ScalarType::Unit)=>condition,
+                    if body.structure.checked_types.expressions.get(site)==Some(&ScalarType::Unit)
+                        || terminal_branches.contains(site)=>condition,
                 _=>return false,
             };
             matches!(body.structure.checker_branches.get(condition),
@@ -18353,7 +18356,6 @@ pub(super) fn closed_direct_grouped_requirements(body: &FunctionCallSites) -> bo
             matches!(directive.predicate, Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))))
         && body.boundary.results.iter().all(|slot| is_integer_type(&slot.ty))
         && witness_history_directives(body, true)
-        && super::checker_flow::direct_result_vector(body, body.structure.root).is_some()
 }
 
 #[cfg(feature = "internal-checker")]
