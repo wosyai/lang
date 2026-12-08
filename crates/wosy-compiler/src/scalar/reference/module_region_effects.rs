@@ -98,6 +98,11 @@ impl Inventory<'_> {
                     }
                 }
                 CfgPointKind::Return => { result.returned.insert(after); }
+                // Statement-bodied Unit callables end at the root ScopeExit
+                // rather than at an explicit output/Return point.
+                CfgPointKind::ScopeExit if point.scope.0 == 0 && point.successors.is_empty() => {
+                    result.returned.insert(after);
+                }
                 _ => work.extend(point.successors.iter().copied().map(|next| (next, after.clone()))),
             }
         }

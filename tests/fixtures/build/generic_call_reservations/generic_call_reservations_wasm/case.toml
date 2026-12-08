@@ -774,3 +774,24 @@ exit = 0
 source = "../free-all-region-startup-helper-branches.w"
 command = ["wosy", "run", "app"]
 exit = 0
+
+[[steps]]
+source = "../free-all-region-startup-unit-return.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../free-all-region-startup-unit-return.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../free-all-region-startup-unit-return.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../free-all-region-startup-empty-obligation.w"
+command = ["wosy", "build", "app"]
+exit = 1
+stderr_contains = ["allocator region must be retired once"]
