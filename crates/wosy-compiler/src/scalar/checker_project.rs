@@ -15,6 +15,8 @@ mod ordinary_fixed_array;
 #[cfg(feature = "internal-checker")]
 pub(in crate::scalar) mod ordinary_factory;
 #[cfg(feature = "internal-checker")]
+mod ordinary_invariant_return;
+#[cfg(feature = "internal-checker")]
 mod case_splits;
 #[cfg(feature = "internal-checker")]
 mod catalog_composition;
@@ -7488,7 +7490,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             return Err(ProjectCheck::Unsupported);
         }
         if !cross_source && self.real_integer_input_profile(expected,true)
-            && signature.parameters.iter().all(is_integer_type) && closed_startup_scalar_history(body)
+            && signature.parameters.iter().all(is_integer_type)
+            && (closed_startup_scalar_history(body) || ordinary_invariant_return::Plan::prove(self.calls,body).is_some())
         {
             // A wide direct ordinary body does not need a ranked proof.
             // Leave it on the exact typed initializer/return path below.
@@ -7587,6 +7590,30 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                         })
                 });
             if plain {
+                if let Some((plan,depths,output))=body.boundary.results.first()
+                    .filter(|output|&output.ty==expected)
+                    .and_then(|_|ordinary_invariant_return::Plan::prove(self.calls,body))
+                    .and_then(|plan| {let (depths,value)=plan.evaluate(body,exact)?; Some((plan,depths,value))})
+                {
+                    if let Some((ordered,trace))=&ordered_trace {
+                        use failure_search::PathStep;
+                        let site=ordered.startup_site.ok_or(ProjectCheck::Unsupported)?;
+                        let at=site.topology.occurrences.get(site.occurrence.0)
+                            .ok_or(ProjectCheck::MissingRootOccurrences)?.span;
+                        let owner=ordered.startup_site_source.ok_or(ProjectCheck::Unsupported)?;
+                        if owner!=source {return Err(ProjectCheck::Unsupported);}
+                        let site=wosy_syntax::SourceSpan::new(owner.clone(),at);
+                        let mut trace=trace.borrow_mut();
+                        trace.append(PathStep::Call(site.clone())).ok_or(ProjectCheck::Unsupported)?;
+                        plan.trace(&mut trace,source,depths).ok_or(ProjectCheck::Unsupported)?;
+                        if trace.invalid() {return Err(ProjectCheck::Unsupported);}
+                        if trace.remaining()==0 && trace.cannot_continue() {
+                            return Err(ProjectCheck::StartupAuthoredLimitReached);
+                        }
+                        trace.append(PathStep::Return(site)).ok_or(ProjectCheck::Unsupported)?;
+                    }
+                    return Ok(ActualCallResult::Integer(output));
+                }
                 // One typed pure output has no internal branch, requirement
                 // or effect. Preserve the original ordered source events
                 // and return the value at the actual typed argument tuple.
@@ -9340,6 +9367,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && (watched_namespace_leaf || ordinary_result_pair || ordinary_result_vector || follows_named_value
                     || (is_integer_type(expected) || (module_bool_initializer && *expected == ScalarType::Bool))
                     && closed_startup_scalar_history(body)
+                    || (is_integer_type(expected) && caller==&owner.source
+                        && ordinary_invariant_return::Plan::prove(self.calls,body).is_some())
                     || (is_integer_type(expected) && caller == &owner.source
                         && (closed_startup_integer_chain_frame(body, &owner.source)
                             || (Observer::EXACT_INTEGER_LOCAL_WRITES && closed_startup_integer_local_write_frame(body, Some(&owner.source)))))

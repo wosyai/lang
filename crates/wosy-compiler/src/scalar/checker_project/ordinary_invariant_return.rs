@@ -1,0 +1,150 @@
+//! Typed, effect-free tail recursion with a lexicographic unsigned rank.
+//! At each stage the active counter decreases by one, exhausted ranks
+//! stay zero, and all other arguments retain their exact entry values.
+use super::*;
+use super::super::reference::{BlockOrdinal, OccurrenceEdge, OccurrenceNode, OccurrenceParent, PlainNameIdentity};
+
+enum Base {
+    Forward(usize),
+    Constant(BigInt),
+}
+
+struct Stage {
+    counter:usize,
+    guard:ByteSpan,
+    recursive_when:bool,
+    backedge:ByteSpan,
+}
+
+pub(super) struct Plan {
+    stages:Vec<Stage>,
+    base:Base,
+    output:ByteSpan,
+}
+
+impl Plan {
+    pub(super) fn prove(calls:&ProjectCallSiteResults,body:&FunctionCallSites)->Option<Self> {
+        let structure=&body.structure;
+        if body.self_tail_candidates.is_empty() || !body.checker_pure_calling_frame() || body.contextual_formal().is_some()
+            || !body.assignments.is_empty() || !body.callable_escapes.is_empty()
+            || !structure.checker_directives.is_empty() || !structure.module_storage_uses.is_empty()
+            || !body.arms.is_empty()
+            || structure.blocks.iter().any(|block|block.unsafe_context)
+            || body.conditionals.is_empty()
+        {return None;}
+        let ids=body.boundary.checker_parameter_bindings.as_deref()?;
+        if ids.len()!=body.boundary.parameters.len() || ids.is_empty()
+            || body.boundary.parameters.iter().any(|slot|!is_integer_type(&slot.ty))
+        {return None;}
+        let [output]=body.boundary.results.as_slice() else {return None;};
+        if !is_integer_type(&output.ty) {return None;}
+        let terminal=|where_:BlockOrdinal| {
+            let [item]=structure.blocks.get(where_.0)?.items.as_slice() else {return None;};
+            let BlockItemKind::FinalOutput(slot)=item.kind else {return None;};
+            (slot.output==0 && structure.checked_types.expressions.get(&slot.expression)==Some(&output.ty))
+                .then_some(slot)
+        };
+        let plain=|site,slot|matches!(body.prepared_plain_name(site),
+            Some(PlainNameIdentity::Lexical(id)) if ids.get(slot)==Some(id));
+        let mut stages=Vec::new();
+        let mut exhausted=std::collections::HashSet::new();
+        let mut slot=terminal(structure.root)?;
+        while let Some(ConditionalRegion::Value {condition,then_block,else_block,..})=
+            body.conditionals.get(&slot.expression)
+        {
+            let CheckerPredicate::Integer(predicate)=structure.checker_branches.get(condition)? else {return None;};
+            let counter=ids.iter().position(|id|id==&predicate.binding)?;
+            let counter_type=&body.boundary.parameters.get(counter)?.ty;
+            if &predicate.ty!=counter_type || predicate.bound!=BigInt::default()
+                || exhausted.contains(&counter) || super::super::typecheck::integer_bounds(counter_type)?.0!=BigInt::default()
+            {return None;}
+            let recursive_when=match predicate.operator {
+                BinaryOperator::Greater | BinaryOperator::NotEqual=>true,
+                BinaryOperator::Equal | BinaryOperator::LessEqual=>false,
+                _=>return None,
+            };
+            let (recursive,residual)=if recursive_when {(terminal(*then_block)?,terminal(*else_block)?)}
+                else {(terminal(*else_block)?,terminal(*then_block)?)};
+            let call=recursive.expression;
+            if !body.self_tail_candidates.contains(&call) || !body.call_occurrences.iter().any(|site|site.ordinal==call) {
+                return None;
+            }
+            let &(module,item)=structure.checker_direct_targets.get(&call)?;
+            if !calls.function_body(module,item,None).is_some_and(|selected|std::ptr::eq(selected,body)) {return None;}
+            let signature=body.checked_call_signatures.get(&call)?;
+            if !matches!(signature.outputs.outputs.as_slice(),[slot] if slot.ty==output.ty)
+                || !signature.parameters.iter().eq(body.boundary.parameters.iter().map(|slot|&slot.ty))
+            {return None;}
+            let literal=|at:OccurrenceOrdinal|structure.prepared_range_literals.get(&at).or_else(||structure.checker_integer_literals.get(&at));
+            for (position,formal) in body.boundary.parameters.iter().enumerate() {
+                let OccurrenceNode::Expression(operand)=*structure.edges.get(&(
+                    OccurrenceParent::Expression(call),OccurrenceEdge::CallArgument(position)))? else {return None;};
+                if structure.checked_types.expressions.get(&operand)!=Some(&formal.ty) {return None;}
+                if position!=counter {
+                    // An earlier unsigned rank is already zero on this path.
+                    if !plain(operand,position) && !(exhausted.contains(&position)
+                        && literal(operand).is_some_and(|value|value==&BigInt::default()))
+                    {return None;}
+                    continue;
+                }
+                let (left,op,right)=structure.prepared_range_binary.get(&operand)
+                    .or_else(||structure.prepared_machine_integer_binary.get(&operand))?;
+                if *op!=BinaryOperator::Subtract || !plain(*left,counter)
+                    || !literal(*right).is_some_and(|value|value==&BigInt::from(1u8))
+                    || [left,right].into_iter().any(|site|structure.checked_types.expressions.get(site)!=Some(counter_type))
+                {return None;}
+            }
+            exhausted.insert(counter);
+            stages.push(Stage{counter,guard:body.occurrences.get(condition.0)?.span,
+                recursive_when,backedge:body.occurrences.get(call.0)?.span});
+            slot=residual;
+        }
+        if stages.is_empty() || stages.len()!=body.conditionals.len()
+            || stages.len()!=body.call_occurrences.len()
+            || structure.blocks.len()!=stages.len().checked_mul(2)?.checked_add(1)?
+        {return None;}
+        let base=slot;
+        let outcome=if let Some(PlainNameIdentity::Lexical(id))=body.prepared_plain_name(base.expression) {
+            let slot=ids.iter().position(|current| current==id)?;
+            if body.boundary.parameters.get(slot)?.ty!=output.ty {return None;}
+            if exhausted.contains(&slot) {Base::Constant(BigInt::default())} else {Base::Forward(slot)}
+        } else {
+            let constant=structure.prepared_range_literals.get(&base.expression)
+                .or_else(||structure.checker_integer_literals.get(&base.expression))?.clone();
+            if !super::super::typecheck::integer_literal_fits_type(&constant,&output.ty) {return None;}
+            Base::Constant(constant)
+        };
+        Some(Self {stages,base:outcome,output:base.span})
+    }
+
+    pub(super) fn evaluate(&self,body:&FunctionCallSites,arguments:&[&BigInt])->Option<(Vec<BigInt>,BigInt)> {
+        if arguments.len()!=body.boundary.parameters.len() || !body.boundary.parameters.iter().zip(arguments)
+            .all(|(parameter,value)|super::super::typecheck::integer_literal_fits_type(value,&parameter.ty))
+        {return None;}
+        let depths=self.stages.iter().map(|stage| Some((*arguments.get(stage.counter)?).clone()))
+            .collect::<Option<Vec<_>>>()?;
+        let output=match &self.base {
+            Base::Constant(value)=>value.clone(),
+            Base::Forward(slot)=>(*arguments.get(*slot)?).clone(),
+        };
+        Some((depths,output))
+    }
+
+    pub(super) fn trace(&self,trace:&mut failure_search::StartUpSearch, source:&SourceIdentity, depths:Vec<BigInt>)->Option<()> {
+        use failure_search::{IndependentRankedPrefix,PathStep};
+        let at=|span|wosy_syntax::SourceSpan::new(source.clone(),span);
+        if depths.len()!=self.stages.len() {return None;}
+        let mut ingress=Vec::new();
+        for (stage,depth) in self.stages.iter().zip(depths) {
+            let condition=at(stage.guard);
+            if depth!=BigInt::default() {
+                let prefix=IndependentRankedPrefix::new(ingress.clone(),condition.clone(),
+                    stage.recursive_when,at(stage.backedge));
+                trace.append(PathStep::IndependentlyRankedPrefix{prefix:Rc::new(prefix),depth})?;
+            }
+            trace.branch(condition.clone(),!stage.recursive_when)?;
+            ingress.push(PathStep::Branch {condition,accepted:!stage.recursive_when});
+        }
+        trace.append(PathStep::Output(at(self.output)))
+    }
+}
