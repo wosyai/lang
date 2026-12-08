@@ -1661,9 +1661,8 @@ fn emit_core_global_region<'ctx>(
     context: &'ctx Context,
     state: &EmitState<'ctx, '_>,
 ) -> Result<EmitValue<'ctx>, String> {
-    const GLOBAL_REGION: &str = "__wosy_global_storage_region";
-    let anchor = state.module.get_global(GLOBAL_REGION).unwrap_or_else(|| {
-        let anchor = state.module.add_global(context.i8_type(), None, GLOBAL_REGION);
+    let anchor = state.module.get_global(CORE_GLOBAL_REGION_SYMBOL).unwrap_or_else(|| {
+        let anchor = state.module.add_global(context.i8_type(), None, CORE_GLOBAL_REGION_SYMBOL);
         anchor.set_initializer(&context.i8_type().const_zero());
         anchor.set_constant(true);
         anchor.set_linkage(Linkage::Internal);

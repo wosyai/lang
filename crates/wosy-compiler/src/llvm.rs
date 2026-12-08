@@ -478,6 +478,7 @@ struct LlvmExternIdentity {
     signature: ScalarType,
 }
 
+const CORE_GLOBAL_REGION_SYMBOL: &str = "__wosy_global_storage_region";
 const CORE_ALLOC_SYMBOL: &str = "__wosy_core_alloc";
 const CORE_FREE_SYMBOL: &str = "__wosy_core_free";
 const CORE_SYSTEM_PANIC_SYMBOL: &str = "__wosy_core_system_panic";
@@ -485,21 +486,17 @@ const CORE_SYSTEM_PANIC_SYMBOL: &str = "__wosy_core_system_panic";
 fn declare_core_runtime<'ctx>(context: &'ctx Context, module: &Module<'ctx>) {
     let pointer = context.ptr_type(AddressSpace::default());
     let u64_type = context.i64_type();
-    module.add_function(
-        CORE_ALLOC_SYMBOL,
-        pointer.fn_type(&[u64_type.into(), u64_type.into()], false),
-        None,
-    );
-    module.add_function(
-        CORE_FREE_SYMBOL,
-        context.void_type().fn_type(&[pointer.into()], false),
-        None,
-    );
-    module.add_function(
-        CORE_SYSTEM_PANIC_SYMBOL,
-        context.void_type().fn_type(&[], false),
-        None,
-    );
+    // Independent emission paths need the same ABI. Re-registering a name
+    // makes LLVM emit a renamed, unused declaration rather than reusing it.
+    for (name, signature) in [
+        (CORE_ALLOC_SYMBOL, pointer.fn_type(&[u64_type.into(), u64_type.into()], false)),
+        (CORE_FREE_SYMBOL, context.void_type().fn_type(&[pointer.into()], false)),
+        (CORE_SYSTEM_PANIC_SYMBOL, context.void_type().fn_type(&[], false)),
+    ] {
+        if module.get_function(name).is_none() {
+            module.add_function(name, signature, None);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2048,6 +2045,17 @@ fn first_external_attribute_group(text: &str) -> u32 {
         .map_or(0, |group| group + 1)
 }
 
+fn omit_unobserved_global_region(module: &Module<'_>) {
+    use inkwell::values::BasicValue;
+    if let Some(anchor) = module.get_global(CORE_GLOBAL_REGION_SYMBOL) {
+        if anchor.get_linkage() == Linkage::Internal && anchor.as_pointer_value().get_first_use().is_none() {
+            // LLVM reports no uses of the internal token, and no emitter state
+            // can use it after the partition is sealed.
+            unsafe { anchor.delete() };
+        }
+    }
+}
+
 fn finish_partition<'ctx>(
     module: inkwell::module::Module<'ctx>,
     module_name: String,
@@ -2056,6 +2064,7 @@ fn finish_partition<'ctx>(
     externs: &[LlvmExternIdentity],
     metadata: PartitionMetadata,
 ) -> Result<LlvmPartition, String> {
+    omit_unobserved_global_region(&module);
     module.verify().map_err(|error| error.to_string())?;
     let text = module.print_to_string().to_string();
     let metadata = match metadata {

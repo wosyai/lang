@@ -12113,3 +12113,35 @@ if (first != 3 || second != 5 || third != 8 || fourth != 13) {
         }
     }
 }
+
+#[test]
+fn repeated_core_runtime_registration_keeps_one_declaration_per_abi_symbol() {
+    let context = inkwell::context::Context::create();
+    let module = context.create_module("core_runtime_declarations");
+    for _ in 0..3 {
+        super::declare_core_runtime(&context, &module);
+    }
+    assert_eq!(
+        module.get_functions().map(|function| function.get_name().to_str().unwrap().to_owned()).collect::<Vec<_>>(),
+        [super::CORE_ALLOC_SYMBOL, super::CORE_FREE_SYMBOL, super::CORE_SYSTEM_PANIC_SYMBOL]
+    );
+    module.verify().unwrap();
+}
+
+#[test]
+fn only_unused_internal_global_region_anchors_are_omitted() {
+    let context = Context::create();
+    for observed in [false, true] {
+        let module = context.create_module("global_region");
+        let token = module.add_global(context.i8_type(), None, super::CORE_GLOBAL_REGION_SYMBOL);
+        token.set_initializer(&context.i8_type().const_zero());
+        token.set_linkage(inkwell::module::Linkage::Internal);
+        if observed {
+            let export = module.add_global(context.ptr_type(inkwell::AddressSpace::default()), None, "region_user");
+            export.set_initializer(&token.as_pointer_value());
+        }
+        super::omit_unobserved_global_region(&module);
+        assert_eq!(module.get_global(super::CORE_GLOBAL_REGION_SYMBOL).is_some(), observed);
+        module.verify().unwrap();
+    }
+}
