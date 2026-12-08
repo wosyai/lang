@@ -269,6 +269,21 @@ The qualification fixtures cover:
 - Both production binaries type-check with the installed retained-owner and
   trusted signature-verifier features, without the fixture feature.
 
+The real three-module compiler fixture emits a structured receipt for cold
+publication/queries, reopened queries, and a one-file edit. It reports peak
+Linux observation-runner RSS, not daemon-only RSS. Its invariant is exactly
+three bodies derived cold, none after reopening, and one after the edit;
+the measured times are observations, not CI thresholds.
+
+Run the ignored Linux storage-pressure fixture individually. It records
+publication latency, kernel process I/O around compaction including flush,
+table file sizes, and the SurrealKV write-stall events it actually observes.
+This is a small compiler-node workload, not a production storage benchmark.
+Zero physical I/O or unchanged table file sizes on a temporary filesystem
+do not assert that compaction or deletion did not run. The fixture reopens
+the store and checks that removed records are unavailable and retained
+content still authenticates.
+
 These are in-process protocol and real toolchain qualifications. They do not
 establish the installed two-process transport or publish a release. For that
 gate, use the existing `run_global_candidate.sh` procedure above, with

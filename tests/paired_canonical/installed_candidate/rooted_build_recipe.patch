@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 28b84a1..bd0b06e 100644
+index 28b84a1..7639997 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1847,6 +1847,7 @@ dependencies = [
@@ -26,7 +26,15 @@ index 28b84a1..bd0b06e 100644
   "wosy-syntax",
  ]
  
-@@ -1907,6 +1910,13 @@ dependencies = [
+@@ -1874,6 +1877,7 @@ dependencies = [
+  "serde_json",
+  "surrealkv",
+  "tokio",
++ "tracing",
+  "wosy-compiler",
+  "wosy-project",
+  "wosy-protocol",
+@@ -1907,6 +1911,13 @@ dependencies = [
   "wosy-syntax",
  ]
  
@@ -16440,7 +16448,7 @@ index da71c3e..dcba417 100644
 +    assert any(record["comptime"]["observed_evaluators"][0]["terminal"])
      subprocess.run(["wasmtime", "run", "-C", "cache=n", "--invoke", "observe_fixture", record["executable"]], check=True)
 diff --git a/crates/wosy-cli/tests/main_flow_input.rs b/crates/wosy-cli/tests/main_flow_input.rs
-index 31ce44b..f48e042 100644
+index 31ce44b..5a057bf 100644
 --- a/crates/wosy-cli/tests/main_flow_input.rs
 +++ b/crates/wosy-cli/tests/main_flow_input.rs
 @@ -1305,12 +1305,9 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
@@ -16731,7 +16739,86 @@ index 31ce44b..f48e042 100644
          Arc::into_inner(store).unwrap().close().await.unwrap();
      });
  }
-@@ -2867,3 +3020,167 @@ fn official_provider_child() {
+@@ -2678,6 +2831,7 @@ fn diagnostic_owner_recovers_after_unclean_exit_without_reusing_lease_epoch() {
+ #[cfg(target_os = "linux")]
+ #[test]
+ fn rooted_compiler_analysis_reuses_exact_dependency_closure_after_reopen() {
++    use std::time::Instant;
+     use wosy_daemon::BuildAnalysisOrigin;
+     let workspace = project();
+     for (file, source) in [
+@@ -2691,19 +2845,24 @@ fn rooted_compiler_analysis_reuses_exact_dependency_closure_after_reopen() {
+     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+         let mut client = client(&workspace.0);
+         let store = SourceStore::open(&path, 8 << 20).unwrap();
++        let started = Instant::now();
+         select(&mut client, &store).await;
++        let cold_publication_us = started.elapsed().as_micros();
+         let initial = client.acknowledged_build_source("app").unwrap().unwrap();
++        let started = Instant::now();
+         let cold = {
+             let prepared = store.rooted_prepared_project(initial.root, "dev").await.unwrap().unwrap();
+             let declared = prepared.declarations();
+             assert_eq!((declared.report.modules_derived, declared.report.bodies_derived), (3, 3));
+             prepared.build_analysis().await.unwrap()
+         };
++        let cold_query_us = started.elapsed().as_micros();
+         assert_eq!(cold.origin, BuildAnalysisOrigin::Derived);
+         assert!(cold.receipt_written);
+         store.close().await.unwrap();
+ 
+         let store = SourceStore::open(&path, 8 << 20).unwrap();
++        let started = Instant::now();
+         let (warm, original_bodies) = {
+             let prepared = store.rooted_prepared_project(initial.root, "dev").await.unwrap().unwrap();
+             let declared = prepared.declarations();
+@@ -2712,6 +2871,7 @@ fn rooted_compiler_analysis_reuses_exact_dependency_closure_after_reopen() {
+                 .collect::<std::collections::BTreeMap<_, _>>();
+             (prepared.build_analysis().await.unwrap(), bodies)
+         };
++        let reopened_query_us = started.elapsed().as_micros();
+         assert_eq!(warm.origin, BuildAnalysisOrigin::Stored);
+         assert_eq!(warm.key, cold.key);
+         assert_eq!(warm.diagnostics, cold.diagnostics);
+@@ -2732,9 +2892,12 @@ fn rooted_compiler_analysis_reuses_exact_dependency_closure_after_reopen() {
+         }
+ 
+         fs::write(workspace.0.join("leaf.w"), "%%start\ni32 value = 91;\n%%end\n").unwrap();
++        let started = Instant::now();
+         select(&mut client, &store).await;
++        let edited_publication_us = started.elapsed().as_micros();
+         let changed = client.acknowledged_build_source("app").unwrap().unwrap();
+         assert_ne!(changed.root, initial.root);
++        let started = Instant::now();
+         let after_edit = {
+             let prepared = store.rooted_prepared_project(changed.root, "dev").await.unwrap().unwrap();
+             let declared = prepared.declarations();
+@@ -2746,10 +2909,24 @@ fn rooted_compiler_analysis_reuses_exact_dependency_closure_after_reopen() {
+             }
+             prepared.build_analysis().await.unwrap()
+         };
++        let edited_query_us = started.elapsed().as_micros();
+         assert_eq!(after_edit.origin, BuildAnalysisOrigin::Derived);
+         assert_ne!(after_edit.key, cold.key);
+         assert!(after_edit.receipt_written);
+         store.close().await.unwrap();
++        // Linux's process high-water RSS measures this fixture runner, not
++        // a production daemon or a particular individual request.
++        let runner_peak_rss_kib = fs::read_to_string("/proc/self/status").ok().and_then(|row|
++            row.lines().find_map(|line| line.strip_prefix("VmHWM:")
++                .and_then(|fields| fields.split_ascii_whitespace().next())
++                .and_then(|value| value.parse::<u64>().ok())));
++        eprintln!("canonical_wosy_fixture {}", serde_json::json!({
++            "fixture": "three_module_dependency_edit",
++            "query_body_derivations": {"cold": 3, "reopened": 0, "edited": 1},
++            "publication_wall_us": {"cold": cold_publication_us, "edited": edited_publication_us},
++            "query_wall_us": {"cold": cold_query_us, "reopened": reopened_query_us, "edited": edited_query_us},
++            "runner_peak_rss_kib": runner_peak_rss_kib,
++        }));
+     });
+     assert!(!workspace.0.join(".wosy/artifacts").exists());
+ }
+@@ -2867,3 +3044,167 @@ fn official_provider_child() {
          println!("{result:?}; output={}", String::from_utf8(out).unwrap());
      });
  }
@@ -23507,7 +23594,7 @@ index 4b59835..369ae84 100644
  fn declarations(source: &SourceIdentity, text: &str) -> ScalarSourceDeclarations {
      let parsed = parse_source(source.clone(), text.into(), &[]);
 diff --git a/crates/wosy-daemon/Cargo.toml b/crates/wosy-daemon/Cargo.toml
-index b91925e..5e95b30 100644
+index b91925e..4317d4c 100644
 --- a/crates/wosy-daemon/Cargo.toml
 +++ b/crates/wosy-daemon/Cargo.toml
 @@ -5,6 +5,7 @@ edition.workspace = true
@@ -23518,6 +23605,13 @@ index b91925e..5e95b30 100644
  native-diagnostics = ["wosy-protocol/native-diagnostics"]
  
  [[example]]
+@@ -25,3 +26,6 @@ wosy-project.workspace = true
+ wosy-compiler.workspace = true
+ serde.workspace = true
+ tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
++
++[target.'cfg(target_os = "linux")'.dev-dependencies]
++tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 diff --git b/crates/wosy-daemon/src/artifact_catalogue.rs b/crates/wosy-daemon/src/artifact_catalogue.rs
 new file mode 100644
 index 0000000..80f758b
@@ -26779,10 +26873,10 @@ index 0000000..c2a1f1b
 +    }
 +}
 diff --git a/crates/wosy-daemon/src/lib.rs b/crates/wosy-daemon/src/lib.rs
-index 3398902..cc02c91 100644
+index 3398902..05ee4b7 100644
 --- a/crates/wosy-daemon/src/lib.rs
 +++ b/crates/wosy-daemon/src/lib.rs
-@@ -14,6 +14,17 @@ use wosy_syntax::{
+@@ -14,6 +14,19 @@ use wosy_syntax::{
      TypedComment,
  };
  
@@ -26796,11 +26890,13 @@ index 3398902..cc02c91 100644
 +#[cfg(target_os = "linux")]
 +pub use llvm_capacity_trim::ExecutableCacheTrim;
 +
++#[cfg(all(test, target_os = "linux"))]
++mod storage_pressure_fixture;
 +mod artifact_catalogue;
  mod semantic_pins;
  pub use semantic_pins::{SemanticPinIntent, SemanticPinKey, SemanticPinReflection};
  mod semantic_snapshot;
-@@ -60,11 +71,23 @@ mod native_diagnostics;
+@@ -60,11 +73,23 @@ mod native_diagnostics;
  #[cfg(all(target_os = "linux", feature = "native-diagnostics"))]
  pub use native_diagnostics::{NativeKnownDiagnostics, NativeKnownExecutableInputs};
  mod grammar_receipts;
@@ -26824,7 +26920,7 @@ index 3398902..cc02c91 100644
  pub use derivation_image::current_compiler_runtime_fingerprint;
  mod pins;
  mod project_declarations;
-@@ -79,6 +102,7 @@ pub use main_flow_input::{MainFlowAuthoredEdge, MainFlowAuthoredModule, MainFlow
+@@ -79,6 +104,7 @@ pub use main_flow_input::{MainFlowAuthoredEdge, MainFlowAuthoredModule, MainFlow
  mod rooted_llvm;
  mod retention_plan;
  mod rooted_llvm_receipts;
@@ -26832,7 +26928,7 @@ index 3398902..cc02c91 100644
  mod saved_diagnostics;
  pub use saved_diagnostics::{SavedBuildDiagnostic, SavedBuildDiagnosticView, SavedBuildPhase};
  mod source_impact;
-@@ -94,7 +118,7 @@ pub use build_session::{SelectedComptimeContinuation, SelectedComptimePreparatio
+@@ -94,7 +120,7 @@ pub use build_session::{SelectedComptimeContinuation, SelectedComptimePreparatio
  #[cfg(target_os = "linux")]
  pub use rooted_comptime::{RootedExportedComptime, RootedOrderedComptime};
  pub use framed_session::BuildSessionEnd;
@@ -26841,7 +26937,7 @@ index 3398902..cc02c91 100644
  pub use wosy_protocol::{encode_session_frame, SessionFrameError, SessionFrameReader, MAX_SESSION_FRAME_BYTES};
  pub use pins::{SourcePin, SourcePinPage, SourcePinPageCursor};
  pub use project_declarations::{
-@@ -111,8 +135,10 @@ pub use rooted_comptime::{
+@@ -111,8 +137,10 @@ pub use rooted_comptime::{
      RootedForwardedPairStartupComptimePlan, RootedForwardedPairStartupComptimeProjection,
      RootedPairCallGraphComptimePlan, RootedPairCallGraphComptimeProjection, RootedStartupComptimeEvaluator,
  };
@@ -26853,7 +26949,7 @@ index 3398902..cc02c91 100644
  pub use source_impact::{SourceFileChange, SourceImpact, SourceImpactLimits};
  pub use source_proposal::{
      AuthoredComptimeCoverage, BaseCstAdmission, BaseCstAdmissionLimits, PendingEntryComptimeProjection,
-@@ -130,6 +156,12 @@ pub struct SourceStore {
+@@ -130,6 +158,12 @@ pub struct SourceStore {
      diagnostic_job_epoch: tokio::sync::OnceCell<u64>,
      tree: Tree,
      blobs: PathBuf,
@@ -26866,7 +26962,7 @@ index 3398902..cc02c91 100644
      base_flights: base_declarations::Flights,
      project_commit: tokio::sync::Mutex<()>,
      prepared_projects: prepared_project::PreparationCache,
-@@ -170,14 +202,33 @@ enum SourcePayload<'a> {
+@@ -170,14 +204,33 @@ enum SourcePayload<'a> {
  
  impl SourceStore {
      pub fn open(dir: &Path, block_cache_bytes: u64) -> Result<Self> {
@@ -26903,7 +26999,7 @@ index 3398902..cc02c91 100644
              diagnostic_job_epoch: Default::default(),
              project_commit: Default::default(),
              prepared_projects: Default::default(), source_reads: Default::default(),
-@@ -189,6 +240,15 @@ impl SourceStore {
+@@ -189,6 +242,15 @@ impl SourceStore {
          })
      }
  
@@ -26919,7 +27015,7 @@ index 3398902..cc02c91 100644
      pub async fn close(self) -> Result<()> {
          self.tree.close().await?;
          Ok(())
-@@ -235,7 +295,7 @@ impl SourceStore {
+@@ -235,7 +297,7 @@ impl SourceStore {
                      }
                  }
              };
@@ -26928,7 +27024,7 @@ index 3398902..cc02c91 100644
                  added.and_then(|delta| delta.nodes.get(&id))
                      .or_else(|| base.and_then(|delta| delta.nodes.get(&id))).map(Vec::as_slice)
              })?;
-@@ -256,13 +316,17 @@ impl SourceStore {
+@@ -256,13 +318,17 @@ impl SourceStore {
          if view.files.is_empty() { return Ok(false); }
          let config = view.source_config()?;
          for (key, file) in &view.files {
@@ -26949,7 +27045,7 @@ index 3398902..cc02c91 100644
              let authored = view.authored(key)?;
              let fresh = wosy_syntax::parse_with_snapshot(
                  file_source(file)?, authored.cst.root.text().to_string(), &config.parser.categories,
-@@ -319,9 +383,9 @@ fn source_top(tx: &Transaction, root: NodeId) -> Result<Option<Node>> {
+@@ -319,9 +385,9 @@ fn source_top(tx: &Transaction, root: NodeId) -> Result<Option<Node>> {
  }
  
  fn intern_closure<'a>(
@@ -26961,7 +27057,7 @@ index 3398902..cc02c91 100644
      let mut visited = HashMap::new();
      let mut inserted = 0;
      while let Some((id, expected)) = work.pop() {
-@@ -371,6 +435,7 @@ enum Expected {
+@@ -371,6 +437,7 @@ enum Expected {
      Cst,
      Exact(Kind),
      CheckInput,
@@ -26969,7 +27065,7 @@ index 3398902..cc02c91 100644
  }
  
  impl Expected {
-@@ -379,6 +444,7 @@ impl Expected {
+@@ -379,6 +446,7 @@ impl Expected {
              Self::Cst => matches!(actual, Kind::Syntax | Kind::Token),
              Self::Exact(kind) => kind == actual,
              Self::CheckInput => matches!(actual, Kind::SemanticCheckQuery | Kind::SemanticCheckQueryWithFact | Kind::SemanticCheckScalarFact),
@@ -26977,7 +27073,7 @@ index 3398902..cc02c91 100644
          };
          if good { Ok(()) } else { Err("incompatible source graph edge".into()) }
      }
-@@ -401,9 +467,23 @@ fn validate_shape(node: &Node) -> Result<()> {
+@@ -401,9 +469,23 @@ fn validate_shape(node: &Node) -> Result<()> {
          BuildDiagnosticReceipt => count == 4,
          SavedBuildDiagnostic => count == 1,
          SemanticSnapshot => wosy_protocol::SemanticSnapshotRoot::decode(node).is_some(),
@@ -27002,7 +27098,7 @@ index 3398902..cc02c91 100644
          SemanticCheckQuery => node.data.len() >= 65,
          SemanticCheckQueryWithFact => node.data.len() >= 65 && count != 0,
          SemanticCheckScalarFact => wosy_protocol::canonical_check_value::ScalarFact::decode(node).is_some(),
-@@ -442,6 +522,12 @@ enum Edge {
+@@ -442,6 +524,12 @@ enum Edge {
      SemanticSource,
      SemanticCheckDependency,
      SemanticCheckProducedValue,
@@ -27015,7 +27111,7 @@ index 3398902..cc02c91 100644
  }
  
  fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
-@@ -454,6 +540,14 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -454,6 +542,14 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
              1 => (Edge::Executable, Exact(Syntax)),
              _ => (Edge::Annotation, Exact(Annotations)),
          },
@@ -27030,7 +27126,7 @@ index 3398902..cc02c91 100644
          ExecutableFile => (Edge::Executable, Exact(Syntax)),
          AnnotationFile => (Edge::Annotation, Exact(Annotations)),
          Executables => (Edge::ProjectionEntry, Exact(ExecutableFile)),
-@@ -500,13 +594,26 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -500,13 +596,26 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
              1 => (Edge::Executable, Exact(Executables)),
              _ => (Edge::Dependencies, Exact(Dependencies)),
          },
@@ -27060,7 +27156,7 @@ index 3398902..cc02c91 100644
      }
  }
  
-@@ -766,7 +873,7 @@ fn finish_namespace_authority(
+@@ -766,7 +875,7 @@ fn finish_namespace_authority(
          report.namespace_derived += 1;
          (id, imports)
      };
@@ -27069,7 +27165,7 @@ index 3398902..cc02c91 100644
      if imports != file.metadata.imports {
          return Err("source namespace hints differ from canonical declarations".into());
      }
-@@ -775,11 +882,11 @@ fn finish_namespace_authority(
+@@ -775,11 +884,11 @@ fn finish_namespace_authority(
      Ok(())
  }
  
@@ -27083,7 +27179,7 @@ index 3398902..cc02c91 100644
      for import in imports {
          let span = authored.project(wosy_syntax::ByteSpan::new(import.span.start, import.span.end));
          import.span = wosy_project::ByteSpan::new(span.start, span.end);
-@@ -819,6 +926,15 @@ fn validate_file_using(
+@@ -819,6 +928,15 @@ fn validate_file_using(
          work.file(file.metadata.bytes as usize)?;
      }
      let comments: Vec<TypedComment> = serde_json::from_slice(&read(file.annotation, work.as_deref_mut())?.data)?;
@@ -27099,7 +27195,7 @@ index 3398902..cc02c91 100644
      let mut position = 0u32;
      let mut hasher = blake3::Hasher::new();
      let mut next_comment = comments.iter();
-@@ -850,7 +966,46 @@ fn validate_file_using(
+@@ -850,7 +968,46 @@ fn validate_file_using(
                  if !matches!(record.kind, Kind::Syntax | Kind::Token) { return Err("invalid authored CST child".into()); }
                  let kind = syntax_kind(&record)?;
                  if !encoding.allows(kind) { return Err("authored syntax kind is outside its parser epoch".into()); }
@@ -27147,7 +27243,7 @@ index 3398902..cc02c91 100644
                      None
                  } else {
                      Some(projected.next().ok_or("incomplete executable syntax projection")?)
-@@ -887,13 +1042,13 @@ fn validate_file_using(
+@@ -887,13 +1044,13 @@ fn validate_file_using(
                  if bounded && end > file.metadata.bytes {
                      return Err("CST exceeds its admitted authored byte range".into());
                  }
@@ -27163,7 +27259,7 @@ index 3398902..cc02c91 100644
                      return Err("executable token differs from authored source".into());
                  }
                  if authored_builder.is_some() || (projection.is_some() && executable_builder.is_some()) {
-@@ -910,7 +1065,7 @@ fn validate_file_using(
+@@ -910,7 +1067,7 @@ fn validate_file_using(
          }
      }
      if position != file.metadata.bytes || hasher.finalize().as_bytes() != &file.metadata.revision.0
@@ -27172,7 +27268,7 @@ index 3398902..cc02c91 100644
      {
          return Err("file observation does not match its authored CST".into());
      }
-@@ -939,6 +1094,7 @@ struct ConfiguredSourceView {
+@@ -939,6 +1096,7 @@ struct ConfiguredSourceView {
  }
  
  pub struct AuthoredFile {
@@ -27180,7 +27276,7 @@ index 3398902..cc02c91 100644
      pub cst: CanonicalCstRoot,
      pub comments: Vec<TypedComment>,
  }
-@@ -1070,6 +1226,7 @@ impl SourceView {
+@@ -1070,6 +1228,7 @@ impl SourceView {
      pub fn authored(&self, key: &FileKey) -> Result<AuthoredFile> {
          let file = self.files.get(key).ok_or("file outside selected source root")?;
          Ok(AuthoredFile {
@@ -27188,7 +27284,7 @@ index 3398902..cc02c91 100644
              cst: CanonicalCstRoot::new(file_source(file)?, read_cst(&self.tx, file.authored)?),
              comments: read_comments(&self.tx, file.annotation)?,
          })
-@@ -1080,5 +1237,9 @@ mod main_flow_check_wire;
+@@ -1080,5 +1239,9 @@ mod main_flow_check_wire;
  pub use main_flow_check_wire::ActivatedMainFlow;
  
  
@@ -30067,6 +30163,136 @@ index ee6b19f..7b71d9f 100644
  pub(super) async fn reconcile_on_worker(
      worker: &QueryWorker, selected: Arc<BuildSourceSelection>, replay: Option<Delta>,
      limits: BaseCstAdmissionLimits,
+diff --git b/crates/wosy-daemon/src/storage_pressure_fixture.rs b/crates/wosy-daemon/src/storage_pressure_fixture.rs
+new file mode 100644
+index 0000000..caf492a
+--- /dev/null
++++ b/crates/wosy-daemon/src/storage_pressure_fixture.rs
+@@ -0,0 +1,124 @@
++//! Opt-in physical metrics for the same SurrealKV node/retirement methods the
++//! retained compiler uses. Run individually; never a latency threshold.
++use super::{semantic_snapshot, Kind, NodeId, Result, SourceStore, NODES};
++use std::{collections::BTreeMap, fs, num::NonZeroUsize, path::{Path, PathBuf},
++    sync::{Arc, atomic::{AtomicU64, Ordering}}, time::Instant};
++use surrealkv::{CompactRangeOptions, Durability, Mode};
++use tracing::{span::{Attributes, Id, Record}, Event, Metadata, Subscriber};
++use wosy_protocol::Node;
++
++struct Stalls(Arc<AtomicU64>);
++impl Subscriber for Stalls {
++    fn enabled(&self, m: &Metadata<'_>) -> bool {
++        m.is_event() && m.target() == "surrealkv::stall" && *m.level() == tracing::Level::WARN
++    }
++    fn new_span(&self, _: &Attributes<'_>) -> Id { unreachable!("this subscriber admits events only") }
++    fn record(&self, _: &Id, _: &Record<'_>) {}
++    fn record_follows_from(&self, _: &Id, _: &Id) {}
++    fn enter(&self, _: &Id) {}
++    fn exit(&self, _: &Id) {}
++    fn event(&self, event: &Event<'_>) {
++        if self.enabled(event.metadata()) { self.0.fetch_add(1, Ordering::Relaxed); }
++    }
++}
++
++fn process_io() -> Option<BTreeMap<String, u64>> {
++    let input = fs::read_to_string("/proc/self/io").ok()?;
++    Some(input.lines().filter_map(|row| {
++        let (key, value) = row.split_once(':')?;
++        matches!(key, "rchar" | "wchar" | "read_bytes" | "write_bytes")
++            .then(|| Some((key.to_owned(), value.trim().parse().ok()?)))?
++    }).collect())
++}
++
++fn sst_bytes(path: &Path) -> std::io::Result<u64> {
++    let mut total = 0u64;
++    for entry in fs::read_dir(path)? {
++        let entry = entry?;
++        let kind = entry.file_type()?;
++        if kind.is_dir() { total += sst_bytes(&entry.path())?; }
++        else if kind.is_file() && entry.path().extension().is_some_and(|v| v == "sst") {
++            total += entry.metadata()?.len();
++        }
++    }
++    Ok(total)
++}
++
++#[tokio::test]
++#[ignore = "run alone: records actual engine write-stall events and isolated compaction I/O"]
++async fn compaction_reports_io_without_losing_the_retained_node() -> Result<()> {
++    const N: u8 = 48;
++    let path = std::env::temp_dir().join(format!("wosy-storage-pressure-{}", std::process::id()));
++    fs::create_dir(&path)?;
++    struct Scratch(PathBuf);
++    impl Drop for Scratch { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
++    let dir = Scratch(path);
++    let stalls = Arc::new(AtomicU64::new(0));
++    tracing::subscriber::set_global_default(Stalls(stalls.clone()))?;
++    let store = SourceStore::open_with_memtables(&dir.0, 1 << 20,
++        Some((NonZeroUsize::new(32 << 10).unwrap(), NonZeroUsize::new(2).unwrap())))?;
++    let mut graph = Vec::new();
++    let mut publication_ns = Vec::new();
++    for n in 0..N {
++        let data: Vec<u8> = (0u32..256).flat_map(|sequence| {
++            *blake3::hash(&[&[n], sequence.to_le_bytes().as_slice()].concat()).as_bytes()
++        }).collect();
++        let node = Node { kind: Kind::RetainedExecutableLlvmBody, children: vec![], data };
++        let id = Node::id(&node.encode());
++        let mut tx = store.tree.begin_with_mode(Mode::ReadWrite)?;
++        tx.set_durability(Durability::Immediate);
++        let clock = Instant::now();
++        semantic_snapshot::intern(&mut tx, id, &node)?;
++        tx.commit().await?;
++        publication_ns.push(clock.elapsed().as_nanos());
++        graph.push((id, node));
++    }
++    let retained = graph.pop().unwrap();
++    // On this native engine, dropping any Tree clone initiates close.
++    // Transfer the single store itself to the blocking worker and back.
++    let store = tokio::task::spawn_blocking(move || {
++        store.tree.compact_range(None, None, &CompactRangeOptions {
++            target_level: Some(0), ..Default::default()
++        })?;
++        Ok::<_, surrealkv::Error>(store)
++    }).await??;
++
++    let mut tx = store.tree.begin_with_mode(Mode::ReadWrite)?;
++    tx.set_durability(Durability::Immediate);
++    for (id, node) in &graph { semantic_snapshot::delete_semantic_node(&mut tx, *id, node)?; }
++    tx.commit().await?;
++    let before_bytes = sst_bytes(&dir.0)?;
++    let before = process_io();
++    let started = Instant::now();
++    let store = tokio::task::spawn_blocking(move || {
++        store.tree.compact_range(None, None, &CompactRangeOptions::default())?;
++        Ok::<_, surrealkv::Error>(store)
++    }).await??;
++    let compaction_ns = started.elapsed().as_nanos();
++    let io = before.zip(process_io()).map(|(before, after)| after.into_iter().filter_map(|(k, n)|
++        before.get(&k).and_then(|old| n.checked_sub(*old)).map(|n| (k, n))).collect::<BTreeMap<_,_>>());
++    let after_bytes = sst_bytes(&dir.0)?;
++
++    store.close().await?;
++    let store = SourceStore::open(&dir.0, 1 << 20)?;
++    let tx = store.tree.begin_with_mode(Mode::ReadOnly)?;
++    let survivor: NodeId = retained.0;
++    assert_eq!(super::read_verified_node_with(&tx, survivor, |_| Ok(()))?.encode(), retained.1.encode());
++    for (id, _) in &graph { assert!(tx.get(&super::key(NODES, *id))?.is_none()); }
++    drop(tx);
++    store.close().await?;
++    publication_ns.sort_unstable();
++    eprintln!("canonical_storage_fixture {}", serde_json::json!({
++        "fixture": "durable_compiler_nodes_and_tombstones",
++        "records_published": N,
++        "records_removed_and_verified_after_reopen": graph.len(),
++        "publication_ns_median": publication_ns[publication_ns.len() / 2],
++        "publication_ns_max": publication_ns.last(),
++        "compaction_wall_ns_including_flush": compaction_ns,
++        "sst_file_bytes_before_compaction": before_bytes,
++        "sst_file_bytes_after_compaction": after_bytes,
++        "process_io_delta_including_compaction": io,
++        "engine_write_stall_events_observed": stalls.load(Ordering::Relaxed),
++    }));
++    Ok(())
++}
 diff --git a/crates/wosy-daemon/src/storage_worker.rs b/crates/wosy-daemon/src/storage_worker.rs
 index ca07e31..f0073db 100644
 --- a/crates/wosy-daemon/src/storage_worker.rs
