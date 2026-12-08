@@ -83,7 +83,7 @@ impl Overlap {
         }
     }
 
-    pub(super) fn project(&self,row:&mut IntegerRow,facts:&[&Fact],work:&mut usize)->Option<bool> {
+    fn projected_domains(&self,row:&IntegerRow,facts:&[&Fact],work:&mut usize)->Option<Option<Vec<IntegerSet>>> {
         let mut projected=vec![Vec::<IntegerSet>::new();self.groups.len()];
         let mut found=false;
         self.visit(row,facts,work,|proof,work| {
@@ -96,12 +96,28 @@ impl Overlap {
             found=true;
             Some(false)
         })?;
-        if !found {return Some(false);}
-        for (basis,ranges) in self.groups.iter().zip(projected) {
-            charge_call_work(work,ranges.len())?;
-            project_group(row,basis,&IntegerSet::union(ranges.iter()),work)?;
+        if !found {return Some(None);}
+        Some(Some(projected.iter().map(|ranges|IntegerSet::union(ranges.iter())).collect()))
+    }
+
+    pub(super) fn project(&self,row:&mut IntegerRow,facts:&[&Fact],work:&mut usize)->Option<bool> {
+        let Some(projected)=self.projected_domains(row,facts,work)? else {return Some(false);};
+        for (basis,range) in self.groups.iter().zip(projected) {
+            charge_call_work(work,range.interval_count())?;
+            project_group(row,basis,&range,work)?;
         }
         Some(true)
+    }
+
+    pub(super) fn partial_group(
+        &self,row:&IntegerRow,facts:&[&Fact],aliases:&HashMap<usize,usize>,work:&mut usize,
+    )->Option<(Vec<(usize,bool)>,IntegerSet)> {
+        let mut selected=self.groups.iter().enumerate().filter(|(_,basis)|
+            basis.iter().any(|(axis,_)|aliases.contains_key(axis)));
+        let (group,basis)=selected.next()?;
+        if selected.next().is_some() {return None;}
+        let domains=self.projected_domains(row,facts,work)??;
+        Some((basis.clone(),domains.into_iter().nth(group)?))
     }
 
     pub(super) fn witness(&self,row:&mut IntegerRow,facts:&[&Fact],work:&mut usize)->Option<()> {

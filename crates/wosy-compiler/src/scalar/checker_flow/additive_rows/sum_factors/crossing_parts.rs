@@ -186,6 +186,38 @@ pub(super) fn separate(facts:&[Fact],work:&mut usize)->Option<(Vec<usize>,Vec<Cr
 }
 
 impl CrossingRegion {
+    pub(super) fn indices(&self)->Vec<usize> {
+        match self {
+            Self::Pair(pair)=>vec![pair.left,pair.right],
+            Self::Group{indices,..}=>indices.clone(),
+        }
+    }
+
+    pub(super) fn partial_group(
+        &self,row:&IntegerRow,facts:&[Fact],aliases:&HashMap<usize,usize>,work:&mut usize,
+    )->Option<(Vec<(usize,bool)>,IntegerSet)> {
+        match self {
+            Self::Pair(pair)=>{
+                let left=&facts.get(pair.left)?.domain;
+                let right=&facts.get(pair.right)?.domain;
+                let solution=pair.cut.solve(row,left,right,work)??;
+                let mut found=None;
+                let groups=[(&pair.cut.left,solution.a),(&pair.cut.shared,solution.shared),(&pair.cut.right,solution.b)];
+                for (basis,values) in groups {
+                    if basis.iter().any(|(axis,_)|aliases.contains_key(axis)) {
+                        if found.is_some() {return None;}
+                        found=Some((basis.clone(),values));
+                    }
+                }
+                found
+            },
+            Self::Group{indices,order}=>{
+                let selected=indices.iter().map(|&index|facts.get(index)).collect::<Option<Vec<_>>>()?;
+                order.partial_group(row,&selected,aliases,work)
+            },
+        }
+    }
+
     pub(super) fn project(&self,row:&mut IntegerRow,facts:&mut [Fact],work:&mut usize)->Option<bool> {
         match self {
             Self::Pair(pair)=>pair.project(row,facts,work),

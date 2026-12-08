@@ -395,7 +395,32 @@ pub(in super::super) fn project_to_formals(
 ) -> Option<()> {
     let Some(facts) = &source.additive_sum_facts else { return Some(()); };
     child.additive_parameter_count = child.len();
-    for fact in facts.iter() {
+    let (_,regions)=crossing_parts::separate(facts,work)?;
+    let mut transferred=HashSet::new();
+    for region in regions {
+        let indices=region.indices();
+        let any=indices.iter().any(|&index|facts[index].basis.iter().any(|(axis,_)|aliases.contains_key(axis)));
+        let all=indices.iter().all(|&index|facts[index].basis.iter().all(|(axis,_)|aliases.contains_key(axis)));
+        if !any || all {continue;}
+        let (selected,domain)=region.partial_group(source,facts,aliases,work)?;
+        let mut retained=Vec::new();
+        let mut omitted=Vec::new();
+        for (axis,sign) in selected {
+            if let Some(&formal)=aliases.get(&axis) {
+                retained.push((child.canonical_axis(formal),sign));
+            } else {omitted.push((axis,sign));}
+        }
+        // A single complete aggregate group is projected exactly from
+        // the joint region. If the call drops part of that group, subtract
+        // the exact possible totals of those independent originals.
+        let outside=components(source,&omitted,work)?;
+        let permitted=suffix(&outside,work)?.into_iter().next()?;
+        let allowed=add_domains(&domain,&permitted.affine_unit(true,&BigInt::default(),false),work)?;
+        if !attach(child,canonical_fact(retained,allowed)?,work)? {return None;}
+        transferred.extend(indices);
+    }
+    for (index,fact) in facts.iter().enumerate() {
+        if transferred.contains(&index) {continue;}
         let mut basis=Vec::new();
         for &(axis, sign) in fact.basis.iter() {
             if let Some(&formal) = aliases.get(&axis) {
