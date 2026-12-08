@@ -568,3 +568,43 @@ with tempfile.TemporaryDirectory(prefix="dev3-wide-group-obligations-") as direc
             for p in out.glob("*.json"): p.unlink()
             count+=1
 print(f"{count} exact module-scope wide group obligations preserve typed coordinates")
+# Mixed typed outputs stay jointly selected when a provider prunes a branch.
+with tempfile.TemporaryDirectory(prefix="dev3-mixed-return-receipt-") as directory:
+    root=Path(directory); (root/"src").mkdir()
+    count=0
+    for target,reached in product(("native","wasm-wasip1"), (None,-2,0,2)):
+        (root/"wosy.toml").write_text(manifest.format(output=target),encoding="utf-8")
+        launcher="" if reached is None else f"audit({reached});"
+        (root/"src/main.w").write_text(f"""%%start
+(i8,bool,i8,bool)(i8) pack=fn(a) {{
+    core.narrow(a >= 0, {report(190,"PRUNED")});
+    if (a > 0) {{
+        a,true,a,false
+    }} else {{
+        0,false,0,true
+    }}
+}};
+unit(i8) audit=fn(input) {{
+    i8 first,bool yes,i8 third=pack(input);
+    if (yes) {{
+        core.require(first > 0, {report(194,"MIXED")});
+    }} else {{
+        core.require(first == 0, {report(196,"MIXED")});
+    }};
+    core.require(first == third, {report(197,"DETACHED")});
+    core.require(first <= 0, {report(195,"POSITIVE")});
+}};
+{launcher}
+%%end""",encoding="utf-8")
+        for scope,quota in product(((),("--main-flow-only",),("--declared-package",)),
+                                   ((),("--max-errors","2"),("--all-errors",))):
+            proc=subprocess.run([cli,"check",*scope,*quota],cwd=root,capture_output=True,timeout=20)
+            if reached == 0 or (reached is None and scope==("--main-flow-only",)):
+                expected=(0,b"",b"")
+            elif reached == -2:
+                expected=(190,b"",b"PRUNED")
+            else:
+                expected=(195,b"",b"POSITIVE")
+            assert (proc.returncode,proc.stdout,proc.stderr)==expected, (target,reached,scope,quota,proc)
+            count+=1
+print(f"{count} mixed typed group checks retained all declared output slots")

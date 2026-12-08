@@ -18354,7 +18354,7 @@ pub(super) fn closed_direct_grouped_requirements(body: &FunctionCallSites) -> bo
         // multiple inputs may refine their original unary coordinates only.
         && (body.boundary.parameters.len()==1 || body.structure.checker_directives.values().all(|directive|
             matches!(directive.predicate, Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))))
-        && body.boundary.results.iter().all(|slot| is_integer_type(&slot.ty))
+        && body.boundary.results.iter().all(|slot| is_integer_type(&slot.ty) || slot.ty == ScalarType::Bool)
         && witness_history_directives(body, true)
 }
 
