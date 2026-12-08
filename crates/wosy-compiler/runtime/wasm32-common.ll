@@ -307,7 +307,7 @@ complete:
 
 ; Compiler-generated ownership cleanup only, after a proof of presence.
 define void @__wosy_release_proven_owner(ptr nonnull %pointer) alwaysinline {
-entry:
+release:
   %back = getelementptr i8, ptr %pointer, i32 -4
   %h = load i32, ptr %back, align 1
   %p = inttoptr i32 %h to ptr
