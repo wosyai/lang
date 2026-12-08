@@ -7786,7 +7786,7 @@ index 0000000..fda738d
 +    }
 +}
 diff --git a/crates/wosy-cli/src/lib.rs b/crates/wosy-cli/src/lib.rs
-index d9d73f3..fa8e16c 100644
+index d9d73f3..1a835cb 100644
 --- a/crates/wosy-cli/src/lib.rs
 +++ b/crates/wosy-cli/src/lib.rs
 @@ -1,3 +1,5 @@
@@ -7795,7 +7795,7 @@ index d9d73f3..fa8e16c 100644
  pub mod artifact_inputs;
  pub mod comptime_fragment;
  pub mod diagnostic_output;
-@@ -10,3 +12,19 @@ pub mod source_state;
+@@ -10,3 +12,25 @@ pub mod source_state;
  pub mod artifact_reuse;
  
  pub mod local_build_daemon;
@@ -7815,6 +7815,12 @@ index d9d73f3..fa8e16c 100644
 +#[cfg(target_os = "linux")]
 +#[doc(hidden)]
 +pub mod semantic_pin_delivery;
++
++#[cfg(target_os = "linux")]
++mod semantic_worktree;
++
++#[cfg(target_os = "linux")]
++mod published_build_semantics;
 diff --git a/crates/wosy-cli/src/local_build_daemon/owned_child.rs b/crates/wosy-cli/src/local_build_daemon/owned_child.rs
 index 9983f23..aa4d3bc 100644
 --- a/crates/wosy-cli/src/local_build_daemon/owned_child.rs
@@ -10193,6 +10199,95 @@ index df9c9fd..724ffd7 100644
          Ok(Some(SelectedOrdinarySource { state, acknowledged: source, cut: None,
              verified: Some(VerifiedCompilerPartition::from_comparison(compared, cut.as_ref())) }))
      })
+diff --git b/crates/wosy-cli/src/published_build_semantics.rs b/crates/wosy-cli/src/published_build_semantics.rs
+new file mode 100644
+index 0000000..475061f
+--- /dev/null
++++ b/crates/wosy-cli/src/published_build_semantics.rs
+@@ -0,0 +1,83 @@
++//! A local Build publication witness over actual selected artifacts.
++//! This records what was successfully published; it does not select a
++//! builder, regenerate a binary, authorize Run or claim a Check proof.
++use crate::source_state::AcknowledgedSourceGeneration;
++use std::{collections::{BTreeMap, BTreeSet}, ffi::OsString, io, path::Path};
++use wosy_project::{ArtifactIdentity, CommittedBuilderOutput, ProjectConfiguration,
++    SelectedArtifactGeneration, StagedArtifactRoster};
++use wosy_protocol::NodeId;
++
++pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
++
++#[derive(serde::Serialize)]
++struct Member {
++    name: String,
++    codegen: ArtifactIdentity,
++    output: CommittedBuilderOutput,
++    comptime: Option<[u8; 32]>,
++}
++
++pub(crate) struct HeldBuildReceipt {
++    id: NodeId,
++    _held: Vec<SelectedArtifactGeneration>,
++    pub(crate) artifact_partitions: BTreeMap<String, (String, String, String)>,
++}
++
++impl HeldBuildReceipt {
++    pub(crate) fn identity(&self) -> NodeId { self.id }
++}
++
++pub(crate) fn observe(
++    root: &Path, source: &AcknowledgedSourceGeneration, profile: &str,
++) -> Result<Option<HeldBuildReceipt>> {
++    let selected = source.selection();
++    if root.to_str() != Some(selected.project.as_str()) { return Ok(None); }
++    for name in [&selected.target, &profile.to_owned()] {
++        use std::path::Component::Normal;
++        let mut parts = Path::new(name).components();
++        if !matches!(parts.next(),Some(Normal(value)) if value == std::ffi::OsStr::new(name))
++            || parts.next().is_some()
++        { return Err("compile receipt crosses an artifact namespace".into()); }
++    }
++    let configuration = ProjectConfiguration::load(root)?;
++    let (target, _, _, _) = configuration.artifact_profile(&selected.target, profile)?;
++    let names: BTreeSet<_> = target.artifacts.iter().filter(|(_, a)| a.profiles.contains_key(profile))
++        .map(|(key, _)| key.to_owned()).collect();
++    if names.is_empty() { return Ok(None); }
++    let roster = root.join(".wosy/artifacts").join(&selected.target).join(profile).join("named-rosters");
++    match std::fs::symlink_metadata(&roster) {
++        Ok(metadata) if metadata.is_dir() && roster.canonicalize()? == roster => (),
++        Ok(_) => return Err("noncanonical compiled artifact roster path".into()),
++        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
++        Err(error) => return Err(error.into()),
++    }
++
++    let mut generation: Option<OsString> = None;
++    let mut held = Vec::with_capacity(names.len());
++    let mut members = Vec::with_capacity(names.len());
++    let mut artifact_partitions = BTreeMap::new();
++    for name in &names {
++        let Some((owner, artifact)) = StagedArtifactRoster::open_variant(
++            &roster, &selected.target, profile, name, &names,
++        )? else { return Ok(None); };
++        if owner != selected.root.0 { return Ok(None); }
++        let observed_generation = artifact.manifest_path().strip_prefix(&roster)?.components().next()
++            .ok_or("compiled artifact has no roster generation")?.as_os_str();
++        if generation.as_ref().is_some_and(|old| old != observed_generation) {
++            return Ok(None);
++        }
++        generation = Some(observed_generation.to_owned());
++        artifact.verify_committed_builder_output()?;
++        let manifest = artifact.manifest();
++        let output = manifest.committed_builder_output.clone().ok_or("artifact did not publish a successful builder output")?;
++        let identity = manifest.identity.clone();
++        artifact_partitions.insert(name.clone(), (identity.artifact_identity.clone(),
++            identity.llvm_input_identity.clone(), identity.compiler_identity.clone()));
++        members.push(Member { name: name.clone(), codegen: identity, output,
++            comptime: manifest.comptime.as_ref().map(|terminal| terminal.result_root) });
++        held.push(artifact);
++    }
++    let mut hash = blake3::Hasher::new_derive_key("WOSY published complete named Build receipt v1");
++    serde_json::to_writer(&mut hash, &(selected.root, &selected.target, profile, members))?;
++    Ok(Some(HeldBuildReceipt { id: NodeId(*hash.finalize().as_bytes()), _held: held, artifact_partitions }))
++}
 diff --git b/crates/wosy-cli/src/retained_authored_client.rs b/crates/wosy-cli/src/retained_authored_client.rs
 new file mode 100644
 index 0000000..0c55802
@@ -11548,6 +11643,157 @@ index 0000000..5eaf6a4
 +        SemanticPinReflection::RetryAfterConflict => Err("semantic pin needs reflection after a storage conflict".into()),
 +    }
 +}
+diff --git b/crates/wosy-cli/src/semantic_worktree.rs b/crates/wosy-cli/src/semantic_worktree.rs
+new file mode 100644
+index 0000000..8a2b571
+--- /dev/null
++++ b/crates/wosy-cli/src/semantic_worktree.rs
+@@ -0,0 +1,145 @@
++//! Read-only version-control observations for canonical semantic retention.
++//! Keep the witness separately from the compiled graph and SQLite generations.
++//! A Git process never evaluates source or produces an IR or proof.
++use crate::source_state::semantic_pins::CompiledWorktree;
++use std::{io, path::{Path, PathBuf}, process::{Command, Output, Stdio}};
++
++#[derive(Debug, Eq, PartialEq)]
++pub(crate) struct WorktreeWitness {
++    repository: PathBuf,
++    head: Option<String>,
++    branch: Option<String>,
++    changes: blake3::Hash,
++    dirty: bool,
++}
++
++impl WorktreeWitness {
++    pub(crate) fn retention(&self) -> CompiledWorktree<'_> {
++        if self.dirty {
++            CompiledWorktree::Dirty
++        } else if let Some(branch) = &self.branch {
++            CompiledWorktree::CleanBranch(branch)
++        } else {
++            CompiledWorktree::CleanDetached
++        }
++    }
++}
++
++fn command(root: &Path, args: &[&str]) -> io::Result<Output> {
++    let mut git = Command::new("git");
++    git.current_dir(root).env("GIT_TERMINAL_PROMPT", "0")
++        .env("GIT_NO_REPLACE_OBJECTS", "1").stdin(Stdio::null())
++        .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
++            "-c", "status.submoduleSummary=false"]).args(args);
++    for variable in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
++        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_QUARANTINE_PATH", "GIT_CONFIG_PARAMETERS",
++        "GIT_CONFIG_COUNT", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM"]
++    {
++        git.env_remove(variable);
++    }
++    git.output()
++}
++
++fn response(out: Output, allowed_missing: Option<i32>) -> io::Result<Option<String>> {
++    if !out.status.success() {
++        if allowed_missing.is_some() && out.status.code() == allowed_missing {
++            return Ok(None);
++        }
++        return Err(io::Error::other(format!("cannot observe compiled git worktree: {}",
++            String::from_utf8_lossy(&out.stderr).trim())));
++    }
++    let complete = String::from_utf8(out.stdout).map_err(io::Error::other)?;
++    let exact = complete.strip_suffix('\n').ok_or_else(|| io::Error::other("missing git status terminator"))?;
++    if exact.is_empty() || exact.chars().any(char::is_control) {
++        return Err(io::Error::other("invalid Git worktree reference"));
++    }
++    Ok(Some(exact.to_owned()))
++}
++
++pub(crate) fn observe(root: &Path) -> io::Result<Option<WorktreeWitness>> {
++    // No repo is normal for a standalone Wosy project. A Git repository
++    // whose ownership/status could not be inspected is a different outcome.
++    if !root.ancestors().any(|directory| directory.join(".git").symlink_metadata().is_ok()) {
++        return Ok(None);
++    }
++    let selected = PathBuf::from(response(command(root, &["rev-parse", "--show-toplevel"])?, None)?
++        .expect("nonoptional observation")).canonicalize()?;
++    let root = root.canonicalize()?;
++    let relative = root.strip_prefix(&selected).map_err(io::Error::other)?;
++    let internal = relative.join(".wosy");
++    let internal = internal.to_str().ok_or_else(|| io::Error::other("compiled workspace path is not UTF-8"))?;
++    let exclude = format!(":(exclude,top,literal){internal}");
++    let branch = response(command(&root, &["symbolic-ref", "--quiet", "HEAD"])?, Some(1))?;
++    if branch.as_ref().is_some_and(|name| !name.starts_with("refs/heads/") || name.len() <= 11) {
++        return Err(io::Error::other("compiled Git branch is not an exact heads reference"));
++    }
++    let head = response(command(&root, &["rev-parse", "--verify", "--quiet", "HEAD"])?, Some(1))?;
++    if head.as_ref().is_some_and(|hash| !matches!(hash.len(), 40 | 64)
++        || !hash.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()))
++    {
++        return Err(io::Error::other("invalid compiled Git revision"));
++    }
++    let status = command(&root, &["status", "--porcelain=v1", "-z", "--untracked-files=all",
++        "--ignore-submodules=none", "--", ".", &exclude])?;
++    if !status.status.success() {
++        return Err(io::Error::other(format!("cannot inspect Git worktree changes: {}",
++            String::from_utf8_lossy(&status.stderr).trim())));
++    }
++    let dirty = !status.stdout.is_empty() || head.is_none();
++    let changes = blake3::hash(&status.stdout);
++    // A checkout/commit between the commands must not let one branch
++    // borrow the status of another. Source bytes are separately verified
++    // from the durable acknowledged compiler selection.
++    if response(command(&root, &["symbolic-ref", "--quiet", "HEAD"])?, Some(1))? != branch
++        || response(command(&root, &["rev-parse", "--verify", "--quiet", "HEAD"])?, Some(1))? != head
++    {
++        return Err(io::Error::other("Git selection changed during compiled worktree observation"));
++    }
++    Ok(Some(WorktreeWitness { repository: selected, head, branch, changes, dirty }))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::fs;
++
++    struct Scratch(PathBuf);
++    impl Drop for Scratch {
++        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
++    }
++
++    #[test]
++    fn exact_clean_dirty_detached_selection_does_not_pin_compiler_state_as_authored() {
++        let seed = SystemTimeNonce::create();
++        let scratch = Scratch(std::env::temp_dir().join(format!("wosy-semantic-worktree-{}-{seed}", std::process::id())));
++        fs::create_dir(&scratch.0).unwrap();
++        let root = &scratch.0;
++        assert!(observe(root).unwrap().is_none());
++        let run = |arguments: &[&str]| {
++            let outcome = command(root, arguments).unwrap();
++            assert!(outcome.status.success(), "{}", String::from_utf8_lossy(&outcome.stderr));
++        };
++        run(&["init", "-q", "-b", "pinned"]);
++        let workspace = root.join("work");
++        fs::create_dir(&workspace).unwrap();
++        fs::write(workspace.join("main.w"), "test source").unwrap();
++        run(&["add", "work/main.w"]);
++        run(&["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
++            "-c", "core.hooksPath=/dev/null", "commit", "-qm", "authored cut"]);
++        let before = observe(&workspace).unwrap().unwrap();
++        assert_eq!(before.retention(), CompiledWorktree::CleanBranch("refs/heads/pinned"));
++        fs::create_dir(workspace.join(".wosy")).unwrap();
++        fs::write(workspace.join(".wosy/client.sqlite"), "local compiler output").unwrap();
++        assert_eq!(before, observe(&workspace).unwrap().unwrap());
++        fs::write(workspace.join("main.w"), "edited source").unwrap();
++        assert_eq!(observe(&workspace).unwrap().unwrap().retention(), CompiledWorktree::Dirty);
++        fs::write(workspace.join("main.w"), "test source").unwrap();
++        run(&["-c", "core.hooksPath=/dev/null", "checkout", "-q", "--detach"]);
++        assert_eq!(observe(&workspace).unwrap().unwrap().retention(), CompiledWorktree::CleanDetached);
++    }
++
++    struct SystemTimeNonce;
++    impl SystemTimeNonce {
++        fn create() -> u128 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() }
++    }
++}
 diff --git a/crates/wosy-cli/src/source_preparation/wasip1_inputs.rs b/crates/wosy-cli/src/source_preparation/wasip1_inputs.rs
 index 6f302a6..715cabf 100644
 --- a/crates/wosy-cli/src/source_preparation/wasip1_inputs.rs
@@ -12661,8 +12907,114 @@ index dad7bbd..43656c2 100644
          if projection.partition.len() > max_bytes {
              return Err("ordinary LLVM partition exceeds the client byte budget".into());
          }
+diff --git a/crates/wosy-cli/src/source_state/semantic_pins.rs b/crates/wosy-cli/src/source_state/semantic_pins.rs
+index a5174dc..c6c714c 100644
+--- a/crates/wosy-cli/src/source_state/semantic_pins.rs
++++ b/crates/wosy-cli/src/source_state/semantic_pins.rs
+@@ -300,6 +300,70 @@ fn named_reflection(project: String, name: &str, pin: Intent) -> wosy_daemon::Se
+     }
+ }
+ 
++/// Exact version-control state witnessed for the selected Build, never a
++/// user-supplied instruction or a selector by the order of historical rows.
++#[cfg(target_os = "linux")]
++#[derive(Clone, Debug, Eq, PartialEq)]
++pub(crate) enum CompiledWorktree<'a> {
++    CleanBranch(&'a str),
++    CleanDetached,
++    Dirty,
++}
++
++#[cfg(target_os = "linux")]
++fn automatic_updates(
++    tx: &Transaction<'_>, project: &str, exact: &Exact, worktree: CompiledWorktree<'_>,
++) -> Result<Vec<wosy_daemon::SemanticPinIntent>> {
++    use wosy_daemon::SemanticPinKey::{DirtyWorktree, LatestCompiledBranch};
++    let remote = |key, i: Intent| wosy_daemon::SemanticPinIntent {
++        key, project: project.to_owned(), target: i.exact.target, profile: i.exact.profile,
++        source: i.exact.source, source_generation: i.exact.source_generation,
++        snapshot: i.exact.snapshot.identity(), generation: i.generation, retained: i.retained,
++    };
++    let mut reflected = Vec::with_capacity(2);
++    if let CompiledWorktree::CleanBranch(branch) = worktree {
++        let pin = retain(tx, Key::LatestCompiledBranch(branch), exact.clone())?;
++        reflected.push(remote(LatestCompiledBranch(branch.to_owned()), pin));
++    }
++    if worktree == CompiledWorktree::Dirty {
++        reflected.push(remote(DirtyWorktree, retain(tx, Key::DirtyWorktree, exact.clone())?));
++    } else if let Some(mut dirty) = read(tx, Key::DirtyWorktree)? {
++        // A durable tombstone may need reflection again after an interrupted
++        // compiler session. Clearing a dirty pin never touches branch pins.
++        if dirty.retained && !release(tx, Key::DirtyWorktree, &dirty)? {
++            return Err("dirty-worktree pin changed during compiled activation".into());
++        }
++        dirty.retained = false;
++        reflected.push(remote(DirtyWorktree, dirty));
++    }
++    Ok(reflected)
++}
++
++#[cfg(target_os = "linux")]
++impl super::SqliteSourceState {
++    /// Land a recently verified successful Build against its exact authored
++    /// selection. The caller must possess the actual graph-owned compiler
++    /// receipt and witness the same worktree identity at its publication cut.
++    /// This SQLite transaction installs selectors and retention intent, not
++    /// an assertion that the external daemon has acknowledged their durability.
++    pub(crate) fn activate_semantic_build(
++        &mut self, source: &super::AcknowledgedSourceGeneration, profile: &str,
++        snapshot: SemanticSnapshotRoot, worktree: CompiledWorktree<'_>,
++    ) -> Result<Option<Vec<wosy_daemon::SemanticPinIntent>>> {
++        let project = source.selection().project.clone();
++        let exact = Exact { target: source.selection().target.clone(), profile: profile.to_owned(),
++            source: source.selection().root, source_generation: source.generation(), snapshot };
++        let mut reflect = None;
++        let activated = self.select_durable_semantic(source, profile, snapshot, |tx| {
++            let intents = automatic_updates(&tx, &project, &exact, worktree)?;
++            tx.commit()?;
++            reflect = Some(intents);
++            Ok(true)
++        })?;
++        Ok(if activated { reflect } else { None })
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -314,6 +378,30 @@ mod tests {
+         }
+     }
+ 
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn dispatching_a_dirty_build_does_not_move_the_clean_branch_cut() {
++        let mut db = Connection::open_in_memory().unwrap();
++        initialize(&db).unwrap();
++        let tx = db.transaction().unwrap();
++        let branch = "refs/heads/feature";
++        let recorded = automatic_updates(&tx, "/owned", &exact(1), CompiledWorktree::CleanBranch(branch)).unwrap();
++        assert_eq!(recorded.len(), 1);
++        let dirty = automatic_updates(&tx, "/owned", &exact(2), CompiledWorktree::Dirty).unwrap();
++        assert_eq!(dirty.len(), 1);
++        assert_eq!(read(&tx, Key::LatestCompiledBranch(branch)).unwrap().unwrap().exact, exact(1));
++        assert_eq!(read(&tx, Key::DirtyWorktree).unwrap().unwrap().exact, exact(2));
++        let detached = automatic_updates(&tx, "/owned", &exact(3), CompiledWorktree::CleanDetached).unwrap();
++        assert_eq!(detached.len(), 1);
++        assert!(!detached[0].retained);
++        assert_eq!(detached[0].snapshot, exact(2).snapshot.identity());
++        assert_eq!(read(&tx, Key::LatestCompiledBranch(branch)).unwrap().unwrap().exact, exact(1));
++        let replaced = automatic_updates(&tx, "/owned", &exact(4), CompiledWorktree::CleanBranch(branch)).unwrap();
++        assert_eq!(replaced.len(), 2);
++        assert_eq!(replaced[0].generation, recorded[0].generation + 1);
++        tx.commit().unwrap();
++    }
++
+     #[test]
+     fn identities_and_tombstones_remain_separate_under_aba_and_failed_selection() {
+         let mut db = Connection::open_in_memory().unwrap();
 diff --git a/crates/wosy-cli/src/source_state.rs b/crates/wosy-cli/src/source_state.rs
-index fff169d..e445e45 100644
+index fff169d..94e1ebb 100644
 --- a/crates/wosy-cli/src/source_state.rs
 +++ b/crates/wosy-cli/src/source_state.rs
 @@ -1,6 +1,6 @@
@@ -12673,6 +13025,15 @@ index fff169d..e445e45 100644
  use crate::source_recovery::{
      sparse_delta, trace_reachable, ClientSourceLimits, ClientSourceUsage, Closure, RetainedSources,
  };
+@@ -16,7 +16,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
+ mod diagnostics;
+ mod diagnostic_report;
+ mod publication_selection;
+-mod semantic_pins;
++pub(crate) mod semantic_pins;
+ #[cfg(target_os = "linux")]
+ mod git_pin_observation;
+ #[cfg(target_os = "linux")]
 @@ -79,6 +79,25 @@ impl AcknowledgedSourceGeneration {
  
      pub fn generation(&self) -> i64 { self.generation }
