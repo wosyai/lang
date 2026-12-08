@@ -9063,8 +9063,15 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && (closed_scoped_contextual_boolean_frame(body) || closed_scoped_contextual_integer_counter(body));
             let conditional_scalar_tree = caller == &owner.source && Observer::REAL_EXTENDED_SCALAR_LOCALS
                 && closed_conditional_scalar_unit(body);
+            // A qualified Unit leaf still receives the actual typed tuple.
+            // Its arithmetic body has no module storage, borrowed state, or
+            // inner calls; its proof is identical to an in-module activation
+            // once the already initialized source and exact site are checked.
+            let qualified_additive = caller != &owner.source && Observer::REAL_EXTENDED_SCALAR_LOCALS
+                && body.call_occurrences.is_empty() && closed_additive_history_unit(body)
+                && completed_namespace_owner(caller, &owner.source, target.0, ordered.visits);
             let plain_unit_tree = search.proof_free_scalar_initializers && *expected == ScalarType::Unit
-                && (conditional_scalar_tree || ((!body.call_occurrences.is_empty() || !body.structure.checker_ordinary_directive_calls.is_empty()
+                && (conditional_scalar_tree || qualified_additive || ((!body.call_occurrences.is_empty() || !body.structure.checker_ordinary_directive_calls.is_empty()
                     || closed_startup_lexical_literal_writes(body)
                     || body.structure.checker_directives.iter().any(|(site, directive)|
                         directive.operation == CheckerOperation::Narrow

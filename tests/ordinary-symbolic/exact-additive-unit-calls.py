@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory(prefix="dev3-additive-call-continuations") as d
     checks = 0
     shapes = ("actual-pass","actual-fail","symbolic-pass","symbolic-after","symbolic-cross","symbolic-nested",
               "different-order", "real-counterexample")
-    for target, ty, kind, case in product(("native","wasm-wasip1"), ("i64","u64"), ("local",), shapes):
+    for target, ty, kind, case in product(("native","wasm-wasip1"), ("i64","u64"), ("local","import"), shapes):
         (root/"wosy.toml").write_text(manifest.format(output=target))
         text = f"""%%start
 unit({ty},{ty}) arithmetic = fn(a,b) {{
