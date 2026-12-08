@@ -5999,26 +5999,65 @@ index 0000000..c7aa428
 +    }
 +}
 diff --git a/crates/wosy-cli/src/embedded_check/INSTALLATION_CONTRACT.md b/crates/wosy-cli/src/embedded_check/INSTALLATION_CONTRACT.md
-index ae9c58c..58d85a7 100644
+index ae9c58c..8fadf20 100644
 --- a/crates/wosy-cli/src/embedded_check/INSTALLATION_CONTRACT.md
 +++ b/crates/wosy-cli/src/embedded_check/INSTALLATION_CONTRACT.md
-@@ -2,11 +2,10 @@
- 
- The installed Dev3 CLI is the sole public owner of `wosy check`. Its
- existing flags define the request; Dev6 must not add another command,
+@@ -1,28 +1,29 @@
+-# Standard Check custody integration (not yet released)
+-
+-The installed Dev3 CLI is the sole public owner of `wosy check`. Its
+-existing flags define the request; Dev6 must not add another command,
 -another parser on the production path, or a project setting. The existing
 -single-owner bounded requests (the default limit of one or explicit
 -`--max-errors`, with or without `--main-flow-only`) and
 -`--main-flow-only --all-errors` select this custody path.
 -Unbounded package and multi-owner dependency requests remain distinct
-+another parser on the production path, or a project setting. Only the
-+existing `wosy check [TARGET] --profile PROFILE --main-flow-only --all-errors`
-+(without `--dependencies`)
-+request uses this custody path. Package/capped modes remain distinct
- requests, not fallbacks for failures in that path.
+-requests, not fallbacks for failures in that path.
+-
+-The packaged Dev3 CLI at `bin/wosy` has the companion BLAKE3 bound at
+-build time as `WOSY_INSTALLED_MAIN_FLOW_OWNER_BLAKE3`. It verifies and
+-executes the open companion file at `libexec/wosy-main-flow-owner`.
+-A private inherited Unix socket carries the selected request and the
+-running Dev3 image's BLAKE3. The companion checks the channel peer is its
+-parent, derives the provider from that process's executable, and verifies
+-it is the installed sibling `bin/wosy`, never a request path. This one-way
+-package binding has no mutual binary hash cycle. PATH, working directory,
+-and repository data are not executable selectors. The companion fixes the
+-semantic policy, result schema, and codec IDs; the verified running image
+-is part of the compatibility epoch. Dev6 owns the
+-SurrealKV immutable query records. Dev3 owns checker
+-semantics. An invalid/unavailable provider is an error, not a second
+-dispatch to an uncached checker.
++# Installed retained compiler custody (not yet released)
++
++The Dev3 CLI remains the sole public owner of `wosy check` and its authored
++diagnostics, effects and exit status. In a Linux installation built with
++`installed-retained-owner`, ordinary `parse`, `check` and `build` use the
++retained source graph. `check` forwards the requested package/MainFlow,
++diagnostic cap and dependency selection to the same canonical owner. It does
++not select a second parser or require a project opt-in. `run` executes the
++selected manifest and does not build or prove anything.
++
++The packaged `bin/wosy` binds the private companion
++`libexec/wosy-main-flow-owner` by its BLAKE3 at build time. The installed CLI
++opens and verifies that executable before authenticating the local owner.
++The retained release runs a user-local daemon through its filesystem Unix
++socket and verifies the peer; the protocol also binds Check receipts to the
++running CLI image and selected compiler policy. Project files, PATH and
++settings cannot supply a different executable. An installed owner failure is
++reported instead of dispatching to the unpaired developer Check.
++
++An unbound developer build uses its incumbent commands and is not evidence of
++the installed retained path. The fixture observer and historical private
++companion path are separate qualification configurations, not conditions for
++enabling the retained package. The official local release qualification uses
++`tests/paired_canonical/installed_candidate/run_global_candidate.sh` with
++`WOSY_QUALIFY_RETAINED_PACKAGE=1`, on a machine that permits the official local
++socket. A matched source build or an in-process proof does not pass that gate.
  
- The packaged Dev3 CLI at `bin/wosy` has the companion BLAKE3 bound at
-@@ -61,21 +60,16 @@ for actual custody/skip evidence pair it with the release integration's
+ ## Release acceptance
+ 
+@@ -61,27 +62,53 @@ for actual custody/skip evidence pair it with the release integration's
  origin assertion. The pin mismatch is exercised separately at the real
  provider seam by `official_provider_rejects_wrong_image_pin`.
  
@@ -6040,13 +6079,26 @@ index ae9c58c..58d85a7 100644
 -The existing bounded ordered checker decides what is reached before the
 -quota; neither a prior unbounded receipt nor a later producer may provide
 -that decision.
- 
- The two-pin integration patch and reproduction instructions live in
- `tests/paired_canonical/`. A release build tests ordinary Check behavior;
-@@ -85,3 +79,32 @@ restoring independent providers, with exactly the cold diagnostics. This
- is observed for typed startup integer queries and admitted pure Boolean
- queries, not for every preparation step, named proof, or Check mode. Parse, Build, Check, and Run
- do not yet share one fully incremental preparation graph.
+-
+-The two-pin integration patch and reproduction instructions live in
+-`tests/paired_canonical/`. A release build tests ordinary Check behavior;
+-a separately linked observer tests evaluator decisions in fresh processes.
+-Editing one provider must re-evaluate it and its downstream query while
+-restoring independent providers, with exactly the cold diagnostics. This
+-is observed for typed startup integer queries and admitted pure Boolean
+-queries, not for every preparation step, named proof, or Check mode. Parse, Build, Check, and Run
+-do not yet share one fully incremental preparation graph.
++
++Reproduction and pinned source recipes live in `tests/paired_canonical/`.
++An installed package test verifies ordinary CLI dispatch. Separate proof
++fixtures observe accepted compiler query reuse and isolate expensive semantic
++cases without serving as a substitute installer. Editing one provider must
++re-evaluate it and downstream queries while restoring independent providers
++and agreeing with a cold Check. Evidence for typed startup, imported dependency,
++annotation-only, and configured typed evaluator paths validates those exact
++cases, not an unrestricted claim about every authored proof or dependency
++composition. Real Native64/WASI artifact tests also distinguish BuildRoot
++publication, physical binary reuse and Run-only manifest changes.
 +
 +
 +### Local daemon storage budgets
@@ -6078,10 +6130,10 @@ index ae9c58c..58d85a7 100644
 +the policy never deletes the filesystem executable or changes the program.
 diff --git b/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..e317ad3
+index 0000000..eefd5a1
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1909 @@
+@@ -0,0 +1,1920 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -6945,12 +6997,17 @@ index 0000000..e317ad3
 +
 +    #[test]
 +    fn configured_wire_runs_check_in_the_owner_with_only_admitted_cst() {
-+        configured_wire_check(false);
++        configured_wire_check(false, true, None);
 +    }
 +
 +    #[test]
 +    fn check_only_commits_a_current_native_and_wasi_semantic_graph() {
-+        configured_wire_check(true);
++        configured_wire_check(true, true, None);
++    }
++
++    #[test]
++    fn configured_package_check_cap_does_not_depend_on_build() {
++        configured_wire_check(true, false, Some(NonZeroUsize::MIN));
 +    }
 +
 +    #[test]
@@ -7074,7 +7131,7 @@ index 0000000..e317ad3
 +        runtime.block_on(Arc::try_unwrap(store).ok().unwrap().close()).unwrap();
 +    }
 +
-+    fn configured_wire_check(retain_current: bool) {
++    fn configured_wire_check(retain_current: bool, main_flow_only: bool, limit: Option<NonZeroUsize>) {
 +        use wosy_cli::{source_recovery::ClientSourceLimits, source_state::{ReplaySource, SqliteSourceState}};
 +        use crate::canonical_check_owner::{read, send, run_retained};
 +        use crate::configured_check_delivery::{CheckEffect};
@@ -7090,7 +7147,7 @@ index 0000000..e317ad3
 +        let worker = SourceStorageWorker::new(store.clone(), runtime.handle().clone(), two, two, two).unwrap();
 +        let policy = ParserPolicy { schema: NodeId(*wosy_syntax::base_cst_schema()), categories: vec![] };
 +        let demand = crate::canonical_check_owner::CheckDemand {
-+            main_flow_only: true, limit: None, dependencies: false,
++            main_flow_only, limit, dependencies: false,
 +        };
 +        for (label, output) in [("native", "native"), ("wasm", "wasm-wasip1")] {
 +            let root = project_directory.path().canonicalize().unwrap().join(label);
@@ -7127,7 +7184,13 @@ index 0000000..e317ad3
 +            let project = ProjectContext::from_manifest(&root, "app", manifest.as_table()).unwrap();
 +            let layout = configuration.artifact_profile("app", "dev").unwrap().2.target_layout().unwrap();
 +            let mut observed = None;
-+            let graph = crate::canonical_loader::observe_check_graph(&root, &project, &configuration, None, None,
++            let selected_sources = (!main_flow_only).then(|| {
++                let declared = ProjectContext::declared_package_source_root(manifest.as_table()).unwrap();
++                crate::canonical_loader::declared_package_proof_paths(&root, &project, &configuration,
++                    &declared, None).unwrap().into_iter().collect()
++            });
++            let graph = crate::canonical_loader::observe_check_graph(&root, &project, &configuration,
++                selected_sources, None,
 +                |_, _| Ok(None), |id, fresh| {
 +                    let parse = fresh.result();
 +                    let (node, delta) = wosy_cli::source_preparation::pack_authenticated_authored_file(
@@ -7158,7 +7221,7 @@ index 0000000..e317ad3
 +            send(&mut requests, &serde_json::json!({
 +                "target": "app", "profile": "dev", "layout": layout, "categories": [],
 +                "opaque_artifact": false, "exports": null,
-+                "demand": {"main_flow_only": true, "limit": null, "dependencies": false},
++                "demand": {"main_flow_only": main_flow_only, "limit": limit.map(NonZeroUsize::get), "dependencies": false},
 +                "manifest_digest": *blake3::hash(manifest.raw().as_bytes()).as_bytes(),
 +                "graph": graph,
 +            })).unwrap();

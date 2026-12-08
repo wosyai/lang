@@ -245,7 +245,9 @@ The qualification fixtures cover:
 
 - The configured Check owner consumes a real WASI evaluator result, emits the
   authored diagnostic effect and selects its graph without publishing a final
-  executable.
+  executable. Separately, the ordinary capped package request and the
+  all-errors MainFlow request exercise the same configured owner, with exact
+  authored effects, both layouts, and Check/Build projection independence.
 - A native artifact built by Clang activates the acknowledged source generation
   and its dirty-worktree pin. The typed WASI roster restores independently
   verified LLVM and binary bytes. A wrong terminal cannot attach its Check
