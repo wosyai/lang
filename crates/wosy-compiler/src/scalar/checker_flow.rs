@@ -14144,7 +14144,9 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                 path = bind_enum_match_value(roots, path, transfer, &receiver.ty)?;
                             }
                             super::reference::CheckerOrdinaryScalarLocalKind::Conditional => {
-                                if !roots.allow_extended_scalar_locals && roots.mixed_guard_plan.is_none() { return None; }
+                                if !(roots.allow_extended_scalar_locals || roots.mixed_guard_plan.is_some()
+                                    || roots.projected_scalar_local_write && is_integer_type(&receiver.ty))
+                                { return None; }
                                 path = if (authored_return.discards_closed_float_output() || roots.mixed_guard_plan.is_some()) && is_integer_type(&receiver.ty) {
                                     bind_closed_integer_conditional_local(calls, roots, path, origin.source, &receiver.ty)?
                                 } else {
@@ -14837,9 +14839,15 @@ impl<'a> ExactCallCursor<'a> {
     }
 
     #[cfg(feature = "internal-checker")]
-    pub(super) fn allow_projected_scalar_local_write(&mut self) -> Option<()> {
+    pub(super) fn allow_projected_scalar_local_write(
+        &mut self, calls: &'a FunctionCallSites, preserve_written_formals: bool,
+    ) -> Option<()> {
         if self.projected_slot != Some(0) || self.projected_pair.is_some() || !self.tail.is_some_and(is_integer_type) {
             return None;
+        }
+        if preserve_written_formals {
+            self.roots.prepare_original_parameter_places(calls, &mut self.block.path)?;
+            self.block.depth = self.roots.axes.len();
         }
         self.roots.projected_scalar_local_write = true;
         Some(())
@@ -15620,7 +15628,8 @@ impl<'a> ExactCallCursor<'a> {
         #[cfg(feature = "internal-checker")]
         let (allow_ordinary_computed_returns, serialize_affine) = (
             allow_ordinary_computed_returns || self.named_pure_projection_leaf,
-            allow_ordinary_computed_returns || self.named_affine_partition || self.roots.named_pair_rectangles,
+            allow_ordinary_computed_returns || self.named_affine_partition || self.roots.named_pair_rectangles
+                || self.roots.projected_scalar_local_write,
         );
         #[cfg(not(feature = "internal-checker"))]
         let serialize_affine = allow_ordinary_computed_returns;
@@ -15748,7 +15757,17 @@ impl<'a> ExactCallCursor<'a> {
                     }
                     let alias = match path.value {
                         IntegerReturn::Const(_) => None,
-                        IntegerReturn::Alias(binding) => Some(path.axes.iter().position(|axis| *axis == binding)?),
+                        IntegerReturn::Alias(binding) => {
+                            #[cfg(feature = "internal-checker")]
+                            let rewritten_formal = self.roots.projected_scalar_local_write;
+                            #[cfg(not(feature = "internal-checker"))]
+                            let rewritten_formal = false;
+                            // The old entry column is retained for the
+                            // preimage; resolve the authored return to the
+                            // current lexical column, which was added later.
+                            Some(if rewritten_formal { path.axes.iter().rposition(|axis| *axis == binding)? }
+                                else { path.axes.iter().position(|axis| *axis == binding)? })
+                        }
                     };
                     let constant = match path.value {
                         IntegerReturn::Const(value) => Some(Rc::new(IntegerSet::singleton(value))),
@@ -17316,10 +17335,21 @@ fn apply_projected_scalar_local_write(
     for (arm, block) in lanes {
         if arm.is_unreachable() { continue; }
         let leaf = checked_conditional_scalar_leaf(structure, block)?;
-        let value = operand(roots, leaf, true)?;
-        let mut updated = overwrite(roots, arm, value)?;
-        charge_call_work(roots.ordinary_local_work.get_or_insert(0), updated.0.len())?;
-        joined.0.append(&mut updated.0);
+        let alternatives = if let Some(value) = operand(roots, leaf, true) {
+            vec![(arm, value)]
+        } else if is_integer_type(write.ty) && structure.checker_integer_final_operations.contains_key(&leaf) {
+            ordinary_parallel_leaf(calls, roots, write.ty, leaf, arm)?
+        } else {
+            return None;
+        };
+        for (arm, value) in alternatives {
+            if matches!(&value, ParallelScalarSource::Affine(..)) { roots.affine_work.get_or_insert(0); }
+            // A local write uses the pre-write row. Neither the caller's
+            // coordinate nor existing aliases are assigned in its place.
+            let mut updated = overwrite(roots, arm, value)?;
+            charge_call_work(roots.ordinary_local_work.get_or_insert(0), updated.0.len())?;
+            joined.0.append(&mut updated.0);
+        }
     }
     Some(joined)
 }
@@ -17640,21 +17670,8 @@ fn bind_closed_integer_conditional_local(
         charge_ordinary_scalar_append(roots, &path)?;
         if let Some(literal) = scalar_call_literal(structure, source, ty, false) {
             path.append_local(IntegerSet::singleton(literal));
-        } else if let Some((operator, operands)) = structure.checker_integer_final_operations.get(&source) {
-            let operation = AuthoredIntegerOperation::checked(operator)?;
-            let operand = |occurrence: OccurrenceOrdinal| {
-                if structure.checked_types.expressions.get(&occurrence)? != ty { return None; }
-                if let Some(literal) = scalar_call_literal(structure, occurrence, ty, false) {
-                    return Some((Some(literal), None));
-                }
-                let PlainNameIdentity::Lexical(binding) = calls.prepared_plain_name(occurrence)? else { return None; };
-                let (axis, actual) = roots.lookup(binding)?;
-                (actual == ty).then_some((None, Some(axis)))
-            };
-            let left = operand(operands[0])?;
-            let right = operand(operands[1])?;
-            path.append_ordinary_calculation(operation, left, right, ty,
-                &mut roots.ordinary_local_work, &mut roots.affine_work)?;
+        } else if structure.checker_integer_final_operations.contains_key(&source) {
+            append_checked_conditional_integer_leaf(calls, roots, &mut path, source, ty)?;
         } else {
             let PlainNameIdentity::Lexical(binding) = calls.prepared_plain_name(source)? else { return None; };
             let (axis, actual) = roots.lookup(binding)?;
@@ -17664,6 +17681,29 @@ fn bind_closed_integer_conditional_local(
         append_ordinary_scalar_lane(roots, &mut joined, &mut path)?;
     }
     Some(joined)
+}
+
+#[cfg(feature = "internal-checker")]
+fn append_checked_conditional_integer_leaf(
+    calls: &FunctionCallSites, roots: &mut IntegerRoots<'_>, path: &mut IntegerInputs,
+    source: OccurrenceOrdinal, ty: &ScalarType,
+) -> Option<()> {
+    let structure = &calls.structure;
+    let (operator, operands) = structure.checker_integer_final_operations.get(&source)?;
+    let operation = AuthoredIntegerOperation::checked(operator)?;
+    let operand = |occurrence: OccurrenceOrdinal| {
+        if structure.checked_types.expressions.get(&occurrence)? != ty { return None; }
+        if let Some(literal) = scalar_call_literal(structure, occurrence, ty, false) {
+            return Some((Some(literal), None));
+        }
+        let PlainNameIdentity::Lexical(binding) = calls.prepared_plain_name(occurrence)? else { return None; };
+        let (axis, actual) = roots.lookup(binding)?;
+        (actual == ty).then_some((None, Some(axis)))
+    };
+    let left = operand(operands[0])?;
+    let right = operand(operands[1])?;
+    path.append_ordinary_calculation(operation, left, right, ty,
+        &mut roots.ordinary_local_work, &mut roots.affine_work)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -17684,6 +17724,11 @@ fn bind_conditional_scalar_local(
         charge_ordinary_scalar_append(roots, &arm)?;
         if let Some(value) = scalar_call_literal(structure, leaf, ty, true) {
             arm.append_local(IntegerSet::singleton(value));
+        } else if let Some((_, operands)) = structure.checker_integer_final_operations.get(&leaf).filter(|_| is_integer_type(ty)) {
+            if operands.iter().any(|at| structure.checker_contextual_occurrences.contains(at)) { return None; }
+            // Evaluate after restricting the exact selected arm: its
+            // preimage, not the entire original operand type, bounds math.
+            append_checked_conditional_integer_leaf(calls, roots, &mut arm, leaf, ty)?;
         } else {
             let PlainNameIdentity::Lexical(binding) = calls.prepared_plain_name(leaf)? else { return None; };
             let (axis, source_ty) = roots.lookup(binding)?;

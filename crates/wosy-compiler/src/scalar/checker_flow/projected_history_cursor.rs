@@ -113,7 +113,7 @@ impl<'a> Machine<'a> {
                 cursor.allow_empty_projected_integer()?;
                 cursor.roots.projected_history_prunes = Some(RefCell::new(Vec::new()));
             } else if symbolic && super::super::checker_project::closed_projected_integer_local_write_body(body) {
-                cursor.allow_projected_scalar_local_write()?;
+                cursor.allow_projected_scalar_local_write(body, true)?;
             }
             return Some(Self::Scalar { cursor, inputs });
         }

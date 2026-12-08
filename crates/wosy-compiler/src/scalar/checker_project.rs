@@ -8830,7 +8830,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && matches!(effect, ExactCallEffect::Scalar { binding: Some(_), ty, .. } if is_integer_type(ty))
                 && matches!(projection.companion, ProjectedCompanion::Unary)
             {
-                cursor.allow_projected_scalar_local_write().ok_or(ProjectCheck::Unsupported)?;
+                cursor.allow_projected_scalar_local_write(body, closed_projected_integer_local_write_body(body))
+                    .ok_or(ProjectCheck::Unsupported)?;
             }
             self.active.insert(target);
             return Ok(PreparedExactChild::Enter(ExactCallActivation {
@@ -17791,6 +17792,11 @@ pub(super) fn closed_projected_integer_requirement_body(body:&FunctionCallSites)
 /// resolved edge, concrete typed entry, visited path, and returned value.
 #[cfg(feature = "internal-checker")]
 fn closed_startup_integer_local_write_frame(body: &FunctionCallSites, owner: Option<&SourceIdentity>) -> bool {
+    closed_integer_local_write_frame(body, owner, false)
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_integer_local_write_frame(body: &FunctionCallSites, owner: Option<&SourceIdentity>, projected_formals: bool) -> bool {
     let structure = &body.structure;
     let Some(formals) = body.boundary.checker_parameter_bindings.as_deref() else { return false; };
     body.contextual_formal().is_none() && !body.assignments.is_empty()
@@ -17807,10 +17813,9 @@ fn closed_startup_integer_local_write_frame(body: &FunctionCallSites, owner: Opt
         && body.assignments.keys().all(|&(block, item)| {
             super::checker_flow::exact_lexical_scalar_assignment_members(body, super::control::BlockPosition { block, item })
                 .is_some_and(|members| members.iter().all(|(binding, ty, _, _)| {
-                    // The absolute startup cursor owns an exact by-value
-                    // entry cell. Projected return paths still require their
-                    // original source coordinate to remain immutable here.
-                    !formals.contains(binding) || owner.is_some() && is_integer_type(ty)
+                    // A by-value formal can change only when the cursor
+                    // keeps its original entry coordinate separate.
+                    !formals.contains(binding) || (owner.is_some() || projected_formals) && is_integer_type(ty)
                 }))
         })
 }
@@ -19714,7 +19719,7 @@ pub(super) fn closed_projected_integer_narrow_body(body: &FunctionCallSites) -> 
 
 #[cfg(feature = "internal-checker")]
 pub(super) fn closed_projected_integer_local_write_body(body: &FunctionCallSites) -> bool {
-    closed_startup_integer_local_write_frame(body, None)
+    closed_integer_local_write_frame(body, None, true)
         && body.boundary.parameters.len() == 1 && body.structure.checker_directives.is_empty()
         && body.assignments.keys().all(|&(block, item)| {
             super::checker_flow::checked_scalar_assignment(body, super::control::BlockPosition { block, item })
