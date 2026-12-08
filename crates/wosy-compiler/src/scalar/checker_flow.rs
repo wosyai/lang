@@ -13363,7 +13363,16 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     let signature = calls.checked_call_signatures.get(&origin.call)?;
                     #[cfg(feature = "internal-checker")]
                     if let Some(histories) = roots.callable_history {
-                        if contextual || !(1..=2).contains(&signature.parameters.len()) { return None; }
+                        if !(1..=2).contains(&signature.parameters.len()) { return None; }
+                        if contextual {
+                            let [(operand,CheckerIntegerCallArgument::ContextualValue)]=origin.arguments.as_slice()
+                                else {return None;};
+                            let PlainNameIdentity::Lexical(active)=calls.prepared_plain_name(*operand)? else {return None;};
+                            let (_,ty)=roots.lookup(active)?;
+                            if !ordinary_contextual || !histories.borrow().shared
+                                || !structure.checker_contextual_occurrences.contains(operand)
+                                || signature.parameters.first()!=Some(ty) {return None;}
+                        }
                         let span = calls.occurrences.get(origin.call.0)?.span;
                         let mut survivors = IntegerInputs::default();
                         for mut row in std::mem::take(&mut path.0) {

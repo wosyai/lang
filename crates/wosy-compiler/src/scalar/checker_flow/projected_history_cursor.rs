@@ -124,16 +124,17 @@ impl<'a> Machine<'a> {
         let projected_guards = symbolic && (super::super::checker_project::closed_projected_unit_guard_root(body)
             || super::super::checker_project::closed_symbolic_directive_predicate_root(body));
         let additive = super::super::checker_project::closed_additive_history_unit(body);
+        let lexical_context = symbolic && super::super::checker_project::closed_startup_contextual_locals(body);
         let formal_write = symbolic && super::super::checker_project::closed_symbolic_unit_formal_overwrite(body);
         let local_writes = symbolic && (formal_write || super::super::checker_project::closed_bound_scalar_local_writes(body));
         let mut roots = IntegerRoots { callable_history: Some(tracker), observed_float_field_read: field_read, observed_f32_array_read: array_read, observed_float_call: math_call, observed_scalar_getter: scalar_getter, observed_provider_call: provider_call, allow_snapshot_history: snapshots,
             allow_symbolic_history_locals: symbolic,
             closed_additive_guards: additive,
             allow_ordinary_integer_locals: additive || formal_write,
-            allow_extended_scalar_locals: additive || typed_boolean || snapshots || projected_guards,
-            ordinary_local_work: (additive || local_writes).then_some(0),
+            allow_extended_scalar_locals: additive || lexical_context || typed_boolean || snapshots || projected_guards,
+            ordinary_local_work: (additive || lexical_context || local_writes).then_some(0),
             allow_projected_guard_calls: projected_guards,
-            ordinary_comparison_work: (additive || formal_write || projected_guards || typed_boolean || snapshots
+            ordinary_comparison_work: (additive || formal_write || lexical_context || projected_guards || typed_boolean || snapshots
                 || super::super::checker_project::closed_array_extent_history(body)
                 || super::super::checker_project::closed_grouped_array_extent_history(body)).then_some(0),
             allow_ordinary_affine_overwrites: snapshots || local_writes,

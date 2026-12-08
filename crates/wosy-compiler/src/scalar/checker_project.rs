@@ -17163,6 +17163,10 @@ fn plan_closed_authored_roots(
             callable_roots.push((module,item));
             continue;
         }
+        if allow_startup_scalars && plan_contextual_scalar_call_root(project,calls,(module,item),body,&mut history_work).is_some() {
+            callable_roots.push((module,item));
+            continue;
+        }
         if allow_startup_scalars && plan_symbolic_directive_predicates(project,calls,(module,item),body,&mut history_work).is_some() {
             callable_roots.push((module,item));
             continue;
@@ -17507,6 +17511,7 @@ fn pruned_startup_independent_frame(
         || closed_independent_boolean_unit(body) || closed_conditional_scalar_unit(body)
         || closed_scoped_contextual_boolean_frame(body) || closed_scoped_contextual_integer_counter(body)
         || closed_independent_integer_graph(project, calls, root, body, &mut 0).is_some()
+        || plan_contextual_scalar_call_root(project,calls,root,body,&mut 0).is_some()
         // This planner admits only declaration-identified unary helpers
         // whose entire body returns a formal or its negation. No namespace
         // snapshot is needed, including for a qualified helper.
@@ -18637,7 +18642,7 @@ fn closed_conditional_scalar_unit(body: &FunctionCallSites) -> bool {
 }
 
 #[cfg(feature = "internal-checker")]
-fn closed_startup_contextual_locals(body: &FunctionCallSites) -> bool {
+pub(super) fn closed_startup_contextual_locals(body: &FunctionCallSites) -> bool {
     use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent, PlainNameIdentity};
     let structure = &body.structure;
     !structure.checker_contextual_declarations.is_empty()
@@ -19451,6 +19456,33 @@ fn plan_symbolic_integer_tail_root(project:&ScalarProject,calls:&ProjectCallSite
     if !leaf.structure.checker_directives.is_empty() || !closed_startup_scalar_history(leaf)
         || !leaf.call_occurrences.is_empty() || !leaf.assignments.is_empty() {return None;}
     super::checker_flow::charge_call_work(work,body.occurrences.len().saturating_add(leaf.occurrences.len()))?;
+    Some(())
+}
+
+/// The lexical carrier of each context value has an authenticated active
+/// frame. Read it as an ordinary by-value operand, not as ambient state in
+/// the provider. The original return partition keeps its caller relation.
+#[cfg(feature = "internal-checker")]
+fn plan_contextual_scalar_call_root(
+    project: &ScalarProject, calls: &ProjectCallSiteResults, root: PreparedCallable,
+    body: &FunctionCallSites, work: &mut usize,
+) -> Option<()> {
+    if !closed_startup_contextual_locals(body) || !closed_actual_unit_with_scalar_history_frame(body)
+        || body.call_occurrences.is_empty() || !body.structure.checker_ordinary_directive_calls.is_empty() {
+        return None;
+    }
+    let bindings=body.structure.checker_integer_call_locals.values().map(|local|local.call).collect::<HashSet<_>>();
+    if bindings.len()!=body.call_occurrences.len() {return None;}
+    super::checker_flow::charge_call_work(work,body.occurrences.len().saturating_add(bindings.len()))?;
+    let mut planned=HashSet::new();
+    for site in &body.call_occurrences {
+        if !bindings.contains(&site.ordinal) {return None;}
+        let signature=body.checked_call_signatures.get(&site.ordinal)?;
+        let child=symbolic_history_call_target(project,calls,root.0,root.1,body,site.ordinal,signature)?;
+        if child.0!=root.0 {return None;}
+        plan_finite_projected_history(project,calls,child,&mut planned,work,None)?;
+        if planned.contains(&root) {return None;}
+    }
     Some(())
 }
 
