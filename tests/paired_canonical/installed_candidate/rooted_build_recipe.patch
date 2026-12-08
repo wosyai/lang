@@ -2332,10 +2332,10 @@ index 0000000..0a1c974
 +}
 diff --git a/crates/wosy-cli/src/canonical_check_owner.rs b/crates/wosy-cli/src/canonical_check_owner.rs
 new file mode 100644
-index 0000000..3fe444b
+index 0000000..2b29284
 --- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_owner.rs
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,425 @@
 +//! Installed Check owner. The peer supplies observed authored CST only.
 +//! This owner derives and evaluates the selected compiler queries, then
 +//! releases sealed inert output only after committing confirmed query roots.
@@ -2362,6 +2362,8 @@ index 0000000..3fe444b
 +    pub(super) limit: Option<NonZeroUsize>,
 +    pub(super) dependencies: bool,
 +}
++use wosy_protocol::TypedCheckInputAuthority;
++
 +#[derive(Deserialize)]
 +#[serde(deny_unknown_fields)]
 +struct Selected {
@@ -2371,6 +2373,8 @@ index 0000000..3fe444b
 +    // Exact configuration for snapshot retention, not a dependency of each
 +    // typed Check query. Runner and formatting edits may change this digest.
 +    manifest_digest:[u8;32], graph:wosy_project::SourceGraph,
++    #[serde(default)]
++    typed: Option<TypedCheckInputAuthority>,
 +}
 +#[derive(Deserialize)]
 +#[serde(deny_unknown_fields)]
@@ -2445,6 +2449,7 @@ index 0000000..3fe444b
 +    files: Vec<NodeId>,
 +    graph: wosy_project::SourceGraph,
 +    captured: std::collections::BTreeMap<wosy_project::SourceIdentity, super::authored_cst_wire::RetainedCstInput>,
++    typed: Option<TypedCheckInputAuthority>,
 +}
 +
 +#[cfg(feature = "internal-checker")]
@@ -2494,7 +2499,7 @@ index 0000000..3fe444b
 +        configuration: NodeId(selected.manifest_digest),
 +        epoch,
 +    };
-+    Ok(AcceptedCheck { selection, files, graph: selected.graph, captured })
++    Ok(AcceptedCheck { selection, files, graph: selected.graph, captured, typed: selected.typed })
 +}
 +
 +#[cfg(feature = "internal-checker")]
@@ -2653,11 +2658,41 @@ index 0000000..3fe444b
 +            }));
 +            dormant.sort();
 +        }
-+        let AcceptedCheck { selection, files, graph, captured } = accepted;
++        let AcceptedCheck { selection, files, graph, captured, typed: _ } = accepted;
 +        Ok((OwnerQueries::new(selection, files), CapturedCheck {
 +            project, configuration, layout, opaque_artifact, exports, demanded_scope, dormant,
 +            graph, files: captured, comptime: None,
 +        }))
++    }
++
++    async fn bind_inputs(
++        storage: &SourceStorageWorker, selected: &wosy_daemon::CanonicalCheckSelection,
++        typed: Option<TypedCheckInputAuthority>, captured: &mut CapturedCheck, manifest: &str,
++    ) -> Result<()> {
++        use wosy_daemon::{BaseCstAdmissionLimits, BuildSourceOpening};
++        let Some(request) = typed else { return Ok(()); };
++        if request.project != selected.project || request.target != selected.target
++            || request.profile != selected.profile
++        {
++            return Err("typed input receipt does not name this configured Check owner".into());
++        }
++        let limits = BaseCstAdmissionLimits {
++            records: usize::MAX, record_bytes: usize::MAX, graph_edges: usize::MAX,
++            expanded_record_bytes: usize::MAX, cst_occurrences: usize::MAX,
++            cst_depth: usize::MAX, authored_bytes: usize::MAX,
++        };
++        let BuildSourceOpening::Opened { session, .. } = storage.open_recoverable_build_diagnostics(
++            wosy_protocol::BuildSourceSelection { root: request.source_root,
++                project: request.project, target: request.target }, None, limits, std::time::Duration::from_secs(120),
++        ).await? else { return Err("typed Check source lease could not be reopened".into()); };
++        let configuration = NodeId(wosy_project::packages::compiler_source_configuration_identity(
++            manifest, &captured.configuration.resolved_packages,
++        )?);
++        let values = session.check_comptime_embeddings(selected.target.clone(), selected.profile.clone(),
++            request.result, configuration, limits, usize::MAX).await?
++            .ok_or("configured Check has no verified typed inputs for this result")?;
++        captured.comptime = Some(values);
++        Ok(())
 +    }
 +
 +    send(w, &"ready")?;
@@ -2676,20 +2711,23 @@ index 0000000..3fe444b
 +        else { Some(ProjectContext::declared_package_source_root(manifest.as_table())?) };
 +    let primary_target = configuration.resolve_target(target)?;
 +    let project = ProjectContext::from_manifest(root, &primary_target, manifest.as_table())?;
-+    let Some(accepted) = prepare_owner(root, target, profile, demand, image, store, shares_build_client, r, w,
++    let Some(mut accepted) = prepare_owner(root, target, profile, demand, image, store, shares_build_client, r, w,
 +        |actual| verify_primary_configuration(&primary_target, profile, &project.comment_categories,
 +            &configuration, *blake3::hash(manifest.raw().as_bytes()).as_bytes(), actual))
 +        .await? else { return Ok(()); };
 +    let (_, _, artifact, _) = configuration.artifact_profile(&primary_target, profile)?;
 +    let (layout, opaque, exports) = (artifact.target_layout()?, configuration.builders.contains_key(&artifact.builder),
 +        artifact.exports.clone());
-+    let (owner, captured) = admit(accepted, project, configuration, layout, opaque, exports,
++    let primary_selection = accepted.selection.clone();
++    let primary_typed = accepted.typed.take();
++    let (owner, mut captured) = admit(accepted, project, configuration, layout, opaque, exports,
 +        demand.main_flow_only, declared.as_ref(), None)?;
++    bind_inputs(storage, &primary_selection, primary_typed, &mut captured, manifest.raw()).await?;
 +    let mut states = vec![owner];
 +    let mut contexts = vec![captured];
 +    for dependency in dependencies {
 +        let dependency_demand = CheckDemand { main_flow_only: false, ..demand };
-+        let Some(accepted) = prepare_owner(&dependency.project.root, Some(&dependency.target),
++        let Some(mut accepted) = prepare_owner(&dependency.project.root, Some(&dependency.target),
 +            &dependency.profile, dependency_demand, image, store, false, r, w, |actual| {
 +                let expected_manifest = blake3::hash(dependency.manifest.raw().as_bytes());
 +                if actual.manifest_digest != *expected_manifest.as_bytes()
@@ -2700,9 +2738,12 @@ index 0000000..3fe444b
 +                { return Err("Check dependency selection differs from its resolved owner".into()); }
 +                Ok(())
 +            }).await? else { return Ok(()); };
-+        let (owner, captured) = admit(accepted, dependency.project, dependency.configuration,
++        let dependency_selection = accepted.selection.clone();
++        let dependency_typed = accepted.typed.take();
++        let (owner, mut captured) = admit(accepted, dependency.project, dependency.configuration,
 +            dependency.layout, dependency.opaque_artifact, dependency.exports, false,
 +            Some(&dependency.source_directory), dependency.git_checkout.as_ref())?;
++        bind_inputs(storage, &dependency_selection, dependency_typed, &mut captured, dependency.manifest.raw()).await?;
 +        states.push(owner);
 +        contexts.push(captured);
 +    }
@@ -5585,10 +5626,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..58f2e6a
+index 0000000..72f5eb3
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1610 @@
+@@ -0,0 +1,1656 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -5700,6 +5741,38 @@ index 0000000..58f2e6a
 +    let mut running = File::open("/proc/self/exe").map_err(|_| error("cannot open the running Check image"))?;
 +    let provider_blake3 = blake3::Hasher::new().update_reader(&mut running)
 +        .map_err(|_| error("cannot hash the running Check image"))?.finalize().to_hex().to_string();
++    let mut typed = Vec::new();
++    #[cfg(any(feature = "installed-retained-owner", feature = "installed-cache-fixture"))]
++    if retained_owner_selected() {
++        use wosy_project::ProjectConfiguration;
++        let (configuration, dependencies) = if demand.dependencies {
++            let (configuration, _, dependencies) = ProjectConfiguration::load_with_dependency_check_targets(&root)
++                .map_err(|e| error(&e.to_string()))?;
++            (configuration, dependencies)
++        } else {
++            let (configuration, _) = ProjectConfiguration::load_with_manifest(&root).map_err(|why| error(&why))?;
++            (configuration, Vec::new())
++        };
++        let target_name = configuration.resolve_target(target).map_err(|why| error(&why))?;
++        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
++            .map_err(|e| error(&e.to_string()))?;
++        typed = runtime.block_on(async {
++            let mut prepared = Vec::new();
++            if let Some(cut) = retained_builder_client::prepare_check_comptime(&root, &target_name, profile).await? {
++                prepared.push(cut);
++            }
++            for dependency in dependencies {
++                // A resolved Git checkout remains read-only. Do not open a
++                // project-local SQLite catalog there. The consuming target
++                // already observes typed sites reached by its own graph.
++                if dependency.git_checkout.is_some() { continue; }
++                if let Some(cut) = retained_builder_client::prepare_check_comptime(
++                    &dependency.project.root, &dependency.target, &dependency.profile,
++                ).await? { prepared.push(cut); }
++            }
++            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(prepared)
++        }).map_err(|e| error(&e.to_string()))?;
++    }
 +    let mut payload = serde_json::to_vec(&SelectedCheck { version: 10, root: &root, target, profile, demand, provider_blake3 })
 +        .map_err(|e| error(&e.to_string()))?;
 +    payload.push(b'\n');
@@ -5722,7 +5795,7 @@ index 0000000..58f2e6a
 +    let mut waiting_for_selection=false;
 +    let handshake=(|| -> Result<u8,String> {
 +        channel.write_all(&payload).map_err(|e| error(&e.to_string()))?;
-+        canonical_exchange(&root,target,profile,demand,&mut channel,&mut waiting_for_selection)
++        canonical_exchange(&root,target,profile,demand,&mut channel,&mut waiting_for_selection,typed)
 +    })();
 +    if handshake.is_err() {
 +        if waiting_for_selection { let _=channel.write_all(b"\"cancel\"\n"); }
@@ -5745,7 +5818,7 @@ index 0000000..58f2e6a
 +
 +
 +#[cfg(target_os="linux")]
-+fn canonical_exchange(root:&std::path::Path,target:Option<&str>,profile:&str,demand:CheckDemand,channel:&mut std::os::unix::net::UnixStream,waiting_for_selection:&mut bool)->Result<u8,String> {
++fn canonical_exchange(root:&std::path::Path,target:Option<&str>,profile:&str,demand:CheckDemand,channel:&mut std::os::unix::net::UnixStream,waiting_for_selection:&mut bool, mut typed: Vec<wosy_protocol::TypedCheckInputAuthority>)->Result<u8,String> {
 +    use std::io::{BufRead,Write};
 +    use crate::{configured_check as cfg,ProjectConfiguration};
 +    fn send(w:&mut impl Write,v:&impl serde::Serialize)->Result<(),String>{
@@ -5791,7 +5864,8 @@ index 0000000..58f2e6a
 +    #[derive(serde::Serialize)]
 +    struct Selection<'a> { target:&'a str,profile:&'a str,layout:wosy_project::TargetLayout,
 +        categories:&'a [String],opaque_artifact:bool,exports:&'a Option<std::collections::BTreeMap<String,String>>,
-+        demand:CheckDemand,manifest_digest:[u8;32],graph:&'a wosy_project::SourceGraph }
++        demand:CheckDemand,manifest_digest:[u8;32],graph:&'a wosy_project::SourceGraph,
++        #[serde(skip_serializing_if = "Option::is_none")] typed:Option<wosy_protocol::TypedCheckInputAuthority> }
 +    type RetainedCst<'a> = dyn FnMut(&wosy_project::SourceIdentity, &wosy_syntax::SourceIdentity)
 +        -> Result<Option<wosy_syntax::CanonicalCstRoot>, String> + 'a;
 +    type ObserveCst<'a> = dyn FnMut(&wosy_project::SourceIdentity, &wosy_syntax::FreshParseResult)
@@ -5800,7 +5874,7 @@ index 0000000..58f2e6a
 +    fn prepare_owner(
 +        target: &str, profile: &str, layout: wosy_project::TargetLayout, categories: &[String],
 +        opaque_artifact: bool, exports: &Option<std::collections::BTreeMap<String,String>>,
-+        manifest: &toml_edit::ImDocument<String>, demand: CheckDemand,
++        manifest: &toml_edit::ImDocument<String>, demand: CheckDemand, typed: Option<wosy_protocol::TypedCheckInputAuthority>,
 +        channel: &mut std::os::unix::net::UnixStream,
 +        inbox: &mut std::io::BufReader<std::os::unix::net::UnixStream>,
 +        prepare: impl FnOnce(&mut RetainedCst<'_>, &mut ObserveCst<'_>)
@@ -5837,7 +5911,7 @@ index 0000000..58f2e6a
 +        };
 +        send(channel,&"select")?;
 +        send(channel,&Selection{target,profile,layout,categories,
-+            opaque_artifact,exports,demand,manifest_digest:*blake3::hash(manifest.raw().as_bytes()).as_bytes(),graph:&prepared})?;
++            opaque_artifact,exports,demand,manifest_digest:*blake3::hash(manifest.raw().as_bytes()).as_bytes(),graph:&prepared,typed})?;
 +        if read::<String>(inbox)? != "selected" { return Err("Check owner rejected the selected configuration".into()); }
 +        Ok(())
 +    }
@@ -5856,19 +5930,31 @@ index 0000000..58f2e6a
 +        ).map_err(cfg::ConfiguredCheckLoadError::Canonical)
 +    }
 +
++    fn input_for(
++        typed: &mut Vec<wosy_protocol::TypedCheckInputAuthority>, root: &std::path::Path,
++        target: &str, profile: &str,
++    ) -> Result<Option<wosy_protocol::TypedCheckInputAuthority>, String> {
++        let matches = |item: &wosy_protocol::TypedCheckInputAuthority|
++            std::path::Path::new(&item.project) == root && item.target == target && item.profile == profile;
++        let Some(index) = typed.iter().position(matches) else { return Ok(None); };
++        let selected = typed.remove(index);
++        if typed.iter().any(matches) { return Err("check: duplicate typed input selection".into()); }
++        Ok(Some(selected))
++    }
++
 +    if demand.dependencies { send(channel, &"begin")?; }
 +    let directory = if demand.main_flow_only { None }
 +        else { Some(wosy_project::ProjectContext::declared_package_source_root(manifest.as_table())
 +            .map_err(|error| crate::format_configured_check_error(
 +                cfg::ConfiguredCheckLoadError::PackageSourceRoot(error), demand.limit))?) };
 +    prepare_owner(&name, profile, artifact.target_layout()?, &project.comment_categories,
-+        config.builders.contains_key(&artifact.builder), &artifact.exports, &manifest, demand, channel, &mut inbox,
++        config.builders.contains_key(&artifact.builder), &artifact.exports, &manifest, demand, input_for(&mut typed, &project.root, &name, profile)?, channel, &mut inbox,
 +        |retained, observe| observed_scope(&project, &config, directory.as_ref(), None, retained, observe),
 +    )?;
 +    for dependency in dependencies {
 +        let dependency_demand = CheckDemand { main_flow_only: false, ..demand };
 +        prepare_owner(&dependency.target, &dependency.profile, dependency.layout, &dependency.project.comment_categories,
-+            dependency.opaque_artifact, &dependency.exports, &dependency.manifest, dependency_demand, channel, &mut inbox,
++            dependency.opaque_artifact, &dependency.exports, &dependency.manifest, dependency_demand, input_for(&mut typed, &dependency.project.root, &dependency.target, &dependency.profile)?, channel, &mut inbox,
 +            |retained, observe| observed_scope(&dependency.project, &dependency.configuration,
 +                Some(&dependency.source_directory), dependency.git_checkout.clone(), retained, observe),
 +        )?;
@@ -5957,7 +6043,7 @@ index 0000000..58f2e6a
 +                    demand, image, store, worker, &mut reader, &mut server)).unwrap();
 +            });
 +            let demand = CheckDemand { main_flow_only: false, limit: None, dependencies: false };
-+            assert_eq!(canonical_exchange(project, Some("app"), "dev", demand, &mut client, &mut false),Ok(0));
++            assert_eq!(canonical_exchange(project, Some("app"), "dev", demand, &mut client, &mut false, Vec::new()),Ok(0));
 +            task.join().unwrap();
 +        });
 +    }
@@ -6279,7 +6365,8 @@ index 0000000..58f2e6a
 +main_artifact = "main"
 +"#)).unwrap();
 +            let text = if label == "wasm-typed" { r#"%%start
-+i32 value = comptime selected { 5 + 7 };
++u32 base = comptime selected { 5 };
++u32 value = base + 7;
 +core.require(value == 11, { .stdout = "received"; .stderr = ""; .code = 1; .files = []; });
 +%%end
 +"# } else { r#"%%start
@@ -6322,7 +6409,7 @@ index 0000000..58f2e6a
 +                    wosy_compiler::PreparedWasip1ComptimeContinuation::admit_check_comptime_embeddings(
 +                        &[(&plan, bytes, 256)],
 +                    ).unwrap());
-+                (observed(b"12\n"), observed(b"11\n"))
++                (observed(b"5\n"), observed(b"4\n"))
 +            } else { (None, None) };
 +            // From this point the evaluation gets only the accepted graph and
 +            // CST. No source file is available to reopen.
@@ -8606,7 +8693,7 @@ index 9974f86..bd50e08 100644
          root: &std::path::Path,
          project: &ProjectContext,
 diff --git a/crates/wosy-cli/src/main_flow_owner.rs b/crates/wosy-cli/src/main_flow_owner.rs
-index 17d97ab..e93f381 100644
+index 17d97ab..1ed3f3c 100644
 --- a/crates/wosy-cli/src/main_flow_owner.rs
 +++ b/crates/wosy-cli/src/main_flow_owner.rs
 @@ -1,36 +1,69 @@
@@ -8652,7 +8739,7 @@ index 17d97ab..e93f381 100644
          path::PathBuf, process::ExitCode, time::Duration};
 +    #[derive(Clone, Copy, Default, Deserialize)]
 +    #[serde(rename_all = "snake_case")]
-+    enum Operation { #[default] Check, Authored, BuildAuthored, PrepareBuildDelta, ReplayBuildSource, OrdinaryBuilderInputs, DeclaredArtifactInputs, TypedComptimeInputs }
++    enum Operation { #[default] Check, Authored, BuildAuthored, PrepareBuildDelta, ReplayBuildSource, OrdinaryBuilderInputs, DeclaredArtifactInputs, TypedComptimeInputs, TypedCheckPreparation }
 +
      #[derive(Deserialize)]
      #[serde(deny_unknown_fields)]
@@ -8696,7 +8783,7 @@ index 17d97ab..e93f381 100644
              || !request.root.is_absolute()
              || request.root.canonicalize()? != request.root {
              return Err("invalid installed Check owner request".into());
-@@ -63,10 +97,128 @@ mod linux {
+@@ -63,10 +97,131 @@ mod linux {
          let actual=blake3::Hasher::new().update_reader(&provider)?.finalize();
          if actual!=hash{return Err("canonical evaluator differs from its declared image".into())}
          socket.set_read_timeout(None)?;
@@ -8729,7 +8816,7 @@ index 17d97ab..e93f381 100644
 +        storage: &wosy_daemon::SourceStorageWorker, graph: &wosy_daemon::SourceStore, mut stream: UnixStream,
 +    ) -> OwnerResult<()> {
 +        use wosy_daemon::BaseCstAdmissionLimits;
-+        if matches!(operation, Operation::DeclaredArtifactInputs | Operation::TypedComptimeInputs) != selected.artifact_byte_budget.is_some() {
++        if matches!(operation, Operation::DeclaredArtifactInputs | Operation::TypedComptimeInputs | Operation::TypedCheckPreparation) != selected.artifact_byte_budget.is_some() {
 +            return Err("artifact output budget does not match the selected Build operation".into());
 +        }
 +        let limits = BaseCstAdmissionLimits {
@@ -8749,6 +8836,9 @@ index 17d97ab..e93f381 100644
 +                super::retained_build_exchange::select_declared_inputs(root, target, profile, selected, limits, storage, &mut stream).await,
 +            Operation::TypedComptimeInputs =>
 +                super::retained_build_exchange::selected_typed_inputs(root, target, profile, selected, limits, storage, &mut stream).await,
++            #[cfg(feature = "internal-checker")]
++            Operation::TypedCheckPreparation =>
++                super::retained_build_exchange::selected_typed_check_preparation(root, target, profile, selected, limits, storage, &mut stream).await,
 +            Operation::ReplayBuildSource =>
 +                super::retained_build_exchange::replay_complete_base(root, target, selected, graph, &mut stream).await,
 +            _ => Err("unknown retained Build session".into()),
@@ -8795,7 +8885,7 @@ index 17d97ab..e93f381 100644
 +                                    &request.root, target, graph, &mut reader, &mut socket,
 +                                ))
 +                            }
-+                            Operation::PrepareBuildDelta | Operation::ReplayBuildSource | Operation::OrdinaryBuilderInputs | Operation::DeclaredArtifactInputs | Operation::TypedComptimeInputs => {
++                            Operation::PrepareBuildDelta | Operation::ReplayBuildSource | Operation::OrdinaryBuilderInputs | Operation::DeclaredArtifactInputs | Operation::TypedComptimeInputs | Operation::TypedCheckPreparation => {
 +                                let (Some(selected), Some(target)) = (request.selected_build, request.target.as_deref())
 +                                    else { continue; };
 +                                if reader.buffer().is_empty() {
@@ -9660,10 +9750,10 @@ index 0000000..0c55802
 +}
 diff --git a/crates/wosy-cli/src/retained_build_exchange.rs b/crates/wosy-cli/src/retained_build_exchange.rs
 new file mode 100644
-index 0000000..bd10a3b
+index 0000000..eb772b9
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_build_exchange.rs
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,329 @@
 +//! Drive the existing rooted Build protocols on the one daemon graph.
 +//! This transport never calls an external builder or publishes a client file.
 +use std::{path::Path, time::{Duration, Instant}};
@@ -9783,6 +9873,30 @@ index 0000000..bd10a3b
 +            BuildSourceOpening::ReplayRequired { root } if root == scope.root =>
 +                replay_required(stream, scope).await,
 +            _ => Err("typed compiler could not acquire the original selected source".into()),
++        }
++    }).await?
++}
++
++#[cfg(feature = "internal-checker")]
++pub(super) async fn selected_typed_check_preparation(
++    root: &Path, target: &str, profile: &str, activating: SelectedBuildOwner,
++    limits: BaseCstAdmissionLimits, storage: &SourceStorageWorker,
++    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
++) -> Result<()> {
++    use super::typed_comptime_delivery::{replay_required, serve_typed_check_preparation, Scope};
++    use wosy_daemon::BuildSourceOpening;
++    let budget = activating.artifact_byte_budget.ok_or("typed Check has no selected preparation budget")?;
++    let selection = selected(root, target, activating.source_root)?;
++    let scope = Scope { root: selection.root, profile: profile.to_owned(), sequence: activating.operation_sequence };
++    let deadline = tokio::time::Instant::now().checked_add(activating.deadline_budget)
++        .ok_or("typed Check deadline overflow")?;
++    tokio::time::timeout_at(deadline, async {
++        match storage.open_recoverable_build_diagnostics(selection, None, limits, activating.deadline_budget).await? {
++            BuildSourceOpening::Opened { session, .. } =>
++                serve_typed_check_preparation(stream, &session, scope, limits, budget).await,
++            BuildSourceOpening::ReplayRequired { root } if root == scope.root =>
++                replay_required(stream, scope).await,
++            _ => Err("typed Check could not acquire the selected source".into()),
 +        }
 +    }).await?
 +}
@@ -9971,10 +10085,10 @@ index 0000000..bd10a3b
 +}
 diff --git a/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
-index 0000000..11eaddc
+index 0000000..558b1f3
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_builder_client.rs
-@@ -0,0 +1,450 @@
+@@ -0,0 +1,532 @@
 +use std::{fs::File, future::Future, path::PathBuf, time::Duration};
 +use tokio::io::{AsyncRead, AsyncWrite};
 +use wosy_cli::source_state::{
@@ -10030,7 +10144,7 @@ index 0000000..11eaddc
 +/// Activate a framed rooted Build operation after verifying the same
 +/// installed companion inode as Parse and Check, without a side process.
 +#[derive(Clone, Copy)]
-+pub(super) enum BuildCommand { PrepareDelta, Replay, Inputs, DeclaredInputs { max_bytes: usize }, TypedInputs { max_bytes: usize } }
++pub(super) enum BuildCommand { PrepareDelta, Replay, Inputs, DeclaredInputs { max_bytes: usize }, TypedInputs { max_bytes: usize }, TypedCheckPreparation { max_bytes: usize } }
 +
 +pub(super) async fn activate(
 +    owner: File, selected: BuildSourceSelection, profile: &str, lifetime: Duration,
@@ -10069,6 +10183,7 @@ index 0000000..11eaddc
 +            BuildCommand::Inputs => "ordinary_builder_inputs",
 +            BuildCommand::DeclaredInputs { .. } => "declared_artifact_inputs",
 +            BuildCommand::TypedInputs { .. } => "typed_comptime_inputs",
++            BuildCommand::TypedCheckPreparation { .. } => "typed_check_preparation",
 +        },
 +        version: 9, root: &selected.project, target: Some(&selected.target), profile,
 +        demand: super::CheckDemand { main_flow_only: false, limit: None, dependencies: false },
@@ -10076,7 +10191,8 @@ index 0000000..11eaddc
 +        selected_build: Activation {
 +            source_root: selected.root, deadline_budget: lifetime, operation_sequence,
 +            artifact_byte_budget: match mode {
-+                BuildCommand::DeclaredInputs { max_bytes } | BuildCommand::TypedInputs { max_bytes } => Some(max_bytes),
++                BuildCommand::DeclaredInputs { max_bytes } | BuildCommand::TypedInputs { max_bytes }
++                    | BuildCommand::TypedCheckPreparation { max_bytes } => Some(max_bytes),
 +                _ => None,
 +            },
 +        },
@@ -10296,6 +10412,86 @@ index 0000000..11eaddc
 +        }
 +    }
 +    Err("typed compiler cannot replay this authored generation".into())
++}
++
++/// The configured Check still owns its normal source/diagnostic selection;
++/// this preparation returns only an exact typed input cut.
++#[cfg(feature = "internal-checker")]
++pub(super) async fn prepare_check_comptime(
++    root: &std::path::Path, target: &str, profile: &str,
++) -> Result<Option<wosy_protocol::TypedCheckInputAuthority>> {
++    use std::io::{Seek, SeekFrom};
++    use wosy_cli::source_recovery::ClientSourceLimits;
++    use wosy_project::packages::ComptimeWatchLimits;
++    use crate::typed_comptime_delivery::{Scope, TypedCheckOutput};
++    if wosy_project::SelectedComptimeTools::load(root, target, profile)?.is_none() {
++        return Ok(None);
++    }
++    let lifetime = Duration::from_secs(120);
++    let deadline = std::time::Instant::now().checked_add(lifetime).ok_or("typed Check tool deadline overflow")?;
++    let mut state = SqliteSourceState::open(root, ClientSourceLimits { nodes: usize::MAX, encoded_bytes: usize::MAX })?;
++    let (mut owner, source, mut sequence) = prepare_source(&mut state, root, target, profile, lifetime).await?;
++    let limit = wosy_protocol::CstExpansionBudget::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX);
++    let (_, sites) = source.selected_typed_site_authority(&mut state, limit)?.ok_or("typed Check source was superseded")?;
++    if sites.is_empty() { return Ok(None); }
++    use std::os::unix::fs::DirBuilderExt;
++    let parent = root.join(".wosy/comptime");
++    match std::fs::DirBuilder::new().mode(0o700).create(&parent) {
++        Ok(()) => {}
++        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
++        Err(error) => return Err(error.into()),
++    }
++    if !std::fs::symlink_metadata(&parent)?.is_dir() || parent.canonicalize()? != parent {
++        return Err("typed Check scratch parent is not an owned project directory".into());
++    }
++    let scratch = wosy_project::packages::ComptimeScratch::create(&parent)?;
++    owner.seek(SeekFrom::Start(0))?;
++    let compiler_image = wosy_protocol::compiler_image_digest(&mut owner)?;
++    owner.seek(SeekFrom::Start(0))?;
++    let max_bytes = usize::MAX;
++    for retry in [false, true] {
++        sequence += 1;
++        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
++        let mut wire = activate(owner.try_clone()?, source.selection().clone(), profile, remaining,
++            sequence, BuildCommand::TypedCheckPreparation { max_bytes }).await?;
++        let scope = Scope { root: source.selection().root, profile: profile.to_owned(), sequence };
++        let mut evidence = None;
++        let observed = &mut evidence;
++        let local = &mut state;
++        let selected = &source;
++        let scratch_dir = scratch.output_dir();
++        let projection = tokio::time::timeout(remaining, crate::typed_comptime_delivery::receive_typed_check(
++            &mut wire, scope, max_bytes, move |offer| async move {
++                let actual = wosy_cli::typed_comptime_execution::execute_selected_typed_offer(
++                    local, selected, offer, profile, scratch_dir, compiler_image,
++                    ComptimeWatchLimits { entries: usize::MAX, files: usize::MAX, content_bytes: u64::MAX },
++                    max_bytes, u64::MAX, max_bytes, Some(deadline),
++                )?;
++                *observed = Some(wosy_protocol::NodeId(actual.observation.result_root));
++                Ok(actual.terminals)
++            })).await??;
++        match projection {
++            TypedCheckOutput::Checked(body) => {
++                let result = evidence.ok_or("typed Check requested no local tools")?;
++                if body.as_slice() != result.0 || !state.capture_acknowledged_source(target)?.is_some_and(|now|
++                    now.selection() == source.selection() && now.generation() == source.generation())
++                { return Err("typed Check input receipt differs from its current source".into()); }
++                return Ok(Some(wosy_protocol::TypedCheckInputAuthority {
++                    project: source.selection().project.clone(), target: source.selection().target.clone(),
++                    source_root: source.selection().root, profile: profile.to_owned(), result,
++                }));
++            }
++            TypedCheckOutput::ReplayRequired if !retry && evidence.is_none() => {
++                let replay = state.replay_captured_source(&source)?.ok_or("typed Check source changed before replay")?;
++                sequence += 1;
++                send_replay(owner.try_clone()?, source.selection().clone(), replay, profile,
++                    deadline.saturating_duration_since(std::time::Instant::now()), sequence).await?;
++            }
++            TypedCheckOutput::NoSites => return Err("typed Check compiler did not select the authored sites".into()),
++            _ => return Err("typed Check did not acquire the exact current source".into()),
++        }
++    }
++    Err("typed Check cannot replay its selected source".into())
 +}
 +
 +/// Acquire all compiler-authorized variants before considering an artifact
@@ -11570,10 +11766,10 @@ index fff169d..7c18478 100644
          // complete hash-checked closure, regardless of this budget receipt.
 diff --git a/crates/wosy-cli/src/typed_comptime_delivery.rs b/crates/wosy-cli/src/typed_comptime_delivery.rs
 new file mode 100644
-index 0000000..761a69a
+index 0000000..410af5b
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_delivery.rs
-@@ -0,0 +1,954 @@
+@@ -0,0 +1,1024 @@
 +//! A selected typed compiler conversation. Framed commitments are received
 +//! before acknowledging any raw bodies; a queued frame therefore cannot
 +//! accidentally absorb bytes from the next stream phase.
@@ -12048,6 +12244,42 @@ index 0000000..761a69a
 +    Ok(())
 +}
 +
++/// Installer preflight: the only terminal body is the receipt for the
++/// persisted typed inputs. It cannot supply a Check verdict or a binary.
++#[cfg(feature = "internal-checker")]
++pub async fn serve_typed_check_preparation(
++    wire: &mut (impl AsyncRead + AsyncWrite + Unpin), owner: &wosy_daemon::BuildDiagnosticSession<'_>,
++    scope: Scope, limits: wosy_daemon::BaseCstAdmissionLimits, budget: usize,
++) -> Result<()> {
++    let active = scope.clone();
++    let exchange = &mut *wire;
++    let mut source = None;
++    let confirmed = &mut source;
++    let offered = std::sync::atomic::AtomicBool::new(false);
++    let offered_flag = &offered;
++    let checked = owner.retain_typed_inputs_for_configured_check(scope.profile.clone(), limits, budget,
++        move |offer| async move {
++            let terminal = exchange_selected_evaluators(exchange, active, offer, budget, true, offered_flag).await?;
++            let members = terminal.sites.iter().map(|site| (site.site.clone(), site.shape,
++                NodeId(*blake3::hash(&site.stdout).as_bytes()))).collect();
++            *confirmed = Some((terminal.configuration, terminal.authored_cst, members));
++            Ok(terminal)
++        }).await?;
++    if let Some(receipt) = checked {
++        let (configuration, authored_cst, members) = source.ok_or("typed Check preparation has no confirmed source")?;
++        send(wire, &FinalCheck { scope: scope.clone(), configuration, authored_cst, members,
++            report: Body { digest: NodeId(*blake3::hash(&receipt.0).as_bytes()), length: receipt.0.len() } }).await?;
++        expect_ack(wire, &scope, Phase::FinalCheck).await?;
++        wire.write_all(&receipt.0).await?;
++    } else if offered.load(std::sync::atomic::Ordering::Relaxed) || !owner.source_is_current() {
++        return Err("typed Check source lease expired before its preparation receipt".into());
++    } else {
++        send(wire, &Opening::NoSites { scope }).await?;
++    }
++    wire.shutdown().await?;
++    Ok(())
++}
++
 +#[cfg(feature = "internal-checker")]
 +pub async fn receive_typed_check<W, Execute, Execution>(
 +    wire: &mut W, scope: Scope, budget: usize, execute: Execute,
@@ -12147,14 +12379,14 @@ index 0000000..761a69a
 +artifact = "Main"
 +[targets.app.artifacts.main.profiles.dev]
 +backend = "llvm"
-+output = "wasm-wasip1"
++output = "wasm-wasip2"
 +builder = "fixture"
 +run_runner = "fixture"
 +[targets.app.artifacts.exported]
 +artifact = "Exported"
 +[targets.app.artifacts.exported.profiles.dev]
 +backend = "llvm"
-+output = "wasm-wasip1"
++output = "wasm-wasip2"
 +builder = "fixture"
 +run_runner = "fixture"
 +[targets.app.artifacts.exported.profiles.dev.exports]
@@ -12427,6 +12659,40 @@ index 0000000..761a69a
 +            let selection = client_state.capture_acknowledged_source("app")?.ok_or("missing selected test project")?;
 +            let one = NonZeroUsize::MIN;
 +            let worker = wosy_daemon::SourceStorageWorker::new(store.clone(), tokio::runtime::Handle::current(), one, one, one)?;
++            if sequence == 1 {
++                let prepare = worker.open_build_diagnostics(selection.selection().clone(), Duration::from_secs(30)).await?
++                    .ok_or("fixture could not open cold Check preparation")?;
++                let scope = Scope { root: stage.root, profile: "dev".into(), sequence: 81 };
++                let (mut server, mut client) = tokio::io::duplex(64);
++                let mut result = None;
++                let result_sink = &mut result;
++                let selected = &selection;
++                let state = &mut client_state;
++                let parent = root.as_path();
++                let execute = |offer| async move {
++                    let obtained = execute_selected_typed_offer(
++                        state, selected, offer, "dev", parent, NodeId([14; 32]),
++                        ComptimeWatchLimits { entries: 32, files: 32, content_bytes: 1 << 20 },
++                        1 << 20, 1 << 20, 1 << 20,
++                        Some(std::time::Instant::now() + Duration::from_secs(20)),
++                    )?;
++                    *result_sink = Some((NodeId(obtained.observation.result_root), NodeId(obtained.observation.configuration_inputs)));
++                    Ok(obtained.terminals)
++                };
++                let (sent, got) = tokio::time::timeout(Duration::from_secs(32), async {
++                    tokio::join!(serve_typed_check_preparation(&mut server, &prepare, scope.clone(), limits, 1 << 20),
++                        receive_typed_check(&mut client, scope, 1 << 20, execute))
++                }).await?;
++                sent?;
++                let TypedCheckOutput::Checked(receipt) = got? else { return Err("cold Check preparation sent no receipt".into()); };
++                let (result, configuration) = result.ok_or("local Check preparation did not receive authentic tool results")?;
++                assert_eq!(receipt.as_slice(), result.0);
++                assert!(!root.join("final-builds").exists());
++                assert!(prepare.check_comptime_embeddings("app".into(), "dev".into(), result, configuration, limits, 1 << 20)
++                    .await?.is_some());
++                assert!(prepare.check_comptime_embeddings("app".into(), "dev".into(), result, NodeId([231; 32]), limits, 1 << 20)
++                    .await.is_err());
++            }
 +            let owner = worker.open_build_diagnostics(selection.selection().clone(), Duration::from_secs(30)).await?
 +                .ok_or("fixture could not open current source")?;
 +            let scope = Scope { root: stage.root, profile: "dev".into(), sequence };
@@ -12508,7 +12774,7 @@ index 0000000..761a69a
 +                first = Some((out.output().digest, out.output().llvm.clone()));
 +            }
 +        }
-+        assert_eq!(std::fs::read_to_string(root.join("evaluator-builds"))?, "build\nbuild\nbuild\n");
++        assert_eq!(std::fs::read_to_string(root.join("evaluator-builds"))?, "build\nbuild\nbuild\nbuild\n");
 +        assert_eq!(std::fs::read_to_string(root.join("final-builds"))?, "build\nbuild\n");
 +        Arc::into_inner(store).ok_or("fixture retained an evaluator owner")?.close().await?;
 +        let reopened = Arc::new(wosy_daemon::SourceStore::open(&root.join("graph"), 1 << 20)?);
@@ -15815,7 +16081,7 @@ index ec8f8ca..9f05632 100644
          let mut body = derive_block(&site.block);
          if supported_type(&result_type) {
 diff --git a/crates/wosy-compiler/src/scalar/comptime/stdout.rs b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
-index 2666134..ae17b1a 100644
+index 2666134..3d6bd06 100644
 --- a/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 +++ b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 @@ -1,6 +1,6 @@
@@ -15826,7 +16092,7 @@ index 2666134..ae17b1a 100644
      derive_block, prepare_scalar_project, root_receiver_and_initializer, single_binding_type, span_of,
      BoundedStartupWasip1Evaluator, ClosedComptimeFragment, ClosedComptimeRejection, RootInitializer,
      ScalarBlockItem, ScalarExpression,
-@@ -126,12 +126,75 @@ struct OrdinaryOccurrence {
+@@ -126,12 +126,76 @@ struct OrdinaryOccurrence {
      initializer: CstNode,
  }
 
@@ -15860,6 +16126,7 @@ index 2666134..ae17b1a 100644
 +        if &*authored != cst.root.green().as_ref() {
 +            return Err(Error::Emitter("typed Check values belong to another authored tree".into()));
 +        }
++        if values.is_empty() { return Ok(None); }
 +        let mut placed = Vec::new();
 +        for (span, value) in values {
 +            let site = cst.root.descendants().find(|n| n.kind() == SyntaxKind::ComptimeExpr
@@ -15903,7 +16170,7 @@ index 2666134..ae17b1a 100644
              id, max_authored_source_bytes, max_stdout)
      }
 
-@@ -159,6 +222,114 @@ impl PreparedWasip1ComptimeContinuation {
+@@ -159,6 +223,112 @@ impl PreparedWasip1ComptimeContinuation {
          terminals: &[(&Self, &[u8], usize)],
          exports: Option<&std::collections::BTreeMap<String, String>>,
      ) -> Result<LlvmPartition, ClosedComptimeRejection> {
@@ -15993,19 +16260,17 @@ index 2666134..ae17b1a 100644
 +        terminals: &[(&Self, &[u8], usize)],
 +    ) -> Result<CheckComptimeEmbeddings, ClosedComptimeRejection> {
 +        let (files, _, _) = Self::bind_typed_stdout_using(terminals, |_, _, cst, embeddings| {
-+            if embeddings.is_empty() { return Ok(None); }
 +            let values = embeddings.iter().map(|item| Ok((
 +                wosy_syntax::byte_span(item.site),
 +                serde_json::to_vec(item.value).map_err(|e| ClosedComptimeRejection::Emitter(e.to_string()))?,
 +            ))).collect::<Result<Vec<_>, ClosedComptimeRejection>>()?;
-+            Ok(Some((cst.source.clone(), (cst.root.green().into_owned(), values))))
++            Ok((cst.source.clone(), (cst.root.green().into_owned(), values)))
 +        })?;
 +        let mut admitted = HashMap::new();
 +        for (file, _) in files {
-+            if let Some((source, entry)) = file? {
-+                if admitted.insert(source, entry).is_some() {
-+                    return Err(ClosedComptimeRejection::Emitter("duplicate typed Check source".into()));
-+                }
++            let (source, entry) = file?;
++            if admitted.insert(source, entry).is_some() {
++                return Err(ClosedComptimeRejection::Emitter("duplicate typed Check source".into()));
 +            }
 +        }
 +        Ok(CheckComptimeEmbeddings(admitted))
@@ -16018,7 +16283,7 @@ index 2666134..ae17b1a 100644
          use ClosedComptimeRejection as Error;
          let Some((basis, _, _)) = terminals.first() else { return Err(Error::InvalidParse); };
          let (entry, _) = basis.sources.first().ok_or(Error::InvalidParse)?;
-@@ -175,42 +346,33 @@ impl PreparedWasip1ComptimeContinuation {
+@@ -175,42 +345,33 @@ impl PreparedWasip1ComptimeContinuation {
              {
                  return Err(Error::Emitter("typed terminals belong to different authored source graphs".into()));
              }
@@ -16076,7 +16341,7 @@ index 2666134..ae17b1a 100644
  }
 
  /// Keep the exact selected CST handles used by the ordinary evaluator.
-@@ -222,17 +384,35 @@ pub fn prepare_wasip1_comptime_continuation(
+@@ -222,17 +383,35 @@ pub fn prepare_wasip1_comptime_continuation(
      max_authored_source_bytes: usize,
      max_stdout: usize,
  ) -> Result<PreparedWasip1ComptimeContinuation, ClosedComptimeRejection> {
@@ -16114,7 +16379,7 @@ index 2666134..ae17b1a 100644
      let layout = ScalarTargetLayout::WASM32;
      let (output, llvm, occurrence) = prepare(borrowed, order.to_vec(), id, layout,
          Delivery::Wasip1 { max_authored_source_bytes, max_stdout }, true)?;
-@@ -308,9 +488,7 @@ fn prepare(
+@@ -308,9 +487,7 @@ fn prepare(
              _ => {}
          }
      }
@@ -16125,7 +16390,7 @@ index 2666134..ae17b1a 100644
      if !diagnostics.is_empty() { return Err(Error::OrdinaryDiagnostics(diagnostics)); }
      let block = derive_block(&site.block);
      if block.final_expressions().count() != 1 || !matches!(block.items.last(), Some(ScalarBlockItem::Expression(_))) {
-@@ -324,17 +502,22 @@ fn prepare(
+@@ -324,17 +501,22 @@ fn prepare(
      let value = ScalarExpression::Block(block);
      let mut modules = sources.into_iter().enumerate().map(|(index, (fresh, namespaces))| {
          let source = fresh.result().canonical_cst();
@@ -16152,7 +16417,7 @@ index 2666134..ae17b1a 100644
              embeddings.extend(siblings.iter().map(|(site, expression, value)| EmbeddedComptimeExpression { site, expression, value }));
              derive_scalar_declarations_with_embeddings(source, &embeddings)
          } else {
-@@ -382,7 +565,7 @@ fn prepare(
+@@ -382,7 +564,7 @@ fn prepare(
                          },
                      },
                      parameters: Vec::new(), parameter_spans: Vec::new(), generic_parameters: Vec::new(),
@@ -16161,7 +16426,7 @@ index 2666134..ae17b1a 100644
                  }));
              }
          }
-@@ -509,10 +692,28 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
+@@ -509,10 +691,28 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
  #[derive(Debug)]
  struct ShapePlan {
      nodes: Vec<Shape>,
@@ -16191,7 +16456,7 @@ index 2666134..ae17b1a 100644
  impl ShapePlan {
      fn scalar(shape: Shape) -> Self {
          Self { nodes: vec![shape], nominal: vec![None], root: 0 }
-@@ -524,7 +725,7 @@ impl ShapePlan {
+@@ -524,7 +724,7 @@ impl ShapePlan {
          fn length(out: &mut impl Write, value: usize) -> io::Result<()> {
              out.write_all(&(value as u64).to_le_bytes())
          }
@@ -16200,7 +16465,7 @@ index 2666134..ae17b1a 100644
          length(out, self.nodes.len())?;
          length(out, self.root)?;
          for (shape, nominal) in self.nodes.iter().zip(&self.nominal) {
-@@ -604,7 +805,7 @@ fn shape_for<'a>(
+@@ -604,7 +804,7 @@ fn shape_for<'a>(
                                  if let Some(fields) = text_fields {
                                      fields.insert(id.clone(), [&data.id, &length.id]);
                                  }
@@ -16209,7 +16474,7 @@ index 2666134..ae17b1a 100644
                              } else {
                                  memo.insert(&structure.id, Visit::Active);
                                  tasks.push(Task::Struct(structure));
-@@ -624,12 +825,12 @@ fn shape_for<'a>(
+@@ -624,12 +824,12 @@ fn shape_for<'a>(
                  let first = results.len().checked_sub(structure.fields.len())?;
                  let fields = structure.fields.iter().zip(results.drain(first..))
                      .map(|(field, index)| (Arc::from(field.name.as_str()), index)).collect();
@@ -19060,7 +19325,7 @@ index 1f659ed..0fb5a46 100644
 
  struct BoundedDeclarationBytes<'a> {
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
-index df53c57..0342af9 100644
+index df53c57..e888b23 100644
 --- a/crates/wosy-daemon/src/build_session.rs
 +++ b/crates/wosy-daemon/src/build_session.rs
 @@ -27,6 +27,81 @@ pub struct BuildDiagnosticSession<'a> {
@@ -19157,12 +19422,10 @@ index df53c57..0342af9 100644
      /// An expired or released lease cannot be renewed.
      pub fn renew(&self) -> bool { self.lease.renew() }
 
-@@ -751,10 +831,431 @@ impl BuildDiagnosticSession<'_> {
-     pub async fn project_named_root_artifact(
-         &self, profile: String, artifact: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
+@@ -753,8 +833,475 @@ impl BuildDiagnosticSession<'_> {
      ) -> Result<super::RootedNamedArtifactProjection> {
-+        let slot = self.worker.try_slot()?;
-+        let lease = Arc::clone(&self.lease);
+         let slot = self.worker.try_slot()?;
+         let lease = Arc::clone(&self.lease);
 +        let (_observer, cancellation) = QueryCancellation::observe_before(self.hard_deadline());
 +        self.worker.spawn_reserved_query(slot, Some(cancellation.clone()), move |worker| async move {
 +            let leasing = lease.clone();
@@ -19222,19 +19485,22 @@ index df53c57..0342af9 100644
 +    #[cfg(all(target_os = "linux", feature = "internal-checker"))]
 +    #[doc(hidden)]
 +    pub async fn check_comptime_embeddings(
-+        &self, target: String, profile: String, result: NodeId,
++        &self, target: String, profile: String, result: NodeId, configuration: NodeId,
 +        limits: BaseCstAdmissionLimits, budget: usize,
 +    ) -> Result<Option<wosy_compiler::CheckComptimeEmbeddings>> {
 +        let Some(runtime) = super::current_compiler_runtime_fingerprint() else { return Ok(None); };
 +        let slot = self.worker.try_slot()?;
 +        let lease = self.lease.clone();
-+        self.worker.spawn_reserved(slot, move |store| {
+         self.worker.spawn_reserved(slot, move |store| {
+-            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
 +            let Some(terminals) = store.restore_validated_typed_terminals(&lease, &target, &profile, result, runtime, budget)?
 +                else { return Ok(None); };
 +            let Some(plan) = store.prepare_rooted_typed_comptime_plan(
 +                &lease, &profile, limits, budget, super::rooted_comptime::TypedProjection::Check,
 +            )? else { return Ok(None); };
-+            if plan.target != target { return Err("typed input target differs from the Check context".into()); }
++            if plan.target != target || plan.configuration != configuration {
++                return Err("typed input target or resolved configuration differs from configured Check".into());
++            }
 +            let inputs = selected_typed_check_inputs(&plan, &terminals, budget)?;
 +            let values = wosy_compiler::PreparedWasip1ComptimeContinuation::admit_check_comptime_embeddings(&inputs)
 +                .map_err(|e| format!("cannot transfer canonical Check value bindings: {e:?}"))?;
@@ -19487,6 +19753,50 @@ index df53c57..0342af9 100644
 +        Execute: FnOnce(RootedTypedEvaluatorOffer) -> Execution,
 +        Execution: std::future::Future<Output = Result<RootedTypedEvaluatorTerminals>>,
 +    {
++        self.run_rooted_typed_check_preparation(profile, limits, budget, execute, move |plan, results| {
++            let outcome = run_configured_typed_proofs(plan, &results.sites, scope, budget)?;
++            Ok(project(outcome))
++        }).await
++    }
++
++    /// Seal a local tool result independently from Build and from the
++    /// symbolic projection. The configured Check can open that exact
++    /// result later, while this activation never runs the symbolic checker.
++    #[cfg(all(target_os = "linux", feature = "internal-checker"))]
++    #[doc(hidden)]
++    pub async fn retain_typed_inputs_for_configured_check<Execute, Execution>(
++        &self, profile: String, limits: BaseCstAdmissionLimits, budget: usize, execute: Execute,
++    ) -> Result<Option<NodeId>>
++    where
++        Execute: FnOnce(RootedTypedEvaluatorOffer) -> Execution,
++        Execution: std::future::Future<Output = Result<RootedTypedEvaluatorTerminals>>,
++    {
++        if super::current_compiler_runtime_fingerprint().is_none() {
++            return Err("typed Check cannot bind persistent values to its compiler image".into());
++        }
++        self.run_rooted_typed_check_preparation(profile, limits, budget, execute, move |plan, results| {
++            let proof = results.proof.as_ref().ok_or("Check has no exact evaluator receipt")?;
++            let inputs = selected_typed_check_inputs(plan, &results.sites, budget)?;
++            // Validate the canonical result shape and bytes before opening
++            // any durable graph node. No proof result or Build artifact is
++            // computed by this adapter.
++            wosy_compiler::PreparedWasip1ComptimeContinuation::admit_check_comptime_embeddings(&inputs)
++                .map_err(|e| format!("typed Check preflight rejected its values: {e:?}"))?;
++            Ok(NodeId(proof.result_root))
++        }).await
++    }
++
++    #[cfg(all(target_os = "linux", feature = "internal-checker"))]
++    async fn run_rooted_typed_check_preparation<T, Execute, Execution>(
++        &self, profile: String, limits: BaseCstAdmissionLimits, budget: usize, execute: Execute,
++        project: impl FnOnce(&super::rooted_comptime::RootedTypedComptimePlan, &RootedTypedEvaluatorTerminals)
++            -> Result<T> + Send + 'static,
++    ) -> Result<Option<T>>
++    where
++        T: Send + 'static,
++        Execute: FnOnce(RootedTypedEvaluatorOffer) -> Execution,
++        Execution: std::future::Future<Output = Result<RootedTypedEvaluatorTerminals>>,
++    {
 +        let slot = self.worker.try_slot()?;
 +        let lease = self.lease.clone();
 +        let (deliver, offer) = tokio::sync::oneshot::channel();
@@ -19497,11 +19807,11 @@ index df53c57..0342af9 100644
 +            let Some((results, _)) = accept_rooted_evaluator_terminals(
 +                &plan, &profile, budget, || lease.finish_current(|| ()).is_some(), deliver, terms,
 +            )? else { return Ok(None); };
-+            let outcome = run_configured_typed_proofs(&plan, &results.sites, scope, budget)?;
++            let outcome = project(&plan, &results)?;
 +            // Return the verified evidence only after the compiler has decoded
 +            // it for this target and the lease is still current.
 +            Ok(lease.finish_current(|| (
-+                project(outcome), plan.target, profile,
++                outcome, plan.target, profile,
 +                results.proof.map(|proof| (proof, results.sites)),
 +            )))
 +        });
@@ -19558,10 +19868,9 @@ index df53c57..0342af9 100644
 +    pub async fn load_inspected_declared_artifact(
 +        &self, selected: super::RetainedDeclaredArtifact,
 +    ) -> Result<Vec<u8>> {
-         let slot = self.worker.try_slot()?;
-         let lease = Arc::clone(&self.lease);
-         self.worker.spawn_reserved(slot, move |store| {
--            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
++        let slot = self.worker.try_slot()?;
++        let lease = Arc::clone(&self.lease);
++        self.worker.spawn_reserved(slot, move |store| {
 +            store.load_declared_body_for_lease(&lease, &selected)
 +        }).await?
 +    }
@@ -19590,7 +19899,7 @@ index df53c57..0342af9 100644
          }).await?
      }
 
-@@ -798,6 +1299,29 @@ impl BuildDiagnosticSession<'_> {
+@@ -798,6 +1345,29 @@ impl BuildDiagnosticSession<'_> {
          }).await?
      }
 
@@ -19620,7 +19929,7 @@ index df53c57..0342af9 100644
      pub(super) async fn dispatch_framed(&self, request: BuildDiagnosticRequest) -> Result<BuildDiagnosticResponse<Diagnostic>> {
          self.dispatch(request).await
      }
-@@ -897,6 +1421,117 @@ async fn prepare_leased<'a>(
+@@ -897,6 +1467,117 @@ async fn prepare_leased<'a>(
      worker.store.prepare_configured(snapshot, profile, Some(worker), Some(lease)).await
  }
 
@@ -19738,7 +20047,7 @@ index df53c57..0342af9 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -1074,6 +1709,21 @@ mod tests {
+@@ -1074,6 +1755,21 @@ mod tests {
      }
  }
 
@@ -20552,10 +20861,10 @@ index 5c3b482..e9ff5cd 100644
              image, PROTECTED, limit, &mut marks)?;
          walk(&mut reader, candidates.iter().map(|&root| (root, WalkOrigin::Published)),
 diff --git a/crates/wosy-daemon/src/rooted_comptime.rs b/crates/wosy-daemon/src/rooted_comptime.rs
-index 0193c85..3392c43 100644
+index 0193c85..83e89b5 100644
 --- a/crates/wosy-daemon/src/rooted_comptime.rs
 +++ b/crates/wosy-daemon/src/rooted_comptime.rs
-@@ -18,6 +18,112 @@ use wosy_compiler::{
+@@ -18,6 +18,115 @@ use wosy_compiler::{
  use wosy_protocol::{source_preparation_parts, CstKindEncoding, FileKey, NodeId};
  use wosy_syntax::{FreshParseResult, SourceSpan};
 
@@ -20633,7 +20942,10 @@ index 0193c85..3392c43 100644
 +        // occurrence order, not from module graph traversal or tool completion.
 +        sites.sort_by(|(left, _, _, _), (right, _, _, _)| (left != &config.entry, left).cmp(&(right != &config.entry, right)));
 +        let Some(((first_key, first_source, first, qualified), rest)) = sites.split_first() else { return Ok(None); };
-+        if selected.backend != "llvm" || selected.output != "wasm-wasip1" {
++        // These ordinary WASI outputs use the same compiler target layout
++        // and core IR ABI. The consuming target's evaluator is separate
++        // and still uses the explicitly staged wasm32 Preview 1 tool ABI.
++        if selected.backend != "llvm" || !matches!(selected.output.as_str(), "wasm-wasip1" | "wasm-wasip2") {
 +            return Err("selected authored comptime sites require an explicit evaluator layout supported by this compiler".into());
 +        }
 +        let mut artifacts = std::collections::BTreeMap::new();
@@ -23683,7 +23995,7 @@ index a7c2a89..479fb23 100644
 +    }
 +}
 diff --git a/crates/wosy-protocol/src/lib.rs b/crates/wosy-protocol/src/lib.rs
-index acc34ef..3617329 100644
+index acc34ef..66baa01 100644
 --- a/crates/wosy-protocol/src/lib.rs
 +++ b/crates/wosy-protocol/src/lib.rs
 @@ -7,7 +7,8 @@ use wosy_project::{ArtifactProfile, ByteSpan, PackageRelativePath, SourceIdentit
@@ -23786,6 +24098,23 @@ index acc34ef..3617329 100644
  }
 
  #[derive(Deserialize, Serialize)]
+@@ -629,3 +683,16 @@ pub mod main_flow_check;
+ pub mod canonical_check_snapshot;
+
+ pub mod canonical_check_value;
++
++
++/// A configured Check may select an exact observed typed comptime result.
++/// This receipt conveys selection, never authority over the authored input.
++#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
++#[serde(deny_unknown_fields)]
++pub struct TypedCheckInputAuthority {
++    pub project: String,
++    pub target: String,
++    pub source_root: NodeId,
++    pub profile: String,
++    pub result: NodeId,
++}
 diff --git a/crates/wosy-syntax/Cargo.toml b/crates/wosy-syntax/Cargo.toml
 index 18a7c04..4b58610 100644
 --- a/crates/wosy-syntax/Cargo.toml
