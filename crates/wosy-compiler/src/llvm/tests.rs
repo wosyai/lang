@@ -903,7 +903,7 @@ fn emit_initializer_test_input(
             input,
             &|reservations| build.aggregate(reservations),
             &|module, item, arm, _| build.reference_cfg(module, item, arm),
-            None,
+            Some(build),
             super::PartitionMetadata::Full,
             &[],
         ),
@@ -1745,6 +1745,26 @@ fn fresh_or_null_checked_return_releases_only_live_caller_allocation() {
     }
 }
 
+fn checked_owner_bit(ir: &str, position: usize) -> Option<&str> {
+    let slot = format!("ptr %checked_return_owner_{position},");
+    for line in ir.lines() {
+        let Some((receipt, load)) = line.trim().split_once(" = load { i1, ptr, ptr, ptr }, ") else {
+            continue;
+        };
+        if !load.starts_with(&slot) {
+            continue;
+        }
+        let extraction = format!("extractvalue {{ i1, ptr, ptr, ptr }} {receipt}, 0");
+        if let Some(name) = ir.lines().find_map(|line| {
+            let (name, instruction) = line.trim().split_once(" = ")?;
+            (instruction == extraction).then_some(name)
+        }) {
+            return Some(name);
+        }
+    }
+    None
+}
+
 #[test]
 fn mixed_fresh_and_borrowed_return_materializes_only_fresh_branch() {
     let source = SourceIdentity::new(
@@ -1778,7 +1798,7 @@ fn mixed_fresh_and_borrowed_return_materializes_only_fresh_branch() {
                 "{llvm}"
             );
             assert!(llvm.contains("return_owner_0 = phi i1"), "{llvm}");
-            assert!(llvm.contains("checked_return_owned_0 = load i1"), "{llvm}");
+            assert!(checked_owner_bit(&llvm, 0).is_some(), "{llvm}");
             assert!(llvm.contains("return_result_owned = and i1"), "{llvm}");
         }
     }
@@ -1821,7 +1841,7 @@ fn mixed_multi_output_checked_returns_transfer_each_owner_independently() {
                     "{llvm}"
                 );
                 assert!(
-                    llvm.contains(&format!("checked_return_owned_{position} = load i1")),
+                    checked_owner_bit(&llvm, position).is_some(),
                     "{llvm}"
                 );
             }
@@ -1869,7 +1889,7 @@ fn joined_local_and_forwarded_checked_assignment_returns_by_runtime_owner() {
                 .to_text(),
         ] {
             assert!(llvm.contains("return_result_owned"), "{llvm}");
-            assert!(llvm.contains("checked_return_owned_0"), "{llvm}");
+            assert!(checked_owner_bit(&llvm, 0).is_some(), "{llvm}");
         }
     }
 }
@@ -2823,7 +2843,7 @@ fn checked_core_free_releases_backing_once_and_preserves_raw_abi_on_both_targets
             );
             assert!(
                 checked
-                    .contains("br i1 %allocation_live, label %release.live, label %release.next"),
+                    .contains("br i1 %array_owner_has_backing, label %release.live, label %release.next"),
                 "{llvm}"
             );
             assert!(!checked.contains("@core.free"), "{llvm}");
@@ -3359,12 +3379,12 @@ fn emits_typed_invalidation_and_rebind_effects_in_both_pipelines_and_targets() {
             );
             assert!(
                 discard
-                    .contains("br i1 %allocation_live, label %release.live, label %release.next"),
+                    .contains("br i1 %array_owner_has_backing, label %release.live, label %release.next"),
                 "{llvm}"
             );
             assert!(
                 discard.find("store i1 false, ptr %bytes_live").unwrap()
-                    < discard.find("br i1 %allocation_live").unwrap(),
+                    < discard.find("br i1 %array_owner_has_backing").unwrap(),
                 "{llvm}"
             );
             assert!(!discard.contains("@core.invalidate"), "{llvm}");
@@ -3429,7 +3449,7 @@ fn invalidation_of_joined_alias_selects_exact_runtime_owner_on_both_targets() {
             );
             assert_eq!(
                 llvm.lines()
-                    .filter(|line| line.contains("br i1 %allocation_live"))
+                    .filter(|line| line.contains("br i1 %array_owner_has_backing"))
                     .count(),
                 2,
                 "{llvm}"
@@ -4039,12 +4059,12 @@ Event(u64) enum_copied = fn(length) { Event[length] events; events[0] = Event::s
                 let loaded = body
                     .rfind(&format!("load {output}, ptr"))
                     .expect("result load");
-                let release = body.find(release).unwrap();
-                let returned = body.find(&format!("ret {output} ")).expect("value return");
-                assert!(
-                    allocation < loaded && loaded < release && release < returned,
-                    "{name}: {body}"
-                );
+                let decision = body.find("br i1 %array_owner_has_backing").expect("release decision");
+                let continuation = body.split_once("\nrelease.next:").expect("release continuation").1;
+                let (header, next) = continuation.split_once('\n').unwrap();
+                assert!(header.contains("%array.release.done"), "{name}: {body}");
+                assert!(next.split("\n\n").next().unwrap().contains(&format!("ret {output} ")), "{name}: {body}");
+                assert!(allocation < loaded && loaded < decision, "{name}: {body}");
             }
         }
     }
@@ -4310,11 +4330,15 @@ fn runtime_array_group_captures_previous_releases_before_installs_on_both_routes
                     for (index, line) in live {
                         assert!(index < first_release, "{case} {route}: {llvm}");
                         let bit = line.split_whitespace().next().unwrap();
+                        let guard = lines.iter().find_map(|line| {
+                            let (name, operands) = line.trim().split_once(" = and i1 ")?;
+                            operands.starts_with(&format!("{bit}, %runtime_array_owner_is_live")).then_some(name)
+                        }).expect("previous ownership combines live flag and non-null backing");
                         assert_eq!(
                             lines
                                 .iter()
                                 .filter(|line| line
-                                    .contains(&format!("br i1 {bit}, label %release.live")))
+                                    .contains(&format!("br i1 {guard}, label %release.live")))
                                 .count(),
                             1,
                             "{case} {route}: {llvm}"
@@ -9333,10 +9357,7 @@ struct copy Cell { u8 value; }
                 .expect("nullable owner merge");
             assert_eq!(phi.matches("[ true,").count(), 2, "{nullable}");
             let mixed = body("mixed");
-            let flag = mixed.lines().find_map(|line| {
-                let (name, _) = line.trim_start().split_once(" = load i1, ")?;
-                name.starts_with("%checked_return_owned_0").then_some(name)
-            }).expect("exact owner flag from callee");
+            let flag = checked_owner_bit(mixed, 0).expect("exact owner flag from callee");
             let phi = mixed.lines()
                 .find(|line| line.contains("return_owner_0 = phi i1"))
                 .expect("mixed owner merge");
@@ -9717,9 +9738,12 @@ Sample(u64) read_sample = fn(length) {
                 .expect("authenticated value-returning definition").1.split_once("\n}").unwrap().0;
             let field = body.find("load i8, ptr").expect("read the copied field");
             let capture = body.find("load [1 x i8], ptr").expect("capture the result bytes");
-            let release = body.find("call void @__wosy_core_free").expect("release the local backing");
-            let ret = body.find("ret [1 x i8]").expect("return captured bytes");
-            assert!(field < capture && capture < release && release < ret, "{body}");
+            let decision = body.find("br i1 %array_owner_has_backing").expect("release decision");
+            let continuation = body.split_once("\nrelease.next:").expect("release continuation").1;
+            let (header, next) = continuation.split_once('\n').unwrap();
+            assert!(header.contains("%array.release.done"), "{body}");
+            assert!(next.split("\n\n").next().unwrap().contains("ret [1 x i8]"), "{body}");
+            assert!(field < capture && capture < decision, "{body}");
             assert_eq!(body.matches("call void @__wosy_core_free").count(), 1, "{body}");
         }
     }
@@ -10187,9 +10211,13 @@ u64() measure = fn {
             let definition = llvm.lines().find(|line| line.starts_with("define ") && line.contains(&signature)).expect("field check");
             let body = llvm.split_once(definition).unwrap().1.split_once("\n}").unwrap().0;
             let capture = body.find("runtime_array_field_previous = load").expect("captured old descriptor");
-            let release = body.find("call void @__wosy_core_free").expect("retired old data");
-            let install = body.rfind("store { ptr, i64, ptr, ptr, ptr }").expect("installed replacement");
-            assert!(capture < release && release < install, "{body}");
+            let decision = body.find("br i1 %field_previous_eligible").expect("release decision");
+            let continuation = body.split_once("\nrelease.next:").expect("release continuation").1;
+            let (header, next) = continuation.split_once('\n').unwrap();
+            assert!(header.contains("%array.release.done"), "{body}");
+            assert!(next.trim_start().starts_with("store { ptr, i64, ptr, ptr, ptr }"), "{body}");
+            assert!(body.contains("call void @__wosy_core_free(ptr %array_data"), "{body}");
+            assert!(capture < decision, "{body}");
         }
     }
 }
@@ -11960,7 +11988,7 @@ if (execute(false, 22) != 22 || execute(true, 24) != 61) { core.system_panic(); 
             let call = ir.lines().find(|line| line.contains("call ptr %callable_code")).expect("indirect checked call");
             assert!(call.contains("%checked_return_owner_0"), "{ir}");
             assert!(call.contains("%callable_context"), "{ir}");
-            assert!(ir.lines().any(|line| line.contains("%checked_return_owned_0") && line.contains("load i1")), "{ir}");
+            assert!(checked_owner_bit(&ir, 0).is_some(), "{ir}");
         }
     }
 }

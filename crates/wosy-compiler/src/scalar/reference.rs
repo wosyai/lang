@@ -2022,6 +2022,18 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             continue;
                         }
                     }
+                    // The legacy standalone rows lack contextual expression types.
+                    // A pointer cast still fixes its sole input to a raw pointer, so
+                    // bare null is not a checked loan until the cast's result.
+                    if position == 0
+                        && target == ResolvedCallTarget::Core(CoreOperationId::PointerCast)
+                        && matches!(&self.call_sites.plain_names, PlainNameFacts::Raw)
+                        && matches!(argument, ScalarExpression::Name { name, .. } if name == "null")
+                    {
+                        self.point(CfgPointKind::Evaluate(argument.clone()), expression_span(argument), scope, BTreeSet::new());
+                        argument_points.push(self.cursor.expect("evaluated raw pointer cast input"));
+                        continue;
+                    }
                     self.expression(argument, scope, ordinal)?;
                     argument_points.push(self.cursor.expect("evaluated call argument"));
                     if position == 0 && target == ResolvedCallTarget::Core(CoreOperationId::Free) {
