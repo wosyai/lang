@@ -11789,10 +11789,10 @@ index fff169d..7c18478 100644
          // complete hash-checked closure, regardless of this budget receipt.
 diff --git a/crates/wosy-cli/src/typed_comptime_delivery.rs b/crates/wosy-cli/src/typed_comptime_delivery.rs
 new file mode 100644
-index 0000000..a7564a4
+index 0000000..cb34a81
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_delivery.rs
-@@ -0,0 +1,1387 @@
+@@ -0,0 +1,1444 @@
 +//! A selected typed compiler conversation. Framed commitments are received
 +//! before acknowledging any raw bodies; a queued frame therefore cannot
 +//! accidentally absorb bytes from the next stream phase.
@@ -12511,15 +12511,24 @@ index 0000000..a7564a4
 +        let root = path.canonicalize()?;
 +        fs::create_dir(root.join("src"))?;
 +        fs::create_dir(root.join("scripts"))?;
++        fs::create_dir_all(root.join("helper/src"))?;
++        fs::write(root.join("helper/wosy.toml"), r#"[package]
++name = "helper"
++source_root = "src"
++[comptime.second]
++watch = ["second.input"]
++"#)?;
++        fs::write(root.join("helper/src/helper.w"), "%%start\nu32 b = comptime second { 9 };\n%%end\n")?;
++        fs::write(root.join("helper/second.input"), "owner's observed input")?;
 +        let (builder, runner) = wosy_project::packages::bundled_closed_wasi_comptime_tools();
 +        for (name, bytes) in [("build-comptime-wasi", builder), ("run-comptime-wasi", runner)] {
 +            let path = root.join("scripts").join(name);
 +            fs::write(&path, bytes)?;
 +            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
 +        }
-+        fs::write(root.join("src/main.w"), "%%start\nu32 a = comptime first { u32 n = core.comp_param(\"fixture.value\", 5); n };\nu32 b = comptime second { 9 };\nu32() read = fn { a + b };\n%%end\n")?;
++        fs::write(root.join("src/main.w"), "%%start\nhelper = namespace helper \"helper.w\";\nu32 a = comptime first { u32 n = core.comp_param(\"fixture.value\", 5); n };\nu32() read = fn { a + helper.b };\n%%end\n")?;
 +        fs::write(root.join("first.input"), "first")?;
-+        fs::write(root.join("second.input"), "second")?;
++        fs::write(root.join("consumer.second.input"), "consumer's addition")?;
 +        let manifest = r#"
 +[package]
 +name = "app"
@@ -12548,8 +12557,10 @@ index 0000000..a7564a4
 +"fixture.value" = 7
 +[comptime.first]
 +watch = ["first.input"]
-+[comptime.second]
-+watch = ["second.input"]
++[dependencies.helper]
++path = "./helper"
++[comptime."helper:second"]
++watch_add = ["consumer.second.input"]
 +"#;
 +        fs::write(root.join("wosy.toml"), manifest)?;
 +        let store = Arc::new(wosy_daemon::SourceStore::open(&root.join("graph"), 1 << 20)?);
@@ -12569,7 +12580,7 @@ index 0000000..a7564a4
 +        let worker = wosy_daemon::SourceStorageWorker::new(store.clone(), tokio::runtime::Handle::current(), one, one, one)?;
 +        let mut last = None;
 +        let mut last_keys = None;
-+        for (sequence, expected_reuse) in [(1, 0), (2, 2), (3, 1), (4, 1)] {
++        for (sequence, expected_reuse) in [(1, 0), (2, 2), (3, 1), (4, 1), (5, 1)] {
 +            if sequence == 3 {
 +                fs::write(root.join("first.input"), "first changed")?;
 +                let latest = state.stage_local_proposal_with_authored_reader("app", store.as_ref())?;
@@ -12583,6 +12594,13 @@ index 0000000..a7564a4
 +                let replay = state.replay("app", ReplaySource::Pending)?.ok_or("changed profile has no replayable delta")?;
 +                store.publish(current.root, &replay.source.delta).await?;
 +                assert!(state.acknowledge("app", pending)?);
++            }
++            if sequence == 5 {
++                let exact = state.capture_acknowledged_source("app")?.ok_or("closed test lacks acknowledged source")?;
++                fs::write(root.join("consumer.second.input"), "consumer's addition changed")?;
++                let latest = state.stage_local_proposal_with_authored_reader("app", store.as_ref())?;
++                assert_eq!(latest.root, exact.selection().root);
++                assert!(latest.pending.is_none(), "consumer watch_add changes inputs, not the authored graph");
 +            }
 +            let source = state.capture_acknowledged_source("app")?.ok_or("closed test lacks acknowledged source")?;
 +            let owner = worker.open_build_diagnostics(source.selection().clone(), Duration::from_secs(60)).await?
@@ -12602,7 +12620,7 @@ index 0000000..a7564a4
 +                let evidence = execute_selected_typed_offer_with_candidates(local, selected, offer, "dev", &scratch, image, watches,
 +                    1 << 20, 1 << 20, 1 << 20, Some(std::time::Instant::now() + Duration::from_secs(40)), candidates)?;
 +                assert_eq!(evidence.reused_evaluators, expected_reuse);
-+                assert_eq!(evidence.terminals.sites[0].stdout, if sequence == 4 { b"8\n" } else { b"7\n" });
++                assert_eq!(evidence.terminals.sites[0].stdout, if sequence >= 4 { b"8\n" } else { b"7\n" });
 +                assert_eq!(evidence.terminals.sites[1].stdout, b"9\n");
 +                let keys = evidence.observation.observed_evaluators.iter().map(|site| site.key).collect::<Vec<_>>();
 +                *slot = Some((evidence.result_root.identity(), keys));
@@ -12640,8 +12658,13 @@ index 0000000..a7564a4
 +            if sequence >= 3 {
 +                assert_ne!(Some(result), last);
 +                let before = last_keys.as_ref().ok_or("no prior evaluator keys")?;
-+                assert_ne!(keys[0], before[0]);
-+                assert_eq!(keys[1], before[1]);
++                if sequence == 5 {
++                    assert_eq!(keys[0], before[0]);
++                    assert_ne!(keys[1], before[1]);
++                } else {
++                    assert_ne!(keys[0], before[0]);
++                    assert_eq!(keys[1], before[1]);
++                }
 +            }
 +            last = Some(result);
 +            last_keys = Some(keys);
@@ -12954,7 +12977,29 @@ index 0000000..a7564a4
 +        use std::os::unix::fs::PermissionsExt;
 +        std::fs::write(root.join("builder-fixture"), "#!/bin/sh\nexec python3 final.py build \"$@\"\n")?;
 +        std::fs::set_permissions(root.join("builder-fixture"), std::fs::Permissions::from_mode(0o700))?;
-+        std::fs::write(root.join("evaluator.py"), include_str!("../tests/fixtures/ordinary_wasip1_pair.py"))?;
++        std::fs::create_dir(root.join("schemas"))?;
++        let base = include_str!("../tests/fixtures/ordinary_wasip1_pair.py");
++        let tracked = r#"operation, *args = sys.argv[1:]
++if operation in ("build", "run"):
++    observed = json.loads(Path(args[-1]).read_text())
++    assert observed["permissions"] == ["filesystem:schemas"], observed
++    assert observed["mounts"] == [{"host_path": str(Path.cwd() / "schemas"), "guest_path": "/schemas", "access": "read"}], observed
++"#;
++        let padded = r#"    def minimal_unsigned_leb128(n):
++        out = bytearray()
++        while n >= 128:
++            out.append((n & 127) | 128)
++            n >>= 7
++        out.append(n)
++        return out
++    label = b"wosy-fixture"
++    payload = bytes(minimal_unsigned_leb128(len(label))) + label + b"x" * (70 * 1024)
++    with module.open("ab") as held:
++        held.write(b"\0" + bytes(minimal_unsigned_leb128(len(payload))) + payload)
++    sample_evaluator_scratch(module)"#;
++        let qualified = base.replacen("operation, *args = sys.argv[1:]", tracked, 1)
++            .replacen("    sample_evaluator_scratch(module)", padded, 1);
++        std::fs::write(root.join("evaluator.py"), qualified)?;
 +        std::fs::write(root.join("final.py"), include_str!("../tests/fixtures/ordinary_typed_final.py"))?;
 +        std::fs::write(root.join("audit-compiler-reuse"), "count")?;
 +        let manifest = r#"
@@ -12993,7 +13038,13 @@ index 0000000..a7564a4
 +main_artifact = "main"
 +comptime_builder = "evaluator"
 +comptime_runner = "evaluator"
++build_permissions = ["filesystem:schemas"]
++build_mounts = [{ host_path = "schemas", guest_path = "/schemas", access = "read" }]
 +"#;
++        std::fs::write(root.join("wosy.toml"), manifest.replace("host_path = \"schemas\"", "host_path = \"../schemas\""))?;
++        let escaping = wosy_project::SelectedComptimeTools::load(&root, "app", "dev")?
++            .ok_or("capability fixture has no configured tools")?;
++        assert!(wosy_project::packages::observe_effective_comptime_capabilities(&root, &escaping).is_err());
 +        let store = Arc::new(wosy_daemon::SourceStore::open(&root.join("graph"), 1 << 20)?);
 +        let mut client_state = SqliteSourceState::open(&root, ClientSourceLimits { nodes: 100_000, encoded_bytes: 8 << 20 })?;
 +        let choose = |client: &mut SqliteSourceState, manifest: &str| {
@@ -13119,6 +13170,7 @@ index 0000000..a7564a4
 +            assert_eq!(bodies[0].stdout, b"7\n");
 +            let module = bodies[0].module.as_ref().ok_or("typed result lacks its physical WASI evaluator")?;
 +            assert!(module.starts_with(b"\0asm"));
++            assert!(module.len() > 64 * 1024);
 +            assert_eq!(blake3::hash(module).as_bytes(), &expected_module);
 +            drop(readback);
 +            let result = publish_selected_typed_artifact(&root, &mut client_state, "dev",
@@ -13172,7 +13224,12 @@ index 0000000..a7564a4
 +            .ok_or("reopened graph lacks its exact durable terminal")?;
 +        assert_eq!(bodies[0].stdout, b"7\n");
 +        let module = bodies[0].module.as_ref().ok_or("reopened graph lacks evaluator module bytes")?;
-+        assert_eq!(blake3::hash(module).as_bytes(), &last_module.ok_or("fixture got no module")?);
++        let module_digest = blake3::hash(module);
++        assert_eq!(module_digest.as_bytes(), &last_module.ok_or("fixture got no module")?);
++        let immutable = root.join("graph/cas").join(module_digest.to_hex().as_str());
++        assert_eq!(&std::fs::read(&immutable)?, module);
++        let inventory = reopened.inspect_source_retention(selection.selection().root, &[], &[], 100_000)?;
++        assert!(inventory.protected.referenced > 0 && inventory.protected.missing == 0);
 +        drop(owner);
 +        drop(worker);
 +        Arc::into_inner(reopened).ok_or("reopened fixture retained a compiler owner")?.close().await?;
@@ -13182,18 +13239,19 @@ index 0000000..a7564a4
 +}
 diff --git a/crates/wosy-cli/src/typed_comptime_execution.rs b/crates/wosy-cli/src/typed_comptime_execution.rs
 new file mode 100644
-index 0000000..fdbc247
+index 0000000..fc32515
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_execution.rs
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,447 @@
 +//! Execute the configured tool pair for each authenticated daemon evaluator.
 +//! No parser or ordinary code generator runs in this client.
 +use std::{path::Path, time::Instant};
 +use wosy_daemon::{RetainedTypedEvaluatorCandidate, RootedTypedEvaluatorInput, RootedTypedEvaluatorOffer, RootedTypedEvaluatorTerminal, RootedTypedEvaluatorTerminals};
 +use wosy_project::{
 +    ArtifactComptimeObservation, ArtifactComptimeSiteObservation, ObservedArtifactEvaluator,
-+    packages::{observe_owned_local_comptime_inputs, execute_streamed_comptime_set, ComptimeExecutionAttempt, OwnedLocalComptimeInputs,
-+        ComptimeWatchLimits, LocalComptimeInputScope, PreparedComptimeExecutionSeal, StreamedComptimeStageLimits,
++    packages::{observe_configured_local_comptime_inputs, observe_effective_comptime_capabilities,
++        execute_configured_typed_comptime_pair, OwnedConfiguredComptimeInputs, EffectiveComptimeCapabilities,
++        ComptimeWatchLimits, LocalComptimeInputScope, StreamedComptimeStageLimits,
 +        WatchRoot},
 +};
 +use wosy_protocol::{ComptimeInputs, ComptimeResultRoot, ComptimeValue, ComptimeWatchIdentity, NodeId};
@@ -13217,8 +13275,10 @@ index 0000000..fdbc247
 +/// Only the exact shipped closed tool pair is replay eligible. The
 +/// selected host tools and their declared toolchain are part of the key;
 +/// arbitrary project scripts continue to observe their real result.
-+fn observe_closed_toolchain(project: &Path, inputs: &OwnedLocalComptimeInputs) -> Option<NodeId> {
++fn observe_closed_toolchain(project: &Path, inputs: &OwnedConfiguredComptimeInputs,
++    capabilities: &EffectiveComptimeCapabilities) -> Option<NodeId> {
 +    use std::{fs::File, io::{Read, Seek}, os::unix::fs::MetadataExt, path::PathBuf};
++    if !capabilities.is_empty() { return None; }
 +    let tools = inputs.declarations().tools();
 +    let (_, builder) = tools.builder();
 +    let (_, runner) = tools.runner();
@@ -13336,8 +13396,8 @@ index 0000000..fdbc247
 +
 +fn selected_key(
 +    source: &AcknowledgedSourceGeneration, site: &RootedTypedEvaluatorInput,
-+    expected_profile: &str, compiler_image: NodeId, inputs: &OwnedLocalComptimeInputs,
-+    observed_toolchain: Option<NodeId>,
++    expected_profile: &str, compiler_image: NodeId, inputs: &OwnedConfiguredComptimeInputs,
++    capabilities: &EffectiveComptimeCapabilities, observed_toolchain: Option<NodeId>,
 +) -> Result<wosy_protocol::ComptimeKey> {
 +    let tools = inputs.declarations().tools();
 +    let (_, builder) = tools.builder();
@@ -13369,7 +13429,8 @@ index 0000000..fdbc247
 +            None => hash("Wosy declared comptime toolchain v1", &builder.toolchain_identity)?,
 +        },
 +        params: parameter_identity,
-+        permissions: hash("Wosy empty comptime permissions v1", &())?, watches,
++        permissions: if capabilities.is_empty() { hash("Wosy empty comptime permissions v1", &())? }
++            else { NodeId(*capabilities.identity()?.as_bytes()) }, watches,
 +    }.key()?)
 +}
 +
@@ -13382,14 +13443,15 @@ index 0000000..fdbc247
 +        return Err("typed evaluator candidates do not match the selected input scope".into());
 +    }
 +    let project = Path::new(&selected.project);
-+    let observe = |site: &RootedTypedEvaluatorInput| observe_owned_local_comptime_inputs(project,
++    let observe = |site: &RootedTypedEvaluatorInput| observe_configured_local_comptime_inputs(project,
 +        LocalComptimeInputScope { target: &selected.target, profile: expected_profile, site: &site.site, watch_limits },
 +        offer.configuration.0);
 +    let first = observe(offer.sites.first().ok_or("empty typed evaluator candidate roster")?)?;
-+    let Some(toolchain) = observe_closed_toolchain(project, &first) else { return Ok(Vec::new()); };
++    let capabilities = observe_effective_comptime_capabilities(project, first.declarations().tools())?;
++    let Some(toolchain) = observe_closed_toolchain(project, &first, &capabilities) else { return Ok(Vec::new()); };
 +    offer.sites.iter().map(|site| -> Result<_> {
 +        let inputs = observe(site)?;
-+        Ok(Some(selected_key(source, site, expected_profile, compiler_image, &inputs, Some(toolchain))?.identity()))
++        Ok(Some(selected_key(source, site, expected_profile, compiler_image, &inputs, &capabilities, Some(toolchain))?.identity()))
 +    }).collect()
 +}
 +
@@ -13441,18 +13503,19 @@ index 0000000..fdbc247
 +        return Err("typed tool candidates differ from their original evaluator roster".into());
 +    }
 +    let first_site = &offer.sites[0];
-+    let first_inputs = observe_owned_local_comptime_inputs(project, LocalComptimeInputScope {
++    let first_inputs = observe_configured_local_comptime_inputs(project, LocalComptimeInputScope {
 +        target: &selected.target, profile: expected_profile, site: &first_site.site, watch_limits,
 +    }, offer.configuration.0)?;
-+    let observed_toolchain = observe_closed_toolchain(project, &first_inputs);
++    let capabilities = observe_effective_comptime_capabilities(project, first_inputs.declarations().tools())?;
++    let observed_toolchain = observe_closed_toolchain(project, &first_inputs, &capabilities);
 +    let mut candidates = candidates.into_iter();
 +    let mut reused_evaluators = 0usize;
 +    for site in offer.sites {
 +        if !still_live() { return Err("typed evaluator source was superseded before tool execution".into()); }
 +        let watch_scope = || LocalComptimeInputScope { target: &selected.target, profile: expected_profile,
 +            site: &site.site, watch_limits };
-+        let inputs = observe_owned_local_comptime_inputs(project, watch_scope(), offer.configuration.0)?;
-+        let key = selected_key(source, &site, expected_profile, compiler_image, &inputs, observed_toolchain)?;
++        let inputs = observe_configured_local_comptime_inputs(project, watch_scope(), offer.configuration.0)?;
++        let key = selected_key(source, &site, expected_profile, compiler_image, &inputs, &capabilities, observed_toolchain)?;
 +        let candidate = candidates.next().flatten();
 +        let candidate = candidate.filter(|candidate| {
 +            let size_ok = u64::try_from(candidate.module.len()).is_ok_and(|len| len <= max_module);
@@ -13465,19 +13528,17 @@ index 0000000..fdbc247
 +            reused_evaluators += 1;
 +            (candidate.stdout, candidate.module)
 +        } else {
-+            let attempt = ComptimeExecutionAttempt { root: selected.root.0, generation: source.generation(),
-+                authored_cst: authored.0, seal: PreparedComptimeExecutionSeal::fresh() };
-+            let receipt = execute_streamed_comptime_set(project, watch_scope(), offer.configuration.0, attempt,
-+                inputs.watches(), std::iter::once(site.ir.as_slice()),
++            let actual = execute_configured_typed_comptime_pair(project, watch_scope(), offer.configuration.0,
++                inputs.watches(), &capabilities, &site.ir,
 +                StreamedComptimeStageLimits { private_parent, aggregate_ir_bytes: max_ir,
 +                    module_bytes: max_module, stdout_bytes: max_stdout },
 +                deadline, &|| !still_live())?;
-+            let [actual] = receipt.pairs() else { return Err("typed evaluator did not complete its one owned tool pair".into()); };
 +            if actual.ir().as_bytes() != &site.fragment.0 { return Err("typed evaluator tool receipt is from another fragment".into()); }
 +            (actual.runner().stdout().to_vec(), actual.verified_module_bytes()?)
 +        };
-+        let current = observe_owned_local_comptime_inputs(project, watch_scope(), offer.configuration.0)?;
-+        if current.watches() != inputs.watches() {
++        let current = observe_configured_local_comptime_inputs(project, watch_scope(), offer.configuration.0)?;
++        if current.watches() != inputs.watches()
++            || observe_effective_comptime_capabilities(project, current.declarations().tools())? != capabilities {
 +            return Err("typed evaluator watched inputs changed before result delivery".into());
 +        }
 +        let terminal = NodeId(*blake3::hash(&stdout).as_bytes());
@@ -13491,7 +13552,7 @@ index 0000000..fdbc247
 +        completed.push(RootedTypedEvaluatorTerminal { site: site.site, fragment: site.fragment, shape: site.shape, stdout, module: Some(module) });
 +    }
 +    if let Some(expected) = observed_toolchain {
-+        if observe_closed_toolchain(project, &first_inputs) != Some(expected) {
++        if observe_closed_toolchain(project, &first_inputs, &capabilities) != Some(expected) {
 +            return Err("known closed comptime toolchain changed before result delivery".into());
 +        }
 +    }
@@ -20069,10 +20130,32 @@ index 0000000..89936a9
 +    }
 +}
 diff --git a/crates/wosy-daemon/src/base_declarations.rs b/crates/wosy-daemon/src/base_declarations.rs
-index 1f659ed..0fb5a46 100644
+index 1f659ed..42f7b31 100644
 --- a/crates/wosy-daemon/src/base_declarations.rs
 +++ b/crates/wosy-daemon/src/base_declarations.rs
-@@ -143,7 +143,7 @@ fn detached_identity(executable: NodeId) -> SourceIdentity {
+@@ -20,7 +20,7 @@ use wosy_protocol::{FileKey, Kind, Node, NodeId};
+ use wosy_syntax::{AuthoredSpanMap, ByteSpan, CanonicalCstRoot, CstNode, SourceIdentity};
+
+ const BASE_DECLARATION_QUERIES: u8 = 13;
+-const INLINE_BYTES: usize = 64 * 1024;
++pub(super) const INLINE_BYTES: usize = 64 * 1024;
+ const FILES_PER_PHASE: usize = 16;
+ const INLINE: u8 = 0;
+ const BLOB: u8 = 1;
+@@ -131,6 +131,12 @@ fn decode_payload(data: &[u8]) -> Result<Payload<'_>> {
+     }
+ }
+
++pub(super) fn blob_reference(digest: NodeId) -> Vec<u8> {
++    let mut payload = vec![BLOB];
++    payload.extend_from_slice(&digest.0);
++    payload
++}
++
+ pub(super) fn cas_digest(data: &[u8]) -> Result<Option<NodeId>> {
+     Ok(match decode_payload(data)? {
+         Payload::Inline(_) => None,
+@@ -143,7 +149,7 @@ fn detached_identity(executable: NodeId) -> SourceIdentity {
  }
 
  fn derive_base(executable: NodeId, cst: CstNode) -> ScalarSourceDeclarations {
@@ -20081,6 +20164,22 @@ index 1f659ed..0fb5a46 100644
  }
 
  struct BoundedDeclarationBytes<'a> {
+@@ -416,13 +422,11 @@ impl SourceStore {
+             let destination = self.blob_path(NodeId(*digest.as_bytes()));
+             write_blob(&self.blobs, &destination, &bytes)?;
+         }
+-        let mut payload = vec![BLOB];
+-        payload.extend_from_slice(digest.as_bytes());
+-        Ok(payload)
++        Ok(blob_reference(NodeId(*digest.as_bytes())))
+     }
+ }
+
+-fn write_blob(dir: &Path, destination: &Path, data: &[u8]) -> Result<()> {
++pub(super) fn write_blob(dir: &Path, destination: &Path, data: &[u8]) -> Result<()> {
+     static NONCE: AtomicU64 = AtomicU64::new(0);
+     let (temp, mut file) = loop {
+         let serial = NONCE.fetch_add(1, Ordering::Relaxed);
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
 index df53c57..f1e8bb0 100644
 --- a/crates/wosy-daemon/src/build_session.rs
@@ -21120,7 +21219,7 @@ index dc22c3a..f3664c5 100644
                          }},
                      Ok(Completed::OrdinaryLlvm(..)) => Reply::Refused { reason: Refusal::OrdinaryLlvmUnavailable },
 diff --git a/crates/wosy-daemon/src/lib.rs b/crates/wosy-daemon/src/lib.rs
-index 3398902..d650fda 100644
+index 3398902..f41df58 100644
 --- a/crates/wosy-daemon/src/lib.rs
 +++ b/crates/wosy-daemon/src/lib.rs
 @@ -14,6 +14,7 @@ use wosy_syntax::{
@@ -21187,7 +21286,23 @@ index 3398902..d650fda 100644
      let mut visited = HashMap::new();
      let mut inserted = 0;
      while let Some((id, expected)) = work.pop() {
-@@ -404,6 +412,13 @@ fn validate_shape(node: &Node) -> Result<()> {
+@@ -371,6 +379,7 @@ enum Expected {
+     Cst,
+     Exact(Kind),
+     CheckInput,
++    TypedBody,
+ }
+
+ impl Expected {
+@@ -379,6 +388,7 @@ impl Expected {
+             Self::Cst => matches!(actual, Kind::Syntax | Kind::Token),
+             Self::Exact(kind) => kind == actual,
+             Self::CheckInput => matches!(actual, Kind::SemanticCheckQuery | Kind::SemanticCheckQueryWithFact | Kind::SemanticCheckScalarFact),
++            Self::TypedBody => matches!(actual, Kind::RetainedTypedTerminalBody | Kind::RetainedTypedCasBody),
+         };
+         if good { Ok(()) } else { Err("incompatible source graph edge".into()) }
+     }
+@@ -404,6 +414,14 @@ fn validate_shape(node: &Node) -> Result<()> {
          SemanticComptime | SemanticBuild | SemanticCheck => count == 1,
          SemanticCheckPartial => count == 3,
          SemanticCheckModulePartial => count == 2,
@@ -21197,11 +21312,12 @@ index 3398902..d650fda 100644
 +        RetainedExecutableLlvm => (count == 2 && node.data.len() > 64)
 +            || (count == 3 && matches!(node.data.len(), 64 | 73)),
 +        RetainedExecutableLlvmBody | RetainedTypedTerminalBody => count == 0 && !node.data.is_empty(),
++        RetainedTypedCasBody => count == 0 && base_declarations::cas_digest(&node.data)?.is_some(),
 +        RetainedTypedTerminals => count >= 2 && !node.data.is_empty(),
          SemanticCheckQuery => node.data.len() >= 65,
          SemanticCheckQueryWithFact => node.data.len() >= 65 && count != 0,
          SemanticCheckScalarFact => wosy_protocol::canonical_check_value::ScalarFact::decode(node).is_some(),
-@@ -442,6 +457,10 @@ enum Edge {
+@@ -442,6 +460,10 @@ enum Edge {
      SemanticSource,
      SemanticCheckDependency,
      SemanticCheckProducedValue,
@@ -21212,7 +21328,7 @@ index 3398902..d650fda 100644
  }
 
  fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
-@@ -502,11 +521,20 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -502,11 +524,20 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
          },
          SemanticComptime | SemanticBuild | SemanticCheck =>
              (Edge::SemanticSource, Exact(SourcePreparation)),
@@ -21229,12 +21345,12 @@ index 3398902..d650fda 100644
              (Edge::SemanticCheckDependency, Expected::CheckInput),
 -        Token | Annotations | Config | SemanticCheckScalarFact => unreachable!("validated leaf"),
 +        RetainedTypedTerminals if i == 0 => (Edge::SemanticSource, Exact(SourcePreparation)),
-+        RetainedTypedTerminals => (Edge::RetainedTypedTerminalBody, Exact(RetainedTypedTerminalBody)),
-+        Token | Annotations | Config | SemanticCheckScalarFact | RetainedExecutableLlvmBody | RetainedTypedTerminalBody => unreachable!("validated leaf"),
++        RetainedTypedTerminals => (Edge::RetainedTypedTerminalBody, Expected::TypedBody),
++        Token | Annotations | Config | SemanticCheckScalarFact | RetainedExecutableLlvmBody | RetainedTypedTerminalBody | RetainedTypedCasBody => unreachable!("validated leaf"),
      }
  }
 
-@@ -939,6 +967,7 @@ struct ConfiguredSourceView {
+@@ -939,6 +970,7 @@ struct ConfiguredSourceView {
  }
 
  pub struct AuthoredFile {
@@ -21242,7 +21358,7 @@ index 3398902..d650fda 100644
      pub cst: CanonicalCstRoot,
      pub comments: Vec<TypedComment>,
  }
-@@ -1070,6 +1099,7 @@ impl SourceView {
+@@ -1070,6 +1102,7 @@ impl SourceView {
      pub fn authored(&self, key: &FileKey) -> Result<AuthoredFile> {
          let file = self.files.get(key).ok_or("file outside selected source root")?;
          Ok(AuthoredFile {
@@ -21250,7 +21366,7 @@ index 3398902..d650fda 100644
              cst: CanonicalCstRoot::new(file_source(file)?, read_cst(&self.tx, file.authored)?),
              comments: read_comments(&self.tx, file.annotation)?,
          })
-@@ -1080,5 +1110,7 @@ mod main_flow_check_wire;
+@@ -1080,5 +1113,7 @@ mod main_flow_check_wire;
  pub use main_flow_check_wire::ActivatedMainFlow;
 
 
@@ -21593,7 +21709,7 @@ index df78df5..a89f7ac 100644
          entry: &FileKey, modules: BTreeMap<FileKey, NodeId>, mut files: BTreeMap<FileKey, FileEntry>,
          mut module_edges: BTreeMap<FileKey, Vec<NodeId>>,
 diff --git a/crates/wosy-daemon/src/retention_plan.rs b/crates/wosy-daemon/src/retention_plan.rs
-index 5c3b482..e9ff5cd 100644
+index 5c3b482..2b54970 100644
 --- a/crates/wosy-daemon/src/retention_plan.rs
 +++ b/crates/wosy-daemon/src/retention_plan.rs
 @@ -73,7 +73,7 @@ impl Drop for PreparedAllocation {
@@ -21605,6 +21721,15 @@ index 5c3b482..e9ff5cd 100644
  pub(super) struct LeaseGrant {
      id: u64,
      pub root: NodeId,
+@@ -404,7 +404,7 @@ fn walk(
+                             }
+                         }
+                     }
+-                    Kind::BaseDeclarations => {
++                    Kind::BaseDeclarations | Kind::RetainedTypedCasBody => {
+                         if archive { return Err("compiler body outside the historical source closure".into()); }
+                         if let Some(blob) = base_declarations::cas_digest(&node.data)? {
+                             *marks.cas.entry(blob).or_default() |= class;
 @@ -806,6 +806,10 @@ impl SourceStore {
          // No writer for an exact candidate can enter while this guard is
          // live. Both old direct and mirrored pins use the same reservation.
@@ -21634,7 +21759,7 @@ index 5c3b482..e9ff5cd 100644
          let mut candidates = BTreeSet::new();
          for &root in &nominated {
              let candidate_owner = reader.root_owner(root)?;
-@@ -1041,6 +1056,35 @@ impl SourceStore {
+@@ -1041,11 +1056,61 @@ impl SourceStore {
              }
          }
 
@@ -21670,6 +21795,32 @@ index 5c3b482..e9ff5cd 100644
          walk(&mut reader, published.difference(&candidates).map(|&root| (root, WalkOrigin::Published)),
              image, PROTECTED, limit, &mut marks)?;
          walk(&mut reader, candidates.iter().map(|&root| (root, WalkOrigin::Published)),
+             image, CANDIDATE, limit, &mut marks)?;
+         if let Some(image) = image { mark_receipts(&mut reader, image, limit, &mut marks)?; }
++        // Typed terminal projections retain their actual payloads with
++        // the owning authored source, including independently held modules.
++        rows(&tx, super::semantic_snapshot::TYPED_TERMINALS_BY_RESULT, |catalog, value| {
++            if !matches!(catalog.len(), 65 | 97) { return Err("invalid typed terminal index shape".into()); }
++            let source = decode_id(&catalog[1..33])?;
++            if !published.contains(&source) { return Err("typed terminals outlived their source index".into()); }
++            let id = decode_id(value)?;
++            if catalog.len() == 97 && catalog[65..] != id.0 {
++                return Err("typed terminal index has a different physical witness".into());
++            }
++            let node = reader.verified(id)?;
++            if node.kind != Kind::RetainedTypedTerminals || node.children.first() != Some(&source) {
++                return Err("typed terminal retention has a different authored owner".into());
++            }
++            validate_shape(&node)?;
++            let class = if candidates.contains(&source) { CANDIDATE } else { PROTECTED };
++            walk(&mut reader, [(id, WalkOrigin::Graph(CstKindEncoding::Current))], image, class, limit, &mut marks)?;
++            framed_hash(&mut epoch, catalog);
++            framed_hash(&mut epoch, value);
++            Ok(())
++        })?;
+         // Independently derived Check projections share the owning source's
+         // retention class, unless also referenced by a full historical root.
+         rows(&tx, super::semantic_snapshot::INDEPENDENT_CHECKS, |catalog, value| {
 diff --git a/crates/wosy-daemon/src/rooted_comptime.rs b/crates/wosy-daemon/src/rooted_comptime.rs
 index 0193c85..5e7b53c 100644
 --- a/crates/wosy-daemon/src/rooted_comptime.rs
@@ -22532,10 +22683,10 @@ index 0da7fd3..70c8cbb 100644
      }
  }
 diff --git a/crates/wosy-daemon/src/semantic_snapshot.rs b/crates/wosy-daemon/src/semantic_snapshot.rs
-index 58a6831..b980eba 100644
+index 58a6831..13ca536 100644
 --- a/crates/wosy-daemon/src/semantic_snapshot.rs
 +++ b/crates/wosy-daemon/src/semantic_snapshot.rs
-@@ -214,26 +214,105 @@ pub(super) fn intern(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()
+@@ -214,26 +214,106 @@ pub(super) fn intern(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()
  // or permission to skip the external tools.
  const TYPED_COMPTIME_BY_SOURCE: u8 = 24;
 
@@ -22553,7 +22704,7 @@ index 58a6831..b980eba 100644
 +// These nodes hold decoded terminal input to a later compiler phase.
 +// Looking up a selected result never establishes that external tools
 +// would return the same result in a new execution.
-+const TYPED_TERMINALS_BY_RESULT: u8 = 34;
++pub(super) const TYPED_TERMINALS_BY_RESULT: u8 = 34;
 +/// Non-owning reverse lookup into bound result records. Kept in the
 +/// same transaction as the record, including source retirement.
 +const TYPED_EVALUATOR_BY_KEY: u8 = 35;
@@ -22645,7 +22796,8 @@ index 58a6831..b980eba 100644
 +                for &body_id in &stored.children[1..] {
 +                    if other_semantic_parent(tx, body_id, None)? { continue; }
 +                    let retired = read_verified_node_with(tx, body_id, |_| Ok(()))?;
-+                    if retired.kind != Kind::RetainedTypedTerminalBody || !retired.children.is_empty() {
++                    if !matches!(retired.kind, Kind::RetainedTypedTerminalBody | Kind::RetainedTypedCasBody)
++                        || !retired.children.is_empty() {
 +                        return Err("typed result has invalid reusable terminal bytes".into());
 +                    }
 +                    delete_semantic_node(tx, body_id, &retired)?;
@@ -22658,7 +22810,7 @@ index 58a6831..b980eba 100644
      }
      Ok(())
  }
-@@ -264,12 +343,22 @@ impl SourceStore {
+@@ -264,12 +344,22 @@ impl SourceStore {
 
      pub(super) async fn retain_exact_typed_comptime(&self, lease: &SourceLease, data: Vec<u8>)
          -> Result<Option<bool>> {
@@ -22682,7 +22834,7 @@ index 58a6831..b980eba 100644
          loop {
              let Some((mut tx, _owner)) = self.begin_leased_source(grant, surrealkv::Mode::ReadWrite)?
                  else { return Ok(None); };
-@@ -281,8 +370,10 @@ impl SourceStore {
+@@ -281,8 +371,10 @@ impl SourceStore {
                  return Ok(lease.finish_current(|| true));
              }
              tx.set_durability(Durability::Immediate);
@@ -22693,10 +22845,77 @@ index 58a6831..b980eba 100644
              let mut commit = std::pin::pin!(tx.commit());
              let mut started = false;
              let committed = poll_fn(|context| {
-@@ -299,6 +390,194 @@ impl SourceStore {
+@@ -299,6 +391,255 @@ impl SourceStore {
              }
          }
      }
++    fn open_typed_cas_file(&self, digest: NodeId) -> Result<std::fs::File> {
++        Ok(wosy_project::packages::GitDirectory::compiler_payload(
++            &self.blobs, std::path::Path::new(&digest.hex()),
++        )?)
++    }
++
++    /// Small payloads are inline; big modules use the same owned,
++    /// content-addressed files as the other canonical compiler projections.
++    fn pack_typed_body(&self, bytes: Vec<u8>) -> Result<Node> {
++        use super::base_declarations::{INLINE_BYTES, blob_reference, write_blob};
++        if bytes.len() <= INLINE_BYTES {
++            return Ok(Node { kind: Kind::RetainedTypedTerminalBody, data: bytes, children: Vec::new() });
++        }
++        let digest = NodeId(*blake3::hash(&bytes).as_bytes());
++        let path = self.blob_path(digest);
++        match std::fs::symlink_metadata(&path) {
++            Ok(metadata) if metadata.is_file() && metadata.len() == bytes.len() as u64 => (),
++            Ok(_) => return Err("existing typed evaluator CAS object differs from its expected kind or size".into()),
++            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
++                std::fs::create_dir_all(&self.blobs)?;
++                write_blob(&self.blobs, &path, &bytes)?;
++            }
++            Err(error) => return Err(error.into()),
++        }
++        let payload = blob_reference(digest);
++        let mut held = self.open_typed_cas_file(digest)?;
++        if blake3::Hasher::new().update_reader(&mut held)?.finalize().as_bytes() != &digest.0 {
++            return Err("typed evaluator CAS payload differs from its expected digest".into());
++        }
++        held.sync_all()?;
++        std::fs::File::open(&self.blobs)?.sync_all()?;
++        std::fs::File::open(self.blobs.parent().ok_or("typed evaluator CAS lacks its store directory")?)?.sync_all()?;
++        Ok(Node { kind: Kind::RetainedTypedCasBody, data: payload, children: Vec::new() })
++    }
++
++    fn open_typed_body(
++        &self, tx: &Transaction, id: NodeId, len: usize, digest: [u8; 32],
++        account: &mut impl FnMut(usize) -> Result<()>,
++    ) -> Result<Vec<u8>> {
++        use std::io::Read;
++        let node = read_verified_node_with(tx, id, &mut *account)?;
++        if !node.children.is_empty() { return Err("typed body owns unexpected graph children".into()); }
++        let bytes = match node.kind {
++            Kind::RetainedTypedTerminalBody => node.data,
++            Kind::RetainedTypedCasBody => {
++                let expected = super::base_declarations::cas_digest(&node.data)?
++                    .ok_or("typed CAS node lacks an external payload")?;
++                if expected.0 != digest { return Err("typed CAS body has a different content digest".into()); }
++                account(len)?;
++                let mut file = self.open_typed_cas_file(expected)?;
++                if !file.metadata()?.is_file() || file.metadata()?.len() != u64::try_from(len)? {
++                    return Err("typed CAS body has a different stored length".into());
++                }
++                let mut actual = Vec::new();
++                actual.try_reserve_exact(len)?;
++                (&mut file).take(u64::try_from(len)?).read_to_end(&mut actual)?;
++                if file.read(&mut [0])? != 0 { return Err("typed CAS payload grew while held".into()); }
++                actual
++            }
++            _ => return Err("typed terminal references an unrelated body".into()),
++        };
++        if bytes.len() != len || blake3::hash(&bytes).as_bytes() != &digest {
++            return Err("typed body differs from its exact result witness".into());
++        }
++        Ok(bytes)
++    }
++
 +    pub(super) async fn retain_validated_typed_terminals(
 +        &self, lease: &SourceLease, target: String, profile: String, runtime: NodeId,
 +        observation: wosy_project::ArtifactComptimeObservation, values: Vec<super::RootedTypedEvaluatorTerminal>,
@@ -22722,14 +22941,14 @@ index 58a6831..b980eba 100644
 +                    return Err("typed terminal module differs from the held evaluator witness".into());
 +                }
 +                let len = bytes.len();
-+                let node = Node { kind: Kind::RetainedTypedTerminalBody, data: bytes, children: Vec::new() };
++                let node = self.pack_typed_body(bytes)?;
 +                let id = Node::id(&node.encode());
 +                bodies.entry(id).or_insert(node);
 +                Ok((len, id))
 +            }).transpose()?;
 +            modules.push(module);
 +            let len = value.stdout.len();
-+            let body = Node { kind: Kind::RetainedTypedTerminalBody, data: value.stdout, children: Vec::new() };
++            let body = self.pack_typed_body(value.stdout)?;
 +            let id = Node::id(&body.encode());
 +            bodies.entry(id).or_insert(body);
 +            Ok((value.site, value.fragment, value.shape, len, id))
@@ -22795,21 +23014,14 @@ index 58a6831..b980eba 100644
 +        let mut modules = modules.into_iter();
 +        for (((site, fragment, shape, len, body_id), evaluator), (name, expected_shape, expected_digest))
 +            in parts.into_iter().zip(&observation.observed_evaluators).zip(members) {
-+            let body = read_verified_node_with(&tx, body_id, &mut account)?;
-+            if body.kind != Kind::RetainedTypedTerminalBody || !body.children.is_empty()
-+                || body.data.len() != len || site != name || fragment.0 != evaluator.fragment_ir
-+                || shape.0 != expected_shape || blake3::hash(&body.data).as_bytes() != &expected_digest {
++            if site != name || fragment.0 != evaluator.fragment_ir || shape.0 != expected_shape {
 +                return Err("typed terminal graph member changes its decoded witness".into());
 +            }
-+            let module = modules.next().flatten().filter(|_| restore_modules).map(|(len, id)| -> Result<_> {
-+                let node = read_verified_node_with(&tx, id, &mut account)?;
-+                if node.kind != Kind::RetainedTypedTerminalBody || !node.children.is_empty()
-+                    || node.data.len() != len || blake3::hash(&node.data).as_bytes() != &evaluator.module {
-+                    return Err("typed terminal graph module changes its retained evaluator witness".into());
-+                }
-+                Ok(node.data)
-+            }).transpose()?;
-+            values.push(super::RootedTypedEvaluatorTerminal { site, fragment, shape, stdout: body.data, module });
++            let stdout = self.open_typed_body(&tx, body_id, len, expected_digest, &mut account)?;
++            let module = modules.next().flatten().filter(|_| restore_modules).map(|(len, id)|
++                self.open_typed_body(&tx, id, len, evaluator.module, &mut account)
++            ).transpose()?;
++            values.push(super::RootedTypedEvaluatorTerminal { site, fragment, shape, stdout, module });
 +        }
 +        Ok(lease.finish_current(|| values))
 +    }
@@ -22823,6 +23035,12 @@ index 58a6831..b980eba 100644
 +    ) -> Result<Option<super::RetainedTypedEvaluatorCandidate>> {
 +        let Some((tx, _owner)) = self.begin_leased_source(lease.grant(), surrealkv::Mode::ReadOnly)?
 +            else { return Ok(None); };
++        let active = super::source_reconciliation::checked_published_source_header(&tx, lease.grant().root)?;
++        let project = &active.namespaces.get(&active.entry.package)
++            .ok_or("typed evaluator query has no authorized consuming project")?.project;
++        if active.target != target || !active.profiles.contains_key(profile) {
++            return Err("typed evaluator query crossed its selected target or profile".into());
++        }
 +        let prefix = typed_evaluator_prefix(evaluator_key, runtime);
 +        let mut rows = tx.range(prefix.as_slice(), [TYPED_EVALUATOR_BY_KEY + 1].as_slice())?;
 +        rows.seek_first()?;
@@ -22847,7 +23065,10 @@ index 58a6831..b980eba 100644
 +                || record.modules.len() != record.parts.len() || record.parts.len() != observed.observed_evaluators.len() {
 +                return Err("typed evaluator candidate is not rooted in completed execution evidence".into());
 +            }
-+            if record.target == target && record.profile == profile {
++            let producer = super::source_reconciliation::checked_published_source_header(&tx, NodeId(observed.source_root))?;
++            let producing_project = &producer.namespaces.get(&producer.entry.package)
++                .ok_or("typed evaluator witness lacks its consuming project")?.project;
++            if producing_project == project && record.target == target && record.profile == profile {
 +                for ((evaluator, part), module) in observed.observed_evaluators.iter().zip(&record.parts).zip(&record.modules) {
 +                    let Some((module_len, module_body)) = *module else { continue };
 +                    if evaluator.key != evaluator_key.0 || evaluator.fragment_ir != fragment.0
@@ -22868,16 +23089,8 @@ index 58a6831..b980eba 100644
 +        }
 +        let Some(((result, stdout_hash, module_hash), (stdout_len, stdout_id), (module_len, module_id))) = candidate
 +            else { return Ok(None); };
-+        let mut read = |node, len, digest: [u8; 32]| -> Result<Vec<u8>> {
-+            let body = read_verified_node_with(&tx, node, &mut account)?;
-+            if body.kind != Kind::RetainedTypedTerminalBody || !body.children.is_empty()
-+                || body.data.len() != len || blake3::hash(&body.data).as_bytes() != &digest {
-+                return Err("typed evaluator candidate differs from its observed body".into());
-+            }
-+            Ok(body.data)
-+        };
-+        let stdout = read(stdout_id, stdout_len, stdout_hash)?;
-+        let module = read(module_id, module_len, module_hash)?;
++        let stdout = self.open_typed_body(&tx, stdout_id, stdout_len, stdout_hash, &mut account)?;
++        let module = self.open_typed_body(&tx, module_id, module_len, module_hash, &mut account)?;
 +        Ok(lease.finish_current(|| super::RetainedTypedEvaluatorCandidate {
 +            result: NodeId(result), stdout, module,
 +        }))
@@ -22888,7 +23101,7 @@ index 58a6831..b980eba 100644
  }
 
  fn child(tx: &mut Transaction, source: NodeId, kind: Kind, data: Vec<u8>) -> Result<NodeId> {
-@@ -958,4 +1237,5 @@ mod partial_owner_tests {
+@@ -958,4 +1299,5 @@ mod partial_owner_tests {
          assert!(owner.verify(id(80), Kind::SemanticCheckModulePartial, &[id(90), id(2)], &mut read).is_err());
          assert_eq!(reads, BTreeMap::from([(id(70), 1), (id(71), 1), (id(80), 1), (id(81), 1)]));
      }
@@ -23079,7 +23292,7 @@ index ca07e31..f0073db 100644
      pub(super) fn owned_source_store(&self) -> &SourceStore { self.store.as_ref() }
 
 diff --git a/crates/wosy-project/src/comptime_tools.rs b/crates/wosy-project/src/comptime_tools.rs
-index 665acd7..a37e2d3 100644
+index 665acd7..c2a0b96 100644
 --- a/crates/wosy-project/src/comptime_tools.rs
 +++ b/crates/wosy-project/src/comptime_tools.rs
 @@ -2,7 +2,7 @@ use super::{string_array, BuilderConfig, ProjectConfiguration, RunnerConfig};
@@ -23091,7 +23304,7 @@ index 665acd7..a37e2d3 100644
  pub enum DeclaredComptimeParameter {
      Integer(i64),
      Boolean(bool),
-@@ -35,11 +35,45 @@ fn parameters_in(authored: &toml_edit::Table) -> Result<BTreeMap<String, Declare
+@@ -35,11 +35,69 @@ fn parameters_in(authored: &toml_edit::Table) -> Result<BTreeMap<String, Declare
      }).collect())
  }
 
@@ -23128,6 +23341,30 @@ index 665acd7..a37e2d3 100644
 +        .map(|(key, node)| Ok((key.to_owned(), item(node)?))).collect()
 +}
 +
++/// Read-only declaration token for the consuming profile's typed
++/// evaluator. This does not grant a capability or launch a command.
++pub struct ObservedConfiguredComptimeProfile {
++    tools: SelectedComptimeTools,
++    parameter_values: BTreeMap<String, serde_json::Value>,
++}
++
++impl ObservedConfiguredComptimeProfile {
++    pub(crate) fn observe(
++        configuration: &ProjectConfiguration, document: &ImDocument<String>,
++        target: &str, profile: &str,
++    ) -> Result<Self, String> {
++        configuration.target_profile(target, profile)?;
++        let authored = authored_profile(document, target, profile)?;
++        let tools = SelectedComptimeTools::from_authored(configuration, authored, target, profile)?
++            .ok_or("typed comptime requires an explicitly configured builder and runner")?;
++        let parameter_values = observed_parameter_values(authored)?;
++        Ok(Self { tools, parameter_values })
++    }
++
++    pub fn parameter_values(&self) -> &BTreeMap<String, serde_json::Value> { &self.parameter_values }
++    pub fn tools(&self) -> &SelectedComptimeTools { &self.tools }
++}
++
  /// A real profile/pair observed in a single loaded project configuration
  /// with no build mounts or permissions. No command authority.
  pub struct ObservedClosedComptimeProfile {
@@ -23137,7 +23374,7 @@ index 665acd7..a37e2d3 100644
  }
 
  impl ObservedClosedComptimeProfile {
-@@ -75,11 +109,14 @@ impl ObservedClosedComptimeProfile {
+@@ -75,11 +133,14 @@ impl ObservedClosedComptimeProfile {
          }
          watches()?;
          let parameters = parameters_in(authored)?;
@@ -23153,8 +23390,18 @@ index 665acd7..a37e2d3 100644
      pub fn tools(&self) -> &SelectedComptimeTools { &self.tools }
 
      pub fn into_tools(self) -> SelectedComptimeTools { self.tools }
+@@ -136,7 +197,8 @@ pub struct ComptimeBuildMountDeclaration {
+     access: ComptimeMountAccess,
+ }
+
+-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
++#[serde(rename_all = "snake_case")]
+ pub enum ComptimeMountAccess {
+     Read,
+     ReadWrite,
 diff --git a/crates/wosy-project/src/lib.rs b/crates/wosy-project/src/lib.rs
-index 1a88b66..c81d3b4 100644
+index 1a88b66..a95c322 100644
 --- a/crates/wosy-project/src/lib.rs
 +++ b/crates/wosy-project/src/lib.rs
 @@ -2,13 +2,21 @@ use serde::{Deserialize, Serialize};
@@ -23175,7 +23422,7 @@ index 1a88b66..c81d3b4 100644
 +pub use packages::{PreparedArtifactGeneration, PreparedArtifactRoster, SelectedArtifactGeneration, StagedArtifactGeneration, StagedArtifactRoster, StagedOutput};
 +pub use comptime_tools::{
 +    declared_comptime_parameters, ComptimeBuildMountDeclaration, ComptimeMountAccess,
-+    DeclaredComptimeParameter, ObservedClosedComptimeProfile, SelectedComptimeTools,
++    DeclaredComptimeParameter, ObservedClosedComptimeProfile, ObservedConfiguredComptimeProfile, SelectedComptimeTools,
 +};
 
  #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -23561,7 +23808,7 @@ index 1a88b66..c81d3b4 100644
          .expect("artifact manifest serialization");
          assert_eq!(
 diff --git a/crates/wosy-project/src/packages/anchored.rs b/crates/wosy-project/src/packages/anchored.rs
-index 1f77394..c14bda5 100644
+index 1f77394..42b1a12 100644
 --- a/crates/wosy-project/src/packages/anchored.rs
 +++ b/crates/wosy-project/src/packages/anchored.rs
 @@ -20,6 +20,11 @@ impl PartialEq for GitDirectory {
@@ -23576,7 +23823,26 @@ index 1f77394..c14bda5 100644
      #[cfg(all(test, target_os = "linux"))]
      pub(super) fn project(root: &Path) -> Result<(PathBuf, Self), String> {
          let canonical = root
-@@ -140,6 +145,10 @@ impl GitDirectory {
+@@ -49,6 +54,18 @@ impl GitDirectory {
+         }
+     }
+
++    /// Read one regular object inside a held compiler directory. Neither
++    /// an ancestor symlink nor a substituted payload may supply the handle.
++    #[cfg(target_os = "linux")]
++    #[doc(hidden)]
++    pub fn compiler_payload(directory: &Path, relative: &Path) -> io::Result<File> {
++        let absolute = if directory.is_absolute() { directory.to_owned() }
++            else { std::env::current_dir()?.join(directory) };
++        Self::new(Self::open_absolute(&absolute)?).map_err(io::Error::other)?
++            .source(relative).map_err(io::Error::other)?
++            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "compiler payload was not retained"))
++    }
++
+     /// Open an editable source without following links. The caller reads this
+     /// exact opened handle; it must not reopen the path by name.
+     pub fn source(&self, relative: &Path) -> Result<Option<File>, String> {
+@@ -140,6 +157,10 @@ impl GitDirectory {
          platform::mkdir(&self.file, name, 0o700)
      }
 
@@ -23587,7 +23853,7 @@ index 1f77394..c14bda5 100644
      pub(super) fn remove_empty_directory(&self, name: &Path) -> io::Result<()> {
          one_component(name)?;
          platform::remove_directory(&self.file, name)
-@@ -160,6 +169,12 @@ impl GitDirectory {
+@@ -160,6 +181,12 @@ impl GitDirectory {
          platform::rename(&self.file, from, &into.file, name, false)
      }
 
@@ -23600,7 +23866,7 @@ index 1f77394..c14bda5 100644
      pub(super) fn exchange(&self, from: &Path, into: &Self, name: &Path) -> io::Result<()> {
          one_component(from)?;
          one_component(name)?;
-@@ -227,7 +242,6 @@ mod platform {
+@@ -227,7 +254,6 @@ mod platform {
          }
      }
 
@@ -23608,7 +23874,7 @@ index 1f77394..c14bda5 100644
      pub(super) fn open_absolute_directory(path: &Path) -> io::Result<File> {
          openat2(libc::AT_FDCWD, path, FILE_FLAGS | libc::O_DIRECTORY, NO_LINKS)
      }
-@@ -301,6 +315,14 @@ mod platform {
+@@ -301,6 +327,14 @@ mod platform {
          if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
      }
 
@@ -23623,7 +23889,7 @@ index 1f77394..c14bda5 100644
      pub(super) fn rename(from: &File, path: &Path, into: &File, name: &Path, exchange: bool) -> io::Result<()> {
          let path = c_path(path)?;
          let name = c_path(name)?;
-@@ -329,6 +351,7 @@ mod platform {
+@@ -329,6 +363,7 @@ mod platform {
      pub(super) fn remove_directory(_: &File, _: &Path) -> io::Result<()> { unsupported() }
      pub(super) fn descriptor_path(_: &File) -> io::Result<PathBuf> { unsupported() }
      pub(super) fn inherit_in(_: &File, _: &mut Command) -> io::Result<()> { unsupported() }
@@ -24452,11 +24718,100 @@ index 7f7dada..4e92f08 100644
          }
      }
 
+diff --git a/crates/wosy-project/src/packages/comptime_caps.rs b/crates/wosy-project/src/packages/comptime_caps.rs
+new file mode 100644
+index 0000000..27fdc2c
+--- /dev/null
++++ b/crates/wosy-project/src/packages/comptime_caps.rs
+@@ -0,0 +1,83 @@
++//! Inert, exact capabilities selected by the consuming profile.
++//! Only the configured runner can interpret the manifest as guest grants.
++use super::GitDirectory;
++use crate::{ComptimeMountAccess, SelectedComptimeTools};
++use std::{collections::BTreeSet, io, path::{Component, Path, PathBuf}};
++
++#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
++pub struct EffectiveComptimeCapabilities {
++    pub(super) permissions: Vec<String>,
++    pub(super) mounts: Vec<EffectiveComptimeMount>,
++}
++
++#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
++pub(super) struct EffectiveComptimeMount {
++    host_path: PathBuf,
++    guest_path: PathBuf,
++    access: ComptimeMountAccess,
++    #[serde(skip)]
++    host: GitDirectory,
++}
++
++impl EffectiveComptimeCapabilities {
++    pub fn is_empty(&self) -> bool { self.permissions.is_empty() && self.mounts.is_empty() }
++
++    pub fn identity(&self) -> io::Result<blake3::Hash> {
++        let mut digest = blake3::Hasher::new_derive_key("Wosy effective comptime capabilities v1");
++        serde_json::to_writer(&mut digest, self).map_err(io::Error::other)?;
++        for mount in &self.mounts {
++            let epoch = mount.host.identity();
++            digest.update(&(epoch.len() as u64).to_be_bytes()).update(epoch);
++        }
++        Ok(digest.finalize())
++    }
++}
++
++/// Anchor the consuming project's explicitly selected mount directories.
++/// This never mounts anything, follows a symlink, or adds an implicit grant.
++pub fn observe_effective_comptime_capabilities(
++    project: &Path, tools: &SelectedComptimeTools,
++) -> io::Result<EffectiveComptimeCapabilities> {
++    let mut declared = BTreeSet::new();
++    for permission in tools.build_permissions().unwrap_or_default() {
++        if permission.is_empty() || permission.trim() != permission || !declared.insert(permission.clone()) {
++            return Err(io::Error::other("invalid or duplicate compile-time permission"));
++        }
++    }
++    let permissions = declared.into_iter().collect();
++    let mut mounts = Vec::new();
++    let mut guest_paths = BTreeSet::new();
++    let declarations = tools.build_mounts().unwrap_or_default();
++    if !declarations.is_empty() {
++        let base = GitDirectory::new(GitDirectory::open_absolute(project)?).map_err(io::Error::other)?;
++        for mount in declarations {
++            let raw = Path::new(mount.host_path());
++            let rel = if raw.is_absolute() {
++                raw.strip_prefix(project).map_err(|_| io::Error::other(
++                    "compiled evaluator mount host must be in the consuming project"))?
++            } else { raw };
++            if rel.components().any(|part| !matches!(part, Component::Normal(_) | Component::CurDir)) {
++                return Err(io::Error::other("compiled evaluator host mount cannot escape the consuming project"));
++            }
++            let host_relative: PathBuf = rel.components().filter_map(|part| match part {
++                Component::Normal(name) => Some(name), _ => None,
++            }).collect();
++            let host = if host_relative.as_os_str().is_empty() { base.clone() }
++                else { base.directory(&host_relative).map_err(io::Error::other)?
++                    .ok_or_else(|| io::Error::other("the declared evaluator host mount directory is missing"))? };
++            let guest = Path::new(mount.guest_path());
++            if !guest.is_absolute() || guest.components().any(|part|
++                !matches!(part, Component::Normal(_) | Component::RootDir)) {
++                return Err(io::Error::other("compiled evaluator guest mount must be an absolute guest path"));
++            }
++            let guest_path: PathBuf = guest.components().collect();
++            if !guest_paths.insert(guest_path.clone()) {
++                return Err(io::Error::other("duplicate compiled evaluator guest mount"));
++            }
++            mounts.push(EffectiveComptimeMount {
++                host_path: project.join(host_relative), guest_path, access: mount.access(), host,
++            });
++        }
++    }
++    Ok(EffectiveComptimeCapabilities { permissions, mounts })
++}
 diff --git a/crates/wosy-project/src/packages/comptime_process.rs b/crates/wosy-project/src/packages/comptime_process.rs
-index e552ed2..ea2b5b5 100644
+index e552ed2..9b28470 100644
 --- a/crates/wosy-project/src/packages/comptime_process.rs
 +++ b/crates/wosy-project/src/packages/comptime_process.rs
-@@ -160,15 +160,21 @@ pub struct StagedComptimePairInputs {
+@@ -160,15 +160,28 @@ pub struct StagedComptimePairInputs {
  /// Current closed ABI: declared parameters, guest capabilities and mounts
  /// are empty. The expected module name is supplied by the held scratch.
  pub fn empty_wasip1_comptime_manifest(module: &Path) -> io::Result<Vec<u8>> {
@@ -24466,33 +24821,42 @@ index e552ed2..ea2b5b5 100644
 +fn configured_wasip1_comptime_manifest(
 +    module: &Path, parameters: &std::collections::BTreeMap<String, serde_json::Value>,
 +) -> io::Result<Vec<u8>> {
++    comptime_runner_manifest(module, parameters, &[], &[])
++}
++
++fn comptime_runner_manifest(
++    module: &Path, parameters: &std::collections::BTreeMap<String, serde_json::Value>,
++    permissions: &[String], mounts: &[super::comptime_caps::EffectiveComptimeMount],
++) -> io::Result<Vec<u8>> {
      #[derive(serde::Serialize)]
      struct Manifest<'a> {
          executable: &'a Path,
 -        parameters: std::collections::BTreeMap<(), ()>,
+-        permissions: [(); 0],
+-        mounts: [(); 0],
 +        parameters: &'a std::collections::BTreeMap<String, serde_json::Value>,
-         permissions: [(); 0],
-         mounts: [(); 0],
++        permissions: &'a [String],
++        mounts: &'a [super::comptime_caps::EffectiveComptimeMount],
      }
      serde_json::to_vec(&Manifest {
 -        executable: module, parameters: std::collections::BTreeMap::new(), permissions: [], mounts: [],
-+        executable: module, parameters, permissions: [], mounts: [],
++        executable: module, parameters, permissions, mounts,
      }).map_err(io::Error::other)
  }
 
-@@ -202,10 +208,18 @@ impl super::ComptimeScratch {
+@@ -202,10 +215,18 @@ impl super::ComptimeScratch {
      pub fn execute_staged_comptime_pair(
          &self, input: StagedComptimePairInputs, builder: ComptimeToolInvocation<'_>,
          runner: ComptimeToolInvocation<'_>, deadline: Option<Instant>, cancelled: &impl Fn() -> bool,
 +    ) -> io::Result<OwnedStagedComptimePair> {
 +        let expected = empty_wasip1_comptime_manifest(&self.module_path())?;
-+        self.execute_staged_comptime_pair_for_manifest(input, builder, runner, &expected, deadline, cancelled)
++        self.execute_staged_comptime_pair_for_manifest(input, builder, runner, &expected, deadline, cancelled, &|| Ok(()))
 +    }
 +
 +    fn execute_staged_comptime_pair_for_manifest(
 +        &self, input: StagedComptimePairInputs, builder: ComptimeToolInvocation<'_>,
 +        runner: ComptimeToolInvocation<'_>, expected_manifest: &[u8], deadline: Option<Instant>,
-+        cancelled: &impl Fn() -> bool,
++        cancelled: &impl Fn() -> bool, check_selection: &impl Fn() -> io::Result<()>,
      ) -> io::Result<OwnedStagedComptimePair> {
          let ir = self.ir_path();
          let manifest = self.manifest_path();
@@ -24500,7 +24864,35 @@ index e552ed2..ea2b5b5 100644
          if !builder.arguments.ends_with(&[ir.as_os_str(), self.output_dir().as_os_str(), manifest.as_os_str()])
              || !runner.arguments.ends_with(&[manifest.as_os_str()])
          {
-@@ -249,7 +263,7 @@ impl super::ComptimeScratch {
+@@ -222,23 +243,26 @@ impl super::ComptimeScratch {
+             }
+             let mut bytes = Vec::with_capacity(expected_manifest.len());
+             self.open_manifest()?.take(expected_manifest.len() as u64 + 1).read_to_end(&mut bytes)?;
+-            if bytes != expected_manifest {
++            if bytes.as_slice() != expected_manifest {
+                 return Err(io::Error::other("staged evaluator manifest changed"));
+             }
+             Ok(())
+         };
+         check_inputs()?;
++        check_selection()?;
+         let builder = execute_selected_comptime_tool(builder, None, deadline, cancelled)?;
+         if !builder.status().success() {
+             return Err(io::Error::other(format!("selected comptime builder failed: {}", builder.status())));
+         }
+         check_inputs()?;
++        check_selection()?;
+         let (module_file, module_len, module) = self.observe_owned_module(input.max_module_bytes)?;
+         let runner = execute_selected_comptime_tool(runner, Some(input.max_stdout), deadline, cancelled)?;
+         if !runner.status().success() {
+             return Err(io::Error::other(format!("selected comptime runner failed: {}", runner.status())));
+         }
+         check_inputs()?;
++        check_selection()?;
+         let (after, after_len, after_digest) = self.observe_owned_module(input.max_module_bytes)?;
+         use std::os::unix::fs::MetadataExt;
+         let prior_inode = module_file.metadata()?;
+@@ -249,7 +273,7 @@ impl super::ComptimeScratch {
              return Err(io::Error::other("staged comptime module changed during run"));
          }
          Ok(OwnedStagedComptimePair {
@@ -24509,7 +24901,7 @@ index e552ed2..ea2b5b5 100644
          })
      }
  }
-@@ -301,7 +315,7 @@ pub fn execute_observed_comptime_set(
+@@ -301,7 +325,7 @@ pub fn execute_observed_comptime_set(
      deadline: Option<Instant>, cancelled: &impl Fn() -> bool,
  ) -> io::Result<OwnedLocalComptimeExecution> {
      execute_owned_comptime_sequence(project, scope, expected_config, attempt, staged_watches,
@@ -24518,7 +24910,7 @@ index e552ed2..ea2b5b5 100644
              stages.iter().try_for_each(|stage| run(*stage))
          })
  }
-@@ -328,12 +342,12 @@ pub fn execute_streamed_comptime_set<'ir>(
+@@ -328,12 +352,12 @@ pub fn execute_streamed_comptime_set<'ir>(
          remaining.checked_sub(ir.len()).ok_or_else(|| io::Error::other("selected comptime evaluator IR exceeds requested budget"))
      })?;
      execute_owned_comptime_sequence(project, scope, expected_config, attempt, staged_watches,
@@ -24533,7 +24925,65 @@ index e552ed2..ea2b5b5 100644
                  run(ComptimeEvaluatorStage {
                      scratch: &scratch,
                      inputs: StagedComptimePairInputs { ir_bytes: ir.len(), ir: blake3::hash(ir),
-@@ -349,8 +363,9 @@ pub fn execute_streamed_comptime_set<'ir>(
+@@ -346,22 +370,69 @@ pub fn execute_streamed_comptime_set<'ir>(
+         })
+ }
+
++fn selected_tool_invocation<'a, const N: usize>(
++    project: &'a Path, command: &'a [String], args: &'a [String], suffix: [&'a Path; N],
++) -> ComptimeToolInvocation<'a> {
++    ComptimeToolInvocation {
++        executable: OsStr::new(&command[0]),
++        working_directory: project,
++        arguments: command[1..].iter().chain(args).map(OsStr::new)
++            .chain(suffix.map(Path::as_os_str)).collect(),
++    }
++}
++
++/// Run one compiler-selected typed evaluator through the consuming
++/// profile. All guest permissions/mounts are selected by that profile,
++/// never inherited from the project artifact or a dependency runner.
++pub fn execute_configured_typed_comptime_pair(
++    project: &Path, scope: super::LocalComptimeInputScope<'_>, expected_config: [u8; 32],
++    staged_watches: &[super::WatchedComptimeFile], staged_capabilities: &super::EffectiveComptimeCapabilities,
++    ir: &[u8], limits: StreamedComptimeStageLimits<'_>,
++    deadline: Option<Instant>, cancelled: &impl Fn() -> bool,
++) -> io::Result<OwnedStagedComptimePair> {
++    check_tool_budget(deadline, cancelled)?;
++    if ir.len() > limits.aggregate_ir_bytes { return Err(io::Error::other("typed evaluator IR exceeds its input budget")); }
++    let observe = || super::observe_configured_local_comptime_inputs(project, super::LocalComptimeInputScope {
++        target: scope.target, profile: scope.profile, site: scope.site, watch_limits: scope.watch_limits,
++    }, expected_config).map_err(io::Error::other);
++    let before = observe()?;
++    let check_selection = || {
++        check_tool_budget(deadline, cancelled)?;
++        let current = observe()?;
++        let capabilities = super::observe_effective_comptime_capabilities(project, current.declarations().tools())?;
++        if current.watches() != staged_watches || &capabilities != staged_capabilities
++            || current.declarations().parameter_values() != before.declarations().parameter_values()
++            || current.declarations().tools() != before.declarations().tools() {
++            return Err(io::Error::other("typed evaluator inputs or selected capabilities changed"));
++        }
++        Ok(())
++    };
++    let tools = before.declarations().tools();
++    let (_, builder) = tools.builder();
++    let (_, runner) = tools.runner();
++    let scratch = super::ComptimeScratch::create(limits.private_parent)?;
++    let ir_path = scratch.ir_path();
++    let manifest_path = scratch.manifest_path();
++    let manifest = comptime_runner_manifest(&scratch.module_path(), before.declarations().parameter_values(),
++        &staged_capabilities.permissions, &staged_capabilities.mounts)?;
++    scratch.create_ir()?.write_all(ir)?;
++    scratch.create_manifest()?.write_all(&manifest)?;
++    scratch.execute_staged_comptime_pair_for_manifest(
++        StagedComptimePairInputs { ir_bytes: ir.len(), ir: blake3::hash(ir), max_module_bytes: limits.module_bytes, max_stdout: limits.stdout_bytes },
++        selected_tool_invocation(project, &builder.command, &builder.args, [&ir_path, scratch.output_dir(), &manifest_path]),
++        selected_tool_invocation(project, &runner.command, &runner.args, [&manifest_path]),
++        &manifest, deadline, cancelled, &check_selection,
++    )
++}
++
  fn execute_owned_comptime_sequence(
      project: &Path, scope: super::LocalComptimeInputScope<'_>, expected_config: [u8; 32],
      attempt: ComptimeExecutionAttempt, staged_watches: &[super::WatchedComptimeFile],
@@ -24543,9 +24993,21 @@ index e552ed2..ea2b5b5 100644
 +    visit: impl FnOnce(&mut dyn FnMut(ComptimeEvaluatorStage<'_>) -> io::Result<()>,
 +        &std::collections::BTreeMap<String, serde_json::Value>) -> io::Result<()>,
  ) -> io::Result<OwnedLocalComptimeExecution> {
-     fn invoke<'a, const N: usize>(
-         project: &'a Path, command: &'a [String], args: &'a [String], suffix: [&'a Path; N],
-@@ -371,7 +386,7 @@ fn execute_owned_comptime_sequence(
+-    fn invoke<'a, const N: usize>(
+-        project: &'a Path, command: &'a [String], args: &'a [String], suffix: [&'a Path; N],
+-    ) -> ComptimeToolInvocation<'a> {
+-        ComptimeToolInvocation {
+-            executable: OsStr::new(&command[0]),
+-            working_directory: project,
+-            arguments: command[1..].iter().chain(args).map(OsStr::new)
+-                .chain(suffix.map(Path::as_os_str)).collect(),
+-        }
+-    }
++
+
+     check_tool_budget(deadline, cancelled)?;
+     let observe = || super::observe_owned_local_comptime_inputs(project, super::LocalComptimeInputScope {
+@@ -371,7 +442,7 @@ fn execute_owned_comptime_sequence(
      if before.watches() != staged_watches {
          return Err(io::Error::other("declared comptime inputs changed after evaluator staging"));
      }
@@ -24554,7 +25016,7 @@ index e552ed2..ea2b5b5 100644
          return Err(io::Error::other("closed comptime execution requires empty declared parameters"));
      }
      let tools = before.declarations().tools();
-@@ -381,17 +396,20 @@ fn execute_owned_comptime_sequence(
+@@ -381,17 +452,20 @@ fn execute_owned_comptime_sequence(
      visit(&mut |stage| {
          let ir = stage.scratch.ir_path();
          let manifest = stage.scratch.manifest_path();
@@ -24564,10 +25026,12 @@ index e552ed2..ea2b5b5 100644
 +        )?;
 +        pairs.push(stage.scratch.execute_staged_comptime_pair_for_manifest(
              stage.inputs,
-             invoke(project, &builder.command, &builder.args, [&ir, stage.scratch.output_dir(), &manifest]),
-             invoke(project, &runner.command, &runner.args, [&manifest]),
+-            invoke(project, &builder.command, &builder.args, [&ir, stage.scratch.output_dir(), &manifest]),
+-            invoke(project, &runner.command, &runner.args, [&manifest]),
 -            deadline, cancelled,
-+            &expected_manifest, deadline, cancelled,
++            selected_tool_invocation(project, &builder.command, &builder.args, [&ir, stage.scratch.output_dir(), &manifest]),
++            selected_tool_invocation(project, &runner.command, &runner.args, [&manifest]),
++            &expected_manifest, deadline, cancelled, &|| Ok(()),
          )?);
          Ok(())
 -    })?;
@@ -24580,11 +25044,82 @@ index e552ed2..ea2b5b5 100644
      }
      Ok(OwnedLocalComptimeExecution { attempt, observed: after, pairs })
 diff --git a/crates/wosy-project/src/packages/comptime_watches.rs b/crates/wosy-project/src/packages/comptime_watches.rs
-index ba3c3c6..cb10c7c 100644
+index ba3c3c6..b39f9dd 100644
 --- a/crates/wosy-project/src/packages/comptime_watches.rs
 +++ b/crates/wosy-project/src/packages/comptime_watches.rs
-@@ -228,6 +228,28 @@ mod linux {
-         )?;
+@@ -33,19 +33,19 @@ impl Default for ComptimeWatchLimits {
+
+ /// Exact client-minted declared inputs for the consumer-owned local
+ /// comptime corridor. Not a statement about undeclared tool inputs.
+-pub struct OwnedLocalComptimeInputs {
++pub struct OwnedLocalComptimeInputs<Profile = ObservedClosedComptimeProfile> {
+     project: std::path::PathBuf,
+     site: String,
+     configuration_identity: [u8; 32],
+-    declarations: std::sync::Arc<ObservedClosedComptimeProfile>,
++    declarations: std::sync::Arc<Profile>,
+     watches: Vec<WatchedComptimeFile>,
+ }
+
+-impl OwnedLocalComptimeInputs {
++impl<Profile> OwnedLocalComptimeInputs<Profile> {
+     pub fn project(&self) -> &Path { &self.project }
+     pub fn site(&self) -> &str { &self.site }
+     pub fn configuration_identity(&self) -> [u8; 32] { self.configuration_identity }
+-    pub fn declarations(&self) -> &ObservedClosedComptimeProfile { &self.declarations }
++    pub fn declarations(&self) -> &Profile { &self.declarations }
+     pub fn watches(&self) -> &[WatchedComptimeFile] { &self.watches }
+ }
+
+@@ -71,6 +71,24 @@ pub fn observe_owned_local_comptime_inputs(
+     })
+ }
+
++pub type OwnedConfiguredComptimeInputs = OwnedLocalComptimeInputs<crate::ObservedConfiguredComptimeProfile>;
++
++/// Exact typed evaluator input declarations and watched contents from the
++/// consuming package. Capabilities are still inert inputs to its tool ABI.
++#[cfg(target_os = "linux")]
++pub fn observe_configured_local_comptime_inputs(
++    root: &Path, scope: LocalComptimeInputScope<'_>, expected: [u8; 32],
++) -> Result<OwnedConfiguredComptimeInputs, String> {
++    let (declarations, mut watches) = linux::observe_local_comptime_sites_using(root, scope.target,
++        scope.profile, &[scope.site], scope.watch_limits, None,
++        linux::LocalInputAuthority::StagedConfiguration(expected), crate::ObservedConfiguredComptimeProfile::observe)?;
++    let (watches, _) = watches.pop().expect("one requested capability-scoped watch list");
++    Ok(OwnedLocalComptimeInputs {
++        project: root.to_owned(), site: scope.site.to_owned(), configuration_identity: expected,
++        declarations: declarations.into(), watches,
++    })
++}
++
+ #[cfg(not(target_os = "linux"))]
+ pub fn observe_owned_local_comptime_inputs(
+     _: &Path, _: LocalComptimeInputScope<'_>, _: [u8; 32],
+@@ -198,6 +216,15 @@ mod linux {
+         root: &Path, target: &str, profile: &str, sites: &[&str], limits: ComptimeWatchLimits,
+         scratch_relative: Option<&Path>, authority: LocalInputAuthority<'_>,
+     ) -> Result<(ObservedClosedComptimeProfile, ScopedWatchObservations), String> {
++        observe_local_comptime_sites_using(root, target, profile, sites, limits, scratch_relative,
++            authority, ObservedClosedComptimeProfile::observe_input_declarations)
++    }
++
++    pub(super) fn observe_local_comptime_sites_using<Profile>(
++        root: &Path, target: &str, profile: &str, sites: &[&str], limits: ComptimeWatchLimits,
++        scratch_relative: Option<&Path>, authority: LocalInputAuthority<'_>,
++        select: impl FnOnce(&ProjectConfiguration, &ImDocument<String>, &str, &str) -> Result<Profile, String>,
++    ) -> Result<(Profile, ScopedWatchObservations), String> {
+         use super::super::{snapshot::MANIFEST, ProjectSnapshot, LOCKFILE};
+         let (mut snapshot, directory) = ProjectSnapshot::anchored_compiler_reader(root)?;
+         let bytes = observed_metadata(&directory, MANIFEST)?.ok_or("watched-project manifest is missing")?;
+@@ -223,11 +250,31 @@ mod linux {
+                 return Err("local comptime configuration changed after source staging".into());
+             }
+         }
+-        let selected = ObservedClosedComptimeProfile::observe_input_declarations(
+-            &configuration, &document, target, profile,
+-        )?;
++        let selected = select(&configuration, &document, target, profile)?;
          let mut results = Vec::with_capacity(sites.len());
          for site in sites {
 +            if let Some((owner, local)) = site.split_once(':') {
@@ -24795,10 +25330,10 @@ index 0000000..9d2f293
 +    environment["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
 +sys.exit(subprocess.run(["wasmtime", "run", selected["executable"]], env=environment).returncode)
 diff --git a/crates/wosy-project/src/packages.rs b/crates/wosy-project/src/packages.rs
-index 4dddf29..c0a1f18 100644
+index 4dddf29..26ee11c 100644
 --- a/crates/wosy-project/src/packages.rs
 +++ b/crates/wosy-project/src/packages.rs
-@@ -7,10 +7,18 @@ use toml_edit::{Item, Table};
+@@ -7,10 +7,22 @@ use toml_edit::{Item, Table};
 
  mod add;
  mod anchored;
@@ -24806,6 +25341,10 @@ index 4dddf29..c0a1f18 100644
 +mod artifact_generation;
 +#[cfg(target_os = "linux")]
 +mod comptime_scratch;
++#[cfg(target_os = "linux")]
++mod comptime_caps;
++#[cfg(target_os = "linux")]
++pub use comptime_caps::{observe_effective_comptime_capabilities, EffectiveComptimeCapabilities};
 +#[cfg(target_os = "linux")]
 +mod comptime_process;
 +mod comptime_watches;
@@ -24817,7 +25356,7 @@ index 4dddf29..c0a1f18 100644
  mod lifecycle;
  mod patches;
  mod snapshot;
-@@ -19,10 +27,22 @@ pub(crate) use snapshot::ProjectSnapshot;
+@@ -19,10 +31,25 @@ pub(crate) use snapshot::ProjectSnapshot;
 
  pub use add::add_dependency;
  pub use anchored::GitDirectory;
@@ -24827,9 +25366,12 @@ index 4dddf29..c0a1f18 100644
 +pub use comptime_scratch::ComptimeScratch;
 +#[cfg(target_os = "linux")]
 +pub use comptime_process::{empty_wasip1_comptime_manifest, execute_selected_comptime_tool, ComptimeToolInvocation, OwnedComptimeToolResult, OwnedStagedComptimePair, StagedComptimePairInputs,
-+    execute_observed_comptime_set, execute_streamed_comptime_set, ComptimeEvaluatorStage, StreamedComptimeStageLimits, ComptimeExecutionAttempt, OwnedLocalComptimeExecution, PreparedComptimeExecutionSeal};
++    execute_configured_typed_comptime_pair, execute_observed_comptime_set, execute_streamed_comptime_set, ComptimeEvaluatorStage, StreamedComptimeStageLimits, ComptimeExecutionAttempt, OwnedLocalComptimeExecution, PreparedComptimeExecutionSeal};
 +#[cfg(target_os = "linux")]
 +pub use comptime_watches::{observe_owned_comptime_inputs_with_scratch, observe_owned_local_comptime_inputs_batch, observe_owned_local_comptime_watch_batch};
++pub use comptime_watches::OwnedConfiguredComptimeInputs;
++#[cfg(target_os = "linux")]
++pub use comptime_watches::observe_configured_local_comptime_inputs;
 +pub use comptime_watches::{compiler_source_configuration_identity, observe_comptime_watches, observe_local_comptime_inputs,
 +    observe_owned_local_comptime_inputs, OwnedLocalComptimeInputs, ComptimeWatchLimits,
 +    LocalComptimeInputScope, WatchedComptimeFile, WatchRoot};
@@ -25321,7 +25863,7 @@ index a7c2a89..479fb23 100644
 +    }
 +}
 diff --git a/crates/wosy-protocol/src/lib.rs b/crates/wosy-protocol/src/lib.rs
-index acc34ef..95a468d 100644
+index acc34ef..cef3df9 100644
 --- a/crates/wosy-protocol/src/lib.rs
 +++ b/crates/wosy-protocol/src/lib.rs
 @@ -7,7 +7,8 @@ use wosy_project::{ArtifactProfile, ByteSpan, PackageRelativePath, SourceIdentit
@@ -25389,7 +25931,7 @@ index acc34ef..95a468d 100644
  #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
  #[repr(u8)]
  pub enum Kind {
-@@ -108,6 +148,13 @@ pub enum Kind {
+@@ -108,6 +148,14 @@ pub enum Kind {
      SemanticCheckQuery,
      SemanticCheckScalarFact,
      SemanticCheckQueryWithFact,
@@ -25400,19 +25942,20 @@ index acc34ef..95a468d 100644
 +    RetainedExecutableLlvmBody,
 +    RetainedTypedTerminals,
 +    RetainedTypedTerminalBody,
++    RetainedTypedCasBody,
  }
 
  impl Kind {
-@@ -119,6 +166,8 @@ impl Kind {
+@@ -119,6 +167,8 @@ impl Kind {
              BaseDeclarations, ModuleDeclarations, BuildDiagnosticReceipt, SavedBuildDiagnostic,
              SemanticSnapshot, SemanticComptime, SemanticBuild, SemanticCheck, SemanticCheckPartial, SemanticCheckModulePartial,
              SemanticCheckQuery, SemanticCheckScalarFact, SemanticCheckQueryWithFact,
 +            SemanticCheckSelection, CheckSelectionFiles, CheckSelectionQueries, RetainedExecutableLlvm, RetainedExecutableLlvmBody,
-+            RetainedTypedTerminals, RetainedTypedTerminalBody,
++            RetainedTypedTerminals, RetainedTypedTerminalBody, RetainedTypedCasBody,
          ];
          tags.get(tag.checked_sub(1)? as usize).copied()
      }
-@@ -463,6 +512,11 @@ pub struct InstalledGitSelection {
+@@ -463,6 +513,11 @@ pub struct InstalledGitSelection {
  pub struct NamedSourceArtifact {
      pub identity: String,
      pub profile: ArtifactProfile,
@@ -25424,7 +25967,7 @@ index acc34ef..95a468d 100644
  }
 
  #[derive(Deserialize, Serialize)]
-@@ -479,6 +533,8 @@ pub struct SourceConfig {
+@@ -479,6 +534,8 @@ pub struct SourceConfig {
      /// encodings and the incumbent profile routes byte-for-byte unchanged.
      #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
      pub artifact_variants: BTreeMap<String, BTreeMap<String, NamedSourceArtifact>>,
@@ -25433,7 +25976,7 @@ index acc34ef..95a468d 100644
  }
 
  impl SourceConfig {
-@@ -512,6 +568,7 @@ mod source_envelope_tests {
+@@ -512,6 +569,7 @@ mod source_envelope_tests {
              parser: ParserPolicy { schema: NodeId(*parser), categories: vec!["WHY".into()] },
              profiles: BTreeMap::new(),
              artifact_variants: BTreeMap::new(),
@@ -25441,7 +25984,7 @@ index acc34ef..95a468d 100644
          }
      }
 
-@@ -629,3 +686,16 @@ pub mod main_flow_check;
+@@ -629,3 +687,16 @@ pub mod main_flow_check;
  pub mod canonical_check_snapshot;
 
  pub mod canonical_check_value;
