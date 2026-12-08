@@ -19880,6 +19880,16 @@ fn has_projected_unit_history_edge(
                 continue;
             }
             if callbacks.is_some_and(|graph| graph.callback_route(target,site).is_some()) { return true; }
+            // A returned scalar may record a real branch even when the
+            // child receives a different argument. Subsequent Narrow can
+            // reject a whole structural history while another survives.
+            // Route it to the exact cursor for exhaustive checking too.
+            if allow_legacy && !body.structure.checker_integer_call_locals.is_empty()
+                && calls.function_body(child.0,child.1,None).is_some_and(|callee|
+                    callee.structure.checker_directives.values().any(|directive|
+                        directive.operation==CheckerOperation::Narrow)) {
+                return true;
+            }
             if allow_legacy {
                 // Routing only: the legacy carrier represents at most a pair
                 // independently. The new engine authenticates the entire graph.

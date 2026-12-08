@@ -36,6 +36,13 @@ def make(body, helper=""):
     }};
     %%end"""
 
+def within_affine_provider_branch(program):
+    # These inverse/forward tests exercise the surviving affine branch.
+    # The separate post-return history fixture checks that exhaustive
+    # search still reports failures on the excluded authored branches.
+    return program.replace("i8 value = affine(input);",
+        'core.narrow(input >= 0 && input <= 4, '+report(78,"VALID-PROVIDER-BRANCH")+');\n        i8 value = affine(input);',1)
+
 unary_body = f"""
     prune(value);
     core.require(input == 1 || input == 3, {report(31,"INVERSE")});
@@ -58,10 +65,10 @@ callee_failure = make("prune(value);", f"""
 callee_failure_through_caller = callee_failure.replace("%%end", "prune(0);\n    %%end")
 
 cases = [
-    ("unary-projection-narrows-affine-input",unary,0,b""),
-    ("unary-projection-preserves-exact-counterexample",unary.replace("value == 3","value == 1"),32,b"LINK"),
-    ("reversed-fixed-companion-narrows-affine-output",fixed,0,b""),
-    ("reversed-fixed-companion-preserves-exact-counterexample",fixed.replace("input == 3", "input == 0"),32,b"LINK"),
+    ("unary-projection-narrows-affine-input",within_affine_provider_branch(unary),0,b""),
+    ("unary-projection-preserves-exact-counterexample",within_affine_provider_branch(unary.replace("value == 3","value == 1")),32,b"LINK"),
+    ("reversed-fixed-companion-narrows-affine-output",within_affine_provider_branch(fixed),0,b""),
+    ("reversed-fixed-companion-preserves-exact-counterexample",within_affine_provider_branch(fixed.replace("input == 3", "input == 0")),32,b"LINK"),
     ("unit-callee-failure-retains-direct-and-nested-symbolic-contexts",callee_failure,30,b"PRUNEPRUNE"),
     ("unit-callee-failure-is-not-swallowed-when-callee-is-used",callee_failure_through_caller,30,b"PRUNE"),
 ]
@@ -106,6 +113,8 @@ for name,program,correct,incorrect,code,label in [
     ("independent-unit",paired_unit,"input == 3","input == 2",38,b"PAIRUNIT"),
     ("unary-integer",unary_integer,"original == 3","original == 2",40,b"UNARY"),
 ]:
+    if name in ("equal-unit","independent-unit"):
+        program=within_affine_provider_branch(program)
     cases.extend([(name,program,0,b""),(name+"-witness",program.replace(correct,incorrect),code,label)])
 # Use the second formal's cut to force inverse transport inside the child.
 # Startup reaches the helper with an exact passing pair, ensuring any reported
