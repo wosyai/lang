@@ -9593,6 +9593,10 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             if startup_plain_scalar {
                 // The ordinary binding retains its original complete
                 // typed signature, never the unary proof-observer shape.
+                if named_watch.is_some_and(|watch|watch.citation) {
+                    let named=named_root.ok_or(ProjectCheck::Unsupported)?;
+                    return self.run_exact_calls::<true>(body,&owner.source,exact,expected,collection,Some(named),&[]);
+                }
                 return self.run_exact_calls::<false>(body, &owner.source, exact, expected, collection, None, &[]);
             }
             let ordered = collection.ok_or(ProjectCheck::Unsupported)?;
@@ -21008,6 +21012,20 @@ fn run_private_named_after_startup(
                 && (plan.has_no_authored_steps() || case_shape(plan))
         })
         && package_obligation_roots(&owner.prepared,ScalarCheckerScope::CurrentPackage,startup_count,root)?.1.is_empty();
+    // Reuse the typed citation observer for original pure call stacks.
+    // Premises are proved on the actual same tuple; no citation supplies
+    // a return value to the ordinary startup cursor.
+    let exact_citation_catalog=arrays.is_empty()
+        && plans.iter().any(|plan|plan.public_calling_citation().is_some())
+        && plans.iter().all(|plan| {
+            let body=plan.typed.body;
+            is_integer_type(plan.typed.result_type)
+                && matches!(body.boundary.parameters.as_slice(),[_]|[_,_])
+                && (plan.has_no_authored_steps() || plan.public_calling_citation().is_some())
+                && closed_startup_integer_chain_frame(body,root)
+                && body.structure.checker_directives.is_empty()
+        })
+        && package_obligation_roots(&owner.prepared,ScalarCheckerScope::CurrentPackage,startup_count,root)?.1.is_empty();
     let closed_value_catalog = plans.iter().any(closed_capped_value_proof)
         && plans.iter().all(|plan| closed_capped_value_proof(plan)
             || (plan.typed.measure.is_none() && is_integer_type(plan.typed.result_type)
@@ -21017,7 +21035,7 @@ fn run_private_named_after_startup(
                     || (qualified_integer_proof_leaf(plan.typed.body,plan.typed.result_type)
                         && closed_literal_proof_body(plan.typed.body)))));
     if !qualified && !has_dormant && expected.is_none() && ranked.is_none()
-        && (closed_value_catalog || exact_integer_catalog || exact_case_catalog)
+        && (closed_value_catalog || exact_integer_catalog || exact_case_catalog || exact_citation_catalog)
     {
         let cohort=if arrays.is_empty() { None } else { Some(array_quantifier::Cohort::new(arrays, Some(calls))?) };
         return run_private_typed_result_catalog(owner,scope,cap,&plans,cohort.as_ref());
