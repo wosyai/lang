@@ -24,6 +24,7 @@ pub(super) enum Verdict<F> {
 enum Claim<'a> {
     Literal(IntegerRelation, Cow<'a, BigInt>),
     Entry,
+    False,
     Payload { slot: usize, facts: Rc<PayloadFacts> },
 }
 
@@ -43,6 +44,7 @@ impl Claim<'_> {
         Some(match self {
             Self::Literal(relation, bound) => relation.accepts(returned.cmp(bound.as_ref())),
             Self::Entry => returned == input,
+            Self::False => false,
             Self::Payload { slot, facts } => {
                 let (_, payload) = facts.iter().find(|(domain, _)| domain.contains(input))?;
                 match payload.get(*slot)? {
@@ -59,6 +61,18 @@ impl Claim<'_> {
         let goal = match self {
             Self::Literal(relation, bound) => PartitionedProofGoal::Literal(*relation, bound),
             Self::Entry => PartitionedProofGoal::EntryEquality(0),
+            Self::False => {
+                // The enclosing condition selected the false preimage.
+                // Obtain a witness from the actual return partition, never
+                // from a fabricated value or from a different row.
+                let [result] = producer.boundary.results.as_slice() else { return None; };
+                let universe = IntegerSet::from_type(&result.ty)?;
+                let (min, _) = universe.intervals().next()?;
+                let less = IntegerRelation::from_operator(&BinaryOperator::Less)?;
+                return Some(verify_partitioned_call_return(
+                    producer, returned, domain, false, PartitionedProofGoal::Literal(less, min), Some(work),
+                )?.failure);
+            }
             Self::Payload { slot, facts } => {
                 let equal = IntegerRelation::from_operator(&BinaryOperator::Equal)?;
                 for (leaf, payload) in facts.iter() {
@@ -122,6 +136,51 @@ impl<'a> CaseShows<'a> {
             compile(&plan.steps, plan, entry, catalog, goal, None, &mut work)?
         };
         Ok(Self { steps, work: work.observation, has_citations: work.has_citations })
+    }
+
+    /// A unary predicate about the original entry, or its disjunction
+    /// with a typed returned-value test, uses complementary preimages.
+    pub(super) fn prepare_entry_show(plan: &'a PlannedModuleProof<'a>) -> Result<Option<Self>, ProjectCheck> {
+        let typed = &plan.typed;
+        let ([ScalarBlockItem::Expression(expression)], [true], [formal]) =
+            (plan.steps.items.as_slice(), plan.steps.terminated_items.as_slice(), typed.input_names.as_slice())
+        else { return Ok(None); };
+        if typed.measure.is_some() || !matches!(typed.goal, TypedProofGoal::Literal { .. })
+            || !supports_unary_entry_proof(typed.body, typed.result_type)
+            || !typed.body.structure.checker_direct_targets.is_empty()
+        { return Ok(None); }
+        let Ok(claim) = proof_show_expression(&plan.steps.items[0], true) else { return Ok(None); };
+        let refers_entry = |predicate: &ScalarExpression| IntegerComparison::from_expression(predicate)
+            .is_some_and(|comparison| comparison.name == formal);
+        let (entry_term, alternative) = if refers_entry(claim) {
+            (claim, None)
+        } else if let ScalarExpression::Binary { operator: BinaryOperator::Or, left, right, .. } = claim {
+            if refers_entry(left) { (left.as_ref(), Some(right.as_ref())) }
+            else if refers_entry(right) { (right.as_ref(), Some(left.as_ref())) }
+            else { return Ok(None); }
+        } else { return Ok(None); };
+        if is_null_literal_name(formal) || is_null_literal_name(&typed.output) {
+            return Err(ProjectCheck::InvalidProof);
+        }
+        let [entry] = typed.body.boundary.checker_parameter_bindings.as_deref()
+            .ok_or(ProjectCheck::Unsupported)? else { return Err(ProjectCheck::Unsupported); };
+        let alternative = if let Some(alternative) = alternative {
+            let comparison = IntegerComparison::from_expression(alternative).ok_or(ProjectCheck::Unsupported)?;
+            let (_, relation, bound) = checked_literal_output_goal_borrowed(
+                comparison, &typed.output, &typed.input_names, typed.result_type,
+            )?;
+            Claim::Literal(relation, bound)
+        } else {
+            Claim::False
+        };
+        let mut work = CompileWork::default();
+        let condition = compile_condition(entry_term, plan, entry, &mut work)?;
+        charge_call_work(&mut work.observation, 2).ok_or(ProjectCheck::Unsupported)?;
+        let span = super::super::typecheck::expression_span(expression);
+        Ok(Some(Self {
+            steps: vec![Step::Split(condition, Vec::new(), vec![Step::Show(span, alternative)])],
+            work: work.observation, has_citations: false,
+        }))
     }
 
     pub(super) fn work(&self) -> usize { self.work }

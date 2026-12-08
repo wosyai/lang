@@ -13200,6 +13200,39 @@ impl SelectedSymbolicProof<'_, '_> {
                     return self.verify_case_shows(target, calls, function, source, effects, runtime, proof, steps);
                 }
                 if !tautological(proof) {
+                    // This is the same prepared proof domain used for bare
+                    // goals. Do not erase it because an authored step observes
+                    // the return. Only a pure producer can be filtered here:
+                    // ordinary requirements are checked on their own roots.
+                    if let MainFlowAuthoredShows::Single(step) = shows {
+                        if !valid_arbitrary_proof_body(calls)
+                            || calls.structure.has_ordinary_contextual_places()
+                            || calls.structure.checker_has_bool_contextual_declaration
+                            || !calls.structure.module_storage_uses.is_empty()
+                            || !calls.callable_escapes.is_empty()
+                            || calls.contextual_formal().is_some()
+                        { return Err(ProjectCheck::Unsupported); }
+                        let proof_bound = proof.bound.literal().ok_or(ProjectCheck::Unsupported)?;
+                        let mut checks = [
+                            super::checker_flow::SymbolicLiteralCheck {
+                                relation: step.relation, bound: &step.bound, failure: None,
+                            },
+                            super::checker_flow::SymbolicLiteralCheck {
+                                relation: proof.relation()?, bound: proof_bound, failure: None,
+                            },
+                        ];
+                        let returned = super::checker_flow::collect_pure_affine_literal_proofs(
+                            calls, &function.body, proof.filter, &mut checks,
+                        ).ok_or(ProjectCheck::Unsupported)?;
+                        let [step_check, goal_check] = checks;
+                        let position = effects.records.len();
+                        if let Some(failure) = step_check.failure {
+                            self.record(proof, function, source, position, failure, Some(step.span))?;
+                        } else if let Some(failure) = goal_check.failure {
+                            self.record(proof, function, source, position, failure, None)?;
+                        }
+                        return Ok(Some(returned));
+                    }
                     return Err(ProjectCheck::Unsupported);
                 }
                 let proof_bound = proof.bound.literal().ok_or(ProjectCheck::Unsupported)?;
@@ -13956,6 +13989,8 @@ impl<'a> MainFlowProofCase<'a> {
             })
         } else if matches!(shape, Some(AuthoredShape::Cases)) {
             Some(MainFlowAuthoredShows::Cases(case_splits::CaseShows::prepare(plan, catalog)?))
+        } else if let Some(authored) = case_splits::CaseShows::prepare_entry_show(plan)? {
+            Some(MainFlowAuthoredShows::Cases(authored))
         } else if matches!(shape, Some(AuthoredShape::Rewrite)) {
             Some(prepare_flat_rewrite_shows(plan, bound.literal().ok_or(ProjectCheck::Unsupported)?)?)
         } else if rectangular && !plan.has_no_authored_steps() {
