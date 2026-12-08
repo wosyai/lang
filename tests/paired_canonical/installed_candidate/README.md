@@ -414,3 +414,10 @@ during project initialization and regenerates it with `wosy references sync`.
 The manifest identifies the installed compiler and exact base grammar. No
 high-to-base lowering rule is advertised before its Rust implementation exists.
 Unmanaged contents are refused, not deleted.
+
+An installed Check evaluates and commits its immutable result without taking
+project write custody. If a concurrent Build still owns the local catalogue,
+Check completes without pretending it selected a new workspace snapshot. A
+later unopposed request can select the reusable result. The public-client
+fixture verifies both cases and proves that the competing Check did not
+create a writable project catalogue.
