@@ -16,9 +16,16 @@ stdin_suffix = "__".join(part.encode().hex() for part in ("host", "fixture_stdin
     symbol for symbol in undefined_symbols
     if symbol.startswith("wosy_extern__") and symbol.endswith("__" + stdin_suffix)
 )
-subprocess.run(
-    ["clang", "-O0", "-fuse-ld=lld", main_object, "-x", "ir", runtime,
-     "-Xlinker", f"/alternatename:{stdin_symbol}=getchar",
-     "-Xlinker", "/stack:1048576,65536", "-o", output_dir + "/main"],
-    check=True,
-)
+link = ["clang", "-O0", "-fuse-ld=lld", main_object, "-x", "ir", runtime]
+if sys.platform == "win32":
+    link.extend(["-Xlinker", f"/alternatename:{stdin_symbol}=getchar",
+                 "-Xlinker", "/stack:1048576,65536"])
+else:
+    # The LLVM spelling is encoded from the exact authored extern. Resolve
+    # only that symbol, without using COFF's alternatename on ELF hosts.
+    assert stdin_symbol.replace("_", "").isalnum()
+    shim = output_dir + "/stdin.c"
+    with open(shim, "w", encoding="utf-8") as source:
+        source.write(f"extern int getchar(void);\nint {stdin_symbol}(void) {{ return getchar(); }}\n")
+    link.extend(["-x", "c", shim])
+subprocess.run([*link, "-o", output_dir + "/main"], check=True)

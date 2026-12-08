@@ -13,7 +13,7 @@ enum TraceMode { tail; non_tail; mutual; }
 enum Event { tail_enter; non_tail_enter; non_tail_return; mutual_a; mutual_b; }
 TraceMode trace_mode = TraceMode::tail;
 
-unit(Event, i32) record_event = fn(event, remaining) {
+unit(Event, i32) record_event = fn(observed_event, remaining) {
 	Event expected = Event::tail_enter;
 	i32 expected_remaining = workload - trace_position;
 	if (trace_mode == TraceMode::non_tail) {
@@ -27,7 +27,7 @@ unit(Event, i32) record_event = fn(event, remaining) {
 	if (trace_mode == TraceMode::mutual) {
 		expected = if (trace_position % 2 == 0) { Event::mutual_a } else { Event::mutual_b };
 	};
-	if (event != expected || remaining != expected_remaining) { core.system_panic(); };
+	if (observed_event != expected || remaining != expected_remaining) { core.system_panic(); };
 	trace_position = trace_position + 1;
 };
 
