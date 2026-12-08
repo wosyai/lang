@@ -1676,10 +1676,15 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
             continue;
         }
         #[cfg(feature = "internal-checker")]
-        if !Proof::ENABLED && closed_ordinary_arithmetic_unit(body) {
-            let work=std::cell::Cell::new(0);
+        if let Some(effect)=(!Proof::ENABLED).then(||scoped_contextual_history_effect(body)
+            .or_else(||ordinary_unit_arithmetic_effect(body,false))).flatten()
+        {
+            let mut spent=0;
+            super::checker_flow::charge_call_work(&mut spent,body.occurrences.len()).ok_or(ProjectCheck::Unsupported)?;
+            let work=std::cell::Cell::new(spent);
             let mut first=None;
-            let result=search_ordinary_arithmetic_unit(body,&work,|failure,_| {
+            let (result,_)=super::checker_flow::search_callable_history_frame(body,IntegerRequirementEntry::Arbitrary,
+                &work,None,false,effect,None,|failure,_| {
                 if COLLECT {
                     let effects=failures.as_deref_mut()?;
                     if ENTRY_EVIDENCE {effects.capture_entry_evidence(body,function,&module.source,&failure);}
@@ -4787,7 +4792,9 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
         && collection.is_some_and(|(caller,ordered)|
             topology.structure.checker_direct_targets.get(&occurrence).is_some_and(|&(owner,item)|
                 actual.calls.function_body(owner,item,None).is_some_and(|body| {
-                    if caller == &declaration.source { closed_actual_unit_with_scalar_history_frame(body) }
+                    if caller == &declaration.source {
+                        closed_actual_unit_with_scalar_history_frame(body) || closed_scoped_contextual_integer_counter(body)
+                    }
                     else {
                         actual.project.modules.get(owner).is_some_and(|module|
                             module.source==declaration.source
@@ -9359,7 +9366,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     // target have already supplied a concrete formal tuple.
                     || (ACTUAL_STARTUP && *expected == ScalarType::Unit && collection.is_some()
                         && (if passive_caller == Some(&owner.source) {
-                            closed_actual_unit_with_scalar_history_frame(body)
+                            closed_actual_unit_with_scalar_history_frame(body) || closed_scoped_contextual_integer_counter(body)
                         } else {
                             // The original caller and completed namespace
                             // were authenticated above, before matching slots.
@@ -18215,7 +18222,29 @@ fn closed_scoped_contextual_integer_counter(body: &FunctionCallSites) -> bool {
                     && structure.checker_contextual_counter_updates.get(&(block, item)).is_some_and(|update|
                         update.rhs == rhs && matches!(update.amount, CheckerContextualCounterOperand::Literal(_))))
         })
-        && witness_history_directives(body, true)
+        && (witness_history_directives(body, true)
+            || witness_history_directives_projection(body,true,false,false,true))
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_scoped_contextual_additive_counter(body:&FunctionCallSites)->bool {
+    use super::reference::CheckerOrdinaryScalarLocalKind as Local;
+    closed_scoped_contextual_integer_counter(body)
+        && body.structure.checker_contextual_counter_updates.values().all(|update|
+            matches!(update.operator,BinaryOperator::Add|BinaryOperator::Subtract))
+        && (super::checker_flow::has_checked_additive_local_tree(body)
+            || body.structure.checker_ordinary_scalar_locals.values().any(|local|
+                matches!(local.kind,Local::Arithmetic {operator:BinaryOperator::Add|BinaryOperator::Subtract,..})))
+}
+
+#[cfg(feature = "internal-checker")]
+fn scoped_contextual_history_effect(body:&FunctionCallSites)->Option<super::checker_flow::HistoryFrameEffects<'static>> {
+    use super::checker_flow::HistoryFrameEffects;
+    if closed_scoped_contextual_additive_counter(body) {
+        Some(HistoryFrameEffects::ScopedContextualAdditive)
+    } else if closed_scoped_contextual_boolean_frame(body) || closed_scoped_contextual_integer_counter(body) {
+        Some(HistoryFrameEffects::ScopedContextualScalar)
+    } else {None}
 }
 
 /// Enroll the Unit entry for symbolic history; the conditional walker
@@ -19739,14 +19768,11 @@ fn collect_unreached_authored_paths(
                 }
             }
         }
-        let result = if proof_free_ranks
-            && (closed_scoped_contextual_boolean_frame(body) || closed_scoped_contextual_integer_counter(body))
-        {
-            // An independent callable starts with unrestricted entries. Keep
-            // lexical scope and overwritten values in its symbolic rows, and
-            // use the same history sink for the user's selected quota.
-            super::checker_flow::search_callable_history_frame(body, IntegerRequirementEntry::Arbitrary,
-                &work, None, false, super::checker_flow::HistoryFrameEffects::ScopedContextualScalar, None,
+        let result = if let Some(effect)=proof_free_ranks.then(||scoped_contextual_history_effect(body)).flatten() {
+            // Both quota paths use the authored symbolic history for a
+            // scoped contextual entry instead of independently weakening it.
+            super::checker_flow::search_callable_history_frame(body,IntegerRequirementEntry::Arbitrary,
+                &work,None,false,effect,None,
                 |failure, steps| record((ordinal,item), failure, &[], steps))
                 .map(|(completion, _)| completion)
         } else if closed_ordinary_arithmetic_unit(body) {

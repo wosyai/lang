@@ -388,7 +388,7 @@ impl CallableHistories<'_> {
 
 #[cfg(feature = "internal-checker")]
 #[derive(Clone, Copy)]
-pub(super) enum HistoryFrameEffects<'a> { None, ClosedBooleanRoot, ScopedContextualScalar, ClosedConditionalScalar, ClosedRadixUnit, ClosedAdditiveUnit, Snapshot, LexicalContext, ClosedFloatRoot(&'a ClosedFloatPlan), MixedFloatGuards(&'a MixedGuardPlan) }
+pub(super) enum HistoryFrameEffects<'a> { None, ClosedBooleanRoot, ScopedContextualScalar, ScopedContextualAdditive, ClosedConditionalScalar, ClosedRadixUnit, ClosedAdditiveUnit, Snapshot, LexicalContext, ClosedFloatRoot(&'a ClosedFloatPlan), MixedFloatGuards(&'a MixedGuardPlan) }
 
 #[cfg(feature = "internal-checker")]
 #[derive(Default)]
@@ -444,7 +444,7 @@ impl<'a, const ORDINARY_LOCALS: bool> ScopedAuthoredReturn<'a> for TrackCallable
     fn models_closed_radix(self)->bool {
         matches!(self.1,HistoryFrameEffects::ClosedFloatRoot(_) | HistoryFrameEffects::ClosedRadixUnit)
     }
-    fn models_additive_frames(self) -> bool { matches!(self.1, HistoryFrameEffects::ClosedAdditiveUnit) }
+    fn models_additive_frames(self) -> bool { matches!(self.1, HistoryFrameEffects::ClosedAdditiveUnit | HistoryFrameEffects::ScopedContextualAdditive) }
     fn mixed_guard_plan(self) -> Option<&'a MixedGuardPlan> {
         let HistoryFrameEffects::MixedFloatGuards(plan) = self.1 else { return None; };
         Some(plan)
@@ -473,10 +473,10 @@ impl<'a, const ORDINARY_LOCALS: bool> ScopedAuthoredReturn<'a> for TrackCallable
         plan.readonly_calls.get(index)
     }
     fn allows_context_history(self) -> bool {
-        matches!(self.1, HistoryFrameEffects::LexicalContext | HistoryFrameEffects::ScopedContextualScalar)
+        matches!(self.1, HistoryFrameEffects::LexicalContext | HistoryFrameEffects::ScopedContextualScalar | HistoryFrameEffects::ScopedContextualAdditive)
     }
     fn allows_extended_scalar_locals(self) -> bool {
-        matches!(self.1, HistoryFrameEffects::ScopedContextualScalar | HistoryFrameEffects::ClosedConditionalScalar)
+        matches!(self.1, HistoryFrameEffects::ScopedContextualScalar | HistoryFrameEffects::ScopedContextualAdditive | HistoryFrameEffects::ClosedConditionalScalar)
     }
     fn at(self, _: &FunctionCallSites, _: BlockOrdinal, _: FinalOutputSlot, _: &ScalarType,
         _: &IntegerRoots<'_>, _: &IntegerInputs) -> Option<&'a BigInt> { None }
@@ -2662,6 +2662,7 @@ impl IntegerRow {
         &mut self, axis: usize, transform: IntegerAffineTransform,
         minimum: &BigInt, maximum: &BigInt, work: &mut usize,
     ) -> Option<()> {
+        if self.write_checked_additive_context(axis,&transform,minimum,maximum,work)? { return Some(()); }
         let domain = self.get(axis)?;
         transform.fits(domain, minimum, maximum)?;
         if transform.identity_everywhere() { return Some(()); }
@@ -4798,7 +4799,7 @@ pub(super) fn search_callable_history_frame(
         { return None; }
         collect_integer_requirement_failures_in_scope(calls, entry, None, false, false,
             &mut sink, TrackCallableHistory::<true>(&histories, frame_effects))
-    } else if matches!(frame_effects, HistoryFrameEffects::ScopedContextualScalar | HistoryFrameEffects::ClosedConditionalScalar | HistoryFrameEffects::ClosedRadixUnit | HistoryFrameEffects::ClosedAdditiveUnit) {
+    } else if matches!(frame_effects, HistoryFrameEffects::ScopedContextualScalar | HistoryFrameEffects::ScopedContextualAdditive | HistoryFrameEffects::ClosedConditionalScalar | HistoryFrameEffects::ClosedRadixUnit | HistoryFrameEffects::ClosedAdditiveUnit) {
         if allow_calls || capture_unit || !calls.checker_returns_unit() { return None; }
         collect_integer_requirement_failures_in_scope(calls, entry, None, false, false,
             &mut sink, TrackCallableHistory::<true>(&histories, frame_effects))

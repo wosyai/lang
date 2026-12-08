@@ -72,6 +72,27 @@ impl IntegerRow {
         if forms.is_empty() {self.additive_forms=None;}
     }
 
+    pub(super) fn write_checked_additive_context(
+        &mut self,axis:usize,transform:&IntegerAffineTransform,min:&BigInt,max:&BigInt,work:&mut usize,
+    )->Option<bool> {
+        let root=self.canonical_axis(axis);
+        let Some(old)=self.additive_forms.as_deref().and_then(|forms|forms.get(&root)) else {return Some(false);};
+        // The checked counter still denotes a function of its original
+        // inputs; no copy of the prior state is reinterpreted as new.
+        let factor=BigInt::from(if transform.reflected {-1} else {1});
+        let mut current=old.clone().scale(&factor);
+        current.constant+=&transform.offset;
+        let (lo,hi)=checked_additive_bounds(self,&current,min,max,work)?;
+        let image=Rc::new(IntegerSet::closed_interval(lo,hi)?);
+        let (equal,affine)=self.prepare_affine_overwrite(axis,false,work)?;
+        self.overwrite_prepared(axis,image,false,equal);
+        if let AffineOverwrite::Replace{old_anchor,component}=affine {
+            self.replace_affine_component(old_anchor,component);
+        }
+        Rc::make_mut(self.additive_forms.get_or_insert_with(Default::default)).insert(axis,current);
+        Some(true)
+    }
+
     fn additive_form(&self, axis: usize) -> Option<AdditiveForm> {
         let axis = self.canonical_axis(axis);
         if let Some(formula) = self.additive_forms.as_ref().and_then(|forms| forms.get(&axis)) {
