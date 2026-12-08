@@ -195,9 +195,21 @@ impl PristinePackage {
     }
 }
 
+// Parse the transport only on the detached backend; ordinary local origins
+// still have to pass the held-path checks below.
+#[cfg(any(windows, test))]
+fn windows_https_origin(origin: &str) -> bool {
+    let Some(rest) = origin.strip_prefix("https://") else { return false; };
+    let Some((authority, path)) = rest.split_once('/') else { return false; };
+    !authority.is_empty() && !path.is_empty()
+        && authority.bytes().any(|byte| byte.is_ascii_alphanumeric())
+        && authority.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-:[]".contains(&byte))
+        && !path.chars().any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '\\' | '?' | '#'))
+}
+
 #[cfg(windows)]
 fn hold_private_origin(git: &GitProject, source: &GitSource) -> Result<Option<(GitDirectory, GitDirectory)>, String> {
-    if !git.directory.is_detached_windows() { return Ok(None); }
+    if !git.directory.is_detached_windows() || windows_https_origin(&source.origin) { return Ok(None); }
     let path = source.origin.strip_prefix("./")
         .ok_or("native Windows Git accepts only an owned project-relative repository")?;
     let relative = Path::new(path);
@@ -369,6 +381,8 @@ impl Staging {
             #[cfg(windows)]
             if let Some((origin, _metadata)) = &owned_origin {
                 fetch_windows_local(&git.directory, &stage, &unused_repository, origin, revision, false)?;
+            } else if stage.is_detached_windows() {
+                fetch_windows_https(&git.directory, &stage, &unused_repository, &source.origin, revision, false)?;
             } else {
                 fetch_exact(&git.directory, &stage, &unused_repository, source, revision)?;
             }
@@ -445,15 +459,17 @@ impl Staging {
                         .args(["--git-dir", ".", "ls-remote", "--exit-code", "--"]).arg(path).arg("HEAD"),
                     "read held origin HEAD",
                 )?;
-                let text = std::str::from_utf8(&tip.stdout).map_err(|_| "Git HEAD response is not UTF-8")?;
-                let mut rows = text.lines();
-                let (oid, name) = rows.next().and_then(|row| row.split_once('\t'))
-                    .ok_or("Git did not report a selected HEAD")?;
-                if name != "HEAD" || rows.next().is_some() {
-                    return Err("Git HEAD response did not select exactly one revision".into());
-                }
-                let revision = GitOid::from_rev_parse(format!("{oid}\n").as_bytes())?;
+                let revision = selected_windows_tip(&tip.stdout)?;
                 fetch_windows_local(&git.directory, &stage, &unused_repository, origin, &revision, history)?;
+                revision
+            } else if stage.is_detached_windows() {
+                let cwd = stage.descriptor_path().map_err(|error| format!("cannot verify held Git stage: {error}"))?;
+                let mut command = git_command(&git.directory, &stage, None)?;
+                command.current_dir(&cwd).args(["--git-dir", "."]);
+                let tip = checked_output(windows_https_command(&mut command, &cwd)
+                    .args(["ls-remote", "--exit-code", "--"]).arg(&source.origin).arg("HEAD"), "resolve HTTPS Git HEAD")?;
+                let revision = selected_windows_tip(&tip.stdout)?;
+                fetch_windows_https(&git.directory, &stage, &unused_repository, &source.origin, &revision, history)?;
                 revision
             } else {
                 clone()?
@@ -1418,9 +1434,20 @@ fn held_bare_receiver(stage: &GitDirectory, repository: &Path) -> Result<PathBuf
 }
 
 #[cfg(windows)]
-fn fetch_windows_local(
-    project: &GitDirectory, stage: &GitDirectory, repository: &Path,
-    origin: &GitDirectory, revision: &GitOid, history: bool,
+fn selected_windows_tip(bytes: &[u8]) -> Result<GitOid, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "Git HEAD response is not UTF-8")?;
+    let mut rows = text.lines();
+    let (oid, name) = rows.next().and_then(|row| row.split_once('\t'))
+        .ok_or("Git did not report a selected HEAD")?;
+    if name != "HEAD" || rows.next().is_some() {
+        return Err("Git HEAD response did not select exactly one revision".into());
+    }
+    GitOid::from_rev_parse(format!("{oid}\n").as_bytes())
+}
+
+#[cfg(windows)]
+fn init_windows_receiver(
+    project: &GitDirectory, stage: &GitDirectory, repository: &Path, revision: &GitOid,
 ) -> Result<(), String> {
     let object_format = if revision.as_str().len() == 64 { "--object-format=sha256" } else { "--object-format=sha1" };
     fs::create_dir(repository).map_err(|error| format!("cannot create held bare repository: {error}"))?;
@@ -1430,6 +1457,15 @@ fn fetch_windows_local(
             .args(["init", "--quiet", "--bare", "--template=", object_format, "."]),
         "init",
     )?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn fetch_windows_local(
+    project: &GitDirectory, stage: &GitDirectory, repository: &Path,
+    origin: &GitDirectory, revision: &GitOid, history: bool,
+) -> Result<(), String> {
+    init_windows_receiver(project, stage, repository, revision)?;
     let source = origin.descriptor_path().map_err(|error| format!("cannot verify held local origin: {error}"))?;
     let mut command = git_command(project, stage, Some(repository))?;
     command.args(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules"]);
@@ -1441,6 +1477,54 @@ fn fetch_windows_local(
     Ok(())
 }
 
+
+#[cfg(windows)]
+fn windows_https_command<'a>(command: &'a mut Command, private_home: &Path) -> &'a mut Command {
+    // The detached stage already removed ambient Git config. Enable only
+    // HTTPS on these two commands, not file transports, helpers or redirects.
+    command.env("GIT_ALLOW_PROTOCOL", "https")
+        .env("HOME", private_home)
+        .env("NETRC", private_home.join(".wosy-no-netrc"))
+        .env_remove("GIT_SSL_NO_VERIFY")
+        .env_remove("GIT_ASKPASS")
+        .env_remove("SSH_ASKPASS")
+        .args(["-c", "credential.helper=", "-c", "core.askPass=", "-c", "http.sslVerify=true",
+            "-c", "http.followRedirects=false"])
+}
+
+#[cfg(windows)]
+fn fetch_windows_https(
+    project: &GitDirectory, stage: &GitDirectory, repository: &Path,
+    url: &str, revision: &GitOid, history: bool,
+) -> Result<(), String> {
+    if !windows_https_origin(url) { return Err("invalid anonymous HTTPS Git origin".into()); }
+    init_windows_receiver(project, stage, repository, revision)?;
+    let mut command = git_command(project, stage, Some(repository))?;
+    let private_home = stage.descriptor_path().map_err(|error| format!("cannot verify held Git stage: {error}"))?;
+    let command = windows_https_command(&mut command, &private_home);
+    command.args(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules"]);
+    if !history { command.arg("--depth=1"); }
+    checked_output(command.arg("--").arg(url).arg(revision.as_str()), "fetch HTTPS Git commit")?;
+    if read_oid(project, stage, repository, "FETCH_HEAD^{commit}")? != *revision {
+        return Err(format!("fetch did not provide the pinned commit {}", revision.as_str()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn windows_detached_remote_accepts_only_anonymous_https_repository_urls() {
+    for valid in ["https://github.com/org/project.git", "https://git.example:443/team/repo",
+                  "https://[2001:db8::1]/team/repo", "https://git.example/a%20b/repo"] {
+        assert!(windows_https_origin(valid), "{valid}");
+    }
+    for invalid in ["./local", "https://", "https:///repo", "https://git.example/",
+                    "http://git.example/repo", "ssh://git.example/repo",
+                    "https://user@git.example/repo", "https://git.example/repo?query",
+                    "https://git.example/repo#fragment", "https://git.example/a b"] {
+        assert!(!windows_https_origin(invalid), "{invalid}");
+    }
+}
 
 #[cfg(not(target_os = "macos"))]
 fn fetch_exact(
