@@ -10476,7 +10476,7 @@ index 08efbcc..e2e5843 100644
          current.delta.nodes.retain(|id, _| closure.nodes.contains(id));
          Ok(Self { current, files, usage: closure.usage(), limits })
 diff --git a/crates/wosy-cli/src/source_state/current_view.rs b/crates/wosy-cli/src/source_state/current_view.rs
-index dbdd1a0..816330f 100644
+index dbdd1a0..a7ba12a 100644
 --- a/crates/wosy-cli/src/source_state/current_view.rs
 +++ b/crates/wosy-cli/src/source_state/current_view.rs
 @@ -49,6 +49,24 @@ impl AcknowledgedSourceGeneration {
@@ -10549,7 +10549,7 @@ index dbdd1a0..816330f 100644
  }
 
  fn read_authored_entry(
-@@ -187,3 +205,149 @@ impl Write for BoundedJson {
+@@ -187,3 +205,161 @@ impl Write for BoundedJson {
 
      fn flush(&mut self) -> io::Result<()> { Ok(()) }
  }
@@ -10646,6 +10646,18 @@ index dbdd1a0..816330f 100644
 +                let worker = wosy_daemon::SourceStorageWorker::new(owner.clone(), rt.handle().clone(), one, one, one).unwrap();
 +                let lease = worker.open_process_comptime(old.selection().clone()).await.unwrap().unwrap();
 +                let exact = complete("dev", old.selection().root, configuration, id(6));
++                let limits = wosy_daemon::BaseCstAdmissionLimits {
++                    records: 100_000, record_bytes: 8 << 20, graph_edges: 100_000,
++                    expanded_record_bytes: 8 << 20, cst_occurrences: 100_000,
++                    cst_depth: 512, authored_bytes: 1 << 20,
++                };
++                let (selected, config, sites) = lease.describe_rooted_typed_comptime(
++                    "dev".into(), limits, 4096, 256 << 10,
++                ).await.unwrap().unwrap();
++                assert_eq!((selected, config), (old.selection().root, configuration));
++                assert_eq!(sites.len(), 1);
++                assert_eq!(sites[0].0, "first");
++                assert_ne!(sites[0].1, sites[0].2, "IR and decoded shape have separate identities");
 +                let body = b"typed graph LLVM test body".to_vec();
 +                let digest = NodeId(*blake3::hash(&body).as_bytes());
 +                assert_eq!(lease.retained_typed_project_llvm("app".into(), "dev".into(), exact.clone(), 1024)
@@ -17022,10 +17034,10 @@ index 1f659ed..0fb5a46 100644
 
  struct BoundedDeclarationBytes<'a> {
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
-index df53c57..5ee24b7 100644
+index df53c57..66cee7c 100644
 --- a/crates/wosy-daemon/src/build_session.rs
 +++ b/crates/wosy-daemon/src/build_session.rs
-@@ -753,8 +753,148 @@ impl BuildDiagnosticSession<'_> {
+@@ -753,8 +753,173 @@ impl BuildDiagnosticSession<'_> {
      ) -> Result<super::RootedNamedArtifactProjection> {
          let slot = self.worker.try_slot()?;
          let lease = Arc::clone(&self.lease);
@@ -17117,6 +17129,31 @@ index df53c57..5ee24b7 100644
 +        }).await?
 +    }
 +
++    /// Compiler-only plan preview for the already admitted target. The
++    /// detached summary has no tool execution or cache-read authority.
++    #[cfg(target_os = "linux")]
++    #[doc(hidden)]
++    pub async fn describe_rooted_typed_comptime(
++        &self, profile: String, limits: BaseCstAdmissionLimits, max_stdout: usize, max_ir: usize,
++    ) -> Result<Option<(NodeId, NodeId, Vec<(String, NodeId, NodeId)>)>> {
++        let slot = self.worker.try_slot()?;
++        let lease = self.lease.clone();
++        self.worker.spawn_reserved(slot, move |store| {
++            let Some(plan) = store.prepare_rooted_typed_comptime_plan(&lease, &profile, limits, max_stdout)?
++                else { return Ok(None); };
++            let mut room = max_ir;
++            let mut results = Vec::with_capacity(plan.sites.len());
++            for (site, continuation) in plan.sites {
++                let (bytes, digest) = super::rooted_llvm::bounded_partition_bytes(continuation.evaluator().llvm(), room)?;
++                room -= bytes.len();
++                let mut shape = blake3::Hasher::new();
++                continuation.evaluator().output().write_resolved_shape(&mut shape)?;
++                results.push((site, digest, NodeId(*shape.finalize().as_bytes())));
++            }
++            Ok(lease.finish_current(|| (plan.source_root, plan.configuration, results)))
++        }).await?
++    }
++
 +    /// Retrieve candidates from exact locked dependencies through the
 +    /// same live lifetime as the artifact descriptor. These envelopes
 +    /// are hints, not authorization to read or run the artifact.
@@ -17175,7 +17212,7 @@ index df53c57..5ee24b7 100644
          }).await?
      }
 
-@@ -798,6 +938,29 @@ impl BuildDiagnosticSession<'_> {
+@@ -798,6 +963,29 @@ impl BuildDiagnosticSession<'_> {
          }).await?
      }
 
@@ -17205,7 +17242,7 @@ index df53c57..5ee24b7 100644
      pub(super) async fn dispatch_framed(&self, request: BuildDiagnosticRequest) -> Result<BuildDiagnosticResponse<Diagnostic>> {
          self.dispatch(request).await
      }
-@@ -1074,6 +1237,21 @@ mod tests {
+@@ -1074,6 +1262,21 @@ mod tests {
      }
  }
 
@@ -17875,7 +17912,7 @@ index 0000000..6ad44f5
 +
 +}
 diff --git a/crates/wosy-daemon/src/project_declarations.rs b/crates/wosy-daemon/src/project_declarations.rs
-index df78df5..2d89b5a 100644
+index df78df5..17d7413 100644
 --- a/crates/wosy-daemon/src/project_declarations.rs
 +++ b/crates/wosy-daemon/src/project_declarations.rs
 @@ -99,7 +99,7 @@ impl ProjectDeclarationsView<'_> {
@@ -17887,7 +17924,19 @@ index df78df5..2d89b5a 100644
      pub(super) file: FileEntry,
      pub(super) imports: Vec<SourceNodeId>,
  }
-@@ -118,6 +118,25 @@ impl RootedOrder {
+@@ -112,12 +112,37 @@ pub(super) struct RootedOrder {
+ }
+
+ impl RootedOrder {
++    /// The canonical dependency-first initialization order for continued
++    /// typed evaluation. A transport must not reselect or sort this list.
++    pub(super) fn initialization_order(&self) -> impl Iterator<Item = usize> + '_ {
++        self.postorder.iter().copied()
++    }
++
+     fn from_snapshot(view: SourceView, entry: &FileKey) -> (Self, SourceRead) {
+         let SourceView { tx, modules, files, module_edges, read, .. } = view;
+         drop(tx);
          (Self::from_parts(entry, modules, files, module_edges), read)
      }
 
@@ -17991,6 +18040,96 @@ index 5c3b482..e9ff5cd 100644
          walk(&mut reader, published.difference(&candidates).map(|&root| (root, WalkOrigin::Published)),
              image, PROTECTED, limit, &mut marks)?;
          walk(&mut reader, candidates.iter().map(|&root| (root, WalkOrigin::Published)),
+diff --git a/crates/wosy-daemon/src/rooted_comptime.rs b/crates/wosy-daemon/src/rooted_comptime.rs
+index 0193c85..e0ba13d 100644
+--- a/crates/wosy-daemon/src/rooted_comptime.rs
++++ b/crates/wosy-daemon/src/rooted_comptime.rs
+@@ -18,6 +18,85 @@ use wosy_compiler::{
+ use wosy_protocol::{source_preparation_parts, CstKindEncoding, FileKey, NodeId};
+ use wosy_syntax::{FreshParseResult, SourceSpan};
+
++/// Typed continuation owned by one verified compiler thread. Keep this
++/// internal: the installed client will only see typed evaluator requests,
++/// never the authority to select another source or emit arbitrary LLVM.
++#[cfg(target_os = "linux")]
++pub(super) struct RootedTypedComptimePlan {
++    pub source_root: NodeId,
++    pub configuration: NodeId,
++    pub sites: Vec<(String, wosy_compiler::PreparedWasip1ComptimeContinuation)>,
++}
++
++#[cfg(target_os = "linux")]
++impl SourceStore {
++    pub(super) fn prepare_rooted_typed_comptime_plan(
++        &self, lease: &SourceLease, profile: &str, limits: BaseCstAdmissionLimits, max_stdout: usize,
++    ) -> Result<Option<RootedTypedComptimePlan>> {
++        use crate::project_declarations::RootedOrder;
++        use wosy_compiler::ScalarNamespaceBinding;
++        use wosy_syntax::{ByteSpan, ComptimeCst};
++        let grant = lease.grant();
++        let Some((tx, _held)) = self.begin_leased_source(grant, Mode::ReadOnly)? else { return Ok(None); };
++        let mut records = bounded_source_records(&tx, limits);
++        let (top, config) = checked_source_header_using(grant.root, &mut records)?;
++        let selected = config.profiles.get(profile).ok_or("typed compile profile is not selected")?;
++        if selected.backend != "llvm" || selected.output != "wasm-wasip1" { return Ok(None); }
++        let mut graph_edges = limits.graph_edges;
++        let index = read_index_using(top, &mut records, &mut |count| {
++            take(&mut graph_edges, count, "typed source graph exceeds its adjacency budget")
++        })?;
++        let order = RootedOrder::from_parts(&config.entry, index.modules, index.files, index.module_edges);
++        let owners = order.modules.iter().map(|input| crate::file_source(&input.file)).collect::<Result<Vec<_>>>()?;
++        let init = order.initialization_order().map(|ordinal| owners[ordinal].clone()).collect::<Vec<_>>();
++        let policy = config.parser.id();
++        let mut work = limits.cst_work();
++        let mut source_inputs = Vec::with_capacity(order.modules.len());
++        let mut sites = Vec::new();
++        let mut unique = std::collections::BTreeSet::new();
++        for input in order.modules {
++            if input.file.metadata.policy != policy {
++                return Err("typed source file uses another grammar policy".into());
++            }
++            let checked = validate_file_using(&input.file, &config.parser.categories, FileTree::Authored,
++                CstKindEncoding::Current, Some(&mut work), |id, work| {
++                    read_verified_node_with(&tx, id, |bytes| work.expect("bounded grammar").read(bytes))
++                })?;
++            let (fresh, present) = verified_authored_parse(&input.file, &config.parser.categories, &checked)?
++                .ok_or("typed source grammar differs from its admitted tree")?;
++            if present {
++                if input.key != config.entry {
++                    return Err("typed continuation does not yet select comptime outside the target entry".into());
++                }
++                for item in fresh.result().root.descendants().filter_map(|node| ComptimeCst::from_node(&node)) {
++                    let site = item.id.text().to_owned();
++                    if !unique.insert(site.clone()) { return Err("typed source contains an ambiguous comptime site".into()); }
++                    sites.push(site);
++                }
++            }
++            let bindings = input.file.metadata.imports.iter().zip(input.imports).map(|(import, target)|
++                ScalarNamespaceBinding { binding: import.binding.clone(), target: owners[target.0].clone(),
++                    span: ByteSpan::new(import.span.start, import.span.end) }
++            ).collect();
++            source_inputs.push((fresh, bindings));
++        }
++        let Some((first, rest)) = sites.split_first() else { return Ok(None); };
++        let first_plan = wosy_compiler::prepare_wasip1_comptime_continuation(
++            source_inputs, init, first, limits.authored_bytes, max_stdout,
++        ).map_err(|error| format!("rooted typed comptime site {first}: {error:?}"))?;
++        let mut plans = Vec::with_capacity(sites.len());
++        for site in rest {
++            let plan = first_plan.prepare_peer(site, limits.authored_bytes, max_stdout)
++                .map_err(|error| format!("rooted typed comptime site {site}: {error:?}"))?;
++            plans.push((site.clone(), plan));
++        }
++        plans.insert(0, (first.clone(), first_plan));
++        Ok(lease.finish_current(|| RootedTypedComptimePlan {
++            source_root: grant.root, configuration: config.inputs, sites: plans,
++        }))
++    }
++}
++
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ pub(super) enum SiteScope {
+     AuthoredFile,
 diff --git a/crates/wosy-daemon/src/rooted_llvm.rs b/crates/wosy-daemon/src/rooted_llvm.rs
 index 2f4e297..9bb6e70 100644
 --- a/crates/wosy-daemon/src/rooted_llvm.rs
