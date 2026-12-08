@@ -396,3 +396,9 @@ Check projection. It never creates a Build projection or final executable.
 After daemon cache loss it replays the previously acknowledged source and
 restores a Check-only snapshot. Direct fixtures exercise Native64 and WASIp1,
 package quota, dependency ordering, and the real declared WASI comptime runner.
+
+The installed Parse route also restores an exactly acknowledged entry from
+that same read-only CST catalog if its authenticated daemon has lost the
+entry. This does not invoke the parser or manufacture a Check/Build result.
+The two-layout direct fixture runs both owner routes against separate empty
+stores and verifies the local CST bytes are unchanged.

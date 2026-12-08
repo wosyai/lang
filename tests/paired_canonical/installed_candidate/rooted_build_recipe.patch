@@ -6413,10 +6413,10 @@ index 0000000..f9d3703
 +}
 diff --git b/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..625a311
+index 0000000..273a0be
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,2157 @@
+@@ -0,0 +1,2182 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -7144,6 +7144,31 @@ index 0000000..625a311
 +            assert!(!root.join(".wosy/artifacts").exists());
 +            drop(storage);
 +            runtime.block_on(Arc::into_inner(replacement).unwrap().close()).unwrap();
++
++            let parse_graph = runtime.block_on(async { SourceStore::open(&root.join("parse-replacement-graph"), 8 << 20).unwrap() });
++            let source = crate::canonical_loader::canonical_source_identity(root.to_str().unwrap().to_owned(), "app",
++                &PackageRelativePath::new("src/main.w".into()).unwrap(), &main);
++            let file = SourceIdentity::new(source.project.clone(), source.package.clone(),
++                PackageRelativePath::new(source.path.clone().into()).unwrap());
++            let policy = ParserPolicy { schema: NodeId(*wosy_syntax::base_cst_schema()), categories: vec!["WHY".into()] };
++            assert!(parse_graph.independently_retained_authored_file(&file, &source, &policy).unwrap().is_none());
++            let (client_wire, mut server_wire) = UnixStream::pair().unwrap();
++            std::thread::scope(|threads| {
++                let task = threads.spawn(|| {
++                    let mut inbox = BufReader::new(server_wire.try_clone().unwrap());
++                    runtime.block_on(crate::daemon_authored_exchange::run(&root, &parse_graph, &mut inbox, &mut server_wire)).unwrap();
++                    crate::canonical_check_owner::send(&mut server_wire, &"finished").unwrap();
++                });
++                let mut wire = (client_wire.try_clone().unwrap(), BufReader::new(client_wire));
++                assert_eq!(crate::canonical_check_owner::read::<String>(&mut wire.1).unwrap(), "ready");
++                let parsed = super::retained_authored_client::lookup_on_authored_wire(&root, "app", &source, &policy.categories, &mut wire)
++                    .unwrap().expect("Parse did not recover the exact acknowledged local entry");
++                assert_eq!(parsed.cst.root.text().to_string(), main);
++                task.join().unwrap();
++            });
++            assert!(parse_graph.independently_retained_authored_file(&file, &source, &policy).unwrap().is_some());
++            assert_eq!(fs::read(root.join(".wosy/cst/nodes.sqlite")).unwrap(), bytes_before);
++            runtime.block_on(parse_graph.close()).unwrap();
 +        }
 +    }
 +
@@ -10622,7 +10647,7 @@ index 17d97ab..ee647df 100644
      }
  }
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..ab8d701 100644
+index df9c9fd..091f432 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
 @@ -1,4 +1,4 @@
@@ -10801,7 +10826,7 @@ index df9c9fd..ab8d701 100644
      if !enabled() { return Ok(None); }
 +    #[cfg(any(feature = "installed-retained-owner", feature = "installed-cache-fixture"))]
 +    if crate::installed_main_flow::retained_owner_selected() {
-+        return crate::installed_main_flow::retained_authored_client::lookup(root, source, categories);
++        return crate::installed_main_flow::retained_authored_client::lookup(root, target, source, categories);
 +    }
      let policy = authored_policy(categories);
 -    with_acknowledged_source(root, target, true, |view| match view {
@@ -11420,10 +11445,10 @@ index 0000000..bc4b17b
 +}
 diff --git b/crates/wosy-cli/src/retained_authored_client.rs b/crates/wosy-cli/src/retained_authored_client.rs
 new file mode 100644
-index 0000000..4e48079
+index 0000000..e6846f7
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_authored_client.rs
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,175 @@
 +use std::{
 +    io::{BufRead, BufReader},
 +    os::unix::net::UnixStream,
@@ -11548,14 +11573,42 @@ index 0000000..4e48079
 +    }
 +}
 +
-+pub(crate) fn lookup(root: &Path, source: &SourceIdentity, categories: &[String]) -> Result<Option<AuthoredFile>, String> {
-+    match exchange(root, Request::Read { expected: FileDemand::new(source, categories)? })? {
-+        Response::Found { node, cst, comments } => Ok(Some(AuthoredFile {
++pub(crate) fn lookup(root: &Path, target: &str, source: &SourceIdentity, categories: &[String]) -> Result<Option<AuthoredFile>, String> {
++    let mut wire = open(root, None, "authored")?;
++    lookup_on_authored_wire(root, target, source, categories, &mut wire)
++}
++
++pub(super) fn lookup_on_authored_wire(
++    root: &Path, target: &str, source: &SourceIdentity, categories: &[String], wire: &mut Wire,
++) -> Result<Option<AuthoredFile>, String> {
++    use wosy_cli::{source_recovery::ClientSourceLimits, source_state::LocalAuthoredRecovery};
++    let demand = FileDemand::new(source, categories)?;
++    write(&mut wire.0, &Request::Read { expected: FileDemand {
++        file: demand.file.clone(), source, policy: demand.policy.clone(),
++    }})?;
++    let result = match read(&mut wire.1)? {
++        Response::Found { node, cst, comments } => Some(AuthoredFile {
 +            file: node, cst: crate::authored_cst_wire::decode(source.clone(), cst)?, comments,
-+        })),
-+        Response::Absent => Ok(None),
-+        _ => Err("unexpected retained daemon authored reply".into()),
-+    }
++        }),
++        Response::Absent => {
++            let local = LocalAuthoredRecovery::open(root, target,
++                ClientSourceLimits { nodes: usize::MAX, encoded_bytes: usize::MAX }).map_err(|error|error.to_string())?;
++            let recovered = match local {
++                Some(mut local) => local.exact_file(&demand.file, source, &demand.policy).map_err(|error|error.to_string())?,
++                None => None,
++            };
++            if let Some(exact) = &recovered {
++                write(&mut wire.0, &Request::Retain { expected: demand, cst: CompactCst(&exact.cst.root), comments: &exact.comments })?;
++                if !matches!(read::<Response>(&mut wire.1)?, Response::Retained) {
++                    return Err("acknowledged local Parse CST was not recovered".into());
++                }
++            }
++            recovered
++        }
++        _ => return Err("unexpected retained daemon authored reply".into()),
++    };
++    finish(wire)?;
++    Ok(result)
 +}
 +pub(crate) fn retain(root: &Path, fresh: &FreshParseResult, categories: &[String]) -> Result<(), String> {
 +    let result = fresh.result();
