@@ -537,10 +537,12 @@ pub(in super::super) fn drive_finite_history<'p>(
                     let mut fuel=work.get();
                     for (row,lanes) in std::mem::take(&mut cursor.path.0).into_iter().zip(std::mem::take(receipts)) {
                         let (operands,_)=project_wide_scalar_call(body,site,signature,roots,&row,&mut fuel)?;
-                        let [lane]:[GroupedReturnLane;1]=lanes.try_into().ok()?;
-                        let mut output=apply_grouped_lane(&row,&operands,None,1,roots.axes.len(),lane,&mut fuel)?;
-                        for row in &mut output.0 {histories.borrow_mut().append(row,returned.clone());}
-                        cursor.path.0.append(&mut output.0);
+                        if lanes.is_empty() {return None;}
+                        for lane in lanes {
+                            let mut output=apply_grouped_lane(&row,&operands,None,1,roots.axes.len(),lane,&mut fuel)?;
+                            for row in &mut output.0 {histories.borrow_mut().append(row,returned.clone());}
+                            cursor.path.0.append(&mut output.0);
+                        }
                     }
                     work.set(fuel);
                     roots.add(binding,ty);
@@ -842,7 +844,7 @@ pub(in super::super) fn drive_finite_history<'p>(
                     }
                     ExactCallProgress::Done {active:false,result:ActualCallResult::Unit}
                         if !independent && cursor.selected_wide_entry.is_some()=>{
-                        Outcome::Group(vec![cursor.selected_wide_receipt.take()?])
+                        Outcome::Group(cursor.selected_wide_receipt.take()?)
                     }
                     ExactCallProgress::Done { active, result } if !independent && (boolean || !active || requirements || cursor.roots.projected_history_prunes.is_some()) => {
                         observed.set(observed.get() || active);

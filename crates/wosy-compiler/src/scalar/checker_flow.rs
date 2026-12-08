@@ -14969,7 +14969,7 @@ pub(super) struct ExactCallCursor<'a> {
     #[cfg(feature = "internal-checker")]
     selected_wide_entry: Option<(Vec<Rc<IntegerSet>>,Vec<difference_bounds::Arc>)>,
     #[cfg(feature = "internal-checker")]
-    selected_wide_receipt: Option<GroupedReturnLane>,
+    selected_wide_receipt: Option<Vec<GroupedReturnLane>>,
     #[cfg(feature = "internal-checker")]
     allow_empty_scalar_return: bool,
     #[cfg(feature = "internal-checker")]
@@ -15619,11 +15619,39 @@ impl<'a> ExactCallCursor<'a> {
         let result=if self.discarded_return==Some(false) {
             ActualCallResult::Unit
         } else if let Some((inputs,orders))=&self.selected_wide_entry {
-            let [row]=rows.0.as_slice() else {return None;};
-            let origin=grouped_axis_origin(&self.roots,row,axis,None)?;
-            let receipt=capture_grouped_return_lane(&self.roots,row,vec![origin])?;
-            if &receipt.entry!=inputs || &receipt.orders!=orders {return None;}
-            self.selected_wide_receipt=Some(receipt);
+            let mut receipts=Vec::with_capacity(rows.0.len());
+            let mut cut=None;
+            for row in &rows.0 {
+                let origin=grouped_axis_origin(&self.roots,row,axis,None)?;
+                let receipt=capture_grouped_return_lane(&self.roots,row,vec![origin])?;
+                if &receipt.orders!=orders || receipt.entry.len()!=inputs.len() {return None;}
+                for (index,(piece,whole)) in receipt.entry.iter().zip(inputs).enumerate() {
+                    charge_call_work(&mut self.return_capture_work,piece.interval_count().checked_add(whole.interval_count())?)?;
+                    if piece!=whole {
+                        if cut.is_some_and(|previous|previous!=index)
+                            || piece.is_empty() || !piece.is_subset_of(whole)
+                        {return None;}
+                        cut=Some(index);
+                    }
+                }
+                receipts.push(receipt);
+            }
+            if let Some(cut)=cut {
+                let mut covered=IntegerSet::union(std::iter::empty::<&IntegerSet>());
+                for lane in &receipts {
+                    let part=lane.entry[cut].as_ref();
+                    charge_call_work(&mut self.return_capture_work,covered.interval_count().checked_add(part.interval_count())?)?;
+                    if !covered.is_disjoint(part) {return None;}
+                    covered=IntegerSet::union([&covered,part]);
+                }
+                // All other dimensions and every original joint bound are
+                // unchanged. Disjoint union on the split axis now proves
+                // each original valuation selects exactly one authored lane.
+                if covered!=*inputs[cut] {return None;}
+            } else if receipts.len()!=1 {
+                return None;
+            }
+            self.selected_wide_receipt=Some(receipts);
             ActualCallResult::Unit
         } else if let Some(slot)=self.projected_slot {
             let mut pieces=Vec::with_capacity(rows.0.len());
