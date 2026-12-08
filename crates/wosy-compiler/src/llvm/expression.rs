@@ -2130,8 +2130,7 @@ fn emit_core_pointer_cast<'ctx, 'module>(
     let [value] = arguments else {
         return Err(format!("core.{operation} has invalid argument arity"));
     };
-    let value = take_basic(emit_expression(context, state, value)?)?;
-    emit_core_pointer_cast_values(context, state, value, &type_argument.ty)
+    emit_pointer_cast_operand(context, state, value, &type_argument.ty, ExpressionPath::Single)
 }
 
 fn emit_core_pointer_cast_project<'ctx, 'module>(
@@ -2149,10 +2148,38 @@ fn emit_core_pointer_cast_project<'ctx, 'module>(
     let [value] = arguments else {
         return Err(format!("core.{operation} has invalid argument arity"));
     };
-    let value = take_basic(emit_project_expression(
-        context, state, value, module, modules,
-    )?)?;
-    emit_core_pointer_cast_values(context, state, value, &type_argument.ty)
+    emit_pointer_cast_operand(context, state, value, &type_argument.ty, ExpressionPath::Project { module, modules })
+}
+
+fn emit_pointer_cast_operand<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    value: &ScalarExpression,
+    destination: &ScalarType,
+    path: ExpressionPath<'_>,
+) -> Result<EmitValue<'ctx>, String> {
+    let data_cast = match (value, destination) {
+        (ScalarExpression::RawAddress { place, .. }, ScalarType::RawPointer(inner))
+            if !matches!(inner.as_ref(), ScalarType::RuntimeArray { .. }) => {
+            let project = match path {
+                ExpressionPath::Single => None,
+                ExpressionPath::Project { module, modules } => Some(ProjectCallScope { module, modules }),
+            };
+            matches!(memory::qualified_projected_place_type(state, place, project)?,
+                Some(ScalarType::RuntimeArray { .. }))
+        }
+        _ => false,
+    };
+    let mut address = take_basic(path.emit(context, state, value)?)?;
+    if data_cast {
+        // In an explicit array-to-raw-storage conversion, the storage is
+        // the actual elements, not the compiler's private length receipt.
+        let descriptor = state.builder.build_load(
+            runtime_array::descriptor_type(context), address.into_pointer_value(), "raw_array_storage",
+        ).map_err(builder_error)?;
+        address = runtime_array::data(state.builder, descriptor)?.into();
+    }
+    emit_core_pointer_cast_values(context, state, address, destination)
 }
 
 fn emit_core_pointer_cast_values<'ctx, 'module>(
