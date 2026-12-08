@@ -20314,6 +20314,11 @@ fn projected_history_children(
     if !closed_callable_history_body(body) && !closed_affine_snapshot_history(body)
         && !closed_local_integer_array_cells(body) && !closed_additive_history_unit(body) && !closed_projected_unit_guard_root(body)
         && !closed_symbolic_unit_formal_overwrite(body)
+        // The independently entered caller already authenticated a bound
+        // selected scalar. Its ordinary lexical guard can carry a joint
+        // relation into that child even when the narrower generic Unit
+        // shape has no admission for this guard.
+        && !closed_bound_selected_callable_consumer(calls,body)
         && !(ordinary_parallel_scalar_write_shape(body) && closed_actual_unit_with_scalar_history_frame(body))
     { return None; }
     let scalar_sites = body.structure.checker_integer_call_locals.values().map(|local| local.call).collect::<HashSet<_>>();

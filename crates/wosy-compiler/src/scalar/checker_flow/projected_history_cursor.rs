@@ -84,8 +84,20 @@ impl<'a> Machine<'a> {
             let mut row=rows.pop()?;
             let shared_factor=row.len()==2 && row.linked_axes(0,1);
             let pair_order=!shared_factor && symbolic && super::super::checker_project::closed_pure_pair_order_scalar(body);
-            if row.symbolic_order() && row.len()==2 && !pair_order && !shared_factor {return None;}
-            if pair_order {row.allow_wide_order=true;}
+            let selected_ordered=symbolic && row.symbolic_order() && row.len()==2 && !shared_factor
+                && super::super::checker_project::closed_selected_callable_history(body)
+                && body.structure.blocks.get(body.structure.root.0).and_then(|block|block.items.last())
+                    .is_some_and(|item|matches!(item.kind,BlockItemKind::FinalOutput(slot)
+                        if matches!(body.resolved_call_site(slot.expression).map(|site|&site.target),
+                            Some(crate::scalar::ResolvedCallTarget::LocalCallable(_)))));
+            if row.symbolic_order() && row.len()==2 && !pair_order && !shared_factor && !selected_ordered {return None;}
+            if pair_order || selected_ordered {row.allow_wide_order=true;}
+            let selected_ordered_entry=if selected_ordered {
+                let mut fuel=tracker.borrow().work.get();
+                let orders=row.formal_orders(2,&mut fuel)?;
+                tracker.borrow().work.set(fuel);
+                Some(([Rc::clone(row.get(0)?),Rc::clone(row.get(1)?)],orders))
+            } else {None};
             let inputs=if shared_factor {vec![Rc::clone(row.get(0)?)]} else {row.cells.clone()};
             let mut cursor = match inputs.as_slice() {
                 // Affine-linked actual arguments have one independent entry axis.
@@ -99,6 +111,7 @@ impl<'a> Machine<'a> {
                 _ => return None,
             };
             cursor.roots.callable_history = Some(tracker);
+            cursor.selected_ordered_entry=selected_ordered_entry;
             if result.ty==ScalarType::Bool {
                 cursor.roots.ordinary_comparison_work=Some(0);
                 cursor.roots.allow_extended_scalar_locals=true;

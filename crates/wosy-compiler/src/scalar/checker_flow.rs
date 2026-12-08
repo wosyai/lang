@@ -5244,7 +5244,7 @@ fn finish_closed_scalar_history(
             } else if !covers_pair_inputs(&pair, [left, right], 1, &mut receipt_work)? { return None; }
             work.set(receipt_work);
             let steps = if !cursor.selected_receipt_nodes.is_empty() {
-                if cursor.selected_receipt_nodes.len()!=pair.pieces.len() || ordered {return None;}
+                if cursor.selected_receipt_nodes.len()!=pair.pieces.len() {return None;}
                 cursor.selected_receipt_nodes.iter().map(|&node|tracker.retained(node))
                     .collect::<Option<Vec<_>>>()?
             } else { rows().zip(&pair.pieces).map(|((span, row), piece)| {
@@ -14966,6 +14966,8 @@ pub(super) struct ExactCallCursor<'a> {
     #[cfg(feature = "internal-checker")]
     ordinary_pair_order_complete: bool,
     #[cfg(feature = "internal-checker")]
+    selected_ordered_entry: Option<([Rc<IntegerSet>;2],Vec<difference_bounds::Arc>)>,
+    #[cfg(feature = "internal-checker")]
     allow_empty_scalar_return: bool,
     #[cfg(feature = "internal-checker")]
     tail_call_result: Option<ActualCallResult>,
@@ -15328,6 +15330,8 @@ impl<'a> ExactCallCursor<'a> {
             #[cfg(feature = "internal-checker")]
             ordinary_pair_order_complete:false,
             #[cfg(feature = "internal-checker")]
+            selected_ordered_entry:None,
+            #[cfg(feature = "internal-checker")]
             selected_receipt_nodes: Vec::new(),
             return_capture_work: 0, projected_slot, projected_pair })
     }
@@ -15639,12 +15643,20 @@ impl<'a> ExactCallCursor<'a> {
                 // A pair without ordered lanes can use the existing exact
                 // Cartesian-coverage check. Ordered lanes require their own
                 // joint-domain coverage, not the product argument below.
-                if !orders.is_empty() {return None;}
+                if !orders.is_empty() && self.selected_ordered_entry.is_none() {return None;}
                 if self.roots.callable_history.is_some() {self.selected_receipt_nodes.push(row.callable_history);}
                 pieces.push(IntegerPairReturnPartition {
                     orders,span:output.span,anchor:row.projected_from,
                     inputs:[Rc::clone(row.get(0)?),Rc::clone(row.get(1)?)],output:result_value,
                 });
+            }
+            if let Some((inputs,orders))=&self.selected_ordered_entry {
+                let [piece]=pieces.as_slice() else {return None;};
+                // Keeping the original joint relation and both full typed
+                // marginals certifies coverage of precisely this entry box.
+                // An unchanged marginal alone cannot prove ordered coverage.
+                if &piece.inputs!=inputs || &piece.orders!=orders {return None;}
+                self.ordinary_pair_order_complete=true;
             }
             ActualCallResult::PartitionedIntegerPair(ProjectedIntegerPair{caller_axes,pieces})
         } else {
