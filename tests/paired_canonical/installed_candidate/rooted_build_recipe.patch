@@ -9,7 +9,7 @@ index 28b84a1..bd0b06e 100644
 + "wosy-stdlib-source",
   "wosy-syntax",
  ]
-
+ 
 @@ -1854,6 +1855,7 @@ dependencies = [
  name = "wosy-compiler"
  version = "0.1.0"
@@ -25,11 +25,11 @@ index 28b84a1..bd0b06e 100644
 + "wosy-stdlib-source",
   "wosy-syntax",
  ]
-
+ 
 @@ -1907,6 +1910,13 @@ dependencies = [
   "wosy-syntax",
  ]
-
+ 
 +[[package]]
 +name = "wosy-stdlib-source"
 +version = "0.1.0"
@@ -46,7 +46,7 @@ index 6a1a461..35fba06 100644
 +++ b/crates/wosy-cli/Cargo.toml
 @@ -5,12 +5,25 @@ edition.workspace = true
  license.workspace = true
-
+ 
  [features]
 +default = ["internal-checker"]
 +# A retained package always uses its digest-pinned local daemon. A
@@ -57,11 +57,11 @@ index 6a1a461..35fba06 100644
 +trusted-openssl3-verifier = ["dep:toml_edit"]
 +internal-checker = ["wosy-daemon/internal-checker", "wosy-compiler/internal-checker", "wosy-project/internal-checker", "dep:toml_edit"]
  native-diagnostics = ["wosy-protocol/native-diagnostics", "wosy-daemon/native-diagnostics"]
-
+ 
  [[example]]
  name = "native_known_diagnostics_client"
  required-features = ["native-diagnostics"]
-
+ 
 +[[example]]
 +name = "inspect-ordered-check"
 +required-features = ["internal-checker"]
@@ -85,15 +85,15 @@ index 6a1a461..35fba06 100644
 +[target.'cfg(target_os = "linux")'.dependencies]
 +rustix = { version = "=1.1.6", features = ["fs", "process", "net"] }
 +tokio = { version = "1", features = ["net"] }
-
+ 
  [[bin]]
  name = "wosy"
  path = "src/main.rs"
-
+ 
 -[target.'cfg(target_os = "linux")'.dependencies]
 -rustix = { version = "=1.1.6", features = ["fs", "process", "net"] }
 -tokio = { version = "1", features = ["net"] }
-
+ 
  [dev-dependencies]
  tokio = { version = "1", features = ["io-std", "macros", "rt-multi-thread", "time"] }
 diff --git a/crates/wosy-cli/examples/comptime_fragment.rs b/crates/wosy-cli/examples/comptime_fragment.rs
@@ -138,7 +138,7 @@ index a12d230..b6a45e7 100644
          }
          RootedLlvmProjection::Rejected(rejected) => match rejected {
              RootedLlvmRejection::Declarations(diagnostics) =>
-diff --git a/crates/wosy-cli/src/artifact_inputs/builder_entry.rs b/crates/wosy-cli/src/artifact_inputs/builder_entry.rs
+diff --git b/crates/wosy-cli/src/artifact_inputs/builder_entry.rs b/crates/wosy-cli/src/artifact_inputs/builder_entry.rs
 new file mode 100644
 index 0000000..e6cfc5c
 --- /dev/null
@@ -204,7 +204,7 @@ index 8d3e53e..241c1dd 100644
      builder_elapsed: Duration,
 +    direct_builder_entry: Option<super::ObservedDirectBuilder>,
  }
-
+ 
  impl ExecutedOrdinaryGeneration {
      pub fn execute(
 -        project: &Path, mut stage: StagedArtifactGeneration, mut inputs: PendingBuilderInputs,
@@ -294,12 +294,12 @@ index 8d3e53e..241c1dd 100644
 +        }
 +        Self::execute_observing_entry(project, stage, inputs, Some(partition), profile, source, verified, entry, key)
      }
-
+ 
      pub fn builder_elapsed(&self) -> Duration { self.builder_elapsed }
 @@ -80,6 +141,90 @@ impl ExecutedOrdinaryGeneration {
      }
  }
-
+ 
 +/// One named output selected for the new authored generation. A restored
 +/// binary carries the current literal manifest and independent codegen key,
 +/// not an invented successful invocation.
@@ -390,7 +390,7 @@ index 8d3e53e..241c1dd 100644
 @@ -151,6 +296,22 @@ impl VerifiedCompilerPartition {
          Self { source, profile: profile.to_owned(), digest, key, retained: None }
      }
-
+ 
 +    /// Obtain LLVM-only authority from a fully verified declared delivery.
 +    /// This does not publish or identify any executed tool output.
 +    pub fn from_declared_roster(
@@ -417,7 +417,7 @@ index dfe6ec2..147c630 100644
 @@ -3,22 +3,73 @@ use std::{borrow::Cow, path::{Path, PathBuf}};
  use wosy_project::{ArtifactConfig, ArtifactIdentity, ArtifactManifest, ArtifactProfile, BuilderConfig,
      ProjectConfiguration, SourceObservation};
-
+ 
 +#[cfg(target_os = "linux")]
 +mod builder_entry;
 +#[cfg(target_os = "linux")]
@@ -427,7 +427,7 @@ index dfe6ec2..147c630 100644
  mod ordinary_generation;
  #[cfg(target_os = "linux")]
  pub use ordinary_generation::{ExecutedOrdinaryGeneration, OrdinaryCompilerCut, VerifiedCompilerPartition};
-
+ 
 +#[cfg(target_os = "linux")]
 +pub use ordinary_generation::SelectedDeclaredOutput;
 +
@@ -442,7 +442,7 @@ index dfe6ec2..147c630 100644
      std::fs::write(&paths.pending_manifest, pending_bytes).map_err(|error| error.to_string())?;
      invoke_configured_builder(root, paths, inputs)
  }
-
+ 
 +/// Serialize only code-generation inputs for the ordinary Builder ABI.
 +/// The final Run manifest is a separate record: changing its runner or
 +/// the workspace's acknowledged selection must not change what a builder
@@ -501,7 +501,7 @@ index dfe6ec2..147c630 100644
 @@ -157,6 +208,18 @@ pub fn project_configuration_identity(
      Ok(identity.to_hex().to_string())
  }
-
+ 
 +/// The observed direct entry is part of the final builder identity, not
 +/// an uncommitted optional hint. A reader that does not recognize this
 +/// final identity cannot silently accept it as the old literal command.
@@ -584,7 +584,7 @@ index dfe6ec2..147c630 100644
 +        assert_ne!(builder_manifest_bytes(&manifest).unwrap(), cold);
 +    }
 +}
-diff --git a/crates/wosy-cli/src/artifact_reuse/objects.rs b/crates/wosy-cli/src/artifact_reuse/objects.rs
+diff --git b/crates/wosy-cli/src/artifact_reuse/objects.rs b/crates/wosy-cli/src/artifact_reuse/objects.rs
 new file mode 100644
 index 0000000..d0e4bb8
 --- /dev/null
@@ -854,7 +854,7 @@ index 0000000..d0e4bb8
 +
 +    }
 +}
-diff --git a/crates/wosy-cli/src/artifact_reuse/openssl.rs b/crates/wosy-cli/src/artifact_reuse/openssl.rs
+diff --git b/crates/wosy-cli/src/artifact_reuse/openssl.rs b/crates/wosy-cli/src/artifact_reuse/openssl.rs
 new file mode 100644
 index 0000000..929763e
 --- /dev/null
@@ -969,7 +969,7 @@ index 0000000..929763e
 +        assert!(!OpenSsl3Ed25519::verify(&key, &[0x72], &signature));
 +    }
 +}
-diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
+diff --git b/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
 index 0000000..bd314a2
 --- /dev/null
@@ -2228,7 +2228,7 @@ index a4d17d6..d2894c3 100644
 --- a/crates/wosy-cli/src/artifact_reuse.rs
 +++ b/crates/wosy-cli/src/artifact_reuse.rs
 @@ -6,7 +6,7 @@ use wosy_project::BuilderConfig;
-
+ 
  /// Root identities from the selected Build projection. These must be taken
  /// from the same acknowledged snapshot and artifact variant.
 -#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -2250,7 +2250,7 @@ index a4d17d6..d2894c3 100644
      pub backend: String,
      pub output: String,
 @@ -53,11 +59,17 @@ impl ArtifactKey {
-
+ 
  /// Canonical claim signed by an artifact producer. This wire object does not
  /// prove that its inputs were observed, its signature was authorized, or the
 -/// bytes will stay put. Consumers must use an owned immutable or held handle.
@@ -2269,7 +2269,7 @@ index a4d17d6..d2894c3 100644
      codegen: ArtifactCodegen,
      binary_blake3: String,
 @@ -65,6 +77,7 @@ pub struct ArtifactProvenanceClaim {
-
+ 
  impl ArtifactProvenanceClaim {
      pub fn from_build(
 +        locked_revision: &str,
@@ -2326,15 +2326,15 @@ index a4d17d6..d2894c3 100644
 +        assert!(!matches(legacy.as_bytes(), &codegen, &exact_binary));
          assert!(!matches(&encoded, &codegen, &blake3::hash(b"modified executable")));
          assert!(!matches(&[encoded.as_slice(), b"\n"].concat(), &codegen, &exact_binary));
-
+ 
 @@ -164,7 +185,7 @@ mod tests {
          assert!(!matches(&claim.canonical_bytes().unwrap(), &codegen, &exact_binary));
-
+ 
          let extra = [b"{\"unexpected\":1,".as_slice(), &encoded[1..]].concat();
 -        assert!(ArtifactProvenanceClaim::matches_selected(&extra, &roots, &codegen, &exact_binary).is_err());
 +        assert!(ArtifactProvenanceClaim::matches_selected(&extra, "selected-revision", &roots, &codegen, &exact_binary).is_err());
      }
-
+ 
      #[test]
 @@ -176,3 +197,16 @@ mod tests {
          assert_eq!(ArtifactKey::from_selected_inputs(&roots, &codegen).unwrap().digest(), &old);
@@ -2353,7 +2353,7 @@ index a4d17d6..d2894c3 100644
 +#[cfg(all(target_os = "linux", feature = "trusted-openssl3-verifier"))]
 +#[doc(hidden)]
 +pub use signer::{PreparedSignedCatalogue, SelectedLockedArtifact};
-diff --git a/crates/wosy-cli/src/authored_cst_wire.rs b/crates/wosy-cli/src/authored_cst_wire.rs
+diff --git b/crates/wosy-cli/src/authored_cst_wire.rs b/crates/wosy-cli/src/authored_cst_wire.rs
 new file mode 100644
 index 0000000..cf97800
 --- /dev/null
@@ -2482,7 +2482,7 @@ index 0000000..cf97800
 +        assert!(decode(wrong_source, serde_json::from_slice(&wire).unwrap()).is_err());
 +    }
 +}
-diff --git a/crates/wosy-cli/src/canonical_check_capture.rs b/crates/wosy-cli/src/canonical_check_capture.rs
+diff --git b/crates/wosy-cli/src/canonical_check_capture.rs b/crates/wosy-cli/src/canonical_check_capture.rs
 new file mode 100644
 index 0000000..0a1c974
 --- /dev/null
@@ -2555,7 +2555,7 @@ index 0000000..0a1c974
 +    };
 +    select_check_delivery(&receipts, scope, demand.limit).map_err(Into::into)
 +}
-diff --git a/crates/wosy-cli/src/canonical_check_owner.rs b/crates/wosy-cli/src/canonical_check_owner.rs
+diff --git b/crates/wosy-cli/src/canonical_check_owner.rs b/crates/wosy-cli/src/canonical_check_owner.rs
 new file mode 100644
 index 0000000..789a701
 --- /dev/null
@@ -3002,7 +3002,7 @@ index 0000000..789a701
 +    }
 +    Ok(())
 +}
-diff --git a/crates/wosy-cli/src/canonical_check_queries.rs b/crates/wosy-cli/src/canonical_check_queries.rs
+diff --git b/crates/wosy-cli/src/canonical_check_queries.rs b/crates/wosy-cli/src/canonical_check_queries.rs
 new file mode 100644
 index 0000000..28b3dc8
 --- /dev/null
@@ -3285,7 +3285,7 @@ index 648189b..ad411bf 100644
 +    #[cfg(feature = "internal-checker")]
 +    ObserveCheck(Option<HashSet<PackageRelativePath>>, Option<wosy_project::packages::GitDirectory>),
  }
-
+ 
  enum CanonicalSourceDeclarations {
      Ordinary(wosy_compiler::ScalarSourceDeclarations),
      #[cfg(feature = "internal-checker")]
@@ -3293,7 +3293,7 @@ index 648189b..ad411bf 100644
 +    #[cfg(feature = "internal-checker")]
 +    Authored(SourceIdentity, Vec<wosy_protocol::Import>),
  }
-
+ 
  impl CanonicalSourceDeclarations {
 @@ -47,8 +51,25 @@ impl CanonicalSourceDeclarations {
              Self::Ordinary(declarations) => declarations,
@@ -3319,7 +3319,7 @@ index 648189b..ad411bf 100644
 +    }
 +
  }
-
+ 
  #[derive(Debug)]
 @@ -104,6 +125,16 @@ pub(crate) fn parse_canonical_ordinary_source(
      build_typing: bool,
@@ -3379,7 +3379,7 @@ index 648189b..ad411bf 100644
      }).collect()
 @@ -302,11 +347,35 @@ pub(crate) fn declared_package_proof_paths(
  }
-
+ 
  pub(crate) fn load_canonical_project_inputs(
 +    root: &std::path::Path,
 +    project: &ProjectContext,
@@ -3659,7 +3659,7 @@ index 648189b..ad411bf 100644
 @@ -564,6 +719,100 @@ pub(crate) fn load_canonical_project_inputs(
      })
  }
-
+ 
 +/// Derive Check declarations once from the admitted CST, then verify every
 +/// namespace route by rebuilding the ordinary project graph. The wire graph
 +/// is a claimed selection, never authority to inject a namespace binding.
@@ -3892,17 +3892,17 @@ index dcd5e49..3037366 100644
 +++ b/crates/wosy-cli/src/configured_check.rs
 @@ -9,7 +9,7 @@ use wosy_compiler::{
  use wosy_project::{PackageRelativePath, ProjectConfiguration, ProjectContext, SourceIdentity};
-
+ 
  use crate::canonical_loader::{
 -    declared_package_proof_paths, load_canonical_project_inputs, load_explicit_dormant_proof_sources, CanonicalLoadFailure,
 +    declared_package_proof_paths, load_explicit_dormant_proof_sources, CanonicalLoadFailure,
      CanonicalLoadPurpose,
  };
-
+ 
 @@ -19,10 +19,11 @@ pub(crate) struct ConfiguredCheckReceipt {
      pub(crate) texts: BTreeMap<SourceIdentity, String>,
  }
-
+ 
 -struct PreparedConfiguredCheckReceipt {
 -    root: PathBuf,
 -    check: Result<PreparedScalarOrderedCheck, ScalarOrderedCheckerOutcome>,
@@ -3913,12 +3913,12 @@ index dcd5e49..3037366 100644
 +    pub(crate) check: Result<PreparedScalarOrderedCheck, ScalarOrderedCheckerOutcome>,
 +    pub(crate) texts: BTreeMap<SourceIdentity, String>,
  }
-
+ 
  impl PreparedConfiguredCheckReceipt {
 @@ -183,6 +184,44 @@ impl PreparedCheckPublication<'_> {
      }
  }
-
+ 
 +#[cfg(target_os = "linux")]
 +pub(super) fn publish_delivered_effects(
 +    root: &Path, effects: &[super::configured_check_delivery::CheckEffect],
@@ -3963,7 +3963,7 @@ index dcd5e49..3037366 100644
 @@ -207,6 +246,7 @@ fn normalized_output_path(requested: &str) -> Option<PathBuf> {
          && components.all(|component| matches!(component, Component::Normal(_)))).then_some(path)
  }
-
+ 
 +#[derive(Debug)]
  pub(crate) enum ConfiguredCheckLoadError {
      Root,
@@ -3971,7 +3971,7 @@ index dcd5e49..3037366 100644
 @@ -259,9 +299,20 @@ fn prepare_configured_target(
      prepare_target_from_manifest(&root, &configuration, &manifest, target, profile, scope, dormant_paths)
  }
-
+ 
 -fn prepare_target_from_manifest(
 +pub(crate) fn prepare_target_from_manifest(
 +    root: &Path, configuration: &ProjectConfiguration, manifest: &toml_edit::ImDocument<String>,
@@ -3998,7 +3998,7 @@ index dcd5e49..3037366 100644
 +    prepare_configured_proof_scope(&project, configuration, layout, scope, selection, None,
 +        opaque_artifact, artifact.exports.as_ref(), retained, observe)
  }
-
+ 
  pub(crate) fn check_target_with_dependencies(
 @@ -310,7 +362,7 @@ pub(crate) fn check_targets_with_private_authored_limit(
      limit: std::num::NonZeroUsize,
@@ -4007,7 +4007,7 @@ index dcd5e49..3037366 100644
 -    Ok(run_private_prepared_owners(prepared, limit))
 +    Ok(run_private_prepared_owners(prepared, limit, None))
  }
-
+ 
  pub(crate) fn check_target_with_private_authored_limit(
 @@ -319,11 +371,20 @@ pub(crate) fn check_target_with_private_authored_limit(
  ) -> Result<Vec<ConfiguredCheckReceipt>, ConfiguredCheckLoadError> {
@@ -4024,7 +4024,7 @@ index dcd5e49..3037366 100644
 +    run_private_prepared_owners_with_sessions(prepared, limit,
 +        |index| (index == 0).then(|| queries.clone()).flatten())
  }
-
+ 
 -fn run_private_prepared_owners(
 +pub(crate) fn run_private_prepared_owners_with_sessions(
      prepared: Vec<PreparedConfiguredCheckReceipt>, limit: std::num::NonZeroUsize,
@@ -4089,7 +4089,7 @@ index dcd5e49..3037366 100644
              Ok(report) => report,
              Err(error) => return vec![ConfiguredCheckReceipt { root, outcome: Err(error), texts }],
 @@ -418,10 +489,20 @@ pub(crate) fn check_direct_dependency_primary(
-
+ 
  fn prepare_resolved_dependency_primary(
      selection: &wosy_project::DirectDependencyCheckTarget,
 +) -> Result<PreparedConfiguredCheckReceipt, ConfiguredCheckLoadError> {
@@ -4109,7 +4109,7 @@ index dcd5e49..3037366 100644
 +        selection.opaque_artifact, selection.exports.as_ref(), retained, observe,
      )
  }
-
+ 
 @@ -431,12 +512,12 @@ fn prepare_configured_proof_scope(
      checkout: Option<&wosy_project::packages::GitDirectory>,
      opaque_artifact: bool,
@@ -4168,12 +4168,12 @@ index dcd5e49..3037366 100644
 -    Ok(PreparedConfiguredCheckReceipt { root: root.to_owned(), check, texts: loaded.texts })
 +    PreparedConfiguredCheckReceipt { root: root.to_owned(), check, texts: loaded.texts, graph: loaded.graph }
  }
-
+ 
  #[derive(Debug, PartialEq)]
 @@ -550,6 +649,99 @@ mod tests {
          }
      }
-
+ 
 +
 +    // Exercise the real compiler, not a mock renderer or a comparison of
 +    // source hashes. The captured path cannot reopen a source file.
@@ -4275,7 +4275,7 @@ index dcd5e49..3037366 100644
      }
  }
 +
-diff --git a/crates/wosy-cli/src/configured_check_delivery.rs b/crates/wosy-cli/src/configured_check_delivery.rs
+diff --git b/crates/wosy-cli/src/configured_check_delivery.rs b/crates/wosy-cli/src/configured_check_delivery.rs
 new file mode 100644
 index 0000000..95d3812
 --- /dev/null
@@ -4716,7 +4716,7 @@ index 0000000..95d3812
 +}
 +
 +
-diff --git a/crates/wosy-cli/src/configured_check_delivery_wire.rs b/crates/wosy-cli/src/configured_check_delivery_wire.rs
+diff --git b/crates/wosy-cli/src/configured_check_delivery_wire.rs b/crates/wosy-cli/src/configured_check_delivery_wire.rs
 new file mode 100644
 index 0000000..1a24e5f
 --- /dev/null
@@ -4840,7 +4840,7 @@ index 0000000..1a24e5f
 +        assert!(read(&mut wire.as_slice()).is_err());
 +    }
 +}
-diff --git a/crates/wosy-cli/src/daemon_authored_exchange.rs b/crates/wosy-cli/src/daemon_authored_exchange.rs
+diff --git b/crates/wosy-cli/src/daemon_authored_exchange.rs b/crates/wosy-cli/src/daemon_authored_exchange.rs
 new file mode 100644
 index 0000000..4f7ca25
 --- /dev/null
@@ -5002,7 +5002,7 @@ index 0000000..4f7ca25
 +        }
 +    }
 +}
-diff --git a/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
+diff --git b/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
 new file mode 100644
 index 0000000..c7aa428
 --- /dev/null
@@ -5896,7 +5896,7 @@ index ae9c58c..e5f0ee8 100644
 --- a/crates/wosy-cli/src/embedded_check/INSTALLATION_CONTRACT.md
 +++ b/crates/wosy-cli/src/embedded_check/INSTALLATION_CONTRACT.md
 @@ -2,11 +2,10 @@
-
+ 
  The installed Dev3 CLI is the sole public owner of `wosy check`. Its
  existing flags define the request; Dev6 must not add another command,
 -another parser on the production path, or a project setting. The existing
@@ -5909,15 +5909,15 @@ index ae9c58c..e5f0ee8 100644
 +(without `--dependencies`)
 +request uses this custody path. Package/capped modes remain distinct
  requests, not fallbacks for failures in that path.
-
+ 
  The packaged Dev3 CLI at `bin/wosy` has the companion BLAKE3 bound at
 @@ -61,21 +60,16 @@ for actual custody/skip evidence pair it with the release integration's
  origin assertion. The pin mismatch is exercised separately at the real
  provider seam by `official_provider_rejects_wrong_image_pin`.
-
+ 
 -## Canonical Check protocol v4
 +## Canonical Check protocol v3
-
+ 
  The public CLI loads its ordinary configured Check inputs once under the
 -project custody lock. The request and selection must agree on exact scope
 -and nonzero cap (or explicit unbounded MainFlow). It sends the selected
@@ -5933,10 +5933,10 @@ index ae9c58c..e5f0ee8 100644
 -The existing bounded ordered checker decides what is reached before the
 -quota; neither a prior unbounded receipt nor a later producer may provide
 -that decision.
-
+ 
  The two-pin integration patch and reproduction instructions live in
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
-diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
+diff --git b/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
 index 0000000..246a9f2
 --- /dev/null
@@ -7608,7 +7608,7 @@ index 0000000..246a9f2
 +    }
 +
 +}
-diff --git a/crates/wosy-cli/src/installed_package_base_delivery.rs b/crates/wosy-cli/src/installed_package_base_delivery.rs
+diff --git b/crates/wosy-cli/src/installed_package_base_delivery.rs b/crates/wosy-cli/src/installed_package_base_delivery.rs
 new file mode 100644
 index 0000000..fda738d
 --- /dev/null
@@ -7752,7 +7752,7 @@ index d9d73f3..3bfd569 100644
  pub mod diagnostic_output;
 @@ -10,3 +12,15 @@ pub mod source_state;
  pub mod artifact_reuse;
-
+ 
  pub mod local_build_daemon;
 +
 +#[cfg(target_os = "linux")]
@@ -7771,7 +7771,7 @@ index 9983f23..aa4d3bc 100644
 --- a/crates/wosy-cli/src/local_build_daemon/owned_child.rs
 +++ b/crates/wosy-cli/src/local_build_daemon/owned_child.rs
 @@ -356,8 +356,8 @@ async fn child_main(socket: StdUnixStream, reservation: File) -> Result<Outcome>
-
+ 
  /// Hidden trampoline, not a daemon command. A script or normal invocation
  /// cannot enter without the inherited connected socket and same-image parent.
 -pub fn enter_if_requested() -> Option<ExitCode> {
@@ -7787,7 +7787,7 @@ index efddf6a..c9bdd91 100644
 +++ b/crates/wosy-cli/src/local_build_daemon.rs
 @@ -16,7 +16,6 @@ use tokio::{task::JoinSet, time::{timeout_at, Instant}};
  use wosy_daemon::{BaseCstAdmissionLimits, SourceStorageWorker, SourceStore};
-
+ 
  type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 -
  /// Acknowledge a new client cut only after its delta commits. For an
@@ -7802,7 +7802,7 @@ index efddf6a..c9bdd91 100644
      if let Some(attempt) = staged.pending {
          if publish_staged_source(source, store, target, &mut staged, attempt).await?.is_none() {
              return Ok(None);
-diff --git a/crates/wosy-cli/src/local_daemon_socket.rs b/crates/wosy-cli/src/local_daemon_socket.rs
+diff --git b/crates/wosy-cli/src/local_daemon_socket.rs b/crates/wosy-cli/src/local_daemon_socket.rs
 new file mode 100644
 index 0000000..6ea7244
 --- /dev/null
@@ -8017,7 +8017,7 @@ index 9974f86..bb4ffd2 100644
 @@ -34,6 +34,17 @@ use wosy_project::{
  use wosy_compiler::parse_source;
  use wosy_syntax::SourceIdentity;
-
+ 
 +#[cfg(all(test, target_os = "linux", feature = "native-diagnostics"))]
 +#[path = "main_tests/native_executable_inputs.rs"]
 +mod native_executable_inputs;
@@ -8063,7 +8063,7 @@ index 9974f86..bb4ffd2 100644
 @@ -88,6 +106,14 @@ enum Command {
      },
  }
-
+ 
 +#[cfg(target_os = "linux")]
 +#[derive(Subcommand)]
 +enum CacheCommand {
@@ -8077,7 +8077,7 @@ index 9974f86..bb4ffd2 100644
      /// Add a local package or resolve and lock a Git package
 @@ -105,6 +131,10 @@ enum DepCommand {
  }
-
+ 
  fn main() -> ExitCode {
 +    #[cfg(target_os = "linux")]
 +    if let Some(exit) = wosy_cli::local_build_daemon::enter_if_requested(ordinary_incremental::enabled()) {
@@ -8199,7 +8199,7 @@ index 9974f86..bb4ffd2 100644
 @@ -261,7 +317,42 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
      Ok(output.diagnostics.is_empty())
  }
-
+ 
 -fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
 +fn publish_parse(root: &std::path::Path, view: &wosy_compiler::CstPublication) -> Result<(), String> {
 +    let json = serialize_publication(view).map_err(|error| error.to_string())?;
@@ -8369,11 +8369,11 @@ index 9974f86..bb4ffd2 100644
 +    fs::remove_file(paths.pending_manifest).map_err(|error| error.to_string())?;
      Ok(())
  }
-
+ 
 @@ -365,62 +462,6 @@ fn write_llvm_partition(path: &std::path::Path, llvm: &LlvmPartition) -> Result<
      Ok(writer.get_ref().identity.finalize().to_hex().to_string())
  }
-
+ 
 -fn project_configuration_identity(
 -    manifest: &[u8],
 -    configuration: &ProjectConfiguration,
@@ -8571,11 +8571,11 @@ index 9974f86..bb4ffd2 100644
 +    }
 +    Ok(())
  }
-
+ 
  fn source_observation_path(observation: &SourceObservation) -> std::path::PathBuf {
 @@ -521,13 +647,36 @@ fn observe_open_source(file: fs::File, path: &std::path::Path) -> Result<Content
  }
-
+ 
  mod canonical_loader;
 +use canonical_loader::persist_cst;
 +#[cfg(all(test, target_os = "linux"))]
@@ -8609,7 +8609,7 @@ index 9974f86..bb4ffd2 100644
 +mod authored_cst_wire;
  #[cfg(feature = "internal-checker")]
  use configured_check::{InternalCheckEffect, InternalCheckStatus, OrderedCheckEffects};
-
+ 
 @@ -859,6 +1008,29 @@ fn compile_project_with_persistence(
      target_layout: ScalarTargetLayout,
      persist: Option<canonical_loader::PersistCst>,
@@ -8728,7 +8728,7 @@ index 9974f86..bb4ffd2 100644
 -    result
 +    canonical_loader::persist_cst(root, &fresh.result().source.revision, &fresh.snapshot_json_serializable())
  }
-
+ 
  #[cfg(test)]
 @@ -1186,11 +1294,21 @@ fn check_and_publish(
      scope: ScalarCheckerScope, dependencies: bool, limit: Option<std::num::NonZeroUsize>,
@@ -8766,11 +8766,11 @@ index 9974f86..bb4ffd2 100644
 -        &mut std::io::stdout().lock(), &mut stderr, limit)
 +    }
  }
-
+ 
  #[cfg(all(test, feature = "internal-checker"))]
 @@ -1217,31 +1331,7 @@ fn publish_configured_check_receipts(
  }
-
+ 
  #[cfg(feature = "internal-checker")]
 -struct ReportedCheckErrors(Option<usize>);
 -
@@ -8798,13 +8798,13 @@ index 9974f86..bb4ffd2 100644
 -    }
 -}
 +use configured_check_delivery::{ordered_check_diagnostics, checked_publication_reports, ReportedCheckErrors};
-
+ 
  #[cfg(feature = "internal-checker")]
  fn publish_configured_check_receipts_with_limit(
 @@ -1307,378 +1397,6 @@ fn publish_configured_check_receipts_with_limit(
      Ok(if authored_status != 0 { authored_status } else { u8::from(has_failure) })
  }
-
+ 
 -#[cfg(feature = "internal-checker")]
 -fn checked_publication_reports(
 -    receipts: &[configured_check::ConfiguredCheckReceipt],
@@ -9177,13 +9177,13 @@ index 9974f86..bb4ffd2 100644
 -        Err(format!("{executable} exited with {status}"))
 -    }
 -}
-
+ 
  fn invoke_direct_with_arguments(
      root: &std::path::Path,
 @@ -1796,6 +1514,11 @@ mod routing_observations {
  mod tests {
      use super::*;
-
+ 
 +    #[cfg(target_os = "linux")]
 +    mod executable_plan_finalizer {
 +        include!("main_tests/executable_plan_finalizer.rs");
@@ -9195,7 +9195,7 @@ index 9974f86..bb4ffd2 100644
 @@ -1889,6 +1612,33 @@ mod tests {
          (project, configuration)
      }
-
+ 
 +    #[test]
 +    fn compiler_build_retained_authored_cst_matches_cold_on_both_layouts() {
 +        let sources = [
@@ -9233,7 +9233,7 @@ index 17d97ab..2c52fa6 100644
 @@ -1,36 +1,69 @@
  //! Installed one-shot Check custody helper. No project or command-line provider selector.
  use std::process::ExitCode;
-
+ 
 +#[cfg(all(target_os = "linux", feature = "internal-checker"))]
 +mod canonical_loader;
 +#[cfg(all(target_os = "linux", feature = "internal-checker"))]
@@ -9247,7 +9247,7 @@ index 17d97ab..2c52fa6 100644
 +
  #[cfg(target_os = "linux")]
  mod canonical_check_owner;
-
+ 
 +#[cfg(target_os = "linux")]
 +mod authored_cst_wire;
 +
@@ -9265,7 +9265,7 @@ index 17d97ab..2c52fa6 100644
 +#[cfg(target_os = "linux")]
 +use wosy_cli::declared_artifact_delivery;
 +
-
+ 
  #[cfg(target_os = "linux")]
  mod linux {
      use serde::Deserialize;
@@ -9288,7 +9288,7 @@ index 17d97ab..2c52fa6 100644
          provider_blake3: String,
 +        selected_build: Option<super::retained_build_exchange::SelectedBuildOwner>,
      }
-
+ 
 -    pub fn run() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
 -        if !std::env::args_os().skip(1).eq([std::ffi::OsString::from("main-flow-owner")]) {
 -            return Err("expected the installed Check owner launch".into());
@@ -9469,7 +9469,7 @@ index df9c9fd..724ffd7 100644
 @@ -10,10 +10,23 @@ use wosy_cli::{
  use wosy_daemon::BaseCstAdmissionLimits;
  use wosy_project::{ArtifactConfig, ArtifactProfile, SelectedArtifactGeneration, StagedArtifactGeneration};
-
+ 
 -pub(super) fn enabled() -> bool {
 +// A linked release uses one ordinary pipeline. The environment option
 +// remains available to exercise it in unbound development fixtures.
@@ -9483,7 +9483,7 @@ index df9c9fd..724ffd7 100644
 +pub(super) fn explicit_fixture() -> bool {
      env::var_os("WOSY_INCREMENTAL").is_some_and(|value| value == "1")
  }
-
+ 
 +pub(super) fn enabled() -> bool {
 +    packaged_default() || explicit_fixture()
 +}
@@ -9494,7 +9494,7 @@ index df9c9fd..724ffd7 100644
 @@ -35,52 +48,68 @@ fn sibling_store(artifact: &Path) -> std::path::PathBuf {
      artifact.join("incremental")
  }
-
+ 
 -fn with_acknowledged_source<T>(
 +fn with_authored_source<T>(
      root: &Path, target: &str, restore_lost_source: bool,
@@ -9573,7 +9573,7 @@ index df9c9fd..724ffd7 100644
          result
      })
  }
-
+ 
 +fn lookup_file(
 +    store: Option<&wosy_daemon::SourceStore>, view: Option<&wosy_daemon::SourceView>, target: &str,
 +    file: &wosy_project::SourceIdentity, source: &SourceIdentity, policy: &wosy_protocol::ParserPolicy,
@@ -9595,7 +9595,7 @@ index df9c9fd..724ffd7 100644
 @@ -88,15 +117,53 @@ fn authored_policy(categories: &[String]) -> wosy_protocol::ParserPolicy {
      }
  }
-
+ 
 +/// Share a successful ordinary Parse with the same authored file frontier as
 +/// Check and Build. Parse never acknowledges a selected Build graph.
 +pub(super) fn retain_parse_result(
@@ -9648,7 +9648,7 @@ index df9c9fd..724ffd7 100644
 +    let file = wosy_project::SourceIdentity::new(source.project.clone(), source.package.clone(), path);
 +    with_authored_source(root, target, true, |store, view| lookup_file(store, view, target, &file, source, &policy))
  }
-
+ 
  pub(super) fn compile_with_selected_cst(
 @@ -104,16 +171,14 @@ pub(super) fn compile_with_selected_cst(
      layout: ScalarTargetLayout, exports: Option<&BTreeMap<String, String>>,
@@ -9673,7 +9673,7 @@ index df9c9fd..724ffd7 100644
 @@ -157,6 +222,353 @@ pub(super) fn build(
      Ok(())
  }
-
+ 
 +#[cfg(all(feature = "internal-checker", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
 +fn declared_store(root: &Path, target: &str, profile: &str) -> Result<std::path::PathBuf, String> {
 +    for name in [target, profile] {
@@ -10036,7 +10036,7 @@ index df9c9fd..724ffd7 100644
 @@ -363,6 +777,58 @@ pub(super) fn try_selected_comptime(
          false, Some(compiler_partition))
  }
-
+ 
 +/// The local compiler releases source-store custody before launching
 +/// external tools. Reacquire only after their current result and emitted
 +/// LLVM have been checked. No new tool invocation stands between the
@@ -10128,7 +10128,7 @@ index df9c9fd..724ffd7 100644
          Ok(Some(SelectedOrdinarySource { state, acknowledged: source, cut: None,
              verified: Some(VerifiedCompilerPartition::from_comparison(compared, cut.as_ref())) }))
      })
-diff --git a/crates/wosy-cli/src/retained_authored_client.rs b/crates/wosy-cli/src/retained_authored_client.rs
+diff --git b/crates/wosy-cli/src/retained_authored_client.rs b/crates/wosy-cli/src/retained_authored_client.rs
 new file mode 100644
 index 0000000..0c55802
 --- /dev/null
@@ -10288,7 +10288,7 @@ index 0000000..0c55802
 +    })?, Response::Retained) { return Err("retained daemon failed to admit authored Parse".into()); }
 +    Ok(())
 +}
-diff --git a/crates/wosy-cli/src/retained_build_exchange.rs b/crates/wosy-cli/src/retained_build_exchange.rs
+diff --git b/crates/wosy-cli/src/retained_build_exchange.rs b/crates/wosy-cli/src/retained_build_exchange.rs
 new file mode 100644
 index 0000000..3d7a8ce
 --- /dev/null
@@ -10645,7 +10645,7 @@ index 0000000..3d7a8ce
 +        Ok(())
 +    }).await?
 +}
-diff --git a/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
+diff --git b/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
 index 0000000..59a971c
 --- /dev/null
@@ -11223,7 +11223,7 @@ index 0000000..59a971c
 +        signed,
 +    }))
 +}
-diff --git a/crates/wosy-cli/src/retained_daemon_client.rs b/crates/wosy-cli/src/retained_daemon_client.rs
+diff --git b/crates/wosy-cli/src/retained_daemon_client.rs b/crates/wosy-cli/src/retained_daemon_client.rs
 new file mode 100644
 index 0000000..a5657eb
 --- /dev/null
@@ -11390,7 +11390,7 @@ index 264d2e9..afaace4 100644
 +    }
 +    Ok((inventory, packets))
  }
-
+ 
  /// The compiler's resolved module graph has already established reachability,
 @@ -215,7 +287,7 @@ impl WatchSelection<'_> {
                  ComptimeInputKind::Closed => {
@@ -11647,7 +11647,7 @@ index dbdd1a0..db55b54 100644
 +        Ok(self.is_current(local)?.then_some(entry))
      }
  }
-
+ 
  struct AuthoredEntry {
 -    display_source: SourceIdentity,
 +    authored: NodeId,
@@ -11655,7 +11655,7 @@ index dbdd1a0..db55b54 100644
      tree: CstNode,
      comments: Vec<TypedComment>,
  }
-
+ 
  impl AuthoredEntry {
      fn encode(self, json_bytes: usize) -> Result<Vec<u8>> {
 -        let projected = wosy_compiler::publication_from_cst(&self.display_source, &self.tree, &self.comments, &[]);
@@ -11682,10 +11682,10 @@ index dbdd1a0..db55b54 100644
 -    Ok(AuthoredEntry { display_source, tree, comments })
 +    Ok(AuthoredEntry { authored: entry.authored, source, tree, comments })
  }
-
+ 
  fn read_authored_entry(
 @@ -187,3 +261,185 @@ impl Write for BoundedJson {
-
+ 
      fn flush(&mut self) -> io::Result<()> { Ok(()) }
  }
 +
@@ -11931,12 +11931,12 @@ index 07db628..c25b3c3 100644
      KnownExecutableBuilderInputs,
 +    KnownRetainedBuilderIr,
  }
-
+ 
  impl SqliteSourceState {
 @@ -495,6 +503,21 @@ impl SqliteSourceState {
              expected_peer, output, open, OrdinaryLlvmMode::KnownExecutableBuilderInputs).await
      }
-
+ 
 +    /// Installed authority uses the same scoped conversation, with a
 +    /// versioned pure IR partition instead of already rendered LLVM text.
 +    pub async fn live_retained_builder_ir<Open, Opening, Stream>(
@@ -12051,7 +12051,7 @@ index 07db628..c25b3c3 100644
 +    if !source.is_current(client)? { return Ok(None); }
 +    Ok(retained.map(|(digest, body)| (body, digest.hex())))
  }
-
+ 
  #[cfg(target_os = "linux")]
 @@ -861,7 +926,6 @@ impl SqliteSourceState {
          &mut self, expected: &AcknowledgedSourceGeneration, target: &str, profile: &str, private_parent: &Path, output: &Path, budget: SelectedPairToolBudget,
@@ -12186,7 +12186,7 @@ index 07db628..c25b3c3 100644
 -            compiler_partition_receipt: SelectedComptimePartitionReceipt { verified, reused, evaluator_reused: false, tool_elapsed, llvm_elapsed: started.elapsed() } }))
 +            compiler_partition_receipt: SelectedComptimePartitionReceipt { verified, reused, graph_restored, evaluator_reused: false, tool_elapsed, llvm_elapsed: started.elapsed() } }))
      }
-
+ 
      pub async fn prepare_selected_pair_ordinary_inputs(
 @@ -1087,6 +1163,7 @@ impl SqliteSourceState {
              return Ok(None);
@@ -12215,7 +12215,7 @@ index 07db628..c25b3c3 100644
 @@ -1240,6 +1319,151 @@ impl SqliteSourceState {
              &selected.target, profile, artifact, config, observed.source, partition.to_owned(), output)?))
      }
-
+ 
 +    /// Rebind a complete compiler-selected roster to the same live authored
 +    /// cut. This prepares literal builder inputs; it does not grant tool or
 +    /// publication authority and never treats a receipt as a binary.
@@ -12384,7 +12384,7 @@ index dad7bbd..43656c2 100644
 -    BUILD_RECONCILIATION_VERSION, ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION, ORDINARY_LLVM_BUILDER_INPUT_VERSION,
 +    BUILD_RECONCILIATION_VERSION, ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION, RETAINED_EXECUTABLE_BUILDER_IR_VERSION, ORDINARY_LLVM_BUILDER_INPUT_VERSION,
  };
-
+ 
  #[derive(Clone)]
 @@ -148,9 +148,12 @@ impl CapturedBuildDiagnostics {
              || projection.profile != self.profile {
@@ -12413,9 +12413,9 @@ index fff169d..e445e45 100644
      sparse_delta, trace_reachable, ClientSourceLimits, ClientSourceUsage, Closure, RetainedSources,
  };
 @@ -79,6 +79,25 @@ impl AcknowledgedSourceGeneration {
-
+ 
      pub fn generation(&self) -> i64 { self.generation }
-
+ 
 +    /// Read only the two current stored header records. Ordinary projects
 +    /// and unpatched locks need no detached-source round trip at all.
 +    #[doc(hidden)]
@@ -12445,7 +12445,7 @@ index fff169d..e445e45 100644
 -        self.stage_observation(target, false)
 +        self.stage_observation(target, false, None)
      }
-
+ 
      pub(crate) fn stage_local_proposal(&mut self, target: &str) -> Result<SourceStage> {
 -        self.stage_observation(target, true)
 +        self.stage_observation(target, true, None)
@@ -12463,7 +12463,7 @@ index fff169d..e445e45 100644
 +    ) -> Result<SourceStage> {
 +        self.stage_observation(target, true, Some(reader))
      }
-
+ 
 -    fn stage_observation(&mut self, target: &str, make_proposal: bool) -> Result<SourceStage> {
 +    fn stage_observation(&mut self, target: &str, make_proposal: bool, store: Option<&dyn crate::source_preparation::RetainedAuthoredFiles>) -> Result<SourceStage> {
          let before = self.selection(target)?;
@@ -12476,7 +12476,7 @@ index fff169d..e445e45 100644
          };
          self.record(target, before, observation)
      }
-
+ 
 -    fn observe_complete(&self, target: &str, storage_reads: usize) -> Result<Observation> {
 -        let source = RetainedSources::observe(&self.project, Some(target), self.limits)?;
 +    fn observe_complete(&self, target: &str, storage_reads: usize, store: Option<&dyn crate::source_preparation::RetainedAuthoredFiles>) -> Result<Observation> {
@@ -12487,7 +12487,7 @@ index fff169d..e445e45 100644
 @@ -493,7 +525,7 @@ impl SqliteSourceState {
          Ok(encoding == CstKindEncoding::Current)
      }
-
+ 
 -    fn observe_again(&self, target: &str, root: NodeId, make_proposal: bool) -> Result<Observation> {
 +    fn observe_again(&self, target: &str, root: NodeId, make_proposal: bool, store: Option<&dyn crate::source_preparation::RetainedAuthoredFiles>) -> Result<Observation> {
          let mut read = StoredNodes::new(&self.db)?;
@@ -12508,12 +12508,12 @@ index fff169d..e445e45 100644
          // An unchanged observation only compares the selected root. An
          // attempt to use or publish canonical bytes must still visit the
          // complete hash-checked closure, regardless of this budget receipt.
-diff --git a/crates/wosy-cli/src/typed_comptime_delivery.rs b/crates/wosy-cli/src/typed_comptime_delivery.rs
+diff --git b/crates/wosy-cli/src/typed_comptime_delivery.rs b/crates/wosy-cli/src/typed_comptime_delivery.rs
 new file mode 100644
-index 0000000..e452aa9
+index 0000000..461a52f
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_delivery.rs
-@@ -0,0 +1,1663 @@
+@@ -0,0 +1,1667 @@
 +//! A selected typed compiler conversation. Framed commitments are received
 +//! before acknowledging any raw bodies; a queued frame therefore cannot
 +//! accidentally absorb bytes from the next stream phase.
@@ -12564,6 +12564,7 @@ index 0000000..e452aa9
 +    sites: Vec<(Site, Body)>,
 +    #[serde(default)]
 +    grammar_reparsed_files: usize,
++    rederived_evaluators: usize,
 +    #[serde(default, skip_serializing_if = "Option::is_none")]
 +    proof: Option<wosy_project::ArtifactComptimeObservation>,
 +    #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -12783,7 +12784,7 @@ index 0000000..e452aa9
 +            Site { site: input.site.clone(), fragment: input.fragment, shape: input.shape, function: input.function, captures: input.captures.clone(), parameter_names: input.parameter_names.clone() },
 +            Body { digest: input.fragment, length: input.ir.len() },
 +        )).collect(),
-+        grammar_reparsed_files: offer.grammar_reparsed_files, proof: None, modules: Vec::new(),
++        grammar_reparsed_files: offer.grammar_reparsed_files, rederived_evaluators: offer.rederived_evaluators, proof: None, modules: Vec::new(),
 +    };
 +    admit_roster(&offered, &active, budget)?;
 +    // Keep the small typed identities for validating the return; no
@@ -12938,6 +12939,7 @@ index 0000000..e452aa9
 +    let offer = RootedTypedEvaluatorOffer {
 +        root: scope.root, profile: scope.profile.clone(), configuration: roster.configuration, authored_cst: roster.authored_cst, sites, target: roster.target.clone(),
 +        grammar_reparsed_files: roster.grammar_reparsed_files,
++        rederived_evaluators: roster.rederived_evaluators,
 +    };
 +    let keys = demand(&offer)?;
 +    if !keys.is_empty() && keys.len() != offer.sites.len() {
@@ -12979,7 +12981,7 @@ index 0000000..e452aa9
 +            digest: NodeId(*blake3::hash(bytes).as_bytes()), length: bytes.len(),
 +        })).collect()
 +    } else { Vec::new() };
-+    let advertisement = Roster { scope: scope.clone(), configuration: roster.configuration, authored_cst: roster.authored_cst, target: roster.target, sites: terminals, grammar_reparsed_files: 0, proof: results.proof, modules };
++    let advertisement = Roster { scope: scope.clone(), configuration: roster.configuration, authored_cst: roster.authored_cst, target: roster.target, sites: terminals, grammar_reparsed_files: 0, rederived_evaluators: 0, proof: results.proof, modules };
 +    admit_roster(&advertisement, &scope, budget)?;
 +    send(wire, &advertisement).await?;
 +    expect_ack(wire, &scope, Phase::EvaluatorStdout).await?;
@@ -14133,6 +14135,8 @@ index 0000000..e452aa9
 +        let probe = owner.run_rooted_typed_comptime("dev".into(), limits, 1 << 20, 1 << 20, |offer| {
 +            assert_eq!(offer.grammar_reparsed_files, 0,
 +                "the reopened store must retain exact admitted grammar observations");
++            assert_eq!(offer.rederived_evaluators, 0,
++                "the reopened store must retain the exact compiler evaluator fragment");
 +            seen.store(true, std::sync::atomic::Ordering::Relaxed);
 +            std::future::ready(Err("reopen probe stops before any evaluator execution".into()))
 +        }).await;
@@ -14177,7 +14181,7 @@ index 0000000..e452aa9
 +    }
 +
 +}
-diff --git a/crates/wosy-cli/src/typed_comptime_execution.rs b/crates/wosy-cli/src/typed_comptime_execution.rs
+diff --git b/crates/wosy-cli/src/typed_comptime_execution.rs b/crates/wosy-cli/src/typed_comptime_execution.rs
 new file mode 100644
 index 0000000..b4ff86c
 --- /dev/null
@@ -14675,7 +14679,7 @@ index d7e0db6..93df7da 100644
 +++ b/crates/wosy-cli/tests/comptime_watches.rs
 @@ -474,7 +474,7 @@ fn closed_facts_capture_the_exact_authored_file_and_evaluator_without_replacing_
      assert_eq!(Node::id(&prepared.delta.nodes[&baseline.authored_cst()]), baseline.authored_cst());
-
+ 
      let [read] = baseline.parameters() else { panic!("exactly one consumed parameter") };
 -    assert_eq!((&read.name[..], &read.context, read.resolved),
 +    assert_eq!((&read.name[..], &read.context, read.resolved.clone()),
@@ -14807,7 +14811,7 @@ index 31ce44b..26e89d3 100644
 +        let warm = RootedLlvmOrigin::PersistentExecutableReceipt;
          let old = observe(first.clone(), "panel_draw", true, (derived, derived)).await;
          assert_ne!(old.0, old.1);
-
+ 
 @@ -1558,6 +1575,12 @@ panel_draw = "draw"
          let runtime_only = client.acknowledged_build_source("app").unwrap().unwrap();
          assert_eq!(new, observe(runtime_only, "panel_render", false, (warm, warm)).await,
@@ -14828,7 +14832,7 @@ index 7edddfa..c282dbc 100644
 @@ -59,8 +59,17 @@ Level0 layer0 = {{ .value = seed ^ 0; }};").unwrap();
      text
  }
-
+ 
 +fn compiler_binary() -> std::ffi::OsString {
 +    std::env::var_os("WOSY_TEST_TYPED_COMPILER").unwrap_or_else(|| env!("CARGO_BIN_EXE_wosy").into())
 +}
@@ -14846,7 +14850,7 @@ index 7edddfa..c282dbc 100644
      process.output().unwrap()
 @@ -227,7 +236,7 @@ sys.exit(subprocess.run(["wasmtime", "run", "-C", "cache=n", record["executable"
      drop(coordinator);
-
+ 
      let build = |leader: bool| {
 -        Command::new(env!("CARGO_BIN_EXE_wosy")).args(["build", "app", "--profile", "dev"])
 +        Command::new(compiler_binary()).args(["build", "app", "--profile", "dev"])
@@ -14920,10 +14924,10 @@ index 88ad9c6..b4661d6 100644
  wosy-syntax.workspace = true
 +wosy-project.workspace = true
  wosy-stdlib-source.workspace = true
-
+ 
  [dev-dependencies]
 diff --git a/crates/wosy-compiler/src/lib.rs b/crates/wosy-compiler/src/lib.rs
-index e18d592..80cfab9 100644
+index e18d592..b1a4b99 100644
 --- a/crates/wosy-compiler/src/lib.rs
 +++ b/crates/wosy-compiler/src/lib.rs
 @@ -9,6 +9,9 @@ mod scalar;
@@ -14963,7 +14967,7 @@ index e18d592..80cfab9 100644
  pub use scalar::{
      prepare_comptime_stdout, prepare_comptime_stdout_evaluator, prepare_comptime_wasip1_stdout_evaluator,
 -    prepare_wasip1_comptime_continuation, ComptimeCapturedScalar, ComptimeStdoutError,
-+    prepare_admitted_wasip1_comptime_continuation, AdmittedComptimeSource,
++    prepare_admitted_wasip1_comptime_continuation, AdmittedComptimeSource, AdmittedComptimeProgram,
 +    prepare_wasip1_comptime_continuation, prepare_wasip1_comptime_continuation_at, prepare_wasip1_comptime_continuation_with_parameters, ComptimeCapturedScalar, ComptimeStdoutError,
      PreparedComptimeStdout, PreparedComptimeStdoutEvaluator, PreparedWasip1ComptimeContinuation,
  };
@@ -14971,20 +14975,20 @@ index e18d592..80cfab9 100644
 @@ -56,9 +64,16 @@ pub use scalar::{
      PairStartupHopInput, PairStartupOccurrence, PairStartupSelector, StartupArgumentOrigin,
  };
-
+ 
 +#[cfg(feature = "internal-checker")]
 +#[doc(hidden)]
 +pub use scalar::{check_loaded_scalar_module_proof_call, check_loaded_scalar_ordered_proof_contexts, check_loaded_scalar_ordered_local_proof_contexts, prepare_loaded_scalar_ordered_local_proof_contexts, PreparedScalarOrderedCheck, CheckMemoDependency, ProducedCheckScalar, ScalarCheckQueryStore, ScalarCheckQueryWork, PreparedStartupAuthoredCheck, StartupAuthoredContinuation, StartupAuthoredCompletion, MainFlowProofReceipt, ContextualProofDiagnostic, MainFlowProofDiagnostic, MainFlowProofInvocation, ScalarCheckerProofLiteral, SymbolicProofDiagnostic, ScalarCheckerIeeeEntry, ScalarCheckerIeeeValue, ScalarOrderedEntryEvidence, check_loaded_scalar_module_proof_selections, check_loaded_scalar_module_proofs, check_scalar_module_proof, check_scalar_module_proofs, ScalarProofDeclarations, ScalarProofCallOutcome, check_scalar_package, check_scalar_package_with_dormant_sources, check_scalar_package_ordered_with_dormant_sources, ScalarOrderedCheckerOutcome, ScalarOrderedCheckerFailure, ScalarProofModuleInput, ScalarModuleProofOutcome, ScalarCheckerFailure, ScalarCheckerIntegerWitness, ScalarCheckerOperation, ScalarCheckerOutcome, ScalarCheckerScope, ScalarCheckerTextFile, CheckedOutputTargets};
 +
  mod llvm;
-
+ 
 -pub const COMPILER_IDENTITY: &str = concat!("wosy-compiler-", env!("CARGO_PKG_VERSION"));
 +// The package version alone cannot distinguish an artifact built with the
 +// legacy integer-address ABI from one built with the LLVM pointer ABI.
 +pub const COMPILER_IDENTITY: &str =
 +    concat!("wosy-compiler-", env!("CARGO_PKG_VERSION"), "+llvm-ptr-abi1");
  pub const LLVM_ADAPTER_IDENTITY: &str = "inkwell-0.10.0+llvm-sys-181.3.0+stable-symbols-v1";
-
+ 
  pub fn linked_llvm_version() -> (u32, u32, u32) { inkwell::support::get_llvm_version() }
 @@ -432,14 +447,76 @@ pub fn parse_source(
      text: String,
@@ -15045,7 +15049,7 @@ index e18d592..80cfab9 100644
 +        scalar::derive_configured_scalar_proof_declarations_from_cst(cst)
      }
  }
-
+ 
 +#[cfg(feature = "internal-checker")]
 +fn parse_proof_source_for(
 +    source: SourceIdentity, text: String, configured_comments: &[String],
@@ -15073,7 +15077,7 @@ index 7015fdf..e4db439 100644
 --- a/crates/wosy-compiler/src/llvm/comptime_stdout.rs
 +++ b/crates/wosy-compiler/src/llvm/comptime_stdout.rs
 @@ -48,7 +48,7 @@ impl Wasip1ComptimeOutput<'_> {
-
+ 
  enum Wire {
      Bool,
 -    Int { signed: bool },
@@ -15258,8 +15262,8 @@ index 921dad1..f08515d 100644
          ).map_err(builder_error)?;
 @@ -568,6 +568,44 @@ pub(super) fn checked_fixed_element_pointer<'ctx>(
  }
-
-
+ 
+ 
 +fn check_release_fixed_index<'ctx>(
 +    context: &'ctx Context, state: &EmitState<'ctx, '_>, array: &ScalarType,
 +    index: inkwell::values::IntValue<'ctx>, length: u64,
@@ -15423,7 +15427,7 @@ index 2d88d59..b4b6250 100644
          assert!(
 @@ -3310,7 +3316,7 @@ fn invalidation_of_joined_alias_selects_exact_runtime_owner_on_both_targets() {
  }
-
+ 
  #[test]
 -fn native64_wide_fixed_array_keeps_exact_extent_and_wasm32_boundary() {
 +fn fixed_array_above_u32_limit_accepts_native64_and_rejects_wasm32() {
@@ -15454,12 +15458,12 @@ index 2d88d59..b4b6250 100644
 -    assert!(project_text.contains("load i32, ptr @wosy_fn__7061636b616765__7372632f6d61696e2e77__7231__676c6f62616c5f76616c7565"));
 +    assert!(project_text.contains("load i32, ptr @wosy_global__7061636b616765__7372632f6d61696e2e77__76616c7565"));
  }
-
+ 
  #[test]
 @@ -7542,6 +7549,88 @@ fn encodes_colliding_source_paths_as_distinct_verified_symbols() {
      assert!(text.contains(&format!("define i32 @{second_name}")));
  }
-
+ 
 +#[test]
 +fn project_llvm_symbols_use_semantic_coordinates_across_comment_edits() {
 +    let run = |root_version: &str, child_version: &str, root_note: &str, child_note: &str, value: i32| {
@@ -15548,7 +15552,7 @@ index 2d88d59..b4b6250 100644
 @@ -9907,6 +9996,58 @@ Packet() packet = fn { { .data = null; } };
      }
  }
-
+ 
 +#[test]
 +fn native64_wide_fixed_aggregates_keep_exact_storage_count_and_field_offset() {
 +    let text = "%%start
@@ -15607,7 +15611,7 @@ index 2d88d59..b4b6250 100644
 @@ -9957,6 +10098,46 @@ run(4);
      }
  }
-
+ 
 +#[test]
 +fn nested_fixed_array_storage_keeps_target_order_alignment_and_failures() {
 +    use super::memory;
@@ -15662,7 +15666,7 @@ index a8e5312..e5c9596 100644
 +        None,
      )
  }
-
+ 
 +mod comptime_stdout;
 +pub(crate) use comptime_stdout::Wasip1ComptimeOutput;
 +
@@ -15683,7 +15687,7 @@ index a8e5312..e5c9596 100644
 -    emit_scalar_build_single_module_with_metadata(validation, PartitionMetadata::Full, &[])
 +    emit_scalar_build_single_module_with_metadata(validation, PartitionMetadata::Full, &[], None)
  }
-
+ 
  pub fn emit_scalar_build_single_module_llvm_text(
 @@ -422,7 +437,38 @@ pub fn emit_scalar_build_single_module_llvm_text(
  pub fn emit_scalar_build_single_module_artifact_llvm(
@@ -15723,7 +15727,7 @@ index a8e5312..e5c9596 100644
 +        }
 +    }
  }
-
+ 
  struct WasmRootExport<'a> {
 @@ -444,6 +490,27 @@ pub fn emit_scalar_build_wasm_root_exports_artifact_llvm(
      root: &wosy_syntax::SourceIdentity,
@@ -15766,7 +15770,7 @@ index a8e5312..e5c9596 100644
 -    }
 +    Ok(exports)
  }
-
+ 
  fn emit_wasm_root_export_wrappers<'ctx>(
 @@ -510,6 +571,7 @@ fn emit_scalar_build_single_module_with_metadata(
      validation: &ScalarBuildValidation<'_>,
@@ -15783,7 +15787,7 @@ index a8e5312..e5c9596 100644
 +        comptime_result,
      )
  }
-
+ 
 @@ -604,6 +667,7 @@ fn emit_single_module_llvm<'a>(
      project_build: Option<&'a ScalarBuildValidation<'a>>,
      metadata: PartitionMetadata,
@@ -15891,7 +15895,7 @@ index a8e5312..e5c9596 100644
 +        None,
      )
  }
-
+ 
 @@ -943,6 +1022,7 @@ pub fn emit_scalar_build_project_llvm(
          EmissionPolicy::Prepared,
          PartitionMetadata::Full,
@@ -15899,7 +15903,7 @@ index a8e5312..e5c9596 100644
 +        None,
      )
  }
-
+ 
 @@ -960,6 +1040,7 @@ pub fn emit_scalar_build_project_artifact_llvm(
          EmissionPolicy::Prepared,
          PartitionMetadata::ExternsOnly,
@@ -15907,7 +15911,7 @@ index a8e5312..e5c9596 100644
 +        None,
      )
  }
-
+ 
 @@ -968,6 +1049,7 @@ fn emit_scalar_build_project_with_policy(
      policy: EmissionPolicy,
      metadata: PartitionMetadata,
@@ -15923,7 +15927,7 @@ index a8e5312..e5c9596 100644
 +        comptime_result,
      )
  }
-
+ 
 @@ -1005,6 +1088,7 @@ fn emit_project_llvm<'a>(
      project_build: Option<&'a ScalarBuildValidation<'a>>,
      metadata: PartitionMetadata,
@@ -16069,7 +16073,7 @@ index a8e5312..e5c9596 100644
 @@ -1492,6 +1611,23 @@ pub fn emit_scalar_llvm_text(validation: &ScalarValidation) -> Result<String, St
      Ok(emit_scalar_llvm_with_metadata(validation, PartitionMetadata::ExternsOnly)?.into_text())
  }
-
+ 
 +/// Transport retains code and declaration attributes, not the additional
 +/// per-function inspection view that is redundant with the module body.
 +#[derive(Serialize)]
@@ -16093,7 +16097,7 @@ index a8e5312..e5c9596 100644
 @@ -1512,6 +1648,56 @@ impl LlvmPartition {
          String::from_utf8(bytes).expect("LLVM partition text is UTF-8")
      }
-
+ 
 +    /// Bound retained text while using the same canonical serializer. This
 +    /// does not limit temporary allocations in LLVM or its formatter.
 +    pub fn to_bounded_text_bytes(&self, limit: usize) -> std::io::Result<Vec<u8>> {
@@ -16198,7 +16202,7 @@ index a8e5312..e5c9596 100644
 +    let (package, path) = llvm_module_coordinate(source);
 +    encoded_llvm_name("wosy_fn", [package, path, name])
  }
-
+ 
  fn llvm_extern_identity(
 @@ -5040,12 +5235,12 @@ fn llvm_extern_identity(
      import_name: &str,
@@ -16233,7 +16237,7 @@ index a8e5312..e5c9596 100644
          ScalarType::Error => "error".into(),
      }
  }
-
+ 
 +fn llvm_nominal_type_name(kind: &str, source: &wosy_syntax::SourceIdentity, index: usize) -> String {
 +    let (package, path) = llvm_module_coordinate(source);
 +    let ordinal = index.to_string();
@@ -16245,7 +16249,7 @@ index a8e5312..e5c9596 100644
 +    let (package, path) = llvm_module_coordinate(source);
 +    encoded_llvm_name("wosy_global", [package, path, name])
  }
-
+ 
  fn project_runtime_array_name(source: &wosy_syntax::SourceIdentity, name: &str) -> String {
 diff --git a/crates/wosy-compiler/src/scalar/analysis_directive.rs b/crates/wosy-compiler/src/scalar/analysis_directive.rs
 index 688fe02..65b925a 100644
@@ -16260,7 +16264,7 @@ index 688fe02..65b925a 100644
              .ok_or_else(|| error(field.name_span, UnknownField))?;
          if values[index].replace(&field.value).is_some() {
              return Err(error(field.name_span, DuplicateField));
-diff --git a/crates/wosy-compiler/src/scalar/base_declaration_wire.rs b/crates/wosy-compiler/src/scalar/base_declaration_wire.rs
+diff --git b/crates/wosy-compiler/src/scalar/base_declaration_wire.rs b/crates/wosy-compiler/src/scalar/base_declaration_wire.rs
 new file mode 100644
 index 0000000..57f5d11
 --- /dev/null
@@ -16361,7 +16365,7 @@ index 8eb52c9..4a8e3d7 100644
 +    Nominal { owner: std::sync::Arc<super::ScalarStructId>, field: usize },
      FixedArray { length: u64, index: usize },
  }
-
+ 
 @@ -271,7 +271,7 @@ pub(super) enum CheckerSnapshotOperand {
  pub(super) enum CheckerStateType {
      Scalar(ScalarType),
@@ -16404,7 +16408,7 @@ index c611291..324d1f2 100644
          (ActualCallResult::PartitionedIntegerPair(pair), [left, right]) => {
 @@ -5288,7 +5291,7 @@ struct IntegerPairReturnPartition {
  }
-
+ 
  enum ComputedIntegerReturn {
 -    Projected(IntegerReturnPartition, Option<usize>),
 +    Projected(IntegerReturnPartition),
@@ -16508,7 +16512,7 @@ index c611291..324d1f2 100644
 -            return_capture_work: 0, projected_slot, projected_pair })
 +            discarded_return: None, returned: Vec::new(), computed_returns: Vec::new(), return_capture_work: 0, projected_slot, projected_pair })
      }
-
+ 
      #[cfg(feature = "internal-checker")]
 @@ -13616,11 +13603,7 @@ impl<'a> ExactCallCursor<'a> {
                  let mut computed = self.computed_returns.drain(..).peekable();
@@ -16556,7 +16560,7 @@ index 97f6103..32743fb 100644
 +    InitializerPredicate as Predicate, StartupIntegerOperand as Operand, StartupIntegerStep as Step};
  use num_bigint::Sign;
  use std::cell::Cell;
-
+ 
 +#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]
 +#[serde(rename_all = "snake_case")]
 +pub enum ProducedCheckScalar {
@@ -16594,7 +16598,7 @@ index 97f6103..32743fb 100644
 +        self.evaluated(query, &deps.iter().map(|dep| dep.producer).collect::<Vec<_>>())
 +    }
  }
-
+ 
  #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 @@ -29,6 +60,7 @@ pub(super) struct Session {
      // Spans are used only to look up previously proven definitions in the
@@ -16602,16 +16606,16 @@ index 97f6103..32743fb 100644
      outputs: RefCell<HashMap<(String, String, String), HashMap<ByteSpan, ([u8;32], BigInt)>>>,
 +    boolean_outputs: RefCell<HashMap<(String, String, String), HashMap<ByteSpan, ([u8;32], bool)>>>,
  }
-
+ 
  fn owner(source: &SourceIdentity) -> (String, String, String) {
 @@ -37,7 +69,7 @@ fn owner(source: &SourceIdentity) -> (String, String, String) {
-
+ 
  impl Session {
      pub(super) fn new(store: Rc<dyn ScalarCheckQueryStore>) -> Self {
 -        Self { store, work: Cell::new(ScalarCheckQueryWork::default()), outputs: RefCell::new(HashMap::new()) }
 +        Self { store, work: Cell::new(ScalarCheckQueryWork::default()), outputs: RefCell::new(HashMap::new()), boolean_outputs: RefCell::new(HashMap::new()) }
      }
-
+ 
      pub(super) fn work(&self) -> ScalarCheckQueryWork { self.work.get() }
 @@ -50,20 +82,20 @@ impl Session {
          let Some((key, dependencies)) = self.identity(source, layout, name, ty, tape, storage, reads)
@@ -16641,7 +16645,7 @@ index 97f6103..32743fb 100644
 @@ -73,11 +105,223 @@ impl Session {
          Some(value)
      }
-
+ 
 +    /// Only pure prepared Boolean predicates are eligible. Authored Check
 +    /// calls, lexical values and unsupported shapes run the original evaluator.
 +    pub(super) fn evaluate_boolean(
@@ -16889,7 +16893,7 @@ index 97f6103..32743fb 100644
 @@ -164,6 +407,24 @@ fn integer_type(ty: &ScalarType) -> Option<u8> {
      })
  }
-
+ 
 +fn scalar_integer(ty: &ScalarType, value: &BigInt) -> Option<ProducedCheckScalar> {
 +    if !integer_literal_fits_type(value, ty) { return None; }
 +    let kind = integer_type(ty)?;
@@ -16940,7 +16944,7 @@ index 66d7d16..1477e6b 100644
 @@ -260,36 +260,6 @@ impl<'proof, 'run, 'case> Job<'proof, 'run, 'case> {
      }
  }
-
+ 
 -// Share the narrow local-source admission predicate between the bounded
 -// command and its exact proof runner. The call itself is still checked against
 -// the resolved owner, layout, and signature where the evidence is used.
@@ -16993,7 +16997,7 @@ index 66d7d16..1477e6b 100644
 @@ -1862,55 +1836,6 @@ mod tests {
          }
      }
-
+ 
 -    #[test]
 -    fn qualified_symbolic_integer_selection_preserves_correlated_entry_axes() {
 -        let app = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "main".into());
@@ -17057,7 +17061,7 @@ index 7f06fe7..4b4e8f4 100644
 -pub use incremental_query::{ScalarCheckQueryStore, ScalarCheckQueryWork};
 +pub use incremental_query::{CheckMemoDependency, ProducedCheckScalar, ScalarCheckQueryStore, ScalarCheckQueryWork};
  use std::{borrow::Cow, cell::RefCell, rc::Rc, collections::{HashMap, HashSet}};
-
+ 
  use num_bigint::BigInt;
 @@ -623,8 +623,13 @@ fn run_prepared_ordered_check_profiles<E: OrderedRunEvidence, const PASSIVE_MIXE
      // Only MainFlow ends after this walk and goes directly to proof/report
@@ -17158,13 +17162,13 @@ index 7f06fe7..4b4e8f4 100644
                          std::collections::hash_map::Entry::Vacant(entry) => {
                              let mut json = String::new();
 @@ -10222,20 +10264,21 @@ impl ScalarProofDeclarations {
-
+ 
  pub(crate) fn derive_scalar_proof_declarations_from_cst(canonical: &CanonicalCstRoot) -> ScalarProofDeclarations {
      derive_scalar_proof_declarations_using_headers(canonical,
 -        #[cfg(feature = "internal-checker")] contextual_proof_headers(canonical, false).unwrap_or_default())
 +        #[cfg(feature = "internal-checker")] contextual_proof_headers(canonical, false).unwrap_or_default(), &[])
  }
-
+ 
  fn derive_scalar_proof_declarations_using_headers(
      canonical: &CanonicalCstRoot,
      #[cfg(feature = "internal-checker")] contextual_proofs: Vec<ContextualProofHeader>,
@@ -17183,7 +17187,7 @@ index 7f06fe7..4b4e8f4 100644
          #[cfg(feature = "internal-checker")]
          contextual_proofs,
 @@ -10248,6 +10291,13 @@ fn derive_scalar_proof_declarations_using_headers(
-
+ 
  #[cfg(feature = "internal-checker")]
  pub(crate) fn derive_configured_scalar_proof_declarations_from_cst(canonical: &CanonicalCstRoot) -> ScalarProofDeclarations {
 +    derive_configured_scalar_proof_declarations_with_embeddings(canonical, &[])
@@ -17212,7 +17216,7 @@ index 7f06fe7..4b4e8f4 100644
          declarations.diagnostics.push(super::contextual::reported_error(
              wosy_syntax::SourceSpan::new(declarations.source().clone(), span), "duplicate proof name in the configured source"));
 @@ -10283,15 +10333,22 @@ pub(crate) fn derive_configured_scalar_proof_declarations_from_cst(canonical: &C
-
+ 
  #[cfg(feature = "internal-checker")]
  pub(crate) fn derive_configured_root_scalar_proof_declarations_from_cst(canonical: &CanonicalCstRoot) -> ScalarProofDeclarations {
 +    derive_configured_root_scalar_proof_declarations_with_embeddings(canonical, &[])
@@ -17300,7 +17304,7 @@ index 7f06fe7..4b4e8f4 100644
 -    run_named_configured_check::<LOCAL_CATALOGS>(&prepared, scope, startup_count)
 +    run_named_configured_check_with_checkpoint::<LOCAL_CATALOGS>(&prepared, scope, startup_count, exchange)
  }
-
+ 
  #[cfg(feature = "internal-checker")]
 @@ -15203,7 +15283,11 @@ fn run_named_configured_check_with_checkpoint<const LOCAL_CATALOGS: bool>(
          }
@@ -17318,7 +17322,7 @@ index 7f06fe7..4b4e8f4 100644
 @@ -15366,6 +15450,23 @@ impl PreparedScalarOrderedCheck {
          (run, session.work())
      }
-
+ 
 +    /// Unbounded ordinary Check uses the package's exact existing profile,
 +    /// ordering, and result publisher. No report is taken from the store.
 +    pub fn run_ordered_with_queries(self, store: Rc<dyn ScalarCheckQueryStore>)
@@ -17360,7 +17364,7 @@ index 7f06fe7..4b4e8f4 100644
 -        run_private_named_after_startup(&owner, self.scope, Some(cap), Some(StartupNamedMode::Dormant)).map_err(configured_ordered_error)
 +        run_private_named_after_startup(&owner, self.scope, Some(cap), Some(StartupNamedMode::Dormant), None).map_err(configured_ordered_error)
      }
-
+ 
      /// Private exact single direct returning named activation before cap.
 @@ -15440,7 +15544,7 @@ impl PreparedScalarOrderedCheck {
      ) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ScalarOrderedCheckerOutcome> {
@@ -17369,7 +17373,7 @@ index 7f06fe7..4b4e8f4 100644
 -        run_private_named_after_startup(&owner, self.scope, Some(cap), Some(StartupNamedMode::Invoked)).map_err(configured_ordered_error)
 +        run_private_named_after_startup(&owner, self.scope, Some(cap), Some(StartupNamedMode::Invoked), None).map_err(configured_ordered_error)
      }
-
+ 
      /// Private pair: one original direct returning theorem activation and
 @@ -15451,7 +15555,7 @@ impl PreparedScalarOrderedCheck {
      ) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ScalarOrderedCheckerOutcome> {
@@ -17378,7 +17382,7 @@ index 7f06fe7..4b4e8f4 100644
 -        run_private_named_after_startup(&owner, self.scope, Some(cap), Some(StartupNamedMode::Mixed)).map_err(configured_ordered_error)
 +        run_private_named_after_startup(&owner, self.scope, Some(cap), Some(StartupNamedMode::Mixed), None).map_err(configured_ordered_error)
      }
-
+ 
      /// Private guarded contextual startup with one original reached proof
 @@ -15473,7 +15577,7 @@ impl PreparedScalarOrderedCheck {
      ) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ScalarOrderedCheckerOutcome> {
@@ -17388,7 +17392,7 @@ index 7f06fe7..4b4e8f4 100644
 +        run_private_named_after_startup(&owner, self.scope, Some(cap), Some(StartupNamedMode::InvokedAndDormantRank), None)
              .map_err(configured_ordered_error)
      }
-
+ 
 @@ -15485,7 +15589,7 @@ impl PreparedScalarOrderedCheck {
      ) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ScalarOrderedCheckerOutcome> {
          let PreparedConfiguredCheck::Named { owner, startup_count: 1 } = self.owner
@@ -17397,7 +17401,7 @@ index 7f06fe7..4b4e8f4 100644
 +        run_private_named_after_startup(&owner, self.scope, Some(cap), Some(StartupNamedMode::InvokedAndReachedRank), None)
              .map_err(configured_ordered_error)
      }
-
+ 
 @@ -15496,7 +15600,7 @@ impl PreparedScalarOrderedCheck {
      ) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ScalarOrderedCheckerOutcome> {
          let PreparedConfiguredCheck::Named { owner, startup_count: 2 } = self.owner
@@ -17405,7 +17409,7 @@ index 7f06fe7..4b4e8f4 100644
 -        run_private_named_after_startup(&owner, self.scope, Some(cap), Some(StartupNamedMode::Qualified)).map_err(configured_ordered_error)
 +        run_private_named_after_startup(&owner, self.scope, Some(cap), Some(StartupNamedMode::Qualified), None).map_err(configured_ordered_error)
      }
-
+ 
      /// Classify only the bounded routes already implemented on this exact
 @@ -15504,6 +15608,23 @@ impl PreparedScalarOrderedCheck {
      #[doc(hidden)]
@@ -17525,7 +17529,7 @@ index 7f06fe7..4b4e8f4 100644
                  contextual_diagnostic: None, additional_contextual_diagnostics: Vec::new(), pointer_effect_diagnostic: None,
 @@ -17959,11 +18108,17 @@ impl PreparedStartupAuthoredCheck {
      }
-
+ 
      fn capture_path(&self, cap: std::num::NonZeroUsize) -> Result<StartupAuthoredContinuation<'_>, ProjectCheck> {
 +        self.capture_path_with_queries(cap, None)
 +    }
@@ -17549,7 +17553,7 @@ index 7f06fe7..4b4e8f4 100644
 -        ranked, retain_single_bare, wide_rank, &[], false, false, &[])
 +        ranked, retain_single_bare, wide_rank, &[], false, false, &[], None)
  }
-
+ 
  #[cfg(feature = "internal-checker")]
  fn run_startup_authored_path_with_binary(
      owner: &PreparedCheckerProject, cap: Option<std::num::NonZeroUsize>, named: &[(PreparedCallable, &[OccurrenceOrdinal])], qualified: bool, callable_roots: &[PreparedCallable], proof_free_scalars: Option<&[PreparedCallable]>, ranked: Option<(PreparedCallable, &[OccurrenceOrdinal])>, retain_single_bare: bool, wide_rank: Option<Rc<ranked::CappedTailRecipe>>, binary_bare: &[PreparedCallable], allow_dormant: bool, stop_after_qualified_authored_limit: bool,
@@ -17561,7 +17565,7 @@ index 7f06fe7..4b4e8f4 100644
 -        source_named)?.finish()
 +        source_named, queries)?.finish()
  }
-
+ 
  // Captured *after* the real module walk. Neither preparation nor that walk is
 @@ -18200,6 +18356,7 @@ struct CapturedAuthoredStartup<'owner> {
  fn capture_startup_authored_path<'owner>(
@@ -17663,7 +17667,7 @@ index 7f06fe7..4b4e8f4 100644
 @@ -28728,6 +28886,68 @@ i32(i32) transform=fn(x) { x };
          }
      }
-
+ 
 +    #[cfg(feature = "internal-checker")]
 +    #[test]
 +    fn ordinary_typed_boolean_query_reuse_follows_canonical_reached_atoms() {
@@ -17817,11 +17821,34 @@ index ec8f8ca..9f05632 100644
          if !diagnostics.is_empty() { return Err(Refusal::OrdinaryDiagnostics(diagnostics)); }
          let mut body = derive_block(&site.block);
          if supported_type(&result_type) {
+diff --git a/crates/wosy-compiler/src/scalar/comptime/stdout/imported.rs b/crates/wosy-compiler/src/scalar/comptime/stdout/imported.rs
+index 7bf48f6..a6ca4c3 100644
+--- a/crates/wosy-compiler/src/scalar/comptime/stdout/imported.rs
++++ b/crates/wosy-compiler/src/scalar/comptime/stdout/imported.rs
+@@ -8,7 +8,7 @@ use std::{borrow::Cow, collections::{BTreeMap, BTreeSet, HashMap, HashSet}};
+ use wosy_syntax::{ByteSpan, SourceIdentity};
+ 
+ /// Exact typed scalar read by a selected imported-binding evaluator.
+-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+ pub enum ComptimeCapturedScalar {
+     Bool(bool),
+     I32(i32),
 diff --git a/crates/wosy-compiler/src/scalar/comptime/stdout/literal.rs b/crates/wosy-compiler/src/scalar/comptime/stdout/literal.rs
-index 2a81090..37d78d6 100644
+index 2a81090..4d98188 100644
 --- a/crates/wosy-compiler/src/scalar/comptime/stdout/literal.rs
 +++ b/crates/wosy-compiler/src/scalar/comptime/stdout/literal.rs
-@@ -11,6 +11,8 @@ enum LiteralItem {
+@@ -3,14 +3,16 @@ use super::{Shape, ShapePlan};
+ use crate::{ScalarExpression, UnaryOperator};
+ use std::{collections::HashMap, io::{self, Write}};
+ 
+-#[derive(Debug)]
++#[derive(Debug, serde::Serialize, serde::Deserialize)]
+ pub(super) struct LiteralStdout(Vec<LiteralItem>);
+ 
+-#[derive(Debug)]
++#[derive(Debug, serde::Serialize, serde::Deserialize)]
+ enum LiteralItem {
      Bool(bool),
      I32(i32),
      U32(u32),
@@ -17853,7 +17880,7 @@ index 2a81090..37d78d6 100644
                  LiteralItem::Delimiter(byte) => writer.write_all(&[*byte])?,
              }
 diff --git a/crates/wosy-compiler/src/scalar/comptime/stdout.rs b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
-index 2666134..465eff0 100644
+index 2666134..c314e68 100644
 --- a/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 +++ b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 @@ -1,6 +1,6 @@
@@ -17873,15 +17900,24 @@ index 2666134..465eff0 100644
      typecheck::is_null_expression, EmbeddedComptimeExpression, ScalarNamespaceBinding, ScalarProject,
      ScalarStruct, ScalarStructFieldId, ScalarStructId, ScalarStructLiteralField,
  };
-@@ -32,6 +32,7 @@ pub struct PreparedComptimeStdout {
+@@ -25,23 +25,40 @@ mod imported;
+ use literal::LiteralStdout;
+ pub use imported::ComptimeCapturedScalar;
+ 
+-#[derive(Debug)]
++#[derive(Debug, serde::Serialize, serde::Deserialize)]
+ pub struct PreparedComptimeStdout {
+     site: SourceSpan,
+     result_type: ScalarType,
      shape: ShapePlan,
      literal: Option<LiteralStdout>,
      captures: Vec<ComptimeCapturedScalar>,
 +    parameter_names: Vec<String>,
  }
-
- #[derive(Debug)]
-@@ -39,6 +40,8 @@ enum Shape {
+ 
+-#[derive(Debug)]
++#[derive(Debug, serde::Serialize, serde::Deserialize)]
+ enum Shape {
      Bool,
      I32,
      U32,
@@ -17889,8 +17925,26 @@ index 2666134..465eff0 100644
 +    U64,
      Utf8,
      Array { count: usize, element: usize },
-     Struct(Vec<(Arc<str>, usize)>),
-@@ -50,6 +53,8 @@ impl Shape {
+-    Struct(Vec<(Arc<str>, usize)>),
++    Struct(#[serde(with = "shape_fields")] Vec<(Arc<str>, usize)>),
++}
++
++mod shape_fields {
++    use serde::{Deserialize, Deserializer, Serializer, ser::SerializeSeq};
++    use std::sync::Arc;
++    pub fn serialize<S: Serializer>(fields: &[(Arc<str>, usize)], serializer: S) -> Result<S::Ok, S::Error> {
++        let mut members = serializer.serialize_seq(Some(fields.len()))?;
++        for (name, slot) in fields { members.serialize_element(&(name.as_ref(), slot))?; }
++        members.end()
++    }
++    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<(Arc<str>, usize)>, D::Error> {
++        Ok(Vec::<(String, usize)>::deserialize(deserializer)?.into_iter()
++            .map(|(name, slot)| (Arc::from(name), slot)).collect())
++    }
+ }
+ 
+ impl Shape {
+@@ -50,6 +67,8 @@ impl Shape {
              ScalarType::Bool => Some(Self::Bool),
              ScalarType::I32 => Some(Self::I32),
              ScalarType::U32 => Some(Self::U32),
@@ -17899,7 +17953,7 @@ index 2666134..465eff0 100644
              _ => None,
          }
      }
-@@ -67,7 +72,8 @@ pub fn prepare_comptime_stdout(
+@@ -67,7 +86,8 @@ pub fn prepare_comptime_stdout(
      id: &str,
      layout: ScalarTargetLayout,
  ) -> Result<PreparedComptimeStdout, ClosedComptimeRejection> {
@@ -17907,12 +17961,12 @@ index 2666134..465eff0 100644
 +    with_admitted_fresh(sources, |selected| prepare(selected, initialization_order, id, layout, Delivery::Observe, false, None))
 +        .map(|(output, _, _)| output)
  }
-
+ 
  /// The compiler-issued standalone evaluator and the stdout type from that
-@@ -112,13 +118,45 @@ pub fn prepare_comptime_wasip1_stdout_evaluator(
+@@ -112,13 +132,45 @@ pub fn prepare_comptime_wasip1_stdout_evaluator(
          Delivery::Wasip1 { max_authored_source_bytes, max_stdout })
  }
-
+ 
 +/// A canonical source cut already admitted by the caller. The daemon
 +/// constructs this only after hash, CST shape and grammar receipt checks.
 +#[doc(hidden)]
@@ -17954,12 +18008,86 @@ index 2666134..465eff0 100644
      occurrence: OrdinaryOccurrence,
 +    parameters: std::rc::Rc<std::collections::BTreeMap<String, super::ComptimeParameter>>,
  }
-
+ 
  struct OrdinaryOccurrence {
-@@ -126,18 +164,82 @@ struct OrdinaryOccurrence {
+@@ -126,18 +178,182 @@ struct OrdinaryOccurrence {
      initializer: CstNode,
  }
-
+ 
++/// Parser-approved source graph with its exact compiler-owned bindings.
++#[doc(hidden)]
++pub struct AdmittedComptimeProgram {
++    sources: std::rc::Rc<[(AdmittedComptimeSource, Vec<ScalarNamespaceBinding>)]>,
++    order: std::rc::Rc<[SourceIdentity]>,
++    parameters: std::rc::Rc<std::collections::BTreeMap<String, super::ComptimeParameter>>,
++}
++
++#[derive(serde::Serialize)]
++struct EvaluatorRetention<'a> {
++    output: &'a PreparedComptimeStdout,
++    llvm: &'a LlvmPartition,
++    initializer: ByteSpan,
++}
++
++#[derive(serde::Deserialize)]
++#[serde(deny_unknown_fields)]
++struct RetainedEvaluator {
++    output: PreparedComptimeStdout,
++    llvm: LlvmPartition,
++    initializer: ByteSpan,
++}
++
++impl AdmittedComptimeProgram {
++    pub fn new(
++        sources: Vec<(AdmittedComptimeSource, Vec<ScalarNamespaceBinding>)>, order: Vec<SourceIdentity>,
++        parameters: std::collections::BTreeMap<String, super::ComptimeParameter>,
++    ) -> Self { Self { sources: sources.into(), order: order.into(), parameters: parameters.into() } }
++
++    pub fn prepare(&self, owner: &SourceIdentity, id: &str, max_source: usize, max_stdout: usize)
++        -> Result<PreparedWasip1ComptimeContinuation, ClosedComptimeRejection> {
++        assemble_wasip1_continuation(self.sources.clone(), self.order.clone(), self.parameters.clone(),
++            Some(owner), id, max_source, max_stdout)
++    }
++
++    /// Restore only receipt bytes produced by the same compiler image for
++    /// the exact admitted source query. This does not accept a tool result.
++    pub fn restore_verified_evaluator(&self, owner: &SourceIdentity, id: &str, bytes: &[u8])
++        -> Result<PreparedWasip1ComptimeContinuation, ClosedComptimeRejection> {
++        use ClosedComptimeRejection as Error;
++        let retained: RetainedEvaluator = serde_json::from_slice(bytes)
++            .map_err(|error| Error::Emitter(format!("invalid retained evaluator body: {error}")))?;
++        let plan = &retained.output.shape;
++        if plan.nodes.len() != plan.nominal.len() || plan.root >= plan.nodes.len()
++            || plan.nodes.iter().enumerate().any(|(ordinal, shape)| match shape {
++                Shape::Array { element, .. } => *element >= ordinal,
++                Shape::Struct(fields) => fields.iter().any(|(_, child)| *child >= ordinal),
++                _ => false,
++            }) {
++            return Err(Error::Emitter("invalid retained evaluator shape topology".into()));
++        }
++        let owner_tree = self.sources.iter().find(|(source, _)| &source.cst.source == owner)
++            .ok_or(Error::SiteNotFound)?;
++        let mut sites = owner_tree.0.cst.root.descendants().filter_map(|node| {
++            let site = ComptimeCst::from_node(&node)?;
++            (site.id.text() == id).then_some((node, site.span))
++        });
++        let (site, span) = sites.next().ok_or(Error::SiteNotFound)?;
++        if sites.next().is_some() || retained.output.site != SourceSpan::new(owner.clone(), span) {
++            return Err(Error::InvalidParse);
++        }
++        let initializer = root_receiver_and_initializer(&site).ok_or(Error::InvalidParse)?.initializer;
++        if wosy_syntax::byte_span(&initializer) != retained.initializer { return Err(Error::InvalidParse); }
++        Ok(PreparedWasip1ComptimeContinuation {
++            evaluator: PreparedComptimeStdoutEvaluator {
++                layout: ScalarTargetLayout::WASM32, output: retained.output, llvm: retained.llvm,
++            },
++            sources: self.sources.clone(), order: self.order.clone(),
++            occurrence: OrdinaryOccurrence { site, initializer }, parameters: self.parameters.clone(),
++        })
++    }
++}
++
++
 +/// Only constructed by the compiler from validated typed stdout and a
 +/// selected occurrence. Green trees travel without a thread-local cursor.
 +#[cfg(feature = "internal-checker")]
@@ -18033,15 +18161,41 @@ index 2666134..465eff0 100644
 +        assemble_wasip1_continuation(self.sources.clone(), self.order.clone(), self.parameters.clone(), Some(source),
              id, max_authored_source_bytes, max_stdout)
      }
-
+ 
      pub fn evaluator(&self) -> &PreparedComptimeStdoutEvaluator { &self.evaluator }
++
++    /// Store-private compiler evidence, never a client claim.
++    #[doc(hidden)]
++    pub fn retained_evaluator_bytes(&self, budget: usize) -> Result<Option<Vec<u8>>, ClosedComptimeRejection> {
++        struct Writer { bytes: Vec<u8>, budget: usize, exceeded: bool }
++        impl Write for Writer {
++            fn write(&mut self, fragment: &[u8]) -> io::Result<usize> {
++                if fragment.len() > self.budget.saturating_sub(self.bytes.len()) {
++                    self.exceeded = true;
++                    return Err(io::Error::other("evaluator capsule exceeds this operation's retention budget"));
++                }
++                self.bytes.extend_from_slice(fragment);
++                Ok(fragment.len())
++            }
++            fn flush(&mut self) -> io::Result<()> { Ok(()) }
++        }
++        let mut out = Writer { bytes: Vec::new(), budget, exceeded: false };
++        let result = serde_json::to_writer(&mut out, &EvaluatorRetention { output: &self.evaluator.output,
++            llvm: &self.evaluator.llvm, initializer: self.initializer_span() });
++        match result {
++            Ok(()) => Ok(Some(out.bytes)),
++            Err(_) if out.exceeded => Ok(None),
++            Err(error) => Err(ClosedComptimeRejection::Emitter(error.to_string())),
++        }
++    }
++
      pub fn authored_sources(&self) -> impl ExactSizeIterator<Item = &SourceIdentity> {
 -        self.sources.iter().map(|(fresh, _)| &fresh.result().source)
 +        self.sources.iter().map(|(fresh, _)| &fresh.cst.source)
      }
      pub fn initialization_order(&self) -> &[SourceIdentity] { &self.order }
      pub fn initializer_span(&self) -> ByteSpan { wosy_syntax::byte_span(&self.occurrence.initializer) }
-@@ -159,58 +261,166 @@ impl PreparedWasip1ComptimeContinuation {
+@@ -159,58 +375,166 @@ impl PreparedWasip1ComptimeContinuation {
          terminals: &[(&Self, &[u8], usize)],
          exports: Option<&std::collections::BTreeMap<String, String>>,
      ) -> Result<LlvmPartition, ClosedComptimeRejection> {
@@ -18176,7 +18330,7 @@ index 2666134..465eff0 100644
 -                    a.result().source == b.result().source && a.result().text == b.result().text && an == bn
 +                    a.cst.source == b.cst.source && a.content == b.content && an == bn
                  }))
-
+ 
              {
                  return Err(Error::Emitter("typed terminals belong to different authored source graphs".into()));
              }
@@ -18232,9 +18386,9 @@ index 2666134..465eff0 100644
      }
 +
  }
-
+ 
  /// Keep the exact selected CST handles used by the ordinary evaluator.
-@@ -222,25 +432,72 @@ pub fn prepare_wasip1_comptime_continuation(
+@@ -222,25 +546,72 @@ pub fn prepare_wasip1_comptime_continuation(
      max_authored_source_bytes: usize,
      max_stdout: usize,
  ) -> Result<PreparedWasip1ComptimeContinuation, ClosedComptimeRejection> {
@@ -18280,7 +18434,7 @@ index 2666134..465eff0 100644
 +) -> Result<PreparedWasip1ComptimeContinuation, ClosedComptimeRejection> {
 +    assemble_wasip1_continuation(sources.into(), order.into(), parameters.into(), Some(source), id, max_authored_source_bytes, max_stdout)
  }
-
+ 
  fn assemble_wasip1_continuation(
 -    sources: std::rc::Rc<[(FreshParseResult, Vec<ScalarNamespaceBinding>)]>,
 +    sources: std::rc::Rc<[(AdmittedComptimeSource, Vec<ScalarNamespaceBinding>)]>,
@@ -18311,8 +18465,8 @@ index 2666134..465eff0 100644
 +        evaluator, sources, order, occurrence: occurrence.expect("retained ordinary occurrence requested"), parameters,
      })
  }
-
-@@ -251,7 +508,8 @@ fn prepare_evaluator(
+ 
+@@ -251,7 +622,8 @@ fn prepare_evaluator(
      layout: ScalarTargetLayout,
      delivery: Delivery,
  ) -> Result<PreparedComptimeStdoutEvaluator, ClosedComptimeRejection> {
@@ -18322,9 +18476,9 @@ index 2666134..465eff0 100644
      let llvm = llvm.ok_or_else(|| ClosedComptimeRejection::Emitter("prepared evaluator is missing".into()))?;
      Ok(PreparedComptimeStdoutEvaluator { output, llvm, layout })
  }
-@@ -264,12 +522,13 @@ enum Delivery {
+@@ -264,12 +636,13 @@ enum Delivery {
  }
-
+ 
  fn prepare(
 -    sources: Vec<(&FreshParseResult, Vec<ScalarNamespaceBinding>)>,
 +    sources: Vec<(&AdmittedComptimeSource, Vec<ScalarNamespaceBinding>)>,
@@ -18337,7 +18491,7 @@ index 2666134..465eff0 100644
  ) -> Result<(PreparedComptimeStdout, Option<LlvmPartition>, Option<OrdinaryOccurrence>), ClosedComptimeRejection> {
      use ClosedComptimeRejection as Error;
      let emit = !matches!(delivery, Delivery::Observe);
-@@ -282,12 +541,12 @@ fn prepare(
+@@ -282,12 +655,12 @@ fn prepare(
          _ => None,
      };
      for (fresh, _) in &sources {
@@ -18353,7 +18507,7 @@ index 2666134..465eff0 100644
      let qualify = |span| SourceSpan::new(parsed.source.clone(), span);
      let mut occurrences = parsed.root.descendants().filter_map(|node| {
          let site = ComptimeCst::from_node(&node)?;
-@@ -297,22 +556,27 @@ fn prepare(
+@@ -297,22 +670,27 @@ fn prepare(
      if let Some((_, repeated)) = occurrences.next() { return Err(Error::RepeatedSite(qualify(repeated.span))); }
      let scope = qualify(site.span);
      let unsupported = |feature| Error::Unsupported { site: scope.clone(), feature };
@@ -18388,7 +18542,7 @@ index 2666134..465eff0 100644
      if block.final_expressions().count() != 1 || !matches!(block.items.last(), Some(ScalarBlockItem::Expression(_))) {
          return Err(unsupported("expected one final comptime value"));
      }
-@@ -323,18 +587,23 @@ fn prepare(
+@@ -323,18 +701,23 @@ fn prepare(
      let block_span = block.span;
      let value = ScalarExpression::Block(block);
      let mut modules = sources.into_iter().enumerate().map(|(index, (fresh, namespaces))| {
@@ -18417,7 +18571,7 @@ index 2666134..465eff0 100644
              embeddings.extend(siblings.iter().map(|(site, expression, value)| EmbeddedComptimeExpression { site, expression, value }));
              derive_scalar_declarations_with_embeddings(source, &embeddings)
          } else {
-@@ -382,7 +651,7 @@ fn prepare(
+@@ -382,7 +765,7 @@ fn prepare(
                          },
                      },
                      parameters: Vec::new(), parameter_spans: Vec::new(), generic_parameters: Vec::new(),
@@ -18426,18 +18580,18 @@ index 2666134..465eff0 100644
                  }));
              }
          }
-@@ -456,6 +725,7 @@ fn prepare(
+@@ -456,6 +839,7 @@ fn prepare(
      let occurrence = retain_occurrence.then_some(OrdinaryOccurrence { site: node, initializer });
      Ok((PreparedComptimeStdout { site: scope, result_type: result_type.clone(), shape, literal,
          captures: captures.into_iter().map(|capture| capture.value).collect(),
 +        parameter_names,
      }, llvm, occurrence))
  }
-
-@@ -467,37 +737,135 @@ struct ClosedBodyFacts {
+ 
+@@ -467,37 +851,135 @@ struct ClosedBodyFacts {
      imports: BTreeSet<(String, String)>,
  }
-
+ 
 +/// Keep the established contextual scalar parameter rules. This is
 +/// selection of already declared compile inputs, not a second evaluator.
 +fn rewrite_selected_profile_scalars(
@@ -18588,18 +18742,22 @@ index 2666134..465eff0 100644
              _ => return None,
          }
      }
-@@ -509,10 +877,28 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
- #[derive(Debug)]
+@@ -506,13 +988,31 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
+ 
+ /// Nodes own only IDs of earlier nodes, so shared nominal subshapes
+ /// need one row and dropping even a deep plan does not recurse.
+-#[derive(Debug)]
++#[derive(Debug, serde::Serialize, serde::Deserialize)]
  struct ShapePlan {
      nodes: Vec<Shape>,
 -    nominal: Vec<Option<ScalarStructId>>,
 +    nominal: Vec<Option<NominalShapeIdentity>>,
      root: usize,
  }
-
+ 
 +/// A resolved nominal identity is independent of comment-only revisions
 +/// and the ordinal assigned while preparing neighboring declarations.
-+#[derive(Debug, serde::Serialize)]
++#[derive(Debug, serde::Serialize, serde::Deserialize)]
 +struct NominalShapeIdentity {
 +    project: String,
 +    package: String,
@@ -18618,7 +18776,7 @@ index 2666134..465eff0 100644
  impl ShapePlan {
      fn scalar(shape: Shape) -> Self {
          Self { nodes: vec![shape], nominal: vec![None], root: 0 }
-@@ -524,7 +910,7 @@ impl ShapePlan {
+@@ -524,7 +1024,7 @@ impl ShapePlan {
          fn length(out: &mut impl Write, value: usize) -> io::Result<()> {
              out.write_all(&(value as u64).to_le_bytes())
          }
@@ -18627,7 +18785,7 @@ index 2666134..465eff0 100644
          length(out, self.nodes.len())?;
          length(out, self.root)?;
          for (shape, nominal) in self.nodes.iter().zip(&self.nominal) {
-@@ -533,6 +919,8 @@ impl ShapePlan {
+@@ -533,6 +1033,8 @@ impl ShapePlan {
                  Shape::Bool => out.write_all(b"b")?,
                  Shape::I32 => out.write_all(b"i")?,
                  Shape::U32 => out.write_all(b"u")?,
@@ -18636,7 +18794,7 @@ index 2666134..465eff0 100644
                  Shape::Utf8 => out.write_all(b"t")?,
                  Shape::Array { count, element } => {
                      out.write_all(b"a")?;
-@@ -604,7 +992,7 @@ fn shape_for<'a>(
+@@ -604,7 +1106,7 @@ fn shape_for<'a>(
                                  if let Some(fields) = text_fields {
                                      fields.insert(id.clone(), [&data.id, &length.id]);
                                  }
@@ -18645,7 +18803,7 @@ index 2666134..465eff0 100644
                              } else {
                                  memo.insert(&structure.id, Visit::Active);
                                  tasks.push(Task::Struct(structure));
-@@ -624,12 +1012,12 @@ fn shape_for<'a>(
+@@ -624,12 +1126,12 @@ fn shape_for<'a>(
                  let first = results.len().checked_sub(structure.fields.len())?;
                  let fields = structure.fields.iter().zip(results.drain(first..))
                      .map(|(field, index)| (Arc::from(field.name.as_str()), index)).collect();
@@ -18661,15 +18819,15 @@ index 2666134..465eff0 100644
          nodes.push(shape);
          results.push(index);
      }
-@@ -662,6 +1050,7 @@ impl PreparedComptimeStdout {
+@@ -662,6 +1164,7 @@ impl PreparedComptimeStdout {
      pub fn site(&self) -> &SourceSpan { &self.site }
      pub fn result_type(&self) -> &ScalarType { &self.result_type }
      pub fn captured_scalars(&self) -> &[ComptimeCapturedScalar] { &self.captures }
 +    pub fn parameter_names(&self) -> &[String] { &self.parameter_names }
-
+ 
      /// Write the exact compiler-observed ordinary literal when the whole
      /// selected body is that value. A computed body still needs the evaluator.
-@@ -718,6 +1107,8 @@ enum DecodedItem {
+@@ -718,6 +1221,8 @@ enum DecodedItem {
      Bool(bool),
      I32(i32),
      U32(u32),
@@ -18678,7 +18836,7 @@ index 2666134..465eff0 100644
      Utf8(Vec<u8>),
      EndCollection(usize),
  }
-@@ -733,8 +1124,10 @@ impl DecodedRecord<'_> {
+@@ -733,8 +1238,10 @@ impl DecodedRecord<'_> {
          for item in self.items {
              let value = match item {
                  DecodedItem::Bool(value) => ScalarExpression::Boolean { value, span },
@@ -18690,7 +18848,7 @@ index 2666134..465eff0 100644
                  DecodedItem::Utf8(value) => ScalarExpression::Utf8 { value, span },
                  DecodedItem::EndCollection(index) => match &self.plan.nodes[index] {
                      Shape::Array { count, .. } => {
-@@ -784,6 +1177,8 @@ fn decode<'plan>(shape: &'plan ShapePlan, stdout: &[u8], budget: usize) -> Resul
+@@ -784,6 +1291,8 @@ fn decode<'plan>(shape: &'plan ShapePlan, stdout: &[u8], budget: usize) -> Resul
                      }
                      Shape::I32 => DecodedItem::I32(i32::try_from(parser.decimal(true)?).map_err(|_| Error::OutOfRange)?),
                      Shape::U32 => DecodedItem::U32(u32::try_from(parser.decimal(false)?).map_err(|_| Error::OutOfRange)?),
@@ -18699,16 +18857,16 @@ index 2666134..465eff0 100644
                      Shape::Utf8 => DecodedItem::Utf8(parser.text()?),
                      Shape::Array { .. } | Shape::Struct(_) => {
                          parser.eat(b"[")?;
-@@ -824,7 +1219,7 @@ impl Parser<'_> {
+@@ -824,7 +1333,7 @@ impl Parser<'_> {
          Ok(())
      }
-
+ 
 -    fn decimal(&mut self, signed: bool) -> Result<i64, ComptimeStdoutError> {
 +    fn decimal(&mut self, signed: bool) -> Result<i128, ComptimeStdoutError> {
          use ComptimeStdoutError as Error;
          let negative = signed && self.input.starts_with(b"-");
          if negative { self.eat(b"-")?; }
-@@ -832,10 +1227,10 @@ impl Parser<'_> {
+@@ -832,10 +1341,10 @@ impl Parser<'_> {
          self.input = rest;
          if first == b'0' && !negative { return Ok(0); }
          if !(b'1'..=b'9').contains(&first) { return Err(Error::NonCanonical); }
@@ -18721,7 +18879,7 @@ index 2666134..465eff0 100644
                  .ok_or(Error::OutOfRange)?;
              self.input = tail;
          }
-@@ -944,7 +1339,7 @@ mod continuation_tests {
+@@ -944,7 +1453,7 @@ mod continuation_tests {
                  let embedding = (index == 0).then_some(EmbeddedComptimeExpression {
                      site: &owner.occurrence.site, expression: &owner.occurrence.initializer, value: &value,
                  });
@@ -18731,7 +18889,7 @@ index 2666134..465eff0 100644
              analyze(declarations, owner.order.to_vec())
          }
 diff --git a/crates/wosy-compiler/src/scalar/comptime.rs b/crates/wosy-compiler/src/scalar/comptime.rs
-index db278ae..c3e2dba 100644
+index db278ae..121566e 100644
 --- a/crates/wosy-compiler/src/scalar/comptime.rs
 +++ b/crates/wosy-compiler/src/scalar/comptime.rs
 @@ -1,6 +1,6 @@
@@ -18752,7 +18910,7 @@ index db278ae..c3e2dba 100644
  pub use stdout::{
      prepare_comptime_stdout, prepare_comptime_stdout_evaluator, prepare_comptime_wasip1_stdout_evaluator,
 -    prepare_wasip1_comptime_continuation, ComptimeCapturedScalar, ComptimeStdoutError,
-+    prepare_admitted_wasip1_comptime_continuation, AdmittedComptimeSource,
++    prepare_admitted_wasip1_comptime_continuation, AdmittedComptimeSource, AdmittedComptimeProgram,
 +    prepare_wasip1_comptime_continuation, prepare_wasip1_comptime_continuation_at, prepare_wasip1_comptime_continuation_with_parameters, ComptimeCapturedScalar, ComptimeStdoutError,
      PreparedComptimeStdout, PreparedComptimeStdoutEvaluator, PreparedWasip1ComptimeContinuation,
  };
@@ -18760,7 +18918,7 @@ index db278ae..c3e2dba 100644
 @@ -35,10 +39,12 @@ pub use direct::{
      PairStartupHopInput, PairStartupOccurrence, PairStartupSelector, StartupArgumentOrigin,
  };
-
+ 
 -#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 +#[derive(Clone, Debug, Eq, PartialEq)]
  pub enum ComptimeParameter {
@@ -18770,11 +18928,11 @@ index db278ae..c3e2dba 100644
 +    Text(String),
      UnsupportedValue,
  }
-
+ 
 @@ -61,10 +67,12 @@ pub struct ComptimeParameterUse {
      pub origin: ComptimeParameterOrigin,
  }
-
+ 
 -#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 +#[derive(Clone, Debug, Eq, PartialEq)]
  pub enum ComptimeParameterValue {
@@ -18783,7 +18941,7 @@ index db278ae..c3e2dba 100644
      Boolean(bool),
 +    Text(String),
  }
-
+ 
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 @@ -190,7 +198,7 @@ fn with_closed_comptime_occurrence<R>(
          }
@@ -18877,7 +19035,7 @@ index db278ae..c3e2dba 100644
      };
      Ok(Some(observed))
  }
-
+ 
 +/// Materialize the ordinary authored AST shape for a signed integer.
 +/// The LLVM emitter accepts a positive magnitude and an explicit unary minus.
 +fn signed_literal(value: i64, span: ByteSpan) -> ScalarExpression {
@@ -18937,7 +19095,7 @@ index 182d95d..1736f26 100644
 @@ -1,7 +1,7 @@
  use super::*;
  use rowan::WalkEvent;
-
+ 
 -#[derive(Clone, Debug, Eq, PartialEq)]
 +#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
  pub(super) struct ContextualStorage {
@@ -18946,7 +19104,7 @@ index 182d95d..1736f26 100644
 @@ -11,17 +11,24 @@ pub(super) struct ContextualStorage {
      pub(super) binding: ReferenceBindingId,
  }
-
+ 
 -#[derive(Debug, Default)]
 +#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 +#[serde(deny_unknown_fields)]
@@ -18973,7 +19131,7 @@ index 182d95d..1736f26 100644
 @@ -49,7 +56,7 @@ impl ContextualPlaces {
      }
  }
-
+ 
 -#[derive(Debug, Eq, PartialEq)]
 +#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
  pub(super) struct InheritedContextualOccurrence {
@@ -18982,14 +19140,14 @@ index 182d95d..1736f26 100644
 @@ -61,13 +68,13 @@ pub(super) struct InheritedContextualOccurrence {
      pub(super) local_type_declaration: Option<usize>,
  }
-
+ 
 -#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 +#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
  pub(super) struct ContextualOccurrence {
      pub(super) storage: usize,
      pub(super) role: ContextualRole,
  }
-
+ 
 -#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 +#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
  pub(super) enum ContextualRole {
@@ -19003,7 +19161,7 @@ index 182d95d..1736f26 100644
 +    name: std::sync::Arc<str>,
      ty: ScalarType,
  }
-
+ 
  #[cfg(any(test, feature = "internal-checker"))]
  impl ContextualSupplyAuthority {
      pub(super) fn into_parts(self) -> (
@@ -19020,7 +19178,7 @@ index 182d95d..1736f26 100644
 +    pub(super) name: std::sync::Arc<str>,
      pub(super) edges: Vec<DormantContextEdge>,
  }
-
+ 
 @@ -397,7 +404,7 @@ pub(super) fn prepare_contextual_transport_graph_with_targets(
      let allowed: HashSet<_> = initialization_order.iter().collect();
      if allowed.len() != sources.len() { return Err(Unsupported); }
@@ -19185,7 +19343,7 @@ index a73f84d..8d8a1e3 100644
 -    InitializerFactsError,
 +    InitializerFactsError, QualifiedInitializerStorage,
  };
-
+ 
  #[derive(Default)]
 diff --git a/crates/wosy-compiler/src/scalar/extraction_tests.rs b/crates/wosy-compiler/src/scalar/extraction_tests.rs
 index 76c9715..8d75c38 100644
@@ -19215,14 +19373,14 @@ index d69757e..ceac616 100644
  }
 @@ -393,8 +393,8 @@ impl<'a> ScalarInferenceBuilder<'a> {
      }
-
+ 
      #[cfg(feature = "internal-checker")]
 -    pub(super) fn shared_snapshot_type(&self, id: super::ScalarStructId) -> std::rc::Rc<super::ScalarStructId> {
 -        self.occurrences.snapshot_types.get(&id).cloned().unwrap_or_else(|| std::rc::Rc::new(id))
 +    pub(super) fn shared_snapshot_type(&self, id: super::ScalarStructId) -> std::sync::Arc<super::ScalarStructId> {
 +        self.occurrences.snapshot_types.get(&id).cloned().unwrap_or_else(|| std::sync::Arc::new(id))
      }
-
+ 
      pub(super) fn record_runtime_contextual_local(&mut self) {
 @@ -445,7 +445,7 @@ impl<'a> ScalarInferenceBuilder<'a> {
          let Some(CheckedMember::DirectField(field)) =
@@ -19232,7 +19390,7 @@ index d69757e..ceac616 100644
 +            self.occurrences.snapshot_types.insert(std::sync::Arc::new(field.structure.clone()));
          }
      }
-
+ 
 @@ -469,7 +469,7 @@ impl<'a> ScalarInferenceBuilder<'a> {
              _ => return,
          };
@@ -19301,7 +19459,7 @@ index 760c779..50a6137 100644
      contextual_calls: Option<Box<HashMap<OccurrenceOrdinal, ContextualCallPlace>>>,
      pub(super) sites: Vec<ResolvedCallSite>,
 @@ -7701,7 +7701,7 @@ impl ProjectCallSiteResults {
-
+ 
      #[cfg(any(test, feature = "internal-checker"))]
      pub(super) fn install_contextual_formal(
 -        &mut self, (module, item): (usize, usize), name: std::rc::Rc<str>, ty: ScalarType,
@@ -19609,7 +19767,7 @@ index 0d65346..82d987c 100644
          _ => {}
      }
  }
-
+ 
 +// Aggregate rows are a concrete authored/decoded tree with no independent
 +// local type or place scope. Keep one cursor per nested container and keep
 +// the original order before delegating scalar and effectful leaves.
@@ -19793,11 +19951,11 @@ index cb25ab1..0fe02e6 100644
 +                static_lookup_build_diagnostics(&self.inspection.project, calls),
          }
      }
-
+ 
 @@ -306,6 +311,13 @@ impl ScalarProjectPreparationRejection {
      }
  }
-
+ 
 +fn static_lookup_build_diagnostics(
 +    project: &ScalarProject, calls: &reference::ProjectCallSiteResults,
 +) -> Vec<Diagnostic> {
@@ -19811,7 +19969,7 @@ index cb25ab1..0fe02e6 100644
 @@ -440,6 +452,18 @@ impl PreparedScalarProject {
          Self::from_canonical_typing(typecheck_scalar_project_with_occurrences(project))
      }
-
+ 
 +    pub(super) fn new_observing_types(
 +        project: ScalarProject, observe: impl FnOnce(&ResolvedScalarProjectTypes),
 +    ) -> Result<Self, ScalarProjectPreparationRejection> {
@@ -19855,12 +20013,12 @@ index be83bc4..413ca15 100644
 +++ b/crates/wosy-compiler/src/scalar/typecheck.rs
 @@ -22,7 +22,7 @@ impl ScalarProgramTyping<'_> {
  }
-
+ 
  type ProjectStructIndex = std::rc::Rc<std::cell::OnceCell<
 -    BTreeMap<std::rc::Rc<ScalarStructId>, (usize, usize)>,
 +    BTreeMap<std::sync::Arc<ScalarStructId>, (usize, usize)>,
  >>;
-
+ 
  pub(super) struct ScalarModuleTyping<'a> {
 @@ -3472,7 +3472,7 @@ fn check_runtime_analysis_directive(
              ScalarExpression::StructLiteral { fields, .. } => {
@@ -19874,7 +20032,7 @@ index be83bc4..413ca15 100644
 @@ -4662,6 +4662,117 @@ pub(super) fn expression_type_in_module_expected(
      ty
  }
-
+ 
 +// The result of an ordinary aggregate literal is its contextual type.
 +// Child checks still run in authored order, with their original spans,
 +// contextual inference and (for modules) checked field occurrence facts.
@@ -20167,7 +20325,7 @@ index be83bc4..413ca15 100644
 -    }
 +    validate_unit_if_worklist(UnitIfPosition::Block(block), source, diagnostics);
  }
-
+ 
  fn validate_unit_if_positions_in_item(
 @@ -7054,124 +7061,99 @@ fn validate_unit_if_positions_in_item(
      source: &SourceIdentity,
@@ -20197,7 +20355,7 @@ index be83bc4..413ca15 100644
 +    Item(&'a ScalarBlockItem, bool),
 +    Place(&'a ScalarPlace),
  }
-
+ 
  fn validate_unit_if_position(
 -    expression: &ScalarExpression,
 -    statement: bool,
@@ -20284,7 +20442,7 @@ index be83bc4..413ca15 100644
 -    }
 +    validate_unit_if_worklist(UnitIfPosition::Expression(expression, statement), source, diagnostics);
  }
-
+ 
 -fn validate_unit_if_position_in_place(
 -    place: &ScalarPlace,
 -    source: &SourceIdentity,
@@ -20377,7 +20535,7 @@ index be83bc4..413ca15 100644
 -        ScalarPlace::Name { .. } => {}
      }
  }
-
+ 
 @@ -9826,114 +9808,20 @@ fn check_expression_type_expected(
              }
              return ScalarType::I32;
@@ -20510,14 +20668,14 @@ index be83bc4..413ca15 100644
 @@ -9953,7 +9841,7 @@ pub(super) fn is_null_literal_name(name: &str) -> bool {
      name == "null"
  }
-
+ 
 -fn is_null_expression(expression: &ScalarExpression) -> bool {
 +pub(super) fn is_null_expression(expression: &ScalarExpression) -> bool {
      match expression {
          ScalarExpression::Name { name, .. } => is_null_literal_name(name),
          ScalarExpression::If {
 diff --git a/crates/wosy-compiler/src/scalar.rs b/crates/wosy-compiler/src/scalar.rs
-index c0f6e99..8aeee7d 100644
+index c0f6e99..9b12d67 100644
 --- a/crates/wosy-compiler/src/scalar.rs
 +++ b/crates/wosy-compiler/src/scalar.rs
 @@ -1,6 +1,6 @@
@@ -20525,12 +20683,12 @@ index c0f6e99..8aeee7d 100644
  use std::cell::RefCell;
 -use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 +use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, sync::Arc};
-
+ 
  use num_bigint::BigInt;
  use rowan::NodeOrToken;
 @@ -633,7 +633,7 @@ pub enum CfgPointKind {
  }
-
+ 
  #[cfg_attr(not(test), derive(Clone))]
 -#[derive(Debug, Serialize, Deserialize)]
 +#[derive(Debug, Default, Serialize, Deserialize)]
@@ -20547,7 +20705,7 @@ index c0f6e99..8aeee7d 100644
      Binary(
          BinaryOperator,
 @@ -1403,12 +1403,25 @@ pub struct ScalarStructLiteral {
-
+ 
  #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
  pub struct ScalarStructLiteralField {
 -    pub name: String,
@@ -20557,7 +20715,7 @@ index c0f6e99..8aeee7d 100644
      pub value: ScalarExpression,
      pub span: ByteSpan,
  }
-
+ 
 +// Keep ordinary serialized AST field names as strings, while the live typed
 +// aggregate can borrow the immutable spelling through a shared owner.
 +mod shared_field_name {
@@ -20576,7 +20734,7 @@ index c0f6e99..8aeee7d 100644
 @@ -1841,7 +1854,7 @@ pub enum UnaryOperator {
      Negate,
  }
-
+ 
 -#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 +#[derive(Debug, PartialEq, Serialize, Deserialize)]
  pub enum ScalarExpression {
@@ -20585,7 +20743,7 @@ index c0f6e99..8aeee7d 100644
 @@ -1957,6 +1970,155 @@ pub enum ScalarExpression {
      Block(ScalarBlock),
  }
-
+ 
 +
 +// Cloning a closed typed record is a linear worklist. Leaves retain their
 +// ordinary Clone semantics; each shared field spelling stays shared.
@@ -20741,7 +20899,7 @@ index c0f6e99..8aeee7d 100644
 @@ -2381,6 +2543,34 @@ pub struct ScalarValidation {
      pub diagnostics: Vec<super::Diagnostic>,
  }
-
+ 
 +/// A held green tree and exact authored position, never a live Rowan cursor
 +/// crossing a storage worker, and never independent proof authority.
 +#[derive(Clone)]
@@ -20785,7 +20943,7 @@ index c0f6e99..8aeee7d 100644
      #[allow(dead_code)]
      runtime_enum_matches: Vec<runtime_enum_match::Plan>,
  }
-
+ 
  impl ScalarSourceDeclarations {
 +    /// Attach detached base declarations to the executable module that owns
 +    /// them, before contextual resolution. Their byte coordinates stay canonical.
@@ -20824,7 +20982,7 @@ index c0f6e99..8aeee7d 100644
 @@ -2404,6 +2627,10 @@ impl ScalarSourceDeclarations {
          &self.diagnostics
      }
-
+ 
 +    pub fn items(&self) -> &[ScalarItem] {
 +        &self.items
 +    }
@@ -20834,7 +20992,7 @@ index c0f6e99..8aeee7d 100644
              ScalarItem::Namespace(namespace) => Some(namespace),
 @@ -2462,6 +2689,49 @@ pub fn derive_scalar_check_declarations_from_cst(canonical: &CanonicalCstRoot) -
  }
-
+ 
  fn derive_scalar_declarations(
 +    canonical: &CanonicalCstRoot,
 +    dormant_context: bool,
@@ -20936,7 +21094,7 @@ index c0f6e99..8aeee7d 100644
          diagnostics.push(runtime_enum_match::diagnostic(&plan.source, plan.span, "missing runtime match callable owner"));
      }
 @@ -2733,6 +3017,34 @@ pub fn derive_scalar_program_from_cst_with_layout(
-
+ 
  mod contextual;
  mod declarations;
 +mod comptime;
@@ -20947,7 +21105,7 @@ index c0f6e99..8aeee7d 100644
 +pub use comptime::{CheckComptimeDeclarations, CheckComptimeEmbeddings};
 +pub use comptime::{
 +    prepare_comptime_stdout, prepare_comptime_stdout_evaluator, prepare_comptime_wasip1_stdout_evaluator,
-+    prepare_admitted_wasip1_comptime_continuation, AdmittedComptimeSource,
++    prepare_admitted_wasip1_comptime_continuation, AdmittedComptimeSource, AdmittedComptimeProgram,
 +    prepare_wasip1_comptime_continuation, prepare_wasip1_comptime_continuation_at, prepare_wasip1_comptime_continuation_with_parameters, ComptimeCapturedScalar, ComptimeStdoutError,
 +    PreparedComptimeStdout, PreparedComptimeStdoutEvaluator, PreparedWasip1ComptimeContinuation,
 +};
@@ -21006,7 +21164,7 @@ index c0f6e99..8aeee7d 100644
 @@ -2889,6 +3213,41 @@ fn typecheck_scalar_project(project: ScalarProject) -> ScalarProjectValidation {
      typecheck_scalar_project_with_occurrences(project).0
  }
-
+ 
 +/// Compiler-owned declaration/type/layout state before occurrence-local
 +/// inference. No serialization, public constructor or replacement data can
 +/// confer this authority. Occurrence, call and ownership facts come later.
@@ -21118,7 +21276,7 @@ index c0f6e99..8aeee7d 100644
 @@ -3499,6 +3896,18 @@ fn prepare_scalar_project_with_access_policy(
      PreparedScalarProject::from_canonical_typing_with_release(typed, release.map(|release| (release, layout)))
  }
-
+ 
 +/// The retained pre-occurrence cut is valid only with the exact source
 +/// and canonical context that produced it. Proof/contextual sidecars are
 +/// not silently dropped to accept an older projection.
@@ -21136,7 +21294,7 @@ index c0f6e99..8aeee7d 100644
      initialization_order: Vec<SourceIdentity>,
 @@ -3654,22 +4063,15 @@ pub fn validate_scalar_project(project: ScalarProject) -> ScalarProjectValidatio
  }
-
+ 
  fn derive_namespace(node: &CstNode) -> ScalarNamespace {
 -    let identifiers: Vec<CstToken> = node
 -        .children_with_tokens()
@@ -21164,7 +21322,7 @@ index c0f6e99..8aeee7d 100644
 +        span: ns.span,
      }
  }
-
+ 
 @@ -4147,14 +4549,7 @@ fn derive_function_with_runtime_match(node: &CstNode, places: &contextual::Conte
          span: wosy_syntax::byte_span(node),
          generic_parameters: Vec::new(),
@@ -21180,7 +21338,7 @@ index c0f6e99..8aeee7d 100644
 +        reference_cfg: ScalarReferenceCfg::default(),
      }
  }
-
+ 
 @@ -4306,7 +4701,7 @@ mod symbolic_integer;
  #[cfg(feature = "internal-checker")]
  pub use checker_directive::{CheckedOutputTargets, ScalarCheckerTextFile};
@@ -21192,7 +21350,7 @@ index c0f6e99..8aeee7d 100644
  #[cfg(feature = "internal-checker")]
 @@ -4877,6 +5272,9 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
  }
-
+ 
  fn derive_expression_with_places(node: &CstNode, places: &contextual::ContextualPlaces) -> ScalarExpression {
 +    if let Some(value) = places.comptime_expressions.get(&(wosy_syntax::byte_span(node),node.kind())) {
 +        return value.clone();
@@ -21210,7 +21368,7 @@ index c0f6e99..8aeee7d 100644
                          value,
                          span: wosy_syntax::byte_span(&field),
 @@ -5510,3 +5908,7 @@ mod project_static_tests;
-
+ 
  #[cfg(test)]
  mod standalone_static_tests;
 +
@@ -21223,7 +21381,7 @@ index 4b59835..369ae84 100644
 +++ b/crates/wosy-compiler/tests/ordinary_library.rs
 @@ -31,15 +31,15 @@ u32() trial = fn { sensor.measure(relay()) };
  %%end"#;
-
+ 
  const CAPTURE: &str =
 -    "wosy_fn__6d657465726b6974__7372632f636f757273652e77__73616d706c652d7231__63617074757265";
 +    "wosy_fn__6d657465726b6974__7372632f636f757273652e77__63617074757265";
@@ -21239,7 +21397,7 @@ index 4b59835..369ae84 100644
  const STD_PRINT: &str =
 -    "wosy_fn__737464__7372632f626f6f7473747261702e77__73616d706c652d7231__7072696e74";
 +    "wosy_fn__737464__7372632f626f6f7473747261702e77__7072696e74";
-
+ 
  fn declarations(source: &SourceIdentity, text: &str) -> ScalarSourceDeclarations {
      let parsed = parse_source(source.clone(), text.into(), &[]);
 diff --git a/crates/wosy-daemon/Cargo.toml b/crates/wosy-daemon/Cargo.toml
@@ -21248,13 +21406,13 @@ index b91925e..5e95b30 100644
 +++ b/crates/wosy-daemon/Cargo.toml
 @@ -5,6 +5,7 @@ edition.workspace = true
  license.workspace = true
-
+ 
  [features]
 +internal-checker = ["wosy-compiler/internal-checker"]
  native-diagnostics = ["wosy-protocol/native-diagnostics"]
-
+ 
  [[example]]
-diff --git a/crates/wosy-daemon/src/artifact_catalogue.rs b/crates/wosy-daemon/src/artifact_catalogue.rs
+diff --git b/crates/wosy-daemon/src/artifact_catalogue.rs b/crates/wosy-daemon/src/artifact_catalogue.rs
 new file mode 100644
 index 0000000..80f758b
 --- /dev/null
@@ -21630,7 +21788,7 @@ index 0000000..80f758b
 +        reopened.close().await.unwrap();
 +    }
 +}
-diff --git a/crates/wosy-daemon/src/authored_file_cache.rs b/crates/wosy-daemon/src/authored_file_cache.rs
+diff --git b/crates/wosy-daemon/src/authored_file_cache.rs b/crates/wosy-daemon/src/authored_file_cache.rs
 new file mode 100644
 index 0000000..89936a9
 --- /dev/null
@@ -21701,7 +21859,7 @@ index 1f659ed..42f7b31 100644
 +++ b/crates/wosy-daemon/src/base_declarations.rs
 @@ -20,7 +20,7 @@ use wosy_protocol::{FileKey, Kind, Node, NodeId};
  use wosy_syntax::{AuthoredSpanMap, ByteSpan, CanonicalCstRoot, CstNode, SourceIdentity};
-
+ 
  const BASE_DECLARATION_QUERIES: u8 = 13;
 -const INLINE_BYTES: usize = 64 * 1024;
 +pub(super) const INLINE_BYTES: usize = 64 * 1024;
@@ -21711,7 +21869,7 @@ index 1f659ed..42f7b31 100644
 @@ -131,6 +131,12 @@ fn decode_payload(data: &[u8]) -> Result<Payload<'_>> {
      }
  }
-
+ 
 +pub(super) fn blob_reference(digest: NodeId) -> Vec<u8> {
 +    let mut payload = vec![BLOB];
 +    payload.extend_from_slice(&digest.0);
@@ -21723,12 +21881,12 @@ index 1f659ed..42f7b31 100644
          Payload::Inline(_) => None,
 @@ -143,7 +149,7 @@ fn detached_identity(executable: NodeId) -> SourceIdentity {
  }
-
+ 
  fn derive_base(executable: NodeId, cst: CstNode) -> ScalarSourceDeclarations {
 -    derive_scalar_declarations_from_cst(&CanonicalCstRoot::new(detached_identity(executable), cst))
 +    derive_scalar_declarations_from_cst(&CanonicalCstRoot::new(detached_identity(executable), cst)).detach_rejected_base()
  }
-
+ 
  struct BoundedDeclarationBytes<'a> {
 @@ -416,13 +422,11 @@ impl SourceStore {
              let destination = self.blob_path(NodeId(*digest.as_bytes()));
@@ -21740,14 +21898,14 @@ index 1f659ed..42f7b31 100644
 +        Ok(blob_reference(NodeId(*digest.as_bytes())))
      }
  }
-
+ 
 -fn write_blob(dir: &Path, destination: &Path, data: &[u8]) -> Result<()> {
 +pub(super) fn write_blob(dir: &Path, destination: &Path, data: &[u8]) -> Result<()> {
      static NONCE: AtomicU64 = AtomicU64::new(0);
      let (temp, mut file) = loop {
          let serial = NONCE.fetch_add(1, Ordering::Relaxed);
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
-index df53c57..43d11e6 100644
+index df53c57..8d447d9 100644
 --- a/crates/wosy-daemon/src/build_session.rs
 +++ b/crates/wosy-daemon/src/build_session.rs
 @@ -14,7 +14,7 @@ use super::{
@@ -21759,10 +21917,10 @@ index df53c57..43d11e6 100644
  use wosy_protocol::{
      BaseCstProposal, BaseCstProposalBinding, BaseDeclarationConnectionId, BuildDiagnosticRequest, BuildDiagnosticResponse,
      BuildSourceSelection, Delta, NodeId, OrdinaryLlvmBuilderWitness, SourcePinIntent, BUILD_DIAGNOSTIC_VERSION,
-@@ -27,6 +27,93 @@ pub struct BuildDiagnosticSession<'a> {
+@@ -27,6 +27,94 @@ pub struct BuildDiagnosticSession<'a> {
      lease: Arc<SourceLease>,
  }
-
+ 
 +/// Compiler-derived evaluator request under one admitted source lease.
 +#[cfg(target_os = "linux")]
 +#[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -21775,6 +21933,7 @@ index df53c57..43d11e6 100644
 +    pub sites: Vec<RootedTypedEvaluatorInput>,
 +    pub target: String,
 +    pub grammar_reparsed_files: usize,
++    pub rederived_evaluators: usize,
 +}
 +
 +#[cfg(target_os = "linux")]
@@ -21853,10 +22012,10 @@ index df53c57..43d11e6 100644
  /// Borrowed exact committed source owner. Dropping the parent session
  /// releases authority; this is neither a pending source nor a tool result.
  #[cfg(target_os = "linux")]
-@@ -491,7 +578,129 @@ impl SourceStorageWorker {
+@@ -491,7 +579,129 @@ impl SourceStorageWorker {
      }
  }
-
+ 
 +#[cfg(target_os = "linux")]
 +type PatchBaseInputs = (wosy_project::packages::LockedInputId, wosy_project::packages::PatchStackId,
 +    std::collections::BTreeMap<wosy_project::PackageRelativePath, [u8; 32]>);
@@ -21983,10 +22142,10 @@ index df53c57..43d11e6 100644
      /// Reserve the existing requested diagnostic projection under this
      /// live lease. Admission is not permission to schedule from a disk
      /// row, and does not run Build or a configured tool.
-@@ -536,6 +745,11 @@ impl BuildDiagnosticSession<'_> {
+@@ -536,6 +746,11 @@ impl BuildDiagnosticSession<'_> {
          self.lease.finish_current(apply)
      }
-
+ 
 +    /// See whether a negative compiler result still names a current source
 +    /// cut. Does not acquire, renew or extend any request authority.
 +    #[doc(hidden)]
@@ -21994,11 +22153,13 @@ index df53c57..43d11e6 100644
 +
      /// An expired or released lease cannot be renewed.
      pub fn renew(&self) -> bool { self.lease.renew() }
-
-@@ -753,8 +967,559 @@ impl BuildDiagnosticSession<'_> {
+ 
+@@ -751,10 +966,577 @@ impl BuildDiagnosticSession<'_> {
+     pub async fn project_named_root_artifact(
+         &self, profile: String, artifact: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
      ) -> Result<super::RootedNamedArtifactProjection> {
-         let slot = self.worker.try_slot()?;
-         let lease = Arc::clone(&self.lease);
++        let slot = self.worker.try_slot()?;
++        let lease = Arc::clone(&self.lease);
 +        let (_observer, cancellation) = QueryCancellation::observe_before(self.hard_deadline());
 +        self.worker.spawn_reserved_query(slot, Some(cancellation.clone()), move |worker| async move {
 +            let leasing = lease.clone();
@@ -22104,8 +22265,7 @@ index df53c57..43d11e6 100644
 +        let Some(runtime) = super::current_compiler_runtime_fingerprint() else { return Ok(None); };
 +        let slot = self.worker.try_slot()?;
 +        let lease = self.lease.clone();
-         self.worker.spawn_reserved(slot, move |store| {
--            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
++        self.worker.spawn_reserved(slot, move |store| {
 +            let Some(terminals) = store.restore_validated_typed_terminals(&lease, &target, &profile, result, runtime, budget, false)? else {
 +                return Ok(None);
 +            };
@@ -22233,6 +22393,19 @@ index df53c57..43d11e6 100644
 +        }).await?
 +    }
 +
++    #[cfg(target_os = "linux")]
++    async fn retain_fresh_compiler_evaluators(
++        &self, fresh: Vec<super::typed_fragment_receipts::FreshEvaluatorReceipt>,
++    ) -> Result<()> {
++        if fresh.is_empty() { return Ok(()); }
++        let slot = self.worker.try_slot()?;
++        let lease = self.lease.clone();
++        self.worker.spawn_reserved_query(slot, None, move |worker| async move {
++            worker.store.retain_compiler_evaluators(&lease, fresh).await
++        }).await??.ok_or(BuildRequestRejection::Expired)?;
++        Ok(())
++    }
++
 +    /// Keep compiler-owned typed continuations on their original worker
 +    /// through evaluator execution. Only ordered fragments/typed terminals
 +    /// cross the callback boundary; it cannot provide arbitrary LLVM or a
@@ -22265,7 +22438,8 @@ index df53c57..43d11e6 100644
 +        let lease = self.lease.clone();
 +        let (deliver, offer) = tokio::sync::oneshot::channel();
 +        let (submit, terms) = tokio::sync::oneshot::channel::<RootedTypedEvaluatorTerminals>();
-+        let compile = self.worker.spawn_reserved(slot, move |store| -> Result<Option<(RootedTypedCompilerOutput, String, Option<(wosy_project::ArtifactComptimeObservation, Vec<RootedTypedEvaluatorTerminal>)>)>> {
++        let compile = self.worker.spawn_reserved(slot, move |store| -> Result<Option<(RootedTypedCompilerOutput, String, Option<(wosy_project::ArtifactComptimeObservation,
++            Vec<RootedTypedEvaluatorTerminal>)>, Vec<super::typed_fragment_receipts::FreshEvaluatorReceipt>)>> {
 +            let Some(plan) = store.prepare_rooted_typed_comptime_plan_with_overrides(&lease, &profile, limits, max_stdout,
 +                super::rooted_comptime::TypedProjection::Build, &overrides)?
 +                else { return Ok(None); };
@@ -22337,7 +22511,7 @@ index df53c57..43d11e6 100644
 +            Ok(lease.finish_current(|| (RootedTypedCompilerOutput {
 +                root: plan.source_root, configuration: plan.configuration, authored_cst: plan.authored_cst,
 +                profile, members, llvm, digest, graph_restored, codegen_cut, artifacts: plan.artifacts, primary_names, primary_exports, alternates,
-+            }, plan.target, results.proof.map(|proof| (proof, results.sites)))))
++            }, plan.target, results.proof.map(|proof| (proof, results.sites)), plan.fresh_evaluators)))
 +        });
 +        let drive = async move {
 +            let Ok(request) = offer.await else { return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(()); };
@@ -22348,7 +22522,8 @@ index df53c57..43d11e6 100644
 +        let exchange = async {
 +            let (compiled, driver) = tokio::join!(compile, drive);
 +            driver?;
-+            let Some((compiled, target, proof)) = compiled?? else { return Ok(None); };
++            let Some((compiled, target, proof, fresh)) = compiled?? else { return Ok(None); };
++            self.retain_fresh_compiler_evaluators(fresh).await?;
 +            if let (Some((proof, bodies)), Some(image)) = (proof, super::current_compiler_runtime_fingerprint()) {
 +                let lease = self.lease.clone();
 +                let (terminal_target, terminal_profile, terminal_proof) = (target.clone(), compiled.profile.clone(), proof.clone());
@@ -22469,7 +22644,7 @@ index df53c57..43d11e6 100644
 +            // it for this target and the lease is still current.
 +            Ok(lease.finish_current(|| (
 +                outcome, plan.target, profile,
-+                results.proof.map(|proof| (proof, results.sites)),
++                results.proof.map(|proof| (proof, results.sites)), plan.fresh_evaluators,
 +            )))
 +        });
 +        let exchange = async {
@@ -22481,7 +22656,8 @@ index df53c57..43d11e6 100644
 +            };
 +            let (checked, delivered) = tokio::join!(check, driver);
 +            delivered?;
-+            let Some((checked, target, profile, terminals)) = checked?? else { return Ok(None); };
++            let Some((checked, target, profile, terminals, fresh)) = checked?? else { return Ok(None); };
++            self.retain_fresh_compiler_evaluators(fresh).await?;
 +            if let (Some((proof, sites)), Some(runtime)) = (terminals, super::current_compiler_runtime_fingerprint()) {
 +                let lease = self.lease.clone();
 +                let slot = self.worker.try_slot()?;
@@ -22525,9 +22701,10 @@ index df53c57..43d11e6 100644
 +    pub async fn load_inspected_declared_artifact(
 +        &self, selected: super::RetainedDeclaredArtifact,
 +    ) -> Result<Vec<u8>> {
-+        let slot = self.worker.try_slot()?;
-+        let lease = Arc::clone(&self.lease);
-+        self.worker.spawn_reserved(slot, move |store| {
+         let slot = self.worker.try_slot()?;
+         let lease = Arc::clone(&self.lease);
+         self.worker.spawn_reserved(slot, move |store| {
+-            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
 +            store.load_declared_body_for_lease(&lease, &selected)
 +        }).await?
 +    }
@@ -22555,11 +22732,11 @@ index df53c57..43d11e6 100644
 +            Ok(projection)
          }).await?
      }
-
-@@ -798,6 +1563,29 @@ impl BuildDiagnosticSession<'_> {
+ 
+@@ -798,6 +1580,29 @@ impl BuildDiagnosticSession<'_> {
          }).await?
      }
-
+ 
 +    pub(super) async fn project_retained_builder_llvm_framed(
 +        &self, profile: String, limits: BaseCstAdmissionLimits, bytes: usize,
 +    ) -> Result<(RootedLlvmProjection, Option<OrdinaryLlvmBuilderWitness>)> {
@@ -22586,10 +22763,10 @@ index df53c57..43d11e6 100644
      pub(super) async fn dispatch_framed(&self, request: BuildDiagnosticRequest) -> Result<BuildDiagnosticResponse<Diagnostic>> {
          self.dispatch(request).await
      }
-@@ -897,6 +1685,118 @@ async fn prepare_leased<'a>(
+@@ -897,6 +1702,119 @@ async fn prepare_leased<'a>(
      worker.store.prepare_configured(snapshot, profile, Some(worker), Some(lease)).await
  }
-
+ 
 +#[cfg(target_os = "linux")]
 +type SelectedTypedTerminals = (RootedTypedEvaluatorTerminals, Vec<(String, NodeId, NodeId)>);
 +
@@ -22632,6 +22809,7 @@ index df53c57..43d11e6 100644
 +    if deliver.send(RootedTypedEvaluatorOffer {
 +        root: plan.source_root, configuration: plan.configuration, authored_cst: plan.authored_cst, profile: profile.to_owned(), sites: requests, target: plan.target.clone(),
 +        grammar_reparsed_files: plan.grammar_reparsed_files,
++        rederived_evaluators: plan.rederived_evaluators,
 +    }).is_err() { return Ok(None); }
 +    let Ok(results) = terms.blocking_recv() else { return Ok(None); };
 +    if !still_current() { return Ok(None); }
@@ -22705,10 +22883,10 @@ index df53c57..43d11e6 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -1074,6 +1974,21 @@ mod tests {
+@@ -1074,6 +1992,21 @@ mod tests {
      }
  }
-
+ 
 +async fn retain_named_partition(
 +    worker: &super::storage_worker::QueryWorker, cancellation: &QueryCancellation,
 +    artifact: &mut super::RootedNamedArtifact,
@@ -22727,7 +22905,7 @@ index df53c57..43d11e6 100644
  #[derive(Debug)]
  pub(super) enum BuildRequestRejection {
      Version,
-diff --git a/crates/wosy-daemon/src/canonical_check_selection.rs b/crates/wosy-daemon/src/canonical_check_selection.rs
+diff --git b/crates/wosy-daemon/src/canonical_check_selection.rs b/crates/wosy-daemon/src/canonical_check_selection.rs
 new file mode 100644
 index 0000000..9caebe7
 --- /dev/null
@@ -22865,13 +23043,13 @@ index bf9cd3d..3edb9fe 100644
 @@ -9,11 +9,15 @@ impl SourceStore {
          #[cfg(test)]
          if self.test_without_derivation_image { return None; }
-
+ 
 -        static IMAGE: OnceLock<Option<NodeId>> = OnceLock::new();
 -        *IMAGE.get_or_init(current_image)
 +        running_compiler_image()
      }
  }
-
+ 
 +pub(super) fn running_compiler_image() -> Option<NodeId> {
 +    static IMAGE: OnceLock<Option<NodeId>> = OnceLock::new();
 +    *IMAGE.get_or_init(current_image)
@@ -22891,7 +23069,7 @@ index dc22c3a..f3664c5 100644
 -    MAX_SESSION_FRAME_BYTES, ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION, ORDINARY_LLVM_BUILDER_INPUT_VERSION, ORDINARY_LLVM_PROJECTION_VERSION,
 +    MAX_SESSION_FRAME_BYTES, ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION, ORDINARY_LLVM_BUILDER_INPUT_VERSION, ORDINARY_LLVM_PROJECTION_VERSION, RETAINED_EXECUTABLE_BUILDER_IR_VERSION,
  };
-
+ 
  type Reply = BuildSessionReply<Diagnostic>;
 @@ -48,6 +48,7 @@ struct OrdinaryLlvmScope {
      version: u16,
@@ -22899,7 +23077,7 @@ index dc22c3a..f3664c5 100644
      require_completed_projection: bool,
 +    retained_builder: bool,
  }
-
+ 
  enum Opening {
 @@ -154,7 +155,7 @@ impl SourceStorageWorker {
      ) -> Result<BuildSessionEnd> {
@@ -22922,7 +23100,7 @@ index dc22c3a..f3664c5 100644
 @@ -218,12 +219,31 @@ impl SourceStorageWorker {
              ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION).await
      }
-
+ 
 +    /// The shared installed owner pins the profile in its authenticated
 +    /// activation. An ordinary executable receipt cannot be returned for a
 +    /// different profile even if the project has both.
@@ -23001,11 +23179,11 @@ index 1d49efd..5182164 100644
 +const GRAMMAR_BY_FILE: u8 = 40;
  use std::{collections::{HashMap, VecDeque}, sync::{Mutex, MutexGuard}};
  use wosy_protocol::{FileEntry, NodeId};
-
+ 
 @@ -42,10 +45,44 @@ pub(super) struct VerifiedGrammarBatch(Vec<VerifiedFileGrammar>);
  impl VerifiedGrammarBatch {
      pub fn is_empty(&self) -> bool { self.0.is_empty() }
-
+ 
 +    // Never reconstruct a positive receipt from the published source marker.
 +    // The validator commits its observed parser result with the accepted CST.
 +    pub fn stage(&self, tx: &mut Transaction) -> super::Result<()> {
@@ -23047,8 +23225,8 @@ index 1d49efd..5182164 100644
 +        _ => Err("invalid verified authored grammar observation".into()),
      }
  }
-
-diff --git a/crates/wosy-daemon/src/installed_git_scope.rs b/crates/wosy-daemon/src/installed_git_scope.rs
+ 
+diff --git b/crates/wosy-daemon/src/installed_git_scope.rs b/crates/wosy-daemon/src/installed_git_scope.rs
 new file mode 100644
 index 0000000..d76072f
 --- /dev/null
@@ -23521,21 +23699,23 @@ index 0000000..d76072f
 +    }
 +}
 diff --git a/crates/wosy-daemon/src/lib.rs b/crates/wosy-daemon/src/lib.rs
-index 3398902..351eef4 100644
+index 3398902..dc6e80f 100644
 --- a/crates/wosy-daemon/src/lib.rs
 +++ b/crates/wosy-daemon/src/lib.rs
 @@ -14,6 +14,7 @@ use wosy_syntax::{
      TypedComment,
  };
-
+ 
 +mod artifact_catalogue;
  mod semantic_pins;
  pub use semantic_pins::{SemanticPinIntent, SemanticPinKey, SemanticPinReflection};
  mod semantic_snapshot;
-@@ -60,11 +61,17 @@ mod native_diagnostics;
+@@ -60,11 +61,19 @@ mod native_diagnostics;
  #[cfg(all(target_os = "linux", feature = "native-diagnostics"))]
  pub use native_diagnostics::{NativeKnownDiagnostics, NativeKnownExecutableInputs};
  mod grammar_receipts;
++#[cfg(target_os = "linux")]
++mod typed_fragment_receipts;
 +mod authored_file_cache;
  mod installed_git_scope;
  mod derivation_image;
@@ -23550,7 +23730,7 @@ index 3398902..351eef4 100644
  pub use derivation_image::current_compiler_runtime_fingerprint;
  mod pins;
  mod project_declarations;
-@@ -79,6 +86,7 @@ pub use main_flow_input::{MainFlowAuthoredEdge, MainFlowAuthoredModule, MainFlow
+@@ -79,6 +88,7 @@ pub use main_flow_input::{MainFlowAuthoredEdge, MainFlowAuthoredModule, MainFlow
  mod rooted_llvm;
  mod retention_plan;
  mod rooted_llvm_receipts;
@@ -23558,7 +23738,7 @@ index 3398902..351eef4 100644
  mod saved_diagnostics;
  pub use saved_diagnostics::{SavedBuildDiagnostic, SavedBuildDiagnosticView, SavedBuildPhase};
  mod source_impact;
-@@ -94,7 +102,7 @@ pub use build_session::{SelectedComptimeContinuation, SelectedComptimePreparatio
+@@ -94,7 +104,7 @@ pub use build_session::{SelectedComptimeContinuation, SelectedComptimePreparatio
  #[cfg(target_os = "linux")]
  pub use rooted_comptime::{RootedExportedComptime, RootedOrderedComptime};
  pub use framed_session::BuildSessionEnd;
@@ -23567,7 +23747,7 @@ index 3398902..351eef4 100644
  pub use wosy_protocol::{encode_session_frame, SessionFrameError, SessionFrameReader, MAX_SESSION_FRAME_BYTES};
  pub use pins::{SourcePin, SourcePinPage, SourcePinPageCursor};
  pub use project_declarations::{
-@@ -111,7 +119,7 @@ pub use rooted_comptime::{
+@@ -111,7 +121,7 @@ pub use rooted_comptime::{
      RootedForwardedPairStartupComptimePlan, RootedForwardedPairStartupComptimeProjection,
      RootedPairCallGraphComptimePlan, RootedPairCallGraphComptimeProjection, RootedStartupComptimeEvaluator,
  };
@@ -23576,7 +23756,7 @@ index 3398902..351eef4 100644
  pub use retention_plan::{SourceCasInventory, SourceRetentionInventory, SourceRetentionPlan};
  pub use source_impact::{SourceFileChange, SourceImpact, SourceImpactLimits};
  pub use source_proposal::{
-@@ -235,7 +243,7 @@ impl SourceStore {
+@@ -235,7 +245,7 @@ impl SourceStore {
                      }
                  }
              };
@@ -23585,7 +23765,7 @@ index 3398902..351eef4 100644
                  added.and_then(|delta| delta.nodes.get(&id))
                      .or_else(|| base.and_then(|delta| delta.nodes.get(&id))).map(Vec::as_slice)
              })?;
-@@ -256,13 +264,17 @@ impl SourceStore {
+@@ -256,13 +266,17 @@ impl SourceStore {
          if view.files.is_empty() { return Ok(false); }
          let config = view.source_config()?;
          for (key, file) in &view.files {
@@ -23606,9 +23786,9 @@ index 3398902..351eef4 100644
              let authored = view.authored(key)?;
              let fresh = wosy_syntax::parse_with_snapshot(
                  file_source(file)?, authored.cst.root.text().to_string(), &config.parser.categories,
-@@ -319,9 +331,9 @@ fn source_top(tx: &Transaction, root: NodeId) -> Result<Option<Node>> {
+@@ -319,9 +333,9 @@ fn source_top(tx: &Transaction, root: NodeId) -> Result<Option<Node>> {
  }
-
+ 
  fn intern_closure<'a>(
 -    tx: &mut Transaction, root: NodeId, lookup: impl Fn(NodeId) -> Option<&'a [u8]>,
 +    tx: &mut Transaction, root: NodeId, kind: Kind, lookup: impl Fn(NodeId) -> Option<&'a [u8]>,
@@ -23618,15 +23798,15 @@ index 3398902..351eef4 100644
      let mut visited = HashMap::new();
      let mut inserted = 0;
      while let Some((id, expected)) = work.pop() {
-@@ -371,6 +383,7 @@ enum Expected {
+@@ -371,6 +385,7 @@ enum Expected {
      Cst,
      Exact(Kind),
      CheckInput,
 +    TypedBody,
  }
-
+ 
  impl Expected {
-@@ -379,6 +392,7 @@ impl Expected {
+@@ -379,6 +394,7 @@ impl Expected {
              Self::Cst => matches!(actual, Kind::Syntax | Kind::Token),
              Self::Exact(kind) => kind == actual,
              Self::CheckInput => matches!(actual, Kind::SemanticCheckQuery | Kind::SemanticCheckQueryWithFact | Kind::SemanticCheckScalarFact),
@@ -23634,7 +23814,7 @@ index 3398902..351eef4 100644
          };
          if good { Ok(()) } else { Err("incompatible source graph edge".into()) }
      }
-@@ -404,6 +418,16 @@ fn validate_shape(node: &Node) -> Result<()> {
+@@ -404,6 +420,18 @@ fn validate_shape(node: &Node) -> Result<()> {
          SemanticComptime | SemanticBuild | SemanticCheck => count == 1,
          SemanticCheckPartial => count == 3,
          SemanticCheckModulePartial => count == 2,
@@ -23646,12 +23826,14 @@ index 3398902..351eef4 100644
 +        RetainedExecutableLlvmBody | RetainedTypedTerminalBody => count == 0 && !node.data.is_empty(),
 +        RetainedTypedCasBody => count == 0 && base_declarations::cas_digest(&node.data)?.is_some(),
 +        RetainedTypedTerminals => count >= 2 && !node.data.is_empty(),
-+        PackageSourceRoot | PackageOverlayRoot => count > 0 && !node.data.is_empty(),
++        RetainedCompilerEvaluator => count == 2 && node.data.len() == 72,
++        PackageSourceRoot => !node.data.is_empty(),
++        PackageOverlayRoot => count > 0 && !node.data.is_empty(),
 +        PackageSourceMember => count == 3 && !node.data.is_empty(),
          SemanticCheckQuery => node.data.len() >= 65,
          SemanticCheckQueryWithFact => node.data.len() >= 65 && count != 0,
          SemanticCheckScalarFact => wosy_protocol::canonical_check_value::ScalarFact::decode(node).is_some(),
-@@ -442,6 +466,12 @@ enum Edge {
+@@ -442,6 +470,12 @@ enum Edge {
      SemanticSource,
      SemanticCheckDependency,
      SemanticCheckProducedValue,
@@ -23662,9 +23844,9 @@ index 3398902..351eef4 100644
 +    PackageMember,
 +    PackageBase,
  }
-
+ 
  fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
-@@ -454,6 +484,14 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -454,6 +488,14 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
              1 => (Edge::Executable, Exact(Syntax)),
              _ => (Edge::Annotation, Exact(Annotations)),
          },
@@ -23679,7 +23861,7 @@ index 3398902..351eef4 100644
          ExecutableFile => (Edge::Executable, Exact(Syntax)),
          AnnotationFile => (Edge::Annotation, Exact(Annotations)),
          Executables => (Edge::ProjectionEntry, Exact(ExecutableFile)),
-@@ -502,11 +540,20 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -502,11 +544,20 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
          },
          SemanticComptime | SemanticBuild | SemanticCheck =>
              (Edge::SemanticSource, Exact(SourcePreparation)),
@@ -23695,21 +23877,21 @@ index 3398902..351eef4 100644
          SemanticCheckQuery | SemanticCheckQueryWithFact =>
              (Edge::SemanticCheckDependency, Expected::CheckInput),
 -        Token | Annotations | Config | SemanticCheckScalarFact => unreachable!("validated leaf"),
-+        RetainedTypedTerminals if i == 0 => (Edge::SemanticSource, Exact(SourcePreparation)),
-+        RetainedTypedTerminals => (Edge::RetainedTypedTerminalBody, Expected::TypedBody),
++        RetainedTypedTerminals | RetainedCompilerEvaluator if i == 0 => (Edge::SemanticSource, Exact(SourcePreparation)),
++        RetainedTypedTerminals | RetainedCompilerEvaluator => (Edge::RetainedTypedTerminalBody, Expected::TypedBody),
 +        Token | Annotations | Config | SemanticCheckScalarFact | RetainedExecutableLlvmBody | RetainedTypedTerminalBody | RetainedTypedCasBody => unreachable!("validated leaf"),
      }
  }
-
-@@ -939,6 +986,7 @@ struct ConfiguredSourceView {
+ 
+@@ -939,6 +990,7 @@ struct ConfiguredSourceView {
  }
-
+ 
  pub struct AuthoredFile {
 +    pub file: NodeId,
      pub cst: CanonicalCstRoot,
      pub comments: Vec<TypedComment>,
  }
-@@ -1070,6 +1118,7 @@ impl SourceView {
+@@ -1070,6 +1122,7 @@ impl SourceView {
      pub fn authored(&self, key: &FileKey) -> Result<AuthoredFile> {
          let file = self.files.get(key).ok_or("file outside selected source root")?;
          Ok(AuthoredFile {
@@ -23717,15 +23899,15 @@ index 3398902..351eef4 100644
              cst: CanonicalCstRoot::new(file_source(file)?, read_cst(&self.tx, file.authored)?),
              comments: read_comments(&self.tx, file.annotation)?,
          })
-@@ -1080,5 +1129,7 @@ mod main_flow_check_wire;
+@@ -1080,5 +1133,7 @@ mod main_flow_check_wire;
  pub use main_flow_check_wire::ActivatedMainFlow;
-
-
+ 
+ 
 +mod canonical_check_selection;
 +pub use canonical_check_selection::SelectionBasis as CanonicalCheckSelection;
  mod canonical_check_queries;
  pub use canonical_check_queries::{CanonicalCheckQuery, CanonicalCheckQueryResult};
-diff --git a/crates/wosy-daemon/src/persisted_executable_llvm.rs b/crates/wosy-daemon/src/persisted_executable_llvm.rs
+diff --git b/crates/wosy-daemon/src/persisted_executable_llvm.rs b/crates/wosy-daemon/src/persisted_executable_llvm.rs
 new file mode 100644
 index 0000000..6ad44f5
 --- /dev/null
@@ -24012,7 +24194,7 @@ index df78df5..a89f7ac 100644
 --- a/crates/wosy-daemon/src/project_declarations.rs
 +++ b/crates/wosy-daemon/src/project_declarations.rs
 @@ -99,7 +99,7 @@ impl ProjectDeclarationsView<'_> {
-
+ 
  pub(super) struct ModuleInput {
      id: NodeId,
 -    key: FileKey,
@@ -24022,7 +24204,7 @@ index df78df5..a89f7ac 100644
  }
 @@ -112,12 +112,38 @@ pub(super) struct RootedOrder {
  }
-
+ 
  impl RootedOrder {
 +    /// Same first-discovery order as the ordinary compiler's SourceGraph.
 +    /// Dependency-first postorder is only for computing projections, not
@@ -24036,7 +24218,7 @@ index df78df5..a89f7ac 100644
          drop(tx);
          (Self::from_parts(entry, modules, files, module_edges), read)
      }
-
+ 
 +    /// Re-root an already admitted source graph without resolving a
 +    /// namespace again. An artifact may choose an entry in this closure,
 +    /// never an unrelated file present only in an authored index.
@@ -24060,13 +24242,13 @@ index df78df5..a89f7ac 100644
          entry: &FileKey, modules: BTreeMap<FileKey, NodeId>, mut files: BTreeMap<FileKey, FileEntry>,
          mut module_edges: BTreeMap<FileKey, Vec<NodeId>>,
 diff --git a/crates/wosy-daemon/src/retention_plan.rs b/crates/wosy-daemon/src/retention_plan.rs
-index 5c3b482..079e2bf 100644
+index 5c3b482..e40a534 100644
 --- a/crates/wosy-daemon/src/retention_plan.rs
 +++ b/crates/wosy-daemon/src/retention_plan.rs
 @@ -73,7 +73,7 @@ impl Drop for PreparedAllocation {
      }
  }
-
+ 
 -#[derive(Clone, Copy)]
 +#[derive(Clone, Copy, Eq, PartialEq)]
  pub(super) struct LeaseGrant {
@@ -24095,7 +24277,7 @@ index 5c3b482..079e2bf 100644
 @@ -1030,6 +1034,17 @@ impl SourceStore {
              Ok(())
          })?;
-
+ 
 +        rows(&tx, super::artifact_catalogue::ACCEPTED_ARTIFACT_ROOTS, |slot, value| {
 +            if pin_count >= limit { return Err("source retention plan exceeded pin budget".into()); }
 +            pin_count += 1;
@@ -24110,10 +24292,10 @@ index 5c3b482..079e2bf 100644
          let mut candidates = BTreeSet::new();
          for &root in &nominated {
              let candidate_owner = reader.root_owner(root)?;
-@@ -1041,11 +1056,90 @@ impl SourceStore {
+@@ -1041,11 +1056,100 @@ impl SourceStore {
              }
          }
-
+ 
 +        #[cfg(target_os = "linux")]
 +        rows(&tx, super::installed_git_scope::INSTALLED_GIT_PACKAGE_ROOTS, |catalog, value| {
 +            if catalog.len() != 33 { return Err("invalid verified Git package index".into()); }
@@ -24177,6 +24359,16 @@ index 5c3b482..079e2bf 100644
          walk(&mut reader, candidates.iter().map(|&root| (root, WalkOrigin::Published)),
              image, CANDIDATE, limit, &mut marks)?;
          if let Some(image) = image { mark_receipts(&mut reader, image, limit, &mut marks)?; }
++        #[cfg(target_os = "linux")]
++        rows(&tx, super::typed_fragment_receipts::TYPED_COMPILER_FRAGMENT_BY_SOURCE, |catalog, value| {
++            let (source, node, _) = super::typed_fragment_receipts::verify_index(&tx, catalog, value)?;
++            if !published.contains(&source) { return Err("compiler fragment outlived its source".into()); }
++            let class = if candidates.contains(&source) { CANDIDATE } else { PROTECTED };
++            walk(&mut reader, [(node, WalkOrigin::Graph(CstKindEncoding::Current))], image, class, limit, &mut marks)?;
++            framed_hash(&mut epoch, catalog);
++            framed_hash(&mut epoch, value);
++            Ok(())
++        })?;
 +        // Typed terminal projections retain their actual payloads with
 +        // the owning authored source, including independently held modules.
 +        rows(&tx, super::semantic_snapshot::TYPED_TERMINALS_BY_RESULT, |catalog, value| {
@@ -24202,13 +24394,13 @@ index 5c3b482..079e2bf 100644
          // retention class, unless also referenced by a full historical root.
          rows(&tx, super::semantic_snapshot::INDEPENDENT_CHECKS, |catalog, value| {
 diff --git a/crates/wosy-daemon/src/rooted_comptime.rs b/crates/wosy-daemon/src/rooted_comptime.rs
-index 0193c85..e544078 100644
+index 0193c85..4d90568 100644
 --- a/crates/wosy-daemon/src/rooted_comptime.rs
 +++ b/crates/wosy-daemon/src/rooted_comptime.rs
-@@ -18,6 +18,162 @@ use wosy_compiler::{
+@@ -18,6 +18,188 @@ use wosy_compiler::{
  use wosy_protocol::{source_preparation_parts, CstKindEncoding, FileKey, NodeId};
  use wosy_syntax::{FreshParseResult, SourceSpan};
-
+ 
 +/// Typed continuation owned by one verified compiler thread. Keep this
 +/// internal: the installed client will only see typed evaluator requests,
 +/// never the authority to select another source or emit arbitrary LLVM.
@@ -24228,6 +24420,8 @@ index 0193c85..e544078 100644
 +    pub exports: Option<std::collections::BTreeMap<String, String>>,
 +    pub sites: Vec<(String, wosy_compiler::PreparedWasip1ComptimeContinuation)>,
 +    pub grammar_reparsed_files: usize,
++    pub fresh_evaluators: Vec<super::typed_fragment_receipts::FreshEvaluatorReceipt>,
++    pub rederived_evaluators: usize,
 +}
 +
 +#[cfg(target_os = "linux")]
@@ -24313,7 +24507,7 @@ index 0193c85..e544078 100644
 +        // Stable whole-roster order from authored file identity and canonical
 +        // occurrence order, not from module graph traversal or tool completion.
 +        sites.sort_by(|(left, _, _, _), (right, _, _, _)| (left != &config.entry, left).cmp(&(right != &config.entry, right)));
-+        let Some(((first_key, first_source, first, qualified), rest)) = sites.split_first() else { return Ok(None); };
++        if sites.is_empty() { return Ok(None); }
 +        // Evaluator delivery is explicitly WASI Preview 1 today, but
 +        // its typed data result is independent of the final artifact ABI.
 +        // Only an actual final profile may select the ordinary layout.
@@ -24349,18 +24543,42 @@ index 0193c85..e544078 100644
 +                Decl::Other => ComptimeParameter::UnsupportedValue,
 +            })
 +        }).collect();
-+        let first_plan = wosy_compiler::prepare_admitted_wasip1_comptime_continuation(
-+            source_inputs, init, first_source, first, parameters, limits.authored_bytes, max_stdout,
-+        ).map_err(|error| format!("rooted typed comptime site {}:{first}: {error:?}", first_key.path.as_path().display()))?;
++        let program = wosy_compiler::AdmittedComptimeProgram::new(source_inputs, init, parameters);
++        let image = self.derivation_image().zip(super::current_compiler_runtime_fingerprint());
 +        let mut plans = Vec::with_capacity(sites.len());
-+        for (key, source, site, qualified) in rest {
-+            let plan = first_plan.prepare_peer_at(source, site, limits.authored_bytes, max_stdout)
-+                .map_err(|error| format!("rooted typed comptime site {}:{site}: {error:?}", key.path.as_path().display()))?;
-+            plans.push((qualified.clone(), plan));
++        let mut fresh_evaluators = Vec::new();
++        let mut rederived_evaluators = 0;
++        let mut room = limits.expanded_record_bytes;
++        for (key, source, site, qualified) in sites {
++            let query = image.map(|image| {
++                let mut identity = blake3::Hasher::new_derive_key("WOSY immutable compiler evaluator query v1");
++                serde_json::to_writer(&mut identity, &(image, grant.root, profile, overrides,
++                    &source, &site, limits.authored_bytes, max_stdout))?;
++                Ok::<_, super::Error>(NodeId(*identity.finalize().as_bytes()))
++            }).transpose()?;
++            let retained = query.map(|query| self.read_compiler_evaluator(&tx, grant.root, query, room))
++                .transpose()?.flatten();
++            let rejected = |error| format!("rooted typed comptime site {}:{site}: {error:?}", key.path.as_path().display());
++            let plan = if let Some(retained) = retained {
++                room -= retained.len();
++                program.restore_verified_evaluator(&source, &site, &retained).map_err(rejected)?
++            } else {
++                let plan = program.prepare(&source, &site, limits.authored_bytes, max_stdout).map_err(rejected)?;
++                rederived_evaluators += 1;
++                if let Some(query) = query {
++                    if let Some(bytes) = plan.retained_evaluator_bytes(room).map_err(rejected)? {
++                        room -= bytes.len();
++                        fresh_evaluators.push(super::typed_fragment_receipts::FreshEvaluatorReceipt { query, bytes });
++                    }
++                }
++                plan
++            };
++            plans.push((qualified, plan));
 +        }
-+        plans.insert(0, (qualified.clone(), first_plan));
 +        Ok(lease.finish_current(|| RootedTypedComptimePlan {
-+            source_root: grant.root, configuration: config.inputs, authored_cst, target: config.target, ordinary_layout, artifacts, artifact_projections, exports: selected.exports.clone(), sites: plans, grammar_reparsed_files,
++            source_root: grant.root, configuration: config.inputs, authored_cst, target: config.target,
++            ordinary_layout, artifacts, artifact_projections, exports: selected.exports.clone(),
++            sites: plans, grammar_reparsed_files, fresh_evaluators, rederived_evaluators,
 +        }))
 +    }
 +}
@@ -24383,11 +24601,11 @@ index 2f4e297..bdfd621 100644
  use wosy_compiler::{
 @@ -29,7 +29,7 @@ pub enum RootedLlvmIdentity {
  }
-
+ 
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -pub enum RootedLlvmOrigin { Derived, LiveExecutableReceipt, LiveNamedAuthoredReceipt }
 +pub enum RootedLlvmOrigin { Derived, LiveExecutableReceipt, LiveNamedExecutableReceipt, PersistentExecutableReceipt }
-
+ 
  impl RootedLlvmIdentity {
      fn tree(self) -> FileTree {
 @@ -71,6 +71,7 @@ pub enum RootedLlvmUnsupported {
@@ -24396,12 +24614,12 @@ index 2f4e297..bdfd621 100644
      AuthoredGrammarNotVerified,
 +    RequiresSelectedComptime,
  }
-
+ 
  #[derive(Debug)]
 @@ -80,6 +81,18 @@ pub enum RootedNamedArtifactProjection {
      Emitted(RootedNamedArtifact),
  }
-
+ 
 +#[derive(Debug)]
 +pub enum RootedDeclaredArtifacts {
 +    ProfileNotSelected,
@@ -24452,7 +24670,7 @@ index 2f4e297..bdfd621 100644
 +    /// restored. The installed owner derives just these partitions.
 +    pub missing: Vec<String>,
  }
-
+ 
  /// Authority observed inside the same source lease and compiler plan as
 @@ -100,6 +143,7 @@ pub struct NamedArtifactSourceInput {
      pub dependency_routes: NodeId,
@@ -24460,7 +24678,7 @@ index 2f4e297..bdfd621 100644
      pub selected_codegen: NodeId,
 +    pub(super) selected_llvm: NodeId,
  }
-
+ 
  impl RootedNamedArtifact {
 @@ -130,6 +174,9 @@ pub struct RootedLlvmPartition {
      pub grammar_verified_files: usize,
@@ -24470,12 +24688,12 @@ index 2f4e297..bdfd621 100644
 +    /// authenticated grammar evidence proving absence of comptime blocks.
 +    pub comptime_absent: bool,
  }
-
+ 
  #[derive(Clone, Copy, PartialEq, Eq)]
 @@ -145,19 +192,49 @@ struct ProjectionEvidence {
  }
-
-
+ 
+ 
 +fn reachable_artifact_pins<'a>(
 +    namespaces: &BTreeMap<String, wosy_protocol::Namespace>,
 +    packages: impl Iterator<Item = &'a str>,
@@ -24552,9 +24770,9 @@ index 2f4e297..bdfd621 100644
 +        locked_inputs_and_patches: pins, selected_codegen: codegen, selected_llvm: node(llvm),
      })
  }
-
+ 
 @@ -192,6 +270,7 @@ pub(super) enum ScalarPlanning {
-
+ 
  pub(super) struct ScalarPlan {
      named_artifact: Option<(String, String, NamedArtifactSourceInput)>,
 +    dependency_owner: Option<wosy_protocol::LockedArtifactOwner>,
@@ -24569,7 +24787,7 @@ index 2f4e297..bdfd621 100644
 +    no_comptime: bool,
 +    structured: bool,
  }
-
+ 
  pub(super) struct ScalarObservation<T> {
 @@ -216,6 +298,7 @@ pub(super) struct ScalarObservation<T> {
      module_count: usize,
@@ -24577,12 +24795,12 @@ index 2f4e297..bdfd621 100644
      grammar_verification: Duration,
 +    comptime_absent: bool,
  }
-
+ 
  pub(super) enum ScalarOutcome<T> {
 @@ -360,6 +443,64 @@ impl SourceStore {
          Ok((answer, builder))
      }
-
+ 
 +    /// Same rooted build derivation as executable V3. Effects (including a
 +    /// comptime invocation or final builder) may never flow through this
 +    /// no-comptime cache. Return only a pure cut to the worker for admission.
@@ -24647,7 +24865,7 @@ index 2f4e297..bdfd621 100644
 @@ -395,6 +536,190 @@ impl SourceStore {
          Ok(admitted.and_then(|(receipt, retired)| { drop(retired); receipt }))
      }
-
+ 
 +    /// The daemon, rather than the request or an uploaded manifest, owns
 +    /// the exact declared roster. A caller cannot manufacture a new
 +    /// variant or silently select only the one for which it has a blob.
@@ -24943,7 +25161,7 @@ index 2f4e297..bdfd621 100644
 +            parser: config.parser, identity, image, workspace, order, receipt_key, stable_symbols: false, locked_symbol_scope, no_comptime: false, structured: false,
          }))
      }
-
+ 
 @@ -519,7 +878,9 @@ impl SourceStore {
          use RootedLlvmProjection as Projection;
          let exports = plan.exports.take();
@@ -24976,7 +25194,7 @@ index 2f4e297..bdfd621 100644
 @@ -566,13 +931,15 @@ impl SourceStore {
          use RootedLlvmRejection as Rejection;
          use RootedLlvmUnsupported as Unsupported;
-
+ 
 -        let ScalarPlan { root, profile, layout, parser, identity, image, workspace, order, stable_symbols, .. } = plan;
 +        let ScalarPlan { root, profile, layout, parser, identity, image, workspace, order, stable_symbols, locked_symbol_scope, no_comptime, .. } = plan;
          let policy = parser.id();
@@ -25057,7 +25275,7 @@ index 2f4e297..bdfd621 100644
 @@ -722,6 +1109,26 @@ mod tests {
      use std::task::Poll;
      use wosy_protocol::BuildSourceSelection;
-
+ 
 +    #[test]
 +    fn named_artifact_pin_identity_only_follows_reachable_namespaces() {
 +        use wosy_protocol::Namespace;
@@ -25088,7 +25306,7 @@ index 0da7fd3..01df5c1 100644
 @@ -34,19 +34,32 @@ impl ExecutableLlvmKey {
          Self(NodeId(*hash.finalize().as_bytes()))
      }
-
+ 
 -    pub fn named_authored(
 +    pub(super) fn identity(self) -> NodeId { self.0 }
 +
@@ -25126,13 +25344,13 @@ index 0da7fd3..01df5c1 100644
      }
  }
 diff --git a/crates/wosy-daemon/src/semantic_snapshot.rs b/crates/wosy-daemon/src/semantic_snapshot.rs
-index 58a6831..13ca536 100644
+index 58a6831..52cdab2 100644
 --- a/crates/wosy-daemon/src/semantic_snapshot.rs
 +++ b/crates/wosy-daemon/src/semantic_snapshot.rs
-@@ -214,26 +214,106 @@ pub(super) fn intern(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()
+@@ -214,26 +214,119 @@ pub(super) fn intern(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()
  // or permission to skip the external tools.
  const TYPED_COMPTIME_BY_SOURCE: u8 = 24;
-
+ 
 -pub(super) fn retire_typed_comptime(tx: &mut Transaction, source: NodeId) -> Result<()> {
 -    let prefix = key(TYPED_COMPTIME_BY_SOURCE, source);
 -    let mut stale = Vec::new();
@@ -25209,7 +25427,10 @@ index 58a6831..13ca536 100644
 +}
 +
 +pub(super) fn retire_typed_comptime(tx: &mut Transaction, source: NodeId) -> Result<()> {
-+    for namespace in [TYPED_TERMINALS_BY_RESULT, TYPED_COMPTIME_BY_SOURCE] {
++    let namespaces = [TYPED_TERMINALS_BY_RESULT, TYPED_COMPTIME_BY_SOURCE,
++        #[cfg(target_os = "linux")]
++        super::typed_fragment_receipts::TYPED_COMPILER_FRAGMENT_BY_SOURCE];
++    for namespace in namespaces {
 +        let prefix = key(namespace, source);
 +        let mut stale = Vec::new();
 +        {
@@ -25224,9 +25445,17 @@ index 58a6831..13ca536 100644
 +        }
 +        for (index, id) in stale {
 +            let stored = read_verified_node_with(tx, id, |_| Ok(()))?;
-+            let terminal_record = namespace == TYPED_TERMINALS_BY_RESULT;
-+            if terminal_record && (stored.kind != Kind::RetainedTypedTerminals || stored.children.first() != Some(&source))
-+                || !terminal_record && (stored.kind != Kind::SemanticComptime || stored.children != [source])
++            let kind = match namespace {
++                TYPED_TERMINALS_BY_RESULT => Kind::RetainedTypedTerminals,
++                TYPED_COMPTIME_BY_SOURCE => Kind::SemanticComptime,
++                #[cfg(target_os = "linux")]
++                super::typed_fragment_receipts::TYPED_COMPILER_FRAGMENT_BY_SOURCE => Kind::RetainedCompilerEvaluator,
++                _ => unreachable!("typed retention namespace not selected"),
++            };
++            let terminal_record = kind == Kind::RetainedTypedTerminals;
++            if stored.kind != kind || stored.children.first() != Some(&source)
++                || (kind == Kind::SemanticComptime && stored.children.len() != 1)
++                || (kind == Kind::RetainedCompilerEvaluator && stored.children.len() != 2)
 +            {
 +                return Err("typed comptime index differs from its authored root".into());
 +            }
@@ -25236,6 +25465,8 @@ index 58a6831..13ca536 100644
 +                for reverse in physical_typed_evaluator_rows(id, &serde_json::from_slice(&stored.data)?)? {
 +                    tx.delete(&reverse)?;
 +                }
++            }
++            if terminal_record || kind == Kind::RetainedCompilerEvaluator {
 +                for &body_id in &stored.children[1..] {
 +                    if other_semantic_parent(tx, body_id, None)? { continue; }
 +                    let retired = read_verified_node_with(tx, body_id, |_| Ok(()))?;
@@ -25253,8 +25484,8 @@ index 58a6831..13ca536 100644
      }
      Ok(())
  }
-@@ -264,12 +344,22 @@ impl SourceStore {
-
+@@ -264,12 +357,22 @@ impl SourceStore {
+ 
      pub(super) async fn retain_exact_typed_comptime(&self, lease: &SourceLease, data: Vec<u8>)
          -> Result<Option<bool>> {
 -        use std::{future::{poll_fn, Future}, task::Poll};
@@ -25277,7 +25508,7 @@ index 58a6831..13ca536 100644
          loop {
              let Some((mut tx, _owner)) = self.begin_leased_source(grant, surrealkv::Mode::ReadWrite)?
                  else { return Ok(None); };
-@@ -281,8 +371,10 @@ impl SourceStore {
+@@ -281,8 +384,10 @@ impl SourceStore {
                  return Ok(lease.finish_current(|| true));
              }
              tx.set_durability(Durability::Immediate);
@@ -25288,7 +25519,7 @@ index 58a6831..13ca536 100644
              let mut commit = std::pin::pin!(tx.commit());
              let mut started = false;
              let committed = poll_fn(|context| {
-@@ -299,6 +391,255 @@ impl SourceStore {
+@@ -299,6 +404,255 @@ impl SourceStore {
              }
          }
      }
@@ -25300,7 +25531,7 @@ index 58a6831..13ca536 100644
 +
 +    /// Small payloads are inline; big modules use the same owned,
 +    /// content-addressed files as the other canonical compiler projections.
-+    fn pack_typed_body(&self, bytes: Vec<u8>) -> Result<Node> {
++    pub(super) fn pack_typed_body(&self, bytes: Vec<u8>) -> Result<Node> {
 +        use super::base_declarations::{INLINE_BYTES, blob_reference, write_blob};
 +        if bytes.len() <= INLINE_BYTES {
 +            return Ok(Node { kind: Kind::RetainedTypedTerminalBody, data: bytes, children: Vec::new() });
@@ -25327,7 +25558,7 @@ index 58a6831..13ca536 100644
 +        Ok(Node { kind: Kind::RetainedTypedCasBody, data: payload, children: Vec::new() })
 +    }
 +
-+    fn open_typed_body(
++    pub(super) fn open_typed_body(
 +        &self, tx: &Transaction, id: NodeId, len: usize, digest: [u8; 32],
 +        account: &mut impl FnMut(usize) -> Result<()>,
 +    ) -> Result<Vec<u8>> {
@@ -25542,9 +25773,9 @@ index 58a6831..13ca536 100644
 +
 +
  }
-
+ 
  fn child(tx: &mut Transaction, source: NodeId, kind: Kind, data: Vec<u8>) -> Result<NodeId> {
-@@ -958,4 +1299,5 @@ mod partial_owner_tests {
+@@ -958,4 +1312,5 @@ mod partial_owner_tests {
          assert!(owner.verify(id(80), Kind::SemanticCheckModulePartial, &[id(90), id(2)], &mut read).is_err());
          assert_eq!(reads, BTreeMap::from([(id(70), 1), (id(71), 1), (id(80), 1), (id(81), 1)]));
      }
@@ -25571,7 +25802,7 @@ index 56bd171..ffec67a 100644
 +        typed_result_shape: None, typed_scalar,
      }))
  }
-
+ 
 @@ -411,7 +411,7 @@ fn evaluator_observation(
          fragment_ir: *receipt.ir().as_bytes(),
          module: *receipt.module().as_bytes(),
@@ -25598,7 +25829,7 @@ index 56bd171..ffec67a 100644
          configuration_inputs, generation, seal, max_stdout: wosy_compiler::OrderedClosedWasip1::MAX_STDOUT,
      }, plan.evaluators(), &expected, executed)
 @@ -490,7 +492,7 @@ fn export_shapes(plan: &super::RootedExportedComptime) -> Vec<PreparedPairEvalua
-
+ 
  #[cfg(target_os = "linux")]
  pub(super) fn concrete_comptime_input_roster(
 -    authored_cst: NodeId, id: &str, compiler_image: NodeId, target: &str, profile: &str,
@@ -25635,7 +25866,7 @@ index 56bd171..ffec67a 100644
      let executions = executed.pairs();
      let attempt = executed.attempt();
 @@ -563,36 +568,61 @@ fn decode_owned_concrete_results(
-
+ 
      let (_, builder) = tools.builder();
      let (_, runner) = tools.runner();
 -    let inputs = concrete_comptime_input_roster(selected.authored_cst, selected.id, selected.compiler_image,
@@ -25713,7 +25944,7 @@ index 56bd171..ffec67a 100644
 +    })?;
      Ok(PairDecodedResults { root, members, values, modules, observed_evaluators, evidence })
  }
-
+ 
 @@ -922,6 +952,7 @@ impl SourceStorageWorker {
                      let mut report = PublishReport::default();
                      let validated = validate(&mut tx, &binding, &proposal, limits, Some(&mut report),
@@ -25742,7 +25973,7 @@ index 56bd171..ffec67a 100644
 +    grammar.stage(tx)?;
      Ok((validated_files, grammar))
  }
-
+ 
 diff --git a/crates/wosy-daemon/src/source_reconciliation.rs b/crates/wosy-daemon/src/source_reconciliation.rs
 index ee6b19f..7b71d9f 100644
 --- a/crates/wosy-daemon/src/source_reconciliation.rs
@@ -25750,7 +25981,7 @@ index ee6b19f..7b71d9f 100644
 @@ -39,6 +39,31 @@ impl SourceStorageWorker {
      }
  }
-
+ 
 +impl SourceStore {
 +    /// The authenticated installed replay owner supplies only the complete
 +    /// already-captured closure. Public cache markers do not confer grammar
@@ -25785,7 +26016,7 @@ index ca07e31..f0073db 100644
 +++ b/crates/wosy-daemon/src/storage_worker.rs
 @@ -55,6 +55,15 @@ pub struct SourceStorageWorker {
  }
-
+ 
  impl SourceStorageWorker {
 +    #[cfg(target_os = "linux")]
 +    pub(super) fn read_inflight_typed_evaluator(
@@ -25798,7 +26029,98 @@ index ca07e31..f0073db 100644
 +
      #[cfg(target_os = "linux")]
      pub(super) fn owned_source_store(&self) -> &SourceStore { self.store.as_ref() }
-
+ 
+diff --git b/crates/wosy-daemon/src/typed_fragment_receipts.rs b/crates/wosy-daemon/src/typed_fragment_receipts.rs
+new file mode 100644
+index 0000000..6f84ce2
+--- /dev/null
++++ b/crates/wosy-daemon/src/typed_fragment_receipts.rs
+@@ -0,0 +1,85 @@
++//! Exact immutable compiler product; no writable terminal or user input.
++use super::{key, read_verified_node_with, Kind, Node, NodeId, Result, SourceStore};
++use super::retention_plan::SourceLease;
++use surrealkv::{Durability, Mode, Transaction};
++pub(super) const TYPED_COMPILER_FRAGMENT_BY_SOURCE: u8 = 41;
++
++fn index(source: NodeId, query: NodeId) -> Vec<u8> {
++    let mut index = key(TYPED_COMPILER_FRAGMENT_BY_SOURCE, source).to_vec();
++    index.extend_from_slice(&query.0);
++    index
++}
++
++pub(super) struct FreshEvaluatorReceipt { pub query: NodeId, pub bytes: Vec<u8> }
++
++pub(super) fn verify_index(tx: &Transaction, selected: &[u8], value: &[u8])
++    -> Result<(NodeId, NodeId, Node)>
++{
++    if selected.len() != 65 { return Err("invalid retained compiler fragment index".into()); }
++    let source = NodeId(selected[1..33].try_into()?);
++    let id = NodeId(value.try_into()?);
++    let node = read_verified_node_with(tx, id, |_| Ok(()))?;
++    if node.kind != Kind::RetainedCompilerEvaluator || node.children.len() != 2
++        || node.children[0] != source || node.data.len() != 72 || node.data[..32] != selected[33..]
++    { return Err("retained compiler fragment differs from its source or query".into()); }
++    Ok((source, id, node))
++}
++
++impl SourceStore {
++    pub(super) fn read_compiler_evaluator(&self, tx: &Transaction, source: NodeId, query: NodeId, limit: usize)
++        -> Result<Option<Vec<u8>>>
++    {
++        let bound = index(source, query);
++        let Some(stored) = tx.get(&bound)? else { return Ok(None); };
++        let (_, _, node) = verify_index(tx, &bound, &stored)?;
++        let len = usize::try_from(u64::from_be_bytes(node.data[64..72].try_into()?))?;
++        if len > limit { return Ok(None); }
++        let mut room = limit.saturating_add(128);
++        self.open_typed_body(tx, node.children[1], len, node.data[32..64].try_into()?, &mut |size|
++            room.checked_sub(size).map(|remaining| room = remaining)
++                .ok_or_else(|| "retained compiler fragment exceeds its budget".into())
++        ).map(Some)
++    }
++
++    pub(super) async fn retain_compiler_evaluators(&self, lease: &SourceLease, incoming: Vec<FreshEvaluatorReceipt>)
++        -> Result<Option<()>>
++    {
++        if incoming.is_empty() { return Ok(lease.finish_current(|| ())); }
++        let grant = lease.grant();
++        let mut batch = Vec::with_capacity(incoming.len());
++        for fresh in incoming {
++            let mut data = Vec::with_capacity(72);
++            data.extend_from_slice(&fresh.query.0);
++            data.extend_from_slice(blake3::hash(&fresh.bytes).as_bytes());
++            data.extend_from_slice(&u64::try_from(fresh.bytes.len())?.to_be_bytes());
++            let body = self.pack_typed_body(fresh.bytes)?;
++            let body_id = Node::id(&body.encode());
++            let node = Node { kind: Kind::RetainedCompilerEvaluator, data, children: vec![grant.root, body_id] };
++            batch.push((index(grant.root, fresh.query), body, body_id, node));
++        }
++        loop {
++            let Some((mut tx, _read)) = self.begin_leased_source(grant, Mode::ReadWrite)? else { return Ok(None); };
++            tx.set_durability(Durability::Eventual);
++            let mut wrote = false;
++            for (bound, body, body_id, value) in &batch {
++                let id = Node::id(&value.encode());
++                if let Some(known) = tx.get_for_update(bound)? {
++                    let (_, selected, _) = verify_index(&tx, bound, &known)?;
++                    if selected != id { return Err("different evaluator capsules for an identical compiler query".into()); }
++                    continue;
++                }
++                super::semantic_snapshot::intern(&mut tx, *body_id, body)?;
++                super::semantic_snapshot::intern(&mut tx, id, value)?;
++                tx.set(bound, &id.0)?;
++                wrote = true;
++            }
++            if !wrote { return Ok(lease.finish_current(|| ())); }
++            if lease.finish_current(|| ()).is_none() { return Ok(None); }
++            match tx.commit().await {
++                Ok(()) => return Ok(lease.finish_current(|| ())),
++                Err(surrealkv::Error::TransactionWriteConflict) => continue,
++                Err(error) => return Err(error.into()),
++            }
++        }
++    }
++}
 diff --git a/crates/wosy-project/src/comptime_tools.rs b/crates/wosy-project/src/comptime_tools.rs
 index 665acd7..ca07652 100644
 --- a/crates/wosy-project/src/comptime_tools.rs
@@ -25806,7 +26128,7 @@ index 665acd7..ca07652 100644
 @@ -2,37 +2,239 @@ use super::{string_array, BuilderConfig, ProjectConfiguration, RunnerConfig};
  use std::{collections::BTreeMap, path::Path};
  use toml_edit::{ImDocument, Item, TableLike};
-
+ 
 -#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 +#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
  pub enum DeclaredComptimeParameter {
@@ -25818,7 +26140,7 @@ index 665acd7..ca07652 100644
      /// the first closed scalar evaluator. Unused values stay irrelevant.
      Other,
  }
-
+ 
 +/// Explicit command-scoped values. Does not mutate a manifest or change
 +/// authored source identity. The compiler records only values a site reads.
 +#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -25944,7 +26266,7 @@ index 665acd7..ca07652 100644
 -    parameters_in(authored_profile(document, target, profile)?)
 +    Ok(scalar_parameters(&effective_parameter_items(document, target, profile)?))
  }
-
+ 
 -fn parameters_in(authored: &toml_edit::Table) -> Result<BTreeMap<String, DeclaredComptimeParameter>, String> {
 -    let Some(parameters) = authored.get("params") else {
 -        return Ok(BTreeMap::new());
@@ -26051,7 +26373,7 @@ index 665acd7..ca07652 100644
 +    pub fn parameter_values(&self) -> &BTreeMap<String, serde_json::Value> { &self.parameter_values }
 +    pub fn tools(&self) -> &SelectedComptimeTools { &self.tools }
  }
-
+ 
  /// A real profile/pair observed in a single loaded project configuration
 @@ -40,6 +242,7 @@ fn parameters_in(authored: &toml_edit::Table) -> Result<BTreeMap<String, Declare
  pub struct ObservedClosedComptimeProfile {
@@ -26059,7 +26381,7 @@ index 665acd7..ca07652 100644
      parameters: BTreeMap<String, DeclaredComptimeParameter>,
 +    parameter_values: BTreeMap<String, serde_json::Value>,
  }
-
+ 
  impl ObservedClosedComptimeProfile {
 @@ -74,12 +277,16 @@ impl ObservedClosedComptimeProfile {
              return Err("closed comptime staging does not resolve build permissions or mounts".into());
@@ -26072,17 +26394,17 @@ index 665acd7..ca07652 100644
 +        let parameters = scalar_parameters(&parameter_items);
 +        Ok(Self { tools, parameters, parameter_values })
      }
-
+ 
      pub fn parameters(&self) -> &BTreeMap<String, DeclaredComptimeParameter> { &self.parameters }
-
+ 
 +    pub fn parameter_values(&self) -> &BTreeMap<String, serde_json::Value> { &self.parameter_values }
 +
      pub fn tools(&self) -> &SelectedComptimeTools { &self.tools }
-
+ 
      pub fn into_tools(self) -> SelectedComptimeTools { self.tools }
 @@ -129,14 +336,16 @@ pub struct SelectedComptimeTools {
  }
-
+ 
  /// An authored mount declaration, not a resolved or authorized host path.
 -#[derive(Debug, Eq, PartialEq)]
 +#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -26092,7 +26414,7 @@ index 665acd7..ca07652 100644
      guest_path: String,
      access: ComptimeMountAccess,
  }
-
+ 
 -#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 +#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 +#[serde(rename_all = "snake_case")]
@@ -26102,7 +26424,7 @@ index 665acd7..ca07652 100644
 @@ -211,28 +420,28 @@ impl SelectedComptimeTools {
      pub fn build_mounts(&self) -> Option<&[ComptimeBuildMountDeclaration]> { self.build_mounts.as_deref() }
  }
-
+ 
 -fn build_mount_declarations(item: &Item) -> Result<Vec<ComptimeBuildMountDeclaration>, String> {
 +pub(crate) fn build_mount_declarations(item: &Item) -> Result<Vec<ComptimeBuildMountDeclaration>, String> {
      if let Some(array) = item.as_array() {
@@ -26118,7 +26440,7 @@ index 665acd7..ca07652 100644
 -    Err("build_mounts must be an array".into())
 +    Err("mounts must be an array".into())
  }
-
+ 
  fn build_mount(row: &dyn TableLike) -> Result<ComptimeBuildMountDeclaration, String> {
      let field = |key: &str| row.get(key).and_then(Item::as_str)
 -        .ok_or_else(|| format!("build_mounts.{key} must be a string"));
@@ -26147,7 +26469,7 @@ index 1a88b66..b68ae12 100644
  use toml_edit::Item;
  #[cfg(test)]
  use toml_edit::DocumentMut;
-
+ 
 +mod comptime_tools;
  pub mod packages;
 +#[cfg(target_os = "linux")]
@@ -26158,13 +26480,13 @@ index 1a88b66..b68ae12 100644
 +    declared_comptime_parameters, ComptimeBuildMountDeclaration, ComptimeMountAccess,
 +    DeclaredComptimeParameter, ObservedClosedComptimeProfile, ObservedConfiguredComptimeProfile, SelectedComptimeTools,
 +};
-
+ 
  #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
  pub struct SourceIdentity {
 @@ -30,6 +39,23 @@ impl SourceIdentity {
  #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
  pub struct ContentRevision(pub String);
-
+ 
 +/// Open a local source for the bounded live comparison. Do not wait for
 +/// stream endpoints at open or acquire a terminal; the caller must verify
 +/// metadata on this same handle before reading. The ordinary resolver's
@@ -26200,7 +26522,7 @@ index 1a88b66..b68ae12 100644
 @@ -286,6 +309,16 @@ impl<'a> NamespacePackages<'a> {
      }
  }
-
+ 
 +pub fn namespace_module_path<'a>(
 +    root: Option<&PackageRelativePath>,
 +    path: &'a PackageRelativePath,
@@ -26217,7 +26539,7 @@ index 1a88b66..b68ae12 100644
 @@ -464,12 +497,23 @@ pub struct RunnerConfig {
      pub args: Vec<String>,
  }
-
+ 
 +/// Run policy never authorizes compilation and is not an LLVM or builder input.
 +#[derive(Clone, Debug, Eq, PartialEq, Default, Serialize, Deserialize)]
 +pub struct ArtifactExecutionPlan {
@@ -26241,7 +26563,7 @@ index 1a88b66..b68ae12 100644
 @@ -535,9 +579,16 @@ pub struct ProjectConfiguration {
      pub resolved_packages: BTreeMap<String, ResolvedPackage>,
  }
-
+ 
 +/// The existing immutable manifest parse paired with project configuration.
 +pub type ParsedProjectManifest = toml_edit::ImDocument<String>;
 +
@@ -26258,13 +26580,13 @@ index 1a88b66..b68ae12 100644
 @@ -552,17 +603,31 @@ impl ProjectConfiguration {
          Self::load_with_manifest(root).map(|(configuration, _)| configuration)
      }
-
+ 
 -    pub fn load_with_manifest(root: &Path) -> Result<(Self, toml_edit::ImDocument<String>), String> {
 +    pub fn load_with_manifest(root: &Path) -> Result<(Self, ParsedProjectManifest), String> {
          let (configuration, document, _) = Self::load_snapshot(root, None, false)?;
          Ok((configuration, document))
      }
-
+ 
      fn load_snapshot(
          root: &Path, selected: Option<&str>, capture_all: bool,
 -    ) -> Result<(Self, toml_edit::ImDocument<String>, BTreeMap<String, packages::SelectedDependencyManifest>), String> {
@@ -26308,12 +26630,12 @@ index 1a88b66..b68ae12 100644
 +            source_directory, git_checkout, project, configuration: child_configuration, layout, opaque_artifact, exports,
 +        })
      }
-
+ 
      pub fn git_package(&self, name: &str) -> Result<Option<(&ResolvedPackage, &packages::GitDirectory)>, String> {
 @@ -730,6 +798,13 @@ impl ProjectConfiguration {
              .ok_or_else(|| format!("target {target} is missing from wosy.toml"))
      }
-
+ 
 +    fn target_profile(&self, target: &str, profile: &str) -> Result<(&TargetConfig, &TargetProfile), String> {
 +        let target_config = self.target_config(target)?;
 +        let target_profile = target_config.profiles.get(profile)
@@ -26351,7 +26673,7 @@ index 1a88b66..b68ae12 100644
 @@ -1218,11 +1293,153 @@ pub struct ArtifactIdentity {
      pub builder_toolchain_identity: String,
  }
-
+ 
 +#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 +pub struct ArtifactComptimeSiteObservation {
 +    pub site: String,
@@ -26500,7 +26822,7 @@ index 1a88b66..b68ae12 100644
 +    #[serde(default, skip_serializing_if = "Option::is_none")]
 +    pub direct_builder_entry: Option<[u8; 32]>,
  }
-
+ 
  pub fn load_artifact_manifest(path: &Path) -> Result<ArtifactManifest, String> {
 @@ -1245,6 +1462,13 @@ pub fn publish_artifact(
      executable: PathBuf,
@@ -26528,7 +26850,7 @@ index 1a88b66..b68ae12 100644
      let manifest_path = output_dir.join("artifact-manifest.json");
      let bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?;
 @@ -1282,6 +1510,10 @@ impl ProjectContext {
-
+ 
      /// Root-only parsing does not load package bindings or build profiles.
      pub fn load_parse_target(root: &Path, target: Option<&str>) -> Result<Self, String> {
 +        Self::load_named_parse_target(root, target).map(|(_, project)| project)
@@ -26546,10 +26868,10 @@ index 1a88b66..b68ae12 100644
 +        let project = Self::from_manifest(root, &selected, document.as_table())?;
 +        Ok((selected, project))
      }
-
+ 
      pub fn from_manifest(
 @@ -1395,6 +1628,48 @@ pub fn discover_root(start: &Path) -> Result<PathBuf, String> {
-
+ 
  #[cfg(test)]
  mod tests {
 +    #[test]
@@ -26596,7 +26918,7 @@ index 1a88b66..b68ae12 100644
 +
      use super::*;
      use std::path::PathBuf;
-
+ 
 @@ -1506,6 +1781,10 @@ mod tests {
              },
              executable: PathBuf::from("main"),
@@ -26611,7 +26933,7 @@ index 1a88b66..b68ae12 100644
 @@ -1611,6 +1890,27 @@ mod tests {
          assert!(parse(&document.replace("tick = \"step\"", "tick = 1")).is_err());
      }
-
+ 
 +    #[test]
 +    fn runtime_permissions_and_mounts_belong_to_the_artifact_profile() {
 +        let input = toml_edit::ImDocument::parse(r#"
@@ -26666,7 +26988,7 @@ index 1f77394..42b1a12 100644
 +++ b/crates/wosy-project/src/packages/anchored.rs
 @@ -20,6 +20,11 @@ impl PartialEq for GitDirectory {
  impl Eq for GitDirectory {}
-
+ 
  impl GitDirectory {
 +    #[cfg(target_os = "linux")]
 +    pub(super) fn open_absolute(path: &Path) -> io::Result<File> {
@@ -26679,7 +27001,7 @@ index 1f77394..42b1a12 100644
 @@ -49,6 +54,18 @@ impl GitDirectory {
          }
      }
-
+ 
 +    /// Read one regular object inside a held compiler directory. Neither
 +    /// an ancestor symlink nor a substituted payload may supply the handle.
 +    #[cfg(target_os = "linux")]
@@ -26698,7 +27020,7 @@ index 1f77394..42b1a12 100644
 @@ -140,6 +157,10 @@ impl GitDirectory {
          platform::mkdir(&self.file, name, 0o700)
      }
-
+ 
 +    pub(super) fn sync(&self) -> io::Result<()> {
 +        self.file.sync_all()
 +    }
@@ -26709,7 +27031,7 @@ index 1f77394..42b1a12 100644
 @@ -160,6 +181,12 @@ impl GitDirectory {
          platform::rename(&self.file, from, &into.file, name, false)
      }
-
+ 
 +    pub(super) fn replace(&self, from: &Path, into: &Self, name: &Path) -> io::Result<()> {
 +        one_component(from)?;
 +        one_component(name)?;
@@ -26722,7 +27044,7 @@ index 1f77394..42b1a12 100644
 @@ -227,7 +254,6 @@ mod platform {
          }
      }
-
+ 
 -    #[cfg(test)]
      pub(super) fn open_absolute_directory(path: &Path) -> io::Result<File> {
          openat2(libc::AT_FDCWD, path, FILE_FLAGS | libc::O_DIRECTORY, NO_LINKS)
@@ -26730,7 +27052,7 @@ index 1f77394..42b1a12 100644
 @@ -301,6 +327,14 @@ mod platform {
          if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
      }
-
+ 
 +    pub(super) fn replace(from: &File, path: &Path, into: &File, name: &Path) -> io::Result<()> {
 +        let path = c_path(path)?;
 +        let name = c_path(name)?;
@@ -26749,7 +27071,7 @@ index 1f77394..42b1a12 100644
 +    pub(super) fn replace(_: &File, _: &Path, _: &File, _: &Path) -> io::Result<()> { unsupported() }
      pub(super) fn rename(_: &File, _: &Path, _: &File, _: &Path, _: bool) -> io::Result<()> { unsupported() }
  }
-
+ 
 diff --git a/crates/wosy-project/src/packages/artifact_generation.rs b/crates/wosy-project/src/packages/artifact_generation.rs
 index 7f7dada..b9d9af4 100644
 --- a/crates/wosy-project/src/packages/artifact_generation.rs
@@ -26757,7 +27079,7 @@ index 7f7dada..b9d9af4 100644
 @@ -44,9 +44,511 @@ pub struct StagedArtifactGeneration {
      builder_inputs: Option<HeldBuilderInputs>,
  }
-
+ 
 +const ROSTER_POINTER: &str = "current-artifact-roster.json";
 +const MANAGED_ROSTER: &str = "managed-roster-v1";
 +const MANAGED_BYTES: &[u8] = b"WOSY named artifact roster v1\n";
@@ -27264,7 +27586,7 @@ index 7f7dada..b9d9af4 100644
 +        output.verify_at(&self.directory, Path::new(OUTPUT))
 +    }
 +}
-
+ 
  /// Holds the actual completed output inode, not an open-by-name promise.
  #[doc(hidden)]
 @@ -114,6 +616,9 @@ impl StagedOutput {
@@ -27284,7 +27606,7 @@ index 7f7dada..b9d9af4 100644
 +    _binary_reservation: Option<File>,
 +    output: Option<(GitDirectory, StagedOutput)>,
  }
-
+ 
  impl HeldSelectedArtifactRun<'_> {
 @@ -196,7 +703,7 @@ impl SelectedArtifactGeneration {
          }
@@ -27306,7 +27628,7 @@ index 7f7dada..b9d9af4 100644
 +            Err(error) => Err(error),
 +        }
      }
-
+ 
      /// A persisted receipt without owned output custody cannot authorize reuse.
 @@ -259,12 +770,26 @@ impl SelectedArtifactGeneration {
          let lock = GitDirectory::open_absolute(directory)?;
@@ -27339,7 +27661,7 @@ index 7f7dada..b9d9af4 100644
 +        Ok(HeldSelectedArtifactRun { selected: self, _reservation: lock,
 +            _binary_reservation: binary_reservation, output })
      }
-
+ 
      fn generation_directory_path(&self) -> io::Result<&Path> {
 @@ -283,9 +808,14 @@ impl SelectedArtifactGeneration {
      /// generation. Older generations have no assertion to verify. This
@@ -27375,7 +27697,7 @@ index 7f7dada..b9d9af4 100644
 @@ -453,6 +987,65 @@ impl StagedArtifactGeneration {
          Ok(())
      }
-
+ 
 +    /// Bind a freshly captured, already measured output without reading its
 +    /// complete contents again. The caller holds the generation writer;
 +    /// both this receipt and the subsequent manifest verify the same inode.
@@ -27440,7 +27762,7 @@ index 7f7dada..b9d9af4 100644
              .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "artifact generation has no executable"))?;
 @@ -469,15 +1062,62 @@ impl StagedArtifactGeneration {
      }
-
+ 
      /// Carry the completed output descriptor through pointer preparation.
 -    pub fn prepare_with_output(mut self, manifest: &ArtifactManifest, output: StagedOutput) -> io::Result<PreparedArtifactGeneration> {
 -        if manifest.executable != self.output_dir().join(OUTPUT) {
@@ -27512,7 +27834,7 @@ index 7f7dada..b9d9af4 100644
 +        Ok(PreparedArtifactGeneration(self, output, retained))
      }
  }
-
+ 
 @@ -552,6 +1192,17 @@ impl PreparedArtifactGeneration {
      /// around this short cut. Return the specific generation manifest, not
      /// the mutable current path. Atomic replacement, not crash durability.
@@ -27562,7 +27884,7 @@ index 7f7dada..b9d9af4 100644
 +        Ok((generation_path, self.2.map(|binary| (binary, self.1))))
      }
  }
-
+ 
 @@ -702,8 +1369,10 @@ mod tests {
              },
              executable: stage.output_dir().join(OUTPUT),
@@ -27573,8 +27895,8 @@ index 7f7dada..b9d9af4 100644
 +            direct_builder_entry: None,
          }
      }
-
-diff --git a/crates/wosy-project/src/packages/comptime_caps.rs b/crates/wosy-project/src/packages/comptime_caps.rs
+ 
+diff --git b/crates/wosy-project/src/packages/comptime_caps.rs b/crates/wosy-project/src/packages/comptime_caps.rs
 new file mode 100644
 index 0000000..27fdc2c
 --- /dev/null
@@ -27699,7 +28021,7 @@ index e552ed2..d7da100 100644
 +        executable: module, parameters, permissions, mounts,
      }).map_err(io::Error::other)
  }
-
+ 
 @@ -202,10 +215,18 @@ impl super::ComptimeScratch {
      pub fn execute_staged_comptime_pair(
          &self, input: StagedComptimePairInputs, builder: ComptimeToolInvocation<'_>,
@@ -27784,7 +28106,7 @@ index e552ed2..d7da100 100644
 @@ -346,22 +370,80 @@ pub fn execute_streamed_comptime_set<'ir>(
          })
  }
-
+ 
 +fn selected_tool_invocation<'a, const N: usize>(
 +    project: &'a Path, command: &'a [String], args: &'a [String], suffix: [&'a Path; N],
 +) -> ComptimeToolInvocation<'a> {
@@ -27871,7 +28193,7 @@ index e552ed2..d7da100 100644
 -        }
 -    }
 +
-
+ 
      check_tool_budget(deadline, cancelled)?;
      let observe = || super::observe_owned_local_comptime_inputs(project, super::LocalComptimeInputScope {
 @@ -371,7 +453,7 @@ fn execute_owned_comptime_sequence(
@@ -27915,7 +28237,7 @@ index ba3c3c6..eb28db6 100644
 --- a/crates/wosy-project/src/packages/comptime_watches.rs
 +++ b/crates/wosy-project/src/packages/comptime_watches.rs
 @@ -33,19 +33,19 @@ impl Default for ComptimeWatchLimits {
-
+ 
  /// Exact client-minted declared inputs for the consumer-owned local
  /// comptime corridor. Not a statement about undeclared tool inputs.
 -pub struct OwnedLocalComptimeInputs {
@@ -27927,7 +28249,7 @@ index ba3c3c6..eb28db6 100644
 +    declarations: std::sync::Arc<Profile>,
      watches: Vec<WatchedComptimeFile>,
  }
-
+ 
 -impl OwnedLocalComptimeInputs {
 +impl<Profile> OwnedLocalComptimeInputs<Profile> {
      pub fn project(&self) -> &Path { &self.project }
@@ -27937,11 +28259,11 @@ index ba3c3c6..eb28db6 100644
 +    pub fn declarations(&self) -> &Profile { &self.declarations }
      pub fn watches(&self) -> &[WatchedComptimeFile] { &self.watches }
  }
-
+ 
 @@ -71,6 +71,35 @@ pub fn observe_owned_local_comptime_inputs(
      })
  }
-
+ 
 +pub type OwnedConfiguredComptimeInputs = OwnedLocalComptimeInputs<crate::ObservedConfiguredComptimeProfile>;
 +
 +/// Exact typed evaluator input declarations and watched contents from the
@@ -28035,7 +28357,7 @@ index 7c4d56e..11e6c27 100644
      visited: BTreeMap<PackageRelativePath, [u8; 32]>,
 +    inventory: Option<BTreeMap<String, (blake3::Hash, bool)>>,
  }
-
+ 
  impl InstalledGitBase {
 @@ -921,9 +922,149 @@ impl InstalledGitBase {
      /// Only the caller-selected file revisions actually compared with the
@@ -28182,7 +28504,7 @@ index 7c4d56e..11e6c27 100644
 +    Ok(observe_installed_git_base_inner(root, name, expected, false, GitBaseCapture::Patched, &mut ignored)?
 +        .map(InstalledGitOverlay))
  }
-
+ 
 -/// Verify a direct installed package against its original Git source. No Git
 +/// Verify a reached installed package against its original Git source. No Git
  /// process, fetch, receipt migration, or new install occurs on this path.
@@ -28191,7 +28513,7 @@ index 7c4d56e..11e6c27 100644
 @@ -932,6 +1073,13 @@ pub fn observe_installed_git_base(root: &Path, name: &str) -> Result<Option<Inst
      match_installed_git_base_files(root, name, std::iter::empty())
  }
-
+ 
 +/// Hold one already verified file inventory for a scoped compiler walk.
 +/// This cannot itself publish a package root or grant arbitrary graph access.
 +pub fn capture_installed_git_inventory(root: &Path, name: &str) -> Result<Option<InstalledGitBase>, String> {
@@ -28209,7 +28531,7 @@ index 7c4d56e..11e6c27 100644
 -    observe_installed_git_base_inner(root, name, expected, false, &mut manifest_bytes)
 +    observe_installed_git_base_inner(root, name, expected, false, GitBaseCapture::Pristine, &mut manifest_bytes)
  }
-
+ 
  /// Return the configuration bytes included in the verified locked Git source
 @@ -948,34 +1096,99 @@ pub fn match_installed_git_base_files<'a>(
  /// manifest. Packages without this pristine locked observation stay source-first.
@@ -28219,7 +28541,7 @@ index 7c4d56e..11e6c27 100644
 +    let base = observe_installed_git_base_inner(root, name, std::iter::empty(), true, GitBaseCapture::Pristine, &mut manifest_bytes)?;
      Ok(base.zip(manifest_bytes))
  }
-
+ 
 +/// Read every requested public-signer manifest against a single captured
 +/// project lock and dependency map. No install, Git process, or fallback to
 +/// an edited manifest. Unknown or non-Git dependencies have no authority.
@@ -28361,7 +28683,7 @@ index 7c4d56e..11e6c27 100644
 -    Ok(identity_from_files(&digests))
 +    Ok((identity_from_files(&digests), digests))
  }
-
+ 
  fn copy_hashed(mut source: impl Read, mut output: impl Write) -> std::io::Result<blake3::Hash> {
 diff --git a/crates/wosy-project/src/packages/init.rs b/crates/wosy-project/src/packages/init.rs
 index 59cbd80..19f3da5 100644
@@ -28398,7 +28720,7 @@ index 59cbd80..19f3da5 100644
 +pub fn bundled_closed_wasi_comptime_tools() -> (&'static [u8], &'static [u8]) {
 +    (include_bytes!("init_templates/build-comptime-wasi"), include_bytes!("init_templates/run-comptime-wasi"))
 +}
-diff --git a/crates/wosy-project/src/packages/init_templates/build-comptime-wasi b/crates/wosy-project/src/packages/init_templates/build-comptime-wasi
+diff --git b/crates/wosy-project/src/packages/init_templates/build-comptime-wasi b/crates/wosy-project/src/packages/init_templates/build-comptime-wasi
 new file mode 100644
 index 0000000..3adc092
 --- /dev/null
@@ -28449,7 +28771,7 @@ index 160a017..fbb1a04 100644
 @@ -17,6 +17,13 @@ toolchain_identity = "llvm-18.1.x"
  command = ["python3", "scripts/build-wasm"]
  toolchain_identity = "llvm-18.1.x"
-
+ 
 +[builders.comptime_wasi]
 +command = ["./scripts/build-comptime-wasi"]
 +toolchain_identity = "llvm-18.1.x + wasmtime"
@@ -28459,8 +28781,8 @@ index 160a017..fbb1a04 100644
 +
  [runners.native]
  command = ["python3", "scripts/run-native"]
-
-diff --git a/crates/wosy-project/src/packages/init_templates/run-comptime-wasi b/crates/wosy-project/src/packages/init_templates/run-comptime-wasi
+ 
+diff --git b/crates/wosy-project/src/packages/init_templates/run-comptime-wasi b/crates/wosy-project/src/packages/init_templates/run-comptime-wasi
 new file mode 100644
 index 0000000..7cc6492
 --- /dev/null
@@ -28487,7 +28809,7 @@ index 0000000..7cc6492
 +else:
 +    invocation = ["wasmtime", "run", selected["executable"]]
 +sys.exit(subprocess.run(invocation, env=environment).returncode)
-diff --git a/crates/wosy-project/src/packages/init_templates/run-wasmtime b/crates/wosy-project/src/packages/init_templates/run-wasmtime
+diff --git b/crates/wosy-project/src/packages/init_templates/run-wasmtime b/crates/wosy-project/src/packages/init_templates/run-wasmtime
 new file mode 100644
 index 0000000..8acbbe0
 --- /dev/null
@@ -28520,12 +28842,12 @@ index c564c6a..ba80eb4 100644
 +
 +    pub fn is_pristine(self) -> bool { self == PatchStack::empty().identity() }
  }
-
+ 
  pub(super) struct PatchStack {
 @@ -136,6 +138,10 @@ impl GitOverlay {
          Self { project: project.directory.clone(), stage: stage.handle.clone(), repository: pristine.repository.clone() }
      }
-
+ 
 +    pub(super) fn for_restoration(project: &GitProject, stage: &Stage, repository: PathBuf) -> Self {
 +        Self { project: project.directory.clone(), stage: stage.handle.clone(), repository }
 +    }
@@ -28536,7 +28858,7 @@ index c564c6a..ba80eb4 100644
 @@ -205,6 +211,28 @@ impl GitOverlay {
          self.write_tree()
      }
-
+ 
 +    /// Reverse the exact installed patch stack in a private Git object
 +    /// store. The caller must compare the reconstructed tree and source
 +    /// digest with the verified original pin before trusting any bytes.
@@ -28565,7 +28887,7 @@ index c564c6a..ba80eb4 100644
 @@ -221,6 +249,12 @@ impl GitOverlay {
          materialize_tree(&self.project, &self.stage, &self.repository, into, tree)
      }
-
+ 
 +    pub(super) fn materialize_with_inventory(
 +        &self, tree: &GitTreeOid, into: &Path,
 +    ) -> Result<(TreeIdentity, std::collections::BTreeMap<String, (blake3::Hash, bool)>), String> {
@@ -28580,7 +28902,7 @@ index 4dddf29..ea5f347 100644
 --- a/crates/wosy-project/src/packages.rs
 +++ b/crates/wosy-project/src/packages.rs
 @@ -7,10 +7,22 @@ use toml_edit::{Item, Table};
-
+ 
  mod add;
  mod anchored;
 +#[cfg(target_os = "linux")]
@@ -28603,7 +28925,7 @@ index 4dddf29..ea5f347 100644
  mod patches;
  mod snapshot;
 @@ -19,10 +31,25 @@ pub(crate) use snapshot::ProjectSnapshot;
-
+ 
  pub use add::add_dependency;
  pub use anchored::GitDirectory;
 +#[cfg(target_os = "linux")]
@@ -28626,7 +28948,7 @@ index 4dddf29..ea5f347 100644
  pub use patches::PatchStackId;
 -pub use git_sync::sync_dependencies;
 +pub use git_sync::{capture_installed_git_inventory, match_installed_git_base_files, match_installed_git_overlay_files, observe_installed_git_base, observe_locked_git_manifest, observe_locked_git_roster, restore_git_overlay_base, sync_dependencies, InstalledGitBase, InstalledGitOverlay, RestoredGitPackageBase, PristineGitSourceInventory, VerifiedPristineGitSources};
-
+ 
  const LOCKFILE: &str = "wosy.lock";
  const DEPS: &str = "deps";
 diff --git a/crates/wosy-protocol/src/build_diagnostics.rs b/crates/wosy-protocol/src/build_diagnostics.rs
@@ -28639,7 +28961,7 @@ index ef7342c..08e028b 100644
  pub const ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION: u16 = 3;
 +/// Compiler-authored structured partition, rendered by the installed client.
 +pub const RETAINED_EXECUTABLE_BUILDER_IR_VERSION: u16 = 4;
-
+ 
  /// Local adapter's already acknowledged SQLite selection. This is not a
  /// wire authorization or a way for a request to switch roots.
 @@ -154,6 +156,9 @@ pub struct OrdinaryLlvmProjection {
@@ -28671,7 +28993,7 @@ index 942cdb6..e662584 100644
 -use wosy_project::{DfsState,SourceGraph};
 +use wosy_project::{DfsState,ReachableSourceNode,SourceGraph};
  use wosy_syntax::{ByteSpan,SourceIdentity};
-
+ 
  pub fn canonical_check_modules(
      graph: SourceGraph, texts: Vec<String>,
  ) -> Result<Vec<MainFlowProviderModule>, &'static str> {
@@ -28746,7 +29068,7 @@ index 942cdb6..e662584 100644
 +    }
 +    Ok(())
  }
-
+ 
  /// Modules were already byte-verified by `canonical_check_modules`. Retain the
 @@ -57,3 +92,40 @@ pub fn verified_module_identity(modules:&[MainFlowProviderModule])->Result<[u8;3
      }
@@ -28789,7 +29111,7 @@ index 942cdb6..e662584 100644
 +        assert_eq!(canonical_check_modules(incorrect, texts).unwrap_err(), "startup imports a dormant-only source");
 +    }
 +}
-diff --git a/crates/wosy-protocol/src/comptime_activation.rs b/crates/wosy-protocol/src/comptime_activation.rs
+diff --git b/crates/wosy-protocol/src/comptime_activation.rs b/crates/wosy-protocol/src/comptime_activation.rs
 new file mode 100644
 index 0000000..f455aa1
 --- /dev/null
@@ -28931,7 +29253,7 @@ index a7c2a89..ee68525 100644
 @@ -57,6 +57,16 @@ fn identify(domain: &str, value: &impl Serialize) -> Result<NodeId, serde_json::
      Ok(NodeId(*hash.finalize().as_bytes()))
  }
-
+ 
 +/// The compiler's named site is owned by this logical authored file, not
 +/// by the entire current CST revision or its byte offset. The fragment IR,
 +/// specialization, tool identities and watched content still distinguish
@@ -28946,12 +29268,12 @@ index a7c2a89..ee68525 100644
      pub fn key(mut self) -> Result<ComptimeKey, ComptimeIdentityError> {
          self.watches.sort_unstable_by_key(|watch| watch.input);
 @@ -112,6 +122,7 @@ impl ComptimeKey {
-
+ 
  impl ComptimeResult {
      pub fn identity(self) -> NodeId { self.identity }
 +    pub(crate) fn key_identity(self) -> NodeId { self.key.identity() }
  }
-
+ 
  impl ComptimeResultRoot {
 @@ -143,15 +154,45 @@ impl ComptimeResultRoot {
      pub fn matches_observed_artifact(
@@ -29000,12 +29322,12 @@ index a7c2a89..ee68525 100644
 +        }
 +        Ok(true)
      }
-
+ 
      pub fn identity(self) -> NodeId { self.0 }
 @@ -220,6 +261,74 @@ mod tests {
          }
      }
-
+ 
 +    #[test]
 +    fn typed_artifact_rejects_changed_decoded_shape_or_terminal_with_a_valid_roster() {
 +        let key = inputs().key().unwrap();
@@ -29111,7 +29433,7 @@ index a7c2a89..ee68525 100644
 +    }
 +}
 diff --git a/crates/wosy-protocol/src/lib.rs b/crates/wosy-protocol/src/lib.rs
-index acc34ef..2561c8b 100644
+index acc34ef..c77376c 100644
 --- a/crates/wosy-protocol/src/lib.rs
 +++ b/crates/wosy-protocol/src/lib.rs
 @@ -7,7 +7,8 @@ use wosy_project::{ArtifactProfile, ByteSpan, PackageRelativePath, SourceIdentit
@@ -29121,7 +29443,7 @@ index acc34ef..2561c8b 100644
 -pub use comptime_result::{verify_observed_artifact_scalar, ComptimeIdentityError, ComptimeInputs, ComptimeKey, ComptimeResult, ComptimeResultRoot, ComptimeScalarValue, ComptimeValue, ComptimeWatchIdentity};
 +pub mod comptime_activation;
 +pub use comptime_result::{authored_comptime_function, verify_observed_artifact_scalar, ComptimeIdentityError, ComptimeInputs, ComptimeKey, ComptimeResult, ComptimeResultRoot, ComptimeScalarValue, ComptimeValue, ComptimeWatchIdentity};
-
+ 
  mod source_delta;
  pub use source_delta::{
 @@ -23,7 +24,7 @@ pub use build_diagnostics::{
@@ -29136,7 +29458,7 @@ index acc34ef..2561c8b 100644
 @@ -79,6 +80,45 @@ impl NodeId {
      }
  }
-
+ 
 +/// Indexable candidate metadata from an artifact catalogue. This is not
 +/// signer authorization, proof that a blob exists, or a Run instruction.
 +/// The client independently observes its ArtifactKey and locked revision,
@@ -29179,7 +29501,7 @@ index acc34ef..2561c8b 100644
  #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
  #[repr(u8)]
  pub enum Kind {
-@@ -108,6 +148,17 @@ pub enum Kind {
+@@ -108,6 +148,18 @@ pub enum Kind {
      SemanticCheckQuery,
      SemanticCheckScalarFact,
      SemanticCheckQueryWithFact,
@@ -29194,20 +29516,21 @@ index acc34ef..2561c8b 100644
 +    PackageSourceRoot,
 +    PackageSourceMember,
 +    PackageOverlayRoot,
++    RetainedCompilerEvaluator,
  }
-
+ 
  impl Kind {
-@@ -119,6 +170,9 @@ impl Kind {
+@@ -119,6 +171,9 @@ impl Kind {
              BaseDeclarations, ModuleDeclarations, BuildDiagnosticReceipt, SavedBuildDiagnostic,
              SemanticSnapshot, SemanticComptime, SemanticBuild, SemanticCheck, SemanticCheckPartial, SemanticCheckModulePartial,
              SemanticCheckQuery, SemanticCheckScalarFact, SemanticCheckQueryWithFact,
 +            SemanticCheckSelection, CheckSelectionFiles, CheckSelectionQueries, RetainedExecutableLlvm, RetainedExecutableLlvmBody,
 +            RetainedTypedTerminals, RetainedTypedTerminalBody, RetainedTypedCasBody,
-+            PackageSourceRoot, PackageSourceMember, PackageOverlayRoot,
++            PackageSourceRoot, PackageSourceMember, PackageOverlayRoot, RetainedCompilerEvaluator,
          ];
          tags.get(tag.checked_sub(1)? as usize).copied()
      }
-@@ -463,6 +517,11 @@ pub struct InstalledGitSelection {
+@@ -463,6 +518,11 @@ pub struct InstalledGitSelection {
  pub struct NamedSourceArtifact {
      pub identity: String,
      pub profile: ArtifactProfile,
@@ -29217,28 +29540,28 @@ index acc34ef..2561c8b 100644
 +    #[serde(default, skip_serializing_if = "Option::is_none")]
 +    pub entry: Option<FileKey>,
  }
-
+ 
  #[derive(Deserialize, Serialize)]
-@@ -479,6 +538,8 @@ pub struct SourceConfig {
+@@ -479,6 +539,8 @@ pub struct SourceConfig {
      /// encodings and the incumbent profile routes byte-for-byte unchanged.
      #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
      pub artifact_variants: BTreeMap<String, BTreeMap<String, NamedSourceArtifact>>,
 +    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 +    pub comptime_parameters: BTreeMap<String, BTreeMap<String, wosy_project::DeclaredComptimeParameter>>,
  }
-
+ 
  impl SourceConfig {
-@@ -512,6 +573,7 @@ mod source_envelope_tests {
+@@ -512,6 +574,7 @@ mod source_envelope_tests {
              parser: ParserPolicy { schema: NodeId(*parser), categories: vec!["WHY".into()] },
              profiles: BTreeMap::new(),
              artifact_variants: BTreeMap::new(),
 +            comptime_parameters: BTreeMap::new(),
          }
      }
-
-@@ -629,3 +691,18 @@ pub mod main_flow_check;
+ 
+@@ -629,3 +692,18 @@ pub mod main_flow_check;
  pub mod canonical_check_snapshot;
-
+ 
  pub mod canonical_check_value;
 +
 +
@@ -29260,7 +29583,7 @@ index 18a7c04..4b58610 100644
 --- a/crates/wosy-syntax/Cargo.toml
 +++ b/crates/wosy-syntax/Cargo.toml
 @@ -17,3 +17,6 @@ text-size = "1"
-
+ 
  [dev-dependencies]
  serde_json.workspace = true
 +
@@ -29288,7 +29611,7 @@ index 2c68c0d..05c0c28 100644
 @@ -4,6 +4,9 @@ use rowan::{GreenNodeBuilder, Language, SyntaxNode, SyntaxToken};
  use serde::ser::{SerializeSeq, SerializeStruct};
  use serde::{Deserialize, Serialize, Serializer};
-
+ 
 +mod main_flow;
 +pub use main_flow::{local_main_flow_role_stamp, LOCAL_MAIN_FLOW_ROLES, main_flow_semantic_shape, verify_main_flow_source, MAIN_FLOW_SOURCE_CONTRACT, SelectedNativeGraphModule, VerifiedNativeGraphSources};
 +
@@ -29341,11 +29664,11 @@ index 2c68c0d..05c0c28 100644
 +    RuntimeMatchBody = 100,
 +    RuntimeMatchExpr = 101,
  }
-
+ 
  #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 @@ -120,7 +124,17 @@ impl Language for WosyLanguage {
      type Kind = SyntaxKind;
-
+ 
      fn kind_from_raw(raw: rowan::SyntaxKind) -> SyntaxKind {
 -        match raw.0 {
 +        SyntaxKind::try_from_raw(raw.0).unwrap_or_else(|| panic!("invalid syntax kind: {}", raw.0))
@@ -29417,10 +29740,10 @@ index 2c68c0d..05c0c28 100644
 +        })
      }
  }
-
+ 
  pub type CstNode = SyntaxNode<WosyLanguage>;
  pub type CstToken = SyntaxToken<WosyLanguage>;
-
+ 
 +/// Authored Base syntax, not specialization or execution authority.
 +pub struct ComptimeCst {
 +    pub id: CstToken,
@@ -29479,7 +29802,7 @@ index 2c68c0d..05c0c28 100644
 @@ -457,6 +520,34 @@ pub struct TypedComment {
      pub valid: bool,
  }
-
+ 
 +/// Project executable coordinates through the typed-comment tokens omitted by
 +/// that CST. The offsets include original UTF-8 byte widths, not characters.
 +pub struct AuthoredSpanMap(Vec<(u32, u32)>);
@@ -29551,7 +29874,7 @@ index 2c68c0d..05c0c28 100644
 @@ -969,6 +1042,46 @@ fn collect_comments(
      }
  }
-
+ 
 +fn comment_from_pair(pair: Pair<'_, Rule>, offset: u32, configured: &[String]) -> TypedComment {
 +    let span = pair.as_span();
 +    let mut children = pair.into_inner();
@@ -29668,7 +29991,7 @@ index 2c68c0d..05c0c28 100644
 @@ -3004,6 +3173,13 @@ mod tests {
      }
  }
-
+ 
 +/// Version of the Rowan base CST encoder/validator; bump on incompatible
 +/// scanner or tree-construction changes (grammar bytes are always included).
 +pub fn base_cst_schema() -> &'static [u8; 32] {
@@ -29679,7 +30002,7 @@ index 2c68c0d..05c0c28 100644
  #[cfg(test)]
  mod proof_fragment_tests {
      use super::*;
-diff --git a/crates/wosy-wasi-runner/Cargo.lock b/crates/wosy-wasi-runner/Cargo.lock
+diff --git b/crates/wosy-wasi-runner/Cargo.lock b/crates/wosy-wasi-runner/Cargo.lock
 new file mode 100644
 index 0000000..97c9022
 --- /dev/null
@@ -31626,7 +31949,7 @@ index 0000000..97c9022
 +version = "1.0.23"
 +source = "registry+https://github.com/rust-lang/crates.io-index"
 +checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-diff --git a/crates/wosy-wasi-runner/Cargo.toml b/crates/wosy-wasi-runner/Cargo.toml
+diff --git b/crates/wosy-wasi-runner/Cargo.toml b/crates/wosy-wasi-runner/Cargo.toml
 new file mode 100644
 index 0000000..1718f43
 --- /dev/null
@@ -31654,7 +31977,7 @@ index 0000000..1718f43
 +
 +[profile.dev]
 +debug = 0
-diff --git a/crates/wosy-wasi-runner/README.md b/crates/wosy-wasi-runner/README.md
+diff --git b/crates/wosy-wasi-runner/README.md b/crates/wosy-wasi-runner/README.md
 new file mode 100644
 index 0000000..9d66930
 --- /dev/null
@@ -31682,7 +32005,7 @@ index 0000000..9d66930
 +The invocation is `wosy-wasi-runner MANIFEST [-- ARGS...]`. It accepts WASI
 +Preview 1 modules and Preview 2 command components. Evaluation stdout and exit
 +status come directly from the guest; host diagnostics go to stderr.
-diff --git a/crates/wosy-wasi-runner/src/main.rs b/crates/wosy-wasi-runner/src/main.rs
+diff --git b/crates/wosy-wasi-runner/src/main.rs b/crates/wosy-wasi-runner/src/main.rs
 new file mode 100644
 index 0000000..e0890ef
 --- /dev/null
