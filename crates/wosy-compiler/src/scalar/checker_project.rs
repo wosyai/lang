@@ -8232,7 +8232,9 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             ExactCallEffect::Scalar { binding: Some(_), ty, .. }
                             | ExactCallEffect::TailInteger { ty, .. }
                             | ExactCallEffect::AssignmentScalar { ty, .. } if is_integer_type(ty) =>
-                                self.exact_integer_narrow_shape(completed.body, ty, collection.is_some()),
+                                self.exact_integer_narrow_shape(completed.body, ty, collection.is_some())
+                                    || (self.exact_integer_narrow_profile(collection.is_some())
+                                        && closed_startup_integer_chain_frame(completed.body, completed.source)),
                             _ => false,
                         };
                         if local_scalar && matches!(&result, ActualCallResult::EmptyScalar) && exact_scalar_pruned
@@ -18552,6 +18554,8 @@ fn closed_local_startup_scalar_edge(
         binding.is_some()
             && ((reached_unit && closed_startup_scalar_history(child))
                 || (pure_integer_parent() && pure_leaf())
+                || (closed_startup_integer_chain_frame(parent, source)
+                    && (closed_startup_scalar_history(child) || closed_startup_integer_chain_frame(child, source)))
                 || local_integer_continuation()
                 || ((reached_unit || pure_integer_parent()) && closed_pure_integer_chain_frame(child, source)))
     } else {
