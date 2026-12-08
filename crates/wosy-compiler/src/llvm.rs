@@ -86,7 +86,15 @@ enum EmitValue<'ctx> {
 }
 
 type GlobalStorage<'ctx> = (GlobalValue<'ctx>, ScalarType);
-struct GlobalNames<'ctx, 'module>(BTreeMap<&'module str, &'module GlobalStorage<'ctx>>);
+struct GlobalNames<'ctx, 'module>(
+    BTreeMap<&'module str, &'module GlobalStorage<'ctx>>,
+    Vec<PointerValue<'ctx>>,
+);
+
+fn is_fallible_global_runtime_array(binding: &crate::ScalarBinding) -> bool {
+    binding.fallible_allocation_span.is_some() &&
+        matches!(binding.declared_type, ScalarType::RuntimeArray { .. })
+}
 
 impl<'ctx, 'module> GlobalNames<'ctx, 'module> {
     fn get(&self, name: &str) -> Option<&'module GlobalStorage<'ctx>> {
@@ -952,6 +960,11 @@ fn emit_single_module_llvm<'a>(
                 .iter()
                 .map(|(name, global)| (name.as_str(), global))
                 .collect(),
+            items.iter().filter_map(|item| match item {
+                ScalarItem::Binding(binding) if is_fallible_global_runtime_array(binding) =>
+                    globals.get(&binding.name).map(|(global, _)| global.as_pointer_value()),
+                _ => None,
+            }).collect(),
         ),
         unit_values: unit_values(items).into_iter()
             .chain(inferred_storage.iter().filter_map(|(name, (_, ty))|
@@ -2262,8 +2275,8 @@ fn emit_binding_value<'ctx, 'module>(
     binding: &crate::ScalarBinding,
 ) -> Result<EmitValue<'ctx>, String> {
     if binding.fallible_allocation_span.is_some() {
-        if state.body_call_nodes.is_none() {
-            return Err("fallible startup destination has no bound ownership proof".into());
+        if state.body_call_nodes.is_none() && state.initializer_nodes.is_none() {
+            return Err("fallible destination has no bound ownership proof".into());
         }
         let [receiver] = binding.receivers.as_slice() else {
             return Err("fallible array materialization requires one destination".into());
@@ -3098,8 +3111,8 @@ fn emit_project_binding_value<'ctx, 'module>(
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
     if binding.fallible_allocation_span.is_some() {
-        if state.body_call_nodes.is_none() {
-            return Err("fallible startup destination has no bound ownership proof".into());
+        if state.body_call_nodes.is_none() && state.initializer_nodes.is_none() {
+            return Err("fallible destination has no bound ownership proof".into());
         }
         let [receiver] = binding.receivers.as_slice() else {
             return Err("fallible array materialization requires one destination".into());
@@ -3578,6 +3591,9 @@ fn emit_main<'ctx, 'module>(
                         context, &mut state, global.as_pointer_value(), ty, binding, position,
                     )?;
                     if matches!(ty, ScalarType::RuntimeArray { .. }) {
+                        if binding.fallible_allocation_span.is_some() {
+                            state.storage.fallible_slots.insert(global.as_pointer_value());
+                        }
                         let receiver = binding.receivers.get(position).ok_or("startup array lost its declared receiver")?;
                         ownership::associate_regional_storage(&mut state, global.as_pointer_value(), ty, receiver.allocator.as_ref())?;
                         state
@@ -3917,7 +3933,7 @@ fn emit_project_main<'ctx, 'module>(
         .ok_or_else(|| "missing main".to_owned())?;
     let entry = context.append_basic_block(main, "entry");
     builder.position_at_end(entry);
-    let empty_globals = GlobalNames(BTreeMap::new());
+    let empty_globals = GlobalNames(BTreeMap::new(), Vec::new());
     let empty_unit_values = BTreeSet::new();
     let mut capture_lifetimes = capture_plan.map(|(plan, source)| {
         closure_lifetimes::CaptureLifetimes::new(
@@ -4149,6 +4165,9 @@ fn initialize_project_module<'ctx, 'module>(
                         context, state, global.as_pointer_value(), ty, binding, position,
                     )?;
                     if matches!(ty, ScalarType::RuntimeArray { .. }) {
+                        if binding.fallible_allocation_span.is_some() {
+                            state.storage.fallible_slots.insert(global.as_pointer_value());
+                        }
                         let receiver = binding.receivers.get(position).ok_or("startup array lost its declared receiver")?;
                         ownership::associate_regional_storage(state, global.as_pointer_value(), ty, receiver.allocator.as_ref())?;
                         state
@@ -7452,7 +7471,7 @@ fn project_module_names<'ctx, 'module>(
     globals: &'module BTreeMap<String, GlobalStorage<'ctx>>,
 ) -> ModuleNames<'ctx, 'module> {
     let mut names = ModuleNames {
-        globals: GlobalNames(BTreeMap::new()),
+        globals: GlobalNames(BTreeMap::new(), Vec::new()),
         unit_values: BTreeSet::new(),
         members: BTreeMap::new(),
         namespaces: BTreeMap::new(),
@@ -7488,6 +7507,15 @@ fn project_module_names<'ctx, 'module>(
         {
             if let Some(global) = globals.get(&project_global_name(&module.source, name)) {
                 names.globals.0.insert(name, global);
+            }
+        }
+    }
+    for item in &module.items {
+        if let ScalarItem::Binding(binding) = item {
+            if is_fallible_global_runtime_array(binding) {
+                if let Some((global, _)) = names.globals.get(&binding.name) {
+                    names.globals.1.push(global.as_pointer_value());
+                }
             }
         }
     }

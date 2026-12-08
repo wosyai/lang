@@ -694,7 +694,8 @@ pub struct ScalarReferenceCfg {
     #[serde(default)]
     pub(crate) fallible_array_declarations: Vec<(ReferenceBindingId, ReferenceOriginId)>,
     #[serde(default)]
-    pub(crate) fallible_array_guards: Vec<(CfgPointId, ReferenceBindingId, bool)>,
+    // (branch, allocation, selected edge is true branch, materialized)
+    pub(crate) fallible_array_guards: Vec<(CfgPointId, ReferenceBindingId, bool, bool)>,
     #[serde(skip)]
     pub specialized_policies: Vec<SpecializedCopyPolicy>,
     #[serde(skip)]

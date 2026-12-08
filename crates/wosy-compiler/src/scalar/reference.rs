@@ -26,6 +26,7 @@ mod callable_provenance;
 mod closure_placement;
 pub(crate) mod region_obligations;
 mod startup_region_flow;
+mod startup_fallible;
 
 #[cfg(test)]
 pub(super) mod call_site_comparisons {
@@ -208,6 +209,7 @@ pub(super) fn analyze_program_references(
             source: &program.source, items: &program.items, results: &mut updates,
         }]);
         validate_initializer_region_returns(&call_sites.initialization, &program.items, &program.structs, &contracts, &mut errors);
+        validate_initializer_fallible_arrays(&call_sites.initialization, &program.items, &mut errors);
         let mut roots = derive_initializer_lexical_flows(&call_sites.initialization, &program.items, &program.structs, &program.enums, &mut errors);
         for root in &mut roots { finalize_lexical_regions(root, &contracts, &mut errors); }
         roots
@@ -461,7 +463,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         structs: &'a [ScalarStruct],
         enums: &'a [ScalarEnum],
     ) -> Self {
-        Self {
+        let mut builder = Self {
             capture_call_points: false,
             aggregate_facts: aggregate::AggregateFlowFacts::default(),
             aggregate_result: aggregate::AggregateFlowResult::default(),
@@ -512,7 +514,29 @@ impl<'a> ReferenceFlowBuilder<'a> {
             },
             next_scope: 0,
             cursor: None,
+        };
+        let declarations = call_sites.fallible_module_storage.iter()
+            .map(|(site, operator)| (module_binding(site), *operator)).collect::<BTreeMap<_, _>>();
+        for (binding, operator) in declarations {
+            let null = builder.intern(ReferenceOrigin::Null { span: operator });
+            builder.cfg.fallible_array_declarations.push((binding, null));
         }
+        builder
+    }
+
+    fn module_fallible_place(&self, ordinal: OccurrenceOrdinal) -> Option<ReferenceBindingId> {
+        let declaration = match &self.call_sites.named_place_roots {
+            NamedPlaceRootFacts::Prepared(roots) => match roots.get(&ordinal) {
+                Some(NamedPlaceRootIdentity::ModuleValue(declaration)) => Some(declaration),
+                _ => None,
+            },
+            NamedPlaceRootFacts::Raw => self.call_sites.structure.raw_module_places.get(&ordinal),
+        };
+        declaration.filter(|site| self.call_sites.fallible_module_storage.contains_key(*site))
+            .or_else(|| self.call_sites.fallible_module_storage.keys().find(|site|
+                self.call_sites.structure.fallible_module_uses.get(*site)
+                    .is_some_and(|uses| uses.contains(&ordinal))))
+            .map(module_binding)
     }
 
     fn region_allocator_type(&self, ty: &ScalarType) -> bool {
@@ -1027,7 +1051,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             (left, OccurrenceEdge::BinaryLeft, right, OccurrenceEdge::BinaryRight),
             (right, OccurrenceEdge::BinaryRight, left, OccurrenceEdge::BinaryLeft),
         ] {
-            let ScalarExpression::CheckedAddress { place: ScalarPlace::Name { name, span }, .. } = address.as_ref() else { continue };
+            let ScalarExpression::CheckedAddress { place: addressed, .. } = address.as_ref() else { continue };
             let ScalarExpression::Name { span: null_span, .. } = null.as_ref() else { continue };
             let null = self.expression_ordinal(parent, null_edge);
             if !matches!(self.prepared_name_identity(null, *null_span)?, Some(PlainNameIdentity::Null)) {
@@ -1035,12 +1059,67 @@ impl<'a> ReferenceFlowBuilder<'a> {
             }
             let address = self.expression_ordinal(parent, address_edge);
             let place = self.place_ordinal(OccurrenceParent::Expression(address), OccurrenceEdge::ExpressionPlace);
-            let binding = self.named_place_binding(name, *span, place)?;
+            let binding = if let Some(binding) = self.module_fallible_place(place) {
+                binding
+            } else if let ScalarPlace::Name { name, span } = addressed {
+                match self.prepared_place_root(place, *span)? {
+                    Some(PreparedPlaceRoot::NonLexical) => continue,
+                    _ => {
+                        if self.call_sites.structure.raw_module_places.contains_key(&place) {
+                            continue;
+                        }
+                        self.named_place_binding(name, *span, place)?
+                    }
+                }
+            } else {
+                continue;
+            };
             if self.cfg.fallible_array_declarations.iter().any(|(declared, _)| declared == &binding) {
                 return Ok(Some((binding, materialized)));
             }
         }
         Ok(None)
+    }
+
+    fn fallible_condition_guard_facts(
+        &self, condition: &ScalarExpression, ordinal: OccurrenceOrdinal, selected: bool,
+        result: &mut BTreeSet<(ReferenceBindingId, bool)>,
+    ) -> Result<(), ReferenceAnalysisError> {
+        let parent = OccurrenceParent::Expression(ordinal);
+        match condition {
+            ScalarExpression::Unary { operator: UnaryOperator::LogicalNot, operand, .. } => {
+                let child = self.expression_ordinal(parent, OccurrenceEdge::UnaryOperand);
+                self.fallible_condition_guard_facts(operand, child, !selected, result)?;
+            }
+            ScalarExpression::Binary { operator: operator @ (BinaryOperator::And | BinaryOperator::Or),
+                left, right, .. } if (*operator == BinaryOperator::And) == selected =>
+            {
+                // True AND and false OR require both of their actual
+                // operands. The other edge does not imply either one.
+                let region = &self.call_sites.short_circuits[&ordinal];
+                self.fallible_condition_guard_facts(left, region.left, selected, result)?;
+                self.fallible_condition_guard_facts(right, region.right, selected, result)?;
+            }
+            _ => {
+                if let Some((binding, present_if_true)) = self.fallible_array_guard(condition, ordinal)? {
+                    result.insert((binding, selected == present_if_true));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn attach_fallible_condition_facts(
+        &mut self, branch: CfgPointId, condition: &ScalarExpression, ordinal: OccurrenceOrdinal,
+    ) -> Result<bool, ReferenceAnalysisError> {
+        let mut any = false;
+        for selected in [true, false] {
+            let mut facts = BTreeSet::new();
+            self.fallible_condition_guard_facts(condition, ordinal, selected, &mut facts)?;
+            any |= !facts.is_empty();
+            self.cfg.fallible_array_guards.extend(facts.into_iter().map(|(binding, present)| (branch, binding, selected, present)));
+        }
+        Ok(any)
     }
 
     fn conditional_branches(
@@ -1074,9 +1153,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             scope,
             BTreeSet::new(),
         );
-        if let Some((binding, true_is_materialized)) = self.fallible_array_guard(condition, condition_ordinal)? {
-            self.cfg.fallible_array_guards.push((branch, binding, true_is_materialized));
-        }
+        self.attach_fallible_condition_facts(branch, condition, condition_ordinal)?;
         let incoming_names = self.names.clone();
         let incoming_origins = self.origins.clone();
         let incoming_checked = self.checked.clone();
@@ -2134,7 +2211,26 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 if matches!(operator, BinaryOperator::And | BinaryOperator::Or) {
                     let region = &calls.short_circuits[&ordinal];
                     self.expression(left, scope, region.left)?;
-                    self.expression(right, scope, region.right)?;
+                    let mut facts = BTreeSet::new();
+                    for selected in [true, false] {
+                        self.fallible_condition_guard_facts(left, region.left, selected, &mut facts)?;
+                    }
+                    if facts.is_empty() {
+                        self.expression(right, scope, region.right)?;
+                    } else {
+                        let branch = self.point(CfgPointKind::Branch { condition: left.as_ref().clone() },
+                            expression_span(left), scope, BTreeSet::new());
+                        self.attach_fallible_condition_facts(branch, left, region.left)?;
+                        self.expression(right, scope, region.right)?;
+                        let right_entry = self.cfg.points[branch.0].successors[0];
+                        let joined = self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
+                        // Preserve the canonical true, false edge order regardless
+                        // of whether the right operand belongs to AND or OR.
+                        self.cfg.points[branch.0].successors = if *operator == BinaryOperator::And {
+                            vec![right_entry, joined]
+                        } else { vec![joined, right_entry] };
+                        return Ok(ReferenceValue::Other);
+                    }
                 } else {
                     let left_ordinal = self.expression_ordinal(parent, OccurrenceEdge::BinaryLeft);
                     let right_ordinal = self.expression_ordinal(parent, OccurrenceEdge::BinaryRight);
@@ -2504,6 +2600,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         _ => None,
                     },
                 };
+                if let Some(binding) = self.module_fallible_place(ordinal) {
+                    self.point(CfgPointKind::Read { binding }, span, scope, BTreeSet::new());
+                    return Ok(ReferenceValue::Other);
+                }
                 if let Some((field, source)) = member {
                     let place = synthetic_member_place(receiver, *receiver_span, field, span);
                     return self.checked_place_read(&place, expression, span, scope, source);
@@ -2518,6 +2618,13 @@ impl<'a> ReferenceFlowBuilder<'a> {
             }
             ScalarExpression::Name { name, .. } => {
                 let identity = self.prepared_name_identity(ordinal, span)?;
+                if let Some(PlainNameIdentity::ModuleValue(site)) = identity {
+                    if self.call_sites.fallible_module_storage.contains_key(site) {
+                        self.point(CfgPointKind::Read { binding: module_binding(site) },
+                            span, scope, BTreeSet::new());
+                        return Ok(ReferenceValue::Other);
+                    }
+                }
                 let canonical_null = matches!(identity, Some(PlainNameIdentity::Null));
                 if canonical_null || (identity.is_none() && name == "null")
                 {
@@ -3005,6 +3112,19 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     if self.module_names.contains(name) && !self.names.contains_key(name))
         };
         if module_root {
+            if let CheckedReadSource::Place(mut ordinal) = source {
+                let mut part = place;
+                loop {
+                    if let Some(binding) = self.module_fallible_place(ordinal) {
+                        self.point(CfgPointKind::Read { binding }, span, scope, BTreeSet::new());
+                        return Ok(ReferenceValue::Other);
+                    }
+                    let (ScalarPlace::Field { base, .. } | ScalarPlace::Index { base, .. }) = part
+                        else { break };
+                    part = base;
+                    ordinal = self.place_ordinal(OccurrenceParent::Place(ordinal), OccurrenceEdge::PlaceBase);
+                }
+            }
             self.point(
                 CfgPointKind::Evaluate(expression.clone()),
                 span,
@@ -4026,7 +4146,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         .map(|operator| {
                             let branch = self.point(CfgPointKind::FallibleMaterialization { binding: id.clone() },
                                 operator, scope, BTreeSet::new());
-                            self.cfg.fallible_array_guards.push((branch, id.clone(), true));
+                            self.cfg.fallible_array_guards.push((branch, id.clone(), true, true));
+                            self.cfg.fallible_array_guards.push((branch, id.clone(), false, false));
                             branch
                         });
                     let (raw_null, prepared_raw_null) = match primary {
@@ -5473,7 +5594,7 @@ struct ReferenceTransferCfg<'a> {
     array_receiver_release_candidates: &'a BTreeSet<ReferenceBindingId>,
     unwritten_raw_bindings: &'a BTreeSet<ReferenceBindingId>,
     fallible_array_declarations: &'a [(ReferenceBindingId, ReferenceOriginId)],
-    fallible_array_guards: &'a [(CfgPointId, ReferenceBindingId, bool)],
+    fallible_array_guards: &'a [(CfgPointId, ReferenceBindingId, bool, bool)],
 }
 
 impl<'a> From<&'a mut ScalarReferenceCfg> for ReferenceTransferCfg<'a> {
@@ -5573,6 +5694,9 @@ fn transfer_reference_facts(
     let mut incoming = vec![Vec::<ReferenceEdgeState>::new(); cfg.points.len()];
     incoming[0].push(ReferenceEdgeState {
         aggregate: aggregate.as_ref().map(|(facts, _, _)| facts.entry_state()),
+        fallible_status: cfg.fallible_array_declarations.iter()
+            .filter(|(id, _)| id.kind == ReferenceBindingKind::ModuleStorage)
+            .map(|(id, _)| (id.clone(), None)).collect(),
         ..ReferenceEdgeState::default()
     });
     let mut fallback = (!strictly_forward).then(|| {
@@ -6712,7 +6836,9 @@ fn transfer_reference_facts(
                     state
                         .uninitialized
                         .retain(|binding| binding.block_span != point.source_span.range);
-                    state.fallible_status.retain(|binding, _| binding.block_span != point.source_span.range);
+                    state.fallible_status.retain(|binding, _|
+                        binding.kind == ReferenceBindingKind::ModuleStorage ||
+                        binding.block_span != point.source_span.range);
                     state
                         .moved
                         .retain(|(place, _)| place.binding.block_span != point.source_span.range);
@@ -6862,23 +6988,18 @@ fn transfer_reference_facts(
             {
                 flow.expire_before(cutoff, last_use);
             }
-            let guard = cfg.fallible_array_guards.iter().find(|(point, _, _)| point == &id);
             let apply_guard = |next: &mut ReferenceEdgeState, successor| {
-                if let Some((_, binding, materialized_in_first)) = guard {
-                    let materialized = if point.successors.first() == Some(&successor) {
-                        *materialized_in_first
-                    } else {
-                        !*materialized_in_first
-                    };
+                let selected = point.successors.first() == Some(&successor);
+                for (_, binding, _, materialized) in cfg.fallible_array_guards.iter()
+                    .filter(|(guard, _, edge, _)| *guard == id && *edge == selected)
+                {
                     if matches!(point.kind, CfgPointKind::FallibleMaterialization { .. }) {
                         // A loop can reach this authored site again. This is a
                         // new physical attempt, never the preceding result.
-                        next.fallible_status.insert(binding.clone(), Some(materialized));
+                        next.fallible_status.insert(binding.clone(), Some(*materialized));
                     } else if let Some(status) = next.fallible_status.get_mut(binding) {
-                        if status.is_some_and(|known| known != materialized) {
-                            return false;
-                        }
-                        *status = Some(materialized);
+                        if status.is_some_and(|known| known != *materialized) { return false; }
+                        *status = Some(*materialized);
                     }
                 }
                 true
@@ -7085,6 +7206,7 @@ struct CallDeclarationHeaders<'a> {
     externs: HashMap<&'a str, HashMap<&'a str, &'a ScalarExternFunction>>,
     value_tokens: HashMap<&'a str, ByteSpan>,
     inferred_tokens: HashSet<&'a str>,
+    fallible_arrays: HashMap<ByteSpan, ByteSpan>,
 }
 
 struct CallBindingHeader<'a> {
@@ -7141,6 +7263,11 @@ impl<'a> CallDeclarationIndex<'a> {
                         );
                     }
                     ScalarItem::Binding(binding) => {
+                        if matches!(binding.declared_type, ScalarType::RuntimeArray { .. }) {
+                            if let Some(operator) = binding.fallible_allocation_span {
+                                headers.fallible_arrays.insert(binding.name_span, operator);
+                            }
+                        }
                         headers
                             .value_tokens
                             .insert(&binding.name, binding.name_span);
@@ -7434,6 +7561,7 @@ pub(super) struct OccurrenceStructure {
     // struct-only module transfer-use table.
     namespace_assignment_places: HashMap<OccurrenceOrdinal, SourceSpan>,
     pub(super) module_storage_uses: HashMap<SourceSpan, Vec<(OccurrenceOrdinal, ModuleStorageRole)>>,
+    pub(super) fallible_module_uses: HashMap<SourceSpan, Vec<OccurrenceOrdinal>>,
     pub(super) module_storage_installs: BTreeMap<usize, ModuleStorageInstall>,
     pub(super) initializer_static_utf8: HashSet<OccurrenceOrdinal>,
     pub(super) initializer_immediate: HashMap<OccurrenceOrdinal, OccurrenceOrdinal>,
@@ -7458,6 +7586,7 @@ impl OccurrenceStructure {
             raw_module_places: HashMap::new(),
             namespace_assignment_places: HashMap::new(),
             module_storage_uses: HashMap::new(),
+            fallible_module_uses: HashMap::new(),
             module_storage_installs: BTreeMap::new(),
             initializer_static_utf8: HashSet::new(),
             initializer_immediate: HashMap::new(),
@@ -7762,6 +7891,7 @@ pub(super) struct FunctionCallSites {
     pub(super) allocation_length_calls: Vec<OccurrenceOrdinal>,
     pub(super) allocation_length_call_targets: HashMap<OccurrenceOrdinal, ResolvedCallTarget>,
     pub(super) checked_call_signatures: HashMap<OccurrenceOrdinal, CheckedCallSignature>,
+    fallible_module_storage: HashMap<SourceSpan, ByteSpan>,
     plain_names: PlainNameFacts,
     named_place_roots: NamedPlaceRootFacts,
     direct_destinations: DirectDestinationFacts,
@@ -8219,11 +8349,16 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         ordinal: OccurrenceOrdinal,
         role: ModuleStorageRole,
     ) {
-        let Some((span, ScalarType::Struct(_))) = declarations.binding(source, name) else {
-            return;
-        };
-        structure.module_storage_uses.entry(SourceSpan::new(source.clone(), span))
-            .or_default().push((ordinal, role));
+        let Some((span, ty)) = declarations.binding(source, name) else { return; };
+        if matches!(ty, ScalarType::Struct(_)) {
+            structure.module_storage_uses.entry(SourceSpan::new(source.clone(), span))
+                .or_default().push((ordinal, role));
+        }
+        if declarations.modules.get(source).is_some_and(|headers|
+            headers.fallible_arrays.contains_key(&span)) {
+            structure.fallible_module_uses.entry(SourceSpan::new(source.clone(), span))
+                .or_default().push(ordinal);
+        }
     }
 
     fn reserve_legacy(&self, parent: OccurrenceParent, edge: OccurrenceEdge) -> bool {
@@ -10159,6 +10294,11 @@ fn walk_callable_source(
         allocation_length_calls: resolver.structural_calls,
         allocation_length_call_targets: resolver.allocation_length_call_targets,
         checked_call_signatures: resolver.checked_call_signatures,
+        fallible_module_storage: declarations.modules.iter().flat_map(|(source, headers)|
+            headers.fallible_arrays.iter().filter_map(|(declaration, operator)| {
+                let site = SourceSpan::new((*source).clone(), *declaration);
+                resolver.structure.fallible_module_uses.contains_key(&site).then_some((site, *operator))
+            })).collect(),
         plain_names: resolver.plain_names,
         named_place_roots: resolver.named_place_roots,
         direct_destinations: resolver.direct_destinations,
@@ -10378,6 +10518,7 @@ pub(super) fn analyze_project_references_with_call_points(
             for (index, module) in modules.iter().enumerate() {
                 let Some(region) = call_sites.initialization_region(index) else { continue; };
                 validate_initializer_region_returns(region, &module.items, &structs, &contracts, &mut errors);
+                validate_initializer_fallible_arrays(region, &module.items, &mut errors);
                 let mut roots = derive_initializer_lexical_flows(region, &module.items, &structs, &enums, &mut errors);
                 for root in &mut roots { finalize_lexical_regions(root, &contracts, &mut errors); }
                 if !roots.is_empty() {
@@ -10805,6 +10946,22 @@ impl From<&region_obligations::DirectRegionReturn> for RegionCallShape {
             owners: proof.owners.iter().map(|(output, _)| *output).collect(),
             members: proof.members.clone(),
         }
+    }
+}
+
+fn validate_initializer_fallible_arrays(
+    region: &ModuleInitializationRegion,
+    items: &[ScalarItem],
+    errors: &mut Vec<ReferenceAnalysisError>,
+) {
+    match startup_fallible::validate(region, items) {
+        Ok(sites) => errors.extend(sites.into_iter().map(|source_span| ReferenceAnalysisError::MissingContext {
+            source_span, reason: ReferenceAnalysisErrorReason::FallibleArrayRequiresMaterialization,
+        })),
+        Err(_) => errors.push(ReferenceAnalysisError::MissingContext {
+            source_span: SourceSpan::new(region.source.clone(), ByteSpan::new(0, 0)),
+            reason: ReferenceAnalysisErrorReason::MissingResolvedBinding,
+        }),
     }
 }
 

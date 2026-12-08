@@ -404,7 +404,10 @@ pub(super) fn emit_expression<'ctx, 'module>(
             }
             let slot = place_pointer(context, state, place, None)?;
             let address = if matches!(expression, ScalarExpression::CheckedAddress { .. })
-                && state.storage.fallible_slots.contains(&slot)
+                && (state.storage.fallible_slots.contains(&slot)
+                    || state.globals.1.contains(&slot)
+                    || state.project_names.is_some_and(|names|
+                        names.scopes.iter().any(|scope| scope.globals.1.contains(&slot))))
             {
                 checked_fallible_array_address(context, state, slot)?
             } else { slot };
@@ -1011,7 +1014,10 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             }
             let slot = place_pointer(context, state, place, Some(ProjectCallScope { module, modules }))?;
             let address = if matches!(expression, ScalarExpression::CheckedAddress { .. })
-                && state.storage.fallible_slots.contains(&slot)
+                && (state.storage.fallible_slots.contains(&slot)
+                    || state.globals.1.contains(&slot)
+                    || state.project_names.is_some_and(|names|
+                        names.scopes.iter().any(|scope| scope.globals.1.contains(&slot))))
             {
                 checked_fallible_array_address(context, state, slot)?
             } else { slot };

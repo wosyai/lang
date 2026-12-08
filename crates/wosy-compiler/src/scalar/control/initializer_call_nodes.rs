@@ -21,6 +21,7 @@ pub(crate) struct InitializerCallNodes<'a> {
     enum_constructors: HashMap<*const ScalarExpression, &'a (crate::ScalarEnumId, u32)>,
     call_signatures: HashMap<*const ScalarExpression, &'a CheckedCallSignature>,
     names: HashMap<*const ScalarExpression, &'a InitializationName>,
+    read_roots: HashMap<*const ScalarPlace, &'a InitializationStorage>,
     generated_array_types: HashMap<*const ScalarExpression, &'a ScalarType>,
     float_types: HashMap<*const ScalarExpression, &'a ScalarType>,
     integer_mode_types: HashMap<*const ScalarExpression, &'a ScalarType>,
@@ -54,6 +55,15 @@ impl<'a> InitializerCallNodes<'a> {
             return None;
         };
         Some(SourceSpan::new(self.source.clone(), *span))
+    }
+
+    pub(in crate::scalar) fn module_place_value(&self, place: &ScalarPlace) -> Option<SourceSpan> {
+        let InitializationStorage::Module(span) = self.read_roots.get(&std::ptr::from_ref(place)).copied()? else { return None; };
+        Some(SourceSpan::new(self.source.clone(), *span))
+    }
+
+    pub(in crate::scalar) fn is_exact_null(&self, expression: &ScalarExpression) -> bool {
+        matches!(self.names.get(&std::ptr::from_ref(expression)).copied(), Some(InitializationName::Null))
     }
 
     pub(crate) fn indirect_signature(
@@ -106,6 +116,7 @@ impl<'a> InitializerCallNodes<'a> {
             enum_constructors: HashMap::new(),
             call_signatures: HashMap::new(),
             names: HashMap::new(),
+            read_roots: HashMap::new(),
             float_types: HashMap::new(),
             integer_mode_types: HashMap::new(),
             value_projections: HashMap::new(),
@@ -228,6 +239,9 @@ impl<'a> InitializerCallNodes<'a> {
             }
         };
         let mut bind_named_place = |ordinal, place: &'a ScalarPlace| {
+            if let Some(root) = topology.identities.roots.get(&ordinal) {
+                nodes.read_roots.insert(std::ptr::from_ref(place), root);
+            }
             if matches!(topology.identities.destinations.get(&ordinal), Some(InitializationDestination::IntroduceModule(_))) {
                 nodes.module_introductions.insert(std::ptr::from_ref(place));
             }
