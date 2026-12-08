@@ -12175,10 +12175,10 @@ index fff169d..7c18478 100644
          // complete hash-checked closure, regardless of this budget receipt.
 diff --git a/crates/wosy-cli/src/typed_comptime_delivery.rs b/crates/wosy-cli/src/typed_comptime_delivery.rs
 new file mode 100644
-index 0000000..1a3bc33
+index 0000000..7a63fe3
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_delivery.rs
-@@ -0,0 +1,1620 @@
+@@ -0,0 +1,1633 @@
 +//! A selected typed compiler conversation. Framed commitments are received
 +//! before acknowledging any raw bodies; a queued frame therefore cannot
 +//! accidentally absorb bytes from the next stream phase.
@@ -13201,9 +13201,13 @@ index 0000000..1a3bc33
 +        let entry = wosy_syntax::parse_with_snapshot(source.clone(), r#"%%start
 +struct copy Pair { i64 low; u64 high; }
 +Pair output = comptime selected {
++    bool choose = core.comp_param("wide.enabled", true);
 +    i64 low = core.comp_param("low", -9223372036854775808);
 +    u64 high = core.comp_param("high", 18446744073709551615);
-+    { .low = low | 0; .high = high | 0; }
++    {
++        .low = if (choose && low < 0) { i64 s = low | 0; s } else { 0 };
++        .high = if (choose) { u64 s = high | 0; s } else { 1 };
++    }
 +};
 +%%end
 +"#.to_owned(), &[]);
@@ -13596,7 +13600,8 @@ index 0000000..1a3bc33
 +            records: 100_000, record_bytes: 8 << 20, graph_edges: 100_000,
 +            expanded_record_bytes: 8 << 20, cst_occurrences: 100_000, cst_depth: 512, authored_bytes: 1 << 20,
 +        };
-+        let alias = manifest.replace("run_runner = \"ordinary\"", "run_runner = \"ordinary_alias\"")
++        let alias = manifest.replace("run_runner = \"ordinary\"",
++            "run_runner = \"ordinary_alias\"\nrun_permissions = [\"filesystem:runtime_schemas\"]\nrun_mounts = [{ host_path = \"schemas\", guest_path = \"/runtime-schemas\", access = \"read\" }]")
 +            .replace("comptime_runner = \"evaluator\"", "comptime_runner = \"evaluator_alias\"")
 +            + "\n[runners.ordinary_alias]\ncommand = [\"python3\", \"-B\", \"final.py\", \"run\"]\n[runners.evaluator_alias]\ncommand = [\"python3\", \"-B\", \"evaluator.py\", \"run\"]\n";
 +        let namespace = root.join(".wosy").join("typed_test_roster");
@@ -13739,6 +13744,14 @@ index 0000000..1a3bc33
 +            let runner = &config.runners[expected_runner];
 +            assert_eq!(current.manifest().identity.runner_identity,
 +                serde_json::to_string(runner)?);
++            let run_plan = &current.manifest().execution;
++            if sequence == 3 {
++                assert_eq!(run_plan.permissions, ["filesystem:runtime_schemas"]);
++                assert_eq!(run_plan.mounts[0].guest_path(), "/runtime-schemas");
++                assert_eq!(run_plan.mounts[0].access(), wosy_project::ComptimeMountAccess::Read);
++            } else {
++                assert!(run_plan.permissions.is_empty() && run_plan.mounts.is_empty());
++            }
 +            let run = std::process::Command::new(&runner.command[0]).args(&runner.command[1..]).args(&runner.args)
 +                .arg(current.manifest_path()).arg("--").current_dir(&root).output()?;
 +            if !run.status.success() {
@@ -17474,7 +17487,7 @@ index 2a81090..37d78d6 100644
                  LiteralItem::Delimiter(byte) => writer.write_all(&[*byte])?,
              }
 diff --git a/crates/wosy-compiler/src/scalar/comptime/stdout.rs b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
-index 2666134..7158076 100644
+index 2666134..aed7c41 100644
 --- a/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 +++ b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 @@ -1,6 +1,6 @@
@@ -17942,7 +17955,7 @@ index 2666134..7158076 100644
      }, llvm, occurrence))
  }
 
-@@ -467,6 +690,50 @@ struct ClosedBodyFacts {
+@@ -467,37 +690,119 @@ struct ClosedBodyFacts {
      imports: BTreeSet<(String, String)>,
  }
 
@@ -17991,23 +18004,98 @@ index 2666134..7158076 100644
 +}
 +
  fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<ClosedBodyFacts> {
-     if body.unsafe_context { return None; }
-     let (ScalarBlockItem::Expression(tail), locals) = body.items.split_last()? else { return None; };
-@@ -494,7 +761,12 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
+-    if body.unsafe_context { return None; }
+-    let (ScalarBlockItem::Expression(tail), locals) = body.items.split_last()? else { return None; };
+-    let mut facts = ClosedBodyFacts::default();
+-    let mut values = vec![tail];
+-    let mut local_names = BTreeSet::new();
+-    for item in locals {
+-        let ScalarBlockItem::LocalBinding(binding) = item else { return None; };
+-        facts.allocates |= binding.is_allocation;
+-        local_names.extend(binding.receivers.iter().map(|receiver| receiver.name.as_str()));
+-        values.push(&binding.value);
++    // This walk classifies only closed runtime inputs. Branches and
++    // operators are not interpreted here; the ordinary type checker and
++    // LLVM emitter still own all value, scope and control-flow semantics.
++    enum Input<'a> { Block(&'a ScalarBlock, Option<usize>), Value(&'a ScalarExpression, Option<usize>) }
++    // Arena links make each new local scope constant-size. Nested scopes
++    // share their parent without copying or recursively dropping that chain.
++    let mut names = Vec::<(&str, Option<usize>)>::new();
++    fn local(names: &[(&str, Option<usize>)], mut scope: Option<usize>, wanted: &str) -> bool {
++        while let Some(index) = scope {
++            let (name, parent) = names[index];
++            if name == wanted { return true; }
++            scope = parent;
++        }
++        false
+     }
+-    while let Some(value) = values.pop() {
++    let mut facts = ClosedBodyFacts::default();
++    let mut work = vec![Input::Block(body, Default::default())];
++    while let Some(next) = work.pop() {
++        let (value, scope) = match next {
++            Input::Value(value, scope) => (value, scope),
++            Input::Block(block, mut scope) => {
++                if block.unsafe_context { return None; }
++                let (ScalarBlockItem::Expression(tail), locals) = block.items.split_last()? else { return None; };
++                for item in locals {
++                    let ScalarBlockItem::LocalBinding(binding) = item else { return None; };
++                    facts.allocates |= binding.is_allocation;
++                    work.push(Input::Value(&binding.value, scope));
++                    for receiver in &binding.receivers {
++                        names.push((receiver.name.as_str(), scope));
++                        scope = Some(names.len() - 1);
++                    }
++                }
++                work.push(Input::Value(tail, scope));
++                continue;
++            }
++        };
++        let mut push = |value| work.push(Input::Value(value, scope));
+         match value {
+             ScalarExpression::Name { .. } if is_null_expression(value) => facts.has_null = true,
+             ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. } |
+             ScalarExpression::Name { .. } => {},
+-            ScalarExpression::Member { receiver, name, .. }
+-                if allow_imports && !local_names.contains(receiver.as_str()) => {
+-                    facts.imports.insert((receiver.clone(), name.clone()));
+-                }
++            ScalarExpression::Member { receiver, name, .. } if allow_imports && !local(&names, scope, receiver.as_str()) => {
++                facts.imports.insert((receiver.clone(), name.clone()));
++            }
+             ScalarExpression::Utf8 { value, .. } =>
+                 facts.max_text_bytes = facts.max_text_bytes.max(u32::try_from(value.len()).ok()?),
+             ScalarExpression::Unary { operator, operand, .. }
                  if audited_closed_unary(operator) ||
                     (*operator == UnaryOperator::Negate && matches!(operand.as_ref(), ScalarExpression::Integer { .. })) =>
-                 values.push(operand),
+-                values.push(operand),
 -            ScalarExpression::Binary { operator, left, right, .. } if audited_closed_eager_binary(operator) =>
+-                values.extend([left.as_ref(), right.as_ref()]),
+-            ScalarExpression::ArrayLiteral { elements, .. } => values.extend(elements.iter()),
+-            ScalarExpression::StructLiteral { fields, .. } => values.extend(fields.iter().map(|field| &field.value)),
++                push(operand),
 +            ScalarExpression::Binary { operator, left, right, .. }
 +                if audited_closed_eager_binary(operator)
 +                   || (allow_imports && matches!(operator, super::super::BinaryOperator::Add
-+                       | super::super::BinaryOperator::Subtract | super::super::BinaryOperator::Multiply)) =>
-+                // These have no new evaluator semantics: the selected typed
-+                // body is still checked and emitted by the ordinary compiler.
-                 values.extend([left.as_ref(), right.as_ref()]),
-             ScalarExpression::ArrayLiteral { elements, .. } => values.extend(elements.iter()),
-             ScalarExpression::StructLiteral { fields, .. } => values.extend(fields.iter().map(|field| &field.value)),
-@@ -509,10 +781,28 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
++                      | super::super::BinaryOperator::Subtract | super::super::BinaryOperator::Multiply
++                      | super::super::BinaryOperator::Less | super::super::BinaryOperator::LessEqual
++                      | super::super::BinaryOperator::Greater | super::super::BinaryOperator::GreaterEqual
++                      | super::super::BinaryOperator::And | super::super::BinaryOperator::Or)) => {
++                push(left);
++                push(right);
++            }
++            ScalarExpression::ArrayLiteral { elements, .. } => elements.iter().for_each(push),
++            ScalarExpression::StructLiteral { fields, .. } => fields.iter().map(|field| &field.value).for_each(push),
++            ScalarExpression::If { condition, then_branch, else_branch, .. } if allow_imports => {
++                push(condition);
++                work.push(Input::Block(then_branch, scope));
++                work.push(Input::Block(else_branch, scope));
++            }
++            ScalarExpression::Block(block) if allow_imports => work.push(Input::Block(block, scope)),
+             _ => return None,
+         }
+     }
+@@ -509,10 +814,28 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
  #[derive(Debug)]
  struct ShapePlan {
      nodes: Vec<Shape>,
@@ -18037,7 +18125,7 @@ index 2666134..7158076 100644
  impl ShapePlan {
      fn scalar(shape: Shape) -> Self {
          Self { nodes: vec![shape], nominal: vec![None], root: 0 }
-@@ -524,7 +814,7 @@ impl ShapePlan {
+@@ -524,7 +847,7 @@ impl ShapePlan {
          fn length(out: &mut impl Write, value: usize) -> io::Result<()> {
              out.write_all(&(value as u64).to_le_bytes())
          }
@@ -18046,7 +18134,7 @@ index 2666134..7158076 100644
          length(out, self.nodes.len())?;
          length(out, self.root)?;
          for (shape, nominal) in self.nodes.iter().zip(&self.nominal) {
-@@ -533,6 +823,8 @@ impl ShapePlan {
+@@ -533,6 +856,8 @@ impl ShapePlan {
                  Shape::Bool => out.write_all(b"b")?,
                  Shape::I32 => out.write_all(b"i")?,
                  Shape::U32 => out.write_all(b"u")?,
@@ -18055,7 +18143,7 @@ index 2666134..7158076 100644
                  Shape::Utf8 => out.write_all(b"t")?,
                  Shape::Array { count, element } => {
                      out.write_all(b"a")?;
-@@ -604,7 +896,7 @@ fn shape_for<'a>(
+@@ -604,7 +929,7 @@ fn shape_for<'a>(
                                  if let Some(fields) = text_fields {
                                      fields.insert(id.clone(), [&data.id, &length.id]);
                                  }
@@ -18064,7 +18152,7 @@ index 2666134..7158076 100644
                              } else {
                                  memo.insert(&structure.id, Visit::Active);
                                  tasks.push(Task::Struct(structure));
-@@ -624,12 +916,12 @@ fn shape_for<'a>(
+@@ -624,12 +949,12 @@ fn shape_for<'a>(
                  let first = results.len().checked_sub(structure.fields.len())?;
                  let fields = structure.fields.iter().zip(results.drain(first..))
                      .map(|(field, index)| (Arc::from(field.name.as_str()), index)).collect();
@@ -18080,7 +18168,7 @@ index 2666134..7158076 100644
          nodes.push(shape);
          results.push(index);
      }
-@@ -662,6 +954,7 @@ impl PreparedComptimeStdout {
+@@ -662,6 +987,7 @@ impl PreparedComptimeStdout {
      pub fn site(&self) -> &SourceSpan { &self.site }
      pub fn result_type(&self) -> &ScalarType { &self.result_type }
      pub fn captured_scalars(&self) -> &[ComptimeCapturedScalar] { &self.captures }
@@ -18088,7 +18176,7 @@ index 2666134..7158076 100644
 
      /// Write the exact compiler-observed ordinary literal when the whole
      /// selected body is that value. A computed body still needs the evaluator.
-@@ -718,6 +1011,8 @@ enum DecodedItem {
+@@ -718,6 +1044,8 @@ enum DecodedItem {
      Bool(bool),
      I32(i32),
      U32(u32),
@@ -18097,7 +18185,7 @@ index 2666134..7158076 100644
      Utf8(Vec<u8>),
      EndCollection(usize),
  }
-@@ -733,8 +1028,10 @@ impl DecodedRecord<'_> {
+@@ -733,8 +1061,10 @@ impl DecodedRecord<'_> {
          for item in self.items {
              let value = match item {
                  DecodedItem::Bool(value) => ScalarExpression::Boolean { value, span },
@@ -18109,7 +18197,7 @@ index 2666134..7158076 100644
                  DecodedItem::Utf8(value) => ScalarExpression::Utf8 { value, span },
                  DecodedItem::EndCollection(index) => match &self.plan.nodes[index] {
                      Shape::Array { count, .. } => {
-@@ -784,6 +1081,8 @@ fn decode<'plan>(shape: &'plan ShapePlan, stdout: &[u8], budget: usize) -> Resul
+@@ -784,6 +1114,8 @@ fn decode<'plan>(shape: &'plan ShapePlan, stdout: &[u8], budget: usize) -> Resul
                      }
                      Shape::I32 => DecodedItem::I32(i32::try_from(parser.decimal(true)?).map_err(|_| Error::OutOfRange)?),
                      Shape::U32 => DecodedItem::U32(u32::try_from(parser.decimal(false)?).map_err(|_| Error::OutOfRange)?),
@@ -18118,7 +18206,7 @@ index 2666134..7158076 100644
                      Shape::Utf8 => DecodedItem::Utf8(parser.text()?),
                      Shape::Array { .. } | Shape::Struct(_) => {
                          parser.eat(b"[")?;
-@@ -824,7 +1123,7 @@ impl Parser<'_> {
+@@ -824,7 +1156,7 @@ impl Parser<'_> {
          Ok(())
      }
 
@@ -18127,7 +18215,7 @@ index 2666134..7158076 100644
          use ComptimeStdoutError as Error;
          let negative = signed && self.input.starts_with(b"-");
          if negative { self.eat(b"-")?; }
-@@ -832,10 +1131,10 @@ impl Parser<'_> {
+@@ -832,10 +1164,10 @@ impl Parser<'_> {
          self.input = rest;
          if first == b'0' && !negative { return Ok(0); }
          if !(b'1'..=b'9').contains(&first) { return Err(Error::NonCanonical); }
