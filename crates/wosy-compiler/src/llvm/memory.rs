@@ -680,6 +680,7 @@ pub(super) fn place_pointer<'ctx, 'module>(
                     state.storage.get(name).is_some_and(|(slot, ty)| {
                         *slot == base_pointer && matches!(ty, ScalarType::RuntimeArray { .. })
                             && state.runtime_array_allocations.get(name) == Some(&false)
+                            && !state.standard_runtime_array_pointer_slots.contains(slot)
                     }) || state.globals.get(name).is_some_and(|(global, ty)| {
                         global.as_pointer_value() == base_pointer && matches!(ty, ScalarType::RuntimeArray { .. })
                             && global.get_value_type().is_struct_type()
@@ -2498,6 +2499,15 @@ pub(super) fn store_value<'ctx, 'module>(
         } else {
             Err("expected unit for zero-byte storage".into())
         };
+    }
+    if matches!(ty, ScalarType::RuntimeArray { .. })
+        && state.standard_runtime_array_pointer_slots.contains(&destination)
+    {
+        let pointer = take_basic(value)?;
+        if !pointer.is_pointer_value() {
+            return Err("runtime-array split slot requires a sealed standard backing".into());
+        }
+        return state.builder.build_store(destination, pointer).map_err(builder_error).map(|_| ());
     }
     if uses_address_value(ty, state.layouts) {
         let source = take_basic(value)?.into_pointer_value();

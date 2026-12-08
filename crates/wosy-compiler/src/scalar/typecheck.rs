@@ -900,7 +900,9 @@ impl TailConditionalTyping<'_> {
         overloads: &ScalarTypingView<'_>,
         inference: &mut ScalarInferenceBuilder<'_>,
     ) -> ScalarType {
-        if let Some(span) = binding.fallible_assignment {
+        if let Some(span) = binding.fallible_assignment.filter(|_| {
+            binding.receivers.iter().any(|receiver| receiver.allocator.is_some())
+        }) {
             let valid = matches!(binding.receivers.as_slice(), [receiver] if
                 (matches!(receiver.ty, ScalarType::RuntimeArray { .. }) &&
                     matches!(&binding.value, ScalarExpression::ArrayLiteral { .. } | ScalarExpression::GeneratedArray { .. })) ||

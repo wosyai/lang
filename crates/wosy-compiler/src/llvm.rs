@@ -162,13 +162,19 @@ fn reserve_guarded_nominal_return<'ctx>(
     signature: &ScalarType,
 ) -> Result<(), String> {
     let original_fn = functions.get(original).ok_or("missing nominal return base function")?;
-    let ty = original_fn.get_type();
+    let base_ty = original_fn.get_type();
     let slot = guarded_nominal_abi_slot(signature).ok_or("missing unique nominal return owning slot")?;
+    let ScalarType::Callable { parameters, .. } = signature else { unreachable!("guarded callable") };
     if !original_fn.get_nth_param(slot as u32).is_some_and(|parameter| parameter.is_pointer_value())
-        || !matches!(ty.get_return_type(), Some(inkwell::types::BasicTypeEnum::PointerType(_)))
+        || original_fn.count_params() as usize != parameters.len()
     {
-        return Err("guarded nominal return requires its exact pointer ABI".into());
+        return Err("guarded nominal return requires its exact pointer input ABI".into());
     }
+    // This entry is private and receives the already materialized, proved
+    // owner. Dev2's public entry can return a fixed record by value; the
+    // guarded path returns the same owner address without copying it.
+    let abi_parameters = base_ty.get_param_types().into_iter().map(Into::into).collect::<Vec<_>>();
+    let ty = module.get_context().ptr_type(AddressSpace::default()).fn_type(&abi_parameters, false);
     let specialized = guarded_nominal_return_symbol(original);
     if functions.contains_key(&specialized) || signatures.contains_key(&specialized)
         || module.get_function(&specialized).is_some()
@@ -4331,6 +4337,19 @@ fn store_runtime_allocation<'ctx, 'module>(
     projected_owner::record_construction(context, state, binding, element, &allocation)?;
     let receipt = runtime_array::descriptor(context, state.builder, slot, allocation.length)?;
     aggregate_transfer::record_allocation(state, binding, &receiver.name, slot, receipt)?;
+    // An ordinary Dev2 runtime array uses one typed descriptor for backing,
+    // length and allocator receipt. Keep that representation unless a Dev4
+    // access/lifetime plan actually nominates the local direct/split layout.
+    // In particular ordinary reassignment writes a descriptor, never a
+    // descriptor into a pointer-only slot.
+    if !tracked_extent && !widened && !generated && !private_literal && relay_unwind.is_none() {
+        let destination = entry_storage_alloca(context, state, &receiver.ty, &receiver.name)?;
+        state.builder.build_store(destination, receipt).map_err(builder_error)?;
+        state.storage.insert(receiver.name.clone(), (destination, receiver.ty.clone()));
+        state.runtime_array_owners.insert(receiver.name.clone(), true);
+        state.runtime_array_allocations.insert(receiver.name.clone(), false);
+        return Ok(());
+    }
     if !mutable {
         if tracked_extent {
             let extent = if let Some(domain) = portable {

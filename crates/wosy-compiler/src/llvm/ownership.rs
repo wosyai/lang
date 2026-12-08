@@ -849,6 +849,15 @@ pub(super) fn capture_runtime_array_release<'ctx, 'module>(
         }).transpose()?;
         return Ok(Some(RuntimeArrayRelease { pointer: slot.into(), receipt: None, live }));
     }
+    if state.standard_runtime_array_pointer_slots.contains(&slot) {
+        let pointer = state.builder.build_load(context.ptr_type(AddressSpace::default()), slot,
+            "standard_array_owner_backing").map_err(builder_error)?;
+        let live = state.runtime_array_live.get(name).copied().map(|live| {
+            state.builder.build_load(context.bool_type(), live, "allocation_live")
+                .map(|value| value.into_int_value()).map_err(builder_error)
+        }).transpose()?;
+        return Ok(Some(RuntimeArrayRelease { pointer, receipt: None, live }));
+    }
     let descriptor = state.builder.build_load(
         super::runtime_array::descriptor_type(context), slot, "runtime_array_owner",
     ).map_err(builder_error)?;

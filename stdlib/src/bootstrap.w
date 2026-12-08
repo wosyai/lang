@@ -1376,6 +1376,22 @@ utf8(char) _format_char = fn(value) {
 	text
 };
 
+unit(*!(u8[]), u64, u8) _format_store_byte = fn(bytes, index, value) {
+	(*bytes)[index] = value;
+};
+
+u8(*(u8[]), u64) _format_load_byte = fn(bytes, index) {
+	(*bytes)[index]
+};
+
+unit(*!(u8[]), u64, u64, u64) _format_compact_checked_bytes = fn(bytes, target, source, capacity) {
+	if (source < capacity) {
+		u8 value = _format_load_byte(&(*bytes), source);
+		_format_store_byte(&!(*bytes), target, value);
+		_format_compact_checked_bytes(bytes, target + 1, source + 1, capacity);
+	};
+};
+
 u64(*!(u8[]), u64, i8, bool, u64) _format_digits_i8 = fn(scratch, index, remaining, negative, capacity) {
 	i8 zero = 0;
 	if (remaining == zero) {
@@ -1383,10 +1399,10 @@ u64(*!(u8[]), u64, i8, bool, u64) _format_digits_i8 = fn(scratch, index, remaini
 			u64 one = core.int_extend<u64>(1);
 			u8 minus = 45;
 			index = index - one;
-			(*scratch)[index] = minus;
+			_format_store_byte(&!(*scratch), index, minus);
 		};
 		u64 length = capacity - index;
-		_format_compact_bytes(scratch, 0, index, capacity);
+		_format_compact_checked_bytes(scratch, 0, index, capacity);
 		length
 	} else {
 		i8 ten = 10;
@@ -1397,7 +1413,8 @@ u64(*!(u8[]), u64, i8, bool, u64) _format_digits_i8 = fn(scratch, index, remaini
 		u64 one = core.int_extend<u64>(1);
 		u8 zero_digit = 48;
 		index = index - one;
-		(*scratch)[index] = zero_digit + digit;
+		u8 rendered_byte = zero_digit + digit;
+		_format_store_byte(&!(*scratch), index, rendered_byte);
 		_format_digits_i8(scratch, index, remaining / ten, negative, capacity)
 	}
 };
@@ -1409,10 +1426,10 @@ u64(*!(u8[]), u64, i16, bool, u64) _format_digits_i16 = fn(scratch, index, remai
 			u64 one = core.int_extend<u64>(1);
 			u8 minus = 45;
 			index = index - one;
-			(*scratch)[index] = minus;
+			_format_store_byte(&!(*scratch), index, minus);
 		};
 		u64 length = capacity - index;
-		_format_compact_bytes(scratch, 0, index, capacity);
+		_format_compact_checked_bytes(scratch, 0, index, capacity);
 		length
 	} else {
 		i16 ten = 10;
@@ -1422,7 +1439,8 @@ u64(*!(u8[]), u64, i16, bool, u64) _format_digits_i16 = fn(scratch, index, remai
 		u64 one = core.int_extend<u64>(1);
 		u8 zero_digit = 48;
 		index = index - one;
-		(*scratch)[index] = zero_digit + digit;
+		u8 rendered_byte = zero_digit + digit;
+		_format_store_byte(&!(*scratch), index, rendered_byte);
 		_format_digits_i16(scratch, index, remaining / ten, negative, capacity)
 	}
 };
@@ -1434,10 +1452,10 @@ u64(*!(u8[]), u64, i32, bool, u64) _format_digits_i32 = fn(scratch, index, remai
 			u64 one = core.int_extend<u64>(1);
 			u8 minus = 45;
 			index = index - one;
-			(*scratch)[index] = minus;
+			_format_store_byte(&!(*scratch), index, minus);
 		};
 		u64 length = capacity - index;
-		_format_compact_bytes(scratch, 0, index, capacity);
+		_format_compact_checked_bytes(scratch, 0, index, capacity);
 		length
 	} else {
 		i32 ten = 10;
@@ -1447,7 +1465,8 @@ u64(*!(u8[]), u64, i32, bool, u64) _format_digits_i32 = fn(scratch, index, remai
 		u64 one = core.int_extend<u64>(1);
 		u8 zero_digit = 48;
 		index = index - one;
-		(*scratch)[index] = zero_digit + digit;
+		u8 rendered_byte = zero_digit + digit;
+		_format_store_byte(&!(*scratch), index, rendered_byte);
 		_format_digits_i32(scratch, index, remaining / ten, negative, capacity)
 	}
 };
@@ -1459,10 +1478,10 @@ u64(*!(u8[]), u64, i64, bool, u64) _format_digits_i64 = fn(scratch, index, remai
 			u64 one = core.int_extend<u64>(1);
 			u8 minus = 45;
 			index = index - one;
-			(*scratch)[index] = minus;
+			_format_store_byte(&!(*scratch), index, minus);
 		};
 		u64 length = capacity - index;
-		_format_compact_bytes(scratch, 0, index, capacity);
+		_format_compact_checked_bytes(scratch, 0, index, capacity);
 		length
 	} else {
 		i64 ten = 10;
@@ -1472,7 +1491,8 @@ u64(*!(u8[]), u64, i64, bool, u64) _format_digits_i64 = fn(scratch, index, remai
 		u64 one = core.int_extend<u64>(1);
 		u8 zero_digit = 48;
 		index = index - one;
-		(*scratch)[index] = zero_digit + digit;
+		u8 rendered_byte = zero_digit + digit;
+		_format_store_byte(&!(*scratch), index, rendered_byte);
 		_format_digits_i64(scratch, index, remaining / ten, negative, capacity)
 	}
 };
@@ -1481,7 +1501,7 @@ u64(*!(u8[]), u64, u8, u64) _format_digits_u8 = fn(scratch, index, remaining, ca
 	u8 zero = 0;
 	if (remaining == zero) {
 		u64 length = capacity - index;
-		_format_compact_bytes(scratch, 0, index, capacity);
+		_format_compact_checked_bytes(scratch, 0, index, capacity);
 		length
 	} else {
 		u8 ten = 10;
@@ -1489,7 +1509,8 @@ u64(*!(u8[]), u64, u8, u64) _format_digits_u8 = fn(scratch, index, remaining, ca
 		u64 one = core.int_extend<u64>(1);
 		u8 zero_digit = 48;
 		index = index - one;
-		(*scratch)[index] = zero_digit + digit;
+		u8 rendered_byte = zero_digit + digit;
+		_format_store_byte(&!(*scratch), index, rendered_byte);
 		_format_digits_u8(scratch, index, remaining / ten, capacity)
 	}
 };
@@ -1498,7 +1519,7 @@ u64(*!(u8[]), u64, u16, u64) _format_digits_u16 = fn(scratch, index, remaining, 
 	u16 zero = 0;
 	if (remaining == zero) {
 		u64 length = capacity - index;
-		_format_compact_bytes(scratch, 0, index, capacity);
+		_format_compact_checked_bytes(scratch, 0, index, capacity);
 		length
 	} else {
 		u16 ten = 10;
@@ -1507,7 +1528,8 @@ u64(*!(u8[]), u64, u16, u64) _format_digits_u16 = fn(scratch, index, remaining, 
 		u64 one = core.int_extend<u64>(1);
 		u8 zero_digit = 48;
 		index = index - one;
-		(*scratch)[index] = zero_digit + digit;
+		u8 rendered_byte = zero_digit + digit;
+		_format_store_byte(&!(*scratch), index, rendered_byte);
 		_format_digits_u16(scratch, index, remaining / ten, capacity)
 	}
 };
@@ -1516,7 +1538,7 @@ u64(*!(u8[]), u64, u32, u64) _format_digits_u32 = fn(scratch, index, remaining, 
 	u32 zero = 0;
 	if (remaining == zero) {
 		u64 length = capacity - index;
-		_format_compact_bytes(scratch, 0, index, capacity);
+		_format_compact_checked_bytes(scratch, 0, index, capacity);
 		length
 	} else {
 		u32 ten = 10;
@@ -1525,7 +1547,8 @@ u64(*!(u8[]), u64, u32, u64) _format_digits_u32 = fn(scratch, index, remaining, 
 		u64 one = core.int_extend<u64>(1);
 		u8 zero_digit = 48;
 		index = index - one;
-		(*scratch)[index] = zero_digit + digit;
+		u8 rendered_byte = zero_digit + digit;
+		_format_store_byte(&!(*scratch), index, rendered_byte);
 		_format_digits_u32(scratch, index, remaining / ten, capacity)
 	}
 };
@@ -1534,7 +1557,7 @@ u64(*!(u8[]), u64, u64, u64) _format_digits_u64 = fn(scratch, index, remaining, 
 	u64 zero = 0;
 	if (remaining == zero) {
 		u64 length = capacity - index;
-		_format_compact_bytes(scratch, 0, index, capacity);
+		_format_compact_checked_bytes(scratch, 0, index, capacity);
 		length
 	} else {
 		u64 ten = 10;
@@ -1543,7 +1566,8 @@ u64(*!(u8[]), u64, u64, u64) _format_digits_u64 = fn(scratch, index, remaining, 
 		u64 one = core.int_extend<u64>(1);
 		u8 zero_digit = 48;
 		index = index - one;
-		(*scratch)[index] = zero_digit + digit;
+		u8 rendered_byte = zero_digit + digit;
+		_format_store_byte(&!(*scratch), index, rendered_byte);
 		_format_digits_u64(scratch, index, remaining / ten, capacity)
 	}
 };
@@ -1750,7 +1774,8 @@ u64(*!(u8[]), u64, u64, u64, u64, u8, bool, bool, u64) _format_decimal_chunks = 
 		u64 remainder = remaining - quotient * ten;
 		u8 digit = core.int_trunc<u8>(remainder);
 		index = index - one;
-		(*scratch)[index] = zero_digit + digit;
+		u8 rendered_byte = zero_digit + digit;
+		_format_store_byte(&!(*scratch), index, rendered_byte);
 		if (width != zero) { width = width - one; };
 		_format_decimal_chunks(scratch, index, quotient, upper, width, leading, has_upper, negative, capacity)
 	} else {
@@ -1760,14 +1785,15 @@ u64(*!(u8[]), u64, u64, u64, u64, u8, bool, bool, u64) _format_decimal_chunks = 
 		} else {
 			if (leading != 0) {
 				index = index - one;
-				(*scratch)[index] = zero_digit + leading;
+				u8 rendered_byte = zero_digit + leading;
+				_format_store_byte(&!(*scratch), index, rendered_byte);
 			};
 			if (negative) {
 				index = index - one;
-				(*scratch)[index] = 45;
+				_format_store_byte(&!(*scratch), index, 45);
 			};
 			u64 length = capacity - index;
-			_format_compact_bytes(scratch, zero, index, capacity);
+			_format_compact_checked_bytes(scratch, zero, index, capacity);
 			length
 		}
 	}
@@ -1859,7 +1885,7 @@ i32(*!(u8[]), u64, u64, i32, bool) _format_carry_f32 = fn(scratch, round_positio
 		u8 point = 46;
 		u8 nine_digit = 57;
 		u8 one_digit = 1;
-		u8 current = (*scratch)[round_position];
+		u8 current = _format_load_byte(&(*scratch), round_position);
 		bool is_point = current == point;
 		bool is_nine = current == nine_digit;
 		bool at_start = round_position == digit_start;
@@ -1868,24 +1894,25 @@ i32(*!(u8[]), u64, u64, i32, bool) _format_carry_f32 = fn(scratch, round_positio
 		bool carry_stop = !is_point && is_nine && at_start;
 		bool carry_done = !is_point && !is_nine;
 		if (carry_back) {
-			(*scratch)[round_position] = zero_digit;
+			_format_store_byte(&!(*scratch), round_position, zero_digit);
 			round_position = round_position - one;
 		};
 		if (carry_stop) {
-			(*scratch)[round_position] = zero_digit;
+			_format_store_byte(&!(*scratch), round_position, zero_digit);
 			rounding = false;
 		};
 		if (carry_done) {
-			(*scratch)[round_position] = current + one_digit;
+			u8 rendered_byte = current + one_digit;
+			_format_store_byte(&!(*scratch), round_position, rendered_byte);
 			rounding = false;
 		};
 		_format_carry_f32(scratch, round_position, digit_start, exponent, rounding)
 	} else {
-		u8 leading = (*scratch)[digit_start];
+		u8 leading = _format_load_byte(&(*scratch), digit_start);
 		if (leading == zero_digit) {
 			u8 one_char = 49;
 			i32 one_count = 1;
-			(*scratch)[digit_start] = one_char;
+			_format_store_byte(&!(*scratch), digit_start, one_char);
 			exponent = exponent + one_count;
 		};
 		exponent
@@ -1902,10 +1929,11 @@ i32(*!(u8[]), u64, u64, i32, bool) _format_carry_f32 = fn(scratch, round_positio
 		f64 ten_value = 10.0;
 		i32 digit_value = core.float_to_sint_trunc<i32>(scaled);
 		u8 digit = core.int_trunc<u8>(digit_value);
-		(*scratch)[emit] = zero_digit + digit;
+		u8 rendered_byte = zero_digit + digit;
+		_format_store_byte(&!(*scratch), emit, rendered_byte);
 		emit = emit + one;
 		if (produced == zero) {
-			(*scratch)[emit] = point;
+			_format_store_byte(&!(*scratch), emit, point);
 			emit = emit + one;
 		};
 		f64 whole = core.sint_to_float<f64>(digit_value);
@@ -1999,7 +2027,7 @@ i32(*!(u8[]), u64, u64, i32, bool) _format_carry_f64 = fn(scratch, round_positio
 		u8 point = 46;
 		u8 nine_digit = 57;
 		u8 one_digit = 1;
-		u8 current = (*scratch)[round_position];
+		u8 current = _format_load_byte(&(*scratch), round_position);
 		bool is_point = current == point;
 		bool is_nine = current == nine_digit;
 		bool at_start = round_position == digit_start;
@@ -2008,24 +2036,25 @@ i32(*!(u8[]), u64, u64, i32, bool) _format_carry_f64 = fn(scratch, round_positio
 		bool carry_stop = !is_point && is_nine && at_start;
 		bool carry_done = !is_point && !is_nine;
 		if (carry_back) {
-			(*scratch)[round_position] = zero_digit;
+			_format_store_byte(&!(*scratch), round_position, zero_digit);
 			round_position = round_position - one;
 		};
 		if (carry_stop) {
-			(*scratch)[round_position] = zero_digit;
+			_format_store_byte(&!(*scratch), round_position, zero_digit);
 			rounding = false;
 		};
 		if (carry_done) {
-			(*scratch)[round_position] = current + one_digit;
+			u8 rendered_byte = current + one_digit;
+			_format_store_byte(&!(*scratch), round_position, rendered_byte);
 			rounding = false;
 		};
 		_format_carry_f64(scratch, round_position, digit_start, exponent, rounding)
 	} else {
-		u8 leading = (*scratch)[digit_start];
+		u8 leading = _format_load_byte(&(*scratch), digit_start);
 		if (leading == zero_digit) {
 			u8 one_char = 49;
 			i32 one_count = 1;
-			(*scratch)[digit_start] = one_char;
+			_format_store_byte(&!(*scratch), digit_start, one_char);
 			exponent = exponent + one_count;
 		};
 		exponent
@@ -2042,10 +2071,11 @@ i32(*!(u8[]), u64, u64, i32, bool) _format_carry_f64 = fn(scratch, round_positio
 		f64 ten_value = 10.0;
 		i32 digit_value = core.float_to_sint_trunc<i32>(scaled);
 		u8 digit = core.int_trunc<u8>(digit_value);
-		(*scratch)[emit] = zero_digit + digit;
+		u8 rendered_byte = zero_digit + digit;
+		_format_store_byte(&!(*scratch), emit, rendered_byte);
 		emit = emit + one;
 		if (produced == zero) {
-			(*scratch)[emit] = point;
+			_format_store_byte(&!(*scratch), emit, point);
 			emit = emit + one;
 		};
 		f64 whole = core.sint_to_float<f64>(digit_value);
