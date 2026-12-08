@@ -3433,13 +3433,16 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 let track_raw = !self.aggregate_facts.raw_formals.is_empty() || !self.aggregate_facts.formals.is_empty();
                 let mut operands = Vec::new();
                 let mut checked_inputs = Vec::new();
+                let guarded = matches!(read_mode, ExpressionReadMode::GuardedScalarAggregateInitializer);
                 let expected_element = match calls.structure.checked_types.expressions.get(&ordinal) {
                     Some(ScalarType::Array { element, length, .. })
-                        if *length == elements.len() as u64 && aggregate::ordinary_value(element) => Some(element.as_ref()),
+                        if *length == elements.len() as u64
+                            && (aggregate::ordinary_value(element) || (guarded
+                                && super::typecheck::guarded_fixed_payload(element,
+                                    &|id| self.structs.iter().find(|row| &row.id == id)))) => Some(element.as_ref()),
                     _ => None,
                 };
-                let guarded = matches!(read_mode, ExpressionReadMode::GuardedScalarAggregateInitializer);
-                if guarded && !expected_element.is_some_and(|element| matches!(element, ScalarType::U64 | ScalarType::I32)) {
+                if guarded && expected_element.is_none() {
                     return Err(self.missing_context(span, ReferenceAnalysisErrorReason::UnprovedFallibleCallInitializer));
                 }
                 let mut ordinary = (matches!(read_mode, ExpressionReadMode::OrdinaryScalarAggregateInitializer)
