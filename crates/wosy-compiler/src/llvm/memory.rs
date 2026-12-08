@@ -1904,9 +1904,11 @@ pub(super) fn stage_inline_fields<'ctx, 'module: 'literal, 'literal>(
                 continue;
             }
             (ScalarType::Array { element, length, .. }, ScalarExpression::ArrayLiteral { elements, .. })
-                if *length == elements.len() as u64 && matches!(element.as_ref(), ScalarType::U64 | ScalarType::I32) =>
+                if *length == elements.len() as u64 && crate::scalar::is_inline_ordinary_scalar(element) =>
                 GuardedInlineLeaf::FixedArray(elements.iter().map(|value| emit_leaf(state, value, element))
                     .collect::<Result<Vec<_>, _>>()?),
+            (ScalarType::Struct(_) | ScalarType::Array { .. }, ScalarExpression::Name { .. }) =>
+                GuardedInlineLeaf::Scalar(emit_leaf(state, expression, ty)?),
             (ScalarType::Struct(_) | ScalarType::Array { .. }, _) =>
                 return Err("invalid guarded inline layout".into()),
             _ => GuardedInlineLeaf::Scalar(emit_leaf(state, expression, ty)?),

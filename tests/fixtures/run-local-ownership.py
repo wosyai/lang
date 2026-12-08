@@ -1245,5 +1245,27 @@ if (&left == null) { 0 } else {
 }
 """.replace("ARMS", arms)
             results.append(check(cli, target, label, body, (4, 9), composed_nominal))
+    for target in ("host", "wasi"):
+        for name, body, result, definitions in (
+            ("guarded fixed u8 array is usable after its presence check",
+             "u8[3] values =? [7, 8, 9]; if (&values == null) { 0 } else { values[0] + values[2] }", (16, 16), ""),
+            ("guarded fixed Bool array preserves typed literal values",
+             "bool[2] values =? [true, false]; if (&values == null) { 0 } else { if (values[0] && !values[1]) { 17 } else { 0 } }",
+             (17, 17), ""),
+            ("guarded allocation moves an existing nominal field",
+             "Cell item = { .value = 14; }; Holder holder =? { .cell = item; .other = 4; }; if (&holder == null) { 0 } else { holder.cell.value + holder.other }",
+             (18, 18), ""),
+            ("guarded nested construction moves an existing nominal leaf",
+             "Cell item = { .value = 14; }; Packet packet =? { .holder = { .cell = item; .other = 4; }; }; if (&packet == null) { 0 } else { packet.holder.cell.value }",
+             (14, 14), "struct Packet { Holder holder; }"),
+        ):
+            results.append(check(cli, target, name, body, result, definitions))
+        for name, body in (
+            ("guarded move consumes its original field on the success path",
+             "Cell item = { .value = 14; }; Holder holder =? { .cell = item; .other = 4; }; if (&holder == null) { 0 } else { holder.other + item.value }"),
+            ("guarded move cannot invalidate a live reader of a field",
+             "Cell item = { .value = 14; }; *Cell read = &item; Holder holder =? { .cell = item; .other = 4; }; if (&holder == null) { 0 } else { holder.other + (*read).value }"),
+        ):
+            results.append(check(cli, target, name, body, None))
     print(f"{sum(results)}/{len(results)} passed")
     sys.exit(0 if all(results) else 1)

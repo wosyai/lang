@@ -5814,7 +5814,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     }
                 }
                 (ScalarType::Array { element, length, .. }, ScalarExpression::ArrayLiteral { elements, .. })
-                    if matches!(element.as_ref(), ScalarType::U64 | ScalarType::I32)
+                    if (matches!(element.as_ref(), ScalarType::U64 | ScalarType::I32)
+                        || (fresh_guarded && aggregate::ordinary_value(element)))
                         && *length != 0 && *length == elements.len() as u64 =>
                 {
                     for (position, value) in elements.iter().enumerate().rev() {
@@ -5823,6 +5824,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         pending.push((value, child));
                     }
                 }
+                (ScalarType::Struct(_) | ScalarType::Array { .. }, ScalarExpression::Name { .. }) if fresh_guarded =>
+                    leaves.push((value, ordinal, ty)),
                 _ if aggregate::ordinary_value(ty) => leaves.push((value, ordinal, ty)),
                 _ => return None,
             }
@@ -5838,6 +5841,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let mut no_ordinary = None;
         for (value, ordinal, ty) in leaves {
             self.scalar_aggregate_member(value, scope, ordinal, Some(ty), true, &mut no_ordinary)?;
+            self.move_value(value, scope, ordinal)?;
         }
         Ok(())
     }

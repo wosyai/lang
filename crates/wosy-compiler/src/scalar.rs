@@ -1654,6 +1654,10 @@ pub struct ScalarStructLiteralField {
     pub span: ByteSpan,
 }
 
+pub(crate) fn is_inline_ordinary_scalar(ty: &ScalarType) -> bool {
+    reference::aggregate::ordinary_value(ty)
+}
+
 pub(crate) fn has_inline_aggregate_field(fields: &[ScalarStructLiteralField]) -> bool {
     fields.iter().any(|field| matches!(&field.value,
         ScalarExpression::StructLiteral { .. } | ScalarExpression::ArrayLiteral { .. }))

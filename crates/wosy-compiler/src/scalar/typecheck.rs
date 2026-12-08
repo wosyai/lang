@@ -7126,6 +7126,32 @@ pub(super) fn guarded_runtime_rhs(expression: &ScalarExpression) -> bool {
     true
 }
 
+fn guarded_fixed_payload<'a>(
+    root: &ScalarType,
+    structure: &impl Fn(&ScalarStructId) -> Option<&'a ScalarStruct>,
+) -> bool {
+    // Passive inline layouts carry no allocator, reference or raw-pointer
+    // custody. Moving such a value into a guarded destination moves its bytes
+    // with the usual place invalidation, whether allocation succeeds or fails.
+    let mut pending = vec![root.clone()];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(ty) = pending.pop() {
+        match ty {
+            ScalarType::Struct(id) => {
+                if seen.insert(id.clone()) {
+                    let Some(row) = structure(&id) else { return false; };
+                    if row.fields.is_empty() { return false; }
+                    pending.extend(row.fields.iter().map(|field| field.ty.clone()));
+                }
+            }
+            ScalarType::Array { element, length, .. } if length != 0 => pending.push(*element),
+            ty if is_guarded_struct_field_type(&ty) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn guarded_inline_struct_literal<'a>(
     id: &ScalarStructId,
     fields: &[ScalarStructLiteralField],
@@ -7134,10 +7160,10 @@ fn guarded_inline_struct_literal<'a>(
 ) -> bool {
     let mut pending = vec![(id, fields)];
     while let Some((id, fields)) = pending.pop() {
-        let Some(structure) = structure(id) else { return false; };
+        let Some(row) = structure(id) else { return false; };
         // Nested literals construct fresh inline storage; they do not copy an existing owner.
-        if fields.is_empty() || structure.fields.is_empty() { return false; }
-        let member_types = structure.fields.iter().map(|field| (field.name.as_str(), &field.ty))
+        if fields.is_empty() || row.fields.is_empty() { return false; }
+        let member_types = row.fields.iter().map(|field| (field.name.as_str(), &field.ty))
             .collect::<BTreeMap<_, _>>();
         for field in fields {
             let Some(ty) = member_types.get(field.name.as_str()).copied() else { return false; };
@@ -7145,11 +7171,13 @@ fn guarded_inline_struct_literal<'a>(
                 (ScalarType::Struct(inner), ScalarExpression::StructLiteral { fields, .. }) =>
                     pending.push((inner, fields)),
                 (ScalarType::Array { element, length, .. }, ScalarExpression::ArrayLiteral { elements, .. })
-                    if matches!(element.as_ref(), ScalarType::U64 | ScalarType::I32)
+                    if is_guarded_struct_field_type(element)
                         && *length != 0 && *length == elements.len() as u64 =>
                 {
                     if !elements.iter().all(|value| guarded_inline_leaf(element, value, scope)) { return false; }
                 }
+                (ScalarType::Struct(_) | ScalarType::Array { .. }, ScalarExpression::Name { name, .. })
+                    if scope.get(name) == Some(ty) && guarded_fixed_payload(ty, structure) => {}
                 (_, value) if guarded_inline_leaf(ty, value, scope) => {}
                 _ => return false,
             }
@@ -7197,14 +7225,18 @@ fn pending_fallible_operator<'a>(
         (ScalarType::RuntimeArray { element, .. }, expression)
             if super::reference::aggregate::ordinary_value(element) && guarded_runtime_rhs(expression) => None,
         (ScalarType::Array { element, length, .. }, ScalarExpression::ArrayLiteral { elements, .. })
-            if matches!(element.as_ref(), ScalarType::U64 | ScalarType::I32)
+            if is_guarded_struct_field_type(element)
                 && *length != 0 && *length == elements.len() as u64
-                && elements.iter().all(|value| array_element(element, value)) => None,
+                && elements.iter().all(|value| guarded_inline_leaf(element, value, scope)) => None,
         (ScalarType::Struct(id), ScalarExpression::StructLiteral { fields, .. }) => {
             if super::has_inline_aggregate_field(fields) {
                 return (!guarded_inline_struct_literal(id, fields, structure, scope)).then_some(operator);
             }
-            let Some(structure) = structure(id) else { return Some(operator); };
+            let Some(row) = structure(id) else { return Some(operator); };
+            if row.fields.iter().any(|field| matches!(&field.ty, ScalarType::Struct(_) | ScalarType::Array { .. })) {
+                return (!guarded_inline_struct_literal(id, fields, structure, scope)).then_some(operator);
+            }
+            let structure = row;
             if fields.is_empty() || structure.fields.is_empty()
                 || !structure.fields.iter().all(|field| is_guarded_struct_field_type(&field.ty))
             { return Some(operator); }

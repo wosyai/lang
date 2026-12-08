@@ -1684,7 +1684,7 @@ pub(super) fn bind_guarded_scalar<'ctx>(
             }
         }
         (ScalarType::Array { element, length, .. }, ScalarExpression::ArrayLiteral { elements, .. }, None)
-            if *length == elements.len() as u64 && matches!(element.as_ref(), ScalarType::U64 | ScalarType::I32) =>
+            if *length == elements.len() as u64 && crate::scalar::is_inline_ordinary_scalar(element) =>
             Some(GuardedAggregateInitializer::Array(elements.iter().map(|value|
                 emit_member(state, value, element)).collect::<Result<Vec<_>, _>>()?)),
         (_, _, Some(BasicValueEnum::StructValue(_))) if rhs.is_some() => None,
