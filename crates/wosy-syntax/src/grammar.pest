@@ -68,7 +68,9 @@ unsafe_block_item = { unsafe_expr }
 final_output_list = { output_list }
 local_binding = { allocation_binding | receiver_list ~ "=" ~ output_list ~ ";" }
 allocation_binding = { runtime_receiver ~ ";" }
-runtime_receiver = { type_name ~ "[" ~ expression ~ "]" ~ identifier }
+runtime_receiver = { runtime_element_type ~ "[" ~ expression ~ "]" ~ identifier }
+runtime_element_type = { (callable_type | checked_pointer_type | runtime_raw_element | parenthesized_type | qualified_type | type_name) ~ ((fixed_array_suffix | erased_array_suffix) ~ &"[")* }
+runtime_raw_element = { "*?" ~ (qualified_type | type_name) }
 expression = { conditional_expr | match_expr | unsafe_expr | assignment | logical_or }
 match_expr = { "match" ~ "(" ~ expression ~ ")" ~ "{" ~ match_arm+ ~ "}" }
 match_arm = { identifier ~ match_bindings? ~ block }

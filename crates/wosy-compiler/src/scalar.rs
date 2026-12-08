@@ -3586,10 +3586,11 @@ fn derive_binding(node: &CstNode) -> ScalarBinding {
                     derive_type(&ty_node)
                 },
                 |_| {
-                    let element = direct_token(&receiver, SyntaxKind::TypeName)
-                        .expect("runtime array element type");
+                    let element = receiver.children()
+                        .find(|child| child.kind() == SyntaxKind::TypeSpec)
+                        .expect("typed runtime array element");
                     ScalarType::RuntimeArray {
-                        element: Box::new(type_from_name(element.text(), token_span(&element))),
+                        element: Box::new(derive_type(&element)),
                         span: wosy_syntax::byte_span(&receiver),
                     }
                 },

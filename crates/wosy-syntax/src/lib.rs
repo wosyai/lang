@@ -930,12 +930,12 @@ fn kind(rule: Rule) -> SyntaxKind {
         Rule::runtime_receiver => SyntaxKind::Receiver,
         Rule::namespace_decl => SyntaxKind::NamespaceDecl,
         Rule::item => SyntaxKind::Item,
-        Rule::type_spec => SyntaxKind::TypeSpec,
+        Rule::type_spec | Rule::runtime_element_type => SyntaxKind::TypeSpec,
         Rule::callable_type => SyntaxKind::CallableType,
         Rule::callable_type_suffix => SyntaxKind::CallableTypeSuffix,
         Rule::type_name => SyntaxKind::TypeName,
         Rule::qualified_type => SyntaxKind::QualifiedType,
-        Rule::raw_pointer_type => SyntaxKind::RawPointerType,
+        Rule::raw_pointer_type | Rule::runtime_raw_element => SyntaxKind::RawPointerType,
         Rule::checked_pointer_type => SyntaxKind::CheckedPointerType,
         Rule::parenthesized_type => SyntaxKind::ParenthesizedType,
         Rule::unsafe_marker => SyntaxKind::Unsafe,
@@ -3003,6 +3003,27 @@ u64 answer = operations[3]();
                     SyntaxKind::EnumDecl
                 }
             );
+        }
+    }
+
+    #[test]
+    fn runtime_declaration_keeps_typed_element_shape_and_its_outer_extent() {
+        let text = "%%start\n*?i32[count] addresses;\ni32[2][count] matrix;\nmodule.Item[count] records;\nu32[3] values;\n%%end";
+        let result = parse(identity(), text.into(), &[]);
+        assert!(result.is_valid(), "{:?}", result.errors);
+        assert_eq!(result.reconstruct(), text);
+        let receivers = result.root.descendants()
+            .filter(|node| node.kind() == SyntaxKind::Receiver)
+            .collect::<Vec<_>>();
+        assert_eq!(receivers.len(), 4);
+        for (receiver, ty, extent) in [
+            (&receivers[0], "*?i32", "count"),
+            (&receivers[1], "i32[2]", "count"),
+            (&receivers[2], "module.Item", "count"),
+            (&receivers[3], "u32", "3"),
+        ] {
+            assert_eq!(receiver.children().find(|n| n.kind() == SyntaxKind::TypeSpec).unwrap().text().to_string().trim(), ty);
+            assert_eq!(receiver.children().find(|n| n.kind() == SyntaxKind::Expression).unwrap().text().to_string().trim(), extent);
         }
     }
 
