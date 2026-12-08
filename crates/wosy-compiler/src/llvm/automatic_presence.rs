@@ -1,10 +1,21 @@
 use super::*;
 use crate::scalar::ScalarReferenceMutability;
-use crate::ScalarPlace;
+use crate::{ScalarPlace, scalar::ScalarFieldReference};
 
 pub(super) struct PresenceOnly<'a> {
     argument: &'a ScalarExpression,
-    invert: bool,
+    outcome: Outcome<'a>,
+}
+
+enum Outcome<'a> {
+    Test { invert: bool },
+    Integer { present_when_true: bool, ty: &'a ScalarType,
+        present: num_bigint::BigInt, absent: num_bigint::BigInt },
+}
+
+pub(super) struct AutomaticResult<'a> {
+    pub(super) present_when_true: bool,
+    initializer: &'a ScalarExpression,
 }
 
 fn name_is(expression: &ScalarExpression, expected: &str) -> bool {
@@ -36,7 +47,7 @@ fn fixed_literal(expression: &ScalarExpression) -> bool {
 /// parameter-controlled present/absent result. No address is fabricated;
 /// only a fully checked null test can consume the inferred boolean. Ordinary
 /// callers keep the original callable and its pointer/ownership ABI.
-pub(super) fn automatic_presence_polarity(function: &ScalarFunction) -> Option<bool> {
+pub(super) fn automatic_result(function: &ScalarFunction) -> Option<AutomaticResult<'_>> {
     let ScalarType::Callable { parameters, outputs } = &function.signature else { return None; };
     let [result] = outputs.outputs.as_slice() else { return None; };
     let ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner } =
@@ -65,8 +76,8 @@ pub(super) fn automatic_presence_polarity(function: &ScalarFunction) -> Option<b
         } if name == &receiver.name
     );
     match (single_value(then_branch)?, single_value(else_branch)?) {
-        (present, absent) if is_local_address(present) && name_is(absent, "null") => Some(true),
-        (absent, present) if name_is(absent, "null") && is_local_address(present) => Some(false),
+        (present, absent) if is_local_address(present) && name_is(absent, "null") => Some(AutomaticResult { present_when_true: true, initializer: &local.value }),
+        (absent, present) if name_is(absent, "null") && is_local_address(present) => Some(AutomaticResult { present_when_true: false, initializer: &local.value }),
         _ => None,
     }
 }
@@ -89,8 +100,8 @@ fn probe_call<'a>(
     let ScalarExpression::Call { arguments, type_arguments, .. } = call else { return None; };
     let [argument] = arguments.as_slice() else { return None; };
     if !type_arguments.is_empty() { return None; }
-    let present_when_true = state.direct_automatic_presence_polarity(call)?;
-    Some(PresenceOnly { argument, invert: equal == present_when_true })
+    let result = state.direct_automatic_result(call)?;
+    Some(PresenceOnly { argument, outcome: Outcome::Test { invert: equal == result.present_when_true } })
 }
 
 pub(super) fn direct<'a>(state: &EmitState<'_, '_>, expression: &'a ScalarExpression) -> Option<PresenceOnly<'a>> {
@@ -102,11 +113,8 @@ pub(super) fn named<'a>(
     state: &EmitState<'_, '_>, block: &'a ScalarBlock,
 ) -> Option<PresenceOnly<'a>> {
     let nodes = state.body_call_nodes?;
-    if block.unsafe_context || block.final_output_values.len() != 1
-        || block.final_output_values[0].ty != ScalarType::Bool
-    {
-        return None;
-    }
+    if block.unsafe_context || block.final_output_values.len() != 1 { return None; }
+    let output_ty = &block.final_output_values[0].ty;
     let [ScalarBlockItem::LocalBinding(binding), ScalarBlockItem::Expression(output)] =
         block.items.as_slice() else { return None; };
     let [receiver] = binding.receivers.as_slice() else { return None; };
@@ -116,11 +124,66 @@ pub(super) fn named<'a>(
     {
         return None;
     }
-    let (name, equal) = tested_value(output)?;
-    if nodes.lexical_expression_declaration(name) != Some(receiver.name_span) {
-        return None;
+    if *output_ty == ScalarType::Bool {
+        let (name, equal) = tested_value(output)?;
+        if nodes.lexical_expression_declaration(name) != Some(receiver.name_span) {
+            return None;
+        }
+        return probe_call(state, &binding.value, equal);
     }
-    probe_call(state, &binding.value, equal)
+    if integer_width(output_ty).is_none() { return None; }
+    let ScalarExpression::If { condition, then_branch, else_branch, .. } = output else { return None; };
+    let (name, equal) = tested_value(condition)?;
+    if nodes.lexical_expression_declaration(name) != Some(receiver.name_span) { return None; }
+    let (present, absent) = if equal {
+        (single_value(else_branch)?, single_value(then_branch)?)
+    } else { (single_value(then_branch)?, single_value(else_branch)?) };
+    let ScalarExpression::Integer { value: absent, .. } = absent else { return None; };
+    let ScalarExpression::Call { arguments, type_arguments, .. } = &binding.value else { return None; };
+    let [argument] = arguments.as_slice() else { return None; };
+    if !type_arguments.is_empty() { return None; }
+    let result = state.direct_automatic_result(&binding.value)?;
+    let (pointer, fields) = observed_path(state, present)?;
+    if nodes.lexical_expression_declaration(pointer) != Some(receiver.name_span) { return None; }
+    let mut literal = result.initializer;
+    for name in fields.into_iter().rev() {
+        let ScalarExpression::StructLiteral { fields, .. } = literal else { return None; };
+        literal = &fields.iter().find(|field| field.name == name)?.value;
+    }
+    let ScalarExpression::Integer { value: present, .. } = literal else { return None; };
+    Some(PresenceOnly {
+        argument,
+        outcome: Outcome::Integer { present_when_true: result.present_when_true, ty: output_ty,
+            present: present.clone(), absent: absent.clone() },
+    })
+}
+
+fn observed_path<'a>(state: &EmitState<'_, '_>, expression: &'a ScalarExpression)
+    -> Option<(&'a ScalarExpression, Vec<String>)> {
+    fn place_root<'a>(state: &EmitState<'_, '_>, place: &'a ScalarPlace, out: &mut Vec<String>) -> Option<&'a ScalarExpression> {
+        match place {
+            ScalarPlace::Dereference { pointer, .. } => Some(pointer),
+            ScalarPlace::Field { base, field, .. } => {
+                let name = match field {
+                    ScalarFieldReference::Unresolved { name, .. } => name,
+                    ScalarFieldReference::Resolved(id) => &state.structs.iter()
+                        .find(|structure| structure.id == id.structure)?.fields.get(id.index)?.name,
+                };
+                out.push(name.clone());
+                place_root(state, base, out)
+            }
+            _ => None,
+        }
+    }
+    let mut fields = Vec::new();
+    let mut expression = expression;
+    while let ScalarExpression::ValueField { receiver, name, .. } = expression {
+        fields.push(name.clone());
+        expression = receiver;
+    }
+    let ScalarExpression::Dereference { place, .. } = expression else { return None; };
+    let pointer = place_root(state, place, &mut fields)?;
+    Some((pointer, fields))
 }
 
 pub(super) fn emit<'ctx, 'module>(
@@ -137,8 +200,16 @@ pub(super) fn emit<'ctx, 'module>(
         return Err("prepared automatic presence condition is not Bool".into());
     }
     let value = value.into_int_value();
-    let value = if probe.invert {
-        state.builder.build_not(value, "automatic.result.absent").map_err(builder_error)?
-    } else { value };
-    Ok(EmitValue::Basic(value.into()))
+    let outcome = match probe.outcome {
+        Outcome::Test { invert } => if invert {
+            state.builder.build_not(value, "automatic.result.absent").map_err(builder_error)?
+        } else { value }.into(),
+        Outcome::Integer { present_when_true, ty, present, absent } => {
+            let present = integer_constant(context, ty, &present)?;
+            let absent = integer_constant(context, ty, &absent)?;
+            let (on_true, on_false) = if present_when_true { (present, absent) } else { (absent, present) };
+            state.builder.build_select(value, on_true, on_false, "automatic.result.value").map_err(builder_error)?
+        }
+    };
+    Ok(EmitValue::Basic(outcome))
 }

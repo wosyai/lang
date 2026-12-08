@@ -27149,7 +27149,11 @@ struct copy Cell { u8 value; }
 bool(bool) named = fn(flag) { *Cell answer = maybe(flag); answer != null };
 bool(bool) direct = fn(flag) { null == maybe(flag) };
 u8(bool) read = fn(flag) { *Cell answer = maybe(flag); if (answer == null) { 0 } else { (*answer).value } };
-if (!named(true) || named(false) || direct(true) || !direct(false) || read(true) != 7 || read(false) != 0) {
+u8(bool) read_control = fn(flag) {
+    *Cell answer = maybe(flag);
+    if (answer == null) { 0 } else { (*answer).value + 1 }
+};
+if (read_control(true) != 8 || read_control(false) != 0 || !named(true) || named(false) || direct(true) || !direct(false) || read(true) != 7 || read(false) != 0) {
     core.system_panic();
 };
 %%end"#;
@@ -27171,12 +27175,13 @@ if (!named(true) || named(false) || direct(true) || !direct(false) || read(true)
                 llvm.split_once(line).unwrap().1.split_once("\n}").unwrap().0
             };
             let maybe = format!("@{}(", name("maybe"));
-            for local in ["named", "direct"] {
+            for local in ["named", "direct", "read"] {
                 let body = body(local);
                 assert!(!body.contains(&maybe), "{body}");
                 assert!(!body.contains("@__wosy_core_alloc"), "{body}");
             }
-            assert!(body("read").contains(&maybe), "{llvm}");
+            assert!(body("read").contains("automatic.result.value"), "{llvm}");
+            assert!(body("read_control").contains(&maybe), "{llvm}");
             assert!(body("maybe").contains("@__wosy_core_alloc"), "{llvm}");
         }
     }

@@ -461,7 +461,7 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
         self.prepared_render && (self.initializer_nodes.is_some() || self.body_call_nodes.is_some())
     }
 
-    pub(super) fn direct_automatic_presence_polarity(&self, call: &ScalarExpression) -> Option<bool> {
+    pub(super) fn direct_automatic_result(&self, call: &ScalarExpression) -> Option<super::automatic_presence::AutomaticResult<'module>> {
         if !self.prepared_render { return None; }
         let (source, span) = if let Some(nodes) = self.body_call_nodes {
             let ResolvedCallTarget::ModuleCallable {
@@ -476,7 +476,7 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
         };
         let entry = self.symbols().functions.get(source)?.get(&span)?;
         let (function, _) = entry.ordinary_body?;
-        super::automatic_presence::automatic_presence_polarity(function)
+        super::automatic_presence::automatic_result(function)
     }
 
     pub(super) fn prepared_call(
