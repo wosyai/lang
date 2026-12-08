@@ -4733,7 +4733,8 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
         }));
     #[cfg(feature = "internal-checker")]
     let exact_startup_wide = signature.parameters.len()>2
-        && (((actual.real_integer_input_profile(expected,collection.is_some()) || checked_named_wide)
+        && (((actual.real_integer_input_profile(expected,collection.is_some()) || checked_named_wide
+                || (pair_receivers.is_some() && collection.is_some()))
                 && signature.parameters.iter().all(is_integer_type))
             || (module_bool_initializer && allow_bool
                 && signature.parameters.iter().all(|ty| *ty == ScalarType::Bool || is_integer_type(ty))));
@@ -9167,7 +9168,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             #[cfg(feature = "internal-checker")]
             (parameters, slots, ActualProjectedArguments::ExactWide(tuple))
                 if (startup_wide_rank || startup_named || ordinary_named_wide || forwarded_arithmetic.is_some()
-                    || fixed_array || startup_plain_scalar || module_bool_initializer
+                    || fixed_array || startup_plain_scalar || module_bool_initializer || ordinary_result_vector
                     || self.real_integer_input_profile(expected,collection.is_some()))
                 && tuple.len() == parameters.len() && slots.len() == parameters.len()
                 && tuple.iter().zip(parameters.iter().zip(slots)).all(|((ty, value), (parameter, slot))|
@@ -18348,7 +18349,6 @@ pub(super) fn closed_direct_grouped_requirements(body: &FunctionCallSites) -> bo
                 || (body.boundary.parameters.len()==1 && body.structure.checker_ordinary_booleans.get(condition)
                     .is_some_and(super::checker_flow::call_free_history_boolean))
         })
-        && !body.boundary.parameters.is_empty()
         && body.boundary.parameters.iter().all(|formal| is_integer_type(&formal.ty))
         // Until a receipt includes newly established inter-formal relations,
         // multiple inputs may refine their original unary coordinates only.

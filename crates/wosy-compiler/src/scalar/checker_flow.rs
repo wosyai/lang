@@ -7666,8 +7666,8 @@ fn grouped_terminal_split(
 ) -> Option<(OccurrenceOrdinal, BlockOrdinal, BlockOrdinal)> {
     let structure = &calls.structure;
     let region = structure.blocks.get(block.0)?;
-    if region.unsafe_context || region.final_outputs().next().copied()? != slot
-        || region.final_outputs().nth(1).is_some() || slot.output != 0
+    if region.unsafe_context || slot.output != 0
+        || !matches!(region.items.last()?.kind, BlockItemKind::FinalOutput(last) if last == slot)
         || structure.edges.get(&(OccurrenceParent::Block(block), OccurrenceEdge::FinalOutput {
             item: slot.item, output: 0,
         })) != Some(&OccurrenceNode::Expression(slot.expression))
@@ -7675,7 +7675,10 @@ fn grouped_terminal_split(
         return None;
     }
     let projection = structure.conditional_output_projections.get(&slot.expression)?;
-    if !projection.types.iter().eq(calls.boundary.results.iter().map(|slot| &slot.ty)) { return None; }
+    if !projection.types.iter().eq(calls.boundary.results.iter().map(|slot| &slot.ty))
+        || !region.final_outputs().copied().eq((0..projection.types.len()).map(|output|
+            FinalOutputSlot { output, ..slot }))
+    { return None; }
     let ConditionalRegion::Value { condition, then_block, else_block, resume, .. } =
         calls.conditionals.get(&slot.expression)? else { return None; };
     (resume == &slot.expression).then_some((*condition, *then_block, *else_block))
@@ -7740,27 +7743,59 @@ impl<'a> ScopedAuthoredReturn<'a> for CaptureGroupedReturn<'_> {
         terminal: FinalOutputSlot,roots: &IntegerRoots<'a>,path: &IntegerInputs) -> Option<()> {
         let terminals = direct_result_vector(calls,block)?;
         if *terminals.first()?.0 != terminal { return None; }
-        let typed = terminals.iter().map(|(slot,ty)| plain_typed_return(calls,slot,ty,roots))
-            .collect::<Option<Vec<_>>>()?;
         let mut receipts = self.0.borrow_mut();
         for row in &path.0 {
-            let outputs = typed.iter().map(|atom| match atom {
-                IntegerReturn::Const(value) => Some(GroupResultOrigin::Literal((*value).clone())),
-                IntegerReturn::Alias(binding) => {
-                    let (axis,_) = roots.lookup(binding)?;
+            let outputs = terminals.iter().map(|(slot,ty)| {
+                let axis_origin = |axis, transform: Option<&IntegerAffineTransform>| {
                     let canonical = row.canonical_axis(axis);
-                    // Reuse the original formal's domain, never a local
-                    // marginal detached from that formal.
                     if canonical < roots.parameters {
-                        Some(GroupResultOrigin::Parameter(canonical))
-                    } else if let Some(value) = row.get(axis)?.singleton_value() {
-                        Some(GroupResultOrigin::Literal(value.clone()))
-                    } else {
-                        let relation = row.affine.as_deref()?;
-                        let mapping = relation.member(canonical)?;
-                        (relation.anchor < roots.parameters)
-                            .then_some(GroupResultOrigin::AffineParameter(relation.anchor,Rc::clone(mapping)))
+                        return Some(match transform {
+                            Some(map) if !map.identity_everywhere() =>
+                                GroupResultOrigin::AffineParameter(canonical, Rc::new(IntegerAffineTransform::unit(map.reflected, map.offset.clone()))),
+                            _ => GroupResultOrigin::Parameter(canonical),
+                        });
                     }
+                    if let Some(value) = row.get(axis)?.singleton_value() {
+                        return Some(GroupResultOrigin::Literal(match transform {
+                            Some(map) => map.apply_point(value),
+                            None => value.clone(),
+                        }));
+                    }
+                    let relation = row.affine.as_deref()?;
+                    let mapping = relation.member(canonical)?;
+                    (relation.anchor < roots.parameters).then(|| GroupResultOrigin::AffineParameter(
+                        relation.anchor, transform.map_or_else(|| Rc::clone(mapping),
+                            |outer| Rc::new(outer.compose(mapping))),
+                    ))
+                };
+                if let Some(atom) = plain_typed_return(calls,slot,ty,roots) {
+                    return match atom {
+                        IntegerReturn::Const(value) => Some(GroupResultOrigin::Literal(value.clone())),
+                        IntegerReturn::Alias(binding) => axis_origin(roots.lookup(binding)?.0,None),
+                    };
+                }
+                // Every authored slot is evaluated, even if its caller will
+                // not receive it. The same ordinary checked operation must
+                // fit the reachable domain before a receipt can be published.
+                let structure = &calls.structure;
+                let (operator,[left,right]) =
+                    structure.checker_integer_final_operations.get(&slot.expression)?;
+                let operand = |at: &OccurrenceOrdinal| {
+                    if structure.checked_types.expressions.get(at) != Some(*ty)
+                        || structure.checker_contextual_occurrences.contains(at)
+                    { return None; }
+                    if let Some(value) = structure.checker_integer_literals.get(at) {
+                        return Some((Some(value), None));
+                    }
+                    let PlainNameIdentity::Lexical(binding) = calls.prepared_plain_name(*at)? else { return None; };
+                    let (axis, actual) = roots.lookup(binding)?;
+                    (actual == *ty).then_some((None,Some(axis)))
+                };
+                let (min,max) = super::typecheck::integer_bounds(ty)?;
+                let operation = AuthoredIntegerOperation::checked(operator)?;
+                match compute_row_integer_operation(row,operation,operand(left)?,operand(right)?,&min,&max)? {
+                    ComputedRowInteger::Singleton(value) => Some(GroupResultOrigin::Literal(value)),
+                    ComputedRowInteger::Affine(axis,map) => axis_origin(axis,Some(&map)),
                 }
             }).collect::<Option<Vec<_>>>()?;
             receipts.push(GroupedReturnLane {

@@ -459,3 +459,112 @@ with tempfile.TemporaryDirectory(prefix="dev3-terminal-group-obligations-") as d
             for p in out.glob("*.json"): p.unlink()
             count+=1
 print(f"{count} exact returning branches keep their narrow and output receipt together")
+
+# Compute each accepted output against the narrowed provider row, then
+# attach both results to the original common coordinate at the caller.
+with tempfile.TemporaryDirectory(prefix="dev3-computed-group-result-") as directory:
+    root=Path(directory); (root/"src").mkdir()
+    out=root/".wosy/outputs/check"
+    count=0
+    for target,transformed,reached in product(("native","wasm-wasip1"),(False,True),(None,0,2,120)):
+        (root/"wosy.toml").write_text(manifest.format(output=target),encoding="utf-8")
+        launcher="" if reached is None else f"audit({reached});"
+        (root/"src/main.w").write_text(f"""%%start
+(i8,i8)(i8) pack=fn(a) {{
+    core.narrow(a > 0, {report(190,"LOWER")});
+    core.narrow(a < 120, {report(191,"UPPER")});
+    {"i8 intermediate=a+1; intermediate+1" if transformed else "a+1"},a
+}};
+unit(i8) audit=fn(input) {{
+    i8 first,i8 second=pack(input);
+    core.require(first > second, {report(194,"DETACHED")});
+    core.require(first <= 0, {report(195,"ATTACHED","first")});
+}};
+{launcher}
+%%end""",encoding="utf-8")
+        for scope,quota in product(((),("--main-flow-only",),("--declared-package",)),
+                                   ((),("--max-errors","2"),("--all-errors",))):
+            proc=subprocess.run([cli,"check",*scope,*quota],cwd=root,capture_output=True,timeout=20)
+            files={p.name:p.read_bytes() for p in out.glob("*.json")}
+            if reached is None and scope==("--main-flow-only",):
+                expected=(0,b"",b"",{})
+            elif reached==0:
+                expected=(190,b"",b"LOWER",{})
+            elif reached==120:
+                expected=(191,b"",b"UPPER",{})
+            else:
+                value=((b'{"type":{"kind":"i8"},"value":{"kind":"range","minimum":%d,"maximum":%d}}\n' %
+                        (3,121) if transformed else
+                        b'{"type":{"kind":"i8"},"value":{"kind":"range","minimum":2,"maximum":120}}\n')
+                       if reached is None else
+                       b'{"type":{"kind":"i8"},"value":%d}\n' % (4 if transformed else 3))
+                expected=(195,b"",b"ATTACHED",{"sample.json":value})
+            assert (proc.returncode,proc.stdout,proc.stderr,files)==expected, (target,transformed,reached,scope,quota,proc,files)
+            for p in out.glob("*.json"): p.unlink()
+            count+=1
+print(f"{count} exact computed output slots retain their narrowed input origin")
+
+# A zero-argument provider has one activation, not zero proof rows.
+with tempfile.TemporaryDirectory(prefix="dev3-nullary-group-result-") as directory:
+    root=Path(directory); (root/"src").mkdir()
+    count=0
+    for target,operation,top in product(("native","wasm-wasip1"),("require","narrow"),(False,True)):
+        (root/"wosy.toml").write_text(manifest.format(output=target),encoding="utf-8")
+        consumer=f"""i8 first,i8 second=pack();
+core.require(first < second,{report(194,"RESULT-MIXED")});
+core.require(first <= 0,{report(195,"RESULT")});"""
+        if not top:
+            consumer=f"""unit() audit=fn() {{
+{consumer}
+}};
+audit();"""
+        (root/"src/main.w").write_text(f"""%%start
+(i8,i8)() pack=fn() {{
+    core.{operation}(false,{report(190,"INTERNAL")});
+    2,3
+}};
+{consumer}
+%%end""",encoding="utf-8")
+        for scope,quota in product(((),("--main-flow-only",),("--declared-package",)),
+                                   ((),("--max-errors","2"),("--all-errors",))):
+            proc=subprocess.run([cli,"check",*scope,*quota],cwd=root,capture_output=True,timeout=20)
+            expected = (190,b"",b"INTERNAL" if (not quota or operation=="narrow") else b"INTERNALRESULT")
+            assert (proc.returncode,proc.stdout,proc.stderr)==expected, (target,operation,top,scope,quota,proc)
+            count+=1
+print(f"{count} exact checks visit and publish only surviving nullary result vectors")
+with tempfile.TemporaryDirectory(prefix="dev3-wide-group-obligations-") as directory:
+    root=Path(directory); (root/"src").mkdir()
+    out=root/".wosy/outputs/check"
+    count=0
+    for target,assigned,reached in product(("native","wasm-wasip1"),(False,),(-2,2)):
+        (root/"wosy.toml").write_text(manifest.format(output=target),encoding="utf-8")
+        receiver=("i8 first=0; i8 second=0; i8 third=0; first,second,third=" if assigned else "i8 first,i8 second,i8 third=")
+        launcher="" if reached is None else f"audit({reached});"
+        (root/"src/main.w").write_text(f"""%%start
+(i8,i8,i8)(i8,i8,i8) pack = fn(a,b,c) {{
+    core.narrow(a > 0, {report(190,"INPUT-PRUNED")});
+    core.narrow(b > 0, {report(191,"SECOND-PRUNED")});
+    core.narrow(c > 0, {report(192,"THIRD-PRUNED")});
+    a,b,c
+}};
+{receiver}pack({reached},7,{reached});
+    core.require(first == third, {report(194,"DETACHED")});
+    core.require(second == 7, {report(196,"MIDDLE")});
+    core.require(first <= 0, {report(195,"ATTACHED","first")});
+%%end""",encoding="utf-8")
+        for scope,quota in product(((),("--main-flow-only",),("--declared-package",)),
+                                   ((),("--max-errors","2"),("--all-errors",))):
+            proc=subprocess.run([cli,"check",*scope,*quota],cwd=root,capture_output=True,timeout=20)
+            files={p.name:p.read_bytes() for p in out.glob("*.json")}
+            if reached is None and scope==("--main-flow-only",):
+                expected=(0,b"",b"",{})
+            elif reached==-2:
+                expected=(190,b"",b"INPUT-PRUNED",{})
+            else:
+                value=(b'{"type":{"kind":"i8"},"value":{"kind":"range","minimum":1,"maximum":127}}\n'
+                       if reached is None else b'{"type":{"kind":"i8"},"value":2}\n')
+                expected=(195,b"",b"ATTACHED",{"sample.json":value})
+            assert (proc.returncode,proc.stdout,proc.stderr,files)==expected, (target,assigned,reached,scope,quota,proc,files)
+            for p in out.glob("*.json"): p.unlink()
+            count+=1
+print(f"{count} exact module-scope wide group obligations preserve typed coordinates")
