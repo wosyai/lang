@@ -51,18 +51,21 @@ def current(project):
     return path, json.loads(path.read_bytes())
 
 
-with tempfile.TemporaryDirectory(prefix="wosy-public-retained-", dir="/tmp") as path:
-    isolated = Path(path)
-    env = {key: value for key, value in os.environ.items() if not key.startswith("WOSY_TEST_")
-           and key not in ("WOSY_INCREMENTAL", "WOSY_INSTALLED_INCREMENTAL_PIPELINE")}
-    env["XDG_CACHE_HOME"] = str(isolated / "cache")
-    owner = cli.parent.parent / "libexec/wosy-main-flow-owner"
-    # Start only the exact installed sibling and terminate it after all
-    # disposable projects; the packaging script already checked AF_UNIX.
+def stop_owner(process):
+    process.terminate()
+    try:
+        process.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate(timeout=10)
+
+
+def start_owned_daemon(owner, env, endpoint):
+    # Qualify precisely the installed sibling. Do not remove the stale
+    # socket or manufacture its readiness when recovering a prior daemon.
     manager = subprocess.Popen([owner, "local-compiler-daemon"], env=env,
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
-        endpoint = isolated / "cache/wosy/daemon-v1/wosy.sock"
         until = time.monotonic() + 8
         while True:
             try:
@@ -71,11 +74,25 @@ with tempfile.TemporaryDirectory(prefix="wosy-public-retained-", dir="/tmp") as 
                     connection.connect(str(endpoint))
                     peer = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
                     assert peer == manager.pid, "the test did not start its isolated packaged owner"
-                    break
+                    return manager
             except (FileNotFoundError, ConnectionRefusedError):
                 if manager.poll() is not None or time.monotonic() >= until:
                     raise RuntimeError("isolated packaged owner did not become ready")
                 time.sleep(.02)
+    except BaseException:
+        stop_owner(manager)
+        raise
+
+
+with tempfile.TemporaryDirectory(prefix="wosy-public-retained-", dir="/tmp") as path:
+    isolated = Path(path)
+    env = {key: value for key, value in os.environ.items() if not key.startswith("WOSY_TEST_")
+           and key not in ("WOSY_INCREMENTAL", "WOSY_INSTALLED_INCREMENTAL_PIPELINE")}
+    env["XDG_CACHE_HOME"] = str(isolated / "cache")
+    owner = cli.parent.parent / "libexec/wosy-main-flow-owner"
+    endpoint = isolated / "cache/wosy/daemon-v1/wosy.sock"
+    manager = start_owned_daemon(owner, env, endpoint)
+    try:
         for layout, output in (("native", "native"), ("wasm", "wasm-wasip1")):
             project = isolated / layout
             configure(project, layout, output)
@@ -109,13 +126,23 @@ with tempfile.TemporaryDirectory(prefix="wosy-public-retained-", dir="/tmp") as 
             assert (project / "builder-count").read_text() == "built\n"
             invoke(project, env, "run", "app", "--profile", "dev")
             assert (project / "runner-count").read_text() == "before\nafter\n"
+
+            # Installed Linux CLI processes now exercise a fresh daemon PID
+            # against the same durable graph and client catalogue. Neither
+            # Check nor a warm Build may replace the published executable.
+            prior_pid = manager.pid
+            stop_owner(manager)
+            manager = start_owned_daemon(owner, env, endpoint)
+            assert manager.pid != prior_pid
+            invoke(project, env, "parse", "app")
+            invoke(project, env, "check", "app", "--profile", "dev")
+            invoke(project, env, "build", "app", "--profile", "dev")
+            assert current(project) == (next_path, selected)
+            assert (project / "builder-count").read_text() == "built\n"
+            invoke(project, env, "run", "app", "--profile", "dev")
+            assert (project / "runner-count").read_text() == "before\nafter\nafter\n"
             assert not (project / ".wosy/incremental-daemon").exists()
             assert (isolated / "cache/wosy/daemon-v1/graph").is_dir() and manager.poll() is None
             print(layout, "packaged Parse/Build/Check/Run selected its retained owner with no fixture switch")
     finally:
-        manager.terminate()
-        try:
-            manager.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            manager.kill()
-            manager.communicate(timeout=10)
+        stop_owner(manager)

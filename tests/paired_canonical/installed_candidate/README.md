@@ -320,3 +320,7 @@ gate, use the existing `run_global_candidate.sh` procedure above, with
 `WOSY_QUALIFY_RETAINED_PACKAGE=1`, one selected Cargo profile, and a host that
 permits the local daemon socket. The script refuses an unauthorized socket
 before consuming the build slot; do not substitute a fixture for this gate.
+The prepared installed harness also restarts the exact packaged owner
+against its retained data for each target layout and requires warm Build
+and Run to leave the prior committed executable intact. That transport
+case has not been executed in the restricted Linux environment.
