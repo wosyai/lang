@@ -2187,6 +2187,25 @@ impl ProjectedStorage {
     }
 }
 
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RuntimeArrayExtent {
+    Observed(Rc<IntegerSet>),
+    // Assigned solely in an immutable local frame. This is the original
+    // extent coordinate, not an independently equal-looking range.
+    ImmutableAxis(usize),
+}
+
+#[cfg(feature = "internal-checker")]
+impl RuntimeArrayExtent {
+    fn values<'a>(&'a self,row: &'a IntegerRow) -> Option<&'a IntegerSet> {
+        match self {
+            Self::Observed(values) => Some(values),
+            Self::ImmutableAxis(axis) => row.get(*axis).map(Rc::as_ref),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct IntegerRow {
     cells: Vec<Rc<IntegerSet>>,
@@ -2205,7 +2224,7 @@ struct IntegerRow {
     #[cfg(feature = "internal-checker")]
     closed_radix: Option<Rc<ClosedRadixAxes>>,
     #[cfg(feature = "internal-checker")]
-    runtime_array_extents: Option<Rc<HashMap<ReferenceBindingId, Rc<IntegerSet>>>>,
+    runtime_array_extents: Option<Rc<HashMap<ReferenceBindingId, RuntimeArrayExtent>>>,
 }
 
 impl IntegerRow {
@@ -2625,6 +2644,14 @@ impl IntegerRow {
                 self.affine = None;
             } else if keep < class.members.len() {
                 Rc::make_mut(class).members.truncate(keep);
+            }
+        }
+        #[cfg(feature = "internal-checker")]
+        if let Some(extents) = &mut self.runtime_array_extents {
+            let retired = |extent: &RuntimeArrayExtent|
+                matches!(extent, RuntimeArrayExtent::ImmutableAxis(axis) if *axis >= depth);
+            if extents.values().any(retired) {
+                Rc::make_mut(extents).retain(|_,extent| !retired(extent));
             }
         }
         self.cells.truncate(depth);
@@ -7821,7 +7848,8 @@ pub(super) fn capture_exact_grouped_requirements<'a>(
     let formals=&body.boundary.parameters;
     if bindings.len()!=formals.len() || formals.len()!=arguments.len() { return None; }
     let mut roots=IntegerRoots {
-        startup_trace:startup, ordinary_comparison_work:Some(0), ordinary_local_work:Some(0),..IntegerRoots::default()
+        startup_trace:startup, ordinary_comparison_work:Some(0), ordinary_local_work:Some(0),
+        allow_symbolic_history_locals:true, ..IntegerRoots::default()
     };
     let domains=bindings.iter().zip(formals).zip(arguments).map(|((binding,formal),value)| {
         if !super::typecheck::integer_literal_fits_type(value,&formal.ty) { return None; }
@@ -12098,13 +12126,19 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         }
                         _ => None,
                     };
+                    let immutable_extent = calls.assignments.is_empty()
+                        && calls.call_occurrences.iter().all(|site| calls.array_extent_operand(site.ordinal).is_some());
                     for row in &mut path.0 {
                         let extent = match (&literal, lexical) {
-                            (Some(value), _) => Rc::clone(value),
+                            (Some(value), _) => RuntimeArrayExtent::Observed(Rc::clone(value)),
+                            (None, Some(axis)) if immutable_extent => {
+                                row.get(axis)?;
+                                RuntimeArrayExtent::ImmutableAxis(axis)
+                            }
                             (None, Some(axis)) if row.affine.is_none() && !row.has_closed_radix() => {
                                 let value = row.get(axis)?;
                                 value.singleton_value()?;
-                                Rc::clone(value)
+                                RuntimeArrayExtent::Observed(Rc::clone(value))
                             }
                             _ => return None,
                         };
@@ -12121,11 +12155,19 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         if receiver.ty != ScalarType::U64 || !outputs.secondary.is_empty() { return None; }
                         let identity = structure.projected_integer_locals.get(&(block, item.position))?;
                         for row in &mut path.0 {
-                            let value = match extent {
-                                PreparedArrayExtent::Fixed(value) => Rc::new(IntegerSet::singleton(&BigInt::from(value))),
-                                PreparedArrayExtent::Runtime(owner) => Rc::clone(row.runtime_array_extents.as_ref()?.get(owner)?),
-                            };
-                            row.cells.push(value);
+                            match extent {
+                                PreparedArrayExtent::Fixed(value) =>
+                                    row.cells.push(Rc::new(IntegerSet::singleton(&BigInt::from(value)))),
+                                PreparedArrayExtent::Runtime(owner) => {
+                                    match row.runtime_array_extents.as_ref()?.get(owner)? {
+                                        RuntimeArrayExtent::Observed(value) => row.cells.push(Rc::clone(value)),
+                                        RuntimeArrayExtent::ImmutableAxis(axis) => {
+                                            let (axis,value) = (*axis,Rc::clone(row.get(*axis)?));
+                                            row.append_alias(axis,value);
+                                        }
+                                    }
+                                }
+                            }
                         }
                         roots.add(identity, &receiver.ty);
                         continue;
@@ -13901,7 +13943,8 @@ impl<'a> ExactCallCursor<'a> {
             CheckedAccessOperands::RuntimeIndex { .. } => {
                 let (read_place, owner, index) = calls.runtime_index_read_shape(read)?;
                 if read_place != place { return None; }
-                let extent_at = |row: &IntegerRow| row.runtime_array_extents.as_ref()?.get(owner)?.singleton_value().cloned();
+                let extent_at = |row: &IntegerRow| row.runtime_array_extents.as_ref()?.get(owner)?
+                    .values(row)?.singleton_value().cloned();
                 let (first, remaining) = self.block.path.0.split_first()?;
                 let extent = extent_at(first)?;
                 if remaining.iter().any(|row| extent_at(row).as_ref() != Some(&extent)) { return None; }

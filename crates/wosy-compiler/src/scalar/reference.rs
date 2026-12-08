@@ -9260,8 +9260,15 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                         if declaration.source.project == source.project && declaration.source.package == source.package =>
                     {
                         self.checked_call_signatures.get(&call).is_some_and(|signature| {
-                            let [output] = signature.outputs.outputs.as_slice() else { return false; };
                             if !signature.parameters.get(slot).is_some_and(is_integer_type) { return false; }
+                            let outputs = signature.outputs.outputs.as_slice();
+                            if outputs.len() > 1 && outputs.iter().all(|output| is_integer_type(&output.ty)) {
+                                // Record the exact typed argument. The grouped
+                                // initializer independently authenticates the
+                                // provider, receiving prefix, and namespace.
+                                return true;
+                            }
+                            let [output] = outputs else { return false; };
                             // Local ordinary initializers need the same
                             // checked actual slot as proof-observed calls.
                             // Do not give a qualified/indirect call new
