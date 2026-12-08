@@ -1048,8 +1048,10 @@ impl TailConditionalTyping<'_> {
         inference: &mut ScalarInferenceBuilder<'_>,
     ) {
         for receiver in &binding.receivers {
+            let records = matches!(binding.receivers.as_slice(), [_])
+                && matches!(binding.value, ScalarExpression::StructLiteral { .. });
             self.validate_array_allocator_selection(
-                &receiver.ty, receiver.allocator.as_ref(), scope, diagnostics, inference,
+                &receiver.ty, records, receiver.allocator.as_ref(), scope, diagnostics, inference,
             );
         }
     }
@@ -1057,15 +1059,18 @@ impl TailConditionalTyping<'_> {
     fn validate_array_allocator_selection(
         self,
         destination: &ScalarType,
+        records: bool,
         qualifier: Option<&ScalarExpression>,
         scope: &BTreeMap<String, ScalarType>,
         diagnostics: &mut Vec<Diagnostic>,
         inference: &mut ScalarInferenceBuilder<'_>,
     ) {
         let Some(allocator @ ScalarExpression::Name { name, span }) = qualifier else { return };
-        if !matches!(destination, ScalarType::RuntimeArray { .. }) {
+        if !matches!(destination, ScalarType::RuntimeArray { .. })
+            && !(records && matches!(destination, ScalarType::Struct(_)))
+        {
             diagnostics.push(self.diagnostic("B0003",
-                "qualified materialization currently requires runtime array storage", *span));
+                "qualified materialization needs an independent physical destination", *span));
             return;
         }
         let Some(ty @ ScalarType::Struct(id)) = scope.get(name) else {
@@ -1079,11 +1084,9 @@ impl TailConditionalTyping<'_> {
             Self::Module { modules, .. } => modules.iter().flat_map(|m| m.structs)
                 .find(|record| &record.id == id),
         };
-        if !record.is_some_and(|record| allocator_protocol_field(record, "alloc").is_some()
-            && allocator_protocol_field(record, "free").is_some())
-        {
+        if !record.is_some_and(|record| allocator_protocol(record).is_some()) {
             diagnostics.push(self.diagnostic("B0003",
-                "this runtime array allocator requires exact alloc and free callable fields", *span));
+                "allocator requires exact alloc and free or free_all callable fields", *span));
         }
     }
 
@@ -5964,7 +5967,7 @@ fn check_expression_type_in_module_expected(
             };
             initialized.insert(field.name.clone());
             TailConditionalTyping::Module { module, modules }.validate_array_allocator_selection(
-                &declared.ty, field.allocator.as_ref(), scope, diagnostics, inference,
+                &declared.ty, false, field.allocator.as_ref(), scope, diagnostics, inference,
             );
             let prior_diagnostics = diagnostics.len();
             let actual = expression_type_in_module_expected(
@@ -11551,7 +11554,7 @@ fn check_expression_type_expected(
                 };
                 initialized.insert(field.name.clone());
                 TailConditionalTyping::Program(program).validate_array_allocator_selection(
-                    &declared.ty, field.allocator.as_ref(), scope, diagnostics, inference,
+                    &declared.ty, false, field.allocator.as_ref(), scope, diagnostics, inference,
                 );
                 let actual = expression_type_expected(
                     &field.value,

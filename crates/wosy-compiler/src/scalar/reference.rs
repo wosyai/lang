@@ -24,6 +24,7 @@ pub(super) mod self_tail;
 mod input_tests;
 mod callable_provenance;
 mod closure_placement;
+mod region_obligations;
 
 #[cfg(test)]
 pub(super) mod call_site_comparisons {
@@ -370,6 +371,7 @@ pub(super) struct ReferenceFlowBuilder<'a> {
     projected_expression_outputs: HashMap<OccurrenceOrdinal, Vec<CfgPointId>>,
     checked_literal_fields: HashMap<OccurrenceOrdinal, Vec<(ScalarStructFieldId, CfgPointId)>>,
     origin_index: ReferenceOriginIndex,
+    region_plan: region_obligations::RegionPlan,
     pub(super) cfg: ScalarReferenceCfg,
     pub(super) next_scope: usize,
     pub(super) cursor: Option<CfgPointId>,
@@ -481,6 +483,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             projected_expression_outputs: HashMap::new(),
             checked_literal_fields: HashMap::new(),
             origin_index: ReferenceOriginIndex::default(),
+            region_plan: region_obligations::RegionPlan::default(),
             cfg: ScalarReferenceCfg {
                 primary_call_points: HashMap::new(),
                 indirect_checked_returns: BTreeSet::new(),
@@ -497,6 +500,18 @@ impl<'a> ReferenceFlowBuilder<'a> {
             next_scope: 0,
             cursor: None,
         }
+    }
+
+    fn exact_local_region(
+        &self, expression: &ScalarExpression, occurrence: OccurrenceOrdinal,
+    ) -> Result<Option<ReferenceBindingId>, ReferenceAnalysisError> {
+        let ScalarExpression::Name { name, span } = expression else { return Ok(None) };
+        let binding = match self.prepared_name_identity(occurrence, *span)? {
+            Some(PlainNameIdentity::Lexical(binding)) => Some(binding),
+            None => self.names.get(name),
+            _ => None,
+        };
+        Ok(binding.filter(|id| self.region_plan.local_owners.contains_key(*id)).cloned())
     }
 
     fn assignment_output_types(
@@ -2041,7 +2056,18 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     target: ResolvedCallTarget::ModuleCallable { concrete: ConcreteCallSelection::Declaration, .. }, ..
                 }) && signature.is_some_and(|signature|
                     aggregate::neutral_array_signature(&signature.parameters, &signature.outputs));
+                let retire_region = if matches!(call, CfgPointKind::Call {
+                    target: ResolvedCallTarget::Core(CoreOperationId::FreeAll), ..
+                }) {
+                    if let [argument] = arguments.as_slice() {
+                        let owner_occurrence = self.expression_ordinal(parent, OccurrenceEdge::CallArgument(0));
+                        self.exact_local_region(argument, owner_occurrence)?
+                    } else { None }
+                } else { None };
                 let id = self.point_with_origins(call, span, scope, cast_origins.clone());
+                if let Some(owner) = retire_region {
+                    self.region_plan.retire.insert(id, owner);
+                }
                 if let Some(receipt) = selected {
                     self.proof_points.indirect_selections.observe(id, receipt);
                 }
@@ -3985,7 +4011,47 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         kind: ReferenceBindingKind::Declared,
                     };
                     self.binding_types.insert(id.clone(), receiver.ty.clone());
-                    if binding.is_allocation {
+                    if let ScalarType::Struct(structure) = &receiver.ty {
+                        if matches!(primary, ScalarExpression::StructLiteral { .. }) && self.structs.iter()
+                            .find(|record| &record.id == structure)
+                            .and_then(super::allocator_protocol)
+                            .is_some_and(|protocol| matches!(protocol.release, super::AllocatorReleaseMode::Region(_)))
+                        {
+                            self.region_plan.local_owners.insert(id.clone(), scope);
+                        }
+                    }
+                    if let Some(qualifier) = binding.receivers.first().and_then(|receiver| receiver.allocator.as_ref()) {
+                        let key = (OccurrenceParent::Block(ordinal),
+                            OccurrenceEdge::BindingAllocator { item: item_index, position: 0 });
+                        if let Some(OccurrenceNode::Expression(occurrence)) = calls.structure.edges.get(&key) {
+                            if let Some(owner) = self.exact_local_region(qualifier, *occurrence)? {
+                                self.region_plan.members.insert(id.clone(), owner);
+                            } else if let Some(ScalarType::Struct(structure)) = calls.structure.checked_types.expressions.get(occurrence) {
+                                if self.structs.iter().find(|record| &record.id == structure)
+                                    .and_then(super::allocator_protocol)
+                                    .is_some_and(|protocol| matches!(protocol.release, super::AllocatorReleaseMode::Region(_)))
+                                {
+                                    return Err(self.missing_context(expression_span(qualifier),
+                                        ReferenceAnalysisErrorReason::RegionOwnerOutsideFlow));
+                                }
+                            }
+                        }
+                    }
+                    if matches!(receiver.ty, ScalarType::RuntimeArray { .. }) {
+                        if let ScalarExpression::Name { name, span } = primary {
+                            let source = match self.prepared_name_identity(primary_ordinal, *span)? {
+                                Some(PlainNameIdentity::Lexical(source)) => Some(source),
+                                None => self.names.get(name),
+                                _ => None,
+                            };
+                            if let Some(owner) = source.and_then(|source| self.region_plan.members.get(source)).cloned() {
+                                self.region_plan.members.insert(id.clone(), owner);
+                            }
+                        }
+                    }
+                    if binding.is_allocation || (matches!(receiver.ty, ScalarType::Struct(_))
+                        && binding.receivers.first().is_some_and(|authored| authored.allocator.is_some()))
+                    {
                         self.cfg.allocations.insert(id.clone());
                     } else if matches!(receiver.ty, ScalarType::RuntimeArray { .. }) {
                         self.cfg.array_receiver_release_candidates.insert(id.clone());
@@ -11370,6 +11436,21 @@ fn build_reference_body_cfg(
             &mut aggregate,
         ));
         let provisional = transfer_reference_facts((&mut builder.cfg).into(), &BTreeMap::new(), &HashMap::new(), flow, None);
+        let region_events = builder.region_plan.events(&builder.cfg);
+        if !region_events.is_empty() {
+            errors.extend(region_obligations::analyze(&builder.cfg, &region_events).into_iter().map(|(point, error)| {
+                let reason = match error {
+                    region_obligations::Error::MissingRetirement => ReferenceAnalysisErrorReason::RegionReleaseMissing,
+                    region_obligations::Error::ReleasedOrTransferred => ReferenceAnalysisErrorReason::RegionReleaseRepeated,
+                    region_obligations::Error::RetiringRegionMember => ReferenceAnalysisErrorReason::RegionMemberRequiresFreeAll,
+                    _ => ReferenceAnalysisErrorReason::RegionOwnerOutsideFlow,
+                };
+                ReferenceAnalysisError::MissingContext {
+                    source_span: builder.cfg.points[point.0].source_span.clone(),
+                    reason,
+                }
+            }));
+        }
         if provisional.is_empty() {
             for &(end, _) in &builder.aggregate_facts.checked_producer_arms {
                 aggregate.checked_producer_backing.entry(end).or_insert(aggregate::CheckedProducerBacking::Unknown);

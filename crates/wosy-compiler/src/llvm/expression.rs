@@ -1370,8 +1370,10 @@ fn emit_core_invalidation<'ctx, 'module>(
         for (name, selected) in owners {
             let (slot, ty) = state.storage.get(&name).cloned()
                 .ok_or_else(|| format!("missing checked release storage for {name}"))?;
-            if !matches!(ty, ScalarType::RuntimeArray { .. })
-                || state.runtime_array_owners.get(&name) != Some(&true)
+            let object = state.storage.named_object_owners.get(&slot).copied();
+            if object.is_none()
+                && (!matches!(ty, ScalarType::RuntimeArray { .. })
+                    || state.runtime_array_owners.get(&name) != Some(&true))
             {
                 return Err(format!("checked core.free requires an owning allocation: {name}"));
             }
@@ -1387,6 +1389,14 @@ fn emit_core_invalidation<'ctx, 'module>(
             } else {
                 None
             };
+            if let Some((object, live)) = object {
+                object.finish(context, state, live, &ty)?;
+                if let Some((_, next)) = next {
+                    state.builder.build_unconditional_branch(next).map_err(builder_error)?;
+                    state.builder.position_at_end(next);
+                }
+                continue;
+            }
             let descriptor = state.builder.build_load(
                 super::runtime_array::descriptor_type(context), slot, "checked_release_descriptor",
             ).map_err(builder_error)?.into_struct_value();
@@ -1536,6 +1546,7 @@ fn emit_core_free_all<'ctx, 'module>(
         .ok_or("checked allocator lost its exact free_all field")?;
     let (field_id, signature) = (field.id.clone(), field.ty.clone());
     let base = take_basic(path.emit(context, state, allocator)?)?.into_pointer_value();
+    ownership::finish_region_members(context, state, base)?;
     let location = memory::resolved_field_pointer(context, state, base, &field_id)?;
     callable_value::invoke(context, state, location, &signature, span, &[], project)
 }

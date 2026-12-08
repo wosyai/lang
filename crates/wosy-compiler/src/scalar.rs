@@ -748,6 +748,10 @@ pub enum ReferenceAnalysisErrorReason {
     MissingCheckedReferenceOrigin,
     MissingRequiredDereferenceOrigin,
     UnwrittenRawPointerRead,
+    RegionReleaseMissing,
+    RegionReleaseRepeated,
+    RegionMemberRequiresFreeAll,
+    RegionOwnerOutsideFlow,
     FallibleArrayRequiresMaterialization,
     MoveFromArrayElement,
     MovedPlace,
@@ -766,6 +770,10 @@ impl ReferenceAnalysisErrorReason {
             Self::MissingCheckedReferenceOrigin => "missing checked-reference origin",
             Self::MissingRequiredDereferenceOrigin => "missing required dereference origin",
             Self::UnwrittenRawPointerRead => "raw pointer read before an assignment on this path",
+            Self::RegionReleaseMissing => "allocator region must be retired once on this terminating path",
+            Self::RegionReleaseRepeated => "allocator region already retired or transferred on this path",
+            Self::RegionMemberRequiresFreeAll => "this allocation must be retired by its region owner",
+            Self::RegionOwnerOutsideFlow => "allocator region owner is not established for this operation",
             Self::FallibleArrayRequiresMaterialization => "fallible array used without proving allocation succeeded",
             Self::MoveFromArrayElement => "array elements cannot be moved individually",
             Self::MovedPlace => "read or move of unavailable place",
@@ -1509,6 +1517,28 @@ pub(crate) fn allocator_protocol_field<'a>(
             && parameters.iter().zip(params).all(|(a, b)| scalar_type_equal(a, b))
             && scalar_type_equal(&output.ty, result)
     })
+}
+
+/// Protocol chosen by checked field identity. A free-all-only record never
+/// turns into the standard allocator just because there is no individual free.
+pub(crate) enum AllocatorReleaseMode<'a> {
+    Individual(&'a ScalarStructField),
+    Region(&'a ScalarStructField),
+}
+
+pub(crate) struct AllocatorProtocol<'a> {
+    pub(crate) allocate: &'a ScalarStructField,
+    pub(crate) release: AllocatorReleaseMode<'a>,
+}
+
+pub(crate) fn allocator_protocol(record: &ScalarStruct) -> Option<AllocatorProtocol<'_>> {
+    let allocate = allocator_protocol_field(record, "alloc")?;
+    let release = if let Some(free) = allocator_protocol_field(record, "free") {
+        AllocatorReleaseMode::Individual(free)
+    } else {
+        AllocatorReleaseMode::Region(allocator_protocol_field(record, "free_all")?)
+    };
+    Some(AllocatorProtocol { allocate, release })
 }
 
 pub(crate) fn scalar_type_equal(left: &ScalarType, right: &ScalarType) -> bool {

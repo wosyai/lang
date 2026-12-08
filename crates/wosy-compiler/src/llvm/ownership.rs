@@ -844,8 +844,22 @@ pub(super) fn release_scope_inline_array_owners<'ctx, 'module>(
     for (name, (pointer, ty)) in state.storage.introduced_in(scope) {
         let owned_by_capture_cell = state.capture_lifetimes.as_ref()
             .is_some_and(|lifetime| lifetime.names_managed_slot(pointer));
-        if memory::uses_address_value(&ty, state.layouts) && !escaped.contains(&name) && !owned_by_capture_cell {
+        if memory::uses_address_value(&ty, state.layouts) && !escaped.contains(&name)
+            && !owned_by_capture_cell && !state.storage.named_object_owners.contains_key(&pointer) {
             runtime_array::drop_inline_owners(context, state, pointer, &ty)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn release_scope_named_objects<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    scope: &StorageScope,
+) -> Result<(), String> {
+    for (_, (pointer, ty)) in state.storage.introduced_in(scope) {
+        if let Some((allocation, live)) = state.storage.named_object_owners.remove(&pointer) {
+            allocation.finish(context, state, live, &ty)?;
         }
     }
     Ok(())
@@ -1186,7 +1200,7 @@ pub(super) fn emit_runtime_array_allocation<'ctx, 'module>(
     element: &ScalarType,
     length: inkwell::values::IntValue<'ctx>,
 ) -> Result<PointerValue<'ctx>, String> {
-    emit_array_backing(context, state, element, length, None, AllocationFailure::Panic).map(|(pointer, _)| pointer)
+    emit_physical_backing(context, state, element, length, None, AllocationFailure::Panic).map(|(pointer, _)| pointer)
 }
 
 /// The qualifier is resolved in the binding's lexical environment. Capture a
@@ -1197,7 +1211,8 @@ pub(super) fn emit_runtime_array_allocation<'ctx, 'module>(
 pub(super) struct ArrayAllocatorSelection<'ctx> {
     slot: PointerValue<'ctx>,
     alloc_offset: u64,
-    free_offset: u64,
+    release_offset: u64,
+    region_only: bool,
 }
 
 pub(super) fn select_array_allocator<'ctx>(
@@ -1215,13 +1230,50 @@ pub(super) fn select_array_allocator<'ctx>(
         return Err("checked allocator instance lost its structure type".into());
     };
     let record = structure(state.structs, id)?;
-    let offset = |name| {
-        let field = crate::scalar::allocator_protocol_field(record, name)
-            .ok_or_else(|| format!("missing checked allocator {name}"))?;
+    let protocol = crate::scalar::allocator_protocol(record)
+        .ok_or("missing allocator protocol after type checking")?;
+    let offset = |field: &crate::ScalarStructField| {
         state.layouts.field(&field.id).and_then(|layout| layout.offset)
-            .ok_or_else(|| format!("missing checked allocator field layout: {name}"))
+            .ok_or_else(|| format!("missing checked allocator field layout: {}", field.name))
     };
-    Ok(Some(ArrayAllocatorSelection { slot, alloc_offset: offset("alloc")?, free_offset: offset("free")? }))
+    let (release, region_only) = match protocol.release {
+        crate::scalar::AllocatorReleaseMode::Individual(field) => (field, false),
+        crate::scalar::AllocatorReleaseMode::Region(field) => (field, true),
+    };
+    Ok(Some(ArrayAllocatorSelection { slot, alloc_offset: offset(protocol.allocate)?,
+        release_offset: offset(release)?, region_only }))
+
+}
+
+pub(super) fn associate_regional_storage<'ctx>(
+    state: &mut EmitState<'ctx, '_>,
+    slot: PointerValue<'ctx>,
+    ty: &ScalarType,
+    allocator: Option<&ScalarExpression>,
+) -> Result<(), String> {
+    if let Some(selection) = select_array_allocator(state, allocator)?.filter(|selection| selection.region_only) {
+        state.storage.region_members.push((slot, selection.slot, ty.clone()));
+    }
+    Ok(())
+}
+
+/// Run typed destructors while the region backing remains accessible. A
+/// region member has no individual backing-deallocation entry.
+pub(super) fn finish_region_members<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    owner: PointerValue<'ctx>,
+) -> Result<(), String> {
+    let members = state.storage.region_members.iter().rev()
+        .filter(|(_, region, _)| *region == owner).cloned().collect::<Vec<_>>();
+    for (slot, _, ty) in members {
+        if let Some((allocation, live)) = state.storage.named_object_owners.get(&slot).copied() {
+            allocation.finish(context, state, live, &ty)?;
+        } else {
+            runtime_array::drop_inline_owners(context, state, slot, &ty)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn emit_array_binding_backing<'ctx, 'module>(
@@ -1258,7 +1310,7 @@ fn describe_array_attempt<'ctx, 'module>(
     qualifier: Option<ArrayAllocatorSelection<'ctx>>,
     failure: AllocationFailure,
 ) -> Result<(PointerValue<'ctx>, StructValue<'ctx>), String> {
-    let (pointer, release) = emit_array_backing(context, state, element, length, qualifier, failure)?;
+    let (pointer, release) = emit_physical_backing(context, state, element, length, qualifier, failure)?;
     let length = if matches!(failure, AllocationFailure::Nullable) {
         let present = state.builder.build_is_not_null(pointer, "array_materialized").map_err(builder_error)?;
         state.builder.build_select(present, length, context.i64_type().const_zero(), "array_length_or_zero")
@@ -1274,7 +1326,100 @@ fn describe_array_attempt<'ctx, 'module>(
     Ok((pointer, descriptor))
 }
 
-fn emit_array_backing<'ctx, 'module>(
+/// A materialized nominal object has one physical element, but no runtime
+/// array descriptor. Keep its exact release callback separate from its value.
+#[derive(Clone, Copy)]
+pub(super) struct NamedObjectStorage<'ctx> {
+    pub(super) pointer: PointerValue<'ctx>,
+    pub(super) release: runtime_array::AllocatorRelease<'ctx>,
+}
+
+impl<'ctx> NamedObjectStorage<'ctx> {
+    pub(super) fn live_flag(
+        self, context: &'ctx Context, state: &mut EmitState<'ctx, '_>,
+    ) -> Result<PointerValue<'ctx>, String> {
+        let flag = entry_alloca(state, context.bool_type().into(), "object_release_live")?;
+        let present = state.builder.build_is_not_null(self.pointer, "object_materialized")
+            .map_err(builder_error)?;
+        state.builder.build_store(flag, present).map_err(builder_error)?;
+        Ok(flag)
+    }
+
+    /// A caller may retire this owner earlier with core.free. Scope cleanup
+    /// uses the same flag, so distinct runtime paths do not retire it twice.
+    pub(super) fn finish(
+        self, context: &'ctx Context, state: &mut EmitState<'ctx, '_>,
+        flag: PointerValue<'ctx>, ty: &ScalarType,
+    ) -> Result<(), String> {
+        let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+            .ok_or("owning object outside function")?;
+        let release = context.append_basic_block(function, "object_release");
+        let resume = context.append_basic_block(function, "object_release_done");
+        let active = state.builder.build_load(context.bool_type(), flag, "object_still_owned")
+            .map_err(builder_error)?.into_int_value();
+        state.builder.build_conditional_branch(active, release, resume).map_err(builder_error)?;
+        state.builder.position_at_end(release);
+        runtime_array::drop_inline_owners(context, state, self.pointer, ty)?;
+        runtime_array::call_captured_release(context, state, self.pointer, self.release)?;
+        state.builder.build_store(flag, context.bool_type().const_zero()).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(resume).map_err(builder_error)?;
+        state.builder.position_at_end(resume);
+        Ok(())
+    }
+}
+
+pub(super) fn materialize_named_object<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    ty: &ScalarType,
+    selection: ArrayAllocatorSelection<'ctx>,
+    fallible: bool,
+) -> Result<NamedObjectStorage<'ctx>, String> {
+    let mode = if fallible { AllocationFailure::Nullable } else { AllocationFailure::Panic };
+    let (pointer, release) = emit_physical_backing(
+        context, state, ty, context.i64_type().const_int(1, false), Some(selection), mode,
+    )?;
+    Ok(NamedObjectStorage { pointer, release: release.ok_or("named storage lost its selected release")? })
+}
+
+/// Install a record in the selected physical storage only after allocation
+/// succeeds. Passing the final place to the literal lowering leaves the
+/// record's fields in that storage, not in a temporary copied into it.
+pub(super) fn install_named_record<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    receiver: &crate::ScalarOutputReceiver,
+    fields: &[crate::ScalarStructLiteralField],
+    path: super::expression::ExpressionPath<'_>,
+    fallible: bool,
+) -> Result<(), String> {
+    let selection = select_array_allocator(state, receiver.allocator.as_ref())?
+        .ok_or("named record has no checked allocator selection")?;
+    let storage = materialize_named_object(context, state, &receiver.ty, selection, fallible)?;
+    let live = storage.live_flag(context, state)?;
+    if fallible {
+        let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+            .ok_or("record initializer outside a function")?;
+        let write = context.append_basic_block(function, "object_initialize");
+        let resume = context.append_basic_block(function, "object_attempt_done");
+        let present = state.builder.build_load(context.bool_type(), live, "object_constructor_destination")
+            .map_err(builder_error)?.into_int_value();
+        state.builder.build_conditional_branch(present, write, resume).map_err(builder_error)?;
+        state.builder.position_at_end(write);
+        memory::emit_struct_literal_at(context, state, &receiver.ty, fields, path, storage.pointer)?;
+        state.builder.build_unconditional_branch(resume).map_err(builder_error)?;
+        state.builder.position_at_end(resume);
+    } else {
+        memory::emit_struct_literal_at(context, state, &receiver.ty, fields, path, storage.pointer)?;
+    }
+    state.storage.insert_with_token(receiver.name.clone(), (storage.pointer, receiver.ty.clone()),
+        Some(receiver.name_span));
+    state.storage.named_object_owners.insert(storage.pointer, (storage, live));
+    associate_regional_storage(state, storage.pointer, &receiver.ty, receiver.allocator.as_ref())?;
+    Ok(())
+}
+
+fn emit_physical_backing<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     element: &ScalarType,
@@ -1332,10 +1477,21 @@ fn emit_array_backing<'ctx, 'module>(
     let align = integer.const_int(alignment, false);
     let (allocation, release) = match qualifier {
         Some(selection) => {
+            if selection.region_only && state.body_call_nodes.is_none() {
+                return Err("regional allocation has no validated owner in initialization flow".into());
+            }
             let slot = memory::byte_layout_field_pointer(context, state, selection.slot, selection.alloc_offset, "alloc")?;
             let (entry, environment) = load_allocator_field(context, state, slot)?;
-            let free_slot = memory::byte_layout_field_pointer(context, state, selection.slot, selection.free_offset, "free")?;
-            let (free_code, free_env) = load_allocator_field(context, state, free_slot)?;
+            let free_slot = memory::byte_layout_field_pointer(context, state, selection.slot,
+                selection.release_offset, if selection.region_only { "free_all" } else { "free" })?;
+            let (selected_release, free_env) = load_allocator_field(context, state, free_slot)?;
+            let free_code = if selection.region_only {
+                // A live callback view with no individual deallocation entry
+                // is a region member, distinct from a standard allocation.
+                selected_release.get_type().const_null()
+            } else {
+                selected_release
+            };
             let runtime = closure_runtime::CaptureRuntime::link(context, state.module)?;
             let alloc_root = runtime.retain_selected_view(state.builder, environment)?;
             // Snapshot the owner callback before running user code. Allocation

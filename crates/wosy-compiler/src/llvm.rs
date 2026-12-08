@@ -128,6 +128,8 @@ struct StorageBindings<'ctx> {
     // This tracks authored destination slots, not names or type-wide policy.
     // Scope undo never reuses the LLVM identity of a retired declaration.
     fallible_slots: HashSet<PointerValue<'ctx>>,
+    named_object_owners: HashMap<PointerValue<'ctx>, (ownership::NamedObjectStorage<'ctx>, PointerValue<'ctx>)>,
+    region_members: Vec<(PointerValue<'ctx>, PointerValue<'ctx>, ScalarType)>,
     undo: Vec<(String, Option<StorageBinding<'ctx>>, Option<wosy_syntax::ByteSpan>)>,
     scoped: bool,
 }
@@ -207,6 +209,11 @@ impl<'ctx> StorageBindings<'ctx> {
     }
 
     fn leave_scope(&mut self, scope: StorageScope) {
+        if !self.region_members.is_empty() {
+            let local = self.introduced_in(&scope).into_iter()
+                .map(|(_, (slot, _))| slot).collect::<HashSet<_>>();
+            self.region_members.retain(|(slot, _, _)| !local.contains(slot));
+        }
         while self.undo.len() > scope.undo_start {
             let (name, previous, previous_token) = self.undo.pop().expect("pending storage change");
             match previous_token {
@@ -2345,6 +2352,7 @@ fn install_local_runtime_array<'ctx, 'module>(
     }
     state.runtime_array_live.insert(receiver.name.clone(), live);
     state.storage.insert_with_token(receiver.name.clone(), (slot, receiver.ty.clone()), token);
+    ownership::associate_regional_storage(state, slot, &receiver.ty, receiver.allocator.as_ref())?;
     state.runtime_array_owners.insert(receiver.name.clone(), true);
     state.runtime_array_allocations.insert(receiver.name.clone(), false);
     Ok(())
@@ -2642,6 +2650,10 @@ fn store_binding_outputs<'ctx, 'module>(
         if binding.fallible_allocation_span.is_some() {
             state.storage.fallible_slots.insert(slot);
         }
+        if matches!(ty, ScalarType::RuntimeArray { .. }) {
+            let receiver = binding.receivers.get(position).ok_or("missing typed array receiver")?;
+            ownership::associate_regional_storage(state, slot, ty, receiver.allocator.as_ref())?;
+        }
         transition_runtime_array_binding_initialization(state, name, ty, &binding.value, position)?;
         transition_automatic_return_result_binding_initialization(
             state,
@@ -2819,6 +2831,16 @@ fn transition_runtime_array_binding_initialization(
     state.runtime_array_allocations.insert(name.into(), false);
     if owns {
         if let Some(source) = provenance.source_name.filter(|source| source != name) {
+            if let (Some((old, _)), Some((new, _))) =
+                (state.storage.get(&source), state.storage.get(name))
+            {
+                let (old, new) = (*old, *new);
+                for (member, _, _) in &mut state.storage.region_members {
+                    if *member == old {
+                        *member = new;
+                    }
+                }
+            }
             state.runtime_array_owners.insert(source, false);
         }
     }
@@ -4208,6 +4230,8 @@ fn emit_block_at<'ctx, 'module>(
     aggregate_transfer::release_scope(context, state, block)?;
     release_scope_runtime_array_owners(context, state, &runtime_array_owners)?;
     ownership::release_scope_inline_array_owners(context, state, block, &storage_scope)?;
+    // Retire a selected physical object separately from its nested values.
+    ownership::release_scope_named_objects(context, state, &storage_scope)?;
     if matches!(emission, BlockEmission::Return(_)) {
         aggregate_transfer::release_checked_backing(context, state)?;
     }
@@ -4323,6 +4347,8 @@ fn emit_project_block_at<'ctx, 'module>(
     aggregate_transfer::release_scope(context, state, block)?;
     release_scope_runtime_array_owners(context, state, &runtime_array_owners)?;
     ownership::release_scope_inline_array_owners(context, state, block, &storage_scope)?;
+    // Retire a selected physical object separately from its nested values.
+    ownership::release_scope_named_objects(context, state, &storage_scope)?;
     if matches!(emission, BlockEmission::Return(_)) {
         aggregate_transfer::release_checked_backing(context, state)?;
     }
@@ -6630,6 +6656,15 @@ fn emit_block_item<'ctx, 'module>(
                 install_unwritten_raw_local(context, state, binding)?;
                 return Ok(EmitValue::Unit);
             }
+            if let ([receiver], ScalarExpression::StructLiteral { fields, .. }) =
+                (binding.receivers.as_slice(), &binding.value)
+            {
+                if receiver.allocator.is_some() && matches!(receiver.ty, ScalarType::Struct(_)) {
+                    ownership::install_named_record(context, state, receiver, fields,
+                        expression::ExpressionPath::Single, binding.fallible_allocation_span.is_some())?;
+                    return Ok(EmitValue::Unit);
+                }
+            }
             let value = emit_binding_value(context, state, binding)?;
             store_binding_outputs(context, state, binding, value)?;
             Ok(EmitValue::Unit)
@@ -6659,6 +6694,15 @@ fn emit_project_block_item<'ctx, 'module>(
             if binding.is_raw_uninitialized() {
                 install_unwritten_raw_local(context, state, binding)?;
                 return Ok(EmitValue::Unit);
+            }
+            if let ([receiver], ScalarExpression::StructLiteral { fields, .. }) =
+                (binding.receivers.as_slice(), &binding.value)
+            {
+                if receiver.allocator.is_some() && matches!(receiver.ty, ScalarType::Struct(_)) {
+                    ownership::install_named_record(context, state, receiver, fields,
+                        expression::ExpressionPath::Project { module, modules }, binding.fallible_allocation_span.is_some())?;
+                    return Ok(EmitValue::Unit);
+                }
             }
             if binding.is_allocation {
                 let receiver = binding
