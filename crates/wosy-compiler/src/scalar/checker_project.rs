@@ -17925,17 +17925,23 @@ fn closed_fixed_float_read(
 
 #[cfg(feature = "internal-checker")]
 fn closed_ordinary_arithmetic_unit(body: &FunctionCallSites) -> bool {
-    ordinary_unit_arithmetic_effect(body).is_some()
+    ordinary_unit_arithmetic_effect(body, false).is_some()
+}
+
+#[cfg(feature = "internal-checker")]
+pub(super) fn closed_additive_history_unit(body: &FunctionCallSites) -> bool {
+    matches!(ordinary_unit_arithmetic_effect(body, true),
+        Some(super::checker_flow::HistoryFrameEffects::ClosedAdditiveUnit))
 }
 
 #[cfg(feature = "internal-checker")]
 fn ordinary_unit_arithmetic_effect(
-    body: &FunctionCallSites,
+    body: &FunctionCallSites, follow_calls: bool,
 ) -> Option<super::checker_flow::HistoryFrameEffects<'static>> {
     use super::reference::{CheckerOrdinaryScalarLocalKind as Local, CheckerOrdinaryIntegerOperand as Operand};
     use super::checker_flow::HistoryFrameEffects as Effect;
     if !body.checker_returns_unit() || !body.checker_closed_calling_frame()
-        || body.contextual_formal().is_some() || !body.call_occurrences.is_empty()
+        || body.contextual_formal().is_some() || (!follow_calls && !body.call_occurrences.is_empty())
         || !body.callable_escapes.is_empty() || !body.structure.module_storage_uses.is_empty()
         || body.structure.checker_directives.is_empty()
         || body.structure.blocks.iter().any(|block| block.unsafe_context)
@@ -17966,7 +17972,35 @@ fn ordinary_unit_arithmetic_effect(
             _ => only_additive = false,
         }
     }
-    if radix { return Some(Effect::ClosedRadixUnit); }
+    if radix {
+        return body.call_occurrences.is_empty().then_some(Effect::ClosedRadixUnit);
+    }
+    if follow_calls && !body.call_occurrences.is_empty() {
+        use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent, PlainNameIdentity};
+        let formals = body.boundary.checker_parameter_bindings.as_deref()?;
+        for occurrence in &body.call_occurrences {
+            let site = occurrence.ordinal;
+            if !body.structure.checker_direct_targets.contains_key(&site) { return None; }
+            let signature = body.checked_call_signatures.get(&site)?;
+            if !matches!(signature.outputs.outputs.as_slice(), [result] if result.ty == ScalarType::Unit)
+                || !signature.parameters.iter().all(is_integer_type)
+            { return None; }
+            for (slot, ty) in signature.parameters.iter().enumerate() {
+                let OccurrenceNode::Expression(argument) = *body.structure.edges.get(&(
+                    OccurrenceParent::Expression(site), OccurrenceEdge::CallArgument(slot),
+                ))? else { return None; };
+                if body.structure.checked_types.expressions.get(&argument) != Some(ty) { return None; }
+                if let Some(PlainNameIdentity::Lexical(binding)) = body.prepared_plain_name(argument) {
+                    // A Unit callee returns facts about its actual inputs.
+                    // This boundary does not treat an arithmetic local as
+                    // an unrelated fresh formal or export its marginal hull.
+                    if !formals.contains(binding) { return None; }
+                } else if !body.structure.prepared_range_literals.contains_key(&argument) {
+                    return None;
+                }
+            }
+        }
+    }
     // A plain Unit branch preserves the original typed frame and retires
     // its lexical locals at the join. Value-producing branches require
     // qualified return histories; mutable and called regions are separate.
@@ -17981,7 +18015,7 @@ fn search_ordinary_arithmetic_unit(
     body: &FunctionCallSites, work: &std::cell::Cell<usize>,
     select: impl FnMut(IntegerCheckFailure<'_>, Vec<super::checker_flow::CallableHistoryStep>) -> Option<bool>,
 ) -> Option<super::checker_flow::CallableHistoryCompletion> {
-    let model = ordinary_unit_arithmetic_effect(body)?;
+    let model = ordinary_unit_arithmetic_effect(body, false)?;
     let mut spent = work.get();
     super::checker_flow::charge_call_work(&mut spent, body.occurrences.len())?;
     work.set(spent);
@@ -18900,7 +18934,7 @@ fn projected_history_children(
         .saturating_add(body.structure.checker_integer_call_locals.len())
         .saturating_add(body.structure.checker_direct_targets.len()))?;
     if !closed_callable_history_body(body) && !closed_affine_snapshot_history(body)
-        && !closed_projected_unit_guard_root(body)
+        && !closed_additive_history_unit(body) && !closed_projected_unit_guard_root(body)
         && !(ordinary_parallel_scalar_write_shape(body) && closed_actual_unit_with_scalar_history_frame(body))
     { return None; }
     let scalar_sites = body.structure.checker_integer_call_locals.values().map(|local| local.call).collect::<HashSet<_>>();
@@ -19009,7 +19043,7 @@ fn has_projected_unit_history_edge(
     while let Some(target) = pending.pop() {
         if !visited.insert(target) { continue; }
         let Some(body) = calls.function_body(target.0, target.1, None) else { continue; };
-        if !body.structure.checker_integer_call_groups.is_empty() { return true; }
+        if !body.structure.checker_integer_call_groups.is_empty() || closed_additive_history_unit(body) { return true; }
         if allow_legacy && body.boundary.parameters.iter().any(|p| matches!(p.ty, ScalarType::F32 | ScalarType::F64)) { return true; }
         for (&site, &child) in &body.structure.checker_direct_targets {
             let Some(signature) = body.checked_call_signatures.get(&site) else { continue; };

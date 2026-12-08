@@ -10991,7 +10991,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 }
                 if let Some(directive) = structure.checker_directives.get(&expression) {
                     #[cfg(feature = "internal-checker")]
-                    if COLLECT && authored_return.models_additive_frames() {
+                    if COLLECT && roots.closed_additive_guards {
 
                         use super::reference::CheckerOrdinaryBoolean as Bool;
                         let synthetic;
@@ -13471,7 +13471,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                         let result=apply_observed_integer_operator(&receiver.ty,operator,at(left)?,at(right)?)?;
                                         row.cells.push(Rc::new(IntegerSet::singleton(&result)));
                                     }
-                                } else if authored_return.models_additive_frames()
+                                } else if roots.closed_additive_guards
                                     && matches!(operation, AuthoredIntegerOperation::Add | AuthoredIntegerOperation::Subtract
                                         | AuthoredIntegerOperation::Multiply)
                                 {
