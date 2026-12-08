@@ -18118,6 +18118,7 @@ fn closed_startup_contextual_locals(body: &FunctionCallSites) -> bool {
 
 #[cfg(feature = "internal-checker")]
 fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool {
+    let grouped_extents=closed_grouped_array_extent_history(body);
     let scoped_context = body.structure.has_ordinary_contextual_places()
         && body.arms.is_empty() && body.allocation_length_calls.is_empty()
         && body.structure.checker_selected_snapshots.is_empty()
@@ -18163,6 +18164,7 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
             is_integer_type(&parameter.ty) || matches!(parameter.ty, ScalarType::F32 | ScalarType::F64)
             || (parameter.ty == ScalarType::Bool && (actual || body.checker_has_authored_match_history())))
         && body.call_occurrences.iter().all(|call| body.structure.checker_direct_targets.contains_key(&call.ordinal)
+            || (grouped_extents && body.array_extent_operand(call.ordinal).is_some())
             || (actual && (retained_bare_requirement_operand(body, call.ordinal)
                 || matches!(body.resolved_call_site(call.ordinal).map(|site| &site.target),
                     Some(ResolvedCallTarget::Core(crate::scalar::CoreOperationId::SystemPanic))))))
@@ -18217,6 +18219,25 @@ pub(super) fn closed_array_extent_history(body: &FunctionCallSites) -> bool {
         && body.structure.blocks.iter().all(|block| !block.unsafe_context)
         && !body.call_occurrences.is_empty()
         && body.call_occurrences.iter().all(|site| body.array_extent_operand(site.ordinal).is_some())
+}
+
+#[cfg(feature = "internal-checker")]
+pub(super) fn closed_grouped_array_extent_history(body:&FunctionCallSites) -> bool {
+    !body.structure.checker_runtime_array_lengths.is_empty()
+        && !body.structure.checker_integer_call_groups.is_empty()
+        && body.checker_returns_unit() && body.checker_closed_calling_frame()
+        && body.boundary.parameters.iter().all(|parameter|is_integer_type(&parameter.ty))
+        && body.callable_escapes.is_empty() && body.structure.module_storage_uses.is_empty()
+        && body.structure.blocks.iter().all(|block|!block.unsafe_context)
+        && body.call_occurrences.iter().any(|site|body.array_extent_operand(site.ordinal).is_some())
+        && body.call_occurrences.iter().all(|site| {
+            body.array_extent_operand(site.ordinal).is_some()
+                || (history_has_result_group(body,site.ordinal)
+                    && body.checked_call_signatures.get(&site.ordinal).is_some_and(|signature|
+                        signature.parameters.iter().all(is_integer_type)
+                            && signature.outputs.outputs.iter().all(|output|
+                                super::checker_flow::is_result_pair_atom(&output.ty))))
+        })
 }
 
 #[cfg(feature = "internal-checker")]
@@ -18348,7 +18369,7 @@ fn retained_bare_requirement_operand(body: &FunctionCallSites, operand: Occurren
 
 #[cfg(feature = "internal-checker")]
 fn closed_actual_unit_history_shape(body: &FunctionCallSites, bound_scalar: bool) -> bool {
-    if closed_array_extent_history(body) { return true; }
+    if closed_array_extent_history(body) || (bound_scalar && closed_grouped_array_extent_history(body)) { return true; }
     (!body.structure.has_ordinary_contextual_places() || closed_startup_contextual_locals(body))
         // The ordinary exact cursor decides branch reachability, not
         // this structural admission. It never executes a host operation.

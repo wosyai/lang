@@ -106,7 +106,8 @@ impl<'a> Machine<'a> {
             allow_symbolic_history_locals: symbolic,
             allow_projected_guard_calls: projected_guards,
             ordinary_comparison_work: (projected_guards
-                || super::super::checker_project::closed_array_extent_history(body)).then_some(0),
+                || super::super::checker_project::closed_array_extent_history(body)
+                || super::super::checker_project::closed_grouped_array_extent_history(body)).then_some(0),
             allow_ordinary_affine_overwrites: snapshots,
             allow_ordinary_contextual_places: !snapshots && body.structure.has_ordinary_contextual_places(),
             ..IntegerRoots::default() };

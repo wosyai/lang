@@ -12418,7 +12418,8 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         _ => None,
                     };
                     let immutable_extent = calls.assignments.is_empty()
-                        && calls.call_occurrences.iter().all(|site| calls.array_extent_operand(site.ordinal).is_some());
+                        && (super::checker_project::closed_grouped_array_extent_history(calls)
+                            || calls.call_occurrences.iter().all(|site| calls.array_extent_operand(site.ordinal).is_some()));
                     let capture_extent = !calls.assignments.is_empty()
                         && super::checker_project::closed_array_extent_history(calls);
                     let mut computed = None;
