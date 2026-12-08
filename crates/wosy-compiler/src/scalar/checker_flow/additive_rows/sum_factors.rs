@@ -22,7 +22,8 @@ fn compatible_basis(row: &IntegerRow, basis: &[(usize, bool)]) -> bool {
         && basis.iter().all(|(axis, _)| *axis < row.additive_parameter_count && row.canonical_axis(*axis) == *axis
             && !row.order_mentions(*axis))
         && row.additive_sum_facts.as_deref().is_none_or(|facts| facts.iter().all(|fact|
-            fact.basis.as_slice() == basis
+            nested_orientation(&fact.basis,basis).is_some()
+                || nested_orientation(basis,&fact.basis).is_some()
                 || !fact.basis.iter().any(|(axis, _)| basis.binary_search_by_key(axis, |&(axis, _)| axis).is_ok())))
 }
 
@@ -73,7 +74,7 @@ fn exact_intersection(a: &IntegerSet, b: &IntegerSet, work: &mut usize) -> Optio
 }
 
 fn compatible_shape(form: &AdditiveForm) -> Option<(Vec<(usize, bool)>, BigInt, bool)> {
-    if form.terms.len() < 3 { return None; }
+    if form.terms.len() < 2 { return None; }
     let first = form.terms.first_key_value()?.1;
     let reflected = first.sign() == num_bigint::Sign::Minus;
     let scale = if reflected { -first } else { first.clone() };
@@ -92,6 +93,8 @@ pub(super) fn visit(
     work: &mut usize, accept: &mut impl FnMut(Cow<'_, IntegerRow>, usize, &mut usize) -> Option<bool>,
 ) -> Option<Option<bool>> {
     let Some((basis, scale, reflected)) = compatible_shape(form) else { return Some(None); };
+    // A two-term sum may be observed before the containing face.
+    if basis.len()==2 && basis[0].1!=basis[1].1 && !overlaps(row,form) { return Some(None); }
     if !compatible_basis(row, &basis) { return Some(None); }
     let mut relation = relation;
     let mut limit = -&form.constant;
@@ -126,55 +129,177 @@ pub(super) fn visit(
     Some(Some(false))
 }
 
-/// Narrowing a single original term keeps the remaining joint region.
-pub(super) fn close(mut row: IntegerRow, work: &mut usize) -> Option<Option<IntegerRow>> {
-    let Some(facts) = row.additive_sum_facts.take() else { return Some(Some(row)); };
-    let mut retained = Vec::with_capacity(facts.len());
-    for fact in facts.iter() {
-        if !compatible_basis(&row, &fact.basis) { return None; }
-        let values = components(&row, &fact.basis, work)?;
-        let rest = suffix(&values, work)?;
-        let Some(sum) = exact_intersection(&fact.domain, rest.first()?, work)? else { return Some(None); };
-        let mut prefix = IntegerSet::singleton(&BigInt::default());
-        let zero = BigInt::default();
-        for (n, (&(axis, negated), prior)) in fact.basis.iter().zip(&values).enumerate() {
-            let others = add_domains(&prefix, rest.get(n+1)?, work)?;
-            let missing = add_domains(&sum, &others.affine_unit(true, &zero, false), work)?;
-            let Some(current) = exact_intersection(prior, &missing, work)? else { return Some(None); };
-            let original = current.affine_unit(negated, &zero, false);
-            if row.get(axis)?.as_ref() != &original {
-                row.charge_affine_replacement(axis, original.interval_count(), work)?;
-                row.replace_domain(axis, Rc::new(original));
-            }
-            prefix = add_domains(&prefix, prior, work)?;
-        }
-        retained.push(Fact { basis: Rc::clone(&fact.basis), domain: Rc::new(sum) });
+#[derive(Clone, Copy)]
+enum Part {
+    Child { node: usize, reflected: bool },
+    Axis { slot: usize, reflected: bool },
+}
+
+struct Forest {
+    roots: Vec<usize>,
+    children_first: Vec<usize>,
+    parts: Vec<Vec<Part>>,
+}
+
+fn nested_orientation(parent: &[(usize,bool)], child: &[(usize,bool)]) -> Option<bool> {
+    let mut flip=None;
+    for &(axis, sign) in child {
+        let position=parent.binary_search_by_key(&axis, |&(axis,_)| axis).ok()?;
+        let difference=parent[position].1 ^ sign;
+        if flip.is_some_and(|seen| seen != difference) { return None; }
+        flip=Some(difference);
     }
-    row.additive_sum_facts = Some(Rc::new(retained));
+    flip
+}
+
+fn forest(facts: &[Fact], work: &mut usize) -> Option<Forest> {
+    let mut ancestors=vec![None; facts.len()];
+    for (child,fact) in facts.iter().enumerate() {
+        let mut closest=None;
+        for (candidate,parent) in facts.iter().enumerate() {
+            charge_call_work(work,fact.basis.len().saturating_add(1))?;
+            if parent.basis.len()<=fact.basis.len() {continue;}
+            let Some(reflected)=nested_orientation(&parent.basis,&fact.basis) else {continue;};
+            if closest.is_none_or(|(_,_,size)| parent.basis.len()<size) {
+                closest=Some((candidate,reflected,parent.basis.len()));
+            }
+        }
+        ancestors[child]=closest.map(|(node,reflected,_)|(node,reflected));
+    }
+    let mut parts=vec![Vec::new();facts.len()];
+    let mut roots=Vec::new();
+    for (node, parent) in ancestors.into_iter().enumerate() {
+        if let Some((parent,reflected))=parent {parts[parent].push(Part::Child{node,reflected});}
+        else {roots.push(node);}
+    }
+    for (node,fact) in facts.iter().enumerate() {
+        let mut covered=HashSet::new();
+        for &part in &parts[node] {
+            let Part::Child {node:child,..}=part else {return None;};
+            covered.extend(facts[child].basis.iter().map(|&(axis,_)|axis));
+        }
+        parts[node].extend(fact.basis.iter().filter_map(|&(slot,reflected)|
+            (!covered.contains(&slot)).then_some(Part::Axis{slot,reflected})));
+    }
+    let mut children_first=(0..facts.len()).collect::<Vec<_>>();
+    children_first.sort_unstable_by_key(|&node|facts[node].basis.len());
+    Some(Forest{roots,children_first,parts})
+}
+
+fn node_parts(
+    row:&IntegerRow, domains:&[IntegerSet], parts:&[Part], work:&mut usize,
+) -> Option<Vec<IntegerSet>> {
+    parts.iter().map(|&part| {
+        let (original,reflected)=match part {
+            Part::Axis {slot,reflected}=>(row.get(slot)?.as_ref(),reflected),
+            Part::Child {node,reflected}=>(domains.get(node)?,reflected),
+        };
+        charge_call_work(work,original.interval_count())?;
+        Some(original.affine_unit(reflected,&BigInt::default(),false))
+    }).collect()
+}
+
+/// Bottom-up exact total domains and top-down projections through a
+/// forest of same-or-reflected nested signed sum constraints.
+pub(super) fn close(mut row:IntegerRow,work:&mut usize)->Option<Option<IntegerRow>> {
+    let Some(facts)=row.additive_sum_facts.take() else {return Some(Some(row));};
+    let structure=forest(&facts,work)?;
+    let mut domains=vec![IntegerSet::default();facts.len()];
+    for &node in &structure.children_first {
+        let fact=&facts[node];
+        if !compatible_basis(&row,&fact.basis) {return None;}
+        let components=node_parts(&row,&domains,&structure.parts[node],work)?;
+        let rest=suffix(&components,work)?;
+        let Some(domain)=exact_intersection(&fact.domain,rest.first()?,work)? else {return Some(None);};
+        domains[node]=domain;
+    }
+    let zero=BigInt::default();
+    for &node in structure.children_first.iter().rev() {
+        let components=node_parts(&row,&domains,&structure.parts[node],work)?;
+        let rest=suffix(&components,work)?;
+        let total=domains[node].clone();
+        let mut preceding=IntegerSet::singleton(&zero);
+        for (position,(&part,previous)) in structure.parts[node].iter().zip(&components).enumerate() {
+            let others=add_domains(&preceding,rest.get(position+1)?,work)?;
+            let possible=add_domains(&total,&others.affine_unit(true,&zero,false),work)?;
+            let Some(domain)=exact_intersection(previous,&possible,work)? else {return Some(None);};
+            match part {
+                Part::Child{node,reflected}=>domains[node]=domain.affine_unit(reflected,&zero,false),
+                Part::Axis{slot,reflected}=>{
+                    let original=domain.affine_unit(reflected,&zero,false);
+                    if row.get(slot)?.as_ref()!=&original {
+                        row.charge_affine_replacement(slot,original.interval_count(),work)?;
+                        row.replace_domain(slot,Rc::new(original));
+                    }
+                }
+            }
+            preceding=add_domains(&preceding,previous,work)?;
+        }
+    }
+    row.additive_sum_facts=Some(Rc::new(facts.iter().zip(domains).map(|(fact,domain)|
+        Fact{basis:Rc::clone(&fact.basis),domain:Rc::new(domain)}).collect()));
     Some(Some(row))
 }
 
-pub(super) fn realize(mut row: IntegerRow, work: &mut usize) -> Option<Option<IntegerRow>> {
-    let Some(current) = close(row, work)? else { return Some(None); };
-    row = current;
-    let Some(facts) = row.additive_sum_facts.take() else { return Some(Some(row)); };
-    let zero = BigInt::default();
-    for fact in facts.iter() {
-        let values = components(&row, &fact.basis, work)?;
-        let rest = suffix(&values, work)?;
-        let mut total = fact.domain.extremes()?.0.clone();
-        for (n, (&(axis, negated), original)) in fact.basis.iter().zip(&values).enumerate() {
-            let shifted = rest.get(n+1)?.affine_unit(true, &total, false);
-            let selected = exact_intersection(original, &shifted, work)??;
-            let part = selected.extremes()?.0;
-            total -= part;
-            let source = if negated { -part } else { part.clone() };
-            row.charge_affine_replacement(axis, 1, work)?;
-            row.replace_domain(axis, Rc::new(IntegerSet::singleton(&source)));
+pub(super) fn realize(row:IntegerRow,work:&mut usize)->Option<Option<IntegerRow>> {
+    let Some(mut row)=close(row,work)? else {return Some(None);};
+    let Some(facts)=row.additive_sum_facts.take() else {return Some(Some(row));};
+    let structure=forest(&facts,work)?;
+    let domains=facts.iter().map(|fact|fact.domain.as_ref().clone()).collect::<Vec<_>>();
+    let mut pending=structure.roots.iter().map(|&node|Some((node,domains.get(node)?.extremes()?.0.clone())))
+        .collect::<Option<Vec<_>>>()?;
+    let zero=BigInt::default();
+    while let Some((node,mut total))=pending.pop() {
+        let components=node_parts(&row,&domains,&structure.parts[node],work)?;
+        let rest=suffix(&components,work)?;
+        for (position,(&part,original)) in structure.parts[node].iter().zip(&components).enumerate() {
+            let shifted=rest.get(position+1)?.affine_unit(true,&total,false);
+            let selected=exact_intersection(original,&shifted,work)??;
+            let amount=selected.extremes()?.0;
+            total-=amount;
+            match part {
+                Part::Child{node,reflected}=>pending.push((node,if reflected {-amount} else {amount.clone()})),
+                Part::Axis{slot,reflected}=>{
+                    let source=if reflected {-amount} else {amount.clone()};
+                    row.charge_affine_replacement(slot,1,work)?;
+                    row.replace_domain(slot,Rc::new(IntegerSet::singleton(&source)));
+                }
+            }
         }
-        if total != zero { return None; }
+        if total!=zero {return None;}
     }
     Some(Some(row))
+}
+
+pub(super) fn promote_pair_overlaps(
+    row:&IntegerRow, form:&AdditiveForm,work:&mut usize,
+)->Option<Option<Vec<IntegerRow>>> {
+    let Some(facts)=&row.additive_sum_facts else {return Some(None);};
+    let hits=facts.iter().filter(|fact|fact.basis.iter().any(|(axis,_)|form.terms.contains_key(axis))).collect::<Vec<_>>();
+    if hits.is_empty() || hits.iter().any(|fact|fact.basis.len()!=2) {return Some(None);}
+    if hits.iter().any(|fact|facts.iter().any(|other|!std::ptr::eq(*fact,other)
+        && fact.basis.iter().any(|(axis,_)|other.basis.iter().any(|(index,_)|index==axis))))
+    {return Some(None);}
+    let mut base=row.clone();
+    let retained=facts.iter().filter(|fact|!hits.iter().any(|hit|std::ptr::eq(*hit,*fact))).cloned().collect::<Vec<_>>();
+    base.additive_sum_facts=(!retained.is_empty()).then(||Rc::new(retained));
+    let mut active=vec![base];
+    for fact in hits {
+        let [(left,lf),(right,sign)]=fact.basis.as_slice() else {return None;};
+        let mut next=Vec::new();
+        for piece in active {
+            for (low,high) in fact.domain.intervals() {
+                charge_call_work(work,piece.len().saturating_add(1))?;
+                let arcs=[
+                    difference_bounds::Arc::signed(*left,*lf,*right,!*sign,high.clone()),
+                    difference_bounds::Arc::signed(*right,!*sign,*left,*lf,-low),
+                ];
+                next.extend(piece.clone().normalize_orders(&arcs,work)?.0);
+            }
+        }
+        active=next;
+    }
+    Some(Some(active))
 }
 
 fn canonical_fact(mut basis: Vec<(usize,bool)>, mut domain: IntegerSet) -> Option<Fact> {
@@ -213,11 +338,20 @@ pub(in super::super) fn project_to_formals(
             }
         }
         if basis.is_empty() { continue; }
-        // Losing a column of a live sum takes existential projection and
-        // reattachment to the original region. Never send its marginals
-        // as if the child had an unrelated product of integer inputs.
-        if basis.len() != fact.basis.len() { return None; }
-        let relation = canonical_fact(basis, fact.domain.as_ref().clone())?;
+        let domain=if basis.len()==fact.basis.len() {
+            fact.domain.as_ref().clone()
+        } else {
+            // Project omitted independent terms of one face. Overlapping
+            // omitted terms of several faces need a joint witness.
+            if facts.iter().any(|other| !std::ptr::eq(other,fact)
+                && other.basis.iter().any(|(index,_)| fact.basis.binary_search_by_key(index,|&(axis,_)|axis).is_ok()))
+            {return None;}
+            let omitted=fact.basis.iter().copied().filter(|(axis,_)|!aliases.contains_key(axis)).collect::<Vec<_>>();
+            let terms=components(source,&omitted,work)?;
+            let range=suffix(&terms,work)?.into_iter().next()?;
+            add_domains(&fact.domain,&range.affine_unit(true,&BigInt::default(),false),work)?
+        };
+        let relation = canonical_fact(basis, domain)?;
         if !attach(child, relation, work)? { return None; }
     }
     let Some(projected)=close(child.clone(),work)? else { return None; };
@@ -246,12 +380,6 @@ pub(in super::super) fn merge_returned(
         if basis.is_empty() {
             if !domain.contains(&BigInt::default()) { return Some(None); }
             continue;
-        }
-        if basis.len() < 3 {
-            // Literal substitutions in an exported fact are visible in
-            // the compact formal cell; compact lower-arity transport is
-            // handled by its existing unary/difference rules.
-            return None;
         }
         if !attach(&mut target, canonical_fact(basis, domain)?, work)? { return Some(None); }
     }

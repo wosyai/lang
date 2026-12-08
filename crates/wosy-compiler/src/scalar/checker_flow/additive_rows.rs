@@ -222,7 +222,7 @@ pub(super) fn terminal_failure(
 
 fn visit_form(
     row: &IntegerRow, form: AdditiveForm, relation: IntegerRelation, selected: [bool; 2],
-    work: &mut usize, accept: &mut impl FnMut(Cow<'_, IntegerRow>, usize, &mut usize) -> Option<bool>,
+    work: &mut usize, accept: &mut dyn FnMut(Cow<'_, IntegerRow>, usize, &mut usize) -> Option<bool>,
 ) -> Option<bool> {
     use std::cmp::Ordering::Equal;
     let zero = BigInt::default();
@@ -238,10 +238,20 @@ fn visit_form(
     if let Some(value) = uniform {
         return if selected[value as usize] { accept(Cow::Borrowed(row), value as usize, work) } else { Some(false) };
     }
-    if let Some(stopped) = sum_factors::visit(row, &form, relation, selected, work, accept)? {
+    if let Some(stopped) = sum_factors::visit(row, &form, relation, selected, work, &mut |piece,lane,work| accept(piece,lane,work))? {
         return Some(stopped);
     }
     let shares_sum_term = sum_factors::overlaps(row, &form);
+    if shares_sum_term && form.terms.len() == 2 {
+        if let Some(projected) = sum_factors::promote_pair_overlaps(row, &form, work)? {
+            for exact in projected {
+                if visit_form(&exact, form.clone(), relation, selected, work,
+                    &mut |piece, lane, work| accept(Cow::Owned(piece.into_owned()), lane, work))?
+                { return Some(true); }
+            }
+            return Some(false);
+        }
+    }
     let terms = form.terms.into_iter().collect::<Vec<_>>();
     let offset = -form.constant;
     let absolute = |value: &BigInt| {
@@ -262,7 +272,8 @@ fn visit_form(
                 (relation.reversed(), -offset)
             } else { (relation, offset) };
             if !shares_sum_term {
-                return IntegerInputs::visit_ordinary_bound(row, *axis, relation, &bound, None, selected, work, accept);
+                return IntegerInputs::visit_ordinary_bound(row, *axis, relation, &bound, None, selected, work,
+                    &mut |piece,lane,work| accept(piece,lane,work));
             }
             IntegerInputs::visit_ordinary_bound(row, *axis, relation, &bound, None, selected, work,
                 &mut |piece, lane, work| match piece {
