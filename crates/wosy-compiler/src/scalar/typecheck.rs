@@ -4881,10 +4881,15 @@ fn check_expression_type_in_module(
                     result
                 };
             }
+            if let Some(ty) = type_core_region_memory(expression, scope, visible_names, folded_names,
+                TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference)
+            {
+                return ty;
+            }
             if receiver.as_deref() == Some("core")
                 && matches!(
                     name.as_str(),
-                    "array_len" | "alloc" | "free" | "invalidate" | "rebind" | "system_panic"
+                    "array_len" | "free" | "invalidate" | "rebind" | "system_panic"
                 )
             {
                 return type_core_memory_in_module(
@@ -4902,11 +4907,6 @@ fn check_expression_type_in_module(
                     overloads,
                     inference,
                 );
-            }
-            if let Some(ty) = type_core_region_memory(expression, scope, visible_names, folded_names,
-                TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference)
-            {
-                return ty;
             }
             if let Some(ty) = type_core_layout_query(expression, TailConditionalTyping::Module { module, modules }, diagnostics, inference) {
                 return ty;
@@ -9949,10 +9949,15 @@ fn check_expression_type(
                 inference.record_core_call_signature(expression, vec![expected], &result, *span);
                 return result;
             }
+            if let Some(ty) = type_core_region_memory(expression, scope, visible_names, folded_names,
+                TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference)
+            {
+                return ty;
+            }
             if receiver.as_deref() == Some("core")
                 && matches!(
                     name.as_str(),
-                    "array_len" | "alloc" | "free" | "invalidate" | "rebind" | "system_panic"
+                    "array_len" | "free" | "invalidate" | "rebind" | "system_panic"
                 )
             {
                 return type_core_memory(
@@ -9969,11 +9974,6 @@ fn check_expression_type(
                     overloads,
                     inference,
                 );
-            }
-            if let Some(ty) = type_core_region_memory(expression, scope, visible_names, folded_names,
-                TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference)
-            {
-                return ty;
             }
             if let Some(ty) = type_core_layout_query(expression, TailConditionalTyping::Program(program), diagnostics, inference) {
                 return ty;
