@@ -2250,6 +2250,8 @@ struct IntegerRow {
     #[cfg(feature = "internal-checker")]
     runtime_array_extents: Option<Rc<HashMap<ReferenceBindingId, RuntimeArrayExtent>>>,
     #[cfg(feature = "internal-checker")]
+    observed_array_cells: Option<Rc<HashMap<ReferenceBindingId,Vec<(usize,usize)>>>>,
+    #[cfg(feature = "internal-checker")]
     order_facts: Option<Rc<Vec<difference_bounds::Arc>>>,
     #[cfg(feature = "internal-checker")]
     allow_wide_order: bool,
@@ -2277,6 +2279,8 @@ impl IntegerRow {
         additive_parameter_count: 0,
         #[cfg(feature = "internal-checker")]
         runtime_array_extents: None,
+        #[cfg(feature = "internal-checker")]
+        observed_array_cells: None,
     } }
 
     #[cfg(feature = "internal-checker")]
@@ -2728,6 +2732,10 @@ impl IntegerRow {
             if classes.is_empty() {self.affine=None;}
         }
         #[cfg(feature = "internal-checker")]
+        if let Some(cells) = &mut self.observed_array_cells {
+            Rc::make_mut(cells).retain(|_,entries| entries.iter().any(|&(index,value)|index<depth||value<depth));
+        }
+        #[cfg(feature = "internal-checker")]
         if let Some(extents) = &mut self.runtime_array_extents {
             let retired = |extent: &RuntimeArrayExtent|
                 matches!(extent, RuntimeArrayExtent::ImmutableAxis(axis) | RuntimeArrayExtent::ImmutableAffine(axis, _) if *axis >= depth);
@@ -2792,6 +2800,9 @@ fn select_local_integer_cells<'a>(
 ) -> Option<Vec<(usize,IntegerInputs)>> {
     use super::reference::CheckerLocalIntegerIndex as Index;
     let owner=calls.structure.checker_local_integer_arrays.get(&cell.owner)?;
+    if owner.uses_sparse_cells {
+        return select_observed_integer_cells(roots,path,cell,owner);
+    }
     let bindings=&roots.by_binding;
     let axes=&roots.axes;
     let axis=|position| {
@@ -2845,12 +2856,106 @@ fn select_local_integer_cells<'a>(
 }
 
 #[cfg(feature = "internal-checker")]
+fn select_observed_integer_cells(
+    roots: &mut IntegerRoots<'_>, path:IntegerInputs,
+    cell:&super::reference::CheckerLocalIntegerCellUse,
+    owner:&super::reference::CheckerLocalIntegerArray,
+) -> Option<Vec<(usize,IntegerInputs)>> {
+    use super::reference::CheckerLocalIntegerIndex as Index;
+    let [coordinate, value]=owner.observed_cells.get(&cell.use_site.0)?;
+    let (slot,ty)=roots.lookup(coordinate)?;
+    if *ty!=ScalarType::U64 {return None;}
+    let (value,ty)=roots.lookup(value)?;
+    if *ty!=owner.element {return None;}
+    let equal=IntegerRelation::from_operator(&BinaryOperator::Equal)?;
+    let less=IntegerRelation::from_operator(&BinaryOperator::Less)?;
+    let lexical=match &cell.index {
+        Index::RetainedLexical(name)=>{
+            let (axis,ty)=roots.lookup(name)?;
+            if *ty!=ScalarType::U64 {return None;}
+            Some(axis)
+        }
+        Index::Constant(_)=>None,
+    };
+    let literal=match cell.index {
+        Index::Constant(index)=>Some(BigInt::from(index)),
+        Index::RetainedLexical(_)=>None,
+    };
+    let work=roots.ordinary_local_work.get_or_insert(0);
+    let mut selected=Vec::new();
+    for mut row in path.0 {
+        let index=match (lexical,&literal) {
+            (Some(axis),_)=>Cow::Borrowed(row.get(axis)?.as_ref()),
+            (_,Some(number))=>Cow::Owned(IntegerSet::singleton(number)),
+            _=>return None,
+        };
+        let within=if let Some(width)=owner.extent {
+            index.every_at_extremes(less,&BigInt::from(width))
+        } else {
+            let extent=row.runtime_array_extents.as_ref()?.get(&cell.owner)?;
+            let limit=extent.values(&row)?;
+            if let Some((minimum,_))=limit.extremes() {
+                index.every_at_extremes(less,minimum)
+            } else {return None;}
+        };
+        if !within {return None;}
+        let entries=row.observed_array_cells.as_ref().and_then(|arrays|arrays.get(&cell.owner)).cloned().unwrap_or_default();
+        // Keep independent broad coordinates relational; do not iterate
+        // every index or assign a synthetic bound on the number of values.
+        row.allow_wide_order=true;
+        let mut remaining=IntegerInputs(vec![row]);
+        for &(old_index,old_value) in &entries {
+            let atom=match (lexical,&literal) {
+                (Some(axis),_)=>OrdinaryIntegerAtom::Lexical([axis,old_index],equal),
+                (_,Some(number))=>OrdinaryIntegerAtom::Literal(old_index,equal,number),
+                _=>return None,
+            };
+            let [different,same]=remaining.ordinary_atom(atom,[true,true],work)?;
+            if !same.is_unreachable() {selected.push((old_value,same));}
+            remaining=different;
+            if remaining.is_unreachable() {break;}
+        }
+        if remaining.is_unreachable() {continue;}
+        // Do not overwrite a representative belonging to an earlier
+        // execution of the same occurrence.
+        if entries.iter().any(|&(index,_)|index==slot) {return None;}
+        if let Some(axis)=lexical {
+            let mut changes=vec![None;roots.axes.len()];
+            changes[slot]=Some(ParallelScalarSource::Copy(axis));
+            remaining=remaining.parallel_overwrite(&changes,work)?;
+        } else {
+            remaining.overwrite_affine(slot,&Rc::new(IntegerSet::singleton(literal.as_ref()?)),false,work)?;
+        }
+        for row in &mut remaining.0 {
+            let cells=row.observed_array_cells.get_or_insert_with(||Rc::new(HashMap::new()));
+            Rc::make_mut(cells).entry(cell.owner.clone()).or_default().push((slot,value));
+        }
+        selected.push((value,remaining));
+    }
+    Some(selected)
+}
+
+#[cfg(feature = "internal-checker")]
 fn install_local_integer_cells<'a>(
     calls: &'a FunctionCallSites, roots: &mut IntegerRoots<'a>, path: &mut IntegerInputs,
-    array: &'a super::reference::CheckerLocalIntegerArray,
+    owner: &ReferenceBindingId, array: &'a super::reference::CheckerLocalIntegerArray,
 ) -> Option<()> {
     let (min,max)=super::typecheck::integer_bounds(&array.element)?;
     let arbitrary=Rc::new(IntegerSet::closed_interval(min,max)?);
+    if array.uses_sparse_cells {
+        for row in &mut path.0 {
+            if let Some(map)=&mut row.observed_array_cells {Rc::make_mut(map).remove(owner);}
+        }
+        let coordinates=Rc::new(IntegerSet::closed_interval(0u8.into(),BigInt::from(u64::MAX))?);
+        for [index,value] in array.observed_cells.values() {
+            charge_call_work(roots.ordinary_local_work.get_or_insert(0),path.0.len().saturating_add(1))?;
+            path.append_shared_local(&coordinates);
+            roots.add(index,&ScalarType::U64);
+            path.append_shared_local(&arbitrary);
+            roots.add(value,&array.element);
+        }
+        return Some(());
+    }
     for (&slot,identity) in &array.cells {
         let work=roots.ordinary_local_work.get_or_insert(0);
         charge_call_work(work,path.0.len().saturating_add(1))?;
@@ -3201,7 +3306,7 @@ impl IntegerInputs {
             charge_call_work(work, row.equal_axes().len().saturating_add(1))?;
             let canonical = row.canonical_axis(axis);
             if row.equal_axes().iter().any(|&(alias, root)| root == canonical
-                && !matches!(roots.axes[alias].0.kind, super::ReferenceBindingKind::CheckerSnapshotField(_)))
+                && !matches!(roots.axes[alias].0.kind, super::ReferenceBindingKind::CheckerSnapshotField(_) | super::ReferenceBindingKind::CheckerArrayObservation {..}))
             {
                 return Some(true);
             }
@@ -9477,6 +9582,10 @@ fn run_integer_callable<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool,
             row.allow_wide_order = roots.parameters > 1;
             row.additive_parameter_count = roots.parameters;
         }
+        #[cfg(feature = "internal-checker")]
+        if roots.allow_local_integer_cells && calls.structure.checker_local_integer_arrays.values().any(|array|array.uses_sparse_cells) {
+            row.allow_wide_order=true;
+        }
         for filter in entry_filter.into_iter().flatten() {
             match filter {
                 CheckerPredicate::Boolean(true) => {}
@@ -13002,7 +13111,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     let has_blocking_alias = if structure.checker_selected_snapshots.is_empty()
                         && !(super::checker_project::closed_array_extent_history(calls)
                             && roots.axes.iter().any(|(binding,_)|
-                                matches!(binding.kind, super::ReferenceBindingKind::CheckerSnapshotField(_))))
+                                matches!(binding.kind, super::ReferenceBindingKind::CheckerSnapshotField(_) | super::ReferenceBindingKind::CheckerArrayObservation {..})))
                     {
                         path.axis_has_alias(axis)
                     } else {
@@ -13024,7 +13133,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     if let Some(owner)=structure.checker_local_integer_array_roots.get(&(block,item.position)) {
                         let array=structure.checker_local_integer_arrays.get(owner)?;
                         if let Some(extent)=array.extent {
-                            install_local_integer_cells(calls,roots,&mut path,array)?;
+                            install_local_integer_cells(calls,roots,&mut path,owner,array)?;
                             if structure.checker_runtime_array_lengths.contains_key(&(block,item.position)) {
                                 let value=Rc::new(IntegerSet::singleton(&BigInt::from(extent)));
                                 let work=roots.ordinary_local_work.get_or_insert(0);
@@ -13161,7 +13270,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         roots.allow_ordinary_affine_overwrites=true;
                     }
                     if let Some(array)=local_cells {
-                        install_local_integer_cells(calls,roots,&mut path,array)?;
+                        install_local_integer_cells(calls,roots,&mut path,owner,array)?;
                     }
                     continue;
                 }
@@ -14555,6 +14664,9 @@ impl<'a> ExactCallCursor<'a> {
     #[cfg(feature = "internal-checker")]
     pub(super) fn allow_local_integer_cells(&mut self, calls:&FunctionCallSites) {
         self.roots.allow_local_integer_cells=super::checker_project::closed_local_integer_array_cells(calls);
+        if self.roots.allow_local_integer_cells && calls.structure.checker_local_integer_arrays.values().any(|array|array.uses_sparse_cells) {
+            for row in &mut self.block.path.0 {row.allow_wide_order=true;}
+        }
         if self.roots.allow_local_integer_cells && calls.structure.has_ordinary_predicates() {
             // The source activation is real, but its unwritten cells are
             // fresh typed symbolic coordinates, not concrete arguments.

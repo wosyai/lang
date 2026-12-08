@@ -124,7 +124,7 @@ pub struct ScalarCheckerIntegerWitness {
 #[cfg(feature = "internal-checker")]
 impl ScalarCheckerIntegerWitness {
     fn remove_snapshot_axes(&mut self, work: &mut usize) -> Option<()> {
-        let hidden = |id: &ReferenceBindingId| matches!(id.kind, super::ReferenceBindingKind::CheckerSnapshotField(_));
+        let hidden = |id: &ReferenceBindingId| matches!(id.kind, super::ReferenceBindingKind::CheckerSnapshotField(_) | super::ReferenceBindingKind::CheckerArrayObservation {..});
         super::checker_flow::charge_call_work(work, self.axes.len().saturating_mul(2))?;
         if !self.axes.iter().any(|(id, _)| hidden(id)) { return Some(()); }
         let mut next = 0;
@@ -12130,7 +12130,7 @@ impl SelectedSymbolicProof<'_, '_> {
             witness: ScalarCheckerIntegerWitness {
                 equal_axes: Vec::new(),
                 axes: failure.axes.into_iter().map(|(binding, ty)| {
-                    hidden |= matches!(binding.kind, super::ReferenceBindingKind::CheckerSnapshotField(_));
+                    hidden |= matches!(binding.kind, super::ReferenceBindingKind::CheckerSnapshotField(_) | super::ReferenceBindingKind::CheckerArrayObservation {..});
                     (binding.clone(), ty.clone())
                 }).collect(),
                 state: failure.state,
@@ -17917,7 +17917,7 @@ pub(super) fn closed_local_integer_array_cells(body:&FunctionCallSites)->bool {
             || matches!(body.prepared_plain_name(*rhs),Some(PlainNameIdentity::Lexical(_))))
         && body.conditionals.iter().all(|(site,region)|matches!(region,ConditionalRegion::Unit {..})
             || structure.checked_types.expressions.get(site)==Some(&ScalarType::Unit))
-        && witness_history_directives_mode(body,true,false,false);
+        && witness_history_directives_projection(body,true,false,false,structure.checker_local_integer_arrays.values().any(|array|array.uses_sparse_cells));
     admitted
 }
 

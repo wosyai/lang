@@ -318,6 +318,7 @@ pub enum ReferenceBindingKind {
     CallOutput { point: CfgPointId, output: usize },
     CheckerSnapshotField(usize),
     ContextualFormal,
+    CheckerArrayObservation { occurrence: usize, coordinate: bool },
 }
 
 impl Ord for ReferenceBindingId {

@@ -6294,6 +6294,8 @@ pub(super) struct CheckerLocalIntegerArray {
     pub(super) extent: Option<u64>,
     pub(super) initializer: Option<OccurrenceOrdinal>,
     pub(super) cells: BTreeMap<usize, ReferenceBindingId>,
+    pub(super) observed_cells: BTreeMap<usize, [ReferenceBindingId; 2]>,
+    pub(super) uses_sparse_cells: bool,
 }
 
 #[cfg(feature = "internal-checker")]
@@ -11413,6 +11415,7 @@ impl StructuralWalker<'_, '_> {
                             self.structure.checker_local_integer_array_roots.insert((position.block,position.item),owner.clone());
                             self.structure.checker_local_integer_arrays.insert(owner,CheckerLocalIntegerArray {
                                 element:element.clone(),extent,initializer,cells:BTreeMap::new(),
+                                observed_cells:BTreeMap::new(),uses_sparse_cells:false,
                             });
                         }
                     }
@@ -11548,22 +11551,29 @@ impl StructuralWalker<'_, '_> {
             roster.cells.entry(index).or_insert_with(||coordinate(index));
             CheckerLocalIntegerIndex::Constant(index)
         } else {
-            // A fixed constructor's authored element list is the candidate
-            // coordinate set. Do not materialize a runtime allocation or
-            // enumerate the lexical integer's abstract domain.
-            let initializer=roster.initializer?;
-            let extent=usize::try_from(roster.extent?).ok()?;
-            let PlainNameFacts::Prepared(names)=&self.plain_names else {return None;};
-            let PlainNameIdentity::Lexical(binding)=names.get(&at)? else {return None;};
-            if roster.cells.len()!=extent {
-                for index in 0..extent {
-                    if !self.structure.edges.contains_key(&(OccurrenceParent::Expression(initializer),
-                        OccurrenceEdge::AggregateElement(index))) {return None;}
-                    roster.cells.entry(index).or_insert_with(||coordinate(index));
+            let PlainNameFacts::Prepared(names)=&self.plain_names else { return None; };
+            let PlainNameIdentity::Lexical(binding)=names.get(&at)? else { return None; };
+            // Fixed constructors enumerate authored elements only. Allocations
+            // instead retain the typed identities of actual cell observations.
+            if let Some(initializer)=roster.initializer {
+                let extent=usize::try_from(roster.extent?).ok()?;
+                if roster.cells.len()!=extent {
+                    for index in 0..extent {
+                        if !self.structure.edges.contains_key(&(OccurrenceParent::Expression(initializer),
+                            OccurrenceEdge::AggregateElement(index))) {return None;}
+                        roster.cells.entry(index).or_insert_with(||coordinate(index));
+                    }
                 }
+            } else {
+                roster.uses_sparse_cells=true;
             }
             CheckerLocalIntegerIndex::RetainedLexical(binding.clone())
         };
+        if roster.initializer.is_none() {
+            roster.observed_cells.entry(site.0).or_insert_with(|| [true,false].map(|coordinate| ReferenceBindingId {
+                kind: ReferenceBindingKind::CheckerArrayObservation {occurrence:site.0,coordinate}, ..owner.clone()
+            }));
+        }
         Some(CheckerLocalIntegerCellUse { owner: owner.clone(), index, use_site: site })
     }
 
