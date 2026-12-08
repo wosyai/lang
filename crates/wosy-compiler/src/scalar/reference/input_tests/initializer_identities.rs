@@ -180,3 +180,31 @@ fn initializer_publishes_ordinal_identities_and_rejects_first_missing_row_on_bot
         assert_identities(project.modules[0].as_mut().unwrap(), &source);
     }
 }
+
+#[test]
+fn checked_startup_scalar_observations_distinguish_read_from_pointer_argument() {
+    let text = "%%start\n*u8(bool) make = fn(ok) { u8 byte = 7; if (ok) { &byte } else { null } };\nunit(*u8) observe_address = fn(pointer) { pointer; };\n*u8 result = make(true);\nu8 value = *result;\nbool valid = null != result;\nobserve_address(result);\n%%end";
+    let source = source();
+    let parsed = parse_source(source.clone(), text.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let declarations = || derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+    let token = SourceSpan::new(source.clone(), token(text.find("result").unwrap(), "result"));
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_scalar_project(
+            vec![(declarations(), Vec::new())],
+            vec![source.clone()],
+            ScalarPreparationInputs { target_layout },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let region = prepared.initialization_region(0).unwrap();
+        let ModuleInitializationDetail::Occurrences(topology) = &region.detail else {
+            panic!("initializer occurrences");
+        };
+        let uses = &topology.structure.module_checked_scalar_uses[&token];
+        assert_eq!(uses.len(), 3, "{uses:?}");
+        let is_value = |ordinal| topology.structure.checked_scalar_value_observations.contains(ordinal);
+        assert!(matches!(uses.as_slice(),
+            [(load, ModuleStorageRole::Read), (null, ModuleStorageRole::Read),
+             (escape, ModuleStorageRole::Argument { slot: 0, .. })]
+             if is_value(load) && is_value(null) && !is_value(escape)), "{uses:?}");
+    }
+}

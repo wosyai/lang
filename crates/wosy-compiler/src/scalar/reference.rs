@@ -7795,6 +7795,10 @@ pub(super) struct OccurrenceStructure {
     // struct-only module transfer-use table.
     namespace_assignment_places: HashMap<OccurrenceOrdinal, SourceSpan>,
     pub(super) module_storage_uses: HashMap<SourceSpan, Vec<(OccurrenceOrdinal, ModuleStorageRole)>>,
+    // Track primitive checked results separately: adding their observations to
+    // the owning-aggregate table would alter the aggregate transfer proof.
+    pub(super) module_checked_scalar_uses: HashMap<SourceSpan, Vec<(OccurrenceOrdinal, ModuleStorageRole)>>,
+    pub(super) checked_scalar_value_observations: HashSet<OccurrenceOrdinal>,
     pub(super) fallible_module_uses: HashMap<SourceSpan, Vec<OccurrenceOrdinal>>,
     pub(super) module_storage_installs: BTreeMap<usize, ModuleStorageInstall>,
     pub(super) initializer_static_utf8: HashSet<OccurrenceOrdinal>,
@@ -7820,6 +7824,8 @@ impl OccurrenceStructure {
             raw_module_places: HashMap::new(),
             namespace_assignment_places: HashMap::new(),
             module_storage_uses: HashMap::new(),
+            module_checked_scalar_uses: HashMap::new(),
+            checked_scalar_value_observations: HashSet::new(),
             fallible_module_uses: HashMap::new(),
             module_storage_installs: BTreeMap::new(),
             initializer_static_utf8: HashSet::new(),
@@ -8589,6 +8595,12 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             structure.module_storage_uses.entry(SourceSpan::new(source.clone(), span))
                 .or_default().push((ordinal, role));
         }
+        if matches!(ty, ScalarType::CheckedReference {
+            mutability: ScalarReferenceMutability::Shared, inner
+        } if aggregate::ordinary_value(inner)) {
+            structure.module_checked_scalar_uses.entry(SourceSpan::new(source.clone(), span))
+                .or_default().push((ordinal, role));
+        }
         if declarations.modules.get(source).is_some_and(|headers|
             headers.fallible_arrays.contains_key(&span)) {
             structure.fallible_module_uses.entry(SourceSpan::new(source.clone(), span))
@@ -9334,6 +9346,19 @@ impl StructuralWalker<'_, '_> {
                     self.expression_at(left, names, types, parent, OccurrenceEdge::BinaryLeft)?;
                 let right =
                     self.expression_at(right, names, types, parent, OccurrenceEdge::BinaryRight)?;
+                if matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual)
+                    && matches!(&self.mode, WalkMode::ModuleInitialization { .. })
+                {
+                    for (observed, other) in [(left, right), (right, left)] {
+                        if self.initialization_identities.names.get(&other) == Some(&InitializationName::Null)
+                            && matches!(self.structure.checked_types.expressions.get(&observed),
+                                Some(ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner })
+                                if aggregate::ordinary_value(inner))
+                        {
+                            self.structure.checked_scalar_value_observations.insert(observed);
+                        }
+                    }
+                }
                 if matches!(operator, BinaryOperator::And | BinaryOperator::Or) {
                     let evaluate_right_when = matches!(operator, BinaryOperator::And);
                     assert!(self
@@ -9433,7 +9458,22 @@ impl StructuralWalker<'_, '_> {
                 } else {
                     ModuleStorageRole::Project
                 };
-                self.place_at(place, names, types, parent, OccurrenceEdge::ExpressionPlace, role)?;
+                let place = self.place_at(place, names, types, parent, OccurrenceEdge::ExpressionPlace, role)?;
+                if matches!(expression, ScalarExpression::Dereference { .. })
+                    && matches!(&self.mode, WalkMode::ModuleInitialization { .. })
+                    && self.structure.checked_types.expressions.get(&ordinal).is_some_and(aggregate::ordinary_value)
+                {
+                    if let Some(OccurrenceNode::Expression(pointer)) = self.structure.edges.get(
+                        &(OccurrenceParent::Place(place), OccurrenceEdge::DereferencePointer))
+                    {
+                        if matches!(self.structure.checked_types.expressions.get(pointer),
+                            Some(ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner })
+                            if aggregate::ordinary_value(inner))
+                        {
+                            self.structure.checked_scalar_value_observations.insert(*pointer);
+                        }
+                    }
+                }
             }
             ScalarExpression::ValueField { receiver, indices, .. } => {
                 self.expression(receiver, names, types, parent, OccurrenceEdge::ValueFieldReceiver)?;
