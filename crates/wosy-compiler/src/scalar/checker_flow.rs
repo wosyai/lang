@@ -2701,6 +2701,8 @@ struct IntegerRoots<'a> {
     projected_entry_axis: Option<usize>,
     #[cfg(feature = "internal-checker")]
     grouped_entry_axes: Option<Vec<usize>>,
+    #[cfg(feature = "internal-checker")]
+    resumable_group_terminal: bool,
     unit_pair_work: Option<usize>,
     #[cfg(feature = "internal-checker")]
     symbolic_context_work: Option<usize>,
@@ -10436,6 +10438,11 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
     } =
         std::mem::replace(cursor, IntegerBlockCursor::new(calls.structure.root, 0, IntegerInputs::default()));
     let structure = &calls.structure;
+    #[cfg(feature = "internal-checker")]
+    let grouped_terminal_cursor=Authored::OBSERVE_GROUPED_TERMINAL_SPLIT && roots.resumable_group_terminal;
+    #[cfg(not(feature = "internal-checker"))]
+    let grouped_terminal_cursor=false;
+    let suspend_terminal=SUSPEND_CALL || grouped_terminal_cursor;
     loop {
         #[cfg(feature = "internal-checker")]
         if let Some(pending) = assignment_call.take() {
@@ -10500,7 +10507,9 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
         #[cfg(not(feature = "internal-checker"))]
         let guard_pending = false;
         let Some(item) = items.get(next).filter(|_| !path.is_unreachable() || guard_pending) else {
-            if SUSPEND_CALL && root_tail.is_some() && branches.is_empty() && path.is_unreachable() {
+            if suspend_terminal && (root_tail.is_some() || grouped_terminal_cursor)
+                && branches.is_empty() && path.is_unreachable()
+            {
                 if let Some((arm, incoming, arm_depth)) = terminal.pop() {
                     roots.truncate(arm_depth);
                     block = arm;
@@ -11398,6 +11407,16 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 #[cfg(feature = "internal-checker")]
                 if Authored::OBSERVE_RESULT_PAIR && !grouped_terminal {
                     authored_return.observe_result_pair(calls, block, slot, roots, &path)?;
+                    // This arm has returned, but its sibling can still have
+                    // ordinary calls to execute before publishing its group.
+                    if suspend_terminal {
+                        if !branches.is_empty() {return None;}
+                        if let Some((arm,incoming,arm_depth))=terminal.pop() {
+                            roots.truncate(arm_depth);
+                            block=arm; next=0; depth=arm_depth; path=incoming;
+                            continue;
+                        }
+                    }
                     roots.truncate(depth);
                     return Some(IntegerControl::Returned);
                 }
@@ -11504,7 +11523,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         histories.append_rows(&mut no, at, false)?;
                         (yes, no)
                     } else { (yes, no) };
-                    if SUSPEND_CALL {
+                    if suspend_terminal {
                         if !branches.is_empty() {
                             return None;
                         }

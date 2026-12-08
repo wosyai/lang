@@ -17249,6 +17249,18 @@ fn closed_startup_scalar_history(body: &FunctionCallSites) -> bool {
         && witness_history_directives_mode(body, bool_result, bool_result, false)
 }
 
+/// A requirement-only scalar child does not prune its caller inputs. Let the
+/// ordinary partition checker verify every returned lane and preserve each
+/// authored failure at its actual point in the call history.
+#[cfg(feature = "internal-checker")]
+pub(super) fn closed_projected_integer_requirement_body(body:&FunctionCallSites)->bool {
+    (1..=2).contains(&body.boundary.parameters.len())
+        && body.boundary.parameters.iter().all(|arg|is_integer_type(&arg.ty))
+        && !body.structure.checker_directives.is_empty()
+        && body.structure.checker_directives.values().all(|directive|directive.operation==CheckerOperation::Require)
+        && closed_independent_integer_leaf(body)
+}
+
 /// Authenticate shape only. The live exact cursor still checks each
 /// resolved edge, concrete typed entry, visited path, and returned value.
 #[cfg(feature = "internal-checker")]
@@ -18594,6 +18606,10 @@ fn projected_scalar_history_children(
     super::checker_flow::charge_call_work(work, body.occurrences.len())?;
     let [output] = body.boundary.results.as_slice() else { return None; };
     if closed_projected_integer_narrow_body(body) || closed_projected_integer_local_write_body(body) {
+        return Some(Vec::new());
+    }
+    if closed_projected_integer_requirement_body(body) {
+        super::checker_flow::charge_call_work(work,body.occurrences.len())?;
         return Some(Vec::new());
     }
     if !(1..=2).contains(&body.boundary.parameters.len())

@@ -62,7 +62,7 @@ impl<'a> Machine<'a> {
             let ids=body.boundary.checker_parameter_bindings.as_deref()?;
             let mut roots=IntegerRoots {
                 callable_history:Some(tracker), ordinary_comparison_work:Some(0),ordinary_local_work:Some(0),
-                allow_symbolic_history_locals:true,
+                allow_symbolic_history_locals:true, resumable_group_terminal:true,
                 allow_ordinary_affine_overwrites:!body.assignments.is_empty(), ..IntegerRoots::default()
             };
             for (id,formal) in ids.iter().zip(&body.boundary.parameters) {roots.add(id,&formal.ty);}
@@ -564,13 +564,14 @@ pub(in super::super) fn drive_finite_history<'p>(
                     && body.call_occurrences.is_empty() && body.structure.module_storage_uses.is_empty();
                 let boolean = cursor.tail == Some(&ScalarType::Bool);
                 let independent = cursor.discards_symbolic_integer_return();
+                let requirements=super::super::checker_project::closed_projected_integer_requirement_body(body);
                 let progress = if independent {
                     // The shared history already suspends unresolved bound
                     // calls. A ready receipt must not re-enter exact suspension.
                     cursor.advance::<true>(body, Some(&mut apply), false, false, false, true, &mut sink)
                 } else if boolean {
                     cursor.advance::<true>(body, None, false, false, false, true, &mut sink)
-                } else if cursor.roots.projected_history_prunes.is_some() {
+                } else if requirements || cursor.roots.projected_history_prunes.is_some() {
                     cursor.advance::<true>(body, None, false, false, false, false, &mut sink)
                 } else if cursor.roots.projected_scalar_local_write {
                     cursor.advance::<false>(body, None, false, false, false, true, &mut sink)
@@ -588,7 +589,7 @@ pub(in super::super) fn drive_finite_history<'p>(
                             || cursor.roots.ready_callback_argument_offset != 0 { return None; }
                         return Some(CallableHistoryCompletion::Exhausted(observed.get() || active));
                     }
-                    ExactCallProgress::Done { active, result } if !independent && (boolean || !active || cursor.roots.projected_history_prunes.is_some()) => {
+                    ExactCallProgress::Done { active, result } if !independent && (boolean || !active || requirements || cursor.roots.projected_history_prunes.is_some()) => {
                         observed.set(observed.get() || active);
                         let Machine::Scalar { cursor, inputs } = stack.pop()?.machine else { return None; };
                         if !ready.is_empty() { return None; }
