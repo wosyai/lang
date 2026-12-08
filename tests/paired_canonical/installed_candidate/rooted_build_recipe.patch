@@ -11766,10 +11766,10 @@ index fff169d..7c18478 100644
          // complete hash-checked closure, regardless of this budget receipt.
 diff --git a/crates/wosy-cli/src/typed_comptime_delivery.rs b/crates/wosy-cli/src/typed_comptime_delivery.rs
 new file mode 100644
-index 0000000..ad33ec1
+index 0000000..024674e
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_delivery.rs
-@@ -0,0 +1,1059 @@
+@@ -0,0 +1,1102 @@
 +//! A selected typed compiler conversation. Framed commitments are received
 +//! before acknowledging any raw bodies; a queued frame therefore cannot
 +//! accidentally absorb bytes from the next stream phase.
@@ -12338,6 +12338,34 @@ index 0000000..ad33ec1
 +    use super::*;
 +
 +    #[test]
++    fn wasm_evaluator_value_reenters_native_artifact_layout_without_wasm_exports() -> Result<()> {
++        use wosy_compiler::{PreparedWasip1ComptimeContinuation, ScalarTargetLayout, prepare_wasip1_comptime_continuation};
++        let source = wosy_syntax::parse_with_snapshot(
++            wosy_syntax::SourceIdentity::new("/fixture".into(), "app".into(), "main.w".into(), "r1".into()),
++            "%%start\nu32 value = comptime solve { 7 };\nu32() peek = fn { value };\n%%end\n".to_owned(),
++            &[],
++        );
++        let order = vec![source.result().source.clone()];
++        let prepared = prepare_wasip1_comptime_continuation(
++            vec![(source, Vec::new())], order, "solve", 1 << 16, 256,
++        ).map_err(|error| format!("{error:?}"))?;
++        let selected = [(&prepared, b"7\n".as_slice(), 256)];
++        let native = PreparedWasip1ComptimeContinuation::resume_stdout_artifact_partitions(
++            &selected, ScalarTargetLayout::NATIVE64, [None],
++        ).map_err(|error| format!("{error:?}"))?;
++        let wasm = PreparedWasip1ComptimeContinuation::resume_stdout_artifact_partitions(
++            &selected, ScalarTargetLayout::WASM32, [None],
++        ).map_err(|error| format!("{error:?}"))?;
++        assert!(native[&None].to_text().contains("p:64:64"));
++        assert!(wasm[&None].to_text().contains("p:32:32"));
++        assert!(!native[&None].to_text().contains("@fd_write"));
++        assert!(PreparedWasip1ComptimeContinuation::resume_stdout_artifact_partitions(
++            &selected, ScalarTargetLayout::NATIVE64, [Some(Default::default())],
++        ).is_err());
++        Ok(())
++    }
++
++    #[test]
 +    fn rooted_nominal_shape_is_independent_of_source_revision_and_neighbor_ordinal() -> Result<()> {
 +        let shape = |revision: &str, name: &str, extra: &str, field: &str| -> Result<[u8; 32]> {
 +            let source = wosy_syntax::SourceIdentity::new("/exact/app".into(), "app".into(),
@@ -12677,6 +12705,7 @@ index 0000000..ad33ec1
 +        let mut first_executable = None;
 +        let mut last_result = None;
 +        let mut last_module = None;
++        let mut previous_evaluator = None;
 +        for (sequence, config, warm) in [(1, manifest, false), (2, manifest, true), (3, &alias, true)] {
 +            let stage = choose(&mut client_state, config)?;
 +            if let Some(pending) = stage.pending {
@@ -12723,6 +12752,19 @@ index 0000000..ad33ec1
 +            }
 +            let owner = worker.open_build_diagnostics(selection.selection().clone(), Duration::from_secs(30)).await?
 +                .ok_or("fixture could not open current source")?;
++            if let Some(evaluator) = &previous_evaluator {
++                let evaluator: &wosy_project::ObservedArtifactEvaluator = evaluator;
++                let retained = owner.retained_typed_evaluator_candidate(
++                    "app".into(), "dev".into(), NodeId(evaluator.key), NodeId(evaluator.fragment_ir),
++                    NodeId(evaluator.typed_result_shape.ok_or("prior evaluator lacks its shape")?), 1 << 20,
++                ).await?.ok_or("same evaluator key was not available under a fresh source lease")?;
++                assert_eq!(retained.result, NodeId(evaluator.result));
++                assert_eq!(retained.stdout, b"7\n");
++                assert_eq!(blake3::hash(&retained.module).as_bytes(), &evaluator.module);
++                assert!(owner.retained_typed_evaluator_candidate(
++                    "app".into(), "dev".into(), NodeId(evaluator.key), NodeId(evaluator.fragment_ir), NodeId([251; 32]), 1 << 20,
++                ).await?.is_none());
++            }
 +            let scope = Scope { root: stage.root, profile: "dev".into(), sequence };
 +            let (mut server, mut client) = tokio::io::duplex(1024);
 +            let server_scope = scope.clone();
@@ -12760,6 +12802,7 @@ index 0000000..ad33ec1
 +            last_result = Some(result_id);
 +            let expected_module = evidence.observed_evaluators[0].module;
 +            last_module = Some(expected_module);
++            previous_evaluator = Some(evidence.observed_evaluators[0].clone());
 +            assert!(readback.retained_typed_terminal_bodies("app".into(), "dev".into(), result_id, 1).await.is_err());
 +            assert!(readback.retained_typed_terminal_bodies("app".into(), "dev".into(), NodeId([255; 32]), 1 << 20).await?.is_none());
 +            let bodies = readback.retained_typed_terminal_bodies("app".into(), "dev".into(), result_id, 1 << 20)
@@ -16116,7 +16159,7 @@ index ec8f8ca..9f05632 100644
          let mut body = derive_block(&site.block);
          if supported_type(&result_type) {
 diff --git a/crates/wosy-compiler/src/scalar/comptime/stdout.rs b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
-index 2666134..adc83b6 100644
+index 2666134..9e04df0 100644
 --- a/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 +++ b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 @@ -1,6 +1,6 @@
@@ -16205,7 +16248,7 @@ index 2666134..adc83b6 100644
              id, max_authored_source_bytes, max_stdout)
      }
 
-@@ -159,6 +223,112 @@ impl PreparedWasip1ComptimeContinuation {
+@@ -159,6 +223,123 @@ impl PreparedWasip1ComptimeContinuation {
          terminals: &[(&Self, &[u8], usize)],
          exports: Option<&std::collections::BTreeMap<String, String>>,
      ) -> Result<LlvmPartition, ClosedComptimeRejection> {
@@ -16214,18 +16257,26 @@ index 2666134..adc83b6 100644
 +            .remove(&requested).ok_or(ClosedComptimeRejection::InvalidParse)
 +    }
 +
-+    /// Prepare and validate the ordinary Build once for the chosen
-+    /// Wasm layout, then emit each requested distinct export projection.
-+    /// Two artifact identities can share LLVM only when these inputs match.
-+    /// No external tool invocation or output custody is performed here.
++    /// Preserve the default Wasm projection for existing standalone callers.
 +    pub fn resume_stdout_export_partitions(
 +        terminals: &[(&Self, &[u8], usize)],
 +        demanded_exports: impl IntoIterator<Item = Option<std::collections::BTreeMap<String, String>>>,
 +    ) -> Result<std::collections::BTreeMap<Option<std::collections::BTreeMap<String, String>>, LlvmPartition>,
 +        ClosedComptimeRejection> {
++        Self::resume_stdout_artifact_partitions(terminals, ScalarTargetLayout::WASM32, demanded_exports)
++    }
++
++    /// Prepare and validate the ordinary Build once for the resolved artifact
++    /// layout, independently of the WASI transport used to obtain the values.
++    pub fn resume_stdout_artifact_partitions(
++        terminals: &[(&Self, &[u8], usize)],
++        target_layout: ScalarTargetLayout,
++        demanded_exports: impl IntoIterator<Item = Option<std::collections::BTreeMap<String, String>>>,
++    ) -> Result<std::collections::BTreeMap<Option<std::collections::BTreeMap<String, String>>, LlvmPartition>,
++        ClosedComptimeRejection> {
 +        let (declarations, order, root) = Self::bind_typed_stdout_batch(terminals)?;
 +        let prepared = prepare_scalar_project(declarations, order, ScalarPreparationInputs {
-+            target_layout: ScalarTargetLayout::WASM32,
++            target_layout,
 +        }).map_err(|error| ClosedComptimeRejection::OrdinaryDiagnostics(error.into_ordered_diagnostics()))?;
 +        let checked = analyze_scalar_build(&prepared);
 +        if !checked.diagnostics().is_empty() {
@@ -16234,6 +16285,9 @@ index 2666134..adc83b6 100644
 +        let mut emitted = std::collections::BTreeMap::new();
 +        let module_count = prepared.project().modules.len();
 +        for exports in demanded_exports {
++            if exports.is_some() && target_layout != ScalarTargetLayout::WASM32 {
++                return Err(ClosedComptimeRejection::UnsupportedLayout);
++            }
 +            if let std::collections::btree_map::Entry::Vacant(entry) = emitted.entry(exports) {
 +                let dispatch = entry.key().as_ref().map(|exports| (&root, exports));
 +                let requested = crate::ScalarArtifactEmission::select(module_count, dispatch);
@@ -16318,7 +16372,7 @@ index 2666134..adc83b6 100644
          use ClosedComptimeRejection as Error;
          let Some((basis, _, _)) = terminals.first() else { return Err(Error::InvalidParse); };
          let (entry, _) = basis.sources.first().ok_or(Error::InvalidParse)?;
-@@ -175,42 +345,33 @@ impl PreparedWasip1ComptimeContinuation {
+@@ -175,42 +356,33 @@ impl PreparedWasip1ComptimeContinuation {
              {
                  return Err(Error::Emitter("typed terminals belong to different authored source graphs".into()));
              }
@@ -16376,7 +16430,7 @@ index 2666134..adc83b6 100644
  }
 
  /// Keep the exact selected CST handles used by the ordinary evaluator.
-@@ -222,17 +383,35 @@ pub fn prepare_wasip1_comptime_continuation(
+@@ -222,17 +394,35 @@ pub fn prepare_wasip1_comptime_continuation(
      max_authored_source_bytes: usize,
      max_stdout: usize,
  ) -> Result<PreparedWasip1ComptimeContinuation, ClosedComptimeRejection> {
@@ -16414,7 +16468,7 @@ index 2666134..adc83b6 100644
      let layout = ScalarTargetLayout::WASM32;
      let (output, llvm, occurrence) = prepare(borrowed, order.to_vec(), id, layout,
          Delivery::Wasip1 { max_authored_source_bytes, max_stdout }, true)?;
-@@ -308,9 +487,7 @@ fn prepare(
+@@ -308,9 +498,7 @@ fn prepare(
              _ => {}
          }
      }
@@ -16425,7 +16479,7 @@ index 2666134..adc83b6 100644
      if !diagnostics.is_empty() { return Err(Error::OrdinaryDiagnostics(diagnostics)); }
      let block = derive_block(&site.block);
      if block.final_expressions().count() != 1 || !matches!(block.items.last(), Some(ScalarBlockItem::Expression(_))) {
-@@ -324,17 +501,22 @@ fn prepare(
+@@ -324,17 +512,22 @@ fn prepare(
      let value = ScalarExpression::Block(block);
      let mut modules = sources.into_iter().enumerate().map(|(index, (fresh, namespaces))| {
          let source = fresh.result().canonical_cst();
@@ -16452,7 +16506,7 @@ index 2666134..adc83b6 100644
              embeddings.extend(siblings.iter().map(|(site, expression, value)| EmbeddedComptimeExpression { site, expression, value }));
              derive_scalar_declarations_with_embeddings(source, &embeddings)
          } else {
-@@ -382,7 +564,7 @@ fn prepare(
+@@ -382,7 +575,7 @@ fn prepare(
                          },
                      },
                      parameters: Vec::new(), parameter_spans: Vec::new(), generic_parameters: Vec::new(),
@@ -16461,7 +16515,7 @@ index 2666134..adc83b6 100644
                  }));
              }
          }
-@@ -494,7 +676,12 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
+@@ -494,7 +687,12 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
                  if audited_closed_unary(operator) ||
                     (*operator == UnaryOperator::Negate && matches!(operand.as_ref(), ScalarExpression::Integer { .. })) =>
                  values.push(operand),
@@ -16475,7 +16529,7 @@ index 2666134..adc83b6 100644
                  values.extend([left.as_ref(), right.as_ref()]),
              ScalarExpression::ArrayLiteral { elements, .. } => values.extend(elements.iter()),
              ScalarExpression::StructLiteral { fields, .. } => values.extend(fields.iter().map(|field| &field.value)),
-@@ -509,10 +696,28 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
+@@ -509,10 +707,28 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
  #[derive(Debug)]
  struct ShapePlan {
      nodes: Vec<Shape>,
@@ -16505,7 +16559,7 @@ index 2666134..adc83b6 100644
  impl ShapePlan {
      fn scalar(shape: Shape) -> Self {
          Self { nodes: vec![shape], nominal: vec![None], root: 0 }
-@@ -524,7 +729,7 @@ impl ShapePlan {
+@@ -524,7 +740,7 @@ impl ShapePlan {
          fn length(out: &mut impl Write, value: usize) -> io::Result<()> {
              out.write_all(&(value as u64).to_le_bytes())
          }
@@ -16514,7 +16568,7 @@ index 2666134..adc83b6 100644
          length(out, self.nodes.len())?;
          length(out, self.root)?;
          for (shape, nominal) in self.nodes.iter().zip(&self.nominal) {
-@@ -604,7 +809,7 @@ fn shape_for<'a>(
+@@ -604,7 +820,7 @@ fn shape_for<'a>(
                                  if let Some(fields) = text_fields {
                                      fields.insert(id.clone(), [&data.id, &length.id]);
                                  }
@@ -16523,7 +16577,7 @@ index 2666134..adc83b6 100644
                              } else {
                                  memo.insert(&structure.id, Visit::Active);
                                  tasks.push(Task::Struct(structure));
-@@ -624,12 +829,12 @@ fn shape_for<'a>(
+@@ -624,12 +840,12 @@ fn shape_for<'a>(
                  let first = results.len().checked_sub(structure.fields.len())?;
                  let fields = structure.fields.iter().zip(results.drain(first..))
                      .map(|(field, index)| (Arc::from(field.name.as_str()), index)).collect();
@@ -19374,10 +19428,10 @@ index 1f659ed..0fb5a46 100644
 
  struct BoundedDeclarationBytes<'a> {
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
-index df53c57..7d6d36b 100644
+index df53c57..092e1ed 100644
 --- a/crates/wosy-daemon/src/build_session.rs
 +++ b/crates/wosy-daemon/src/build_session.rs
-@@ -27,6 +27,82 @@ pub struct BuildDiagnosticSession<'a> {
+@@ -27,6 +27,90 @@ pub struct BuildDiagnosticSession<'a> {
      lease: Arc<SourceLease>,
  }
 
@@ -19430,6 +19484,14 @@ index df53c57..7d6d36b 100644
 +
 +#[cfg(target_os = "linux")]
 +#[derive(Debug)]
++pub struct RetainedTypedEvaluatorCandidate {
++    pub result: NodeId,
++    pub stdout: Vec<u8>,
++    pub module: Vec<u8>,
++}
++
++#[cfg(target_os = "linux")]
++#[derive(Debug)]
 +pub struct RootedTypedCompilerOutput {
 +    pub root: NodeId,
 +    pub configuration: NodeId,
@@ -19460,7 +19522,7 @@ index df53c57..7d6d36b 100644
  /// Borrowed exact committed source owner. Dropping the parent session
  /// releases authority; this is neither a pending source nor a tool result.
  #[cfg(target_os = "linux")]
-@@ -536,6 +612,11 @@ impl BuildDiagnosticSession<'_> {
+@@ -536,6 +620,11 @@ impl BuildDiagnosticSession<'_> {
          self.lease.finish_current(apply)
      }
 
@@ -19472,10 +19534,12 @@ index df53c57..7d6d36b 100644
      /// An expired or released lease cannot be renewed.
      pub fn renew(&self) -> bool { self.lease.renew() }
 
-@@ -753,8 +834,475 @@ impl BuildDiagnosticSession<'_> {
+@@ -751,10 +840,493 @@ impl BuildDiagnosticSession<'_> {
+     pub async fn project_named_root_artifact(
+         &self, profile: String, artifact: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
      ) -> Result<super::RootedNamedArtifactProjection> {
-         let slot = self.worker.try_slot()?;
-         let lease = Arc::clone(&self.lease);
++        let slot = self.worker.try_slot()?;
++        let lease = Arc::clone(&self.lease);
 +        let (_observer, cancellation) = QueryCancellation::observe_before(self.hard_deadline());
 +        self.worker.spawn_reserved_query(slot, Some(cancellation.clone()), move |worker| async move {
 +            let leasing = lease.clone();
@@ -19541,8 +19605,7 @@ index df53c57..7d6d36b 100644
 +        let Some(runtime) = super::current_compiler_runtime_fingerprint() else { return Ok(None); };
 +        let slot = self.worker.try_slot()?;
 +        let lease = self.lease.clone();
-         self.worker.spawn_reserved(slot, move |store| {
--            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
++        self.worker.spawn_reserved(slot, move |store| {
 +            let Some(terminals) = store.restore_validated_typed_terminals(&lease, &target, &profile, result, runtime, budget, false)?
 +                else { return Ok(None); };
 +            let Some(plan) = store.prepare_rooted_typed_comptime_plan(
@@ -19601,6 +19664,22 @@ index df53c57..7d6d36b 100644
 +        let lease = self.lease.clone();
 +        self.worker.spawn_reserved(slot, move |store|
 +            store.restore_validated_typed_terminals(&lease, &target, &profile, result, runtime, budget, true)).await?
++    }
++
++    /// Reopen prior physical evidence for one tool key. A candidate is
++    /// data only: the caller must separately establish current eligibility.
++    #[cfg(target_os = "linux")]
++    #[doc(hidden)]
++    pub async fn retained_typed_evaluator_candidate(
++        &self, target: String, profile: String, evaluator_key: NodeId,
++        fragment: NodeId, shape: NodeId, budget: usize,
++    ) -> Result<Option<RetainedTypedEvaluatorCandidate>> {
++        let Some(runtime) = super::current_compiler_runtime_fingerprint() else { return Ok(None); };
++        let slot = self.worker.try_slot()?;
++        let lease = self.lease.clone();
++        self.worker.spawn_reserved(slot, move |store| store.restore_typed_evaluator_candidate(
++            &lease, &target, &profile, evaluator_key, fragment, shape, runtime, budget,
++        )).await?
 +    }
 +
 +    #[doc(hidden)]
@@ -19722,7 +19801,7 @@ index df53c57..7d6d36b 100644
 +            } else {
 +                let selected = plan.sites.iter().zip(&results.sites).map(|((_, continuation), result)|
 +                    (continuation, result.stdout.as_slice(), max_stdout)).collect::<Vec<_>>();
-+                wosy_compiler::PreparedWasip1ComptimeContinuation::resume_stdout_export_partitions(&selected, missing)
++                wosy_compiler::PreparedWasip1ComptimeContinuation::resume_stdout_artifact_partitions(&selected, plan.ordinary_layout, missing)
 +                    .map_err(|error| format!("selected typed continuation rejected: {error:?}"))?
 +            };
 +            let mut alternates = Vec::new();
@@ -19898,9 +19977,10 @@ index df53c57..7d6d36b 100644
 +    pub async fn signed_artifact_candidates(
 +        &self, requests: Vec<wosy_protocol::LockedArtifactCatalogueRequest>, max_bytes: usize,
 +    ) -> Result<Vec<Vec<wosy_protocol::ArtifactCatalogueOffer>>> {
-+        let slot = self.worker.try_slot()?;
-+        let lease = Arc::clone(&self.lease);
-+        self.worker.spawn_reserved(slot, move |store| {
+         let slot = self.worker.try_slot()?;
+         let lease = Arc::clone(&self.lease);
+         self.worker.spawn_reserved(slot, move |store| {
+-            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
 +            store.locked_artifact_roster_candidates_for_lease(&lease, requests, max_bytes)
 +        }).await?
 +    }
@@ -19949,7 +20029,7 @@ index df53c57..7d6d36b 100644
          }).await?
      }
 
-@@ -798,6 +1346,29 @@ impl BuildDiagnosticSession<'_> {
+@@ -798,6 +1370,29 @@ impl BuildDiagnosticSession<'_> {
          }).await?
      }
 
@@ -19979,7 +20059,7 @@ index df53c57..7d6d36b 100644
      pub(super) async fn dispatch_framed(&self, request: BuildDiagnosticRequest) -> Result<BuildDiagnosticResponse<Diagnostic>> {
          self.dispatch(request).await
      }
-@@ -897,6 +1468,117 @@ async fn prepare_leased<'a>(
+@@ -897,6 +1492,117 @@ async fn prepare_leased<'a>(
      worker.store.prepare_configured(snapshot, profile, Some(worker), Some(lease)).await
  }
 
@@ -20067,7 +20147,7 @@ index df53c57..7d6d36b 100644
 +        .map_err(|error| format!("typed Check could not bind its decoded results: {error:?}"))?;
 +    let outcome = wosy_compiler::prepare_loaded_scalar_ordered_local_proof_contexts(
 +        declarations, catalogs, order, wosy_compiler::ScalarPreparationInputs {
-+            target_layout: wosy_compiler::ScalarTargetLayout::WASM32,
++            target_layout: plan.ordinary_layout,
 +        }, scope, Vec::new(),
 +    ).and_then(|prepared| match plan.exports.as_ref() {
 +        Some(exports) => prepared.with_declared_wasm_dispatch(&root, exports),
@@ -20097,7 +20177,7 @@ index df53c57..7d6d36b 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -1074,6 +1756,21 @@ mod tests {
+@@ -1074,6 +1780,21 @@ mod tests {
      }
  }
 
@@ -20360,7 +20440,7 @@ index dc22c3a..f3664c5 100644
                          }},
                      Ok(Completed::OrdinaryLlvm(..)) => Reply::Refused { reason: Refusal::OrdinaryLlvmUnavailable },
 diff --git a/crates/wosy-daemon/src/lib.rs b/crates/wosy-daemon/src/lib.rs
-index 3398902..5635cd2 100644
+index 3398902..d650fda 100644
 --- a/crates/wosy-daemon/src/lib.rs
 +++ b/crates/wosy-daemon/src/lib.rs
 @@ -14,6 +14,7 @@ use wosy_syntax::{
@@ -20384,7 +20464,7 @@ index 3398902..5635cd2 100644
 +#[cfg(target_os = "linux")]
 +pub use build_session::{
 +    RootedTypedArtifactOutput, RootedTypedCompilerOutput, RootedTypedEvaluatorInput, RootedTypedEvaluatorOffer,
-+    RootedTypedEvaluatorTerminal, RootedTypedEvaluatorTerminals,
++    RootedTypedEvaluatorTerminal, RootedTypedEvaluatorTerminals, RetainedTypedEvaluatorCandidate,
 +};
  pub use derivation_image::current_compiler_runtime_fingerprint;
  mod pins;
@@ -20911,10 +20991,10 @@ index 5c3b482..e9ff5cd 100644
              image, PROTECTED, limit, &mut marks)?;
          walk(&mut reader, candidates.iter().map(|&root| (root, WalkOrigin::Published)),
 diff --git a/crates/wosy-daemon/src/rooted_comptime.rs b/crates/wosy-daemon/src/rooted_comptime.rs
-index 0193c85..83e89b5 100644
+index 0193c85..8da067d 100644
 --- a/crates/wosy-daemon/src/rooted_comptime.rs
 +++ b/crates/wosy-daemon/src/rooted_comptime.rs
-@@ -18,6 +18,115 @@ use wosy_compiler::{
+@@ -18,6 +18,119 @@ use wosy_compiler::{
  use wosy_protocol::{source_preparation_parts, CstKindEncoding, FileKey, NodeId};
  use wosy_syntax::{FreshParseResult, SourceSpan};
 
@@ -20929,6 +21009,7 @@ index 0193c85..83e89b5 100644
 +pub(super) struct RootedTypedComptimePlan {
 +    pub source_root: NodeId,
 +    pub target: String,
++    pub ordinary_layout: ScalarTargetLayout,
 +    pub artifacts: std::collections::BTreeMap<String, String>,
 +    pub artifact_exports: std::collections::BTreeMap<String, Option<std::collections::BTreeMap<String, String>>>,
 +    pub configuration: NodeId,
@@ -20992,12 +21073,15 @@ index 0193c85..83e89b5 100644
 +        // occurrence order, not from module graph traversal or tool completion.
 +        sites.sort_by(|(left, _, _, _), (right, _, _, _)| (left != &config.entry, left).cmp(&(right != &config.entry, right)));
 +        let Some(((first_key, first_source, first, qualified), rest)) = sites.split_first() else { return Ok(None); };
-+        // These ordinary WASI outputs use the same compiler target layout
-+        // and core IR ABI. The consuming target's evaluator is separate
-+        // and still uses the explicitly staged wasm32 Preview 1 tool ABI.
-+        if selected.backend != "llvm" || !matches!(selected.output.as_str(), "wasm-wasip1" | "wasm-wasip2") {
-+            return Err("selected authored comptime sites require an explicit evaluator layout supported by this compiler".into());
-+        }
++        // Evaluator delivery is explicitly WASI Preview 1 today, but
++        // its typed data result is independent of the final artifact ABI.
++        // Only an actual final profile may select the ordinary layout.
++        let layout = selected.target_layout()?;
++        let ordinary_layout = match (layout.pointer_size, layout.pointer_alignment) {
++            (4, 4) => ScalarTargetLayout::WASM32,
++            (8, 8) => ScalarTargetLayout::NATIVE64,
++            _ => return Err("selected typed continuation has an unsupported ordinary artifact layout".into()),
++        };
 +        let mut artifacts = std::collections::BTreeMap::new();
 +        let mut artifact_exports = std::collections::BTreeMap::new();
 +        if let (TypedProjection::Build, Some(named)) = (projection, config.artifact_variants.get(profile)) {
@@ -21022,7 +21106,7 @@ index 0193c85..83e89b5 100644
 +        }
 +        plans.insert(0, (qualified.clone(), first_plan));
 +        Ok(lease.finish_current(|| RootedTypedComptimePlan {
-+            source_root: grant.root, configuration: config.inputs, authored_cst, target: config.target, artifacts, artifact_exports, exports: selected.exports.clone(), sites: plans,
++            source_root: grant.root, configuration: config.inputs, authored_cst, target: config.target, ordinary_layout, artifacts, artifact_exports, exports: selected.exports.clone(), sites: plans,
 +        }))
 +    }
 +}
@@ -21759,17 +21843,64 @@ index 0da7fd3..70c8cbb 100644
      }
  }
 diff --git a/crates/wosy-daemon/src/semantic_snapshot.rs b/crates/wosy-daemon/src/semantic_snapshot.rs
-index 58a6831..a65a9be 100644
+index 58a6831..86948c5 100644
 --- a/crates/wosy-daemon/src/semantic_snapshot.rs
 +++ b/crates/wosy-daemon/src/semantic_snapshot.rs
-@@ -214,26 +214,69 @@ pub(super) fn intern(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()
+@@ -214,26 +214,105 @@ pub(super) fn intern(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()
  // or permission to skip the external tools.
  const TYPED_COMPTIME_BY_SOURCE: u8 = 24;
 
+-pub(super) fn retire_typed_comptime(tx: &mut Transaction, source: NodeId) -> Result<()> {
+-    let prefix = key(TYPED_COMPTIME_BY_SOURCE, source);
+-    let mut stale = Vec::new();
+-    {
+-        let mut rows = tx.range(prefix.as_slice(), [TYPED_COMPTIME_BY_SOURCE + 1].as_slice())?;
+-        rows.seek_first()?;
+-        while rows.valid() && rows.key().user_key().starts_with(&prefix) {
+-            let value = rows.value_ref()?;
+-            let id = NodeId(value.as_ref().try_into().map_err(|_| "invalid typed comptime index")?);
+-            stale.push((rows.key().user_key().to_vec(), id));
+-            rows.next()?;
 +// These nodes hold decoded terminal input to a later compiler phase.
 +// Looking up a selected result never establishes that external tools
 +// would return the same result in a new execution.
 +const TYPED_TERMINALS_BY_RESULT: u8 = 34;
++/// Non-owning reverse lookup into bound result records. Kept in the
++/// same transaction as the record, including source retirement.
++const TYPED_EVALUATOR_BY_KEY: u8 = 35;
++
++#[cfg(target_os = "linux")]
++fn typed_evaluator_prefix(witness: NodeId, runtime: NodeId) -> Vec<u8> {
++    let mut prefix = key(TYPED_EVALUATOR_BY_KEY, witness).to_vec();
++    prefix.extend_from_slice(&runtime.0);
++    prefix
++}
++
++#[cfg(target_os = "linux")]
++fn typed_evaluator_index(witness: NodeId, runtime: NodeId, parent: NodeId) -> Vec<u8> {
++    let mut index = typed_evaluator_prefix(witness, runtime);
++    index.extend_from_slice(&parent.0);
++    index
++}
++
++#[cfg(target_os = "linux")]
++fn physical_typed_evaluator_rows(parent: NodeId, record: &TypedTerminalRecord) -> Result<Vec<Vec<u8>>> {
++    if record.modules.is_empty() { return Ok(Vec::new()); }
++    if record.modules.len() != record.observation.observed_evaluators.len() {
++        return Err("typed evaluator reverse lookup has mismatched members".into());
++    }
++    let mut rows = std::collections::BTreeSet::new();
++    for (module, observation) in record.modules.iter().zip(&record.observation.observed_evaluators) {
++        if module.is_some() {
++            rows.insert(typed_evaluator_index(NodeId(observation.key), record.runtime, parent));
+         }
+     }
+-    for (index, id) in stale {
+-        let stored = read_verified_node_with(tx, id, |_| Ok(()))?;
+-        if stored.kind != Kind::SemanticComptime || stored.children != [source] {
+-            return Err("typed comptime index differs from its authored root".into());
++    Ok(rows.into_iter().collect())
++}
 +
 +#[cfg(target_os = "linux")]
 +#[derive(serde::Serialize, serde::Deserialize)]
@@ -21794,17 +21925,7 @@ index 58a6831..a65a9be 100644
 +    Ok(index)
 +}
 +
- pub(super) fn retire_typed_comptime(tx: &mut Transaction, source: NodeId) -> Result<()> {
--    let prefix = key(TYPED_COMPTIME_BY_SOURCE, source);
--    let mut stale = Vec::new();
--    {
--        let mut rows = tx.range(prefix.as_slice(), [TYPED_COMPTIME_BY_SOURCE + 1].as_slice())?;
--        rows.seek_first()?;
--        while rows.valid() && rows.key().user_key().starts_with(&prefix) {
--            let value = rows.value_ref()?;
--            let id = NodeId(value.as_ref().try_into().map_err(|_| "invalid typed comptime index")?);
--            stale.push((rows.key().user_key().to_vec(), id));
--            rows.next()?;
++pub(super) fn retire_typed_comptime(tx: &mut Transaction, source: NodeId) -> Result<()> {
 +    for namespace in [TYPED_TERMINALS_BY_RESULT, TYPED_COMPTIME_BY_SOURCE] {
 +        let prefix = key(namespace, source);
 +        let mut stale = Vec::new();
@@ -21817,12 +21938,7 @@ index 58a6831..a65a9be 100644
 +                stale.push((rows.key().user_key().to_vec(), id));
 +                rows.next()?;
 +            }
-         }
--    }
--    for (index, id) in stale {
--        let stored = read_verified_node_with(tx, id, |_| Ok(()))?;
--        if stored.kind != Kind::SemanticComptime || stored.children != [source] {
--            return Err("typed comptime index differs from its authored root".into());
++        }
 +        for (index, id) in stale {
 +            let stored = read_verified_node_with(tx, id, |_| Ok(()))?;
 +            let terminal_record = namespace == TYPED_TERMINALS_BY_RESULT;
@@ -21833,6 +21949,10 @@ index 58a6831..a65a9be 100644
 +            }
 +            delete_semantic_node(tx, id, &stored)?;
 +            if terminal_record {
++                #[cfg(target_os = "linux")]
++                for reverse in physical_typed_evaluator_rows(id, &serde_json::from_slice(&stored.data)?)? {
++                    tx.delete(&reverse)?;
++                }
 +                for &body_id in &stored.children[1..] {
 +                    if other_semantic_parent(tx, body_id, None)? { continue; }
 +                    let retired = read_verified_node_with(tx, body_id, |_| Ok(()))?;
@@ -21849,7 +21969,7 @@ index 58a6831..a65a9be 100644
      }
      Ok(())
  }
-@@ -264,12 +307,19 @@ impl SourceStore {
+@@ -264,12 +343,22 @@ impl SourceStore {
 
      pub(super) async fn retain_exact_typed_comptime(&self, lease: &SourceLease, data: Vec<u8>)
          -> Result<Option<bool>> {
@@ -21866,19 +21986,25 @@ index 58a6831..a65a9be 100644
 +        index: Vec<u8>, bodies: Vec<(NodeId, Node)>,
 +    ) -> Result<Option<bool>> {
 +        use std::{future::{poll_fn, Future}, task::Poll};
++        let rows = if node.kind == Kind::RetainedTypedTerminals {
++            physical_typed_evaluator_rows(id, &serde_json::from_slice(&node.data)?)?
++        } else { Vec::new() };
 +        let grant = lease.grant();
          loop {
              let Some((mut tx, _owner)) = self.begin_leased_source(grant, surrealkv::Mode::ReadWrite)?
                  else { return Ok(None); };
-@@ -281,6 +331,7 @@ impl SourceStore {
+@@ -281,8 +370,10 @@ impl SourceStore {
                  return Ok(lease.finish_current(|| true));
              }
              tx.set_durability(Durability::Immediate);
 +            for (body_id, body) in &bodies { intern(&mut tx, *body_id, body)?; }
              intern(&mut tx, id, &node)?;
              tx.set(&index, &id.0)?;
++            for row in &rows { tx.set(row, &id.0)?; }
              let mut commit = std::pin::pin!(tx.commit());
-@@ -299,6 +350,110 @@ impl SourceStore {
+             let mut started = false;
+             let committed = poll_fn(|context| {
+@@ -299,6 +390,181 @@ impl SourceStore {
              }
          }
      }
@@ -21986,9 +22112,86 @@ index 58a6831..a65a9be 100644
 +        Ok(lease.finish_current(|| values))
 +    }
 +
++    /// Read one exact physical evaluator witness for an independently
++    /// resolved key. An ambiguous key produces no candidate. A historical
++    /// body does not establish current inputs or authorize omitting tools.
++    pub(super) fn restore_typed_evaluator_candidate(
++        &self, lease: &SourceLease, target: &str, profile: &str, evaluator_key: NodeId,
++        fragment: NodeId, shape: NodeId, runtime: NodeId, budget: usize,
++    ) -> Result<Option<super::RetainedTypedEvaluatorCandidate>> {
++        let Some((tx, _owner)) = self.begin_leased_source(lease.grant(), surrealkv::Mode::ReadOnly)?
++            else { return Ok(None); };
++        let prefix = typed_evaluator_prefix(evaluator_key, runtime);
++        let mut rows = tx.range(prefix.as_slice(), [TYPED_EVALUATOR_BY_KEY + 1].as_slice())?;
++        rows.seek_first()?;
++        let mut remaining = budget;
++        let mut account = |size: usize| -> Result<()> {
++            remaining = remaining.checked_sub(size).ok_or("typed evaluator candidates exceed the selected lookup budget")?;
++            Ok(())
++        };
++        let mut candidate = None;
++        while rows.valid() && rows.key().user_key().starts_with(&prefix) {
++            let value = rows.value_ref()?;
++            let id = NodeId(value.as_ref().try_into().map_err(|_| "invalid typed evaluator candidate pointer")?);
++            if rows.key().user_key() != typed_evaluator_index(evaluator_key, runtime, id) {
++                return Err("typed evaluator candidate pointer changed its index".into());
++            }
++            let node = read_verified_node_with(&tx, id, &mut account)?;
++            if node.kind != Kind::RetainedTypedTerminals { return Err("candidate points outside typed terminals".into()); }
++            let record: TypedTerminalRecord = serde_json::from_slice(&node.data)?;
++            let observed = &record.observation;
++            if record.runtime != runtime || !node.children.first().is_some_and(|root| root.0 == observed.source_root)
++                || !ComptimeResultRoot::matches_decoded_typed_artifact(observed, &record.target, &record.profile)?
++                || record.modules.len() != record.parts.len() || record.parts.len() != observed.observed_evaluators.len() {
++                return Err("typed evaluator candidate is not rooted in completed execution evidence".into());
++            }
++            if record.target == target && record.profile == profile {
++                for ((evaluator, part), module) in observed.observed_evaluators.iter().zip(&record.parts).zip(&record.modules) {
++                    let Some((module_len, module_body)) = *module else { continue };
++                    if evaluator.key != evaluator_key.0 || evaluator.fragment_ir != fragment.0
++                        || evaluator.typed_result_shape != Some(shape.0) { continue; }
++                    let commitment = (evaluator.result, evaluator.terminal, evaluator.module);
++                    if let Some((known, _, _)) = candidate {
++                        if known != commitment { return Ok(None); }
++                    } else {
++                        if part.1 != fragment || part.2 != shape || !node.children[1..].contains(&part.4)
++                            || !node.children[1..].contains(&module_body) {
++                            return Err("typed evaluator candidate lost immutable body links".into());
++                        }
++                        candidate = Some((commitment, (part.3, part.4), (module_len, module_body)));
++                    }
++                }
++            }
++            rows.next()?;
++        }
++        let Some(((result, stdout_hash, module_hash), (stdout_len, stdout_id), (module_len, module_id))) = candidate
++            else { return Ok(None); };
++        let mut read = |node, len, digest: [u8; 32]| -> Result<Vec<u8>> {
++            let body = read_verified_node_with(&tx, node, &mut account)?;
++            if body.kind != Kind::RetainedTypedTerminalBody || !body.children.is_empty()
++                || body.data.len() != len || blake3::hash(&body.data).as_bytes() != &digest {
++                return Err("typed evaluator candidate differs from its observed body".into());
++            }
++            Ok(body.data)
++        };
++        let stdout = read(stdout_id, stdout_len, stdout_hash)?;
++        let module = read(module_id, module_len, module_hash)?;
++        Ok(lease.finish_current(|| super::RetainedTypedEvaluatorCandidate {
++            result: NodeId(result), stdout, module,
++        }))
++    }
++
++
++
  }
 
  fn child(tx: &mut Transaction, source: NodeId, kind: Kind, data: Vec<u8>) -> Result<NodeId> {
+@@ -958,4 +1224,5 @@ mod partial_owner_tests {
+         assert!(owner.verify(id(80), Kind::SemanticCheckModulePartial, &[id(90), id(2)], &mut read).is_err());
+         assert_eq!(reads, BTreeMap::from([(id(70), 1), (id(71), 1), (id(80), 1), (id(81), 1)]));
+     }
++
+ }
 diff --git a/crates/wosy-daemon/src/source_proposal.rs b/crates/wosy-daemon/src/source_proposal.rs
 index 56bd171..43121af 100644
 --- a/crates/wosy-daemon/src/source_proposal.rs
