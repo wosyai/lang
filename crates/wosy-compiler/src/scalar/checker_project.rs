@@ -8889,6 +8889,18 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         #[cfg(not(feature = "internal-checker"))]
         let pure_unit_entry = None;
         #[cfg(feature = "internal-checker")]
+        if !first_activation && std::ptr::eq(caller, body)
+            && pure_unit_entry.is_some() && parent.pure_unit_entry == pure_unit_entry
+            && collection.is_some_and(|ordered| ordered.failures.borrow().records.is_empty())
+            && pure_exact_unit_graph(self.project, self.calls, target).is_some()
+        {
+            // The complete typed entry is identical, and the observed prefix
+            // neither changes external state nor contributes a failed output.
+            // No new assertion can be reached by repeating that prefix, and
+            // nothing after this actual edge can receive a return.
+            return Ok(PreparedExactChild::ProvenUnitNonreturn);
+        }
+        #[cfg(feature = "internal-checker")]
         let mutual_exact_reentry = !first_activation && !std::ptr::eq(caller,body)
             && parent.pure_unit_entry.is_some() && pure_unit_entry.is_some()
             && ancestors.iter().rev().take_while(|frame|frame.pure_unit_entry.is_some())
