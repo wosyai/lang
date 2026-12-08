@@ -6444,6 +6444,14 @@ enum PreparedExactChild<'a> {
     Enter(ExactCallActivation<'a>),
     #[cfg(feature = "internal-checker")]
     ProvenUnitNonreturn,
+    #[cfg(feature = "internal-checker")]
+    ClosedOrdinaryRank {
+        target:PreparedCallable,
+        body_source:&'a SourceIdentity,
+        plan:ordinary_invariant_return::Plan,
+        depths:Vec<BigInt>,
+        value:BigInt,
+    },
 }
 
 #[cfg(feature = "internal-checker")]
@@ -8204,6 +8212,21 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     let mut child = match self.prepare_exact_child::<NAMED>(frame, ancestors, call, active_collection, routed_unit)? {
                         PreparedExactChild::Enter(child) => child,
                         #[cfg(feature = "internal-checker")]
+                        PreparedExactChild::ClosedOrdinaryRank {target,body_source,plan,depths,value} => {
+                            if let Some(trace) = active_collection.and_then(|ordered|ordered.failures.borrow().startup_search.clone()) {
+                                use failure_search::PathStep;
+                                let span=frame.body.occurrences.get(call.occurrence().0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
+                                let point=wosy_syntax::SourceSpan::new(frame.source.clone(),span);
+                                let mut trace=trace.borrow_mut();
+                                trace.append(PathStep::Call(point.clone())).ok_or(ProjectCheck::Unsupported)?;
+                                plan.trace(&mut trace,body_source,depths).ok_or(ProjectCheck::Unsupported)?;
+                                trace.append(PathStep::Return(point)).ok_or(ProjectCheck::Unsupported)?;
+                            }
+                            self.note_reached(target);
+                            frame.cursor.resume(call,None,ActualCallResult::Integer(value)).ok_or(ProjectCheck::Unsupported)?;
+                            continue;
+                        }
+                        #[cfg(feature = "internal-checker")]
                         PreparedExactChild::ProvenUnitNonreturn => {
                             if let Some(trace) = active_collection.and_then(|ordered|ordered.failures.borrow().startup_search.clone()) {
                                 let span = frame.body.occurrences.get(call.occurrence().0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
@@ -8910,6 +8933,15 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         {
             return Err(ProjectCheck::Unsupported);
         }
+        #[cfg(feature = "internal-checker")]
+        let ordinary_rank = if ACTUAL_STARTUP && !NAMED && !Observer::ENABLED
+            && matches!(effect,ExactCallEffect::Scalar {binding:Some(_),ty,..} if is_integer_type(ty))
+            && parent.source==&owner.source && !self.active.contains(&target)
+            && collection.and_then(|ordered|ordered.failures.borrow().startup_search.clone())
+                .is_none_or(|trace| trace.borrow().proof_free_scalar_initializers
+                    && ((parent.plain_unit_frame && closed_actual_unit_with_scalar_history_frame(caller))
+                        || closed_startup_integer_chain_frame(caller,parent.source)))
+        {ordinary_invariant_return::Plan::prove(self.calls,body)} else {None};
         let real_integer_input = self.real_integer_input_profile(expected, collection.is_some());
         if signature.parameters.is_empty()
             && matches!(effect, ExactCallEffect::Scalar { binding: Some(_), ty, .. } if is_integer_type(ty))
@@ -8950,12 +8982,22 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 wosy_syntax::SourceSpan::new(parent.source.clone(), outer_range),
                 wosy_syntax::SourceSpan::new(parent.source.clone(), inner_range), values.clone()));
             Some(values)
-        } else if ACTUAL_STARTUP && !NAMED && parent.source==&owner.source
+        } else if ordinary_rank.is_some() || (ACTUAL_STARTUP && !NAMED && parent.source==&owner.source
             && matches!(effect,ExactCallEffect::Scalar{binding:Some(_),ty,..} if is_integer_type(ty))
-            && closed_wide_selected_scalar(body)
+            && closed_wide_selected_scalar(body))
         {
             // This starts the same real normalized child cursor as a
             // narrower selected call; no projection is needed for a singleton.
+            Some(parent.cursor.exact_integer_call_tuple(caller,call,&signature.parameters)
+                .ok_or(ProjectCheck::Unsupported)?)
+        } else if ACTUAL_STARTUP && !NAMED && !Observer::ENABLED && parent.source==&owner.source
+            && matches!(effect,ExactCallEffect::Unit(_)) && signature.parameters.len()>2
+            && signature.parameters.iter().all(is_integer_type)
+            && closed_actual_unit_with_scalar_history_frame(body)
+        {
+            // A reached wide Unit relay need not be a pure Unit-only graph:
+            // any original bound scalar still follows checked continuation
+            // admission in its own frame. Preserve every exact input here.
             Some(parent.cursor.exact_integer_call_tuple(caller,call,&signature.parameters)
                 .ok_or(ProjectCheck::Unsupported)?)
         } else if ACTUAL_STARTUP && !NAMED && parent.pure_unit_entry.is_some()
@@ -9098,6 +9140,12 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             }
             _ => return Err(ProjectCheck::Unsupported),
         } };
+        #[cfg(feature = "internal-checker")]
+        if let Some(plan)=ordinary_rank {
+            if let Some((depths,value))=plan.evaluate(body,exact) {
+                return Ok(PreparedExactChild::ClosedOrdinaryRank {target,body_source:&owner.source,plan,depths,value});
+            }
+        }
         #[cfg(feature = "internal-checker")]
         let named_site = if let Some(span) = named_span {
             let observed_entry = if let Some(NamedExactWatch { nested_work, .. }) = watched {
