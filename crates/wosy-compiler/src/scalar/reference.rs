@@ -370,7 +370,7 @@ pub(crate) struct GuardedNominalTree {
     // The ordinal identifies the typed source expression; the point identifies
     // its exact caller and the point observed for its owning operand.
     pub(crate) calls: Vec<(OccurrenceOrdinal, usize, CfgPointId, CfgPointId)>,
-    pub(crate) moves: Vec<(CfgPointId, CfgPointId)>,
+    pub(crate) moves: Vec<(CfgPointId, CfgPointId, ReferenceBindingId)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -455,7 +455,7 @@ enum ExpressionReadMode {
     GuardedWholeReleaseArgument,
     GuardedNominalBorrowArgument(ByteSpan, ScalarReferenceMutability),
     GuardedNominalTransfer(ByteSpan),
-    GuardedNominalRelay(ByteSpan, usize),
+    GuardedNominalRelay(Option<ByteSpan>, usize),
     WidenedBorrowAddress(ByteSpan),
     WidenedOwningRoundtrip(ByteSpan),
     FixedCopyOwningArgument(ByteSpan, u64),
@@ -467,9 +467,17 @@ pub(super) struct ProjectedResultSource {
     value: CfgPointId,
 }
 
+#[derive(Clone, Debug)]
+enum NominalTreeNode {
+    Call(usize, OccurrenceOrdinal),
+    Leaf(ReferenceBindingId),
+}
+
+type NominalTreeNodes = BTreeMap<OccurrenceOrdinal, NominalTreeNode>;
+
 pub(super) struct ReferenceFlowBuilder<'a> {
     capture_call_points: bool,
-    nominal_tree_context: Option<(ByteSpan, BTreeMap<OccurrenceOrdinal, Option<(usize, OccurrenceOrdinal)>>)>,
+    nominal_tree_context: Option<NominalTreeNodes>,
     capture_private_runtime_reads: bool,
     capture_projected_owners: bool,
     // Generic templates record only nominations; a concrete reserved
@@ -2004,10 +2012,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
         ordinal: OccurrenceOrdinal,
         read_mode: ExpressionReadMode,
     ) -> Result<ReferenceValue, ReferenceAnalysisError> {
-        let read_mode = self.nominal_tree_context.as_ref().and_then(|(owner, nodes)| {
+        let read_mode = self.nominal_tree_context.as_ref().and_then(|nodes| {
             nodes.get(&ordinal).map(|entry| match entry {
-                Some((slot, _)) => ExpressionReadMode::GuardedNominalRelay(*owner, *slot),
-                None => ExpressionReadMode::GuardedNominalTransfer(*owner),
+                // The immediate child has its own checked occurrence and mode.
+                NominalTreeNode::Call(slot, _) => ExpressionReadMode::GuardedNominalRelay(None, *slot),
+                NominalTreeNode::Leaf(owner) => ExpressionReadMode::GuardedNominalTransfer(owner.declaration_span),
             })
         }).unwrap_or(read_mode);
         let before = self.cursor;
@@ -2595,16 +2604,19 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         self.expression_with_read_mode(argument, scope, ordinal, ExpressionReadMode::GuardedWholeReleaseArgument)?;
                     } else if let ExpressionReadMode::GuardedNominalRelay(owner, slot) = read_mode {
                         if position == slot {
-                            if !self.nominal_tree_context.as_ref().is_some_and(|(_, nodes)| {
-                                nodes.get(&parent_call_ordinal) == Some(&Some((slot, ordinal)))
+                            if !self.nominal_tree_context.as_ref().is_some_and(|nodes| {
+                                matches!(nodes.get(&parent_call_ordinal),
+                                    Some(NominalTreeNode::Call(checked_slot, child)) if *checked_slot == slot && *child == ordinal)
                             }) && !matches!(argument, ScalarExpression::Name { span, .. }
                                 if matches!(self.prepared_name_identity(ordinal, *span)?,
-                                    Some(PlainNameIdentity::Lexical(binding)) if binding.declaration_span == owner))
+                                    Some(PlainNameIdentity::Lexical(binding)) if Some(binding.declaration_span) == owner))
                             {
                                 return Err(self.missing_context(expression_span(argument),
                                     ReferenceAnalysisErrorReason::MissingGuardedAllocationProof));
                             }
-                            self.expression_with_read_mode(argument, scope, ordinal, ExpressionReadMode::GuardedNominalTransfer(owner))?;
+                            let fallback_mode = owner.map(ExpressionReadMode::GuardedNominalTransfer)
+                                .unwrap_or(ExpressionReadMode::Ordinary);
+                            self.expression_with_read_mode(argument, scope, ordinal, fallback_mode)?;
                         } else {
                             self.expression_with_read_mode(argument, scope, ordinal, ExpressionReadMode::Ordinary)?;
                         }
@@ -7303,10 +7315,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
 
     fn guarded_nominal_tree_candidate(
         &self, value: &ScalarExpression, ordinal: OccurrenceOrdinal, ty: &ScalarType,
-    ) -> Option<(ReferenceBindingId, BTreeMap<OccurrenceOrdinal, Option<(usize, OccurrenceOrdinal)>>)> {
+    ) -> Option<NominalTreeNodes> {
         use super::control::ConditionalRegion;
         let sites = self.call_sites;
-        let mut owner: Option<ReferenceBindingId> = None;
+        let mut present = false;
         let mut nodes = BTreeMap::new();
         let mut pending = vec![(value, ordinal)];
         while let Some((value, at)) = pending.pop() {
@@ -7315,16 +7327,12 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 ScalarExpression::Name { span, .. } => {
                     let PlainNameIdentity::Lexical(source) = self.prepared_name_identity(at, *span).ok().flatten()?
                     else { return None; };
-                    if owner.as_ref().is_some_and(|owner| owner != source) { return None; }
-                    if owner.is_none() {
-                        let proved = self.proof_points.fallible_allocation_bindings.as_ref()
-                            .and_then(|bindings| bindings.get(source)).is_some_and(|site| site.moves_backing_to(ty))
-                            || (self.proof_points.guarded_runtime_receivers.contains(source)
-                                && self.binding_types.get(source) == Some(ty));
-                        if !proved { return None; }
-                        owner = Some(source.clone());
-                    }
-                    if nodes.insert(at, None).is_some() { return None; }
+                    let eligible = self.proof_points.fallible_allocation_bindings.as_ref()
+                        .and_then(|bindings| bindings.get(source)).is_some_and(|site| site.moves_backing_to(ty))
+                        || (self.proof_points.guarded_runtime_receivers.contains(source)
+                            && self.binding_types.get(source) == Some(ty));
+                    if !eligible || nodes.insert(at, NominalTreeNode::Leaf(source.clone())).is_some() { return None; }
+                    present = true;
                 }
                 ScalarExpression::Call { arguments, type_arguments, .. }
                     if type_arguments.is_empty() && !sites.declared_unsafe_calls.contains(&at.0) =>
@@ -7337,7 +7345,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         || signature.parameters.len() != arguments.len() { return None; }
                     let slot = aggregate::nominal_return_formal_slot(&signature.parameters, ty)?;
                     let child = self.expression_ordinal(OccurrenceParent::Expression(at), OccurrenceEdge::CallArgument(slot));
-                    if nodes.insert(at, Some((slot, child))).is_some() { return None; }
+                    if nodes.insert(at, NominalTreeNode::Call(slot, child)).is_some() { return None; }
                     pending.push((arguments.get(slot)?, child));
                 }
                 ScalarExpression::If { then_branch, else_branch, .. } => {
@@ -7355,7 +7363,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 _ => return None,
             }
         }
-        Some((owner?, nodes))
+        present.then_some(nodes)
     }
 
     fn prepare_block_binding(
@@ -7560,8 +7568,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
         {
             self.guarded_nominal_tree_candidate(primary, primary_ordinal, &receiver.ty)
         } else { None };
-        let value = if let Some((owner, modes)) = &nominal_tree {
-            let previous = self.nominal_tree_context.replace((owner.declaration_span, modes.clone()));
+        let value = if let Some(modes) = &nominal_tree {
+            let previous = self.nominal_tree_context.replace(modes.clone());
             let capture = std::mem::replace(&mut self.capture_call_points, true);
             let result = self.expression(primary, scope, primary_ordinal);
             self.capture_call_points = capture;
@@ -7569,7 +7577,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             result?
         } else if let Some((owner, _, Some(slot))) = &guarded_move {
             self.expression_with_read_mode(primary, scope, primary_ordinal,
-                ExpressionReadMode::GuardedNominalRelay(owner.declaration_span, *slot))?
+                ExpressionReadMode::GuardedNominalRelay(Some(owner.declaration_span), *slot))?
         } else if let Some((owner, true, None)) = &guarded_move {
             self.expression_with_read_mode(primary, scope, primary_ordinal, ExpressionReadMode::GuardedNominalTransfer(owner.declaration_span))?
         } else if let Some((owner, count)) = fixed_copy_receiver {
@@ -7796,7 +7804,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 primary_ordinal, aggregate::OrdinaryArrayDestination::Declaration(receiver.span), paths,
             ));
         }
-        if let Some((source, modes)) = nominal_tree {
+        if let Some(modes) = nominal_tree {
             *declares_guarded_owner = true;
             let unavailable = || self.missing_context(expression_span(primary),
                 ReferenceAnalysisErrorReason::MissingGuardedAllocationProof);
@@ -7804,15 +7812,18 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let mut tree = GuardedNominalTree { root, calls: Vec::new(), moves: Vec::new() };
             for (ordinal, mode) in modes {
                 let point = *self.proof_points.evaluations.get(&ordinal).ok_or_else(unavailable)?;
-                if let Some((slot, child)) = mode {
-                    let operand = *self.proof_points.evaluations.get(&child).ok_or_else(unavailable)?;
-                    tree.calls.push((ordinal, slot, point, operand));
-                } else {
-                    let [moved] = self.cfg.points[point.0].successors.as_slice() else { return Err(unavailable()); };
-                    tree.moves.push((point, *moved));
+                match mode {
+                    NominalTreeNode::Call(slot, child) => {
+                        let operand = *self.proof_points.evaluations.get(&child).ok_or_else(unavailable)?;
+                        tree.calls.push((ordinal, slot, point, operand));
+                    }
+                    NominalTreeNode::Leaf(owner) => {
+                        let [moved] = self.cfg.points[point.0].successors.as_slice() else { return Err(unavailable()); };
+                        tree.moves.push((point, *moved, owner));
+                    }
                 }
             }
-            let (read, moved) = *tree.moves.first().ok_or_else(unavailable)?;
+            let (read, moved, source) = tree.moves.first().ok_or_else(unavailable)?.clone();
             self.cfg.allocations.insert(id.clone());
             self.proof_points.guarded_runtime_receivers.insert(id.clone());
             self.proof_points.guarded_runtime_moves.insert(read, GuardedRuntimeMove {
@@ -14109,7 +14120,7 @@ fn transfer_reference_facts(
         cfg.guarded_runtime_moves.into_iter().flat_map(|moves| moves.values())
             .flat_map(|receipt| receipt.nominal_tree.as_ref().map_or(
                 std::slice::from_ref(&receipt.moved).iter().copied().map(|moved| (moved, &receipt.source)).collect(),
-                |tree| tree.moves.iter().map(|(_, moved)| (*moved, &receipt.source)).collect::<Vec<_>>(),
+                |tree| tree.moves.iter().map(|(_, moved, source)| (*moved, source)).collect::<Vec<_>>(),
             ))
             .map(|(moved, source)| ((moved, source), source))
             .chain(cfg.guarded_owning_inputs.into_iter().flat_map(|inputs| inputs.values())
@@ -14117,7 +14128,7 @@ fn transfer_reference_facts(
             .unzip();
     let nominal_tree_reads = cfg.guarded_runtime_moves.into_iter().flat_map(|moves| moves.values())
         .flat_map(|receipt| receipt.nominal_tree.iter().flat_map(|tree| tree.moves.iter())
-            .map(|(read, _)| (*read, &receipt.source))).collect::<HashMap<_, _>>();
+            .map(|(read, _, source)| (*read, source))).collect::<HashMap<_, _>>();
     loop {
         let id = if let Some((_, queued, ready)) = &mut fallback {
             let Some(id) = ready.pop_front() else { break };
@@ -23209,14 +23220,17 @@ fn seal_guarded_scalar_allocations(
         let [next] = moved.successors.as_slice() else { return None; };
         let installed = if let Some(tree) = &receipt.nominal_tree {
             if receipt.replacement.is_some() || receipt.relay.is_some() || tree.moves.is_empty()
-                || tree.moves.iter().any(|(read, moved)| {
+                || tree.moves.iter().any(|(read, moved, source)| {
                     let left = &cfg.points[read.0];
                     let right = &cfg.points[moved.0];
-                    !matches!(&left.kind, CfgPointKind::Read { binding } if binding == &receipt.source)
+                    let matches_ty = |ty: &ScalarType| bindings.get(source)
+                        .is_some_and(|site| site.moves_backing_to(ty))
+                        || installed_records.get(source).is_some_and(|(_, installed_ty)| *installed_ty == ty);
+                    !matches!(&left.kind, CfgPointKind::Read { binding } if binding == source)
                         || left.scope != right.scope || left.successors.as_slice() != [*moved]
                         || !matches!(&right.kind, CfgPointKind::Move { place, owner, ty }
-                            if owner == &receipt.source && place.binding == receipt.source
-                                && place.projections.is_empty() && moves_backing_to(ty))
+                            if owner == source && &place.binding == source
+                                && place.projections.is_empty() && &receipt.target_ty == ty && matches_ty(ty))
                 })
             { return None; }
             let root = cfg.points.get(tree.root.0)?;

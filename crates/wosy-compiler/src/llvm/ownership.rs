@@ -1178,7 +1178,8 @@ pub(super) struct GuardedScalarSites<'ctx> {
     declarations: HashMap<(u32, u32), usize>,
     conditions: HashMap<usize, (usize, bool)>,
     aliases: HashMap<usize, usize>,
-    runtime_moves: HashMap<(u32, u32), (usize, usize, usize, Option<usize>, bool)>,
+    runtime_moves: HashMap<(u32, u32), (usize, usize, usize, Option<usize>)>,
+    nominal_tree_sources: HashMap<(u32, u32), BTreeSet<(u32, u32)>>,
     runtime_replacements: HashMap<usize, (usize, usize, usize)>,
     releases: HashMap<(u32, u32), (usize, Option<ByteSpan>)>,
     active: Vec<Option<GuardedScalarOwner<'ctx>>>,
@@ -1204,7 +1205,8 @@ impl<'ctx> GuardedScalarSites<'ctx> {
             }
         }
         let live_sources = proofs.iter().flat_map(|proof|
-            proof.runtime_moves().iter().map(|receipt| &receipt.source)
+            proof.runtime_moves().iter().flat_map(|receipt| std::iter::once(&receipt.source)
+                .chain(receipt.nominal_tree.iter().flat_map(|tree| tree.moves.iter().map(|(_, _, source)| source))))
                 .chain(proof.owning_inputs().iter().map(|receipt| &receipt.source))
                 .chain(proof.releases().iter().map(|release| &release.binding))
         ).map(|binding| {
@@ -1218,6 +1220,7 @@ impl<'ctx> GuardedScalarSites<'ctx> {
             movable: live_sources.contains(&(proof.binding().declaration_span.start, proof.binding().declaration_span.end)),
         }).collect::<Vec<_>>();
         let mut runtime_moves = HashMap::new();
+        let mut nominal_tree_sources = HashMap::new();
         for proof in proofs {
             for receipt in proof.runtime_moves() {
                 if receipt.replacement.is_some() { continue; }
@@ -1227,8 +1230,16 @@ impl<'ctx> GuardedScalarSites<'ctx> {
                 let declaration = (span.start, span.end);
                 let target = sites.len();
                 if declarations.insert(declaration, target).is_some()
-                    || runtime_moves.insert(declaration, (source, target, receipt.rhs, receipt.relay.map(|(_, slot)| slot), receipt.nominal_tree.is_some())).is_some()
+                    || runtime_moves.insert(declaration, (source, target, receipt.rhs, receipt.relay.map(|(_, slot)| slot))).is_some()
                 { return None; }
+                if let Some(tree) = &receipt.nominal_tree {
+                    let eligible = tree.moves.iter().map(|(_, _, owner)| {
+                        let name = (owner.declaration_span.start, owner.declaration_span.end);
+                        declarations.get(&name)?;
+                        Some(name)
+                    }).collect::<Option<BTreeSet<_>>>()?;
+                    if eligible.is_empty() || nominal_tree_sources.insert(declaration, eligible).is_some() { return None; }
+                }
                 sites.push(GuardedScalarSite { scope: receipt.target.block_span, ty: receipt.target_ty.clone(),
                     runtime_literal_length: None, runtime_returned: matches!(&receipt.target_ty, ScalarType::RuntimeArray { .. }),
                     movable: live_sources.contains(&declaration) });
@@ -1255,7 +1266,7 @@ impl<'ctx> GuardedScalarSites<'ctx> {
         }
         let active = vec![None; sites.len()];
         Some(Box::new(Self {
-            sites: sites.into_boxed_slice(), declarations, conditions, aliases, runtime_moves, runtime_replacements, releases,
+            sites: sites.into_boxed_slice(), declarations, conditions, aliases, runtime_moves, nominal_tree_sources, runtime_replacements, releases,
             active, lexical: Vec::new(),
         }))
     }
@@ -1296,19 +1307,18 @@ pub(super) fn move_guarded_runtime_owner<'ctx>(
     let Some(sites) = state.guarded_scalar.as_ref().filter(|sites| !sites.runtime_moves.is_empty()) else { return Ok(false); };
     let [receiver] = binding.receivers.as_slice() else { return Ok(false); };
     let span = receiver.name_span;
-    let Some(&(source, target, rhs, relay, tree)) = sites.runtime_moves.get(&(span.start, span.end)) else { return Ok(false); };
+    let Some(&(source, target, rhs, relay)) = sites.runtime_moves.get(&(span.start, span.end)) else { return Ok(false); };
     let nodes = state.body_call_nodes.ok_or("guarded move lacks exact prepared binding")?;
-    if tree {
-        let owner = sites.active[source].ok_or("guarded composition has no source receipt")?;
-        let source_ty = sites.sites[source].ty.clone();
-        let source_decl = sites.declarations.iter().find_map(|(&span, &site)| (site == source).then_some(span))
-            .ok_or("guarded composition lost its source declaration")?;
+    if let Some(sources) = sites.nominal_tree_sources.get(&(span.start, span.end)).cloned() {
         if nodes.expression_ordinal(&binding.value) != Some(rhs)
             || nodes.binding_position(binding).is_none() || sites.active[target].is_some()
             || receiver.ty != sites.sites[target].ty
         { return Err("guarded composition differs from its checked receiver".into()); }
-        emit_guarded_nominal_tree(context, state, &binding.value, path, owner.backing, &source_ty, source_decl)?;
-        transfer_guarded_runtime_owner(context, state, source, target, &receiver.name, false)?;
+        let backing = emit_guarded_nominal_tree(context, state, &binding.value, path, &receiver.ty, &sources)?;
+        state.storage.insert(receiver.name.clone(), (backing, receiver.ty.clone()));
+        enroll_guarded_owner(context, state, target, GuardedScalarOwner {
+            backing, present: context.bool_type().const_all_ones(), runtime_extent: None, signed: None, live_slot: None,
+        })?;
         return Ok(true);
     }
     let executing = relay.is_some() && state.aggregate.as_ref()
@@ -1387,9 +1397,8 @@ fn emit_guarded_nominal_tree<'ctx>(
     state: &mut EmitState<'ctx, '_>,
     value: &ScalarExpression,
     path: super::expression::ExpressionPath<'_>,
-    backing: PointerValue<'ctx>,
     ty: &ScalarType,
-    declaration: (u32, u32),
+    sources: &BTreeSet<(u32, u32)>,
 ) -> Result<PointerValue<'ctx>, String> {
     let nodes = state.body_call_nodes.ok_or("guarded composition lacks prepared expressions")?;
     let ordinal = nodes.expression_ordinal(value).ok_or("guarded composition lost its expression")?;
@@ -1402,10 +1411,16 @@ fn emit_guarded_nominal_tree<'ctx>(
     };
     match value {
         ScalarExpression::Name { name, .. } => {
-            if nodes.lexical_expression_declaration(value).map(|span| (span.start, span.end)) != Some(declaration)
-                || !matches!(state.storage.get(name), Some((pointer, actual)) if *pointer == backing && actual == ty)
-            { return Err("guarded composition lost its exact lexical owner".into()); }
-            Ok(backing)
+            let declared = nodes.lexical_expression_declaration(value).map(|span| (span.start, span.end))
+                .filter(|span| sources.contains(span)).ok_or("guarded composition lost its exact lexical owner")?;
+            let sites = state.guarded_scalar.as_ref().ok_or("guarded composition lacks prepared sites")?;
+            let index = *sites.declarations.get(&declared).ok_or("guarded composition lost its allocation site")?;
+            let owner = sites.active[index].ok_or("guarded composition source is not active")?;
+            if !matches!(state.storage.get(name), Some((pointer, actual)) if *pointer == owner.backing && actual == ty)
+            { return Err("guarded composition lost its exact source backing".into()); }
+            let live = owner.live_slot.ok_or("guarded composition lost the source lifetime slot")?;
+            state.builder.build_store(live, context.bool_type().const_zero()).map_err(builder_error)?;
+            Ok(owner.backing)
         }
         ScalarExpression::Call { arguments, .. } => {
             let executing = state.aggregate.as_ref()
@@ -1431,7 +1446,7 @@ fn emit_guarded_nominal_tree<'ctx>(
             let mut owner = None;
             for (index, (argument, parameter)) in arguments.iter().zip(&parameters).enumerate() {
                 let value: BasicValueEnum<'ctx> = if index == slot {
-                    let pointer = emit_guarded_nominal_tree(context, state, argument, path, backing, ty, declaration)?;
+                    let pointer = emit_guarded_nominal_tree(context, state, argument, path, ty, sources)?;
                     owner = Some(pointer);
                     pointer.into()
                 } else { ordinary(state, argument, parameter)? };
@@ -1450,8 +1465,8 @@ fn emit_guarded_nominal_tree<'ctx>(
             let result = super::expression::emit_if_value(context, state, condition, then_branch, else_branch,
                 value, |state, arm| {
                     let mut final_value = |state: &mut EmitState<'ctx, '_>, expression: &ScalarExpression| {
-                        emit_guarded_nominal_tree(context, state, expression, path, backing, ty, declaration)?;
-                        Ok(EmitValue::Unit)
+                        let pointer = emit_guarded_nominal_tree(context, state, expression, path, ty, sources)?;
+                        Ok(EmitValue::Basic(pointer.into()))
                     };
                     match path {
                         super::expression::ExpressionPath::Single =>
@@ -1461,8 +1476,9 @@ fn emit_guarded_nominal_tree<'ctx>(
                                 Some(&mut final_value)),
                     }
                 })?;
-            if !matches!(result, EmitValue::Unit) { return Err("guarded composition returned a different value".into()); }
-            Ok(backing)
+            let EmitValue::Basic(BasicValueEnum::PointerValue(pointer)) = result
+            else { return Err("guarded composition must join its selected original pointer".into()); };
+            Ok(pointer)
         }
         _ => Err("guarded composition changed its checked expression".into()),
     }

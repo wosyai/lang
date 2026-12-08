@@ -1227,5 +1227,23 @@ if (&h == null) { 0 } else {
 """
         results.append(check(cli, target, "both arms consume the original guarded owner",
                              branched_read, None, composed_nominal))
+    for target in ("host", "wasi"):
+        for label, arms in (
+            ("select a guarded owner from distinct allocations", "if (flag) { left } else { right }"),
+            ("select a guarded owner through alternate relays", "if (flag) { keep_owner(left) } else { keep_owner(right) }"),
+        ):
+            body = """
+Cell left =? { .value = 4; };
+if (&left == null) { 0 } else {
+    Cell right =? { .value = 9; };
+    if (&right == null) { 0 } else {
+        Cell selected = ARMS;
+        u8 answer = selected.value;
+        core.free(&selected);
+        answer
+    }
+}
+""".replace("ARMS", arms)
+            results.append(check(cli, target, label, body, (4, 9), composed_nominal))
     print(f"{sum(results)}/{len(results)} passed")
     sys.exit(0 if all(results) else 1)
