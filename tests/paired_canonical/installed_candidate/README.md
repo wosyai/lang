@@ -257,6 +257,15 @@ The qualification fixtures cover:
   remains an independent protection. A runner-only edit can publish a revised
   execution manifest during Build without rebuilding the retained binary.
 
+- A temporarily too-young orphan is retried after its grace period without
+  another edit or source retirement. The preparation quota only rejects
+  the excess, preserving an admitted reservation.
+- An explicit LLVM cache byte policy reclaims an unused receipt without
+  losing either current Native64 or WASI Build attachment. No policy is
+  enabled by default; encoded graph bytes are not a physical disk cap.
+- Both production binaries type-check with the installed retained-owner and
+  trusted signature-verifier features, without the fixture feature.
+
 These are in-process protocol and real toolchain qualifications. They do not
 establish the installed two-process transport or publish a release. For that
 gate, use the existing `run_global_candidate.sh` procedure above, with
