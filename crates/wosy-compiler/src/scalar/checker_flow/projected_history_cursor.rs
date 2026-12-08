@@ -82,15 +82,15 @@ impl<'a> Machine<'a> {
             let CallableHistoryEntry(IntegerInputs(mut rows))=entry?;
             if rows.len()!=1 {return None;}
             let mut row=rows.pop()?;
-            let repeated_formal=row.len()==2 && row.canonical_axis(0)==row.canonical_axis(1);
-            let pair_order=!repeated_formal && symbolic && super::super::checker_project::closed_pure_pair_order_scalar(body);
-            if row.symbolic_order() && row.len()==2 && !pair_order && !repeated_formal {return None;}
+            let shared_factor=row.len()==2 && row.linked_axes(0,1);
+            let pair_order=!shared_factor && symbolic && super::super::checker_project::closed_pure_pair_order_scalar(body);
+            if row.symbolic_order() && row.len()==2 && !pair_order && !shared_factor {return None;}
             if pair_order {row.allow_wide_order=true;}
-            let inputs=if repeated_formal {vec![Rc::clone(row.get(0)?)]} else {row.cells.clone()};
+            let inputs=if shared_factor {vec![Rc::clone(row.get(0)?)]} else {row.cells.clone()};
             let mut cursor = match inputs.as_slice() {
-                // A repeated actual argument has one independent entry axis.
+                // Affine-linked actual arguments have one independent entry axis.
                 // Keep both typed lexical formals but emit a unary receipt
-                // for their shared value instead of a Cartesian pair.
+                // for the original affine factor instead of a Cartesian pair.
                 [_] => ExactCallCursor::with_row(body, &result.ty, row, Some(0))?,
                 [_, _] => {
                     row.projected_from = 1;
@@ -1177,7 +1177,7 @@ fn resume_boolean_guard(
     for (row, receipt) in std::mem::take(&mut cursor.path.0).into_iter().zip(receipts) {
         let original = IntegerInputs(vec![row]);
         let arguments = actual_nested_argument(body, site, roots, &original, true, false, None);
-        let [Some(argument), None] = arguments.callable_history_operands()? else { return None; };
+        let [Some(argument), None] = arguments.callable_history_operands(false)? else { return None; };
         let CallableHistoryCall::ScalarPartitions(pieces, steps) = receipt else { return None; };
         if pieces.len() != steps.len() { return None; }
         let mut trace = histories.borrow_mut();

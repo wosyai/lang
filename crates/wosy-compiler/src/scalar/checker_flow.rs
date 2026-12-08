@@ -6611,7 +6611,17 @@ enum CallableHistoryOperand<'a> {
 
 #[cfg(feature = "internal-checker")]
 impl<'a> NestedIntegerArgument<'a> {
-    fn callable_history_operands(&self) -> Option<[Option<CallableHistoryOperand<'a>>; 2]> {
+    fn shared_scalar_history_factor(&self) -> bool {
+        let Self::Projected(p)=self else { return false; };
+        match p.companion {
+            ProjectedCompanion::Equal => true,
+            ProjectedCompanion::Independent { axis,.. } => matches!(p.path.0.as_slice(),[row]
+                if row.linked_axes(p.caller_axis,axis)),
+            _ => false,
+        }
+    }
+
+    fn callable_history_operands(&self, retain_exact_link: bool) -> Option<[Option<CallableHistoryOperand<'a>>; 2]> {
         use CallableHistoryOperand::{Axis, Exact};
         Some(match self {
             Self::Single(None) => [None, None],
@@ -6626,7 +6636,7 @@ impl<'a> NestedIntegerArgument<'a> {
                     (1, ProjectedCompanion::Fixed(fixed)) => [Some(Exact(fixed)), here],
                     (0, ProjectedCompanion::Independent { ty, axis }) => {
                         let [row] = projected.path.0.as_slice() else { return None; };
-                        if row.linked_axes(projected.caller_axis, axis) { return None; }
+                        if !retain_exact_link && row.linked_axes(projected.caller_axis, axis) { return None; }
                         [here, Some(Axis(ty, axis))]
                     }
                     // The caller can hold aliased/affine slots. Do not lift
@@ -6645,11 +6655,11 @@ impl<'a> NestedIntegerArgument<'a> {
         if let Self::UnitHistory(projected) = self {
             return projected.entry(parameters, work);
         }
-        let operands = self.callable_history_operands()?;
+        let operands = self.callable_history_operands(true)?;
         if operands.iter().flatten().count() != parameters.len() { return None; }
         if let Self::Projected(projection)=self {
             let [row]=projection.path.0.as_slice() else {return None;};
-            if parameters.len()==2 && (row.symbolic_order() || matches!(projection.companion,ProjectedCompanion::Equal)) {
+            if parameters.len()==2 && (row.symbolic_order() || self.shared_scalar_history_factor()) {
                 return ProjectedUnitHistory { operands:&operands.into_iter().flatten().collect::<Vec<_>>(),row }
                     .entry(parameters,work);
             }
@@ -12687,7 +12697,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                     }
                                     let exact = IntegerInputs(vec![row]);
                                     let argument = actual_nested_argument(calls, call, roots, &exact, true, false, None);
-                                    let operands = argument.callable_history_operands()?;
+                                    let operands = argument.callable_history_operands(false)?;
                                     let result = handle(calls, call, signature, argument, ty)?;
                                     append_unary_history_return(histories, &exact, operands, result, ty, span,
                                         roots, &mut survivors)?;
@@ -13278,8 +13288,8 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             } else {
                                 actual_nested_argument(calls, origin.call, roots, &exact, true, false, None)
                             };
-                            let mut operands = argument.callable_history_operands()?;
-                            if matches!(&argument, NestedIntegerArgument::Projected(projected) if matches!(projected.companion, ProjectedCompanion::Equal)) {
+                            let mut operands = argument.callable_history_operands(histories.borrow().shared)?;
+                            if argument.shared_scalar_history_factor() {
                                 // The child reports a unary receipt for the
                                 // one independent caller coordinate.
                                 operands[1]=None;
