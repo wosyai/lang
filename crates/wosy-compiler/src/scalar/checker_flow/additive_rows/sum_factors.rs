@@ -6,6 +6,8 @@
 //! by enumerating a wide integer interval.
 use super::*;
 
+mod crossing_parts;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in super::super) struct Fact {
     pub(in super::super) basis: Rc<Vec<(usize, bool)>>,
@@ -21,10 +23,7 @@ fn compatible_basis(row: &IntegerRow, basis: &[(usize, bool)]) -> bool {
     !row.has_closed_radix() && row.entry.is_none()
         && basis.iter().all(|(axis, _)| *axis < row.additive_parameter_count && row.canonical_axis(*axis) == *axis
             && !row.order_mentions(*axis))
-        && row.additive_sum_facts.as_deref().is_none_or(|facts| facts.iter().all(|fact|
-            nested_orientation(&fact.basis,basis).is_some()
-                || nested_orientation(basis,&fact.basis).is_some()
-                || !fact.basis.iter().any(|(axis, _)| basis.binary_search_by_key(axis, |&(axis, _)| axis).is_ok())))
+        && row.additive_sum_facts.as_deref().is_none_or(|facts| crossing_parts::accepts_basis(facts,basis))
 }
 
 fn add_domains(left: &IntegerSet, right: &IntegerSet, work: &mut usize) -> Option<IntegerSet> {
@@ -203,6 +202,12 @@ fn node_parts(
 /// forest of same-or-reflected nested signed sum constraints.
 pub(super) fn close(mut row:IntegerRow,work:&mut usize)->Option<Option<IntegerRow>> {
     let Some(facts)=row.additive_sum_facts.take() else {return Some(Some(row));};
+    let (laminar,pairs)=crossing_parts::separate(&facts,work)?;
+    let mut all=Rc::unwrap_or_clone(facts);
+    for pair in &pairs {
+        if !pair.project(&mut row,&mut all,work)? {return Some(None);}
+    }
+    let facts=laminar.iter().map(|&index|all[index].clone()).collect::<Vec<_>>();
     let structure=forest(&facts,work)?;
     let mut domains=vec![IntegerSet::default();facts.len()];
     for &node in &structure.children_first {
@@ -236,14 +241,19 @@ pub(super) fn close(mut row:IntegerRow,work:&mut usize)->Option<Option<IntegerRo
             preceding=add_domains(&preceding,previous,work)?;
         }
     }
-    row.additive_sum_facts=Some(Rc::new(facts.iter().zip(domains).map(|(fact,domain)|
-        Fact{basis:Rc::clone(&fact.basis),domain:Rc::new(domain)}).collect()));
+    for (index,domain) in laminar.into_iter().zip(domains) {
+        all[index].domain=Rc::new(domain);
+    }
+    row.additive_sum_facts=Some(Rc::new(all));
     Some(Some(row))
 }
 
 pub(super) fn realize(row:IntegerRow,work:&mut usize)->Option<Option<IntegerRow>> {
     let Some(mut row)=close(row,work)? else {return Some(None);};
     let Some(facts)=row.additive_sum_facts.take() else {return Some(Some(row));};
+    let (laminar,pairs)=crossing_parts::separate(&facts,work)?;
+    for pair in &pairs {pair.witness(&mut row,&facts,work)?;}
+    let facts=laminar.iter().map(|&index|facts[index].clone()).collect::<Vec<_>>();
     let structure=forest(&facts,work)?;
     let domains=facts.iter().map(|fact|fact.domain.as_ref().clone()).collect::<Vec<_>>();
     let mut pending=structure.roots.iter().map(|&node|Some((node,domains.get(node)?.extremes()?.0.clone())))
