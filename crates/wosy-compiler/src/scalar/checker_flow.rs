@@ -10716,7 +10716,7 @@ fn call_free_history_boolean_with_difference(condition: &super::reference::Check
         match node {
             Boolean::And(children) | Boolean::Or(children) => pending.extend(children.iter()),
             Boolean::Not(inner) => pending.push(inner),
-            Boolean::Constant(_) | Boolean::Integer(_) | Boolean::Lexical(_) => {},
+            Boolean::Constant(_) | Boolean::Integer(_) | Boolean::Lexical(_) | Boolean::Binding(_) => {},
             Boolean::Difference(_) if difference => {},
             _ => return false,
         }
