@@ -12007,10 +12007,10 @@ index 0000000..2c3ef78
 +}
 diff --git b/crates/wosy-cli/src/semantic_worktree.rs b/crates/wosy-cli/src/semantic_worktree.rs
 new file mode 100644
-index 0000000..c5c1c03
+index 0000000..08b49f4
 --- /dev/null
 +++ b/crates/wosy-cli/src/semantic_worktree.rs
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,170 @@
 +//! Read-only version-control observations for canonical semantic retention.
 +//! Keep the witness separately from the compiled graph and SQLite generations.
 +//! A Git process never evaluates source or produces an IR or proof.
@@ -12081,11 +12081,25 @@ index 0000000..c5c1c03
 +    // whose ownership/status could not be inspected is a different outcome.
 +    use std::os::unix::fs::MetadataExt;
 +    let device = root.metadata()?.dev();
-+    if !root.ancestors().take_while(|directory| directory.metadata().is_ok_and(|meta| meta.dev() == device))
-+        .any(|directory| directory.join(".git").symlink_metadata().is_ok())
-+    {
-+        return Ok(None);
++    let mut present = false;
++    for directory in root.ancestors() {
++        if directory.metadata()?.dev() != device { break; }
++        let git = directory.join(".git");
++        match git.metadata() {
++            Ok(metadata) if metadata.is_dir() => match git.join("HEAD").metadata() {
++                Ok(_) => { present = true; break; }
++                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
++                Err(error) => return Err(error),
++            },
++            // Git linked worktrees and relocated repositories use a file
++            // naming their directory. Let Git validate records it owns.
++            Ok(metadata) if metadata.is_file() => { present = true; break; }
++            Ok(_) => (),
++            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
++            Err(error) => return Err(error),
++        }
 +    }
++    if !present { return Ok(None); }
 +    let selected = PathBuf::from(response(command(root, &["rev-parse", "--show-toplevel"])?, None)?
 +        .expect("nonoptional observation")).canonicalize()?;
 +    let root = root.canonicalize()?;
@@ -15790,7 +15804,7 @@ index da71c3e..dcba417 100644
 +    assert any(record["comptime"]["observed_evaluators"][0]["terminal"])
      subprocess.run(["wasmtime", "run", "-C", "cache=n", "--invoke", "observe_fixture", record["executable"]], check=True)
 diff --git a/crates/wosy-cli/tests/main_flow_input.rs b/crates/wosy-cli/tests/main_flow_input.rs
-index 31ce44b..21e0c6a 100644
+index 31ce44b..61e0c33 100644
 --- a/crates/wosy-cli/tests/main_flow_input.rs
 +++ b/crates/wosy-cli/tests/main_flow_input.rs
 @@ -1305,12 +1305,9 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
@@ -16062,7 +16076,7 @@ index 31ce44b..21e0c6a 100644
          Arc::into_inner(store).unwrap().close().await.unwrap();
      });
  }
-@@ -2867,3 +3001,25 @@ fn official_provider_child() {
+@@ -2867,3 +3001,118 @@ fn official_provider_child() {
          println!("{result:?}; output={}", String::from_utf8(out).unwrap());
      });
  }
@@ -16087,6 +16101,99 @@ index 31ce44b..21e0c6a 100644
 +    assert_eq!(initial.evaluator().output().parameter_names(), &["fixture.value".to_owned()]);
 +    assert_eq!(changed.evaluator().output().parameter_names(), &["fixture.value".to_owned()]);
 +    assert_ne!(initial.evaluator().llvm(), changed.evaluator().llvm());
++}
++
++#[cfg(target_os = "linux")]
++#[test]
++fn completed_native_named_build_activates_its_exact_graph_and_dirty_pin() {
++    use std::{os::unix::fs::PermissionsExt, process::Command};
++    use wosy_cli::semantic_build_delivery::{self, Activation, ExpectedBuild};
++    use wosy_daemon::{BaseCstAdmissionLimits, RootedDeclaredArtifacts, RootedNamedArtifactProjection};
++    use wosy_project::{StagedArtifactGeneration, StagedArtifactRoster};
++    let scratch = project();
++    let root = &scratch.0;
++    fs::write(root.join("main.w"), "%%start\nu32() draw = fn { 7 };\n%%end\n").unwrap();
++    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
++    rt.block_on(async {
++        let path = root.join("source-store");
++        let graph = Arc::new(SourceStore::open(&path, 8 << 20).unwrap());
++        let worker = storage(&graph);
++        let mut client = client(root);
++        select(&mut client, &graph).await;
++        let source = client.capture_acknowledged_source("app").unwrap().unwrap();
++        let limits = BaseCstAdmissionLimits { records: usize::MAX, record_bytes: usize::MAX,
++            graph_edges: usize::MAX, expanded_record_bytes: usize::MAX, cst_occurrences: usize::MAX,
++            cst_depth: usize::MAX, authored_bytes: usize::MAX };
++        let roster_path = root.join(".wosy/artifacts/app/dev/named-rosters");
++        fs::create_dir_all(&roster_path).unwrap();
++        fs::set_permissions(&roster_path, fs::Permissions::from_mode(0o700)).unwrap();
++        let roster = StagedArtifactRoster::create(&roster_path).unwrap();
++        {
++            let session = worker.open_build_diagnostics(source.selection().clone(), Duration::from_secs(30))
++                .await.unwrap().unwrap();
++            let RootedDeclaredArtifacts::Selected { variants, .. } =
++                session.project_declared_root_artifacts("dev".into(), limits, usize::MAX).await.unwrap()
++                else { panic!("native fixture Build selected"); };
++            let mut partitions = std::collections::BTreeMap::new();
++            let mut emitted = std::collections::BTreeMap::new();
++            for (name, item) in variants {
++                let RootedNamedArtifactProjection::Emitted(item) = item else { panic!("real native compiler IR"); };
++                partitions.insert(name.clone(), item.partition.digest);
++                emitted.insert(name, item.partition.bytes);
++            }
++            let mut planned = client.prepare_retained_named_inputs(&source, "dev", &partitions,
++                &roster.output_dir(), Duration::from_secs(12)).unwrap().unwrap();
++            let mut prepared = std::collections::BTreeMap::new();
++            for (name, ir) in emitted {
++                let private = roster.output_dir().join(&name).join("incremental");
++                fs::create_dir_all(&private).unwrap();
++                fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
++                let stage = StagedArtifactGeneration::create(&private).unwrap();
++                let stage_dir = stage.output_dir();
++                let ll = stage_dir.join("fixture.ll");
++                fs::write(&ll, ir).unwrap();
++                let image = stage_dir.join("main");
++                let clang = std::env::var_os("WOSY_TEST_CLANG").unwrap_or_else(|| "clang".into());
++                let compiled = Command::new(clang).arg(&ll).arg("-o").arg(&image).output().unwrap();
++                assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stderr));
++                fs::remove_file(ll).unwrap();
++                let mut output = stage.capture_output().unwrap();
++                let mut manifest = planned.remove(&name).unwrap().manifest;
++                manifest.executable = image;
++                manifest.committed_builder_output = Some(output.committed_observation().unwrap());
++                prepared.insert(name, stage.prepare_with_output(&manifest, output).unwrap());
++            }
++            let names = prepared.keys().cloned().collect();
++            roster.prepare("app", "dev", source.selection().root.0, &names, prepared).unwrap().publish().unwrap();
++        }
++        let activate = |generation| {
++            let graph = graph.clone();
++            let worker = worker.clone();
++            let root = root.clone();
++            let expected = ExpectedBuild { source: source.selection().root, generation,
++                earlier_worktree: semantic_build_delivery::capture_worktree(&root).unwrap() };
++            async move {
++                let (mut wire, mut server) = tokio::io::duplex(16 * 1024);
++                let (receipt, served) = tokio::join!(semantic_build_delivery::request(&mut wire, expected),
++                    semantic_build_delivery::serve(&mut server, &root, "app", "dev", &graph, &worker));
++                served.unwrap();
++                receipt.unwrap()
++            }
++        };
++        assert_eq!(activate(source.generation()+1).await, Activation::WorkspaceChanged);
++        assert!(client.capture_current_semantic_selection().unwrap().is_none());
++        assert_eq!(activate(source.generation()).await, Activation::Durable);
++        let (_, _, current) = client.capture_current_semantic_selection().unwrap().unwrap();
++        assert!(graph.verified_installed_build_snapshot(source.selection(), "dev", current).unwrap());
++        let pins = SqliteSourceState::readonly_semantic_pins(root).unwrap();
++        assert_eq!(pins.len(), 1);
++        assert_eq!(pins[0].snapshot, current.identity());
++        assert_eq!(pins[0].key, wosy_daemon::SemanticPinKey::DirtyWorktree);
++        assert_eq!(activate(source.generation()).await, Activation::Durable);
++        assert_eq!(SqliteSourceState::readonly_semantic_pins(root).unwrap(), pins);
++        drop(worker);
++        Arc::into_inner(graph).unwrap().close().await.unwrap();
++    });
 +}
 diff --git a/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs b/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs
 index 7edddfa..c282dbc 100644
