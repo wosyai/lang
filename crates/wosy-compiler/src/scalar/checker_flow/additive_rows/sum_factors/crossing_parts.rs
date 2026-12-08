@@ -1,4 +1,5 @@
 use super::*;
+mod overlap_octagons;
 
 struct SharedCut {
     left: Vec<(usize, bool)>,
@@ -110,17 +111,45 @@ pub(super) fn is_crossing(left:&[(usize,bool)],right:&[(usize,bool)])->bool {
         && nested_orientation(right,left).is_none()
 }
 
-pub(super) fn accepts_basis(facts:&[Fact], basis:&[(usize,bool)])->bool {
-    let entering=facts.iter().map(|fact|fact.basis.as_slice()).collect::<Vec<_>>();
-    if entering.contains(&basis) {return true;}
-    let crossing=entering.iter().copied().find(|candidate|is_crossing(candidate,basis));
-    let Some(other)=crossing else {
-        // An existing crossing pair cannot acquire a third attached face.
-        return entering.iter().copied().filter(|candidate|intersects(candidate,basis)).all(|candidate|
-            !entering.iter().copied().any(|side|is_crossing(candidate,side)));
-    };
-    SharedCut::new(other,basis).is_some() &&
-        entering.iter().copied().all(|item| item==other || (!intersects(item,basis) && !intersects(item,other)))
+fn component(
+    bases:&[&[(usize,bool)]], start:usize, visited:&mut [bool], work:&mut usize,
+)->Option<Vec<usize>> {
+    let mut selected=vec![start];
+    *visited.get_mut(start)?=true;
+    let mut index=0;
+    while let Some(&i)=selected.get(index) {
+        index+=1;
+        for (j,other) in bases.iter().enumerate() {
+            if visited[j] {continue;}
+            charge_call_work(work,bases[i].len().saturating_add(1))?;
+            if intersects(bases[i],other) {
+                visited[j]=true;
+                selected.push(j);
+            }
+        }
+    }
+    Some(selected)
+}
+
+fn contains_crossing(bases:&[&[(usize,bool)]],work:&mut usize)->Option<bool> {
+    for (i,left) in bases.iter().enumerate() {
+        for right in bases.iter().skip(i+1) {
+            charge_call_work(work,left.len().saturating_add(1))?;
+            if is_crossing(left,right) {return Some(true);}
+        }
+    }
+    Some(false)
+}
+
+pub(super) fn accepts_basis(facts:&[Fact], basis:&[(usize,bool)],work:&mut usize)->Option<bool> {
+    if facts.iter().any(|fact|fact.basis.as_slice()==basis) {return Some(true);}
+    let mut bases=facts.iter().map(|fact|fact.basis.as_slice()).collect::<Vec<_>>();
+    bases.push(basis);
+    let positions=component(&bases,bases.len().checked_sub(1)?,&mut vec![false;bases.len()],work)?;
+    let connected=positions.iter().map(|&i|bases[i]).collect::<Vec<_>>();
+    if !contains_crossing(&connected,work)? {return Some(true);}
+    if let [left,right]=connected.as_slice() {return Some(SharedCut::new(left,right).is_some());}
+    Some(overlap_octagons::Overlap::new(&connected).is_some())
 }
 
 pub(super) struct CrossingPair {
@@ -129,30 +158,54 @@ pub(super) struct CrossingPair {
     cut:SharedCut,
 }
 
-pub(super) fn separate(facts:&[Fact],work:&mut usize)->Option<(Vec<usize>,Vec<CrossingPair>)> {
-    let mut used=vec![false;facts.len()];
-    let mut crossing=Vec::new();
-    for (i,left) in facts.iter().enumerate() {
-        if used[i] {continue;}
-        for (j,right) in facts.iter().enumerate().skip(i+1) {
-            charge_call_work(work,left.basis.len()+1)?;
-            if !is_crossing(&left.basis,&right.basis) {continue;}
-            if used[j] {return None;}
-            let cut=SharedCut::new(&left.basis,&right.basis)?;
-            for (k,third) in facts.iter().enumerate() {
-                if i==k || j==k {continue;}
-                charge_call_work(work,third.basis.len()+1)?;
-                if intersects(&left.basis,&third.basis) || intersects(&right.basis,&third.basis) {return None;}
-            }
-            used[i]=true;
-            used[j]=true;
-            crossing.push(CrossingPair{left:i,right:j,cut});
-            break;
-        }
-    }
-    Some((used.into_iter().enumerate().filter_map(|(i,paired)|(!paired).then_some(i)).collect(),crossing))
+pub(super) enum CrossingRegion {
+    Pair(CrossingPair),
+    Group {indices:Vec<usize>, order:overlap_octagons::Overlap},
 }
 
+pub(super) fn separate(facts:&[Fact],work:&mut usize)->Option<(Vec<usize>,Vec<CrossingRegion>)> {
+    let bases=facts.iter().map(|fact|fact.basis.as_slice()).collect::<Vec<_>>();
+    let mut visited=vec![false;facts.len()];
+    let mut laminar=Vec::new();
+    let mut crossing=Vec::new();
+    for n in 0..facts.len() {
+        if visited[n] {continue;}
+        let indices=component(&bases,n,&mut visited,work)?;
+        let shape=indices.iter().map(|&i|bases[i]).collect::<Vec<_>>();
+        if !contains_crossing(&shape,work)? {
+            laminar.extend(indices);
+        } else if let [left,right]=indices.as_slice() {
+            let cut=SharedCut::new(bases[*left],bases[*right])?;
+            crossing.push(CrossingRegion::Pair(CrossingPair{left:*left,right:*right,cut}));
+        } else {
+            let order=overlap_octagons::Overlap::new(&shape)?;
+            crossing.push(CrossingRegion::Group{indices,order});
+        }
+    }
+    Some((laminar,crossing))
+}
+
+impl CrossingRegion {
+    pub(super) fn project(&self,row:&mut IntegerRow,facts:&mut [Fact],work:&mut usize)->Option<bool> {
+        match self {
+            Self::Pair(pair)=>pair.project(row,facts,work),
+            Self::Group{indices,order}=>{
+                let selected=indices.iter().map(|&index|facts.get(index)).collect::<Option<Vec<_>>>()?;
+                order.project(row,&selected,work)
+            },
+        }
+    }
+
+    pub(super) fn witness(&self,row:&mut IntegerRow,facts:&[Fact],work:&mut usize)->Option<()> {
+        match self {
+            Self::Pair(pair)=>pair.witness(row,facts,work),
+            Self::Group{indices,order}=>{
+                let selected=indices.iter().map(|&index|facts.get(index)).collect::<Option<Vec<_>>>()?;
+                order.witness(row,&selected,work)
+            },
+        }
+    }
+}
 impl CrossingPair {
     pub(super) fn project(&self,row:&mut IntegerRow,facts:&mut [Fact],work:&mut usize)->Option<bool> {
         let Some(solution)=self.cut.solve(row,&facts[self.left].domain,&facts[self.right].domain,work)? else {return Some(false);};

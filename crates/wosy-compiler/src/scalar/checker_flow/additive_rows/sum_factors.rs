@@ -19,11 +19,15 @@ pub(super) fn overlaps(row: &IntegerRow, form: &AdditiveForm) -> bool {
         facts.iter().any(|fact| fact.basis.iter().any(|(axis, _)| form.terms.contains_key(axis))))
 }
 
-fn compatible_basis(row: &IntegerRow, basis: &[(usize, bool)]) -> bool {
-    !row.has_closed_radix() && row.entry.is_none()
-        && basis.iter().all(|(axis, _)| *axis < row.additive_parameter_count && row.canonical_axis(*axis) == *axis
-            && !row.order_mentions(*axis))
-        && row.additive_sum_facts.as_deref().is_none_or(|facts| crossing_parts::accepts_basis(facts,basis))
+fn compatible_basis(row: &IntegerRow, basis: &[(usize, bool)], work: &mut usize) -> Option<bool> {
+    if row.has_closed_radix() || row.entry.is_some()
+        || basis.iter().any(|(axis, _)| *axis >= row.additive_parameter_count || row.canonical_axis(*axis) != *axis
+            || row.order_mentions(*axis))
+    {return Some(false);}
+    match row.additive_sum_facts.as_deref() {
+        Some(facts)=>crossing_parts::accepts_basis(facts,basis,work),
+        None=>Some(true),
+    }
 }
 
 fn add_domains(left: &IntegerSet, right: &IntegerSet, work: &mut usize) -> Option<IntegerSet> {
@@ -94,7 +98,7 @@ pub(super) fn visit(
     let Some((basis, scale, reflected)) = compatible_shape(form) else { return Some(None); };
     // A two-term sum may be observed before the containing face.
     if basis.len()==2 && basis[0].1!=basis[1].1 && !overlaps(row,form) { return Some(None); }
-    if !compatible_basis(row, &basis) { return Some(None); }
+    if !compatible_basis(row, &basis, work)? { return Some(None); }
     let mut relation = relation;
     let mut limit = -&form.constant;
     if reflected { relation = relation.reversed(); limit = -limit; }
@@ -212,7 +216,7 @@ pub(super) fn close(mut row:IntegerRow,work:&mut usize)->Option<Option<IntegerRo
     let mut domains=vec![IntegerSet::default();facts.len()];
     for &node in &structure.children_first {
         let fact=&facts[node];
-        if !compatible_basis(&row,&fact.basis) {return None;}
+        if !compatible_basis(&row,&fact.basis,work)? {return None;}
         let components=node_parts(&row,&domains,&structure.parts[node],work)?;
         let rest=suffix(&components,work)?;
         let Some(domain)=exact_intersection(&fact.domain,rest.first()?,work)? else {return Some(None);};
@@ -323,7 +327,7 @@ fn canonical_fact(mut basis: Vec<(usize,bool)>, mut domain: IntegerSet) -> Optio
 }
 
 fn attach(row: &mut IntegerRow, fact: Fact, work: &mut usize) -> Option<bool> {
-    if !compatible_basis(row, &fact.basis) { return None; }
+    if !compatible_basis(row, &fact.basis, work)? { return None; }
     charge_call_work(work, fact.basis.len().saturating_add(1))?;
     let facts = Rc::make_mut(row.additive_sum_facts.get_or_insert_with(Default::default));
     if let Some(previous) = facts.iter_mut().find(|prior| prior.basis == fact.basis) {
