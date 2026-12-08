@@ -2786,26 +2786,62 @@ impl FromIterator<Rc<IntegerSet>> for IntegerRow {
 }
 
 #[cfg(feature = "internal-checker")]
-fn array_cell_axis<'a>(
-    calls: &'a FunctionCallSites, roots: &mut IntegerRoots<'a>, path:&IntegerInputs,
+fn select_local_integer_cells<'a>(
+    calls: &'a FunctionCallSites, roots: &mut IntegerRoots<'a>, path:IntegerInputs,
     cell: &super::reference::CheckerLocalIntegerCellUse,
-) -> Option<usize> {
+) -> Option<Vec<(usize,IntegerInputs)>> {
+    use super::reference::CheckerLocalIntegerIndex as Index;
     let owner=calls.structure.checker_local_integer_arrays.get(&cell.owner)?;
-    let (axis,ty)=roots.lookup(owner.cells.get(&cell.index)?)?;
-    if ty!=&owner.element {return None;}
-    if owner.extent.is_none() {
-        let relation=IntegerRelation::from_operator(&BinaryOperator::Greater)?;
-        let coordinate=BigInt::from(cell.index);
-        let work=roots.ordinary_local_work.get_or_insert(0);
-        for row in &path.0 {
-            let extent=row.runtime_array_extents.as_ref()?.get(&cell.owner)?.values(row)?;
-            charge_call_work(work,extent.interval_count().saturating_add(1))?;
-            // Check the stored allocation extent, not the source spelling
-            // or a later equality of unrelated lengths.
-            if !extent.every_at_extremes(relation,&coordinate) {return None;}
+    let bindings=&roots.by_binding;
+    let axes=&roots.axes;
+    let axis=|position| {
+        let axis=*bindings.get(owner.cells.get(&position)?)?;
+        (axes.get(axis)?.1==&owner.element).then_some(axis)
+    };
+    match &cell.index {
+        Index::Constant(position)=>{
+            let axis=axis(*position)?;
+            if owner.extent.is_none() {
+                let relation=IntegerRelation::from_operator(&BinaryOperator::Greater)?;
+                let coordinate=BigInt::from(*position);
+                let work=roots.ordinary_local_work.get_or_insert(0);
+                for row in &path.0 {
+                    let extent=row.runtime_array_extents.as_ref()?.get(&cell.owner)?.values(row)?;
+                    charge_call_work(work,extent.interval_count().saturating_add(1))?;
+                    // Read the stored allocation extent, not the source
+                    // spelling or a later equality of unrelated lengths.
+                    if !extent.every_at_extremes(relation,&coordinate) {return None;}
+                }
+            }
+            Some(vec![(axis,path)])
+        }
+        Index::RetainedLexical(binding)=>{
+            let (coordinate,ty)=roots.lookup(binding)?;
+            if *ty!=ScalarType::U64 || owner.initializer.is_none() {return None;}
+            let extent=owner.extent?;
+            let allowed=IntegerSet::closed_interval(0u8.into(),BigInt::from(extent.checked_sub(1)?))?;
+            if u64::try_from(owner.cells.len()).ok()?!=extent {return None;}
+            let work=roots.ordinary_local_work.get_or_insert(0);
+            let equality=IntegerRelation::from_operator(&BinaryOperator::Equal)?;
+            let mut result=Vec::new();
+            for row in path.0 {
+                let domain=row.get(coordinate)?;
+                charge_call_work(work,domain.interval_count().saturating_add(owner.cells.len()))?;
+                // A split cannot hide an invalid index. All admitted
+                // coordinates must be real cells of this same instance.
+                if domain.first_uncovered_from(&allowed).is_some() {return None;}
+                let row=IntegerInputs(vec![row]);
+                for &position in owner.cells.keys() {
+                    let point=BigInt::from(position);
+                    let selected=row.ordinary_atom(OrdinaryIntegerAtom::Literal(coordinate,equality,&point),
+                        [false,true],work)?;
+                    let [_,right]=selected;
+                    if !right.is_unreachable() {result.push((axis(position)?,right));}
+                }
+            }
+            Some(result)
         }
     }
-    Some(axis)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -12569,20 +12605,25 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 #[cfg(feature = "internal-checker")]
                 if roots.allow_local_integer_cells {
                     if let Some((cell,rhs))=structure.checker_local_integer_array_writes.get(&(group.block,group.item)) {
-                        let axis=array_cell_axis(calls,roots,&path,cell)?;
+                        let selected=select_local_integer_cells(calls,roots,path,cell)?;
                         let ty=&structure.checker_local_integer_arrays.get(&cell.owner)?.element;
-                        let work=roots.ordinary_local_work.get_or_insert(0);
-                        if let Some(value)=structure.checker_integer_literals.get(rhs) {
-                            if !super::typecheck::integer_literal_fits_type(value,ty) {return None;}
-                            path.overwrite_affine(axis,&Rc::new(IntegerSet::singleton(value)),false,work)?;
-                        } else {
-                            let PlainNameIdentity::Lexical(source)=calls.prepared_plain_name(*rhs)? else {return None;};
-                            let source=*roots.by_binding.get(source)?;
-                            if roots.axes.get(source)?.1!=ty {return None;}
-                            charge_call_work(work,roots.axes.len().saturating_add(1))?;
-                            let mut changes=vec![None;roots.axes.len()];
-                            changes[axis]=Some(ParallelScalarSource::Copy(source));
-                            path=path.parallel_overwrite(&changes,work)?;
+                        path=IntegerInputs::default();
+                        for (axis,mut lane) in selected {
+                            let work=roots.ordinary_local_work.get_or_insert(0);
+                            if let Some(value)=structure.checker_integer_literals.get(rhs) {
+                                if !super::typecheck::integer_literal_fits_type(value,ty) {return None;}
+                                lane.overwrite_affine(axis,&Rc::new(IntegerSet::singleton(value)),false,work)?;
+                            } else {
+                                let PlainNameIdentity::Lexical(source)=calls.prepared_plain_name(*rhs)? else {return None;};
+                                let source=*roots.by_binding.get(source)?;
+                                if roots.axes.get(source)?.1!=ty {return None;}
+                                charge_call_work(work,roots.axes.len().saturating_add(1))?;
+                                let mut changes=vec![None;roots.axes.len()];
+                                changes[axis]=Some(ParallelScalarSource::Copy(source));
+                                lane=lane.parallel_overwrite(&changes,work)?;
+                            }
+                            charge_call_work(work,lane.0.len())?;
+                            path.0.extend(lane.0);
                         }
                         continue;
                     }
@@ -12998,11 +13039,16 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         if !structure.checker_runtime_array_lengths.contains_key(&(block,item.position)) {return None;}
                     }
                     if let Some(cell)=structure.checker_local_integer_array_reads.get(&(block,item.position)) {
-                        let axis=array_cell_axis(calls,roots,&path,cell)?;
+                        let selected=select_local_integer_cells(calls,roots,path,cell)?;
                         let identity=structure.projected_integer_locals.get(&(block,item.position))?;
                         let [receiver]=binding.receivers() else {return None;};
-                        if &receiver.ty!=roots.axes.get(axis)?.1 {return None;}
-                        path.append_ordinary_copy(axis,roots)?;
+                        path=IntegerInputs::default();
+                        for (axis,mut lane) in selected {
+                            if &receiver.ty!=roots.axes.get(axis)?.1 {return None;}
+                            lane.append_ordinary_copy(axis,roots)?;
+                            charge_call_work(roots.ordinary_local_work.get_or_insert(0),lane.0.len())?;
+                            path.0.extend(lane.0);
+                        }
                         roots.add(identity,&receiver.ty);
                         continue;
                     }
