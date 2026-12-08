@@ -2587,6 +2587,9 @@ impl IntegerRow {
         };
         #[cfg(feature = "internal-checker")]
         self.rewrite_orders_for_overwrite(axis,replacement_root);
+        #[cfg(feature = "internal-checker")]
+        self.rewrite_additive_for_overwrite(axis,replacement_root);
+
         if self.tracks_overwrite(axis, preserve_entry) {
             self.entry = Some(Rc::new(replacement_root.map_or_else(
                 || ProjectedEntry::Detached(Rc::clone(&self.cells[axis])), ProjectedEntry::Linked)));
@@ -12720,7 +12723,9 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         }
                         computed = Some(RuntimeArrayExtent::ImmutableAffine(axis,Rc::new(composed)));
                     }
-                    if immutable_extent && literal.is_none() && lexical.is_none() && computed.is_none() {
+                    let direct_capture=(immutable_extent || capture_extent) && literal.is_none()
+                        && lexical.is_none() && computed.is_none();
+                    if direct_capture {
                         // The original typed length expression belongs to the
                         // allocation, not to a later query. Keep its checked
                         // result in a hidden immutable lexical coordinate.
@@ -12731,9 +12736,10 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         path.append_exact_integer_tree(&program,roots.closed_additive_guards,
                             roots.ordinary_local_work.get_or_insert(0))?;
                         roots.add(binding,&ScalarType::U64);
+                        if capture_extent {roots.allow_ordinary_affine_overwrites=true;}
                         lexical=Some(cell);
                     }
-                    let capture = if capture_extent && literal.is_none()
+                    let capture = if capture_extent && !direct_capture && literal.is_none()
                         && (lexical.is_some() || computed.is_some())
                     {
                         Some((roots.axes.len(),structure.checker_runtime_array_captures.get(owner)?))

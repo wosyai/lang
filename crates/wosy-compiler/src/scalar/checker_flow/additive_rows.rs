@@ -62,6 +62,16 @@ impl IntegerRow {
         self.additive_forms.is_some() || self.additive_sum_facts.is_some()
     }
 
+    pub(super) fn rewrite_additive_for_overwrite(&mut self,axis:usize,promoted:Option<usize>) {
+        let Some(forms)=&mut self.additive_forms else {return;};
+        if !forms.contains_key(&axis) {return;}
+        let forms=Rc::make_mut(forms);
+        if let Some(form)=forms.remove(&axis) {
+            if let Some(promoted)=promoted { forms.insert(promoted,form); }
+        }
+        if forms.is_empty() {self.additive_forms=None;}
+    }
+
     fn additive_form(&self, axis: usize) -> Option<AdditiveForm> {
         let axis = self.canonical_axis(axis);
         if let Some(formula) = self.additive_forms.as_ref().and_then(|forms| forms.get(&axis)) {
