@@ -9284,12 +9284,17 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 if slot >= 2 =>
             {
                 match self.initialization_call_targets.get(&call) {
-                    Some(ModuleInitializationCallTarget::Direct { declaration, concrete: ConcreteCallSelection::Declaration })
-                        if declaration.source.project == source.project && declaration.source.package == source.package =>
+                    Some(ModuleInitializationCallTarget::Direct { declaration, concrete: ConcreteCallSelection::Declaration }) =>
                     {
                         self.checked_call_signatures.get(&call).is_some_and(|signature| {
                             if !signature.parameters.get(slot).is_some_and(is_integer_type) { return false; }
                             let outputs = signature.outputs.outputs.as_slice();
+                            // A typed argument fact is not permission to run the
+                            // provider. This applies to a selected dependency too.
+                            if matches!(outputs,[output] if output.ty==ScalarType::Unit) { return true; }
+                            if declaration.source.project!=source.project || declaration.source.package!=source.package {
+                                return false;
+                            }
                             if outputs.len() > 1 && outputs.iter().all(|output| is_integer_type(&output.ty)) {
                                 // Record the exact typed argument. The grouped
                                 // initializer independently authenticates the
@@ -9297,12 +9302,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                                 return true;
                             }
                             let [output] = outputs else { return false; };
-                            // Record the actual typed literal for direct Unit
-                            // calls within the package. The call runner still
-                            // authenticates the selected closed provider; a
-                            // literal occurrence grants no authority.
-                            (output.ty==ScalarType::Unit
-                                || (&declaration.source == *source && is_integer_type(&output.ty)))
+                            (&declaration.source == *source && is_integer_type(&output.ty))
                                 || (declarations.checker_proof_targets.contains(&(&declaration.source, declaration.range))
                                     && signature.parameters.iter().all(is_integer_type)
                                     && (is_integer_type(&output.ty) || matches!(&output.ty,

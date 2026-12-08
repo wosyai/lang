@@ -4789,7 +4789,9 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
                 actual.calls.function_body(owner,item,None).is_some_and(|body| {
                     if caller == &declaration.source { closed_actual_unit_with_scalar_history_frame(body) }
                     else {
-                        completed_namespace_owner(caller,&declaration.source,owner,ordered.visits)
+                        actual.project.modules.get(owner).is_some_and(|module|
+                            module.source==declaration.source
+                                && actual.completed_namespace_call(caller,module,owner,body,signature,expected,ordered.visits))
                             && body.call_occurrences.is_empty() && closed_additive_history_unit(body)
                     }
                 })));
@@ -7173,7 +7175,20 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         signature: &CheckedCallSignature, expected: &ScalarType, visits: Option<&[InitializationVisit]>,
     ) -> bool {
         let completed_sibling=completed_namespace_owner(caller,&owner.source,target,visits);
-        if *expected == ScalarType::Unit { return completed_sibling; }
+        if *expected == ScalarType::Unit {
+            #[cfg(feature = "internal-checker")]
+            if !completed_sibling && ACTUAL_STARTUP && Observer::REAL_EXTENDED_SCALAR_LOCALS {
+                // Ordinary Check follows a reached call through its checked
+                // dependency declaration. It does not make dependencies'
+                // unrelated declarations roots or run an unfinished module.
+                return (caller.project!=owner.source.project || caller.package!=owner.source.package)
+                    && visits.and_then(|order|order.get(target))==Some(&InitializationVisit::Completed)
+                    && self.calls.initialization_region(target).is_some_and(|region| region.source==owner.source)
+                    && body.call_occurrences.is_empty() && closed_additive_history_unit(body)
+                    && signature.parameters.iter().all(is_integer_type);
+            }
+            return completed_sibling;
+        }
         #[cfg(feature = "internal-checker")]
         {
             // Another package's arbitrary entry is a different proof root.
@@ -9075,7 +9090,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             // once the already initialized source and exact site are checked.
             let qualified_additive = caller != &owner.source && Observer::REAL_EXTENDED_SCALAR_LOCALS
                 && body.call_occurrences.is_empty() && closed_additive_history_unit(body)
-                && completed_namespace_owner(caller, &owner.source, target.0, ordered.visits);
+                && self.completed_namespace_call(caller, owner, target.0, body, signature, expected, ordered.visits);
             let plain_unit_tree = search.proof_free_scalar_initializers && *expected == ScalarType::Unit
                 && (conditional_scalar_tree || qualified_additive || ((!body.call_occurrences.is_empty() || !body.structure.checker_ordinary_directive_calls.is_empty()
                     || closed_startup_lexical_literal_writes(body)
