@@ -17816,12 +17816,25 @@ fn witness_history_directives_policy(body:&FunctionCallSites,compound:bool,bool_
     conditional_local:bool,lexical_narrow:bool,snapshots:bool) -> bool {
     use super::checker_directive::{CheckerStateSelection, CheckerStateType};
     use super::reference::CheckerOrdinaryBoolean;
-    let authenticated_boolean_formal = |mut tree: &CheckerOrdinaryBoolean| {
+    let authenticated_boolean_input = |mut tree: &CheckerOrdinaryBoolean| {
         while let CheckerOrdinaryBoolean::Not(inner)=tree { tree=inner; }
         let CheckerOrdinaryBoolean::Binding(binding) = tree else { return false; };
-        bool_formal && body.boundary.checker_parameter_bindings.as_deref().is_some_and(|bindings|
+        if !bool_formal {return false;}
+        body.boundary.checker_parameter_bindings.as_deref().is_some_and(|bindings|
             bindings.iter().zip(&body.boundary.parameters).any(|(entry, formal)|
                 binding == entry && formal.ty == ScalarType::Bool))
+        || body.structure.checker_ordinary_scalar_locals.values().any(|local| {
+            use super::reference::CheckerOrdinaryScalarLocalKind as Local;
+            let Local::BoolCall(site)=local.kind else {return false;};
+            // The original typed binding receives the return. Enrollment
+            // does not resolve the call or infer a Boolean lane: the owned
+            // graph and authenticated cursor still do both.
+            &local.binding==binding && local.source==site
+                && body.structure.checked_types.expressions.get(&site)==Some(&ScalarType::Bool)
+                && body.structure.checker_direct_targets.contains_key(&site)
+                && body.checked_call_signatures.get(&site).is_some_and(|signature|
+                    matches!(signature.outputs.outputs.as_slice(),[output] if output.ty==ScalarType::Bool))
+        })
     };
     let authenticated_conditional_local = |mut tree: &CheckerOrdinaryBoolean| {
         if !conditional_local { return false; }
@@ -17844,11 +17857,11 @@ fn witness_history_directives_policy(body:&FunctionCallSites,compound:bool,bool_
                     super::checker_flow::call_free_history_boolean(tree)
                     || (directive.operation == CheckerOperation::Require
                         && (super::checker_flow::single_lexical_requirement(tree).is_some()
-                            || authenticated_boolean_formal(tree) || authenticated_conditional_local(tree)))
+                            || authenticated_boolean_input(tree) || authenticated_conditional_local(tree)))
                     || (directive.operation == CheckerOperation::Narrow
                         && body.structure.checker_has_exact_boolean_narrow
                         && !body.structure.checker_has_unsupported_boolean_narrow_body
-                        && authenticated_boolean_formal(tree)))
+                        && authenticated_boolean_input(tree)))
                 || ((directive.operation == CheckerOperation::Require || lexical_narrow)
                     && body.structure.checker_ordinary_integer_comparisons.contains_key(site)))))
         && !directive.output.has_module_values
@@ -18888,7 +18901,9 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
                 || (actual && (super::checker_flow::exact_startup_ordinary_atom(&body.structure, *condition)
                     || body.structure.checker_ordinary_call_guards.contains_key(condition)))
         })
-        && (witness_history_directives_mode(body, true, typed_boolean, false)
+        && (witness_history_directives_mode(body, true,
+            typed_boolean || body.call_occurrences.iter().any(|site|has_bound_startup_bool_return(body,site.ordinal)),
+            false)
             || (body.assignments.is_empty() && body.boundary.parameters.len()>1
                 && body.boundary.parameters.iter().all(|formal| is_integer_type(&formal.ty))
                 && !body.structure.checker_ordinary_integer_comparisons.is_empty()
